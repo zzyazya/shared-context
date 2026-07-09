@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+
+from shared_context.central.http_server import make_broker_server
+
+
+def make_project(tmp_path: Path, name: str = "project") -> Path:
+    root = tmp_path / name
+    root.mkdir()
+    (root / ".git").mkdir()
+    (root / "AGENTS.md").write_text(
+        "# Project Rules\n\nAlways use Chinese replies.\n\n" + ("filler line\n" * 80) + "UNIQUE_FULL_BODY_SHOULD_LOAD_ONLY_IN_PACK\n",
+        encoding="utf-8",
+    )
+    (root / ".cursor" / "rules").mkdir(parents=True)
+    (root / ".cursor" / "rules" / "global.mdc").write_text(
+        "# Cursor Rule\n\nUse structured output.\n",
+        encoding="utf-8",
+    )
+    (root / "docs").mkdir()
+    (root / "docs" / "draft.md").write_text("# Draft\n\nThis draft is not a context asset by default.\n", encoding="utf-8")
+    return root
+
+
+def write_git_remote(project: Path, url: str) -> None:
+    (project / ".git" / "config").write_text(
+        f'[remote "origin"]\n\turl = {url}\n',
+        encoding="utf-8",
+    )
+
+
+def make_nested_project(tmp_path: Path) -> tuple[Path, Path]:
+    monorepo = tmp_path / "monorepo"
+    sub = monorepo / "apps" / "service"
+    sub.mkdir(parents=True)
+    (monorepo / ".git").mkdir()
+    (sub / "AGENTS.md").write_text("# Service Rules\n\nUse service boundary.\n", encoding="utf-8")
+    return monorepo, sub
+
+
+def resource_ids(result: dict) -> list[str]:
+    return [item["resource_id"] for item in result.get("resources", [])]
+
+
+def start_broker(team_home: Path, token: str = "broker-token"):
+    server = make_broker_server("127.0.0.1", 0, team_home, token=token)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server
+
+
+def stop_server(server) -> None:
+    server.shutdown()
+    server.server_close()
+
+
+def write_runtime_config(
+    home: Path,
+    broker_url: str,
+    broker_token: str = "broker-token",
+    owner_url: str = "",
+    owner_token: str = "",
+) -> None:
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "central": {"enabled": True, "url": broker_url, "token": broker_token},
+                "owner_endpoint": {
+                    "auto_register": True,
+                    "url": owner_url,
+                    "token": owner_token,
+                    "host": "127.0.0.1",
+                    "port": 8765,
+                    "advertise_host": "127.0.0.1",
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )

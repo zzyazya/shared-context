@@ -1,0 +1,208 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+
+def default_home() -> Path:
+    raw = os.environ.get("SHARED_CONTEXT_HOME")
+    return Path(raw).expanduser() if raw else Path.home() / ".shared-context"
+
+
+def default_team_home(local_home: Path | None = None) -> Path:
+    raw = os.environ.get("SHARED_CONTEXT_TEAM_HOME")
+    if raw:
+        return Path(raw).expanduser()
+    root = local_home or default_home()
+    return root / "team-broker"
+
+
+@dataclass
+class ContextPaths:
+    root: Path | None = None
+    team_root: Path | None = None
+
+    def __post_init__(self) -> None:
+        self.root = (self.root or default_home()).expanduser().resolve()
+        self.team_root = (self.team_root or default_team_home(self.root)).expanduser().resolve()
+
+    @property
+    def lock_path(self) -> Path:
+        return self.root / ".lock"
+
+    @property
+    def identity(self) -> Path:
+        return self.root / "identity.json"
+
+    @property
+    def device(self) -> Path:
+        return self.root / "device.json"
+
+    @property
+    def workspaces(self) -> Path:
+        return self.root / "workspaces.json"
+
+    @property
+    def policies(self) -> Path:
+        return self.root / "policies.local.json"
+
+    @property
+    def config(self) -> Path:
+        return self.root / "config.json"
+
+    @property
+    def resources(self) -> Path:
+        return self.root / "resources.local.json"
+
+    @property
+    def owner_allowlist(self) -> Path:
+        return self.root / "owner-allowlist.json"
+
+    @property
+    def runtime(self) -> Path:
+        return self.root / "runtime"
+
+    @property
+    def runtime_detectors(self) -> Path:
+        return self.runtime / "detectors.json"
+
+    @property
+    def runtime_policies(self) -> Path:
+        return self.runtime / "policies.json"
+
+    @property
+    def runtime_abilities(self) -> Path:
+        return self.runtime / "abilities.json"
+
+    @property
+    def runtime_pending_tasks(self) -> Path:
+        return self.runtime / "pending_tasks.jsonl"
+
+    @property
+    def queue(self) -> Path:
+        return self.root / "queue"
+
+    @property
+    def logs(self) -> Path:
+        return self.root / "logs"
+
+    @property
+    def cache(self) -> Path:
+        return self.root / "cache"
+
+    @property
+    def visible_catalog_cache(self) -> Path:
+        return self.cache / "visible-catalog"
+
+    @property
+    def requests_outbox(self) -> Path:
+        return self.queue / "access-requests"
+
+    @property
+    def team_overview_root(self) -> Path:
+        return self.team_root / "overview"
+
+    @property
+    def team_resources(self) -> Path:
+        return self.team_root / "resources"
+
+    @property
+    def team_projects(self) -> Path:
+        return self.team_root / "projects"
+
+    @property
+    def team_users(self) -> Path:
+        return self.team_root / "users"
+
+    @property
+    def team_admins(self) -> Path:
+        return self.team_users / "admins.json"
+
+    @property
+    def team_capabilities(self) -> Path:
+        return self.team_root / "capabilities"
+
+    @property
+    def team_timeline_root(self) -> Path:
+        return self.team_root / "timeline"
+
+    @property
+    def team_steward_actions(self) -> Path:
+        return self.team_timeline_root / "steward_actions"
+
+    @property
+    def team_maintenance_jobs(self) -> Path:
+        return self.team_timeline_root / "maintenance_jobs"
+
+    @property
+    def team_authorized_summaries(self) -> Path:
+        return self.team_resources / "authorized_summaries"
+
+    @property
+    def team_indexes_root(self) -> Path:
+        return self.team_root / "indexes"
+
+    @property
+    def team_index_by_project(self) -> Path:
+        return self.team_indexes_root / "by_project"
+
+    @property
+    def team_index_by_user(self) -> Path:
+        return self.team_indexes_root / "by_user"
+
+    @property
+    def team_index_by_tag(self) -> Path:
+        return self.team_indexes_root / "by_tag"
+
+    @property
+    def team_index_by_intent(self) -> Path:
+        return self.team_indexes_root / "by_intent"
+
+    @property
+    def team_index_by_type(self) -> Path:
+        return self.team_indexes_root / "by_type"
+
+    @property
+    def team_recommendation_index(self) -> Path:
+        return self.team_indexes_root / "recommendation"
+
+    @property
+    def team_audit(self) -> Path:
+        return self.team_root / "audit.jsonl"
+
+    @property
+    def owner_endpoints(self) -> Path:
+        return self.team_users / "owner-endpoints.json"
+
+    def ensure(self) -> None:
+        for path in [
+            self.root,
+            self.team_root,
+            self.runtime,
+            self.queue,
+            self.logs,
+            self.cache / "summaries",
+            self.cache / "indexes",
+            self.cache / "hashes",
+            self.cache / "features",
+            self.visible_catalog_cache,
+            self.requests_outbox,
+            self.team_overview_root,
+            self.team_resources,
+            self.team_projects,
+            self.team_users,
+            self.team_capabilities,
+            self.team_timeline_root,
+            self.team_steward_actions,
+            self.team_maintenance_jobs,
+            self.team_authorized_summaries,
+            self.team_indexes_root,
+            self.team_index_by_project,
+            self.team_index_by_user,
+            self.team_index_by_tag,
+            self.team_index_by_intent,
+            self.team_index_by_type,
+            self.team_recommendation_index,
+        ]:
+            path.mkdir(parents=True, exist_ok=True)

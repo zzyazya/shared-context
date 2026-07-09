@@ -1,0 +1,155 @@
+from __future__ import annotations
+
+import json
+import os
+import socket
+from copy import deepcopy
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from .paths import ContextPaths
+from .storage import JsonStore
+
+PROJECT_CONFIG_NAME = "shared-context.config.json"
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "version": 1,
+    "central": {
+        "enabled": False,
+        "url": "",
+        "token": "",
+    },
+    "owner_endpoint": {
+        "auto_register": True,
+        "url": "",
+        "token": "",
+        "host": "0.0.0.0",
+        "port": 8765,
+        "advertise_host": "auto",
+    },
+}
+
+
+def project_root_from_module() -> Path:
+    return Path(__file__).resolve().parents[3]
+
+
+def project_config_path(project_root: Path | None = None) -> Path:
+    return (project_root or project_root_from_module()).resolve() / PROJECT_CONFIG_NAME
+
+
+def load_project_config(project_root: Path | None = None) -> dict[str, Any]:
+    path = project_config_path(project_root)
+    if not path.exists():
+        return deepcopy(DEFAULT_CONFIG)
+    return merge_config(DEFAULT_CONFIG, read_json(path))
+
+
+def load_local_config(paths: ContextPaths) -> dict[str, Any]:
+    if not paths.config.exists():
+        return deepcopy(DEFAULT_CONFIG)
+    return merge_config(DEFAULT_CONFIG, read_json(paths.config))
+
+
+def load_runtime_config(paths: ContextPaths) -> dict[str, Any]:
+    config = load_local_config(paths)
+    central_url = os.environ.get("SHARED_CONTEXT_BROKER_URL", "").strip()
+    central_token = os.environ.get("SHARED_CONTEXT_BROKER_TOKEN", "").strip()
+    owner_url = os.environ.get("SHARED_CONTEXT_OWNER_URL", "").strip()
+    owner_token = os.environ.get("SHARED_CONTEXT_OWNER_TOKEN", "").strip()
+    if central_url:
+        config["central"]["enabled"] = True
+        config["central"]["url"] = central_url
+    if central_token:
+        config["central"]["token"] = central_token
+    if owner_url:
+        config["owner_endpoint"]["url"] = owner_url
+    if owner_token:
+        config["owner_endpoint"]["token"] = owner_token
+    return config
+
+
+def ensure_local_config(
+    paths: ContextPaths,
+    project_root: Path | None = None,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    project_config = load_project_config(project_root)
+    store = JsonStore(paths)
+    if paths.config.exists() and not overwrite:
+        existing = load_local_config(paths)
+        merged = merge_config(project_config, existing)
+    else:
+        merged = project_config
+    with store.lock():
+        store.write_json(paths.config, merged)
+    return merged
+
+
+def broker_url(config: dict[str, Any]) -> str:
+    central = config.get("central", {})
+    if not central.get("enabled", False):
+        return ""
+    return str(central.get("url", "")).strip().rstrip("/")
+
+
+def broker_token(config: dict[str, Any]) -> str:
+    return str(config.get("central", {}).get("token", "")).strip()
+
+
+def owner_endpoint_url(config: dict[str, Any], central_url: str = "") -> str:
+    owner = config.get("owner_endpoint", {})
+    explicit = str(owner.get("url", "")).strip().rstrip("/")
+    if explicit:
+        return explicit
+    if not owner.get("auto_register", True):
+        return ""
+    if not central_url:
+        return ""
+    host = owner_advertise_host(config, central_url)
+    if not host:
+        return ""
+    port = int(owner.get("port", 8765) or 8765)
+    return f"http://{host}:{port}"
+
+
+def owner_endpoint_token(config: dict[str, Any]) -> str:
+    return str(config.get("owner_endpoint", {}).get("token", "")).strip()
+
+
+def owner_advertise_host(config: dict[str, Any], central_url: str = "") -> str:
+    owner = config.get("owner_endpoint", {})
+    configured = str(owner.get("advertise_host", "auto")).strip()
+    if configured and configured != "auto":
+        return configured
+    central_host = urlparse(central_url).hostname or ""
+    if central_host in {"127.0.0.1", "localhost", "::1"}:
+        return "127.0.0.1"
+    hostname = socket.getfqdn() or socket.gethostname()
+    if hostname and hostname not in {"localhost", "localhost.localdomain"}:
+        return hostname
+    return socket.gethostname()
+
+
+def merge_config(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = merge_config(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def read_json(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def public_config(config: dict[str, Any]) -> dict[str, Any]:
+    copied = deepcopy(config)
+    if copied.get("central", {}).get("token"):
+        copied["central"]["token"] = "***"
+    if copied.get("owner_endpoint", {}).get("token"):
+        copied["owner_endpoint"]["token"] = "***"
+    return copied

@@ -1,0 +1,97 @@
+from __future__ import annotations
+
+from ..contracts.models import Identity, ResourceManifest, WorkspaceRecord
+from ..contracts.policy import can_discover
+from ..contracts.risk import central_risk_flags, requires_confirmation_for_risks, risk_score_penalty, string_list
+
+
+class RecommendationEngine:
+    def recommend(
+        self,
+        resources: list[ResourceManifest],
+        identity: Identity,
+        workspace: WorkspaceRecord | None,
+        query: str = "",
+        scope: str = "all",
+        limit: int = 10,
+    ) -> list[dict]:
+        visible = [item for item in resources if can_discover(identity, item, workspace)]
+        if scope not in {"all", "local"}:
+            visible = [item for item in visible if item.space == scope or item.visibility == scope]
+        scored = [(score_resource(item, query, workspace), item) for item in visible]
+        scored.sort(key=lambda pair: (pair[0], pair[1].updated_at), reverse=True)
+        return [candidate_payload(item, score, query) for score, item in scored[: max(0, limit)]]
+
+
+def score_resource(resource: ResourceManifest, query: str, workspace: WorkspaceRecord | None) -> float:
+    score = float(resource.quality.confidence)
+    haystack_parts = [
+        resource.title,
+        resource.description,
+        resource.content_index.summary,
+        " ".join(resource.content_index.tags),
+        " ".join(resource.content_index.intents),
+        " ".join(resource.content_index.examples),
+        resource.resource_type,
+    ]
+    haystack = " ".join(haystack_parts).lower()
+    terms = [term.strip().lower() for term in query.split() if term.strip()]
+    if terms:
+        hits = sum(1 for term in terms if term in haystack)
+        score += min(0.3, hits * 0.1)
+    if workspace and resource.workspace_id == workspace.workspace_id:
+        score += 0.2
+    if resource.resource_type in {"project_rule", "cursor_rule", "codex_skill", "workflow"}:
+        score += 0.05
+    if resource.status in {"deprecated", "revoked"}:
+        score -= 0.5
+    score -= risk_score_penalty(central_risk_flags(resource))
+    return round(max(0.0, score), 4)
+
+
+def candidate_payload(resource: ResourceManifest, score: float, query: str) -> dict:
+    access_status = "readable_now"
+    if resource.status == "revoked" or resource.access.publish_state == "revoked":
+        access_status = "revoked"
+    elif resource.content_strategy.mode == "reference_only":
+        access_status = "summary_only"
+    elif resource.content_strategy.mode == "owner_read_through":
+        access_status = "readable_now"
+    risk_flags = central_risk_flags(resource)
+    requires_confirmation = requires_confirmation_for_risks(risk_flags)
+    return {
+        "resource_id": resource.resource_id,
+        "id": resource.resource_id,
+        "title": resource.title,
+        "resource_type": resource.resource_type,
+        "owner_user_id": resource.owner_user_id,
+        "space": resource.space,
+        "visibility": resource.visibility,
+        "access_status": access_status,
+        "summary": resource.content_index.summary,
+        "tags": resource.content_index.tags,
+        "intents": resource.content_index.intents,
+        "confidence": score,
+        "recommend_reason": recommend_reason(resource, query),
+        "central_view_route": str(resource.source.metadata.get("central_view_route", "")),
+        "risk_flags": risk_flags,
+        "applicability": string_list(resource.source.metadata.get("central_applicability")),
+        "anti_applicability": string_list(resource.source.metadata.get("central_anti_applicability")),
+        "source_display": resource.source.path_display or resource.source.source_type,
+        "requires_user_confirmation": requires_confirmation,
+        "allowed_next_actions": ["inspect_context_resource", "check_context_access", "get_context_pack"],
+    }
+
+
+def recommend_reason(resource: ResourceManifest, query: str) -> str:
+    central_reason = str(resource.source.metadata.get("central_recommend_reason", "")).strip()
+    if central_reason:
+        return central_reason
+    if query.strip():
+        return "资源标题、摘要、标签或意图与当前请求相关。"
+    if resource.resource_type in {"project_rule", "cursor_rule"}:
+        return "当前工作区规则类资源，适合先加载以避免 Agent 偏离项目约束。"
+    if resource.resource_type in {"workflow", "codex_skill", "cursor_skill"}:
+        return "能力或流程类资源，可复用到当前任务执行。"
+    return "当前权限范围内可见的上下文资源。"
+

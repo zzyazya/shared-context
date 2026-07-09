@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "central": {
+    "enabled": true,
+    "url": "http://10.3.151.53:8766",
+    "token": "shared-context-local-trial"
+  },
+  "owner_endpoint": {
+    "auto_register": true,
+    "url": "",
+    "token": "",
+    "host": "0.0.0.0",
+    "port": 8765,
+    "advertise_host": "auto"
+  }
+}

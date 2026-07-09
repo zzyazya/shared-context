@@ -1,0 +1,350 @@
+shared-context 新人完整启动流程
+更新时间：2026-07-09
+
+说明：普通产品同事优先双击 shared-context\scripts\windows 里的 .bat 文件，不需要记命令行。
+      技术同事需要排障或自动化时，另看 README 里的底层命令说明。
+
+一、先明确这是什么
+
+shared-context 是团队共享上下文与能力推荐插件。
+
+新人日常不需要记复杂命令，正常使用入口是：
+
+  @shared-context
+
+它会让 Cursor / Codex / Claude Code 通过 MCP 调用本机 shared-context 服务，推荐当前任务需要的规则、方案、skill、agent、workflow 或团队上下文。
+
+当前不需要启动 UI，也不需要配置云文档、进度统计等功能。
+
+
+脚本速览：普通同事只认 .bat
+
+脚本目录：
+
+  shared-context\scripts\windows
+
+这里每个 .bat 都是给普通同事双击的入口；同名 .ps1 是它背后的实现，common.ps1 是公共工具文件，不需要双击。
+
+| 文件 | 产品同事怎么理解 | 什么时候点 |
+|---|---|---|
+| install_or_update.bat | 一键安装 / 更新 shared-context，并注册 Cursor / Codex / Claude Code 的 MCP；默认也会启动中央 Broker 和本机 Sidecar | 第一次使用、代码更新后、MCP 配置可能坏了时 |
+| start_services.bat | 启动后台服务：中央 Broker + 本机 Sidecar | 安装后服务没起来、重启电脑后要继续试用时 |
+| stop_services.bat | 停止后台服务：中央 Broker + 本机 Sidecar | 测试结束、想手动关掉 shared-context 后台服务时 |
+| check_status.bat | 检查当前状态：服务是否启动、身份是否存在、工作区是否启用、中央服配置是否正常 | Agent 没反应、资源加载失败、想确认环境是否健康时 |
+| enable_workspace.bat | 启用一个项目工作区；双击后粘贴项目目录，如果没填 user_id 会继续提示填写 | Agent 里首次 @shared-context 没有自动完成启用时，作为备用入口 |
+| reset_local_state.bat | 只清理本机 shared-context 状态：身份、工作区记录、缓存、队列等；不清中央服资源，不移除 MCP 注册 | 想重新做本机初始化，但不想影响团队资源和 MCP 注册时 |
+| reset_all.bat | 全量重测清理：停止服务，清理本机状态、中央服本地文件状态、缓存，并移除 shared-context 自己写入的 MCP 注册 | 做产品冒烟测试、想从“刚装过之前”回到接近空白状态时 |
+
+普通同事不要双击这些文件：
+
+  - common.ps1：公共函数库，不是入口。
+  - 同名 .ps1：给技术同事或自动化脚本直接调用。
+
+双击 bat 后如果窗口提示粘贴 workspace folder path，就把你在 Agent 里打开的项目目录复制进去，例如：
+
+  D:\aiapp\main\weiguang\app
+
+如果只是测试 shared-context 自己，可以直接按回车使用默认目录。
+
+
+二、你需要准备什么
+
+1. Windows 电脑。
+2. Python 3.11 或更高版本。
+3. 已拉取团队工程代码。
+4. 至少安装了 Cursor / Codex / Claude Code 中的一个 Agent。
+5. 一个 user_id。
+
+user_id 当前规则：
+
+  - 必须是 gz + 4 位数字。
+  - 示例：gz1270。
+  - 正则：^gz\d{4}$。
+  - 系统会自动去掉前后空格并转成小写。
+  - 不要使用中文、空格、姓名拼音、普通工号或其他前后缀。
+
+
+三、获取工程代码
+
+把团队仓库通过 git 或 svn 拉到本机。
+
+示例目录：
+
+  D:\aiapp\main
+
+用资源管理器打开 shared-context 正式工程目录：
+
+  D:\aiapp\main\governance\agents\共享上下文能力推荐插件\shared-context
+
+注意：
+
+  - 不要去旧目录 C:\Users\Administrator\Desktop\agent\shared_context_mvp 上开发或安装。
+  - 正式工程目录就是任务卡同级的 shared-context。
+
+
+四、一键安装并注册 MCP
+
+普通同事操作：
+
+  1. 打开 shared-context\scripts\windows。
+  2. 双击 install_or_update.bat。
+  3. 如果窗口提示粘贴项目目录，就粘贴你准备用 Agent 打开的项目目录；如果只是测试 shared-context 自己，直接按回车。
+  4. 看到 Done 后按任意键关闭窗口。
+
+这一步会做这些事：
+
+  1. 执行 python -m pip install -e .
+  2. 把团队默认配置 shared-context.config.json 写入本机 ~/.shared-context/config.json。
+  3. 注册 Cursor MCP 配置。
+  4. 注册 Codex MCP 配置。
+  5. 注册 Claude Code 当前工作区 MCP 配置。
+  6. 默认启动后台中央 Broker 和本机 owner Sidecar，方便中央服按 resource_id 读取你已发布的资源。
+  7. 执行基础健康检查。
+
+一般新人直接双击 install_or_update.bat 即可。
+
+
+五、在 Agent 中启用你的第一个工作区
+
+工作区指你当前准备用 Agent 开发或分析的项目目录。
+
+推荐方式是在 Cursor / Codex / Claude Code 中打开你的项目目录，然后在聊天窗口输入：
+
+  @shared-context 帮我加载当前项目规则
+
+如果你还没有初始化 shared-context，Agent 会在聊天里完成低心智初始化：
+
+  1. 询问你的 user_id，例如 gz1270。
+  2. 明确说明当前目录将作为 shared-context 工作区启用。
+
+Agent 会自动调用 MCP 工具完成启用、索引和后续推荐。普通新人不需要手工执行底层初始化命令；公共项目建立仍需要负责人显式确认。
+
+示例工作区：
+
+  D:\aiapp\main\weiguang\app
+
+如果 Agent 环境暂时无法完成交互，普通同事可以使用备用入口：
+
+  1. 打开 shared-context\scripts\windows。
+  2. 双击 enable_workspace.bat。
+  3. 粘贴项目目录，例如 D:\aiapp\main\weiguang\app。
+  4. 按提示填写 user_id，例如 gz1270。
+
+如果没有提前传 UserId，备用入口会提示你填写 user_id。
+
+启用工作区后，shared-context 会登记当前目录中的稳定上下文资产，例如：
+
+  - AGENTS.md
+  - .cursor/rules
+  - skill
+  - agent
+  - workflow
+  - Claude / Copilot 相关规则文件
+
+重要边界：
+
+  shared-context 以你传入的 WorkspacePath 作为工作区边界，不会自动提升到更大的 Git / SVN 根目录。
+  启用工作区也不会自动把当前目录变成公共项目。公共项目必须由负责人显式创建。
+
+
+六、检查状态
+
+普通同事操作：
+
+  1. 打开 shared-context\scripts\windows。
+  2. 双击 check_status.bat。
+  3. 粘贴要检查的项目目录，例如 D:\aiapp\main\weiguang\app。
+
+正常情况下你应该看到：
+
+  - service: ok
+  - identity: ok
+  - workspace: ok
+  - local_registry: ok
+  - visible_team_registry: ok 或 warning
+  - central_config: ok 或 warning
+  - server_side_llm: ok
+
+说明：
+
+  server_side_llm 只是检查未来服务器侧 LLM 配置是否存在。
+  当前本机不会默认调用 LLM，也不会保存 prompt 原文。
+
+
+七、在 Agent 中使用
+
+打开 Cursor / Codex / Claude Code，进入你刚才启用的项目目录。
+
+在聊天窗口中输入类似：
+
+  @shared-context 帮我找当前项目相关规则和方案对齐工作流
+
+Agent 应该调用 shared-context MCP，并返回候选资源：
+
+  - 资源标题
+  - 摘要
+  - 推荐原因
+  - 是否可读取
+  - 下一步动作
+
+如果此时还没有完成身份或工作区初始化，Agent 不应该让你去执行命令行；它应该根据 MCP 返回的 agent_setup_flow 在聊天里继续询问 user_id 和启用确认，然后自动完成 setup。
+
+如果你确认加载某个资源，Agent 会继续调用 get_context_pack。
+
+Context Pack 会明确告诉 Agent：
+
+  - 哪些资源已经加载。
+  - 哪些资源没有加载。
+  - 没加载的原因是什么。
+  - Agent 不能声称读过哪些资源。
+  - 哪些团队或同事资源必须继续通过 shared-context 访问。
+
+
+八、登记一个 artifact
+
+如果你写了一份方案文档，希望作为上下文资源登记，普通同事优先在 Agent 里说：
+
+  @shared-context 帮我把这份方案登记成团队上下文资源
+
+当前如果 Agent 还没有接好 artifact 对话入口，就让技术同事按 README 里的 CLI 方式登记。
+
+这一步默认只登记：
+
+  - locator
+  - hash
+  - summary
+  - tags
+  - 权限信息
+
+不会默认长期缓存完整正文。
+
+
+九、发布资源给团队
+
+当你确认某个资源可以给团队发现或读取时，普通同事优先在 Agent 中说：
+
+  @shared-context 我确认把这个资源发布给团队
+
+Agent 应该先说明要发布的资源、可见范围和风险边界，再继续提交。
+
+发布后，Team Broker 保存的是 manifest、摘要、标签、权限和 locator，并写入 overview / resources / projects / users / capabilities / timeline / indexes 等中央服视图。
+
+如果别人要读取正文，默认通过 owner-side read-through 按 resource_id 读取，不允许别人传任意路径读取你的电脑文件。
+
+普通发布不会自动创建公共项目。如果你是项目负责人，要把当前目录建立为公共项目视图，可以在 Agent 中说：
+
+  @shared-context 把当前项目提成公共项目
+
+如果 Agent 还没有接好公共项目提升入口，就让项目负责人或技术同事按 README 里的 CLI 方式处理。
+
+公共项目保存的是项目识别、repo fingerprint、负责人、官方资源 id 和项目资源索引，不缓存项目源文件；独立路由预设配置仍待后续补齐。
+
+
+十、团队试用负责人如何维护中央服配置
+
+普通新人一般不需要做本节。
+
+如果你负责第一批团队内网试用，可以在试用机器上先双击 start_services.bat 启动本机 Broker / Sidecar。
+正式内网 Broker 要绑定固定 IP、端口或 token 时，由技术负责人按 README 的服务部署说明处理。
+
+然后在仓库的 shared-context.config.json 中维护中央服地址：
+
+  {
+    "central": {
+      "enabled": true,
+      "url": "http://10.3.151.53:8766",
+      "token": "shared-context-local-trial"
+    }
+  }
+
+团队成员 git pull / svn update 后，只需要重新双击 install_or_update.bat。安装脚本会把这份团队默认配置写入本机，不需要每个人手工配置 IP。
+
+安装脚本默认会在成员机器上启动后台中央 Broker 和本机 owner Sidecar。
+
+当前第一版存储仍是本地 JSON 文件视图，不是中心数据库。目录按 overview / resources / projects / users / capabilities / timeline / indexes 组织。
+
+如果负责人 IP 变化，先更新仓库里的 shared-context.config.json，再让团队成员重新执行安装脚本。
+
+注意：
+
+  - 当前默认 token 是内网试用口径，不是正式安全模型。
+  - owner endpoint 会由本机配置和 Sidecar 自动注册，普通新人不需要手工处理。
+  - 高并发团队场景后续应迁移到数据库或正式内网服务。
+  - 这一版仍是 HTTP read-through；最终更低心智的形态应演进为客户端主动连接中央服的长连接 relay。
+
+
+十一、常见问题
+
+问题 1：Agent 没有触发 shared-context。
+
+检查：
+
+  1. 是否双击执行过 install_or_update.bat。
+  2. Agent 是否重新启动过。
+  3. MCP 配置里是否有 shared-context。
+  4. 命令是否以 @shared-context 开头。
+
+
+问题 2：提示缺少 user_id。
+
+处理：
+
+  优先在 Agent 里回复你的 user_id，例如 gz1270；Agent 会说明当前目录将作为 shared-context 工作区启用。
+
+备用入口：
+
+  双击 enable_workspace.bat，然后按提示粘贴项目目录和 user_id。
+
+
+问题 3：提示 workspace 未启用。
+
+处理：
+
+  双击 enable_workspace.bat，然后按提示粘贴项目目录和 user_id。
+
+
+问题 4：资源不可读。
+
+原因一般是：
+
+  - 资源 owner 没有授权。
+  - owner 机器不在线。
+  - 资源已经撤回。
+  - 只能读摘要快照，不能读完整正文。
+
+正确处理：
+
+  - 不要让 Agent 绕过 shared-context 去读 path。
+  - 通过 request-access 或联系 owner 授权。
+
+
+问题 5：想清理本机 shared-context 状态重新来。
+
+普通同事操作：
+
+  双击 reset_local_state.bat。
+
+这只清理本机 shared-context 状态，不修改你的业务项目文件，也不移除 MCP 注册。
+
+如果是产品冒烟测试，想回到接近空白状态重新测：
+
+  双击 reset_all.bat。
+
+reset_all.bat 会停止服务、清理本机状态、清理本机模拟中央服文件状态，并移除 shared-context 自己写入的 MCP 注册。它不会删除你的业务项目代码。
+
+
+十二、新人最短路径
+
+如果你只是普通使用者，照下面五步走：
+
+  1. 拉取团队仓库。
+  2. 打开 shared-context\scripts\windows。
+  3. 双击 install_or_update.bat，按提示粘贴你的项目目录。
+  4. 重启 Cursor / Codex / Claude Code。
+  5. 在 Agent 中输入：
+
+       @shared-context 帮我找当前任务需要的上下文
+
+如果 Agent 没有自动启用工作区，再双击 enable_workspace.bat 作为备用。
+
+完成。

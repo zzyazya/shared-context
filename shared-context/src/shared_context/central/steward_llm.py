@@ -1,0 +1,280 @@
+from __future__ import annotations
+
+import json
+import os
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib import request
+
+CENTRAL_STEWARD_SCHEMA_VERSION = "central_steward.v2"
+
+
+class CentralStewardLLMError(RuntimeError):
+    """Central Steward LLM 治理不可完成时的统一异常。"""
+
+
+class CentralStewardLLMUnavailable(CentralStewardLLMError):
+    """模型配置缺失、网络或服务不可用。"""
+
+
+class CentralStewardLLMInvalidResponse(CentralStewardLLMError):
+    """模型返回了无法解析或不符合 JSON 契约的内容。"""
+
+
+@dataclass
+class LLMConfig:
+    endpoint: str
+    model: str
+    api_key_env: str = "CHAT_API_KEY"
+
+    @property
+    def has_api_key(self) -> bool:
+        return bool(self.api_key)
+
+    @property
+    def api_key(self) -> str:
+        direct = os.environ.get("SHARED_CONTEXT_CENTRAL_LLM_API_KEY", "").strip()
+        if direct:
+            return direct
+        return os.environ.get(self.api_key_env, "").strip()
+
+
+def load_llm_config() -> LLMConfig:
+    load_env_file()
+    endpoint = os.environ.get("SHARED_CONTEXT_CENTRAL_LLM_ENDPOINT") or os.environ.get("CHAT_ENDPOINT") or "https://aicode-api.gz4399.com/api"
+    model = os.environ.get("SHARED_CONTEXT_CENTRAL_LLM_MODEL") or os.environ.get("CHAT_MODEL") or "gpt-5.5"
+    api_key_env = os.environ.get("SHARED_CONTEXT_CENTRAL_LLM_API_KEY_ENV", "CHAT_API_KEY")
+    return LLMConfig(endpoint=endpoint, model=model, api_key_env=api_key_env)
+
+
+def chat_completions_url(endpoint: str) -> str:
+    normalized = endpoint.rstrip("/")
+    return normalized if normalized.endswith("/chat/completions") else f"{normalized}/chat/completions"
+
+
+def load_env_file() -> None:
+    """加载当前目录或父目录中的 .env；不覆盖进程已有环境变量。"""
+    for directory in [Path.cwd(), *Path.cwd().parents]:
+        env_path = directory / ".env"
+        if not env_path.exists():
+            continue
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, value = stripped.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+        return
+
+
+def llm_doctor(check_connection: bool = False, timeout: float = 8.0) -> dict:
+    config = load_llm_config()
+    payload = {
+        "required": True,
+        "status": "ready" if config.has_api_key else "missing_api_key",
+        "endpoint_configured": bool(config.endpoint),
+        "endpoint": config.endpoint,
+        "chat_completions_url": chat_completions_url(config.endpoint) if config.endpoint else "",
+        "model": config.model,
+        "api_key_env": config.api_key_env,
+        "api_key_present": config.has_api_key,
+        "direct_key_env": "SHARED_CONTEXT_CENTRAL_LLM_API_KEY",
+        "role": "central_steward_governance",
+        "capabilities": [
+            "summary",
+            "tags_intents",
+            "examples",
+            "applicability_boundaries",
+            "view_routing",
+            "duplicate_risk_conflict_hints",
+            "rerank",
+            "maintenance_action",
+            "project_match",
+            "capability_promotion",
+        ],
+        "note": "Central Steward LLM 是中央服必需能力。工程层只校验 schema、权限边界、落盘和审计；缺 key 或调用失败时资源挂起等待重试，不走关键词规则分类。",
+    }
+    if check_connection:
+        if not config.has_api_key:
+            payload["connection"] = {"status": "skipped", "reason": f"api_key_missing:{config.api_key_env}"}
+        else:
+            try:
+                payload["connection"] = central_steward_ping(timeout=timeout)
+            except CentralStewardLLMError as exc:
+                payload["connection"] = {"status": "failed", "reason": str(exc)}
+                payload["status"] = "unreachable"
+    return payload
+
+
+def central_steward_ping(timeout: float = 8.0) -> dict[str, Any]:
+    started = time.monotonic()
+    response = central_steward_json(
+        "doctor_ping",
+        {
+            "schema_version": CENTRAL_STEWARD_SCHEMA_VERSION,
+            "resource": {
+                "resource_id": "doctor_ping_resource",
+                "resource_type": "workflow",
+                "title": "Central Steward 连通性测试",
+                "description": "只用于检查 chat completions endpoint 是否可用。",
+                "owner_user_id": "doctor",
+                "space": "team",
+                "visibility": "team",
+                "workspace_id": "",
+                "source": {
+                    "source_type": "diagnostic",
+                    "relative_path": "",
+                    "path_display": "diagnostic",
+                    "repo_fingerprint": "",
+                    "metadata": {},
+                },
+                "content_index": {
+                    "summary": "测试中央服 LLM 是否能返回 JSON。",
+                    "tags": ["diagnostic"],
+                    "intents": ["连通性测试"],
+                    "examples": ["检查 Central Steward LLM 配置"],
+                },
+                "quality": {"confidence": 0.7, "review_state": "diagnostic"},
+                "access": {"discover": ["team:diagnostic"], "read": ["team:diagnostic"], "publish_state": "shared"},
+            },
+            "matched_project": None,
+            "known_projects": [],
+            "existing_resources": [],
+            "engineering_boundaries": {
+                "allowed_view_routes": ["projects", "users", "capabilities"],
+                "raw_source_text_is_not_available": True,
+                "diagnostic_request": True,
+            },
+        },
+        timeout=timeout,
+    )
+    return {
+        "status": "ok",
+        "latency_ms": round((time.monotonic() - started) * 1000),
+        "json_object": True,
+        "response_keys": sorted(response.keys()),
+    }
+
+
+def central_steward_json(task: str, payload: dict[str, Any], timeout: float = 12.0) -> dict[str, Any]:
+    config = load_llm_config()
+    if not config.has_api_key:
+        raise CentralStewardLLMUnavailable(f"api_key_missing:{config.api_key_env}")
+    endpoint = config.endpoint.rstrip("/")
+    url = chat_completions_url(endpoint)
+    body = {
+        "model": config.model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "你是 shared-context 的 Central Steward（中央仓库管理员）。"
+                    "你是必需的服务器侧治理 LLM，不是可选增强。"
+                    "只能基于给定 Manifest 的安全元数据输出严格 JSON，"
+                    "不要要求人工审核，不要输出解释文本，不要假设你读取了源文件全文。"
+                    "分类、摘要、标签、意图、使用示例、适用边界、重复提示、风险提示和维护动作都由你判断；"
+                    "view_route=projects 表示资源服务某个项目维度，不等于公共项目；"
+                    "view_route=capabilities 只用于跨项目可复用的 workflow、skill、checklist、prompt、方法或团队能力；"
+                    "view_route=users 用于个人 artifact、个人备注、归属不清或不宜团队推广的资源；"
+                    "公共项目身份由工程层和负责人确认，不由你直接确认；"
+                    "低置信度时给出较低 confidence，工程层会挂起等待重试；"
+                    "risk_flags 会影响推荐排序并生成后续维护任务；"
+                    "duplicate_hint 会生成 merge proposal 维护任务，但不会自动合并；"
+                    "maintenance_actions 会进入中央服维护队列，请输出可执行的治理建议；"
+                    "工程层只会做 schema 校验、权限边界和落盘。"
+                ),
+            },
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "task": task,
+                        "schema_version": CENTRAL_STEWARD_SCHEMA_VERSION,
+                        "allowed_schema": {
+                            "schema_version": CENTRAL_STEWARD_SCHEMA_VERSION,
+                            "summary": "string",
+                            "tags": ["string"],
+                            "intents": ["string"],
+                            "examples": ["string"],
+                            "view_route": "projects|users|capabilities",
+                            "reason": "string",
+                            "recommend_reason": "string",
+                            "applicability": ["string"],
+                            "anti_applicability": ["string"],
+                            "risk_flags": ["string"],
+                            "confidence": "number",
+                            "maintenance_actions": [
+                                {
+                                    "action_type": "review|merge|deprecate|refresh|promote|split|owner_confirm",
+                                    "reason": "string",
+                                    "priority": "low|normal|high"
+                                }
+                            ],
+                            "duplicate_hint": {
+                                "resource_ids": ["string"],
+                                "confidence": "number",
+                                "reason": "string"
+                            },
+                        },
+                        "decision_rules": {
+                            "summary": "用一句话说明资源能帮 Agent 做什么，不要声称读过原文。",
+                            "tags": "使用稳定、短小、可复用的中文或英文标签，避免同义词膨胀。",
+                            "intents": "写成用户会提出的任务意图，例如 方案整理、规则遵循、需求评审。",
+                            "examples": "给 1-3 个短使用场景，必须基于 manifest 安全元数据。",
+                            "view_route": {
+                                "projects": "项目规则、项目文档、项目经验或带 workspace/repo 身份的资源。",
+                                "capabilities": "跨项目复用能力、workflow、skill、checklist、prompt、方法论。",
+                                "users": "个人产出、个人备注、归属不清、低置信度或不宜推广资源。"
+                            },
+                            "confidence": "0.75 以上表示可直接应用；0.45-0.75 表示可应用但应保守；低于 0.45 表示证据不足。",
+                            "risk_flags": "只在权限、敏感、过期、冲突、重复、范围不明等实际风险存在时输出。",
+                            "duplicate_hint": "只能引用 existing_resources 中真实存在的 resource_id。",
+                            "maintenance_actions": "输出可执行维护动作，例如 merge、refresh、deprecate、split、promote、owner_confirm；不要把人工审核作为主流程阻塞。"
+                        },
+                        "payload": payload,
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        ],
+        "temperature": 0.1,
+        "response_format": {"type": "json_object"},
+    }
+    req = request.Request(
+        url,
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {config.api_key}",
+        },
+        method="POST",
+    )
+    try:
+        with request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+    except Exception as exc:
+        raise CentralStewardLLMUnavailable(f"llm_request_failed:{type(exc).__name__}") from exc
+    parsed = parse_json_content(content)
+    if parsed is None:
+        raise CentralStewardLLMInvalidResponse("json_object_required")
+    return parsed
+
+
+def parse_json_content(content: str) -> dict[str, Any] | None:
+    text = content.strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        lines = [line for line in text.splitlines() if not line.strip().startswith("```")]
+        text = "\n".join(lines).strip()
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
