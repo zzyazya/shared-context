@@ -83,11 +83,24 @@ class TeamBroker:
         if resource.resource_id in resources and resources[resource.resource_id].status == "revoked":
             resource.created_at = resources[resource.resource_id].created_at
         resource.updated_at = now_iso()
-        self.registry.upsert_resource(resource, actor)
-        self._audit("publish", actor.user_id, resource.resource_id, "allow", "resource_published")
+        result = self.registry.upsert_resource(resource, actor)
+        canonical_resource_id = str(result.get("canonical_resource_id") or result.get("resource_id") or resource.resource_id)
+        publish_action = str(result.get("publish_action") or "upsert")
+        self._audit(
+            "publish",
+            actor.user_id,
+            canonical_resource_id,
+            "allow",
+            f"resource_published:{publish_action}",
+            {"incoming_resource_id": resource.resource_id, "publish_action": publish_action},
+        )
         return {
             "status": "ok",
-            "resource_id": resource.resource_id,
+            "resource_id": canonical_resource_id,
+            "incoming_resource_id": resource.resource_id,
+            "publish_action": publish_action,
+            "requires_steward": bool(result.get("requires_steward", False)),
+            "asset_identity": result.get("asset_identity", {}),
             "registry": "central_file_views",
             "resource_path": str(self.paths.team_resources),
         }
@@ -114,22 +127,45 @@ class TeamBroker:
     def find_resource(self, resource_id: str) -> ResourceManifest | None:
         return self.registry.find_resource(resource_id)
 
-    def visible_resources(self, identity: Identity, workspace=None) -> list[ResourceManifest]:
-        return [
-            resource
-            for resource in self.registry.list_resources(include_revoked=False)
-            if can_discover(identity, resource, workspace) and resource.status != "revoked"
-        ]
+    def get_visible_resource(self, resource_id: str, identity: Identity, workspace=None) -> dict[str, Any]:
+        resource = self.registry.find_resource(resource_id)
+        if resource is None or resource.status == "revoked":
+            return {"status": "not_found", "resource_id": resource_id}
+        if not can_discover(identity, resource, workspace):
+            return {"status": "not_found", "resource_id": resource_id}
+        return {"status": "ok", "resource": to_plain(resource)}
 
-    def catalog_meta(self, identity: Identity, workspace=None) -> dict[str, Any]:
-        visible = self.visible_resources(identity, workspace)
-        return {
-            "status": "ok",
-            "catalog_version": self.registry.catalog_version(visible),
-            "permission_version": self.registry.permission_version(visible),
-            "resource_count": len(visible),
-            "does_not_include_raw_text": True,
-        }
+    def search_resources(
+        self,
+        identity: Identity,
+        workspace=None,
+        query: str = "",
+        scope: str = "all",
+        limit: int = 10,
+        rerank: str = "auto",
+    ) -> dict[str, Any]:
+        result = self.registry.search_resources(identity, workspace, query=query, scope=scope, limit=limit, rerank=rerank)
+        self._audit(
+            "search_resources",
+            identity.user_id,
+            "central_search",
+            "allow",
+            "central_search_completed",
+            {"query": query, "scope": scope, "count": len(result.get("resources", [])), "rerank": result.get("rerank", {})},
+        )
+        return result
+
+    def search_meta(self, identity: Identity, workspace=None) -> dict[str, Any]:
+        result = self.registry.search_meta(identity, workspace)
+        self._audit(
+            "search_meta",
+            identity.user_id,
+            "central_search",
+            "allow",
+            "central_search_meta_returned",
+            {"resource_count": result.get("resource_count", 0)},
+        )
+        return result
 
     def upsert_project(self, project: ProjectRecord, actor: Identity) -> dict[str, Any]:
         existing = self.registry.find_project(project.project_id)

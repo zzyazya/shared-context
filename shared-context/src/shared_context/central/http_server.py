@@ -44,14 +44,25 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             return broker.publish_resource(manifest_from_dict(payload["resource"]), identity_from_dict(payload["actor"]))
         if path == "/resources/revoke":
             return broker.revoke_resource(payload["resource_id"], identity_from_dict(payload["actor"]))
-        if path == "/resources/list":
+        if path == "/resources/search":
             identity = identity_from_dict(payload["identity"])
             workspace = workspace_from_dict(payload["workspace"]) if payload.get("workspace") else None
-            return {"status": "ok", "resources": [to_plain(item) for item in broker.visible_resources(identity, workspace)]}
-        if path == "/catalog/meta":
+            return broker.search_resources(
+                identity,
+                workspace,
+                query=payload.get("query", ""),
+                scope=payload.get("scope", "all"),
+                limit=int(payload.get("limit", 10) or 10),
+                rerank=payload.get("rerank", "auto"),
+            )
+        if path == "/resources/get":
             identity = identity_from_dict(payload["identity"])
             workspace = workspace_from_dict(payload["workspace"]) if payload.get("workspace") else None
-            return broker.catalog_meta(identity, workspace)
+            return broker.get_visible_resource(payload["resource_id"], identity, workspace)
+        if path == "/resources/search-meta":
+            identity = identity_from_dict(payload["identity"])
+            workspace = workspace_from_dict(payload["workspace"]) if payload.get("workspace") else None
+            return broker.search_meta(identity, workspace)
         if path == "/projects/upsert":
             return broker.upsert_project(project_from_dict(payload["project"]), identity_from_dict(payload["actor"]))
         if path == "/projects/list":

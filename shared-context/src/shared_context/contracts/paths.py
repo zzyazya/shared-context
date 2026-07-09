@@ -92,8 +92,20 @@ class ContextPaths:
         return self.root / "cache"
 
     @property
-    def visible_catalog_cache(self) -> Path:
-        return self.cache / "visible-catalog"
+    def central_search_cache(self) -> Path:
+        return self.cache / "central-search"
+
+    @property
+    def central_search_results_cache(self) -> Path:
+        return self.central_search_cache / "results"
+
+    @property
+    def central_search_candidates_cache(self) -> Path:
+        return self.central_search_cache / "candidates"
+
+    @property
+    def local_search_cache(self) -> Path:
+        return self.cache / "local-search"
 
     @property
     def requests_outbox(self) -> Path:
@@ -144,28 +156,48 @@ class ContextPaths:
         return self.team_root / "indexes"
 
     @property
+    def team_search_index(self) -> Path:
+        return self.team_indexes_root / "search"
+
+    @property
+    def team_search_docs(self) -> Path:
+        return self.team_search_index / "docs"
+
+    @property
+    def team_search_by_question_type(self) -> Path:
+        return self.team_search_index / "by_question_type"
+
+    @property
+    def team_search_by_entity(self) -> Path:
+        return self.team_search_index / "by_entity"
+
+    @property
+    def team_search_by_term(self) -> Path:
+        return self.team_search_index / "by_term"
+
+    @property
     def team_index_by_project(self) -> Path:
-        return self.team_indexes_root / "by_project"
+        return self.team_search_index / "by_project"
 
     @property
     def team_index_by_user(self) -> Path:
-        return self.team_indexes_root / "by_user"
+        return self.team_search_index / "by_user"
 
     @property
     def team_index_by_tag(self) -> Path:
-        return self.team_indexes_root / "by_tag"
+        return self.team_search_index / "by_tag"
 
     @property
     def team_index_by_intent(self) -> Path:
-        return self.team_indexes_root / "by_intent"
+        return self.team_search_index / "by_intent"
 
     @property
     def team_index_by_type(self) -> Path:
-        return self.team_indexes_root / "by_type"
+        return self.team_search_index / "by_type"
 
     @property
-    def team_recommendation_index(self) -> Path:
-        return self.team_indexes_root / "recommendation"
+    def team_index_by_asset_key(self) -> Path:
+        return self.team_indexes_root / "by_asset_key"
 
     @property
     def team_audit(self) -> Path:
@@ -186,7 +218,9 @@ class ContextPaths:
             self.cache / "indexes",
             self.cache / "hashes",
             self.cache / "features",
-            self.visible_catalog_cache,
+            self.central_search_results_cache,
+            self.central_search_candidates_cache,
+            self.local_search_cache,
             self.requests_outbox,
             self.team_overview_root,
             self.team_resources,
@@ -198,11 +232,20 @@ class ContextPaths:
             self.team_maintenance_jobs,
             self.team_authorized_summaries,
             self.team_indexes_root,
+            self.team_search_index,
+            self.team_search_docs,
             self.team_index_by_project,
             self.team_index_by_user,
             self.team_index_by_tag,
             self.team_index_by_intent,
             self.team_index_by_type,
-            self.team_recommendation_index,
+            self.team_search_by_question_type,
+            self.team_search_by_entity,
+            self.team_search_by_term,
+            self.team_index_by_asset_key,
+            self.team_index_by_asset_key / "project",
+            self.team_index_by_asset_key / "owner",
+            self.team_index_by_asset_key / "resource",
+            self.team_index_by_asset_key / "conflicts",
         ]:
             path.mkdir(parents=True, exist_ok=True)

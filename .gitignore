@@ -3,6 +3,11 @@
 .env.*
 !.env.example
 
+# Optional team-shared non-secret/default LLM config.
+# Commit shared-context/shared-context.team.env only when your team explicitly
+# agrees the contained endpoint/key is safe to share inside the repository.
+!shared-context/shared-context.team.env
+
 # Python
 __pycache__/
 *.py[cod]
@@ -33,3 +38,8 @@ Thumbs.db
 .local/
 tmp/
 temp/
+
+# Local agent MCP registration / backups (per-machine)
+.mcp.json
+.mcp.json.bak.*
+*.bak.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_*

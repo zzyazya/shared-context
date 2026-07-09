@@ -7,11 +7,13 @@ from ..source_reader import LocalSourceReader
 from .models import ContextEffect, ContextSignal, ExtractionContext, ExtractionPlan
 
 
-class WorkspaceAbilityRegistry:
+class ProjectContextAbilityRegistry:
     def __init__(self):
         self._abilities = {
             "UpsertLocalResourceManifestAbility": UpsertLocalResourceManifestAbility(),
+            "PublishProjectContextManifestAbility": PublishProjectContextManifestAbility(),
             "WriteRouteHintAbility": WriteRouteHintAbility(),
+            "WriteProjectContextReviewHintAbility": WriteProjectContextReviewHintAbility(),
             "WriteWorkspaceMatchHintAbility": WriteWorkspaceMatchHintAbility(),
             "WriteNegativeCacheAbility": WriteNegativeCacheAbility(),
         }
@@ -28,12 +30,14 @@ class UpsertLocalResourceManifestAbility:
         if signal.source_ref is None:
             return []
         path = Path(signal.source_ref.uri)
+        material = next((item for item in context.materials.materials if item.material_id == signal.material_id), None)
         manifest = LocalSourceReader(context.policies).manifest_for_file(
             path,
             Path(context.workspace.root_path),
             context.identity,
             context.workspace,
             space="workspace",
+            local_hints=material.metadata.get("local_extraction_hints") if material else None,
         )
         manifest.source.metadata.update(
             {
@@ -42,6 +46,8 @@ class UpsertLocalResourceManifestAbility:
                 "material_type": signal.evidence.get("material_type", ""),
                 "route_rule": plan.rule_key,
                 "route_hint": signal.metadata.get("route_hint", ""),
+                "project_context_role": signal.evidence.get("project_context_role", ""),
+                "project_binding_evidence": signal.evidence.get("project_binding_evidence", []),
             }
         )
         return [
@@ -65,7 +71,7 @@ class UpsertLocalResourceManifestAbility:
                 signal.signal_key,
                 {
                     "event_type": context.event.action,
-                    "route_scope": "workspace_enabled_route1",
+                    "route_scope": "project_context_assets",
                     "detector_key": signal.detector_key,
                     "route_rule": plan.rule_key,
                     "ability_key": plan.ability_key,
@@ -78,18 +84,53 @@ class UpsertLocalResourceManifestAbility:
         ]
 
 
+class PublishProjectContextManifestAbility:
+    def run(self, plan: ExtractionPlan, signal: ContextSignal, context: ExtractionContext) -> list[ContextEffect]:
+        if signal.source_ref is None:
+            return []
+        path = Path(signal.source_ref.uri)
+        material = next((item for item in context.materials.materials if item.material_id == signal.material_id), None)
+        manifest = LocalSourceReader(context.policies).manifest_for_file(
+            path,
+            Path(context.workspace.root_path),
+            context.identity,
+            context.workspace,
+            space="workspace",
+            local_hints=material.metadata.get("local_extraction_hints") if material else None,
+        )
+        return [
+            ContextEffect(
+                "QueueCentralManifestPublish",
+                plan.plan_key,
+                signal.signal_key,
+                {
+                    "resource_id": manifest.resource_id,
+                    "visibility": plan.payload.get("visibility", "team"),
+                    "route_scope": "project_context_assets",
+                    "project_context_role": signal.evidence.get("project_context_role", ""),
+                    "source_display": signal.evidence.get("source_display", ""),
+                    "content_hash": signal.evidence.get("content_hash", ""),
+                    "reason": "high_confidence_project_context_asset",
+                    "does_not_include_raw_text": True,
+                },
+            ),
+            runtime_effect("UpdateAbilityRuntime", plan, signal, plan.ability_key),
+        ]
+
+
 class WriteRouteHintAbility:
     def run(self, plan: ExtractionPlan, signal: ContextSignal, context: ExtractionContext) -> list[ContextEffect]:
         if signal.source_ref is None:
             return []
         route_hint = str(plan.payload.get("route_hint") or "user_view")
         material = next((item for item in context.materials.materials if item.material_id == signal.material_id), None)
-        summary = text_summary(material.text, limit=240) if material else ""
+        local_hints = material.metadata.get("local_extraction_hints") if material else None
+        summary = local_hints.summary if local_hints else (text_summary(material.text, limit=240) if material else "")
         hint = {
             "hint_id": stable_id("route_hint", f"{context.event.action}:{route_hint}:{signal.signal_key}"),
             "status": "classified",
             "event_type": context.event.action,
-            "route_scope": "workspace_enabled_route1",
+            "route_scope": "project_context_assets",
             "route_hint": route_hint,
             "actor_user_id": context.identity.user_id,
             "workspace_id": context.workspace.workspace_id,
@@ -99,7 +140,12 @@ class WriteRouteHintAbility:
                 "content_hash": signal.evidence.get("content_hash", ""),
             },
             "summary": summary,
-            "tags": [str(signal.evidence.get("material_type", "")), route_hint],
+            "tags": (local_hints.tags if local_hints else [str(signal.evidence.get("material_type", "")), route_hint]),
+            "intents": local_hints.intents if local_hints else [],
+            "examples": local_hints.examples if local_hints else [],
+            "project_context_role": signal.evidence.get("project_context_role", ""),
+            "project_binding_evidence": signal.evidence.get("project_binding_evidence", []),
+            "local_preprocess": local_hints.metadata() if local_hints else {},
             "evidence": to_plain(signal.evidence),
             "steward_hint": "local_route1_route_hint; central_steward_reclassifies_after_publish",
             "does_not_include_raw_text": True,
@@ -111,6 +157,37 @@ class WriteRouteHintAbility:
                 signal.signal_key,
                 {"hint": hint},
             ),
+            runtime_effect("UpdatePolicyRuntime", plan, signal, plan.rule_key),
+            runtime_effect("UpdateAbilityRuntime", plan, signal, plan.ability_key),
+        ]
+
+
+class WriteProjectContextReviewHintAbility:
+    def run(self, plan: ExtractionPlan, signal: ContextSignal, context: ExtractionContext) -> list[ContextEffect]:
+        material = next((item for item in context.materials.materials if item.material_id == signal.material_id), None)
+        local_hints = material.metadata.get("local_extraction_hints") if material else None
+        hint = {
+            "hint_id": stable_id("review_hint", f"{context.event.action}:{signal.signal_key}"),
+            "status": "pending_review",
+            "event_type": context.event.action,
+            "route_scope": "project_context_assets",
+            "actor_user_id": context.identity.user_id,
+            "workspace_id": context.workspace.workspace_id,
+            "source_ref": {
+                "source_type": signal.source_ref.source_type if signal.source_ref else "",
+                "source_display": signal.source_ref.source_display if signal.source_ref else "",
+                "content_hash": signal.evidence.get("content_hash", ""),
+            },
+            "summary": local_hints.summary if local_hints else "",
+            "tags": local_hints.tags if local_hints else [],
+            "intents": local_hints.intents if local_hints else [],
+            "project_context_role": "uncertain_project_context",
+            "evidence": to_plain(signal.evidence),
+            "review_reason": signal.evidence.get("uncertain_reason", "insufficient_project_context_evidence"),
+            "does_not_include_raw_text": True,
+        }
+        return [
+            ContextEffect("AppendReviewHint", plan.plan_key, signal.signal_key, {"hint": hint}),
             runtime_effect("UpdatePolicyRuntime", plan, signal, plan.rule_key),
             runtime_effect("UpdateAbilityRuntime", plan, signal, plan.ability_key),
         ]
@@ -200,7 +277,7 @@ def source_fingerprint_effect(
             "content_hash": signal.evidence.get("content_hash") or signal.evidence.get("readme_hash", ""),
             "access_status": signal.evidence.get("access_status", "readable_now"),
             "last_operation": last_operation or plan.action,
-            "source_boundary": "workspace_enabled_route1",
+            "source_boundary": "project_context_assets",
             **stat_payload,
         },
     )

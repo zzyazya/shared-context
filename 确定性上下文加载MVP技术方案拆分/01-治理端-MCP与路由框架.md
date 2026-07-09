@@ -16,16 +16,19 @@
 | `route_shared_context_command_tool` | 强触发路由入口 | 否 |
 | `ensure_workspace_ready_tool` | 检查身份和工作区是否就绪 | 否 |
 | `setup_workspace_tool` | 注册身份并启用当前工作区 | 否 |
-| `recommend_context_resources_tool` | 根据任务推荐候选资源 | 否 |
-| `list_context_resources_tool` | 列出可见资源 | 否 |
+| `set_personal_permissions_tool` | 在 Agent 聊天中查看、预览或更新本机个人权限开关；不改团队权限、项目负责人或中央 ACL | 否 |
+| `run_context_trigger_tool` | 运行通用触发器，例如显式刷新、服务恢复补偿或外部 idle_tick | 否 |
+| `recommend_context_resources_tool` | 使用端搜索入口；根据自然语言任务调用中央服 `/resources/search` 推荐候选资源，并合并当前工作区本机候选 | 否 |
+| `list_context_resources_tool` | 搜索式浏览入口；复用中央搜索和本地候选合并，不拉全量可见 manifest | 否 |
 | `inspect_context_resource_tool` | 查看单个资源详情、适用场景和限制 | 否 |
 | `check_context_access_tool` | 检查资源是否可读 | 否 |
 | `read_context_resource_tool` | 按 `resource_id` 渐进读取 summary / search / line_range / full_text；当前工作区本机文件返回本地工具指引，同事资源不暴露远端路径 | 按资源位置返回 |
 | `get_context_pack_tool` | 打包远端 / 授权摘要资源；当前工作区本机文件只返回 `local_file_references` | 按资源位置返回 |
 | `request_context_access_tool` | 对不可读资源发起授权请求 | 否 |
-| `submit_context_resource_tool` | 提交或发布资源 manifest；是否进入项目 / 用户 / 能力视图由 Central Steward 直接分流 | 否 |
+| `submit_context_resource_tool` | 提交或发布资源 manifest；中央服先走发布快路径，是否进入项目 / 用户 / 能力视图由 Central Steward 维护队列治理 | 否 |
 | `create_public_project_view_tool` | 负责人显式建立或提升当前 workspace 为 public project view | 否 |
 | `set_project_maintainers_tool` | 设置 public project 负责人列表 | 否 |
+| `run_central_maintenance_tool` | 请求中央服处理 pending LLM 重试、非破坏性 merge proposal、official resource candidate 等维护任务 | 否 |
 | `revoke_context_resource_tool` | owner 撤回已发布资源 | 否 |
 | `doctor_context_tool` | 诊断 Sidecar、Broker、权限、队列、版本 | 否 |
 
@@ -41,14 +44,14 @@
 | `list_owner_directory` | 不泄露同事本机目录结构 |
 | `extract_full_chat_history` | 不默认采集完整聊天 |
 
-### 1.2 `list_context_resources_tool`
+### 1.2 `recommend_context_resources_tool`
 
 输入示例：
 
 ```json
 {
   "workspace_path": "D:/aiapp/demo/weiguang/server",
-  "query": "整理 AIMC 技术方案",
+  "query": "当前有没有做 demo 的工作流",
   "scope": "workspace",
   "limit": 5
 }
@@ -59,19 +62,25 @@
 ```json
 {
   "status": "ok",
-  "resource_source": "manifest_registry",
+  "resource_source": "central_search_index",
+  "search_engine": "central_index",
   "does_not_return_raw_text": true,
+  "query_plan": {
+    "question_types": ["demo_workflow", "capability_search"],
+    "terms": ["demo", "演示", "工作流"],
+    "type_hints": ["workflow"]
+  },
   "resources": [
     {
-      "resource_id": "res_rule_global",
-      "title": "全局规则",
-      "resource_type": "project_rule",
-      "owner_user_id": "team",
-      "space": "workspace",
+      "resource_id": "res_demo_workflow",
+      "title": "Demo 制作工作流",
+      "resource_type": "workflow",
+      "owner_user_id": "gz1270",
+      "space": "team",
       "access_status": "readable_now",
-      "summary": "中文输出、结构化、图表优先。",
-      "recommend_reason": "当前任务是方案文档整理。",
-      "source_display": "AGENTS.md",
+      "summary": "用于准备产品 demo、演示脚本和验收步骤。",
+      "recommend_reason": "命中 demo + workflow，适合当前演示准备。",
+      "source_display": "团队能力：Demo 制作工作流",
       "requires_user_confirmation": false,
       "allowed_next_actions": ["inspect_context_resource", "check_context_access", "get_context_pack"]
     }
@@ -81,11 +90,15 @@
 
 约束：
 
+- 默认请求中央服 `/resources/search`，不拉全量可见 manifest 做主排序。
+- `list_context_resources_tool` 也不能回退旧 `/resources/list`；它只是浏览语义的中央搜索包装。
 - 不返回完整正文。
 - 不返回未授权绝对路径。
 - 不返回超过 limit 的大量候选。
 - 每个候选必须有推荐原因和访问状态。
 - scope 必须显式，跨用户和团队资源必须经过权限过滤。
+
+`list_context_resources_tool` 可复用相同 schema，但定位是浏览和诊断，不应该在用户提出具体任务时替代 recommend。
 
 ### 1.3 `get_context_pack_tool`
 
@@ -192,7 +205,7 @@ public project 是负责人显式确认后的治理状态。
 | 动作 | 触发人 | 行为 |
 |---|---|---|
 | 启用当前工作区 | 任意用户 | 创建本机 workspace、本机 manifest、本机索引和路由输入。 |
-| LLM 判定资源服务某项目 | Central Steward LLM | 如果能拿到 workspace / repo fingerprint，创建或更新 private project view，并把资源写入 `indexes/by_project`。 |
+| LLM 判定资源服务某项目 | Central Steward LLM | 如果能拿到 workspace / repo fingerprint，创建或更新 private project view，并把资源写入 `indexes/search/by_project`。 |
 | 提升当前项目为公共项目 | 项目负责人 | 沿用当前 workspace / private project view，更新 project visibility 为 public，允许维护 official resource index 和公共项目资源视图；独立 route config 待后续补齐。 |
 | 普通用户先启用但公共项目不存在 | 任意用户 | 按普通工作区处理；发布后若 LLM 判定项目相关，可进入 private project view，但不自动变成 public project。 |
 | 后续负责人建立公共项目视图 | 项目负责人 | Team Broker 可基于 repo fingerprint、relative path、hash 和 route hint 生成吸收建议，不直接把历史资源全部公开。 |
@@ -258,11 +271,11 @@ flowchart TD
 
 ### 3.2 路由文档分层
 
-本模块只描述识别与抽取的通用框架，不展开单条 route 的业务细节。每条 route 单独维护一份文档，写清楚触发时机、材料来源、detector、route rule、ability/effect、权限边界、落盘结构和验收点。
+本模块只描述识别与抽取的通用框架，不展开单条 route 的业务细节。每条 route 必须按“治理目标”定义，而不是按触发时机定义；触发事件只是 route 的入口之一。每条 route 单独维护一份文档，写清楚治理对象、触发事件、材料来源、detector、route rule、ability/effect、权限边界、落盘结构和验收点。
 
 | Route | 独立文档 | 状态 |
 |---|---|---|
-| Route 1：首次启用工作区 | `routes/route-1-workspace-enabled.md` | 已实现 |
+| Route 1：项目上下文资产治理 | `routes/route-1-project-context-assets.md` | 已落地；旧 `workspace_enabled` 触发型语义不保留兼容 |
 | 任务判断 route | 待新增 `routes/route-task-judgement.md` | 未设计 |
 | 用户蒸馏 route | 待新增 `routes/route-user-distillation.md` | 未设计 |
 
@@ -270,7 +283,7 @@ flowchart TD
 
 ```text
 先新增 route 文档。
-在文档中声明 event_type、material_type、detector、route rule、ability/effect。
+先声明 route 要治理什么，再声明 event_type、material_type、detector、route rule、ability/effect。
 确认权限和缓存边界后再实现代码。
 不把多个 route 的特殊逻辑写回通用框架。
 ```
@@ -491,8 +504,8 @@ Local Route / Ability
 | 运行位置 | Local Sidecar / Agent 插件进程 / 当前 Agent 可用模型 |
 | 输入 | 当前 `ContextEvent` 的 `MaterialBundle`，且只能包含本机授权材料 |
 | 输出 | `ContextSignal.evidence`、局部摘要、tags、intent、Ability 中间结果 |
-| 典型用途 | workspace 首次启用时给 rule / skill 生成摘要、识别项目约束、归一化资源类型 |
-| 当前实现 | Route 1 先使用确定性规则；`plugin_llm.enabled=false`，后续按 route 文档逐条启用 |
+| 典型用途 | 项目上下文资产治理时给 rule / skill / workflow / tooling 生成摘要、识别项目绑定证据、归一化资源类型 |
+| 当前实现 | 已接入可选插件侧 LLM 预处理：优先复用已有 description，缺失时补 summary / tags / intents / examples / `project_context_role` / evidence；失败降级到确定性摘要。旧触发型实现不保留兼容。 |
 
 客户端 LLM 可以参与：
 
@@ -501,7 +514,7 @@ Local Route / Ability
 从本机授权文本中抽取 tags、intents、examples 和 evidence。
 辅助 Detector 生成 ContextSignal.evidence。
 辅助 Ability 生成 manifest、route hint 或 steward hint 字段。
-判断某个 workspace 资产更像 rule / skill / workflow / agent_asset。
+判断某个候选材料更像 project_rule / project_skill / project_workflow / project_tooling / uncertain_project_context。
 ```
 
 客户端 LLM 不允许：
@@ -529,13 +542,15 @@ Local Route / Ability
 | `post_validate` | 工程复核，失败则丢弃本次 LLM 输出并保留确定性结果。 |
 | `fallback` | LLM 不可用、输出非法或 stale 时，route 继续使用确定性规则或写 pending hint。 |
 
-客户端 LLM 和中央服 LLM 的配置必须分离。客户端 LLM 后续如启用，应使用独立配置：
+客户端 LLM 和中央服 LLM 的配置必须分离，但客户端 LLM 默认复用当前通用环境变量，避免普通用户维护两套 key。可用独立配置覆盖：
 
 ```text
-SHARED_CONTEXT_PLUGIN_LLM_ENABLED
-SHARED_CONTEXT_PLUGIN_LLM_ENDPOINT
-SHARED_CONTEXT_PLUGIN_LLM_MODEL
-SHARED_CONTEXT_PLUGIN_LLM_API_KEY_ENV
+SHARED_CONTEXT_PLUGIN_LLM_ENABLED=auto
+SHARED_CONTEXT_PLUGIN_LLM_ENDPOINT=        # 未设置时读取 CHAT_ENDPOINT
+SHARED_CONTEXT_PLUGIN_LLM_MODEL=           # 未设置时读取 CHAT_MODEL
+SHARED_CONTEXT_PLUGIN_LLM_API_KEY=         # 可选直接覆盖
+SHARED_CONTEXT_PLUGIN_LLM_API_KEY_ENV=CHAT_API_KEY
+SHARED_CONTEXT_PLUGIN_LLM_TIMEOUT_SECONDS=8
 ```
 
 ## 5. 聊天记录策略

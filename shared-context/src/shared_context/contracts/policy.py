@@ -61,18 +61,19 @@ class PolicyGate:
             if not self.policies.personal_asset_discovery_enabled:
                 return denied(action, actor, event.resource_id, "personal_asset_discovery_disabled")
             return allowed(action, actor, event.resource_id, "personal_asset_discovery_allowed")
-        if action in {"workspace_enabled", "index_workspace", "read_pack"} and workspace is None:
+        project_context_index_actions = {"workspace_enabled", "index_workspace", "refresh_project_context_assets"}
+        if action in {*project_context_index_actions, "read_pack"} and workspace is None:
             return denied(action, actor, event.resource_id, "workspace_not_enabled")
-        if action in {"workspace_enabled", "index_workspace", "index_artifact"}:
+        if action in {*project_context_index_actions, "index_artifact"}:
             if identity is None:
                 return denied(action, actor, event.resource_id, "identity_required")
             if action == "index_artifact" and workspace is None:
                 return denied(action, actor, event.resource_id, "workspace_not_enabled")
-        if action in {"workspace_enabled", "index_workspace"} and not self.policies.workspace_index_enabled:
+        if action in project_context_index_actions and not self.policies.workspace_index_enabled:
             return denied(action, actor, event.resource_id, "workspace_index_disabled")
         if action == "index_artifact" and not self.policies.artifact_index_enabled:
             return denied(action, actor, event.resource_id, "artifact_index_disabled")
-        if action in {"workspace_enabled", "index_workspace", "index_artifact"}:
+        if action in {*project_context_index_actions, "index_artifact"}:
             return allowed(action, actor, event.resource_id, "index_allowed")
         if action in {"read_pack", "read_through"}:
             if identity is None:

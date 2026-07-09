@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 from helpers import make_project, resource_ids, start_broker, stop_server, write_git_remote, write_runtime_config
 from shared_context.cli import main as cli_main
 from shared_context.central.broker import TeamBroker
-from shared_context.central.steward_llm import llm_doctor
+from shared_context.central.steward_llm import llm_doctor, load_llm_config
 from shared_context.contracts.models import (
     AccessPolicy,
     ContentIndex,
@@ -18,6 +19,139 @@ from shared_context.contracts.models import (
 )
 from shared_context.plugin.recommendation import RecommendationEngine
 from shared_context.plugin.sidecar import LocalSidecar
+
+
+def test_reenable_after_local_cache_reset_is_central_noop(monkeypatch, tmp_path: Path) -> None:
+    calls = {"count": 0}
+
+    def fake_llm(*_args, **_kwargs):
+        calls["count"] += 1
+        return central_llm_route("projects")()
+
+    monkeypatch.setattr("shared_context.central.registry.central_steward_json", fake_llm)
+    team = tmp_path / "team"
+    home = tmp_path / "owner_home"
+    project = make_project(tmp_path, "owner_project")
+    write_git_remote(project, "git@example.test/team/project.git")
+    broker = configured_broker(tmp_path, home)
+    try:
+        owner = LocalSidecar(home, team)
+        owner.setup_workspace(str(project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
+        first_count = len(json_files(team / "resources"))
+        first_llm_calls = calls["count"]
+
+        shutil.rmtree(home)
+        write_runtime_config(home, f"http://127.0.0.1:{broker.server_port}")
+        owner_after_reset = LocalSidecar(home, team)
+        second = owner_after_reset.setup_workspace(str(project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
+    finally:
+        stop_server(broker)
+
+    assert second["status"] == "ready"
+    assert len(json_files(team / "resources")) == first_count
+    assert calls["count"] == first_llm_calls
+    assert json_files(team / "indexes" / "by_asset_key" / "owner")
+    assert json_files(team / "indexes" / "by_asset_key" / "project")
+
+
+def test_same_user_same_repo_different_checkout_keeps_resource_identity(monkeypatch, tmp_path: Path) -> None:
+    calls = {"count": 0}
+
+    def fake_llm(*_args, **_kwargs):
+        calls["count"] += 1
+        return central_llm_route("projects")()
+
+    monkeypatch.setattr("shared_context.central.registry.central_steward_json", fake_llm)
+    team = tmp_path / "team"
+    first_home = tmp_path / "first_home"
+    second_home = tmp_path / "second_home"
+    first_project = make_project(tmp_path, "first_checkout")
+    second_project = make_project(tmp_path, "second_checkout")
+    write_git_remote(first_project, "git@example.test/team/project.git")
+    write_git_remote(second_project, "git@example.test/team/project.git")
+    broker = configured_broker(tmp_path, first_home, second_home)
+    try:
+        first_owner = LocalSidecar(first_home, team)
+        second_owner = LocalSidecar(second_home, team)
+        first_owner.setup_workspace(str(first_project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
+        first_count = len(json_files(team / "resources"))
+        first_llm_calls = calls["count"]
+
+        second_owner.setup_workspace(str(second_project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
+    finally:
+        stop_server(broker)
+
+    assert len(json_files(team / "resources")) == first_count
+    assert calls["count"] == first_llm_calls
+
+
+def test_same_project_asset_from_another_user_is_mirror_not_duplicate(monkeypatch, tmp_path: Path) -> None:
+    calls = {"count": 0}
+
+    def fake_llm(*_args, **_kwargs):
+        calls["count"] += 1
+        return central_llm_route("projects")()
+
+    monkeypatch.setattr("shared_context.central.registry.central_steward_json", fake_llm)
+    team = tmp_path / "team"
+    owner_home = tmp_path / "owner_home"
+    teammate_home = tmp_path / "teammate_home"
+    owner_project = make_project(tmp_path, "owner_checkout")
+    teammate_project = make_project(tmp_path, "teammate_checkout")
+    write_git_remote(owner_project, "git@example.test/team/project.git")
+    write_git_remote(teammate_project, "git@example.test/team/project.git")
+    broker = configured_broker(tmp_path, owner_home, teammate_home)
+    try:
+        owner = LocalSidecar(owner_home, team)
+        teammate = LocalSidecar(teammate_home, team)
+        owner.setup_workspace(str(owner_project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
+        first_count = len(json_files(team / "resources"))
+        first_llm_calls = calls["count"]
+
+        teammate.setup_workspace(str(teammate_project), user_id="gz1002", team_id="weiguang", confirmed_by_user=True)
+    finally:
+        stop_server(broker)
+
+    manifests = [read_json(path) for path in json_files(team / "resources")]
+    assert len(manifests) == first_count
+    assert calls["count"] == first_llm_calls
+    assert any(item["source"]["metadata"].get("asset_mirrors") for item in manifests)
+
+
+def test_same_project_asset_different_hash_goes_to_engineering_conflict(monkeypatch, tmp_path: Path) -> None:
+    calls = {"count": 0}
+
+    def fake_llm(*_args, **_kwargs):
+        calls["count"] += 1
+        return central_llm_route("projects")()
+
+    monkeypatch.setattr("shared_context.central.registry.central_steward_json", fake_llm)
+    team = tmp_path / "team"
+    owner_home = tmp_path / "owner_home"
+    teammate_home = tmp_path / "teammate_home"
+    owner_project = make_project(tmp_path, "owner_checkout")
+    teammate_project = make_project(tmp_path, "teammate_checkout")
+    write_git_remote(owner_project, "git@example.test/team/project.git")
+    write_git_remote(teammate_project, "git@example.test/team/project.git")
+    (teammate_project / "AGENTS.md").write_text("# Project Rules\n\nUse English replies.\n", encoding="utf-8")
+    broker = configured_broker(tmp_path, owner_home, teammate_home)
+    try:
+        owner = LocalSidecar(owner_home, team)
+        teammate = LocalSidecar(teammate_home, team)
+        owner.setup_workspace(str(owner_project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
+        first_count = len(json_files(team / "resources"))
+        first_llm_calls = calls["count"]
+
+        teammate.setup_workspace(str(teammate_project), user_id="gz1002", team_id="weiguang", confirmed_by_user=True)
+    finally:
+        stop_server(broker)
+
+    manifests = [read_json(path) for path in json_files(team / "resources")]
+    jobs = [read_json(path) for path in json_files(team / "timeline" / "maintenance_jobs")]
+    assert len(manifests) == first_count
+    assert calls["count"] == first_llm_calls
+    assert any(item["source"]["metadata"].get("asset_conflicts") for item in manifests)
+    assert any(item["job_type"] == "central_asset_identity_conflict" for item in jobs)
 
 
 def test_publish_uses_final_central_views_without_auto_project(monkeypatch, tmp_path: Path) -> None:
@@ -41,19 +175,20 @@ def test_publish_uses_final_central_views_without_auto_project(monkeypatch, tmp_
     assert json_files(team / "users")
     assert json_files(team / "capabilities")
     assert json_files(team / "overview")
-    assert json_files(team / "indexes" / "by_user")
-    assert not json_files(team / "indexes" / "by_project")
-    assert json_files(team / "indexes" / "by_tag")
-    assert json_files(team / "indexes" / "by_intent")
-    assert json_files(team / "indexes" / "by_type")
+    assert json_files(team / "indexes" / "search" / "by_user")
+    assert json_files(team / "indexes" / "search" / "by_project")
+    assert json_files(team / "indexes" / "search" / "by_tag")
+    assert json_files(team / "indexes" / "search" / "by_intent")
+    assert json_files(team / "indexes" / "search" / "by_type")
     assert json_files(team / "resources" / "authorized_summaries")
     assert json_files(team / "timeline" / "steward_actions")
 
-    catalog = read_json(team / "indexes" / "recommendation" / "catalog.json")
-    assert published["resource_id"] in json.dumps(catalog, ensure_ascii=False)
-    assert "UNIQUE_FULL_BODY_SHOULD_LOAD_ONLY_IN_PACK" not in json.dumps(catalog, ensure_ascii=False)
-    assert catalog["catalog_version"]
-    assert catalog["permission_version"]
+    search_version = read_json(team / "indexes" / "search" / "version.json")
+    search_docs = search_doc_payloads(team)
+    assert published["resource_id"] in [item["resource_id"] for item in search_docs]
+    assert "UNIQUE_FULL_BODY_SHOULD_LOAD_ONLY_IN_PACK" not in json.dumps(search_docs, ensure_ascii=False)
+    assert search_version["catalog_version"]
+    assert search_version["permission_version"]
 
 
 def test_missing_central_llm_keeps_resource_pending_without_capability_view(monkeypatch, tmp_path: Path) -> None:
@@ -95,6 +230,55 @@ def test_missing_central_llm_keeps_resource_pending_without_capability_view(monk
     assert any(item["action_type"] == "llm_required_but_unavailable" for item in actions)
 
 
+def test_publish_defers_steward_llm_when_sync_publish_disabled(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH", "0")
+    calls = {"count": 0}
+
+    def fail_if_called(*_args, **_kwargs):
+        calls["count"] += 1
+        raise AssertionError("central steward llm should not block publish")
+
+    monkeypatch.setattr("shared_context.central.registry.central_steward_json", fail_if_called)
+    team = tmp_path / "team"
+    broker = TeamBroker(team)
+    actor = Identity(user_id="gz1001", local_device_id="device_gz1001", team_id="weiguang")
+    resource = ResourceManifest(
+        resource_id="res_fast_publish",
+        resource_type="workflow",
+        title="快速发布工作流",
+        owner_user_id=actor.user_id,
+        space="team",
+        visibility="team",
+        source=ResourceSource(
+            source_type="owner_local_file",
+            locator="owner-local-resource-locator",
+            path_display="workflow/fast.md",
+            owner_endpoint_id=actor.local_device_id,
+            last_known_hash="sha256:fast-publish",
+        ),
+        content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
+        content_index=ContentIndex(summary="可快速发布的工作流摘要。", tags=["workflow"], intents=["发布测试"]),
+        status="shared",
+    )
+
+    published = broker.publish_resource(resource, actor)
+
+    manifest = read_json(json_files(team / "resources")[0])
+    actions = [read_json(path) for path in json_files(team / "timeline" / "steward_actions")]
+    jobs = [read_json(path) for path in json_files(team / "timeline" / "maintenance_jobs")]
+    search_doc = search_doc_by_id(team, published["resource_id"])
+    assert calls["count"] == 0
+    assert published["status"] == "ok"
+    assert published["requires_steward"] is True
+    assert manifest["source"]["metadata"]["central_steward_status"] == "pending"
+    assert manifest["source"]["metadata"]["central_view_route"] == "steward_pending"
+    assert search_doc["resource_id"] == published["resource_id"]
+    assert any(item["action_type"] == "llm_deferred_to_maintenance" for item in actions)
+    assert jobs[0]["job_type"] == "central_steward_retry_classification"
+    assert jobs[0]["payload"]["retryable"] is True
+
+
 def test_central_llm_doctor_reports_resolved_url_without_key(monkeypatch) -> None:
     monkeypatch.delenv("CHAT_API_KEY", raising=False)
     monkeypatch.delenv("SHARED_CONTEXT_CENTRAL_LLM_API_KEY", raising=False)
@@ -108,7 +292,59 @@ def test_central_llm_doctor_reports_resolved_url_without_key(monkeypatch) -> Non
     assert result["connection"]["status"] == "skipped"
 
 
-def test_revoke_marks_manifest_and_removes_from_recommendation_index(tmp_path: Path) -> None:
+def test_central_llm_loads_explicit_shared_context_env_file(monkeypatch, tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "CHAT_ENDPOINT=https://central.example.test/api\n"
+        "CHAT_MODEL=central-model\n"
+        "CHAT_API_KEY=central-key\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("CHAT_ENDPOINT", raising=False)
+    monkeypatch.delenv("CHAT_MODEL", raising=False)
+    monkeypatch.delenv("CHAT_API_KEY", raising=False)
+    monkeypatch.delenv("SHARED_CONTEXT_CENTRAL_LLM_ENDPOINT", raising=False)
+    monkeypatch.delenv("SHARED_CONTEXT_CENTRAL_LLM_MODEL", raising=False)
+    monkeypatch.delenv("SHARED_CONTEXT_CENTRAL_LLM_API_KEY", raising=False)
+    monkeypatch.setenv("SHARED_CONTEXT_ENV_FILE", str(env_file))
+
+    config = load_llm_config()
+
+    assert config.endpoint == "https://central.example.test/api"
+    assert config.model == "central-model"
+    assert config.api_key == "central-key"
+
+
+def test_central_llm_loads_team_env_and_private_env_can_override(monkeypatch, tmp_path: Path) -> None:
+    team_env = tmp_path / "shared-context.team.env"
+    private_env = tmp_path / ".env"
+    team_env.write_text(
+        "CHAT_ENDPOINT=https://team-central.example.test/api\n"
+        "CHAT_MODEL=team-central-model\n"
+        "CHAT_API_KEY=team-central-key\n",
+        encoding="utf-8",
+    )
+    private_env.write_text("CHAT_MODEL=private-central-model\n", encoding="utf-8")
+    for key in [
+        "CHAT_ENDPOINT",
+        "CHAT_MODEL",
+        "CHAT_API_KEY",
+        "SHARED_CONTEXT_CENTRAL_LLM_ENDPOINT",
+        "SHARED_CONTEXT_CENTRAL_LLM_MODEL",
+        "SHARED_CONTEXT_CENTRAL_LLM_API_KEY",
+    ]:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("SHARED_CONTEXT_TEAM_ENV_FILE", str(team_env))
+    monkeypatch.setenv("SHARED_CONTEXT_ENV_FILE", str(private_env))
+
+    config = load_llm_config()
+
+    assert config.endpoint == "https://team-central.example.test/api"
+    assert config.model == "private-central-model"
+    assert config.api_key == "team-central-key"
+
+
+def test_revoke_marks_manifest_and_removes_from_search_index(tmp_path: Path) -> None:
     team = tmp_path / "team"
     owner_home = tmp_path / "owner_home"
     broker = configured_broker(tmp_path, owner_home)
@@ -124,13 +360,12 @@ def test_revoke_marks_manifest_and_removes_from_recommendation_index(tmp_path: P
         stop_server(broker)
 
     manifest_text = "\n".join(path.read_text(encoding="utf-8") for path in json_files(team / "resources"))
-    catalog = read_json(team / "indexes" / "recommendation" / "catalog.json")
     assert revoked["status"] == "ok"
     assert '"status": "revoked"' in manifest_text
-    assert published["resource_id"] not in json.dumps(catalog, ensure_ascii=False)
+    assert published["resource_id"] not in [item["resource_id"] for item in search_doc_payloads(team)]
 
 
-def test_visible_catalog_cache_accelerates_recommendation_without_raw_text(tmp_path: Path) -> None:
+def test_central_search_cache_accelerates_recommendation_without_raw_text(tmp_path: Path) -> None:
     team = tmp_path / "team"
     owner_home = tmp_path / "owner_home"
     requester_home = tmp_path / "requester_home"
@@ -146,20 +381,21 @@ def test_visible_catalog_cache_accelerates_recommendation_without_raw_text(tmp_p
         published = owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
 
         first = requester.recommend_context_resources(query="Chinese", workspace_path=str(requester_project))
-        requester.team = OfflineTeam()
         second = requester.recommend_context_resources(query="Chinese", workspace_path=str(requester_project))
-        cache_text = "\n".join(path.read_text(encoding="utf-8") for path in (requester_home / "cache" / "visible-catalog").glob("*.json"))
+        cache_text = "\n".join(path.read_text(encoding="utf-8") for path in (requester_home / "cache" / "central-search").glob("**/*.json"))
     finally:
         stop_server(broker)
 
     assert published["resource_id"] in resource_ids(first)
     assert published["resource_id"] in resource_ids(second)
-    assert second["visible_catalog_cache"]["status"] in {"hit", "stale_hit"}
+    assert first["central_search_cache"]["status"] == "refreshed"
+    assert second["central_search_cache"]["status"] == "hit"
+    assert second["central_search_cache"]["served_stale_cache"] is False
     assert "UNIQUE_FULL_BODY_SHOULD_LOAD_ONLY_IN_PACK" not in cache_text
     assert "does_not_cache_raw_text" in cache_text
 
 
-def test_visible_catalog_cache_supports_summary_disclosure_when_broker_unavailable(tmp_path: Path) -> None:
+def test_resources_get_supports_summary_disclosure_after_central_search(tmp_path: Path) -> None:
     team = tmp_path / "team"
     owner_home = tmp_path / "owner_home"
     requester_home = tmp_path / "requester_home"
@@ -173,14 +409,13 @@ def test_visible_catalog_cache_supports_summary_disclosure_when_broker_unavailab
         requester.setup_workspace(str(requester_project), user_id="gz1002", team_id="weiguang", confirmed_by_user=True)
         owner_id = resource_ids(owner.recommend_context_resources(query="Chinese", workspace_path=str(owner_project)))[0]
         published = owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
-        requester.recommend_context_resources(query="Chinese", workspace_path=str(requester_project))
-
-        requester.team = OfflineTeam()
+        found = requester.recommend_context_resources(query="Chinese", workspace_path=str(requester_project))
         inspected = requester.inspect_context_resource(published["resource_id"], workspace_path=str(requester_project))
         summary = requester.read_context_resource(published["resource_id"], operation="summary", workspace_path=str(requester_project))
     finally:
         stop_server(broker)
 
+    assert published["resource_id"] in resource_ids(found)
     assert inspected["status"] == "ok"
     assert inspected["usage_guidance"]["read_path"] == "shared_context_read"
     assert summary["status"] == "readable_now"
@@ -190,7 +425,7 @@ def test_visible_catalog_cache_supports_summary_disclosure_when_broker_unavailab
     assert summary["source_fingerprint_cache"]["status"] == "updated"
 
 
-def test_visible_catalog_cache_does_not_serve_stale_when_broker_confirms_empty_visibility(tmp_path: Path) -> None:
+def test_central_search_cache_does_not_serve_stale_when_broker_is_unavailable(tmp_path: Path) -> None:
     team = tmp_path / "team"
     owner_home = tmp_path / "owner_home"
     requester_home = tmp_path / "requester_home"
@@ -206,15 +441,15 @@ def test_visible_catalog_cache_does_not_serve_stale_when_broker_confirms_empty_v
         published = owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
         first = requester.recommend_context_resources(query="Chinese", workspace_path=str(requester_project))
 
-        owner.revoke_context_resource(published["resource_id"])
+        requester.team = OfflineTeam()
         second = requester.recommend_context_resources(query="Chinese", workspace_path=str(requester_project))
     finally:
         stop_server(broker)
 
     assert published["resource_id"] in resource_ids(first)
     assert published["resource_id"] not in resource_ids(second)
-    assert second["visible_catalog_cache"]["status"] == "miss"
-    assert second["visible_catalog_cache"]["reason"] == "no_visible_team_resources"
+    assert second["central_search_cache"]["served_stale_cache"] is False
+    assert second["central_search"]["status"] == "broker_unavailable"
 
 
 def test_public_project_resource_uses_current_checkout_reference(monkeypatch, tmp_path: Path) -> None:
@@ -287,8 +522,16 @@ def test_project_route_without_public_project_creates_private_project_view(monke
     finally:
         stop_server(broker)
 
-    project_payload = read_json(json_files(team / "projects")[0])
-    manifest = read_json(json_files(team / "resources")[0])
+    manifest = next(
+        read_json(path)
+        for path in json_files(team / "resources")
+        if read_json(path).get("resource_id") == published["resource_id"]
+    )
+    project_payload = next(
+        read_json(path)
+        for path in json_files(team / "projects")
+        if read_json(path).get("project_id") == manifest["workspace_id"]
+    )
 
     assert published["status"] == "ok"
     assert project_payload["visibility"] == "private"
@@ -297,7 +540,7 @@ def test_project_route_without_public_project_creates_private_project_view(monke
     assert manifest["source"]["metadata"]["matched_project_id"] == project_payload["project_id"]
     assert manifest["source"]["metadata"]["matched_project_visibility"] == "private"
     assert "matched_public_project_id" not in manifest["source"]["metadata"]
-    assert json_files(team / "indexes" / "by_project")
+    assert json_files(team / "indexes" / "search" / "by_project")
     assert not packed["local_file_references"]
     assert any(item["resource_id"] == published["resource_id"] for item in packed["skipped_resources"])
     assert "public_project_checkout" not in json.dumps(packed, ensure_ascii=False)
@@ -347,7 +590,7 @@ def test_public_project_view_steward_actions_and_maintenance_jobs_are_file_backe
     assert forbidden_official["status"] == "forbidden"
     assert job_result["status"] == "ok"
     assert json_files(team / "projects")
-    assert json_files(team / "indexes" / "by_project")
+    assert json_files(team / "indexes" / "search" / "by_project")
     assert json_files(team / "timeline" / "steward_actions")
     assert json_files(team / "timeline" / "maintenance_jobs")
     assert json_files(team / "overview")
@@ -511,10 +754,10 @@ def test_central_view_route_controls_capability_view(monkeypatch, tmp_path: Path
     published = broker.publish_resource(resource, actor)
 
     manifest = read_json(json_files(team / "resources")[0])
-    catalog = read_json(team / "indexes" / "recommendation" / "catalog.json")
+    search_doc = search_doc_by_id(team, published["resource_id"])
     assert published["status"] == "ok"
     assert manifest["source"]["metadata"]["central_view_route"] == "users"
-    assert catalog["resources"][0]["central_view_route"] == "users"
+    assert search_doc["view_route"] == "users"
     assert not json_files(team / "capabilities")
 
 
@@ -571,7 +814,7 @@ def test_central_steward_applies_rich_contract_metadata(monkeypatch, tmp_path: P
     published = broker.publish_resource(resource, actor)
 
     manifest = read_json(json_files(team / "resources")[0])
-    catalog = read_json(team / "indexes" / "recommendation" / "catalog.json")
+    search_doc = search_doc_by_id(team, published["resource_id"])
     actions = [read_json(path) for path in json_files(team / "timeline" / "steward_actions")]
     jobs = [read_json(path) for path in json_files(team / "timeline" / "maintenance_jobs")]
 
@@ -580,9 +823,9 @@ def test_central_steward_applies_rich_contract_metadata(monkeypatch, tmp_path: P
     assert manifest["source"]["metadata"]["central_recommend_reason"] == "当前任务涉及方案收敛或任务拆解时优先推荐。"
     assert manifest["source"]["metadata"]["central_applicability"] == ["产品方案整理", "技术方案收敛"]
     assert manifest["source"]["metadata"]["central_risk_flags"] == ["scope_requires_confirmation"]
-    assert catalog["resources"][0]["central_recommend_reason"] == "当前任务涉及方案收敛或任务拆解时优先推荐。"
-    assert catalog["resources"][0]["central_applicability"] == ["产品方案整理", "技术方案收敛"]
-    assert catalog["resources"][0]["examples"] == ["把一个粗略想法整理成正式技术方案", "把产品方案拆成实现任务书"]
+    assert search_doc["central_recommend_reason"] == "当前任务涉及方案收敛或任务拆解时优先推荐。"
+    assert search_doc["applicability"] == ["产品方案整理", "技术方案收敛"]
+    assert search_doc["examples"] == ["把一个粗略想法整理成正式技术方案", "把产品方案拆成实现任务书"]
     assert any(item["action_type"] == "risk_hint" for item in actions)
     assert any(item["action_type"] == "maintenance_action" for item in actions)
     assert {item["job_type"] for item in jobs} >= {
@@ -915,6 +1158,19 @@ def read_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def search_doc_payloads(team: Path) -> list[dict]:
+    docs: list[dict] = []
+    for path in sorted((team / "indexes" / "search" / "docs").glob("*.jsonl")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                docs.append(json.loads(line))
+    return docs
+
+
+def search_doc_by_id(team: Path, resource_id: str) -> dict:
+    return next(item for item in search_doc_payloads(team) if item["resource_id"] == resource_id)
+
+
 def central_llm_route(view_route: str):
     def _route(*_args, **_kwargs):
         return {
@@ -932,11 +1188,14 @@ def central_llm_route(view_route: str):
 
 
 class OfflineTeam:
-    def catalog_meta(self, *_args, **_kwargs) -> dict:
+    def search_meta(self, *_args, **_kwargs) -> dict:
         return {"status": "broker_unavailable"}
 
-    def visible_resources(self, *_args, **_kwargs) -> list:
-        return []
+    def search_resources(self, *_args, **_kwargs) -> dict:
+        return {"status": "broker_unavailable", "resources": []}
+
+    def get_resource(self, *_args, **_kwargs):
+        return None
 
 
 def configured_broker(tmp_path: Path, *homes: Path):

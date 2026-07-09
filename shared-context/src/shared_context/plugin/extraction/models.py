@@ -82,7 +82,9 @@ class ContextEffect:
 @dataclass
 class AppliedEffects:
     resource_ids: list[str] = field(default_factory=list)
+    central_publish_resource_ids: list[str] = field(default_factory=list)
     route_hint_count: int = 0
+    review_hint_count: int = 0
     negative_cache_count: int = 0
     runtime_updates: int = 0
     summary_cache_count: int = 0

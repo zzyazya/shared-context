@@ -33,7 +33,7 @@
 | Team Broker | 选择内网 HTTP 服务形态；第一版存储仍使用本地 JSON 文件 Registry，不先引入中心数据库。 |
 | Identity | 选择手填 user_id，但通过 Agent 交互和 Windows prompt 降低心智负担；格式固定为 `gz` + 4 位数字，例如 `gz1270`。 |
 | Read-through | 采用 owner-side read-through + authorized summary snapshot fallback。 |
-| 安装分发 | 团队 git / svn 拉取工程后，运行 Windows 一键脚本完成安装、默认配置写入、MCP 注册，并后台启动中央 Broker 和本机 owner Sidecar；`ctx mcp install` 只负责写配置和注册 MCP。 |
+| 安装分发 | 团队 git / svn 拉取工程后，运行 Windows 一键脚本完成安装、默认配置写入、MCP 注册，并后台启动本机 owner Sidecar；只有 central URL 指向本机时才启动中央 Broker。`ctx mcp install` 只负责写配置和注册 MCP。 |
 | 云文档 | 个人产出路由方案未明确，本轮不实现云文档 resolver。 |
 | LLM | 拆成插件侧 LLM（客户端抽取 / 能力执行辅助）和 Central Steward LLM（中央服智能仓库管理员）。二者不是同一个 LLM，也不能混用权限边界。 |
 | 进度 / 统计 | 方案未明确，本轮不实现 `progress_aggregate` 或相关 MCP / CLI 能力。 |
@@ -98,7 +98,7 @@ Agent Adapter / MCP 入口
 | 任务 | 推荐加载 |
 |---|---|
 | 新增 / 调整 MCP 工具 | `01-治理端-MCP与路由框架.md`、必要时 `04-权限与统一入口出口.md` |
-| 调整 workspace setup / route 1 / extraction pipeline | `01-治理端-MCP与路由框架.md`、`05-缓存与本地状态.md` |
+| 调整 workspace setup / Route 1 项目上下文资产治理 / extraction pipeline | `01-治理端-MCP与路由框架.md`、`05-缓存与本地状态.md`、`routes/route-1-project-context-assets.md` |
 | 调整客户端 LLM / 本机抽取辅助 | `01-治理端-MCP与路由框架.md`、必要时对应 route 文档 |
 | 调整 Team Broker / Registry / central views | `02-中央服-目录资源与LLM治理.md` |
 | 调整 Central Steward LLM prompt / schema / action | `02-中央服-目录资源与LLM治理.md`、必要时 `04-权限与统一入口出口.md` |
@@ -154,7 +154,7 @@ flowchart TD
 | 云文档 resolver | 个人产出路由方案未明确，本轮不实现。 |
 | 功能进度 / 统计 | 数据来源、展示对象和权限边界未明确，本轮不实现。 |
 | 设置页 UI | 当前保持 CLI + MCP，不做设置页。 |
-| 插件侧 LLM | route 1 当前使用确定性规则，不调用插件侧 LLM。 |
+| 插件侧 LLM | 可选启用；默认复用 `CHAT_*` 当前环境变量，也可用 `SHARED_CONTEXT_PLUGIN_LLM_*` 覆盖。只处理本机授权材料，提前生成 summary / tags / intents / examples / `project_context_role` / evidence，失败时降级到确定性摘要。 |
 | 使用端 LLM 在线重排 / embedding 召回 | 当前推荐为 deterministic manifest scoring；后续按试用效果接入。 |
 | Sidecar / Broker 服务生命周期 | 已支持脚本级后台启动、状态查询、停止和全量重测清理；Windows Service / 托盘属于后续生产化形态。 |
 
@@ -174,7 +174,7 @@ flowchart TD
 4. 同事本机资源只能通过 owner-side read-through 授权读取。
 5. Context Pack 返回 loaded、skipped、local_file_references、权限原因和 must_not_claim。
 6. 所有关键入口和出口都有 PolicyGate 与审计日志。
-7. route 1 已按正式 `ContextEvent -> SourceCollector -> MaterialBundle -> Detector -> RouteRule -> Ability -> EffectApplier` 框架实现。
+7. Route 1 已按项目上下文资产治理落地；代码验收以 `routes/route-1-project-context-assets.md` 为准，旧 `workspace_enabled` 触发型实现不作为兼容对象。
 8. 云文档、统计、设置页 UI 等冻结项不混入当前实现。
 
 ## 8. 参考资料
@@ -192,4 +192,4 @@ flowchart TD
 - `任务卡.md`
 - `shared-context/README.md`
 - `shared-context/docs/implementation_review.md`
-- `routes/route-1-workspace-enabled.md`
+- `routes/route-1-project-context-assets.md`

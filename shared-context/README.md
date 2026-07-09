@@ -22,8 +22,8 @@
 | Read-through | owner-side read-through + 授权摘要快照 fallback | Broker 只通过 HTTP Owner Endpoint 读取；owner 不在线或不可达时走授权摘要快照 |
 | 安装分发 | 团队 git / svn 拉取后，一键安装、写入中央服默认配置、注册 Cursor / Codex / Claude Code MCP | 已支持 `install_or_update.ps1 -Target all` 和 `ctx mcp install --target all` |
 | 云文档 | 方案未定，本轮不实现 | 仅保留文档冻结说明，无代码入口 |
-| LLM | 拆成插件侧 LLM 和中央服 LLM：插件侧服务本机抽取，中央服 Central Steward LLM 服务团队仓库治理 | 第一阶段 `workspace_enabled` 路由 1 先不调用插件侧 LLM；中央服 Central Steward LLM 是必需能力，缺失时资源治理挂起等待重试 |
-| 识别与抽取路由 | 必须使用 `ContextEvent -> SourceCollector -> MaterialBundle -> SignalDetector -> RouteRule -> Ability -> EffectApplier` 分层框架 | 已在 `plugin/extraction` 恢复首次启用 workspace 的路由 1 |
+| LLM | 拆成插件侧 LLM 和中央服 LLM：插件侧服务本机抽取，中央服 Central Steward LLM 服务团队仓库治理 | 插件侧 LLM 可选启用并默认复用 `CHAT_*` 环境变量，负责本机 summary / tags / intents / `project_context_role` / evidence 预处理；中央服 Central Steward LLM 是必需能力，专注中央服视图治理 |
+| 识别与抽取路由 | 必须使用 `ContextEvent -> SourceCollector -> MaterialBundle -> SignalDetector -> RouteRule -> Ability -> EffectApplier` 分层框架 | Route 1 已按 `routes/route-1-project-context-assets.md` 落地，不再按触发时机定义；旧 `workspace_enabled` 触发型语义不保留兼容 |
 | 项目视图 / 公共项目 | `projects/` 表示项目维度视图，public / private 是项目治理状态；公共项目不是文件缓存 | 已实现项目维度落盘；Central Steward LLM 可把项目相关资源归入 private project，负责人通过 Agent / MCP / CLI 显式提升为 public project |
 | 进度 / 统计 | 方案未定，本轮不实现 | 已移除相关功能入口 |
 | 表现层 | 先保持 CLI + MCP，不做设置页 UI | 当前仅提供命令和 MCP |
@@ -60,7 +60,7 @@ python -m pip install -e .
 .\scripts\windows\install_or_update.ps1 -Target all -WorkspacePath .
 ```
 
-这一步会把仓库里的 `shared-context.config.json` 写入本机 `~/.shared-context/config.json`，并默认通过后台服务管理启动中央 Broker 和本机 owner Sidecar，用于当前 HTTP read-through 试用链路。
+这一步会把仓库里的 `shared-context.config.json` 写入本机 `~/.shared-context/config.json`，并默认启动本机 owner Sidecar。只有当配置里的 central URL 指向本机时，脚本才会同时启动中央 Broker；普通成员机器不会各自启动一套中央服。
 
 或直接使用 CLI：
 
@@ -73,10 +73,23 @@ ctx mcp install --target all --workspace-path .
 首次启用当前工作区的推荐路径是在 Agent 中输入：
 
 ```text
+@shared-context 启用当前项目
 @shared-context 帮我加载当前项目规则
 ```
 
 如果尚未初始化，MCP 会返回 `agent_setup_flow`，Agent 会在聊天里询问 user_id；拿到 `gz####` 后，Agent 调用 `setup_workspace_tool` 完成启用。
+
+注意：在 shared-context 语境里，“启用当前项目”表示把当前 Agent 打开的目录接入 shared-context 工作区，做身份 / workspace / 本机索引初始化；不是启动服务器项目、不是运行 npm / Java / Python 服务，也不是打开数据库。
+
+个人权限优先在 Agent 里用自然语言设置，例如：
+
+```text
+@shared-context 关闭团队分享，只保留本机推荐
+@shared-context 恢复默认权限
+@shared-context 允许团队共享
+```
+
+Agent 会先调用路由器识别个人权限意图，再预览 `changed_fields` 并请求用户确认，确认后才调用 `set_personal_permissions_tool` 写入本机 `LocalPolicies`。这个入口只控制本机是否参与路由、索引、发布、团队 Broker、owner read-through、个人资产发现等能力，不授予团队角色、不设置项目负责人，也不修改中央服资源 ACL。
 
 CLI fallback：
 
@@ -94,7 +107,9 @@ ctx doctor --workspace-path .
 本机产品冒烟测试建议先测这一条链路：
 
 ```powershell
-ctx service start all --host 127.0.0.1 --broker-port 8766 --sidecar-port 8765
+ctx service start broker --host 0.0.0.0 --broker-port 8766 --token <central-token>
+ctx service start sidecar --host 0.0.0.0 --sidecar-port 8765
+# Sidecar 优先使用 8765；若被占用会自动改用 18765-18865 中的空闲端口，并写回本机 config.json
 ctx service status all
 ctx mcp install --target all --workspace-path .
 ```
@@ -103,7 +118,7 @@ ctx mcp install --target all --workspace-path .
 
 ```powershell
 ctx service stop all
-ctx dev reset --yes --all --remove-mcp --workspace-path .
+ctx dev reset --yes --all --allow-central-reset --remove-mcp --workspace-path .
 ```
 
 启动 MCP：
@@ -115,11 +130,26 @@ shared-context-mcp
 启动内网 HTTP Sidecar / Broker：
 
 ```powershell
-shared-context-sidecar --host 127.0.0.1 --port 8765 --token <token>
-shared-context-broker --host 0.0.0.0 --port 8766 --token <token>
+shared-context-sidecar --host 0.0.0.0 --port 8765 --token <owner-token>
+shared-context-broker --host 0.0.0.0 --port 8766 --token <central-token>
 ```
 
 `ctx serve sidecar/broker` 或上面的脚本入口适合前台开发调试；`ctx service start/stop/status` 适合产品测试和后台运行。
+
+中央服文件默认不在仓库里，而在本机 shared-context 状态目录：
+
+```text
+~/.shared-context/team-broker/
+  overview/
+  resources/
+  projects/
+  users/
+  capabilities/
+  timeline/
+  indexes/
+```
+
+Windows 一键 `start_services.bat` / `stop_services.bat` 是自动模式：central URL 指向本机时会操作 Broker + Sidecar；central URL 指向其他机器时只操作本机 Sidecar。`reset_local_state.bat` 只停止本机 Sidecar 并清理本机状态；`reset_all.bat` 也会先判断 central URL，普通成员机器会降级为本机重置 + MCP 清理，不会停止或清理远端中央服。Broker 会按团队配置读取 central token 并绑定到 `0.0.0.0`，Sidecar 也默认绑定到 `0.0.0.0`，便于中央服按授权回连 owner Sidecar。
 
 未写入中央服配置时，Local Sidecar 仍可做本机 workspace 启用、索引和推荐；当前工作区本机文件只返回 `local_file_references`，由 Agent 原生文件工具读取。发布、公共项目、跨用户 read-through 等团队能力会返回 `central_not_configured`，不会再在插件进程内实例化中央服实现。
 
@@ -130,28 +160,28 @@ shared-context-broker --host 0.0.0.0 --port 8766 --token <token>
 | `ctx ready` | 检查 identity / workspace 是否就绪 |
 | `ctx setup` | 注册身份并启用当前 Agent 打开的目录 |
 | `ctx setup --prompt-user-id` | CLI fallback：通过 Windows prompt 或命令行填写 user_id |
-| `ctx index` | 通过 `workspace_enabled` 路由 1 刷新当前工作区 rules / skills / agents / workflows manifest |
+| `ctx index` | 刷新 Route 1 项目上下文资产治理：项目 rules / skills / workflows / agent assets / project tooling 候选 |
 | `ctx artifact <path>` | 登记 artifact manifest，不缓存全文 |
 | `ctx recommend` | 从 manifest 推荐资源列表 |
 | `ctx read-resource <resource_id> --operation search --query <text>` | 在同事 / 团队可见资源内按 `resource_id` 搜索；当前工作区本机文件返回原生文件工具指引 |
 | `ctx read-resource <resource_id> --operation line_range --start-line 1 --line-count 80` | 在同事 / 团队可见资源内读取指定行范围；当前工作区本机文件返回原生文件工具指引 |
 | `ctx pack <resource_id>` | 生成 Context Pack；当前工作区本机文件进入 `local_file_references`，不由 shared-context 读取正文 |
 | `ctx pack <resource_id> --max-tokens 6000` | 按 token 预算生成 Context Pack，超出时裁剪并说明原因 |
-| `ctx publish <resource_id>` | 发布到 Team Broker，默认 owner_read_through；Central Steward 会直接分流 |
+| `ctx publish <resource_id>` | 发布到 Team Broker，默认 owner_read_through；中央服快速写 manifest / search index，并把 Central Steward 治理放入维护队列 |
 | `ctx project promote --confirmed-by-user` | 负责人显式把当前 workspace 建立为公共项目视图 |
 | `ctx project maintainers --project-id <id> --set gz1270` | 设置公共项目负责人 |
 | `ctx revoke <resource_id>` | owner 撤回资源 |
 | `ctx serve sidecar/broker` | 前台启动本机或内网 HTTP 服务，适合开发调试 |
-| `ctx service start all` | 后台启动中央 Broker 和本机 Sidecar，并记录 PID / 日志 |
-| `ctx service stop all` | 停止后台中央 Broker 和本机 Sidecar |
+| `ctx service start all` | 手动强制后台启动中央 Broker 和本机 Sidecar，并记录 PID / 日志 |
+| `ctx service stop all` | 手动强制停止后台中央 Broker 和本机 Sidecar；普通同事建议使用自动判断的 `stop_services.bat` |
 | `ctx service status all` | 查看后台服务 PID、状态和记录文件 |
 | `ctx mcp install --target all` | 注册 Cursor / Codex / Claude Code MCP |
 | `ctx mcp uninstall` | 移除 shared-context 自己写入的 MCP 注册，保留其它 MCP 服务 |
 | `ctx config show` | 查看本机 shared-context 运行配置，敏感字段会脱敏 |
 | `ctx config init --overwrite` | 从团队默认配置重写本机运行配置 |
 | `ctx doctor` | 诊断 Sidecar、Broker、Registry、审计和缓存边界 |
-| `ctx dev reset --yes` | 清理本机 shared-context 状态，不修改业务工作区 |
-| `ctx dev reset --yes --all --remove-mcp` | 本机全量重测清理：停止服务，删除本地状态、中央服文件状态和 shared-context MCP 注册 |
+| `ctx dev reset --yes` | 停止本机 Sidecar，清理本机 shared-context 状态，不修改业务工作区 |
+| `ctx dev reset --yes --all --allow-central-reset --remove-mcp` | 中央服机器全量重测清理：停止服务，删除本地状态、中央服文件状态和 shared-context MCP 注册；普通同事建议使用自动判断的 `reset_all.bat` |
 
 ## 6. 身份规则
 
@@ -173,10 +203,19 @@ shared-context 的 LLM 分两层：
 
 | LLM 类型 | 位置 | 用途 | 当前状态 |
 |---|---|---|---|
-| 插件侧 LLM | Local Sidecar / Agent 插件侧 | 本机抽取、摘要、标签、证据整理、资源类型识别 | 第一阶段 route 1 暂不调用 LLM；后续启用时必须只处理本机授权材料。 |
-| 中央服 LLM | Team Broker / Central Server | Central Steward 仓库治理、分类分流、去重、维护、治理置信度、风险降权、读取风险策略、维护任务队列 | 必需能力；当前已接入 OpenAI API 兼容调用，工程层负责 schema 校验、权限边界、落盘、推荐降权、读取风险阻断和审计。 |
+| 插件侧 LLM | Local Sidecar / Agent 插件侧 | 本机抽取、摘要、标签、证据整理、资源类型识别 | 可选启用；优先复用已有 description，缺失时生成轻量预处理字段，失败降级到确定性摘要。 |
+| 中央服 LLM | Team Broker / Central Server | Central Steward 仓库治理、分类分流、去重、维护、治理置信度、风险降权、读取风险策略、维护任务队列 | 必需能力；默认不阻塞发布 / 启用项目，资源先入 manifest 和搜索索引，再由维护队列异步治理；工程层负责 schema 校验、权限边界、落盘、推荐降权、读取风险阻断和审计。 |
 
-插件侧 LLM 和中央服 LLM 不是同一个 LLM。插件侧 LLM 只能处理本机授权材料；中央服 LLM 只能处理中央服已登记的 manifest / view slice / 授权摘要。
+插件侧 LLM 和中央服 LLM 不是同一个治理角色。插件侧 LLM 只能处理本机授权材料，目标是把本机文件先整理成更好的 manifest；中央服 LLM 只能处理中央服已登记的 manifest / view slice / 授权摘要，目标是做团队目录治理。
+
+本机预处理策略：
+
+| 情况 | 行为 |
+|---|---|
+| skill / rule / workflow 已声明 `description` | 直接复用 description，不调用插件侧 LLM。 |
+| 无 description 且插件侧 LLM 可用 | 生成 summary、tags、intents、examples、`project_context_role` 和项目绑定证据。 |
+| 插件侧 LLM 不可用、失败或返回非法 | 降级为确定性摘要和路径 / 类型规则，索引不阻塞。 |
+| 上传到中央服 | 只上传 manifest / summary / tags / hash / relative_path / owner_endpoint_id 等安全字段，不上传正文。 |
 
 中央服 LLM 配置使用 OpenAI API 兼容变量。默认读取项目通用 `CHAT_API_KEY`，也可以用中央服专用变量覆盖：
 
@@ -185,6 +224,7 @@ shared-context 的 LLM 分两层：
 | Endpoint | `SHARED_CONTEXT_CENTRAL_LLM_ENDPOINT`；未设置时读取 `CHAT_ENDPOINT`；默认 `https://aicode-api.gz4399.com/api` |
 | Model | `SHARED_CONTEXT_CENTRAL_LLM_MODEL`；未设置时读取 `CHAT_MODEL`；默认 `gpt-5.5` |
 | API Key | 优先读取 `SHARED_CONTEXT_CENTRAL_LLM_API_KEY`，否则读取 `SHARED_CONTEXT_CENTRAL_LLM_API_KEY_ENV` 指向的变量；默认变量名为 `CHAT_API_KEY` |
+| 同步发布治理 | `SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH=1` 仅用于诊断 / 同步分类测试；产品默认是 `0`，发布不等待中央 LLM |
 
 插件侧 LLM 和中央服 LLM 使用不同前缀：
 
@@ -193,7 +233,16 @@ shared-context 的 LLM 分两层：
 | 插件侧 LLM | `SHARED_CONTEXT_PLUGIN_LLM_*` |
 | 中央服 LLM | `SHARED_CONTEXT_CENTRAL_LLM_*` |
 
-工程不会把 API Key 写入源码或文档。Central Steward LLM 输出结构化 action，经工程层校验后更新 Manifest / View / Index，并在 `timeline/steward_actions` 记录原因；`risk_flags` 会进入推荐降权、确认提示和高风险读取 / snapshot 阻断，`duplicate_hint` / `maintenance_actions` / pending 重试会进入 `timeline/maintenance_jobs`，可通过 `ctx maintenance run` 或 MCP 的 `run_central_maintenance_tool` 非破坏性处理。任何 LLM 都不能绕过 RouteRule / Ability / EffectApplier 直接写权威状态。缺少 key、调用失败或返回非法 schema 时，资源只保留在 `resources` 和基础 owner/user 索引中，`central_steward_status=pending`，不会用写死逻辑伪造分类结果。
+插件侧 LLM 默认读取当前通用环境变量，不需要普通用户再填第二套 key：
+
+| 配置 | 环境变量 |
+|---|---|
+| Enabled | `SHARED_CONTEXT_PLUGIN_LLM_ENABLED`，默认 `auto`：有 key 时尝试，失败安全降级。 |
+| Endpoint | `SHARED_CONTEXT_PLUGIN_LLM_ENDPOINT`；未设置时读取 `CHAT_ENDPOINT`。 |
+| Model | `SHARED_CONTEXT_PLUGIN_LLM_MODEL`；未设置时读取 `CHAT_MODEL`。 |
+| API Key | 优先读取 `SHARED_CONTEXT_PLUGIN_LLM_API_KEY`，否则读取 `SHARED_CONTEXT_PLUGIN_LLM_API_KEY_ENV` 指向的变量；默认变量名为 `CHAT_API_KEY`。 |
+
+工程不会把 API Key 写入源码或文档。Central Steward LLM 输出结构化 action，经工程层校验后更新 Manifest / View / Index，并在 `timeline/steward_actions` 记录原因；`risk_flags` 会进入推荐降权、确认提示和高风险读取 / snapshot 阻断，`duplicate_hint` / `maintenance_actions` / pending 重试会进入 `timeline/maintenance_jobs`，可通过 `ctx maintenance run` 或 MCP 的 `run_central_maintenance_tool` 非破坏性处理。发布快路径会先把资源写入 `resources`、授权摘要和 `indexes/search`，并记录 `llm_deferred_to_maintenance`；任何 LLM 都不能绕过 RouteRule / Ability / EffectApplier 直接写权威状态。缺少 key、调用失败或返回非法 schema 时，资源只保留在 `resources` 和基础 owner/user 索引中，`central_steward_status=pending`，不会用写死逻辑伪造分类结果。
 
 ## 8. 数据边界
 
@@ -227,7 +276,7 @@ team-broker
 └── audit.jsonl
 ```
 
-当前代码已按上述产品视图落盘。`projects/` 现在表示项目维度，不再只表示公共项目。普通资源发布不会自动创建 public project；当 Central Steward LLM 将资源分到 `projects` 且能识别 workspace / repo fingerprint 时，会创建或更新 private project view 并写入 `indexes/by_project`。负责人显式确认后，项目才会升级为 public project，并启用 official resource 权限模型与公共项目本地 checkout 优先命中；official resource 挂载当前已有 Broker / HTTP 内部 API，CLI / MCP 操作入口待补。
+当前代码已按上述产品视图落盘。`projects/` 现在表示项目维度，不再只表示公共项目。普通资源发布不会自动创建 public project；当 Central Steward LLM 将资源分到 `projects` 且能识别 workspace / repo fingerprint 时，会创建或更新 private project view，并写入 `indexes/search/by_project` 搜索薄索引。负责人显式确认后，项目才会升级为 public project，并启用 official resource 权限模型与公共项目本地 checkout 优先命中；official resource 挂载当前已有 Broker / HTTP 内部 API，CLI / MCP 操作入口待补。
 
 中央服配置文件：
 
@@ -252,7 +301,7 @@ team-broker
 | 项目公共文件 | 如果所有开发者都 checkout 到本地，中央服不缓存正文，只保存必要索引。 |
 | 中央服目录 | 按 overview / resources / projects / users / capabilities / timeline / indexes 组织 Manifest、视图、索引和审计。 |
 
-该产品口径已写入方案。`@shared-context 把当前项目提成公共项目` 会走显式 public project 提升；普通用户启用目录只建立本机 workspace 和本机索引。项目负责人可以用 `ctx project maintainers` 设置负责人 id。治理端识别与抽取路由已先恢复首次启用 workspace 的路由 1。
+该产品口径已写入方案。`@shared-context 把当前项目提成公共项目` 会走显式 public project 提升；普通用户启用目录只建立本机 workspace 和本机索引。项目负责人可以用 `ctx project maintainers` 设置负责人 id。治理端 Route 1 已重新定义为“项目上下文资产治理”，`workspace_enabled` 只是触发事件之一。
 
 本地文件判断采用三档：
 
@@ -264,7 +313,7 @@ team-broker
 
 ## 8.2 治理端路由框架恢复口径
 
-当前代码已在 `src/shared_context/plugin/extraction/` 恢复以下主链路，但第一阶段只实现首次启用 workspace 的路由 1：
+当前代码已在 `src/shared_context/plugin/extraction/` 按 `routes/route-1-project-context-assets.md` 落地以下主链路；Route 1 是项目上下文资产治理，旧 `workspace_enabled` 触发型语义不再保留兼容：
 
 ```text
 ContextEvent
@@ -281,15 +330,16 @@ ContextEvent
   -> EffectApplier
 ```
 
-当前实现只保留已确认的 `workspace_enabled` 主链路，直接进入 `ContextEvent`、`SourceRef` 和 `MaterialBundle`。
+新 Route 1 按治理目标定义，`workspace_enabled`、`ctx index`、用户说“刷新当前项目规则”等事件都只是触发入口。
 
-第一阶段只处理：
+Route 1 只处理项目上下文资产：
 
 ```text
-workspace_enabled
-  -> 收集当前 workspace 内允许的 rule / skill / workflow / agent asset
-  -> 生成 workspace context signal
-  -> 分流到本机 manifest / 用户视图提示 / 项目视图提示 / 能力视图提示 / negative cache
+project_context_assets
+  -> 收集当前 workspace 内允许的项目 rules / skills / workflows / agent assets / project tooling 候选
+  -> 结合内容意图、项目绑定、使用对象、可执行性和权限边界判断 project_context_role
+  -> 高置信资产写本机 manifest，并在策略允许时提交 manifest-only 到中央服
+  -> 不确定候选进入 pending/review hint，不按路径硬判
 ```
 
 第一阶段不处理：
@@ -306,8 +356,8 @@ workspace_enabled
 - Detector 只产出带 evidence 的 `ContextSignal`，不直接建 manifest、不写 queue、不发中央服。
 - RouteRule 只把 signal 转成 plan，不读取任意路径，不直接写状态。
 - Ability 只输出 `ContextEffect`。
-- EffectApplier 统一负责本机 runtime/cache、manifest、route hint 和审计写入；中央服 view/index 由 publish 后的 Central Steward 处理。
-- 插件侧 LLM 可以辅助本机 Detector / Ability，但只能处理本机授权材料，输出 evidence 或中间字段。
+- EffectApplier 统一负责本机 runtime/cache、manifest、route hint、中央服 manifest-only 提交和审计写入；中央服 view/index 由 Central Steward 处理。
+- 插件侧 LLM 可以辅助本机 Detector / Ability，但只能处理本机授权材料，输出 summary / tags / intents / examples / `project_context_role` / evidence 等中间字段；不能决定权限、发布或中央服视图。
 - Central Steward LLM 可以自动分类分流，但必须挂在 Central Steward Ability 下输出结构化 action，经校验后通过 Effect 自动落库。
 
 ## 9. 测试
@@ -327,22 +377,22 @@ python -m pytest -p no:cacheprovider
 - Context Pack `max_tokens` 裁剪和裁剪说明。
 - Team Broker owner-side read-through 只按 `resource_id` 通过 HTTP Owner Endpoint 读取。
 - Team Broker owner-side read-through 支持资源内 search / line_range，不暴露 owner 机器上的 locator。
-- Team Broker 发布资源后写入 `resources / users / indexes / overview`；`projects` / `capabilities` 由 Central Steward LLM 的 `view_route`、项目身份或 official resource 关系驱动，不靠资源类型或路径写死推断。
+- Team Broker 发布资源后先写入 `resources / users / indexes / overview`；`projects` / `capabilities` 由后续 Central Steward LLM 的 `view_route`、项目身份或 official resource 关系驱动，不靠资源类型或路径写死推断。
 - 使用端只能基于本机资源或当前用户可见团队资源继续 inspect / check / pack，不能靠猜 resource_id 读取隐藏团队资源。
 - LLM 分到 `projects` 的资源会进入项目维度索引；未匹配公共项目时创建 private project view，负责人显式提升为 public project 后才允许 official resource 挂载，挂载要求 maintainer 权限；当前挂载能力已有 Broker / HTTP 内部 API，CLI / MCP 入口待补。
 - Sidecar 通过 HTTP Broker 发布、列出和加载团队资源。
 - 安装器会写入本机中央服配置，Sidecar 可不依赖环境变量接入 HTTP Broker。
 - HTTP Sidecar token 校验和 HTTP owner read-through。
-- `workspace_enabled` 路由 1 已覆盖正式 `ExtractionEngine` 主链路：SourceCollector、MaterialBundle、Detector、RouteRule、Ability、EffectApplier。
-- route 1 和 `read_context_resource` 会写 source fingerprint cache，仅保存 hash / mtime / size / access_status / 操作边界，不缓存正文、命中片段或 query。
-- MCP JSON-RPC tools/list 返回显式 inputSchema，initialize 版本读取包版本。
-- 服务生命周期和全量重测清理：`ctx service start/stop/status`、`ctx mcp uninstall`、`ctx dev reset --all --remove-mcp`。
-- Central Steward LLM 会直接分类、分流、更新治理置信度、提示重复/风险、记录 `llm_classification` / `duplicate_hint` / `maintenance_action` steward action；LLM 缺失或非法时记录 `llm_required_but_unavailable` / `llm_invalid_response` 并等待重试。使用端在线推荐重排待接入，当前推荐由确定性 manifest scoring 完成。
+- Route 1 已按项目上下文资产治理落地；代码验收以 `routes/route-1-project-context-assets.md` 为准，旧 `workspace_enabled` 触发型语义不作为兼容目标。高置信项目上下文资产会 manifest-only 自动提交中央服，不确定候选进入 pending/review。
+- Route 1 和 `read_context_resource` 会写 source fingerprint cache，仅保存 hash / mtime / size / access_status / 操作边界，不缓存正文、命中片段或 query。
+- MCP JSON-RPC tools/list 返回显式 inputSchema，initialize 版本读取包版本；FastMCP / Cursor 路径保留真实函数签名，17 个工具都有字段级 schema，避免参数退化为 `kwargs`；新增个人权限工具支持 Agent 对话式预览和确认写入；`@shared-context 启用当前项目` 会被路由为 workspace setup，不会被解释成启动业务服务器。
+- 服务生命周期和全量重测清理：`ctx service start/stop/status`、`ctx mcp uninstall`、`ctx dev reset --all --allow-central-reset --remove-mcp`；Windows bat 默认按中央服地址自动降级，避免成员机器误清中央服资源。
+- Central Steward LLM 默认由维护队列触发，分类、分流、更新治理置信度、提示重复/风险、记录 `llm_classification` / `duplicate_hint` / `maintenance_action` steward action；发布快路径先记录 `llm_deferred_to_maintenance`，LLM 缺失或非法时记录 `llm_required_but_unavailable` / `llm_invalid_response` 并等待重试。使用端在线推荐重排待接入，当前推荐由确定性 manifest scoring 完成。
 - Project View、Steward Action、Maintenance Job 具备文件落盘结构。
 - 项目负责人设置入口要求团队管理员或现有项目负责人；首次公共项目负责人配置允许 bootstrap。
 - 使用端 visible catalog cache 有 TTL、catalog_version、permission_version 和离线 stale fallback；Broker 不可用时可支撑 inspect / summary 级渐进披露，Broker 在线确认权限变化时不使用旧缓存，不缓存同事正文。
 - 同设备资源和公共项目本地 checkout 会优先本地化为 `local_file_references`，公共项目未命中本地文件时回退 shared-context 授权读取链。
-- publish 会写入 Team Broker，并由 Central Steward 直接分流；public project 提升仍需要负责人显式确认。
+- publish 会写入 Team Broker，并由 Central Steward 维护队列异步分流；public project 提升仍需要负责人显式确认。
 - owner offline 时使用授权摘要快照 fallback。
 - Cursor / Codex / Claude Code MCP 安装配置写入。
 - owner offline、撤回和 MCP 工具描述。

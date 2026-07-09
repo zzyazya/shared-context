@@ -5,26 +5,32 @@ from typing import Any
 from ...contracts.models import ContextEvent, Identity, LocalPolicies, WorkspaceRecord
 from ...contracts.utils import to_plain
 from ..state import LocalState
-from .abilities import WorkspaceAbilityRegistry
-from .detectors import WorkspaceEventRouter
+from ..plugin_llm import plugin_llm_doctor
+from .abilities import ProjectContextAbilityRegistry
+from .detectors import ProjectContextEventRouter
 from .effects import EffectApplier
 from .materials import WorkspaceMaterialBuilder
 from .models import ContextSignal, ExtractionContext, ExtractionPlan
-from .routing import WorkspaceRouteRuleSet
+from .routing import ProjectContextRouteRuleSet
 from .sources import WorkspaceSourceCollector
 
 
-class WorkspaceEnableExtractionEngine:
-    event_type = "workspace_enabled"
-    route_scope = "workspace_enabled_route1"
+class ProjectContextAssetExtractionEngine:
+    route_scope = "project_context_assets"
 
     def __init__(self, state: LocalState):
         self.state = state
 
-    def run(self, identity: Identity, workspace: WorkspaceRecord, policies: LocalPolicies) -> dict[str, Any]:
+    def run(
+        self,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        policies: LocalPolicies,
+        trigger_event: str = "index_workspace",
+    ) -> dict[str, Any]:
         event = ContextEvent(
             actor_user_id=identity.user_id,
-            action=self.event_type,
+            action=trigger_event,
             source="local_sidecar",
             workspace_path=workspace.root_path,
             payload={"route_scope": self.route_scope},
@@ -40,15 +46,15 @@ class WorkspaceEnableExtractionEngine:
             known_resource_ids=[item.resource_id for item in self.state.list_resources()],
             runtime_state=self._runtime_state(),
         )
-        detectors = WorkspaceEventRouter().detectors_for(event.action)
+        detectors = ProjectContextEventRouter().detectors_for(event.action)
         signals: list[ContextSignal] = []
         for detector in detectors:
             signals.extend(detector.detect(context))
-        rule_set = WorkspaceRouteRuleSet()
+        rule_set = ProjectContextRouteRuleSet()
         plans: list[ExtractionPlan] = []
         for signal in signals:
             plans.extend(rule_set.plan(signal, context))
-        ability_registry = WorkspaceAbilityRegistry()
+        ability_registry = ProjectContextAbilityRegistry()
         signal_by_key = {signal.signal_key: signal for signal in signals}
         effects = []
         for plan in plans:
@@ -57,6 +63,7 @@ class WorkspaceEnableExtractionEngine:
                 continue
             effects.extend(ability_registry.run(plan, signal, context))
         applied = EffectApplier(self.state).apply(effects)
+        plugin_llm = plugin_llm_doctor(check_connection=False)
         return {
             "status": "ok",
             "event_type": event.action,
@@ -89,8 +96,12 @@ class WorkspaceEnableExtractionEngine:
             "does_not_cache_raw_text": True,
             "plugin_llm": {
                 "role": "client_side_extraction_llm",
-                "enabled": False,
-                "reason": "route1_uses_deterministic_rules_first",
+                "enabled": plugin_llm.get("status") == "ready",
+                "status": plugin_llm.get("status", ""),
+                "mode": plugin_llm.get("enabled", "auto"),
+                "reason": "used_for_local_manifest_enrichment_when_needed; deterministic_fallback_on_failure",
+                "does_not_decide_permissions": True,
+                "does_not_decide_publish": True,
             },
             "central_steward_llm": {
                 "role": "server_side_registry_steward",

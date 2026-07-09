@@ -26,6 +26,14 @@ class EffectApplier:
             elif effect.effect_type == "AppendRouteHint":
                 if self._append_route_hint(effect.payload.get("hint", {})):
                     applied.route_hint_count += 1
+            elif effect.effect_type == "AppendReviewHint":
+                if self._append_review_hint(effect.payload.get("hint", {})):
+                    applied.review_hint_count += 1
+            elif effect.effect_type == "QueueCentralManifestPublish":
+                if self._queue_central_publish(effect.payload):
+                    resource_id = str(effect.payload.get("resource_id", ""))
+                    if resource_id:
+                        applied.central_publish_resource_ids.append(resource_id)
             elif effect.effect_type == "WriteWorkspaceMatchHint":
                 self._upsert_workspace_hint(effect.payload.get("hint", {}))
                 applied.workspace_hint_count += 1
@@ -48,14 +56,33 @@ class EffectApplier:
                 self.state.store.append_jsonl(self.paths.logs / "extraction-events.jsonl", with_time(effect.payload))
                 applied.event_log_count += 1
         applied.resource_ids = sorted(set(applied.resource_ids))
+        applied.central_publish_resource_ids = sorted(set(applied.central_publish_resource_ids))
         return applied
 
     def _append_route_hint(self, hint: dict[str, Any]) -> bool:
-        path = self.paths.queue / "route-hints" / "workspace_enabled.jsonl"
+        path = self.paths.queue / "route-hints" / "project_context_assets.jsonl"
         hint_id = str(hint.get("hint_id", ""))
         if hint_id and path.exists() and hint_id in path.read_text(encoding="utf-8"):
             return False
         self.state.store.append_jsonl(path, with_time(hint))
+        return True
+
+    def _append_review_hint(self, hint: dict[str, Any]) -> bool:
+        path = self.paths.queue / "review-hints" / "project_context_assets.jsonl"
+        hint_id = str(hint.get("hint_id", ""))
+        if hint_id and path.exists() and hint_id in path.read_text(encoding="utf-8"):
+            return False
+        self.state.store.append_jsonl(path, with_time(hint))
+        return True
+
+    def _queue_central_publish(self, payload: dict[str, Any]) -> bool:
+        path = self.paths.queue / "central-publish" / "project_context_assets.jsonl"
+        resource_id = str(payload.get("resource_id", ""))
+        if not resource_id:
+            return False
+        if path.exists() and resource_id in path.read_text(encoding="utf-8"):
+            return False
+        self.state.store.append_jsonl(path, with_time(payload))
         return True
 
     def _upsert_workspace_hint(self, hint: dict[str, Any]) -> None:

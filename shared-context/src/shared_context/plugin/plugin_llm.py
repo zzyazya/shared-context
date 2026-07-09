@@ -1,0 +1,473 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib import request
+
+from ..contracts.utils import text_summary
+
+CLIENT_EXTRACTION_SCHEMA_VERSION = "client_extraction.v1"
+
+
+class PluginLLMError(RuntimeError):
+    """插件侧 LLM 不可用或返回不可用结果。"""
+
+
+@dataclass
+class PluginLLMConfig:
+    endpoint: str
+    model: str
+    api_key_env: str = "CHAT_API_KEY"
+    enabled: str = "auto"
+    timeout_seconds: float = 8.0
+
+    @property
+    def api_key(self) -> str:
+        direct = os.environ.get("SHARED_CONTEXT_PLUGIN_LLM_API_KEY", "").strip()
+        if direct:
+            return direct
+        return os.environ.get(self.api_key_env, "").strip()
+
+    @property
+    def has_api_key(self) -> bool:
+        return bool(self.api_key)
+
+    @property
+    def should_try(self) -> bool:
+        value = (self.enabled or "auto").strip().lower()
+        if value in {"0", "false", "off", "no", "disabled"}:
+            return False
+        if value in {"1", "true", "on", "yes", "enabled", "auto"}:
+            return self.has_api_key
+        return self.has_api_key
+
+
+@dataclass
+class LocalExtractionHints:
+    summary: str
+    tags: list[str] = field(default_factory=list)
+    intents: list[str] = field(default_factory=list)
+    examples: list[str] = field(default_factory=list)
+    project_context_role: str = ""
+    project_binding_evidence: list[str] = field(default_factory=list)
+    status: str = "deterministic_fallback"
+    source: str = "deterministic"
+    reason: str = ""
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "schema_version": CLIENT_EXTRACTION_SCHEMA_VERSION,
+            "status": self.status,
+            "source": self.source,
+            "project_context_role": self.project_context_role,
+            "project_binding_evidence": self.project_binding_evidence,
+            "reason": self.reason,
+            "summary_is_local_preprocessed": True,
+            "does_not_change_permissions": True,
+            "does_not_decide_publish": True,
+        }
+
+
+def load_plugin_llm_config() -> PluginLLMConfig:
+    load_env_file()
+    timeout = parse_float(os.environ.get("SHARED_CONTEXT_PLUGIN_LLM_TIMEOUT_SECONDS"), 8.0)
+    return PluginLLMConfig(
+        endpoint=os.environ.get("SHARED_CONTEXT_PLUGIN_LLM_ENDPOINT")
+        or os.environ.get("CHAT_ENDPOINT")
+        or "https://aicode-api.gz4399.com/api",
+        model=os.environ.get("SHARED_CONTEXT_PLUGIN_LLM_MODEL")
+        or os.environ.get("CHAT_MODEL")
+        or "gpt-5.5",
+        api_key_env=os.environ.get("SHARED_CONTEXT_PLUGIN_LLM_API_KEY_ENV", "CHAT_API_KEY"),
+        enabled=os.environ.get("SHARED_CONTEXT_PLUGIN_LLM_ENABLED", "auto"),
+        timeout_seconds=timeout,
+    )
+
+
+def plugin_llm_doctor(check_connection: bool = False) -> dict[str, Any]:
+    config = load_plugin_llm_config()
+    status = "ready" if config.should_try else ("missing_api_key" if not config.has_api_key else "disabled")
+    payload: dict[str, Any] = {
+        "required": False,
+        "status": status,
+        "endpoint_configured": bool(config.endpoint),
+        "endpoint": config.endpoint,
+        "chat_completions_url": chat_completions_url(config.endpoint) if config.endpoint else "",
+        "model": config.model,
+        "api_key_env": config.api_key_env,
+        "api_key_present": config.has_api_key,
+        "direct_key_env": "SHARED_CONTEXT_PLUGIN_LLM_API_KEY",
+        "enabled": config.enabled,
+        "role": "client_side_extraction_enrichment",
+        "capabilities": [
+            "local_summary",
+            "tags_intents",
+            "examples",
+            "project_context_role_hint",
+            "project_binding_evidence",
+        ],
+        "note": "插件侧 LLM 只处理本机授权材料，输出本机预处理字段；不决定权限、发布、公共项目或中央服视图。",
+    }
+    if check_connection and config.should_try:
+        try:
+            started = time.monotonic()
+            result = plugin_extraction_json(
+                "doctor_ping",
+                {
+                    "title": "插件侧 LLM 连通性测试",
+                    "resource_type": "project_rule",
+                    "source_display": "diagnostic",
+                    "text_excerpt": "用于检查客户端抽取 LLM 是否能返回 JSON。",
+                },
+                timeout=config.timeout_seconds,
+            )
+            payload["connection"] = {
+                "status": "ok",
+                "latency_ms": round((time.monotonic() - started) * 1000),
+                "response_keys": sorted(result.keys()),
+            }
+        except PluginLLMError as exc:
+            payload["status"] = "unreachable"
+            payload["connection"] = {"status": "failed", "reason": str(exc)}
+    elif check_connection:
+        payload["connection"] = {"status": "skipped", "reason": status}
+    return payload
+
+
+def build_local_extraction_hints(
+    *,
+    title: str,
+    text: str,
+    resource_type: str,
+    source_display: str,
+    deterministic_tags: list[str],
+    deterministic_intents: list[str],
+) -> LocalExtractionHints:
+    existing_description = extract_existing_description(text)
+    role = project_context_role_for(resource_type)
+    if existing_description:
+        return LocalExtractionHints(
+            summary=existing_description,
+            tags=dedupe([*deterministic_tags, role_tag(role)]),
+            intents=dedupe(deterministic_intents),
+            examples=[],
+            project_context_role=role,
+            project_binding_evidence=deterministic_evidence(resource_type, source_display),
+            status="existing_description_applied",
+            source="local_declared_description",
+            reason="resource_declares_description",
+        )
+
+    fallback = LocalExtractionHints(
+        summary=text_summary(text),
+        tags=dedupe([*deterministic_tags, role_tag(role)]),
+        intents=dedupe(deterministic_intents),
+        examples=[],
+        project_context_role=role,
+        project_binding_evidence=deterministic_evidence(resource_type, source_display),
+        status="deterministic_fallback",
+        source="deterministic",
+        reason="plugin_llm_not_attempted",
+    )
+    config = load_plugin_llm_config()
+    if not config.should_try:
+        fallback.status = "plugin_llm_unavailable_fallback"
+        fallback.reason = "plugin_llm_disabled_or_missing_api_key"
+        return fallback
+
+    try:
+        raw = plugin_extraction_json(
+            "local_context_asset_enrichment",
+            {
+                "schema_version": CLIENT_EXTRACTION_SCHEMA_VERSION,
+                "title": title,
+                "resource_type": resource_type,
+                "source_display": source_display,
+                "deterministic": {
+                    "summary": fallback.summary,
+                    "tags": deterministic_tags,
+                    "intents": deterministic_intents,
+                    "project_context_role": role,
+                    "project_binding_evidence": fallback.project_binding_evidence,
+                },
+                "text_excerpt": text[:6000],
+            },
+            timeout=config.timeout_seconds,
+        )
+        return merge_llm_hints(raw, fallback)
+    except PluginLLMError as exc:
+        fallback.status = "plugin_llm_failed_fallback"
+        fallback.reason = f"{type(exc).__name__}:{exc}"
+        return fallback
+
+
+def plugin_extraction_json(task: str, payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+    config = load_plugin_llm_config()
+    if not config.has_api_key:
+        raise PluginLLMError(f"api_key_missing:{config.api_key_env}")
+    body = {
+        "model": config.model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "你是 shared-context 的客户端抽取 LLM。"
+                    "你只能处理本机已经授权读取的当前材料，不能决定权限、发布、公共项目或中央服视图。"
+                    "你的任务是为本机 manifest 生成轻量 summary、tags、intents、examples、project_context_role 和证据。"
+                    "如果材料已经有清晰 description，应保持其含义，不要扩写成营销文案。"
+                    "不要输出正文摘抄，不要暴露密钥、token、绝对路径或未授权信息。"
+                    "必须只输出严格 JSON。"
+                ),
+            },
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "task": task,
+                        "schema_version": CLIENT_EXTRACTION_SCHEMA_VERSION,
+                        "allowed_schema": {
+                            "summary": "string",
+                            "tags": ["string"],
+                            "intents": ["string"],
+                            "examples": ["string"],
+                            "project_context_role": (
+                                "project_rule|project_skill|project_workflow|project_agent_asset|"
+                                "project_tooling|project_identity_hint|project_specific_adaptation|"
+                                "project_reference_to_personal_capability|uncertain_project_context"
+                            ),
+                            "project_binding_evidence": ["string"],
+                        },
+                        "rules": {
+                            "summary": "一句话说明它能帮 Agent 做什么；不要声称已上传或已共享。",
+                            "tags": "3-8 个稳定短标签，优先复用 deterministic.tags。",
+                            "intents": "1-5 个用户任务意图，优先复用 deterministic.intents。",
+                            "examples": "0-3 个短使用场景。",
+                            "project_context_role": "只能基于本材料判断；证据不足用 uncertain_project_context。",
+                            "project_binding_evidence": "列出 1-5 条短证据，不复制长正文。",
+                        },
+                        "payload": payload,
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        ],
+        "temperature": 0.1,
+        "response_format": {"type": "json_object"},
+    }
+    req = request.Request(
+        chat_completions_url(config.endpoint),
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {config.api_key}"},
+        method="POST",
+    )
+    try:
+        with request.urlopen(req, timeout=timeout or config.timeout_seconds) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+    except Exception as exc:
+        raise PluginLLMError(f"llm_request_failed:{type(exc).__name__}") from exc
+    parsed = parse_json_content(content)
+    if parsed is None:
+        raise PluginLLMError("json_object_required")
+    return parsed
+
+
+def merge_llm_hints(raw: dict[str, Any], fallback: LocalExtractionHints) -> LocalExtractionHints:
+    summary = clean_string(raw.get("summary")) or fallback.summary
+    role = clean_string(raw.get("project_context_role")) or fallback.project_context_role
+    if role not in valid_project_context_roles():
+        role = fallback.project_context_role or "uncertain_project_context"
+    return LocalExtractionHints(
+        summary=summary[:600],
+        tags=dedupe([*fallback.tags, *string_list(raw.get("tags"))], limit=12),
+        intents=dedupe([*fallback.intents, *string_list(raw.get("intents"))], limit=8),
+        examples=dedupe(string_list(raw.get("examples")), limit=3),
+        project_context_role=role,
+        project_binding_evidence=dedupe(
+            [*fallback.project_binding_evidence, *string_list(raw.get("project_binding_evidence"))],
+            limit=8,
+        ),
+        status="plugin_llm_applied",
+        source="plugin_llm",
+        reason="client_side_llm_enriched_manifest",
+    )
+
+
+def extract_existing_description(text: str) -> str:
+    lines = text.splitlines()
+    in_frontmatter = bool(lines and lines[0].strip() == "---")
+    for index, line in enumerate(lines[:80]):
+        stripped = line.strip()
+        if index > 0 and in_frontmatter and stripped == "---":
+            break
+        match = re.match(r"(?i)^description\s*:\s*(.+)$", stripped)
+        if match:
+            return clean_string(match.group(1).strip().strip('"').strip("'"))[:600]
+    return ""
+
+
+def project_context_role_for(resource_type: str) -> str:
+    value = resource_type.lower()
+    if "rule" in value:
+        return "project_rule"
+    if "skill" in value:
+        return "project_skill"
+    if "workflow" in value:
+        return "project_workflow"
+    if "agent" in value or "command" in value:
+        return "project_agent_asset"
+    if "tool" in value:
+        return "project_tooling"
+    return "uncertain_project_context"
+
+
+def role_tag(role: str) -> str:
+    return role.replace("_", "-") if role else ""
+
+
+def deterministic_evidence(resource_type: str, source_display: str) -> list[str]:
+    evidence = [f"resource_type:{resource_type}"]
+    if source_display:
+        evidence.append(f"path:{source_display}")
+    return evidence
+
+
+def valid_project_context_roles() -> set[str]:
+    return {
+        "project_rule",
+        "project_skill",
+        "project_workflow",
+        "project_agent_asset",
+        "project_tooling",
+        "project_identity_hint",
+        "project_specific_adaptation",
+        "project_reference_to_personal_capability",
+        "uncertain_project_context",
+    }
+
+
+def chat_completions_url(endpoint: str) -> str:
+    normalized = endpoint.rstrip("/")
+    return normalized if normalized.endswith("/chat/completions") else f"{normalized}/chat/completions"
+
+
+def load_env_file() -> None:
+    original_keys = set(os.environ)
+    loaded: dict[str, str] = {}
+    for env_path in env_file_candidates():
+        if not env_path.exists():
+            continue
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, value = stripped.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in original_keys and usable_env_value(value):
+                loaded[key] = value
+    os.environ.update(loaded)
+
+
+def env_file_candidates() -> list[Path]:
+    candidates: list[Path] = []
+    explicit_team = os.environ.get("SHARED_CONTEXT_TEAM_ENV_FILE", "").strip()
+    if explicit_team:
+        candidates.append(Path(explicit_team).expanduser())
+    if auto_env_file_discovery_enabled():
+        for directory in [Path.cwd(), *Path.cwd().parents]:
+            candidates.append(directory / "shared-context.team.env")
+        for directory in Path(__file__).resolve().parents:
+            candidates.append(directory / "shared-context.team.env")
+    explicit = os.environ.get("SHARED_CONTEXT_ENV_FILE", "").strip()
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    if auto_env_file_discovery_enabled():
+        for directory in [Path.cwd(), *Path.cwd().parents]:
+            candidates.append(directory / ".env")
+        for directory in Path(__file__).resolve().parents:
+            candidates.append(directory / ".env")
+    result: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            resolved = candidate
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        result.append(candidate)
+    return result
+
+
+def auto_env_file_discovery_enabled() -> bool:
+    value = os.environ.get("SHARED_CONTEXT_AUTOLOAD_ENV_FILES", "1").strip().lower()
+    return value not in {"0", "false", "no", "off"}
+
+
+def usable_env_value(value: str) -> bool:
+    normalized = value.strip()
+    if not normalized:
+        return False
+    lowered = normalized.lower()
+    if lowered in {"replace-with-your-api-key", "your-api-key", "your-model", "your-endpoint"}:
+        return False
+    return "your-openai-compatible-endpoint.example" not in lowered
+
+
+def parse_json_content(content: str) -> dict[str, Any] | None:
+    text = content.strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        lines = [line for line in text.splitlines() if not line.strip().startswith("```")]
+        text = "\n".join(lines).strip()
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def clean_string(value: Any) -> str:
+    if value is None:
+        return ""
+    return " ".join(str(value).strip().split())
+
+
+def string_list(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    if isinstance(value, list):
+        return [clean_string(item) for item in value if clean_string(item)]
+    return []
+
+
+def dedupe(values: list[str], limit: int = 12) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        cleaned = clean_string(value)
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(cleaned[:80])
+        if len(result) >= limit:
+            break
+    return result
+
+
+def parse_float(value: str | None, default: float) -> float:
+    try:
+        return float(value) if value is not None else default
+    except ValueError:
+        return default

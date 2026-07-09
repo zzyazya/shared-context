@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -18,10 +19,23 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
     auth_paths = sidecar.paths
     if token:
         sidecar.state.store.write_json(auth_paths.root / "auth.json", {"token": token})
+    startup_triggers: dict[str, Any] = {
+        "status": "pending",
+        "trigger_name": "service_reconcile",
+        "runs_after_server_bind": True,
+    }
+
+    def run_startup_triggers() -> None:
+        try:
+            result = sidecar.run_context_triggers(trigger_name="service_reconcile", all_workspaces=True)
+        except Exception as exc:
+            result = {"status": "error", "trigger_name": "service_reconcile", "error_type": type(exc).__name__, "error": str(exc)}
+        startup_triggers.clear()
+        startup_triggers.update(result)
 
     def route_get(path: str, _payload: dict[str, Any]) -> dict[str, Any]:
         if path == "/health":
-            return sidecar.health()
+            return {**sidecar.health(), "startup_triggers": dict(startup_triggers)}
         return {"status": "not_found", "path": path}
 
     def route_post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -31,6 +45,15 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
             return sidecar.setup_workspace(**payload)
         if path == "/recommend":
             return sidecar.recommend_context_resources(**payload)
+        if path == "/triggers/run":
+            return sidecar.run_context_triggers(
+                workspace_path=payload.get("workspace_path", "."),
+                trigger_name=payload.get("trigger_name") or payload.get("event") or "explicit_refresh",
+                idle_seconds=int(payload.get("idle_seconds", 0) or 0),
+                min_interval_seconds=payload.get("min_interval_seconds"),
+                force=bool(payload.get("force", False)),
+                all_workspaces=bool(payload.get("all_workspaces", False)),
+            )
         if path == "/inspect":
             return sidecar.inspect_context_resource(payload["resource_id"], payload.get("workspace_path", "."))
         if path == "/read-resource":
@@ -74,6 +97,7 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
     server.auth_manager = AuthManager(auth_paths)  # type: ignore[attr-defined]
     server.route_get = route_get  # type: ignore[attr-defined]
     server.route_post = route_post  # type: ignore[attr-defined]
+    threading.Thread(target=run_startup_triggers, name="shared-context-startup-triggers", daemon=True).start()
     return server
 
 

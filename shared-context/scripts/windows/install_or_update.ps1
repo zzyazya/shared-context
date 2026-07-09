@@ -17,7 +17,8 @@ try {
     Invoke-SharedContext mcp install --target $Target --workspace-path $WorkspacePath
   }
   if ($StartSidecar) {
-    Invoke-SharedContext service start all --host 127.0.0.1 --broker-port 8766 --sidecar-port 8765
+    # Auto mode: central machine starts Broker + Sidecar; member machines start Sidecar only.
+    & "$PSScriptRoot\start_services.ps1" -BrokerPort 8766 -SidecarPort 8765
   }
   Invoke-SharedContext health
 } finally {

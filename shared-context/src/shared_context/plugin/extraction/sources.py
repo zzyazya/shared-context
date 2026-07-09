@@ -8,7 +8,7 @@ from .models import SourceRef
 
 
 class WorkspaceSourceCollector:
-    """Collects only route-1 sources for the currently enabled workspace."""
+    """Collects Route 1 project-context asset candidates for the enabled workspace."""
 
     def __init__(self, policies: LocalPolicies):
         self.policies = policies
@@ -39,21 +39,23 @@ class WorkspaceSourceCollector:
             metadata={
                 "resource_type": resource_type,
                 "material_type": material_type,
-                "workspace_route": "workspace_enabled_route1",
+                "route_scope": "project_context_assets",
             },
         )
 
 
 def material_type_for_resource(resource_type: str) -> str:
     if resource_type == "readme_hint":
-        return "workspace_readme_hint"
+        return "project_identity_material"
     if "skill" in resource_type:
-        return "workspace_skill"
+        return "project_skill_candidate"
     if "workflow" in resource_type:
-        return "workspace_workflow"
+        return "project_workflow_candidate"
     if resource_type in {"agent_asset", "claude_agent", "claude_command"}:
-        return "workspace_agent_asset"
-    return "workspace_rule"
+        return "project_agent_asset_candidate"
+    if "tool" in resource_type:
+        return "project_tooling_candidate"
+    return "project_rule_candidate"
 
 
 def find_root_readme(root: Path) -> Path | None:

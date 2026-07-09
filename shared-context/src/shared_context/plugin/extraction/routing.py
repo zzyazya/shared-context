@@ -4,14 +4,25 @@ from ...contracts.utils import stable_id
 from .models import ContextSignal, ExtractionContext, ExtractionPlan
 
 
-class WorkspaceRouteRuleSet:
+class ProjectContextRouteRuleSet:
     def plan(self, signal: ContextSignal, context: ExtractionContext) -> list[ExtractionPlan]:
-        if signal.signal_type == "workspace_context_found":
-            return self._workspace_context_plans(signal, context)
-        if signal.signal_type == "workspace_identity_hint_found":
+        if signal.signal_type == "project_context_asset_found":
+            return self._project_context_asset_plans(signal, context)
+        if signal.signal_type == "project_context_uncertain":
             return [
                 make_plan(
-                    "workspace_identity_to_match_hint",
+                    "uncertain_context_to_review_queue",
+                    "WriteProjectContextReviewHintAbility",
+                    signal,
+                    "write_review_hint",
+                    signal.confidence,
+                    {"status": "pending_review"},
+                )
+            ]
+        if signal.signal_type == "project_identity_hint_found":
+            return [
+                make_plan(
+                    "project_identity_to_match_hint",
                     "WriteWorkspaceMatchHintAbility",
                     signal,
                     "write_workspace_match_hint",
@@ -32,11 +43,11 @@ class WorkspaceRouteRuleSet:
             ]
         return []
 
-    def _workspace_context_plans(self, signal: ContextSignal, _context: ExtractionContext) -> list[ExtractionPlan]:
+    def _project_context_asset_plans(self, signal: ContextSignal, context: ExtractionContext) -> list[ExtractionPlan]:
         route = signal.metadata.get("route_hint", "user_view")
         plans = [
             make_plan(
-                "workspace_context_to_local_manifest",
+                "project_context_asset_to_local_manifest",
                 "UpsertLocalResourceManifestAbility",
                 signal,
                 "upsert_local_resource_manifest",
@@ -44,7 +55,7 @@ class WorkspaceRouteRuleSet:
                 {},
             ),
             make_plan(
-                "workspace_context_to_user_view_hint",
+                "project_context_to_user_view_hint",
                 "WriteRouteHintAbility",
                 signal,
                 "write_user_view_route_hint",
@@ -52,10 +63,21 @@ class WorkspaceRouteRuleSet:
                 {"route_hint": "user_view"},
             ),
         ]
+        if should_publish_to_central(signal, context):
+            plans.append(
+                make_plan(
+                    "project_context_asset_to_central_manifest",
+                    "PublishProjectContextManifestAbility",
+                    signal,
+                    "publish_manifest_to_team_broker",
+                    signal.confidence,
+                    {"visibility": "team"},
+                )
+            )
         if route == "project_view":
             plans.append(
                 make_plan(
-                    "workspace_context_to_project_view_hint",
+                    "project_context_to_project_view_hint",
                     "WriteRouteHintAbility",
                     signal,
                     "write_project_view_route_hint",
@@ -66,7 +88,7 @@ class WorkspaceRouteRuleSet:
         if route == "capability_view":
             plans.append(
                 make_plan(
-                    "workspace_context_to_capability_view_hint",
+                    "project_context_to_capability_hint",
                     "WriteRouteHintAbility",
                     signal,
                     "write_capability_view_route_hint",
@@ -75,6 +97,18 @@ class WorkspaceRouteRuleSet:
                 )
             )
         return plans
+
+
+def should_publish_to_central(signal: ContextSignal, context: ExtractionContext) -> bool:
+    policies = context.policies
+    if not (policies.upload_enabled and policies.share_enabled and policies.team_broker_enabled and policies.owner_read_through_enabled):
+        return False
+    if signal.confidence < 0.75:
+        return False
+    role = str(signal.evidence.get("project_context_role", ""))
+    if role in {"", "uncertain_project_context", "project_identity_hint"}:
+        return False
+    return True
 
 
 def make_plan(

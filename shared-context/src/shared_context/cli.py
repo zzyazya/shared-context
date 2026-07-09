@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .contracts.config import ensure_local_config, load_local_config, public_config
+from .contracts.paths import ContextPaths
 from .installer import (
     install_all_agent_mcp,
     install_claude_code_mcp,
@@ -26,6 +27,10 @@ from .contracts.utils import to_plain
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    safety_error = reset_preflight_safety_error(args)
+    if safety_error:
+        print(json.dumps(to_plain(safety_error), ensure_ascii=False, indent=2))
+        return 1
     sidecar = LocalSidecar(Path(args.home) if args.home else None, Path(args.team_home) if args.team_home else None)
     try:
         result = dispatch(args, sidecar)
@@ -46,6 +51,61 @@ def is_success_status(status: str) -> bool:
         "start_requested",
         "already_running",
     }
+
+
+def reset_preflight_safety_error(args: argparse.Namespace) -> dict[str, Any] | None:
+    if getattr(args, "command", "") != "dev" or getattr(args, "dev_command", "") != "reset":
+        return None
+    paths = ContextPaths(Path(args.home) if args.home else None, Path(args.team_home) if args.team_home else None)
+    targets = [paths.root]
+    if getattr(args, "all", False):
+        if not getattr(args, "allow_central_reset", False):
+            return {
+                "status": "safety_error",
+                "reason": "central_reset_requires_explicit_allow",
+                "target": str(paths.team_root),
+                "hint": "Use the Windows reset_all script on the central server machine, or pass --allow-central-reset only for an intentional central reset.",
+            }
+        targets.append(paths.team_root)
+    for target in targets:
+        reason = unsafe_reset_target_reason(target)
+        if reason:
+            return {
+                "status": "safety_error",
+                "reason": reason,
+                "target": str(target),
+                "hint": "Reset only a dedicated shared-context state directory, such as ~/.shared-context or a test temp directory.",
+            }
+    return None
+
+
+def unsafe_reset_target_reason(target: Path) -> str:
+    resolved = target.expanduser().resolve()
+    user_home = Path.home().expanduser().resolve()
+    cwd = Path.cwd().resolve()
+    if resolved == user_home:
+        return "refuse_to_remove_user_home"
+    if user_home.is_relative_to(resolved):
+        return "refuse_to_remove_parent_of_user_home"
+    if resolved == cwd or cwd.is_relative_to(resolved):
+        return "refuse_to_remove_current_project_or_parent"
+    if str(resolved) == resolved.anchor:
+        return "refuse_to_remove_drive_root"
+    protected_home_children = {
+        ".codex",
+        ".cursor",
+        ".ssh",
+        "AppData",
+        "Desktop",
+        "Documents",
+        "Downloads",
+        "Music",
+        "Pictures",
+        "Videos",
+    }
+    if resolved.parent == user_home and resolved.name in protected_home_children:
+        return "refuse_to_remove_protected_user_directory"
+    return ""
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -83,6 +143,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     index = sub.add_parser("index")
     index.add_argument("--workspace-path", default=".")
+
+    trigger = sub.add_parser("trigger")
+    trigger_sub = trigger.add_subparsers(dest="trigger_command", required=True)
+    trigger_run = trigger_sub.add_parser("run")
+    trigger_run.add_argument("--event", default="explicit_refresh", choices=["explicit_refresh", "service_reconcile", "idle_tick"])
+    trigger_run.add_argument("--workspace-path", default=".")
+    trigger_run.add_argument("--all-workspaces", action="store_true")
+    trigger_run.add_argument("--idle-seconds", type=int, default=0)
+    trigger_run.add_argument("--min-interval-seconds", type=int, default=-1)
+    trigger_run.add_argument("--force", action="store_true")
 
     artifact = sub.add_parser("artifact")
     artifact.add_argument("path")
@@ -184,9 +254,10 @@ def build_parser() -> argparse.ArgumentParser:
     service_start.add_argument("mode", choices=["all", "central", "broker", "sidecar"])
     service_start.add_argument("--host", default="127.0.0.1")
     service_start.add_argument("--broker-port", type=int, default=8766)
-    service_start.add_argument("--sidecar-port", type=int, default=8765)
-    service_start.add_argument("--port", type=int, default=0)
+    service_start.add_argument("--sidecar-port", type=int, default=8765, help="Preferred sidecar port; auto-falls back if occupied")
+    service_start.add_argument("--port", type=int, default=0, help="Preferred port for single-mode start")
     service_start.add_argument("--token", default="")
+    service_start.add_argument("--no-auto-port", action="store_true", help="Do not auto-select a free sidecar port when preferred is busy")
     service_stop = service_sub.add_parser("stop")
     service_stop.add_argument("mode", choices=["all", "central", "broker", "sidecar"])
     service_status_parser = service_sub.add_parser("status")
@@ -207,6 +278,7 @@ def build_parser() -> argparse.ArgumentParser:
     reset = dev_sub.add_parser("reset")
     reset.add_argument("--yes", action="store_true")
     reset.add_argument("--all", action="store_true", help="Also remove central/team broker state")
+    reset.add_argument("--allow-central-reset", action="store_true", help="Required with --all to explicitly permit deleting central/team broker state")
     reset.add_argument("--remove-mcp", action="store_true", help="Remove shared-context MCP entries from supported agent configs")
     reset.add_argument("--workspace-path", default=".", help="Workspace whose .mcp.json should be cleaned when --remove-mcp is used")
     return parser
@@ -235,6 +307,17 @@ def dispatch(args: argparse.Namespace, sidecar: LocalSidecar) -> dict[str, Any]:
         )
     if command == "index":
         return sidecar.index_workspace_assets(args.workspace_path)
+    if command == "trigger":
+        if args.trigger_command == "run":
+            min_interval = args.min_interval_seconds if args.min_interval_seconds >= 0 else None
+            return sidecar.run_context_triggers(
+                workspace_path=args.workspace_path,
+                trigger_name=args.event,
+                idle_seconds=args.idle_seconds,
+                min_interval_seconds=min_interval,
+                force=args.force,
+                all_workspaces=args.all_workspaces,
+            )
     if command == "artifact":
         return sidecar.index_artifact(args.path, args.workspace_path, args.title)
     if command == "discover-personal":
@@ -304,6 +387,7 @@ def dispatch(args: argparse.Namespace, sidecar: LocalSidecar) -> dict[str, Any]:
         home = Path(args.home) if args.home else None
         team_home = Path(args.team_home) if args.team_home else None
         if args.service_command == "start":
+            auto_port = not bool(getattr(args, "no_auto_port", False))
             if args.mode == "all":
                 return start_all(
                     host=args.host,
@@ -312,9 +396,18 @@ def dispatch(args: argparse.Namespace, sidecar: LocalSidecar) -> dict[str, Any]:
                     token=args.token,
                     home=home,
                     team_home=team_home,
+                    auto_sidecar_port=auto_port,
                 )
             port = args.port or (args.sidecar_port if args.mode == "sidecar" else args.broker_port)
-            return start_service(args.mode, host=args.host, port=port, token=args.token, home=home, team_home=team_home)
+            return start_service(
+                args.mode,
+                host=args.host,
+                port=port,
+                token=args.token,
+                home=home,
+                team_home=team_home,
+                auto_port=auto_port if args.mode == "sidecar" else False,
+            )
         if args.service_command == "stop":
             if args.mode == "all":
                 return stop_all(home=home, team_home=team_home)
@@ -355,7 +448,17 @@ def dispatch(args: argparse.Namespace, sidecar: LocalSidecar) -> dict[str, Any]:
 
 
 def reset_dev_state(sidecar: LocalSidecar, remove_central: bool, remove_mcp: bool, workspace_path: Path) -> dict[str, Any]:
-    stop_result = stop_all(home=sidecar.paths.root, team_home=sidecar.paths.team_root)
+    for target in [sidecar.paths.root, sidecar.paths.team_root] if remove_central else [sidecar.paths.root]:
+        reason = unsafe_reset_target_reason(target)
+        if reason:
+            return {"status": "safety_error", "reason": reason, "target": str(target)}
+    if remove_central:
+        stop_result = stop_all(home=sidecar.paths.root, team_home=sidecar.paths.team_root)
+    else:
+        stop_result = {
+            "status": "ok",
+            "services": [stop_service("sidecar", home=sidecar.paths.root, team_home=sidecar.paths.team_root)],
+        }
     removed_paths: list[str] = []
     seen: set[Path] = set()
     targets = [sidecar.paths.root]

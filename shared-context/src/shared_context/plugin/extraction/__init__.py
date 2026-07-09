@@ -1,3 +1,3 @@
-from .engine import WorkspaceEnableExtractionEngine
+from .engine import ProjectContextAssetExtractionEngine
 
-__all__ = ["WorkspaceEnableExtractionEngine"]
+__all__ = ["ProjectContextAssetExtractionEngine"]

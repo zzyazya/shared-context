@@ -55,9 +55,10 @@ def chat_completions_url(endpoint: str) -> str:
 
 
 def load_env_file() -> None:
-    """加载当前目录或父目录中的 .env；不覆盖进程已有环境变量。"""
-    for directory in [Path.cwd(), *Path.cwd().parents]:
-        env_path = directory / ".env"
+    """加载显式配置或项目目录中的 .env；不覆盖进程已有环境变量。"""
+    original_keys = set(os.environ)
+    loaded: dict[str, str] = {}
+    for env_path in env_file_candidates():
         if not env_path.exists():
             continue
         for line in env_path.read_text(encoding="utf-8").splitlines():
@@ -67,9 +68,56 @@ def load_env_file() -> None:
             key, value = stripped.split("=", 1)
             key = key.strip()
             value = value.strip().strip('"').strip("'")
-            if key and key not in os.environ:
-                os.environ[key] = value
-        return
+            if key and key not in original_keys and usable_env_value(value):
+                loaded[key] = value
+    os.environ.update(loaded)
+
+
+def env_file_candidates() -> list[Path]:
+    candidates: list[Path] = []
+    explicit_team = os.environ.get("SHARED_CONTEXT_TEAM_ENV_FILE", "").strip()
+    if explicit_team:
+        candidates.append(Path(explicit_team).expanduser())
+    if auto_env_file_discovery_enabled():
+        for directory in [Path.cwd(), *Path.cwd().parents]:
+            candidates.append(directory / "shared-context.team.env")
+        for directory in Path(__file__).resolve().parents:
+            candidates.append(directory / "shared-context.team.env")
+    explicit = os.environ.get("SHARED_CONTEXT_ENV_FILE", "").strip()
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    if auto_env_file_discovery_enabled():
+        for directory in [Path.cwd(), *Path.cwd().parents]:
+            candidates.append(directory / ".env")
+        for directory in Path(__file__).resolve().parents:
+            candidates.append(directory / ".env")
+    result: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            resolved = candidate
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        result.append(candidate)
+    return result
+
+
+def auto_env_file_discovery_enabled() -> bool:
+    value = os.environ.get("SHARED_CONTEXT_AUTOLOAD_ENV_FILES", "1").strip().lower()
+    return value not in {"0", "false", "no", "off"}
+
+
+def usable_env_value(value: str) -> bool:
+    normalized = value.strip()
+    if not normalized:
+        return False
+    lowered = normalized.lower()
+    if lowered in {"replace-with-your-api-key", "your-api-key", "your-model", "your-endpoint"}:
+        return False
+    return "your-openai-compatible-endpoint.example" not in lowered
 
 
 def llm_doctor(check_connection: bool = False, timeout: float = 8.0) -> dict:
@@ -177,7 +225,10 @@ def central_steward_json(task: str, payload: dict[str, Any], timeout: float = 12
                     "你是必需的服务器侧治理 LLM，不是可选增强。"
                     "只能基于给定 Manifest 的安全元数据输出严格 JSON，"
                     "不要要求人工审核，不要输出解释文本，不要假设你读取了源文件全文。"
-                    "分类、摘要、标签、意图、使用示例、适用边界、重复提示、风险提示和维护动作都由你判断；"
+                    "如果 Manifest 中已有客户端预处理的 summary、tags、intents、examples、project_context_role 或 evidence，"
+                    "应优先复用并做治理级归一化，不要把中央服当作逐文件正文摘要器；"
+                    "你重点负责中央服治理：视图分流、去重、风险、冲突、适用边界、推荐理由和维护动作；"
+                    "分类、摘要、标签、意图、使用示例、适用边界、重复提示、风险提示和维护动作都由你最终校正；"
                     "view_route=projects 表示资源服务某个项目维度，不等于公共项目；"
                     "view_route=capabilities 只用于跨项目可复用的 workflow、skill、checklist、prompt、方法或团队能力；"
                     "view_route=users 用于个人 artifact、个人备注、归属不清或不宜团队推广的资源；"
@@ -263,6 +314,64 @@ def central_steward_json(task: str, payload: dict[str, Any], timeout: float = 12
     parsed = parse_json_content(content)
     if parsed is None:
         raise CentralStewardLLMInvalidResponse("json_object_required")
+    return parsed
+
+
+def central_search_rerank_json(query: str, query_plan: dict[str, Any], candidates: list[dict[str, Any]], timeout: float = 6.0) -> dict[str, Any]:
+    config = load_llm_config()
+    if not config.has_api_key:
+        raise CentralStewardLLMUnavailable(f"api_key_missing:{config.api_key_env}")
+    url = chat_completions_url(config.endpoint.rstrip("/"))
+    body = {
+        "model": config.model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "你是 shared-context 的使用端搜索重排器。"
+                    "你只能基于给定 compact candidates 的标题、摘要、标签、意图、示例和风险做排序。"
+                    "不要假设你读取了资源正文，不要改变权限，不要加入候选列表之外的 resource_id。"
+                    "输出严格 JSON：resource_ids 按最相关到最不相关排序，reason 用一句话说明排序依据。"
+                ),
+            },
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "task": "search_rerank",
+                        "query": query,
+                        "query_plan": query_plan,
+                        "allowed_schema": {
+                            "resource_ids": ["string"],
+                            "reason": "string",
+                        },
+                        "candidates": candidates,
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        ],
+        "temperature": 0.0,
+        "response_format": {"type": "json_object"},
+    }
+    req = request.Request(
+        url,
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {config.api_key}",
+        },
+        method="POST",
+    )
+    try:
+        with request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+    except Exception as exc:
+        raise CentralStewardLLMUnavailable(f"search_rerank_failed:{type(exc).__name__}") from exc
+    parsed = parse_json_content(content)
+    if parsed is None:
+        raise CentralStewardLLMInvalidResponse("search_rerank_json_object_required")
     return parsed
 
 

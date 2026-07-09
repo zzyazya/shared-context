@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 from dataclasses import fields
 from pathlib import Path
 from typing import Any
@@ -11,8 +13,11 @@ from ..contracts.models import (
     ProjectMaintainer,
     ProjectRecord,
     ResourceManifest,
+    WorkspaceRecord,
 )
-from .steward_llm import CentralStewardLLMError, central_steward_json
+from .steward_llm import CentralStewardLLMError, central_search_rerank_json, central_steward_json
+from ..contracts.policy import can_discover, can_read
+from ..contracts.risk import central_risk_flags, requires_confirmation_for_risks, risk_score_penalty, string_list
 from ..contracts.serde import manifest_from_dict
 from ..contracts.storage import JsonStore
 from ..contracts.utils import now_iso, safe_name, sha256_text, stable_id, to_plain
@@ -25,6 +30,15 @@ CENTRAL_STEWARD_RETRY_JOB_TYPE = "central_steward_retry_classification"
 CENTRAL_STEWARD_RISK_REVIEW_JOB_TYPE = "central_steward_risk_review"
 CENTRAL_STEWARD_MERGE_PROPOSAL_JOB_TYPE = "central_steward_merge_proposal"
 CENTRAL_STEWARD_OFFICIAL_CANDIDATE_JOB_TYPE = "central_steward_official_resource_candidate"
+CENTRAL_ASSET_IDENTITY_CONFLICT_JOB_TYPE = "central_asset_identity_conflict"
+CENTRAL_ASSET_IDENTITY_SCHEMA_VERSION = "central_asset_identity.v1"
+CENTRAL_SEARCH_SCHEMA_VERSION = "central_search.v1"
+CENTRAL_SEARCH_RERANK_CANDIDATE_LIMIT = 30
+
+
+def sync_steward_on_publish() -> bool:
+    value = os.environ.get("SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH", "").strip().lower()
+    return value in {"1", "true", "yes", "on", "enabled"}
 
 CENTRAL_STEWARD_DECISION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -83,9 +97,9 @@ class CentralRegistry:
         self.paths.ensure()
         if not self.paths.owner_endpoints.exists():
             self.store.write_json(self.paths.owner_endpoints, {"endpoints": {}})
-        catalog = self.paths.team_recommendation_index / "catalog.json"
-        if not catalog.exists():
-            self.store.write_json(catalog, {"generated_at": now_iso(), "resources": []})
+        version = self.paths.team_search_index / "version.json"
+        if not version.exists():
+            self.store.write_json(version, {"schema_version": CENTRAL_SEARCH_SCHEMA_VERSION, "generated_at": now_iso(), "resource_count": 0})
 
     def upsert_user(self, identity: Identity) -> None:
         payload = {
@@ -176,15 +190,39 @@ class CentralRegistry:
         self.rebuild_indexes()
         return project
 
-    def upsert_resource(self, resource: ResourceManifest, actor: Identity) -> ResourceManifest:
+    def upsert_resource(self, resource: ResourceManifest, actor: Identity) -> dict[str, Any]:
         with self.store.lock():
             self.upsert_user(actor)
-            self._apply_resource_steward_effects(resource)
-            self.store.write_json(resource_path(self.paths.team_resources, resource.resource_id), resource)
-            self._sync_capability_record(resource)
-            self._write_authorized_summary_snapshot(resource)
+            decision = self._prepare_resource_publish(resource, actor)
+            saved = decision["resource"]
+            if decision["requires_steward"]:
+                if sync_steward_on_publish():
+                    self._apply_resource_steward_effects(saved)
+                else:
+                    self._mark_steward_pending(
+                        saved,
+                        action_type="llm_deferred_to_maintenance",
+                        reason=(
+                            "Central Steward LLM 治理已转入中央维护队列；发布接口只做工程去重、"
+                            "manifest 写入和搜索索引更新，不阻塞用户启用项目。"
+                        ),
+                        before=resource_state(saved),
+                        raw_decision=None,
+                    )
+            self.store.write_json(resource_path(self.paths.team_resources, saved.resource_id), saved)
+            self._sync_capability_record(saved)
+            self._write_authorized_summary_snapshot(saved)
+            self._write_asset_key_indexes(saved, decision)
             self.rebuild_indexes()
-        return resource
+        return {
+            "status": "ok",
+            "resource": saved,
+            "resource_id": saved.resource_id,
+            "canonical_resource_id": saved.resource_id,
+            "publish_action": decision["publish_action"],
+            "requires_steward": decision["requires_steward"],
+            "asset_identity": asset_identity(saved),
+        }
 
     def revoke_resource(self, resource_id: str) -> ResourceManifest | None:
         resource = self.find_resource(resource_id)
@@ -210,6 +248,229 @@ class CentralRegistry:
         if not path.exists():
             return None
         return manifest_from_dict(self.store.read_json(path, {}))
+
+    def _prepare_resource_publish(self, incoming: ResourceManifest, actor: Identity) -> dict[str, Any]:
+        ensure_asset_identity(incoming, actor)
+        incoming_identity = asset_identity(incoming)
+        incoming_hash = incoming.source.last_known_hash
+
+        existing = self.find_resource(incoming.resource_id)
+        if existing is not None:
+            ensure_asset_identity(existing, actor)
+            if existing.source.last_known_hash == incoming_hash:
+                touched = touch_existing_resource(existing, incoming, "resource_touch")
+                requires_refresh = self._same_hash_requires_steward_refresh(touched)
+                return publish_decision(
+                    touched,
+                    incoming,
+                    "resource_refresh" if requires_refresh else "resource_touch",
+                    requires_steward=requires_refresh,
+                )
+            incoming.created_at = existing.created_at
+            incoming.source.metadata["central_previous_hash"] = existing.source.last_known_hash
+            incoming.source.metadata["central_publish_action"] = "resource_update"
+            return publish_decision(incoming, incoming, "resource_update", requires_steward=True)
+
+        owner_index = self._read_asset_key_index("owner", incoming_identity["owner_asset_key"])
+        owner_canonical = self.find_resource(str(owner_index.get("canonical_resource_id", ""))) if owner_index else None
+        if owner_canonical is None:
+            owner_canonical = self._find_existing_by_asset_identity(incoming_identity, owner_user_id=incoming.owner_user_id)
+        if owner_canonical is not None:
+            ensure_asset_identity(owner_canonical, actor)
+            if owner_canonical.owner_user_id != incoming.owner_user_id:
+                if owner_canonical.source.last_known_hash == incoming_hash:
+                    mirrored = add_project_mirror(owner_canonical, incoming)
+                    return publish_decision(mirrored, incoming, "project_mirror", requires_steward=False)
+                conflicted = self._record_asset_identity_conflict(owner_canonical, incoming)
+                return publish_decision(conflicted, incoming, "project_conflict_review", requires_steward=False)
+            if owner_canonical.source.last_known_hash == incoming_hash:
+                touched = touch_existing_resource(owner_canonical, incoming, "owner_asset_touch")
+                requires_refresh = self._same_hash_requires_steward_refresh(touched)
+                return publish_decision(
+                    touched,
+                    incoming,
+                    "owner_asset_refresh" if requires_refresh else "owner_asset_touch",
+                    requires_steward=requires_refresh,
+                )
+            incoming.resource_id = owner_canonical.resource_id
+            incoming.created_at = owner_canonical.created_at
+            incoming.source.metadata["canonical_resource_id"] = owner_canonical.resource_id
+            incoming.source.metadata["central_previous_hash"] = owner_canonical.source.last_known_hash
+            incoming.source.metadata["central_publish_action"] = "owner_asset_update"
+            return publish_decision(incoming, incoming, "owner_asset_update", requires_steward=True)
+
+        project_key = incoming_identity.get("project_asset_key", "")
+        project_index = self._read_asset_key_index("project", project_key) if project_key else {}
+        project_canonical = self.find_resource(str(project_index.get("canonical_resource_id", ""))) if project_index else None
+        if project_canonical is None:
+            project_canonical = self._find_existing_by_asset_identity(incoming_identity)
+        if project_canonical is not None:
+            ensure_asset_identity(project_canonical, actor)
+            if project_canonical.source.last_known_hash == incoming_hash:
+                mirrored = add_project_mirror(project_canonical, incoming)
+                return publish_decision(mirrored, incoming, "project_mirror", requires_steward=False)
+            conflicted = self._record_asset_identity_conflict(project_canonical, incoming)
+            return publish_decision(conflicted, incoming, "project_conflict_review", requires_steward=False)
+
+        incoming.source.metadata["central_publish_action"] = "create"
+        return publish_decision(incoming, incoming, "create", requires_steward=True)
+
+    def _find_existing_by_asset_identity(
+        self,
+        incoming_identity: dict[str, str],
+        owner_user_id: str = "",
+    ) -> ResourceManifest | None:
+        incoming_owner_key = incoming_identity.get("owner_asset_key", "")
+        incoming_project_key = incoming_identity.get("project_asset_key", "")
+        for resource in self.list_resources(include_revoked=False):
+            ensure_asset_identity(resource, Identity(user_id=resource.owner_user_id, local_device_id=resource.source.owner_endpoint_id or "central"))
+            identity = asset_identity(resource)
+            if owner_user_id and resource.owner_user_id != owner_user_id:
+                continue
+            if owner_user_id and incoming_owner_key and identity.get("owner_asset_key") == incoming_owner_key:
+                return resource
+            if not owner_user_id and incoming_project_key and identity.get("project_asset_key") == incoming_project_key:
+                return resource
+        return None
+
+    def _same_hash_requires_steward_refresh(self, resource: ResourceManifest) -> bool:
+        project = self.find_project_for_resource(resource)
+        if project and project.visibility == "public" and resource.source.metadata.get("matched_project_visibility") != "public":
+            return True
+        return False
+
+    def _read_asset_key_index(self, namespace: str, key: str) -> dict[str, Any]:
+        if not key:
+            return {}
+        path = self.paths.team_index_by_asset_key / namespace / f"{safe_name(key, namespace)}.json"
+        return self.store.read_json(path, {}) if path.exists() else {}
+
+    def _write_asset_key_indexes(self, resource: ResourceManifest, decision: dict[str, Any]) -> None:
+        incoming = decision.get("incoming_resource") or resource
+        ensure_asset_identity(resource, Identity(user_id=resource.owner_user_id, local_device_id=resource.source.owner_endpoint_id or "central"))
+        ensure_asset_identity(incoming, Identity(user_id=incoming.owner_user_id, local_device_id=incoming.source.owner_endpoint_id or "central"))
+        canonical_identity = asset_identity(resource)
+        incoming_identity = asset_identity(incoming)
+        action = str(decision.get("publish_action") or "")
+        now = now_iso()
+
+        self._write_one_asset_key_index(
+            "resource",
+            resource.resource_id,
+            {
+                "schema_version": CENTRAL_ASSET_IDENTITY_SCHEMA_VERSION,
+                "resource_id": resource.resource_id,
+                "canonical_resource_id": resource.resource_id,
+                "owner_asset_key": canonical_identity.get("owner_asset_key", ""),
+                "project_asset_key": canonical_identity.get("project_asset_key", ""),
+                "content_hash": resource.source.last_known_hash,
+                "publish_action": action,
+                "updated_at": now,
+            },
+        )
+        owner_keys = {canonical_identity.get("owner_asset_key", "")}
+        if action != "project_conflict_review":
+            owner_keys.add(incoming_identity.get("owner_asset_key", ""))
+        for owner_key in sorted(key for key in owner_keys if key):
+            self._write_one_asset_key_index(
+                "owner",
+                owner_key,
+                {
+                    "schema_version": CENTRAL_ASSET_IDENTITY_SCHEMA_VERSION,
+                    "owner_asset_key": owner_key,
+                    "canonical_resource_id": resource.resource_id,
+                    "owner_user_id": incoming.owner_user_id if owner_key == incoming_identity.get("owner_asset_key") else resource.owner_user_id,
+                    "content_hash": resource.source.last_known_hash,
+                    "last_seen_endpoint": incoming.source.owner_endpoint_id if owner_key == incoming_identity.get("owner_asset_key") else resource.source.owner_endpoint_id,
+                    "publish_action": action,
+                    "updated_at": now,
+                },
+            )
+        project_key = canonical_identity.get("project_asset_key") or incoming_identity.get("project_asset_key")
+        if project_key:
+            mirrors = resource.source.metadata.get("asset_mirrors", [])
+            conflicts = resource.source.metadata.get("asset_conflicts", [])
+            self._write_one_asset_key_index(
+                "project",
+                project_key,
+                {
+                    "schema_version": CENTRAL_ASSET_IDENTITY_SCHEMA_VERSION,
+                    "project_asset_key": project_key,
+                    "canonical_resource_id": resource.resource_id,
+                    "content_hash": resource.source.last_known_hash,
+                    "repo_fingerprint": resource.source.repo_fingerprint,
+                    "relative_path": resource.source.relative_path,
+                    "resource_type": resource.resource_type,
+                    "owners": sorted(
+                        {
+                            resource.owner_user_id,
+                            *[
+                                str(item.get("owner_user_id", ""))
+                                for item in mirrors
+                                if isinstance(item, dict) and item.get("owner_user_id")
+                            ],
+                        }
+                    ),
+                    "mirrors": mirrors,
+                    "conflicts": conflicts,
+                    "publish_action": action,
+                    "updated_at": now,
+                },
+            )
+
+    def _write_one_asset_key_index(self, namespace: str, key: str, payload: dict[str, Any]) -> None:
+        if not key:
+            return
+        path = self.paths.team_index_by_asset_key / namespace / f"{safe_name(key, namespace)}.json"
+        existing = self.store.read_json(path, {}) if path.exists() else {}
+        created_at = existing.get("created_at") or now_iso()
+        self.store.write_json(path, {**existing, **payload, "created_at": created_at})
+
+    def _record_asset_identity_conflict(self, canonical: ResourceManifest, incoming: ResourceManifest) -> ResourceManifest:
+        ensure_asset_identity(canonical, Identity(user_id=canonical.owner_user_id, local_device_id=canonical.source.owner_endpoint_id or "central"))
+        ensure_asset_identity(incoming, Identity(user_id=incoming.owner_user_id, local_device_id=incoming.source.owner_endpoint_id or "central"))
+        canonical_identity = asset_identity(canonical)
+        incoming_identity = asset_identity(incoming)
+        conflict = {
+            "conflict_id": stable_id(
+                "conflict",
+                f"{incoming_identity.get('project_asset_key', '')}:{canonical.resource_id}:{incoming.resource_id}:{incoming.source.last_known_hash}",
+            ),
+            "project_asset_key": incoming_identity.get("project_asset_key", ""),
+            "incoming_resource_id": incoming.resource_id,
+            "canonical_resource_id": canonical.resource_id,
+            "incoming_owner_user_id": incoming.owner_user_id,
+            "canonical_owner_user_id": canonical.owner_user_id,
+            "incoming_hash": incoming.source.last_known_hash,
+            "canonical_hash": canonical.source.last_known_hash,
+            "relative_path": incoming.source.relative_path,
+            "repo_fingerprint": incoming.source.repo_fingerprint,
+            "reason": "same_project_asset_key_but_different_hash",
+            "created_at": now_iso(),
+        }
+        conflicts = [
+            item
+            for item in list(canonical.source.metadata.get("asset_conflicts", []))
+            if isinstance(item, dict) and item.get("conflict_id") != conflict["conflict_id"]
+        ]
+        conflicts.append(conflict)
+        canonical.source.metadata["asset_conflicts"] = conflicts
+        canonical.source.metadata["central_publish_action"] = "project_conflict_review"
+        canonical.updated_at = now_iso()
+        job = MaintenanceJob(
+            job_id=stable_id("job", json.dumps(conflict, ensure_ascii=False, sort_keys=True)),
+            job_type=CENTRAL_ASSET_IDENTITY_CONFLICT_JOB_TYPE,
+            reason="同一 project_asset_key 收到不同 content_hash，工程层阻止自动覆盖并等待确认。",
+            payload={
+                **conflict,
+                "recommended_next_action": "compare_versions_then_keep_update_or_split",
+                "source": "central_engineering_idempotency",
+            },
+            created_by="central_engineering",
+        )
+        self._write_maintenance_job(job)
+        self._write_one_asset_key_index("conflicts", conflict["conflict_id"], conflict)
+        return canonical
 
     def list_steward_actions(self) -> list[dict[str, Any]]:
         return sorted(
@@ -378,45 +639,80 @@ class CentralRegistry:
             if resource_id
         }
         for directory in [
+            self.paths.team_search_docs,
             self.paths.team_index_by_project,
             self.paths.team_index_by_user,
             self.paths.team_index_by_tag,
             self.paths.team_index_by_intent,
             self.paths.team_index_by_type,
+            self.paths.team_search_by_question_type,
+            self.paths.team_search_by_entity,
+            self.paths.team_search_by_term,
         ]:
-            clear_json_files(directory)
+            clear_index_files(directory)
 
-        by_project: dict[str, list[ResourceManifest]] = {}
-        by_user: dict[str, list[ResourceManifest]] = {}
-        by_tag: dict[str, list[ResourceManifest]] = {}
-        by_intent: dict[str, list[ResourceManifest]] = {}
-        by_type: dict[str, list[ResourceManifest]] = {}
+        docs: list[dict[str, Any]] = []
+        by_project: dict[str, list[dict[str, Any]]] = {}
+        by_user: dict[str, list[dict[str, Any]]] = {}
+        by_tag: dict[str, list[dict[str, Any]]] = {}
+        by_intent: dict[str, list[dict[str, Any]]] = {}
+        by_type: dict[str, list[dict[str, Any]]] = {}
+        by_question_type: dict[str, list[dict[str, Any]]] = {}
+        by_entity: dict[str, list[dict[str, Any]]] = {}
+        by_term: dict[str, list[dict[str, Any]]] = {}
 
         for resource in resources:
-            by_user.setdefault(resource.owner_user_id, []).append(resource)
             project = project_for_resource_from_projects(resource, projects)
             project_id = project.project_id if project else ""
             project_id = project_id or official_resource_to_project_id.get(resource.resource_id, "")
+            doc = search_doc(resource, projects, official_resource_to_project_id)
+            docs.append(doc)
+            by_user.setdefault(resource.owner_user_id, []).append(doc)
             if project_id:
-                by_project.setdefault(project_id, []).append(resource)
-            for tag in resource.content_index.tags:
-                by_tag.setdefault(tag, []).append(resource)
-            for intent in resource.content_index.intents:
-                by_intent.setdefault(intent, []).append(resource)
-            by_type.setdefault(resource.resource_type, []).append(resource)
+                by_project.setdefault(project_id, []).append(doc)
+            for project_id_item in doc.get("project_ids", []):
+                if project_id_item and project_id_item != project_id:
+                    by_project.setdefault(project_id_item, []).append(doc)
+            for tag in doc["tags"]:
+                by_tag.setdefault(tag, []).append(doc)
+            for intent in doc["intents"]:
+                by_intent.setdefault(intent, []).append(doc)
+            by_type.setdefault(doc["resource_type"], []).append(doc)
+            for question_type in doc["question_types"]:
+                by_question_type.setdefault(question_type, []).append(doc)
+            for entity in doc["entities"]:
+                by_entity.setdefault(entity, []).append(doc)
+            for term in doc["terms"]:
+                by_term.setdefault(term, []).append(doc)
 
-        write_index_group(self.store, self.paths.team_index_by_project, by_project)
-        write_index_group(self.store, self.paths.team_index_by_user, by_user)
-        write_index_group(self.store, self.paths.team_index_by_tag, by_tag)
-        write_index_group(self.store, self.paths.team_index_by_intent, by_intent)
-        write_index_group(self.store, self.paths.team_index_by_type, by_type)
+        write_search_docs(self.store, self.paths.team_search_docs, docs)
+        write_thin_index_group(self.store, self.paths.team_index_by_project, by_project)
+        write_thin_index_group(self.store, self.paths.team_index_by_user, by_user)
+        write_thin_index_group(self.store, self.paths.team_index_by_tag, by_tag)
+        write_thin_index_group(self.store, self.paths.team_index_by_intent, by_intent)
+        write_thin_index_group(self.store, self.paths.team_index_by_type, by_type)
+        write_thin_index_group(self.store, self.paths.team_search_by_question_type, by_question_type)
+        write_thin_index_group(self.store, self.paths.team_search_by_entity, by_entity)
+        write_thin_index_group(self.store, self.paths.team_search_by_term, by_term)
         self.store.write_json(
-            self.paths.team_recommendation_index / "catalog.json",
+            self.paths.team_search_index / "version.json",
             {
+                "schema_version": CENTRAL_SEARCH_SCHEMA_VERSION,
                 "generated_at": now_iso(),
-                "resources": [catalog_entry(item) for item in resources],
+                "resource_count": len(docs),
                 "catalog_version": self.catalog_version(resources),
                 "permission_version": self.permission_version(resources),
+                "shards": ["shard_00.jsonl"] if docs else [],
+                "index_groups": [
+                    "by_project",
+                    "by_user",
+                    "by_type",
+                    "by_tag",
+                    "by_intent",
+                    "by_question_type",
+                    "by_entity",
+                    "by_term",
+                ],
             },
         )
         self.rebuild_overview(resources)
@@ -446,6 +742,118 @@ class CentralRegistry:
             for item in sorted(resources, key=lambda value: value.resource_id)
         ]
         return sha256_text(str(digest_input))[:16]
+
+    def search_resources(
+        self,
+        identity: Identity,
+        workspace: WorkspaceRecord | None = None,
+        query: str = "",
+        scope: str = "all",
+        limit: int = 10,
+        rerank: str = "auto",
+    ) -> dict[str, Any]:
+        resources = {item.resource_id: item for item in self.list_resources(include_revoked=False)}
+        projects = self.list_projects()
+        docs = {item["resource_id"]: item for item in read_search_docs(self.paths.team_search_docs)}
+        query_plan = build_search_query_plan(query, workspace, projects, self._user_aliases())
+        candidate_ids, hit_counts = self._candidate_ids_for_query(query_plan, workspace, scope)
+        if not candidate_ids and not query.strip():
+            candidate_ids = set(project_default_candidate_ids(self.paths, query_plan))
+            hit_counts["project_defaults"] = len(candidate_ids)
+        scored: list[tuple[float, dict[str, Any], ResourceManifest]] = []
+        for resource_id in candidate_ids:
+            resource = resources.get(resource_id)
+            doc = docs.get(resource_id)
+            if resource is None or doc is None:
+                continue
+            if not can_discover(identity, resource, workspace):
+                continue
+            if scope not in {"all", "local"} and resource.space != scope and resource.visibility != scope:
+                continue
+            score = score_search_doc(doc, query_plan, workspace)
+            if score <= 0 and query.strip():
+                continue
+            scored.append((score, doc, resource))
+        scored.sort(key=lambda item: (item[0], item[2].updated_at), reverse=True)
+        rerank_status: dict[str, Any] = {"status": "not_used", "reason": "not_needed"}
+        if should_use_search_rerank(scored, rerank):
+            reranked, rerank_status = rerank_search_results(query, query_plan, scored[:CENTRAL_SEARCH_RERANK_CANDIDATE_LIMIT])
+            if reranked:
+                order = {resource_id: index for index, resource_id in enumerate(reranked)}
+                scored.sort(key=lambda item: (-(order.get(item[2].resource_id, len(order) + 1)), item[0], item[2].updated_at), reverse=True)
+        candidates = [
+            central_candidate_payload(resource, doc, score, identity, workspace, query_plan)
+            for score, doc, resource in scored[: max(0, limit)]
+        ]
+        visible_resources = [item for item in resources.values() if can_discover(identity, item, workspace)]
+        return {
+            "status": "ok",
+            "search_engine": "central_index",
+            "resource_source": "central_search_index",
+            "query_plan": query_plan,
+            "resources": candidates,
+            "does_not_return_raw_text": True,
+            "catalog_version": self.catalog_version(visible_resources),
+            "permission_version": self.permission_version(visible_resources),
+            "candidate_pool_size": len(scored),
+            "index_hit_counts": hit_counts,
+            "rerank": rerank_status,
+        }
+
+    def search_meta(self, identity: Identity, workspace: WorkspaceRecord | None = None) -> dict[str, Any]:
+        resources = [item for item in self.list_resources(include_revoked=False) if can_discover(identity, item, workspace)]
+        version = self.store.read_json(self.paths.team_search_index / "version.json", {})
+        return {
+            "status": "ok",
+            "search_engine": "central_index",
+            "resource_source": "central_search_index",
+            "schema_version": version.get("schema_version", CENTRAL_SEARCH_SCHEMA_VERSION),
+            "generated_at": version.get("generated_at", ""),
+            "resource_count": len(resources),
+            "catalog_version": self.catalog_version(resources),
+            "permission_version": self.permission_version(resources),
+            "does_not_include_raw_text": True,
+        }
+
+    def _candidate_ids_for_query(self, query_plan: dict[str, Any], workspace: WorkspaceRecord | None, scope: str) -> tuple[set[str], dict[str, int]]:
+        candidate_ids: set[str] = set()
+        hit_counts: dict[str, int] = {}
+
+        def add_from_index(directory: Path, key: str, label: str) -> None:
+            if not key:
+                return
+            ids = read_index_resource_ids(directory, key)
+            if ids:
+                candidate_ids.update(ids)
+                hit_counts[label] = hit_counts.get(label, 0) + len(ids)
+
+        for question_type in query_plan["question_types"]:
+            add_from_index(self.paths.team_search_by_question_type, question_type, "question_type")
+        for project_id in query_plan["project_hints"]:
+            add_from_index(self.paths.team_index_by_project, project_id, "project")
+        for user_id in query_plan["user_hints"]:
+            add_from_index(self.paths.team_index_by_user, user_id, "user")
+        for resource_type in query_plan["type_hints"]:
+            add_from_index(self.paths.team_index_by_type, resource_type, "type")
+        for term in query_plan["terms"]:
+            add_from_index(self.paths.team_index_by_tag, term, "tag")
+            add_from_index(self.paths.team_index_by_intent, term, "intent")
+            add_from_index(self.paths.team_search_by_entity, term, "entity")
+            add_from_index(self.paths.team_search_by_term, term, "term")
+        if scope in {"project", "workspace"} and workspace:
+            add_from_index(self.paths.team_index_by_project, workspace.workspace_id, "scope_project")
+        return candidate_ids, hit_counts
+
+    def _user_aliases(self) -> dict[str, list[str]]:
+        aliases: dict[str, list[str]] = {}
+        for path in iter_json_files(self.paths.team_users):
+            payload = self.store.read_json(path, {})
+            user_id = str(payload.get("user_id", ""))
+            if not user_id:
+                continue
+            values = [user_id, str(payload.get("display_name", ""))]
+            aliases[user_id] = [item for item in values if item]
+        return aliases
 
     def rebuild_overview(self, resources: list[ResourceManifest] | None = None) -> None:
         resources = resources if resources is not None else self.list_resources(include_revoked=False)
@@ -853,7 +1261,7 @@ class CentralRegistry:
             "view_route_guidelines": view_route_guidelines(),
             "governance_objectives": {
                 "classify": "把资源稳定分到 projects/users/capabilities 三类中央视图。",
-                "normalize": "归一 summary、tags、intents、examples，降低同义词膨胀。",
+                "normalize": "优先复用客户端预处理的 summary、tags、intents、examples 和 project_context_role，只做治理级归一，降低同义词膨胀。",
                 "recommend": "说明什么任务场景应推荐该资源，以及哪些场景不应推荐。",
                 "deduplicate": "当资源与 existing_resources 中资源高度相似时输出 duplicate_hint。",
                 "maintain": "输出可执行的后续维护动作，例如 refresh、merge、split、deprecate、promote、owner_confirm。",
@@ -866,6 +1274,8 @@ class CentralRegistry:
                 "projects_route_means_project_dimension_not_public_only": True,
                 "public_project_requires_maintainer_confirmation": True,
                 "raw_source_text_is_not_available": True,
+                "client_preprocessed_manifest_fields_should_be_reused": True,
+                "central_steward_should_not_re_summarize_raw_files": True,
                 "human_review_is_not_required": True,
                 "low_confidence_apply_threshold": CENTRAL_STEWARD_MIN_APPLY_CONFIDENCE,
                 "risk_flags_are_governance_hints_not_permission_changes": True,
@@ -1017,6 +1427,14 @@ def clear_json_files(directory: Path) -> None:
             path.unlink()
 
 
+def clear_index_files(directory: Path) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    for pattern in ("*.json", "*.jsonl"):
+        for path in directory.glob(pattern):
+            if path.is_file():
+                path.unlink()
+
+
 def resource_path(directory: Path, resource_id: str) -> Path:
     return directory / f"{safe_name(resource_id, 'resource')}.json"
 
@@ -1025,16 +1443,72 @@ def project_path(directory: Path, project_id: str) -> Path:
     return directory / f"{safe_name(project_id, 'project')}.json"
 
 
-def write_index_group(store: JsonStore, directory: Path, grouped: dict[str, list[ResourceManifest]]) -> None:
-    for key, resources in grouped.items():
+def write_search_docs(store: JsonStore, directory: Path, docs: list[dict[str, Any]]) -> None:
+    if not docs:
+        return
+    shard = directory / "shard_00.jsonl"
+    for doc in sorted(docs, key=lambda item: item["resource_id"]):
+        store.append_jsonl(shard, doc)
+
+
+def read_search_docs(directory: Path) -> list[dict[str, Any]]:
+    docs: list[dict[str, Any]] = []
+    for path in sorted(directory.glob("*.jsonl")):
+        if not path.is_file():
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(item, dict) and item.get("resource_id"):
+                docs.append(item)
+    return docs
+
+
+def write_thin_index_group(store: JsonStore, directory: Path, grouped: dict[str, list[dict[str, Any]]]) -> None:
+    for key, docs in grouped.items():
+        entries = [thin_index_entry(item) for item in sorted_unique_docs(docs)]
         store.write_json(
             directory / f"{safe_name(key, 'index')}.json",
             {
                 "index_key": key,
                 "generated_at": now_iso(),
-                "resources": [catalog_entry(item) for item in resources],
+                "resource_ids": [item["resource_id"] for item in entries],
+                "entries": entries,
             },
         )
+
+
+def sorted_unique_docs(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    unique: dict[str, dict[str, Any]] = {}
+    for doc in docs:
+        unique[str(doc.get("resource_id", ""))] = doc
+    return sorted(unique.values(), key=lambda item: (float(item.get("quality", 0)), str(item.get("updated_at", ""))), reverse=True)
+
+
+def thin_index_entry(doc: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "resource_id": doc["resource_id"],
+        "title": doc.get("title", ""),
+        "resource_type": doc.get("resource_type", ""),
+        "view_route": doc.get("view_route", ""),
+        "quality": doc.get("quality", 0.0),
+        "updated_at": doc.get("updated_at", ""),
+    }
+
+
+def read_index_resource_ids(directory: Path, key: str) -> list[str]:
+    path = directory / f"{safe_name(key, 'index')}.json"
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return []
+    return [str(item) for item in data.get("resource_ids", []) if str(item)]
 
 
 def catalog_entry(resource: ResourceManifest) -> dict[str, Any]:
@@ -1060,6 +1534,386 @@ def catalog_entry(resource: ResourceManifest) -> dict[str, Any]:
         "central_risk_flags": resource.source.metadata.get("central_risk_flags", []),
         "updated_at": resource.updated_at,
     }
+
+
+def search_doc(resource: ResourceManifest, projects: list[ProjectRecord], official_resource_to_project_id: dict[str, str]) -> dict[str, Any]:
+    project_ids = project_ids_for_resource(resource, projects, official_resource_to_project_id)
+    summary = compact_search_text(resource.content_index.summary, 360)
+    tags = normalized_search_values(resource.content_index.tags)
+    intents = normalized_search_values(resource.content_index.intents)
+    examples = [compact_search_text(item, 120) for item in resource.content_index.examples[:3] if item]
+    fields_for_terms = [
+        resource.title,
+        resource.description,
+        summary,
+        " ".join(tags),
+        " ".join(intents),
+        " ".join(examples),
+        resource.resource_type,
+        resource.source.relative_path,
+        str(resource.source.metadata.get("project_context_role", "")),
+    ]
+    term_set = search_terms(" ".join(fields_for_terms))
+    terms = sorted(term_set)
+    entities = sorted(search_entities(resource, term_set))
+    question_types = sorted(question_types_for_resource(resource, term_set))
+    return {
+        "schema_version": CENTRAL_SEARCH_SCHEMA_VERSION,
+        "resource_id": resource.resource_id,
+        "title": resource.title,
+        "resource_type": resource.resource_type,
+        "view_route": str(resource.source.metadata.get("central_view_route", "")),
+        "owner_user_id": resource.owner_user_id,
+        "project_ids": project_ids,
+        "workspace_id": resource.workspace_id,
+        "space": resource.space,
+        "visibility": resource.visibility,
+        "status": resource.status,
+        "discover_principals": resource.access.discover,
+        "read_principals": resource.access.read,
+        "summary_short": summary,
+        "tags": tags,
+        "intents": intents,
+        "examples": examples,
+        "entities": entities,
+        "question_types": question_types,
+        "terms": terms,
+        "quality": round(float(resource.quality.confidence), 4),
+        "risk_flags": central_risk_flags(resource),
+        "central_recommend_reason": str(resource.source.metadata.get("central_recommend_reason", "")),
+        "applicability": string_list(resource.source.metadata.get("central_applicability")),
+        "anti_applicability": string_list(resource.source.metadata.get("central_anti_applicability")),
+        "source_display": resource.source.path_display or resource.source.source_type,
+        "updated_at": resource.updated_at,
+    }
+
+
+def project_ids_for_resource(resource: ResourceManifest, projects: list[ProjectRecord], official_resource_to_project_id: dict[str, str]) -> list[str]:
+    project_ids: list[str] = []
+    project = project_for_resource_from_projects(resource, projects)
+    if project:
+        project_ids.append(project.project_id)
+    if resource.workspace_id:
+        project_ids.append(resource.workspace_id)
+    official_project = official_resource_to_project_id.get(resource.resource_id, "")
+    if official_project:
+        project_ids.append(official_project)
+    return merge_unique([], [item for item in project_ids if item])
+
+
+def normalized_search_values(values: list[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        cleaned = " ".join(str(value).strip().split())
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(cleaned)
+    return result[:12]
+
+
+def compact_search_text(value: str, limit: int) -> str:
+    normalized = re.sub(r"\s+", " ", str(value or "")).strip()
+    if len(normalized) <= limit:
+        return normalized
+    return normalized[: max(0, limit - 1)].rstrip() + "…"
+
+
+def search_terms(value: str) -> set[str]:
+    normalized = str(value or "").lower()
+    terms = {item for item in re.findall(r"[a-z0-9_.+#-]{2,}", normalized) if len(item) >= 2}
+    for phrase in re.findall(r"[\u4e00-\u9fff]{2,}", normalized):
+        terms.add(phrase)
+        for keyword in SEARCH_KEYWORDS:
+            if keyword in phrase:
+                terms.add(keyword)
+    return {item for item in terms if item not in QUERY_STOP_TERMS}
+
+
+def search_entities(resource: ResourceManifest, terms: set[str]) -> set[str]:
+    entities = set(terms)
+    for value in [
+        resource.source.metadata.get("project_context_role", ""),
+        resource.source.metadata.get("matched_project_id", ""),
+        resource.source.metadata.get("matched_public_project_id", ""),
+    ]:
+        for term in search_terms(str(value)):
+            entities.add(term)
+    return {item for item in entities if len(item) >= 2}
+
+
+def question_types_for_resource(resource: ResourceManifest, terms: set[str]) -> set[str]:
+    result: set[str] = set()
+    route = str(resource.source.metadata.get("central_view_route", ""))
+    resource_type = resource.resource_type
+    if resource_type in {"project_rule", "cursor_rule"} or terms & {"规则", "规范", "代码风格", "工作约束"}:
+        result.add("project_norms")
+    if resource_type in {"workflow", "codex_skill", "cursor_skill", "project_skill"} or route == "capabilities":
+        result.add("capability_search")
+    if "demo" in terms or terms & {"演示", "示例", "样例", "原型"}:
+        result.add("demo_workflow")
+    if route == "users" or resource_type in {"artifact", "context_note", "methodology"}:
+        result.add("user_perspective")
+    if terms & {"设计", "原因", "取舍", "为什么", "方案", "决策"}:
+        result.add("design_rationale")
+    return result or {"general_context"}
+
+
+SEARCH_ALIASES: dict[str, dict[str, set[str]]] = {
+    "workflow": {"phrases": {"workflow", "workflows", "工作流", "流程", "步骤", "sop", "清单", "checklist"}, "types": {"workflow", "project_workflow"}},
+    "skill": {"phrases": {"skill", "skills", "技能", "能力", "方法论", "方法", "工具"}, "types": {"codex_skill", "cursor_skill", "project_skill"}},
+    "rule": {"phrases": {"rule", "rules", "规则", "规范", "约束", "要求", "代码风格", "工作约束"}, "types": {"project_rule", "cursor_rule"}},
+    "demo": {"phrases": {"demo", "演示", "样例", "示例", "原型"}, "types": set()},
+    "plan": {"phrases": {"plan", "方案", "计划", "规划", "设计", "决策", "为什么"}, "types": set()},
+}
+
+SEARCH_KEYWORDS = {
+    "规则",
+    "规范",
+    "代码风格",
+    "工作约束",
+    "工作流",
+    "流程",
+    "能力",
+    "技能",
+    "方法",
+    "方法论",
+    "demo",
+    "演示",
+    "示例",
+    "原型",
+    "设计",
+    "原因",
+    "取舍",
+    "方案",
+    "决策",
+}
+
+QUERY_STOP_TERMS = {"当前", "有没有", "是否", "可以", "帮我", "一下", "一个", "某个", "这个", "那个", "需要", "想要", "想知道", "查一下"}
+
+
+def build_search_query_plan(
+    query: str,
+    workspace: WorkspaceRecord | None,
+    projects: list[ProjectRecord],
+    user_aliases: dict[str, list[str]],
+) -> dict[str, Any]:
+    normalized = query.strip().lower()
+    terms = search_terms(normalized)
+    type_hints: set[str] = set()
+    question_types: set[str] = set()
+    for alias_name, alias in SEARCH_ALIASES.items():
+        if any(phrase in normalized for phrase in alias["phrases"]):
+            terms.add(alias_name)
+            terms.update(alias["phrases"])
+            type_hints.update(alias["types"])
+    if terms & {"规则", "规范", "代码风格", "工作约束", "rule", "rules"}:
+        question_types.add("project_norms")
+    if terms & {"demo", "演示", "示例", "样例", "原型"} and (terms & {"workflow", "工作流", "流程", "checklist", "清单"}):
+        question_types.add("demo_workflow")
+    if terms & {"能力", "技能", "skill", "方法", "方法论", "workflow", "工作流"}:
+        question_types.add("capability_search")
+    if any(phrase in normalized for phrase in ["怎么看", "怎么看待", "谁怎么看", "想知道", "观点", "看法"]):
+        question_types.add("user_perspective")
+    if any(phrase in normalized for phrase in ["为什么", "为何", "原因", "设计", "取舍", "决策"]):
+        question_types.add("design_rationale")
+    project_hints = project_hints_for_query(normalized, workspace, projects)
+    user_hints = user_hints_for_query(normalized, user_aliases)
+    if not question_types:
+        question_types.add("general_context")
+    return {
+        "query": query,
+        "terms": sorted(terms),
+        "type_hints": sorted(type_hints),
+        "question_types": sorted(question_types),
+        "project_hints": sorted(project_hints),
+        "user_hints": sorted(user_hints),
+    }
+
+
+def project_hints_for_query(normalized_query: str, workspace: WorkspaceRecord | None, projects: list[ProjectRecord]) -> set[str]:
+    hints: set[str] = set()
+    if workspace and workspace.workspace_id:
+        hints.add(workspace.workspace_id)
+    for project in projects:
+        names = [project.project_id, project.display_name, *project.aliases, *project.workspace_ids]
+        if workspace and (
+            workspace.workspace_id == project.project_id
+            or workspace.workspace_id in project.workspace_ids
+            or (workspace.vcs_root and workspace.vcs_root in project.repo_fingerprints)
+        ):
+            hints.add(project.project_id)
+        if any(name and name.lower() in normalized_query for name in names):
+            hints.add(project.project_id)
+    return hints
+
+
+def user_hints_for_query(normalized_query: str, user_aliases: dict[str, list[str]]) -> set[str]:
+    hints: set[str] = set()
+    for user_id, aliases in user_aliases.items():
+        if any(alias and alias.lower() in normalized_query for alias in aliases):
+            hints.add(user_id)
+    return hints
+
+
+def project_default_candidate_ids(paths: Any, query_plan: dict[str, Any]) -> list[str]:
+    ids: list[str] = []
+    for project_id in query_plan.get("project_hints", []):
+        ids.extend(read_index_resource_ids(paths.team_index_by_project, project_id))
+    if not ids:
+        for resource_type in ["project_rule", "cursor_rule", "workflow", "cursor_skill", "codex_skill"]:
+            ids.extend(read_index_resource_ids(paths.team_index_by_type, resource_type))
+    return ids
+
+
+def score_search_doc(doc: dict[str, Any], query_plan: dict[str, Any], workspace: WorkspaceRecord | None) -> float:
+    score = float(doc.get("quality", 0.0))
+    terms = set(query_plan.get("terms", []))
+    haystack = " ".join(
+        [
+            str(doc.get("title", "")),
+            str(doc.get("summary_short", "")),
+            " ".join(string_list(doc.get("tags"))),
+            " ".join(string_list(doc.get("intents"))),
+            " ".join(string_list(doc.get("examples"))),
+            " ".join(string_list(doc.get("entities"))),
+            str(doc.get("resource_type", "")),
+        ]
+    ).lower()
+    if terms:
+        score += min(0.5, sum(1 for term in terms if str(term).lower() in haystack) * 0.06)
+    if doc.get("resource_type") in set(query_plan.get("type_hints", [])):
+        score += 0.3
+    if set(doc.get("question_types", [])).intersection(set(query_plan.get("question_types", []))):
+        score += 0.25
+    if set(doc.get("project_ids", [])).intersection(set(query_plan.get("project_hints", []))):
+        score += 0.25
+    if doc.get("owner_user_id") in set(query_plan.get("user_hints", [])):
+        score += 0.25
+    if workspace and doc.get("workspace_id") == workspace.workspace_id:
+        score += 0.2
+    if doc.get("view_route") == "capabilities" and "capability_search" in query_plan.get("question_types", []):
+        score += 0.12
+    score -= risk_score_penalty(string_list(doc.get("risk_flags")))
+    return round(max(0.0, score), 4)
+
+
+def should_use_search_rerank(scored: list[tuple[float, dict[str, Any], ResourceManifest]], rerank: str) -> bool:
+    if rerank in {"off", "false", "disabled"}:
+        return False
+    if rerank in {"on", "true", "force"}:
+        return len(scored) >= 2
+    if len(scored) < 4:
+        return False
+    top = scored[0][0]
+    fourth = scored[min(3, len(scored) - 1)][0]
+    return top - fourth < 0.25
+
+
+def rerank_search_results(
+    query: str,
+    query_plan: dict[str, Any],
+    scored: list[tuple[float, dict[str, Any], ResourceManifest]],
+) -> tuple[list[str], dict[str, Any]]:
+    candidates = [
+        {
+            "resource_id": resource.resource_id,
+            "title": doc.get("title", ""),
+            "resource_type": doc.get("resource_type", ""),
+            "summary": doc.get("summary_short", ""),
+            "tags": doc.get("tags", []),
+            "intents": doc.get("intents", []),
+            "examples": doc.get("examples", []),
+            "score": score,
+            "risk_flags": doc.get("risk_flags", []),
+        }
+        for score, doc, resource in scored
+    ]
+    try:
+        result = central_search_rerank_json(query, query_plan, candidates)
+    except CentralStewardLLMError as exc:
+        return [], {"status": "skipped", "reason": str(exc)}
+    ids = [item for item in string_list(result.get("resource_ids")) if any(candidate["resource_id"] == item for candidate in candidates)]
+    if not ids:
+        return [], {"status": "skipped", "reason": "llm_returned_no_valid_resource_ids"}
+    return ids, {"status": "used", "resource_ids": ids, "reason": str(result.get("reason", ""))}
+
+
+def central_candidate_payload(
+    resource: ResourceManifest,
+    doc: dict[str, Any],
+    score: float,
+    identity: Identity,
+    workspace: WorkspaceRecord | None,
+    query_plan: dict[str, Any],
+) -> dict[str, Any]:
+    if resource.status == "revoked" or resource.access.publish_state == "revoked":
+        access_status = "revoked"
+    elif not can_read(identity, resource, workspace):
+        access_status = "needs_permission"
+    elif resource.content_strategy.mode == "reference_only":
+        access_status = "summary_only"
+    else:
+        access_status = "readable_now"
+    risks = central_risk_flags(resource)
+    return {
+        "resource_id": resource.resource_id,
+        "id": resource.resource_id,
+        "title": resource.title,
+        "resource_type": resource.resource_type,
+        "owner_user_id": resource.owner_user_id,
+        "space": resource.space,
+        "visibility": resource.visibility,
+        "access_status": access_status,
+        "summary": doc.get("summary_short", resource.content_index.summary),
+        "tags": doc.get("tags", resource.content_index.tags),
+        "intents": doc.get("intents", resource.content_index.intents),
+        "confidence": score,
+        "recommend_reason": doc.get("central_recommend_reason") or recommend_reason_from_query(doc, query_plan),
+        "central_view_route": doc.get("view_route", ""),
+        "risk_flags": risks,
+        "applicability": doc.get("applicability", []),
+        "anti_applicability": doc.get("anti_applicability", []),
+        "source_display": doc.get("source_display", resource.source.path_display or resource.source.source_type),
+        "requires_user_confirmation": requires_confirmation_for_risks(risks),
+        "matched_fields": matched_fields(doc, query_plan),
+        "allowed_next_actions": ["inspect_context_resource", "check_context_access", "get_context_pack"],
+    }
+
+
+def recommend_reason_from_query(doc: dict[str, Any], query_plan: dict[str, Any]) -> str:
+    fields = matched_fields(doc, query_plan)
+    if fields:
+        return "命中 " + "、".join(fields[:4]) + "，适合作为当前问题的候选上下文。"
+    if doc.get("resource_type") in {"project_rule", "cursor_rule"}:
+        return "项目规则类资源，适合先加载以避免 Agent 偏离项目约束。"
+    if doc.get("view_route") == "capabilities":
+        return "团队能力类资源，可复用到当前任务执行。"
+    return "当前权限范围内可见的上下文资源。"
+
+
+def matched_fields(doc: dict[str, Any], query_plan: dict[str, Any]) -> list[str]:
+    fields: list[str] = []
+    if set(doc.get("project_ids", [])).intersection(set(query_plan.get("project_hints", []))):
+        fields.append("project")
+    if doc.get("owner_user_id") in set(query_plan.get("user_hints", [])):
+        fields.append("user")
+    if doc.get("resource_type") in set(query_plan.get("type_hints", [])):
+        fields.append("resource_type")
+    if set(doc.get("question_types", [])).intersection(set(query_plan.get("question_types", []))):
+        fields.append("question_type")
+    terms = set(query_plan.get("terms", []))
+    if set(doc.get("tags", [])).intersection(terms):
+        fields.append("tags")
+    if set(doc.get("intents", [])).intersection(terms):
+        fields.append("intents")
+    if set(doc.get("entities", [])).intersection(terms):
+        fields.append("entities")
+    return fields
 
 
 def project_entry(project: ProjectRecord) -> dict[str, Any]:
@@ -1448,6 +2302,118 @@ def resource_state(resource: ResourceManifest) -> dict[str, Any]:
     }
 
 
+def publish_decision(
+    resource: ResourceManifest,
+    incoming: ResourceManifest,
+    publish_action: str,
+    requires_steward: bool,
+) -> dict[str, Any]:
+    return {
+        "resource": resource,
+        "incoming_resource": incoming,
+        "publish_action": publish_action,
+        "requires_steward": requires_steward,
+    }
+
+
+def ensure_asset_identity(resource: ResourceManifest, actor: Identity) -> None:
+    metadata = resource.source.metadata
+    source_identity = metadata.get("source_identity") if isinstance(metadata.get("source_identity"), dict) else {}
+    repo = clean_string(
+        source_identity.get("repo_fingerprint")
+        or resource.source.repo_fingerprint
+        or metadata.get("repo_fingerprint")
+    )
+    relative_path = clean_string(
+        source_identity.get("relative_path")
+        or resource.source.relative_path
+        or resource.source.path_display
+    ).replace("\\", "/").strip("/")
+    resource_type = clean_string(source_identity.get("resource_type") or resource.resource_type)
+    owner_user_id = clean_string(source_identity.get("owner_user_id") or resource.owner_user_id or actor.user_id)
+    space = clean_string(source_identity.get("space") or resource.space or "team").lower()
+    project_asset_key = clean_string(source_identity.get("project_asset_key") or metadata.get("project_asset_key"))
+    if not project_asset_key and repo and relative_path and space in {"workspace", "project", "team"}:
+        project_asset_key = stable_id("asset", f"project:{repo.lower()}:{relative_path.lower()}:{resource_type.lower()}")
+    owner_asset_key = clean_string(source_identity.get("owner_asset_key") or metadata.get("owner_asset_key"))
+    if not owner_asset_key:
+        owner_asset_key = stable_id(
+            "asset",
+            f"owner:{owner_user_id}:{space}:{repo.lower()}:{relative_path.lower()}:{resource_type.lower()}",
+        )
+    normalized = {
+        "schema_version": CENTRAL_ASSET_IDENTITY_SCHEMA_VERSION,
+        "owner_user_id": owner_user_id,
+        "space": space,
+        "repo_fingerprint": repo,
+        "relative_path": relative_path,
+        "resource_type": resource_type,
+        "owner_asset_key": owner_asset_key,
+        "project_asset_key": project_asset_key,
+    }
+    metadata["source_identity"] = normalized
+    metadata["owner_asset_key"] = owner_asset_key
+    metadata["project_asset_key"] = project_asset_key
+    metadata["central_asset_identity_schema"] = CENTRAL_ASSET_IDENTITY_SCHEMA_VERSION
+
+
+def asset_identity(resource: ResourceManifest) -> dict[str, str]:
+    raw = resource.source.metadata.get("source_identity")
+    if isinstance(raw, dict):
+        return {str(key): clean_string(value) for key, value in raw.items()}
+    return {
+        "owner_asset_key": clean_string(resource.source.metadata.get("owner_asset_key")),
+        "project_asset_key": clean_string(resource.source.metadata.get("project_asset_key")),
+        "repo_fingerprint": resource.source.repo_fingerprint,
+        "relative_path": resource.source.relative_path,
+        "resource_type": resource.resource_type,
+        "owner_user_id": resource.owner_user_id,
+        "space": resource.space,
+    }
+
+
+def touch_existing_resource(existing: ResourceManifest, incoming: ResourceManifest, action: str) -> ResourceManifest:
+    existing.source.owner_endpoint_id = incoming.source.owner_endpoint_id or existing.source.owner_endpoint_id
+    existing.source.last_seen_at = now_iso()
+    existing.access = incoming.access
+    existing.content_strategy = incoming.content_strategy
+    existing.status = incoming.status or existing.status
+    existing.visibility = incoming.visibility or existing.visibility
+    existing.source.metadata["central_publish_action"] = action
+    existing.source.metadata["last_publish_seen_at"] = now_iso()
+    existing.source.metadata["central_publish_seen_count"] = int(existing.source.metadata.get("central_publish_seen_count", 0) or 0) + 1
+    if incoming.source.metadata.get("publish_reason"):
+        existing.source.metadata["publish_reason"] = incoming.source.metadata["publish_reason"]
+    ensure_asset_identity(existing, Identity(user_id=existing.owner_user_id, local_device_id=existing.source.owner_endpoint_id or "central"))
+    existing.updated_at = now_iso()
+    return existing
+
+
+def add_project_mirror(canonical: ResourceManifest, incoming: ResourceManifest) -> ResourceManifest:
+    ensure_asset_identity(incoming, Identity(user_id=incoming.owner_user_id, local_device_id=incoming.source.owner_endpoint_id or "central"))
+    incoming_identity = asset_identity(incoming)
+    mirror = {
+        "owner_user_id": incoming.owner_user_id,
+        "resource_id": incoming.resource_id,
+        "owner_asset_key": incoming_identity.get("owner_asset_key", ""),
+        "owner_endpoint_id": incoming.source.owner_endpoint_id,
+        "content_hash": incoming.source.last_known_hash,
+        "last_seen_at": now_iso(),
+    }
+    mirrors = [
+        item
+        for item in list(canonical.source.metadata.get("asset_mirrors", []))
+        if isinstance(item, dict) and item.get("owner_asset_key") != mirror["owner_asset_key"]
+    ]
+    mirrors.append(mirror)
+    canonical.source.metadata["asset_mirrors"] = mirrors
+    canonical.source.metadata["central_publish_action"] = "project_mirror"
+    canonical.source.metadata["last_publish_seen_at"] = now_iso()
+    canonical.source.metadata["central_publish_seen_count"] = int(canonical.source.metadata.get("central_publish_seen_count", 0) or 0) + 1
+    canonical.updated_at = now_iso()
+    return canonical
+
+
 def clean_string(value: Any) -> str:
     return str(value or "").strip()
 
@@ -1490,6 +2456,9 @@ def project_for_repo_from_projects(repo_fingerprint: str, projects: list[Project
 
 
 def project_for_resource_from_projects(resource: ResourceManifest, projects: list[ProjectRecord]) -> ProjectRecord | None:
+    public_match = public_project_for_resource(resource, projects)
+    if public_match is not None:
+        return public_match
     explicit_project_id = (
         resource.source.metadata.get("matched_project_id")
         or resource.source.metadata.get("matched_public_project_id")
@@ -1499,6 +2468,19 @@ def project_for_resource_from_projects(resource: ResourceManifest, projects: lis
             if project.project_id == explicit_project_id:
                 return project
     for project in sort_projects_for_matching(projects):
+        if resource.resource_id in project.official_resource_ids:
+            return project
+        if resource.workspace_id and (resource.workspace_id == project.project_id or resource.workspace_id in project.workspace_ids):
+            return project
+        if resource.source.repo_fingerprint and resource.source.repo_fingerprint in project.repo_fingerprints:
+            return project
+    return None
+
+
+def public_project_for_resource(resource: ResourceManifest, projects: list[ProjectRecord]) -> ProjectRecord | None:
+    for project in sort_projects_for_matching(projects):
+        if project.visibility != "public":
+            continue
         if resource.resource_id in project.official_resource_ids:
             return project
         if resource.workspace_id and (resource.workspace_id == project.project_id or resource.workspace_id in project.workspace_ids):

@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from ..contracts.http_client import post_json
+from ..contracts.http_client import get_json, post_json
 from ..contracts.models import Identity, MaintenanceJob, ProjectRecord, ReadResult, ResourceManifest
 from ..contracts.serde import manifest_from_dict, project_from_dict, read_result_from_dict
 from ..contracts.utils import make_id, to_plain
@@ -12,6 +12,12 @@ class HttpTeamBrokerClient:
     def __init__(self, base_url: str, token: str = ""):
         self.base_url = base_url.rstrip("/")
         self.token = token
+
+    def health(self, timeout: float = 1.5) -> dict[str, Any]:
+        try:
+            return get_json(self.base_url + "/health", token=self.token, timeout=timeout)
+        except Exception as exc:
+            return {"status": "broker_unavailable", "reason": f"{type(exc).__name__}:{exc}", "url": self.base_url}
 
     def register_owner_endpoint(
         self,
@@ -68,21 +74,48 @@ class HttpTeamBrokerClient:
         except Exception as exc:
             return {"status": "broker_unavailable", "reason": f"{type(exc).__name__}:{exc}", "resource_id": resource_id}
 
-    def visible_resources(self, identity: Identity, workspace=None) -> list[ResourceManifest]:
+    def search_resources(
+        self,
+        identity: Identity,
+        workspace=None,
+        query: str = "",
+        scope: str = "all",
+        limit: int = 10,
+        rerank: str = "auto",
+    ) -> dict[str, Any]:
+        try:
+            return post_json(
+                self.base_url + "/resources/search",
+                {
+                    "identity": to_plain(identity),
+                    "workspace": to_plain(workspace) if workspace else None,
+                    "query": query,
+                    "scope": scope,
+                    "limit": limit,
+                    "rerank": rerank,
+                },
+                token=self.token,
+            )
+        except Exception as exc:
+            return {"status": "broker_unavailable", "reason": f"{type(exc).__name__}:{exc}", "resources": []}
+
+    def get_resource(self, resource_id: str, identity: Identity, workspace=None) -> ResourceManifest | None:
         try:
             payload = post_json(
-                self.base_url + "/resources/list",
-                {"identity": to_plain(identity), "workspace": to_plain(workspace) if workspace else None},
+                self.base_url + "/resources/get",
+                {"resource_id": resource_id, "identity": to_plain(identity), "workspace": to_plain(workspace) if workspace else None},
                 token=self.token,
             )
         except Exception:
-            return []
-        return [manifest_from_dict(item) for item in payload.get("resources", [])]
+            return None
+        if payload.get("status") != "ok":
+            return None
+        return manifest_from_dict(payload.get("resource", {}))
 
-    def catalog_meta(self, identity: Identity, workspace=None) -> dict[str, Any]:
+    def search_meta(self, identity: Identity, workspace=None) -> dict[str, Any]:
         try:
             return post_json(
-                self.base_url + "/catalog/meta",
+                self.base_url + "/resources/search-meta",
                 {"identity": to_plain(identity), "workspace": to_plain(workspace) if workspace else None},
                 token=self.token,
             )
@@ -219,6 +252,9 @@ class HttpTeamBrokerClient:
 class DisabledTeamClient:
     """Plugin-side null adapter used when no central broker URL is configured."""
 
+    def health(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {"status": "central_not_configured", "reason": "central_broker_url_required"}
+
     def register_owner_endpoint(self, *_args: Any, **_kwargs: Any) -> None:
         return None
 
@@ -231,10 +267,13 @@ class DisabledTeamClient:
     def revoke_resource(self, resource_id: str, _actor: Identity) -> dict[str, Any]:
         return {"status": "central_not_configured", "reason": "central_broker_url_required", "resource_id": resource_id}
 
-    def visible_resources(self, *_args: Any, **_kwargs: Any) -> list[ResourceManifest]:
-        return []
+    def search_resources(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {"status": "central_not_configured", "reason": "central_broker_url_required", "resources": []}
 
-    def catalog_meta(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+    def get_resource(self, *_args: Any, **_kwargs: Any) -> ResourceManifest | None:
+        return None
+
+    def search_meta(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {"status": "central_not_configured", "reason": "central_broker_url_required"}
 
     def upsert_project(self, project: ProjectRecord, _actor: Identity) -> dict[str, Any]:

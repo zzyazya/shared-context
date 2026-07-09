@@ -1,8 +1,53 @@
 from __future__ import annotations
 
+import re
+
 from ..contracts.models import Identity, ResourceManifest, WorkspaceRecord
 from ..contracts.policy import can_discover
 from ..contracts.risk import central_risk_flags, requires_confirmation_for_risks, risk_score_penalty, string_list
+
+QUERY_INTENT_ALIASES: dict[str, dict[str, set[str]]] = {
+    "workflow": {
+        "phrases": {"workflow", "workflows", "工作流", "流程", "步骤", "sop", "清单", "checklist"},
+        "terms": {"workflow", "工作流", "流程", "sop", "checklist", "清单"},
+        "types": {"workflow", "project_workflow"},
+    },
+    "skill": {
+        "phrases": {"skill", "skills", "技能", "能力", "方法论", "方法", "工具"},
+        "terms": {"skill", "技能", "能力", "方法论", "方法", "工具"},
+        "types": {"codex_skill", "cursor_skill", "project_skill"},
+    },
+    "rule": {
+        "phrases": {"rule", "rules", "规则", "规范", "约束", "要求"},
+        "terms": {"rule", "rules", "规则", "规范", "约束", "要求"},
+        "types": {"project_rule", "cursor_rule"},
+    },
+    "demo": {
+        "phrases": {"demo", "演示", "样例", "示例", "原型"},
+        "terms": {"demo", "演示", "样例", "示例", "原型", "prototype"},
+        "types": set(),
+    },
+    "plan": {
+        "phrases": {"plan", "方案", "计划", "规划", "设计"},
+        "terms": {"plan", "方案", "计划", "规划", "设计"},
+        "types": set(),
+    },
+}
+
+QUERY_STOP_TERMS = {
+    "当前",
+    "有没有",
+    "是否",
+    "可以",
+    "帮我",
+    "一下",
+    "一个",
+    "某个",
+    "这个",
+    "那个",
+    "需要",
+    "有没有做",
+}
 
 
 class RecommendationEngine:
@@ -25,6 +70,7 @@ class RecommendationEngine:
 
 def score_resource(resource: ResourceManifest, query: str, workspace: WorkspaceRecord | None) -> float:
     score = float(resource.quality.confidence)
+    query_features = analyze_query(query)
     haystack_parts = [
         resource.title,
         resource.description,
@@ -35,10 +81,16 @@ def score_resource(resource: ResourceManifest, query: str, workspace: WorkspaceR
         resource.resource_type,
     ]
     haystack = " ".join(haystack_parts).lower()
-    terms = [term.strip().lower() for term in query.split() if term.strip()]
+    terms = query_features["terms"]
     if terms:
         hits = sum(1 for term in terms if term in haystack)
-        score += min(0.3, hits * 0.1)
+        score += min(0.45, hits * 0.08)
+    if resource.resource_type in query_features["resource_types"]:
+        score += 0.25
+    if {item.lower() for item in resource.content_index.tags}.intersection(query_features["terms"]):
+        score += 0.12
+    if {item.lower() for item in resource.content_index.intents}.intersection(query_features["terms"]):
+        score += 0.12
     if workspace and resource.workspace_id == workspace.workspace_id:
         score += 0.2
     if resource.resource_type in {"project_rule", "cursor_rule", "codex_skill", "workflow"}:
@@ -47,6 +99,28 @@ def score_resource(resource: ResourceManifest, query: str, workspace: WorkspaceR
         score -= 0.5
     score -= risk_score_penalty(central_risk_flags(resource))
     return round(max(0.0, score), 4)
+
+
+def analyze_query(query: str) -> dict[str, set[str]]:
+    normalized = query.strip().lower()
+    terms: set[str] = set()
+    resource_types: set[str] = set()
+    for item in re.findall(r"[a-z0-9_.+#-]+", normalized):
+        if len(item) >= 2:
+            terms.add(item)
+    for alias in QUERY_INTENT_ALIASES.values():
+        if any(phrase in normalized for phrase in alias["phrases"]):
+            terms.update(alias["terms"])
+            resource_types.update(alias["types"])
+    for phrase in re.findall(r"[\u4e00-\u9fff]{2,}", normalized):
+        cleaned = phrase
+        for stop in QUERY_STOP_TERMS:
+            cleaned = cleaned.replace(stop, " ")
+        for chunk in cleaned.split():
+            if len(chunk) >= 2:
+                terms.add(chunk)
+    terms.difference_update({item.lower() for item in QUERY_STOP_TERMS})
+    return {"terms": terms, "resource_types": resource_types}
 
 
 def candidate_payload(resource: ResourceManifest, score: float, query: str) -> dict:
@@ -94,4 +168,3 @@ def recommend_reason(resource: ResourceManifest, query: str) -> str:
     if resource.resource_type in {"workflow", "codex_skill", "cursor_skill"}:
         return "能力或流程类资源，可复用到当前任务执行。"
     return "当前权限范围内可见的上下文资源。"
-

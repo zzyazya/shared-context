@@ -18,7 +18,10 @@ from ..contracts.models import (
 )
 from ..contracts.policy import PolicyError, PolicyGate
 from ..contracts.utils import sha256_file, stable_id, text_summary
+from .plugin_llm import LocalExtractionHints, build_local_extraction_hints
 from .state import repo_fingerprint_for_path
+
+SOURCE_IDENTITY_SCHEMA_VERSION = "source_identity.v1"
 
 DISCOVERY_EXCLUDE_DIRS = {
     ".git",
@@ -116,6 +119,7 @@ class LocalSourceReader:
         workspace: WorkspaceRecord | None,
         space: str,
         explicit_artifact: bool = False,
+        local_hints: LocalExtractionHints | None = None,
     ) -> ResourceManifest:
         self.gate.validate_local_path(
             path,
@@ -126,16 +130,35 @@ class LocalSourceReader:
         rel = display_path(path, root)
         asset_kind = resource_type_for_path(path, rel, explicit_artifact)
         source_hash = sha256_file(path, self.policies.max_read_bytes)
-        resource_id = stable_id("res", f"{identity.user_id}:{space}:{path.resolve()}")
+        repo_fingerprint = repo_fingerprint_for_path(root)
+        source_identity = source_identity_for_resource(
+            owner_user_id=identity.user_id,
+            space=space,
+            repo_fingerprint=repo_fingerprint,
+            relative_path=rel,
+            resource_type=asset_kind,
+        )
+        resource_id = stable_id("res", source_identity["owner_asset_key"])
         visibility = "private" if space == "personal" else "workspace"
         principals = [f"user:{identity.user_id}"]
         if workspace:
             principals.append(f"workspace:{workspace.workspace_id}")
+        title = title_for_path(path, text)
+        deterministic_tags = tags_for_resource(asset_kind, rel)
+        deterministic_intents = intents_for_resource(asset_kind)
+        local_hints = local_hints or build_local_extraction_hints(
+            title=title,
+            text=text,
+            resource_type=asset_kind,
+            source_display=rel,
+            deterministic_tags=deterministic_tags,
+            deterministic_intents=deterministic_intents,
+        )
         return ResourceManifest(
             resource_id=resource_id,
             resource_type=asset_kind,
-            title=title_for_path(path, text),
-            description="",
+            title=title,
+            description=local_hints.summary,
             owner_user_id=identity.user_id,
             space=space,  # type: ignore[arg-type]
             workspace_id=workspace.workspace_id if workspace else "",
@@ -144,10 +167,20 @@ class LocalSourceReader:
                 source_type="local_file",
                 locator=str(path.resolve()),
                 path_display=rel,
-                repo_fingerprint=repo_fingerprint_for_path(root),
+                repo_fingerprint=repo_fingerprint,
                 relative_path=rel,
                 last_known_hash=source_hash,
-                metadata={"asset_kind": asset_kind, "explicit_artifact": explicit_artifact},
+                metadata={
+                    "asset_kind": asset_kind,
+                    "explicit_artifact": explicit_artifact,
+                    "source_identity_schema": SOURCE_IDENTITY_SCHEMA_VERSION,
+                    "source_identity": source_identity,
+                    "owner_asset_key": source_identity["owner_asset_key"],
+                    "project_asset_key": source_identity["project_asset_key"],
+                    "local_preprocess": local_hints.metadata(),
+                    "project_context_role": local_hints.project_context_role,
+                    "project_binding_evidence": local_hints.project_binding_evidence,
+                },
             ),
             content_strategy=ContentStrategy(mode="source_read", max_bytes=self.policies.max_read_bytes),
             access=AccessPolicy(
@@ -157,10 +190,10 @@ class LocalSourceReader:
                 permission_hint="当前用户或当前工作区可读取",
             ),
             content_index=ContentIndex(
-                summary=text_summary(text),
-                tags=tags_for_resource(asset_kind, rel),
-                intents=intents_for_resource(asset_kind),
-                examples=[],
+                summary=local_hints.summary or text_summary(text),
+                tags=local_hints.tags,
+                intents=local_hints.intents,
+                examples=local_hints.examples,
             ),
             status="private" if space == "personal" else "shared",
         )
@@ -377,6 +410,41 @@ def resource_type_for_path(path: Path, rel: str, explicit_artifact: bool = False
     if ".agents" in parts:
         return "agent_asset"
     return "context_asset"
+
+
+def source_identity_for_resource(
+    *,
+    owner_user_id: str,
+    space: str,
+    repo_fingerprint: str,
+    relative_path: str,
+    resource_type: str,
+) -> dict[str, str]:
+    normalized_rel = normalize_identity_part(relative_path)
+    normalized_type = normalize_identity_part(resource_type)
+    normalized_repo = normalize_identity_part(repo_fingerprint)
+    normalized_space = normalize_identity_part(space or "workspace")
+    project_asset_key = ""
+    if normalized_space in {"workspace", "project", "team"} and normalized_repo and normalized_rel:
+        project_asset_key = stable_id("asset", f"project:{normalized_repo}:{normalized_rel}:{normalized_type}")
+    owner_asset_key = stable_id(
+        "asset",
+        f"owner:{owner_user_id}:{normalized_space}:{normalized_repo}:{normalized_rel}:{normalized_type}",
+    )
+    return {
+        "schema_version": SOURCE_IDENTITY_SCHEMA_VERSION,
+        "owner_user_id": owner_user_id,
+        "space": normalized_space,
+        "repo_fingerprint": normalized_repo,
+        "relative_path": normalized_rel,
+        "resource_type": normalized_type,
+        "owner_asset_key": owner_asset_key,
+        "project_asset_key": project_asset_key,
+    }
+
+
+def normalize_identity_part(value: str) -> str:
+    return str(value or "").replace("\\", "/").strip().strip("/").lower()
 
 
 def tags_for_resource(resource_type: str, rel: str) -> list[str]:

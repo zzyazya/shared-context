@@ -27,13 +27,27 @@ shared-context 是团队共享上下文与能力推荐插件。
 
 | 文件 | 产品同事怎么理解 | 什么时候点 |
 |---|---|---|
-| install_or_update.bat | 一键安装 / 更新 shared-context，并注册 Cursor / Codex / Claude Code 的 MCP；默认也会启动中央 Broker 和本机 Sidecar | 第一次使用、代码更新后、MCP 配置可能坏了时 |
-| start_services.bat | 启动后台服务：中央 Broker + 本机 Sidecar | 安装后服务没起来、重启电脑后要继续试用时 |
-| stop_services.bat | 停止后台服务：中央 Broker + 本机 Sidecar | 测试结束、想手动关掉 shared-context 后台服务时 |
+| install_or_update.bat | 一键安装 / 更新 shared-context，并注册 Cursor / Codex / Claude Code 的 MCP；默认启动本机 Sidecar，只有中央服地址指向本机时才启动中央 Broker | 第一次使用、代码更新后、MCP 配置可能坏了时 |
+| start_services.bat | 自动启动后台服务：中央服机器启动 Broker + Sidecar，普通成员机器只启动 Sidecar | 安装后服务没起来、重启电脑后要继续试用时 |
+| stop_services.bat | 自动停止后台服务：中央服机器停止 Broker + Sidecar，普通成员机器只停止本机 Sidecar | 测试结束、想手动关掉 shared-context 后台服务时 |
 | check_status.bat | 检查当前状态：服务是否启动、身份是否存在、工作区是否启用、中央服配置是否正常 | Agent 没反应、资源加载失败、想确认环境是否健康时 |
 | enable_workspace.bat | 启用一个项目工作区；双击后粘贴项目目录，如果没填 user_id 会继续提示填写 | Agent 里首次 @shared-context 没有自动完成启用时，作为备用入口 |
-| reset_local_state.bat | 只清理本机 shared-context 状态：身份、工作区记录、缓存、队列等；不清中央服资源，不移除 MCP 注册 | 想重新做本机初始化，但不想影响团队资源和 MCP 注册时 |
-| reset_all.bat | 全量重测清理：停止服务，清理本机状态、中央服本地文件状态、缓存，并移除 shared-context 自己写入的 MCP 注册 | 做产品冒烟测试、想从“刚装过之前”回到接近空白状态时 |
+| reset_local_state.bat | 停止本机 Sidecar，并只清理本机 shared-context 状态：身份、工作区记录、缓存、队列等；不清中央服资源，不移除 MCP 注册 | 想重新做本机初始化，但不想影响团队资源和 MCP 注册时 |
+| reset_all.bat | 自动判断清理范围：中央服机器会做中央服全量重置；普通成员机器会降级为本机重置 + 移除 MCP 注册，不会停止或清理远端中央服 | 做产品冒烟测试、想从“刚装过之前”回到接近空白状态时 |
+
+中央服文件默认不放在仓库目录里，而是在当前 Windows 用户目录：
+
+  %USERPROFILE%\.shared-context\team-broker
+
+里面会按产品视图分成：
+
+  overview
+  resources
+  projects
+  users
+  capabilities
+  timeline
+  indexes
 
 普通同事不要双击这些文件：
 
@@ -98,7 +112,7 @@ user_id 当前规则：
   3. 注册 Cursor MCP 配置。
   4. 注册 Codex MCP 配置。
   5. 注册 Claude Code 当前工作区 MCP 配置。
-  6. 默认启动后台中央 Broker 和本机 owner Sidecar，方便中央服按 resource_id 读取你已发布的资源。
+  6. 默认启动本机 owner Sidecar；如果这台机器就是团队配置里的中央服地址，则同时启动中央 Broker。
   7. 执行基础健康检查。
 
 一般新人直接双击 install_or_update.bat 即可。
@@ -110,6 +124,10 @@ user_id 当前规则：
 
 推荐方式是在 Cursor / Codex / Claude Code 中打开你的项目目录，然后在聊天窗口输入：
 
+  @shared-context 启用当前项目
+
+或：
+
   @shared-context 帮我加载当前项目规则
 
 如果你还没有初始化 shared-context，Agent 会在聊天里完成低心智初始化：
@@ -118,6 +136,8 @@ user_id 当前规则：
   2. 明确说明当前目录将作为 shared-context 工作区启用。
 
 Agent 会自动调用 MCP 工具完成启用、索引和后续推荐。普通新人不需要手工执行底层初始化命令；公共项目建立仍需要负责人显式确认。
+
+这里的“启用当前项目”是 shared-context 的上下文接入动作，不是启动服务器项目。Agent 不应该因此去运行 npm、Java、Python、数据库或后端服务命令，而应该优先调用 shared-context MCP。
 
 示例工作区：
 
@@ -199,6 +219,21 @@ Context Pack 会明确告诉 Agent：
   - Agent 不能声称读过哪些资源。
   - 哪些团队或同事资源必须继续通过 shared-context 访问。
 
+个人权限也优先在 Agent 里设置，不要求普通同事打开命令行。
+
+常用说法：
+
+  @shared-context 关闭团队分享，只保留本机推荐
+  @shared-context 允许团队共享
+  @shared-context 恢复默认权限
+  @shared-context 查看当前权限
+
+Agent 应该先说明会改变哪些本机个人权限，例如是否允许发布到团队、是否连接 Team Broker、是否允许 owner-side read-through、是否允许个人资产发现。用户确认后，Agent 再调用 set_personal_permissions_tool 写入本机策略。
+
+重要边界：
+
+  这只是本机个人权限，不是团队权限。它不会设置项目负责人，不会授予别人团队访问权，也不会修改中央服资源 ACL。
+
 
 八、登记一个 artifact
 
@@ -245,6 +280,7 @@ Agent 应该先说明要发布的资源、可见范围和风险边界，再继�
 普通新人一般不需要做本节。
 
 如果你负责第一批团队内网试用，可以在试用机器上先双击 start_services.bat 启动本机 Broker / Sidecar。
+新版 start_services.bat 是自动模式：如果团队配置里的中央服地址就是本机，例如 http://10.3.151.53:8766 指向这台试用机器，它会启动 Broker；如果中央服地址指向别的机器，它只启动本机 Sidecar，不会在每个成员电脑上各开一套中央服。
 正式内网 Broker 要绑定固定 IP、端口或 token 时，由技术负责人按 README 的服务部署说明处理。
 
 然后在仓库的 shared-context.config.json 中维护中央服地址：
@@ -259,7 +295,7 @@ Agent 应该先说明要发布的资源、可见范围和风险边界，再继�
 
 团队成员 git pull / svn update 后，只需要重新双击 install_or_update.bat。安装脚本会把这份团队默认配置写入本机，不需要每个人手工配置 IP。
 
-安装脚本默认会在成员机器上启动后台中央 Broker 和本机 owner Sidecar。
+安装脚本默认会在成员机器上启动本机 owner Sidecar；只有中央服地址指向本机时才启动后台中央 Broker。
 
 当前第一版存储仍是本地 JSON 文件视图，不是中心数据库。目录按 overview / resources / projects / users / capabilities / timeline / indexes 组织。
 
@@ -324,13 +360,18 @@ Agent 应该先说明要发布的资源、可见范围和风险边界，再继�
 
   双击 reset_local_state.bat。
 
-这只清理本机 shared-context 状态，不修改你的业务项目文件，也不移除 MCP 注册。
+这会停止本机 Sidecar，并只清理本机 shared-context 状态；不修改你的业务项目文件，不移除 MCP 注册，也不清中央服资源。
 
 如果是产品冒烟测试，想回到接近空白状态重新测：
 
   双击 reset_all.bat。
 
-reset_all.bat 会停止服务、清理本机状态、清理本机模拟中央服文件状态，并移除 shared-context 自己写入的 MCP 注册。它不会删除你的业务项目代码。
+reset_all.bat 会先判断中央服地址是不是指向本机：
+
+  - 如果这台电脑不是中央服机器：只停止本机 Sidecar，清理本机状态，并移除 shared-context 自己写入的 MCP 注册；不会停止或清理远端中央服。
+  - 如果这台电脑就是中央服机器：会提示输入 RESET CENTRAL，然后才停止 Broker / Sidecar，清理本机状态和本机中央服文件状态，并移除 MCP 注册。
+
+它不会删除你的业务项目代码。
 
 
 十二、新人最短路径

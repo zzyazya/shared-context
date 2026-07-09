@@ -5,7 +5,9 @@ from pathlib import Path
 from ...contracts.models import LocalPolicies, WorkspaceRecord
 from ...contracts.policy import PolicyError, PolicyGate
 from ...contracts.utils import sha256_file, stable_id
+from ..plugin_llm import build_local_extraction_hints
 from ..source_reader import contains_secret, read_text_limited
+from ..source_reader import intents_for_resource, tags_for_resource, title_for_path
 from .models import Material, MaterialBundle, SourceRef
 
 
@@ -30,18 +32,30 @@ class WorkspaceMaterialBuilder:
                 content_hash = stable_id("unreadable", f"{ref.uri}:{type(exc).__name__}:{exc}")
                 access_status = "forbidden"
                 risk_flags = [str(exc)]
+            resource_type = str(ref.metadata.get("resource_type", "context_asset"))
+            local_hints = None
+            if access_status == "readable_now" and not risk_flags:
+                local_hints = build_local_extraction_hints(
+                    title=title_for_path(path, text),
+                    text=text,
+                    resource_type=resource_type,
+                    source_display=ref.source_display,
+                    deterministic_tags=tags_for_resource(resource_type, ref.source_display),
+                    deterministic_intents=intents_for_resource(resource_type),
+                )
             materials.append(
                 Material(
                     material_id=stable_id("mat", f"{event_type}:{ref.uri}:{content_hash}"),
-                    material_type=str(ref.metadata.get("material_type") or "workspace_rule"),
+                    material_type=str(ref.metadata.get("material_type") or "project_rule_candidate"),
                     source_ref=ref,
                     content_hash=content_hash,
                     text=text,
                     access_status=access_status,
                     metadata={
-                        "resource_type": ref.metadata.get("resource_type", "context_asset"),
+                        "resource_type": resource_type,
                         "risk_flags": risk_flags,
                         "text_size": len(text),
+                        "local_extraction_hints": local_hints,
                     },
                 )
             )
