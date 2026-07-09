@@ -16,6 +16,7 @@ from shared_context.contracts.models import (
     MaintenanceJob,
     ResourceManifest,
     ResourceSource,
+    WorkspaceRecord,
 )
 from shared_context.plugin.recommendation import RecommendationEngine
 from shared_context.plugin.sidecar import LocalSidecar
@@ -277,6 +278,85 @@ def test_publish_defers_steward_llm_when_sync_publish_disabled(monkeypatch, tmp_
     assert any(item["action_type"] == "llm_deferred_to_maintenance" for item in actions)
     assert jobs[0]["job_type"] == "central_steward_retry_classification"
     assert jobs[0]["payload"]["retryable"] is True
+
+
+def test_workspace_scope_search_returns_team_resources_bound_to_workspace(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH", "0")
+    team = tmp_path / "team"
+    broker = TeamBroker(team)
+    actor = Identity(user_id="gz1001", local_device_id="device_gz1001", team_id="weiguang")
+    workspace = WorkspaceRecord(
+        workspace_id="agent",
+        root_path=str(tmp_path / "agent"),
+        display_name="agent",
+        opened_by_agent="cursor",
+    )
+    resource = ResourceManifest(
+        resource_id="res_demo_workflow",
+        resource_type="cursor_rule",
+        title="Demo 快速开发工作流",
+        owner_user_id=actor.user_id,
+        workspace_id=workspace.workspace_id,
+        space="team",
+        visibility="team",
+        source=ResourceSource(
+            source_type="owner_local_file",
+            locator="owner-local-resource-locator",
+            path_display=".cursor/rules/mvp-demo.mdc",
+            relative_path=".cursor/rules/mvp-demo.mdc",
+            owner_endpoint_id=actor.local_device_id,
+            last_known_hash="sha256:demo-workflow",
+        ),
+        content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
+        content_index=ContentIndex(
+            summary="用于快速验证技术方案或框架能力的 Demo 工作流。",
+            tags=["cursor-rule"],
+            intents=["Demo 快速验证"],
+        ),
+        status="shared",
+    )
+    generic = ResourceManifest(
+        resource_id="res_service_start",
+        resource_type="cursor_skill",
+        title="AINPC Service Start",
+        owner_user_id=actor.user_id,
+        workspace_id=workspace.workspace_id,
+        space="team",
+        visibility="team",
+        source=ResourceSource(
+            source_type="owner_local_file",
+            locator="owner-local-resource-locator",
+            path_display="AINPC_niew/.cursor/skills/ainpc-service-start/SKILL.md",
+            relative_path="AINPC_niew/.cursor/skills/ainpc-service-start/SKILL.md",
+            owner_endpoint_id=actor.local_device_id,
+            last_known_hash="sha256:service-start",
+        ),
+        content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
+        content_index=ContentIndex(
+            summary="Start the backend service and continue the startup workflow.",
+            tags=["cursor-skill"],
+            intents=["服务启动"],
+        ),
+        status="shared",
+    )
+
+    broker.publish_resource(resource, actor)
+    broker.publish_resource(generic, actor)
+    result = broker.registry.search_resources(
+        actor,
+        workspace=workspace,
+        query="当前有没有做demo的工作流",
+        scope="workspace",
+        limit=5,
+        rerank="off",
+    )
+
+    assert result["status"] == "ok"
+    assert result["resources"]
+    assert result["resources"][0]["resource_id"] == "res_demo_workflow"
+    assert result["candidate_pool_size"] == 2
 
 
 def test_central_llm_doctor_reports_resolved_url_without_key(monkeypatch) -> None:

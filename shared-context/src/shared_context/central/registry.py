@@ -768,7 +768,7 @@ class CentralRegistry:
                 continue
             if not can_discover(identity, resource, workspace):
                 continue
-            if scope not in {"all", "local"} and resource.space != scope and resource.visibility != scope:
+            if not resource_matches_search_scope(resource, doc, scope, workspace):
                 continue
             score = score_search_doc(doc, query_plan, workspace)
             if score <= 0 and query.strip():
@@ -1784,12 +1784,27 @@ def score_search_doc(doc: dict[str, Any], query_plan: dict[str, Any], workspace:
             str(doc.get("resource_type", "")),
         ]
     ).lower()
+    title = str(doc.get("title", "")).lower()
+    summary = str(doc.get("summary_short", "")).lower()
+    question_types = set(query_plan.get("question_types", []))
+    doc_question_types = set(doc.get("question_types", []))
     if terms:
         score += min(0.5, sum(1 for term in terms if str(term).lower() in haystack) * 0.06)
     if doc.get("resource_type") in set(query_plan.get("type_hints", [])):
         score += 0.3
-    if set(doc.get("question_types", [])).intersection(set(query_plan.get("question_types", []))):
+    if doc_question_types.intersection(question_types):
         score += 0.25
+    if "demo_workflow" in question_types:
+        if "demo_workflow" in doc_question_types:
+            score += 0.35
+        else:
+            score -= 0.2
+        if any(marker in title for marker in ["demo", "演示", "示例", "样例", "原型"]):
+            score += 0.25
+        elif any(marker in summary for marker in ["demo", "演示", "示例", "样例", "原型"]):
+            score += 0.12
+    if {"workflow", "工作流"}.intersection(terms) and any(marker in title for marker in ["workflow", "工作流", "流程"]):
+        score += 0.12
     if set(doc.get("project_ids", [])).intersection(set(query_plan.get("project_hints", []))):
         score += 0.25
     if doc.get("owner_user_id") in set(query_plan.get("user_hints", [])):
@@ -1800,6 +1815,23 @@ def score_search_doc(doc: dict[str, Any], query_plan: dict[str, Any], workspace:
         score += 0.12
     score -= risk_score_penalty(string_list(doc.get("risk_flags")))
     return round(max(0.0, score), 4)
+
+
+def resource_matches_search_scope(
+    resource: ResourceManifest,
+    doc: dict[str, Any],
+    scope: str,
+    workspace: WorkspaceRecord | None,
+) -> bool:
+    if scope in {"", "all", "local"}:
+        return True
+    if scope in {"workspace", "project"} and workspace:
+        workspace_id = workspace.workspace_id
+        if workspace_id and (doc.get("workspace_id") == workspace_id or workspace_id in set(string_list(doc.get("project_ids")))):
+            return True
+        if scope == "workspace":
+            return False
+    return resource.space == scope or resource.visibility == scope
 
 
 def should_use_search_rerank(scored: list[tuple[float, dict[str, Any], ResourceManifest]], rerank: str) -> bool:
