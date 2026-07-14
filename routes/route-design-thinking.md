@@ -577,6 +577,8 @@ Hook capture 必须发生在 workspace event throttle 之前。
 
 Artifact Inbox 和 conversation inbox 是两条独立输入：前者记录“Agent 真正改了哪些设计文件”，后者记录“用户和 AI 为什么这样讨论”。二者在治理时通过时间、窗口和设计对象关联，但不能互相代替。
 
+Artifact Inbox 仍是 Design Route 的 `.md/.mdc` 观察队列，不升级为身份 Registry。Artifact 分类通过后，必须把 typed observation 交给公共 `Local Artifact Registry`：Registry 决定 local / canonical artifact identity、完整版本 hash、binding、rename / copy 和 route claim；Design Route 只追加 `design_artifact` 或 `artifact_member` claim。`source_reader`、Artifact Inbox 和 LLM 均不得再按 path + resource_type 各自生成资源 ID。
+
 稳态正文获取优先级：
 
 | Agent | 当前聊天正文来源 |
@@ -606,6 +608,27 @@ raw_text_included=false
 ```
 
 每次治理前仍执行与历史相同的安全投影：精确重复去除、同 turn 多个 assistant 片段只保留 final、原生 summary 作为候选线索、与设计无关的窗口增量由 LLM 写 negative cache。Hook 并不绕过这些规则。
+
+### 4.1.5 迁入公共 Conversation Governance Runtime
+
+跨 Agent Resolver、Source Catalog、安全 projection、adoption / backfill / catch-up、cursor、任务 lease 和崩溃恢复迁入公共 `conversation_governance`；Design Route 继续提供 consumer policy：
+
+```text
+route_scope = design_thinking
+consumer_partition = workspace
+lookback_days = 30
+projection_profile = design_conversation_v1
+batch policy = 保持当前 Design 治理行为
+priority / retry / timeout = Design 现有策略
+```
+
+以下内容绝不抽入公共层：Design 事件优先级、`related_artifact_hints`、Artifact Inbox / DesignArtifactIndexer、Design SourceCollector / Material、Object / Value / Binding Gate、Design LLM、candidate / negative cache、Effect 和中央发布策略。
+
+公共身份拆为稳定 `source_ref_id`、`source_generation`、按 profile/range 生成的 `projection_ref_id` 和 Route 独立 `consumer_binding_id`。30 天查询参数、projection version 和 adoption boundary 不能进入原生聊天身份；同一聊天供 User Distillation 使用 14 天投影时仍是同一个 source，但两个 Route 的 cursor、processed outcome 和 negative cache 完全隔离。
+
+旧 Design runtime 原子迁入带 lease / WAL 的公共控制面：保持既有 adoption boundary，不重开历史；旧 `running` task 转为 lease-expired，校验 bootstrap、live watermark、cursor、pending 和 coverage 数量后切换 active generation。迁移失败不启动新 writer，旧目录保持只读备份；最终运行态只有公共 scheduler，不保留第二套 Design scheduler。
+
+本次抽取必须继续满足：30 天历史、14 天 Inbox retention、当前增量优先、同一 worker pass 可消费首个 backfill、失败不推进 cursor、backfill 期间 catch-up、跨 Agent 去重、清理后 coverage gap 和长时静默生产器 Route 无关。
 
 ### 4.2 MaterialBuilder
 
