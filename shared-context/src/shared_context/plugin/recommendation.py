@@ -30,7 +30,7 @@ QUERY_INTENT_ALIASES: dict[str, dict[str, set[str]]] = {
     "plan": {
         "phrases": {"plan", "方案", "计划", "规划", "设计"},
         "terms": {"plan", "方案", "计划", "规划", "设计"},
-        "types": set(),
+        "types": {"design_artifact", "design_evolution"},
     },
 }
 
@@ -60,7 +60,12 @@ class RecommendationEngine:
         scope: str = "all",
         limit: int = 10,
     ) -> list[dict]:
-        visible = [item for item in resources if can_discover(identity, item, workspace)]
+        visible = [
+            item
+            for item in resources
+            if can_discover(identity, item, workspace)
+            and item.source.metadata.get("submission_mode") != "design_change_proposal"
+        ]
         if scope not in {"all", "local"}:
             visible = [item for item in visible if item.space == scope or item.visibility == scope]
         scored = [(score_resource(item, query, workspace), item) for item in visible]
@@ -79,6 +84,9 @@ def score_resource(resource: ResourceManifest, query: str, workspace: WorkspaceR
         " ".join(resource.content_index.intents),
         " ".join(resource.content_index.examples),
         resource.resource_type,
+        str(resource.source.metadata.get("canonical_name", "")),
+        " ".join(string_list(resource.source.metadata.get("object_aliases"))),
+        " ".join(string_list(resource.source.metadata.get("module_terms"))),
     ]
     haystack = " ".join(haystack_parts).lower()
     terms = query_features["terms"]
@@ -95,6 +103,26 @@ def score_resource(resource: ResourceManifest, query: str, workspace: WorkspaceR
         score += 0.2
     if resource.resource_type in {"project_rule", "cursor_rule", "codex_skill", "workflow"}:
         score += 0.05
+    normalized_query = query.casefold()
+    current_solution_query = "方案" in normalized_query and any(
+        marker in normalized_query for marker in ["当前", "现在", "实际", "是什么", "怎么样"]
+    )
+    rationale_query = any(marker in normalized_query for marker in ["为什么", "为何", "原因", "取舍", "改动", "修改"])
+    if current_solution_query:
+        if resource.resource_type == "design_artifact":
+            score += 0.6
+        elif resource.resource_type == "design_evolution":
+            score += 0.15
+    if rationale_query:
+        if resource.resource_type == "design_evolution":
+            score += 0.5
+        elif resource.resource_type == "design_artifact":
+            score += 0.08
+    lifecycle = str(resource.source.metadata.get("lifecycle_state", ""))
+    if lifecycle == "current":
+        score += 0.12
+    elif lifecycle == "superseded":
+        score -= 0.8
     if resource.status in {"deprecated", "revoked"}:
         score -= 0.5
     score -= risk_score_penalty(central_risk_flags(resource))
@@ -114,11 +142,15 @@ def analyze_query(query: str) -> dict[str, set[str]]:
             resource_types.update(alias["types"])
     for phrase in re.findall(r"[\u4e00-\u9fff]{2,}", normalized):
         cleaned = phrase
-        for stop in QUERY_STOP_TERMS:
+        for stop in [*QUERY_STOP_TERMS, "为什么", "是什么", "怎么样", "实际", "方案", "设计", "原因", "模块"]:
             cleaned = cleaned.replace(stop, " ")
-        for chunk in cleaned.split():
+        for chunk in re.split(r"[\s的了和与及或是要中里上下]+", cleaned):
             if len(chunk) >= 2:
                 terms.add(chunk)
+                if len(chunk) <= 12:
+                    for width in (2, 3, 4):
+                        if len(chunk) >= width:
+                            terms.update(chunk[index:index + width] for index in range(len(chunk) - width + 1))
     terms.difference_update({item.lower() for item in QUERY_STOP_TERMS})
     return {"terms": terms, "resource_types": resource_types}
 
@@ -145,6 +177,15 @@ def candidate_payload(resource: ResourceManifest, score: float, query: str) -> d
         "summary": resource.content_index.summary,
         "tags": resource.content_index.tags,
         "intents": resource.content_index.intents,
+        "module_terms": string_list(resource.source.metadata.get("module_terms")),
+        "design_domain": str(resource.source.metadata.get("design_domain", "")),
+        "object_kind": str(resource.source.metadata.get("object_kind", "")),
+        "design_object_key": str(resource.source.metadata.get("design_object_key", "")),
+        "canonical_name": str(resource.source.metadata.get("canonical_name", "")),
+        "object_aliases": string_list(resource.source.metadata.get("object_aliases")),
+        "document_role": str(resource.source.metadata.get("document_role", "")),
+        "lifecycle_state": str(resource.source.metadata.get("lifecycle_state", "")),
+        "relative_path_display": resource.source.relative_path,
         "confidence": score,
         "recommend_reason": recommend_reason(resource, query),
         "central_view_route": str(resource.source.metadata.get("central_view_route", "")),

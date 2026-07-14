@@ -126,10 +126,33 @@ def owner_advertise_host(config: dict[str, Any], central_url: str = "") -> str:
     central_host = urlparse(central_url).hostname or ""
     if central_host in {"127.0.0.1", "localhost", "::1"}:
         return "127.0.0.1"
+    routed_host = routed_local_ip_for(central_url)
+    if routed_host:
+        return routed_host
     hostname = socket.getfqdn() or socket.gethostname()
     if hostname and hostname not in {"localhost", "localhost.localdomain"}:
         return hostname
     return socket.gethostname()
+
+
+def routed_local_ip_for(url: str) -> str:
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    if not host or host in {"127.0.0.1", "localhost", "::1"}:
+        return ""
+    port = int(parsed.port or (443 if parsed.scheme == "https" else 80))
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_DGRAM)
+    try:
+        sock.connect((host, port))
+        address = sock.getsockname()[0]
+    except OSError:
+        return ""
+    finally:
+        sock.close()
+    if not address or address.startswith("127.") or address == "::1":
+        return ""
+    return address
 
 
 def merge_config(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:

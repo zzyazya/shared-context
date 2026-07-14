@@ -12,8 +12,11 @@ from .contracts.paths import ContextPaths
 from .installer import (
     install_all_agent_mcp,
     install_claude_code_mcp,
+    install_claude_code_hooks,
+    install_codex_hooks,
     install_codex_mcp_config,
     install_codex_mcp_snippet,
+    install_cursor_hooks,
     install_cursor_mcp,
     install_shared_context_config,
     uninstall_all_agent_mcp,
@@ -50,6 +53,7 @@ def is_success_status(status: str) -> bool:
         "started",
         "start_requested",
         "already_running",
+        "readable_now",
     }
 
 
@@ -147,10 +151,9 @@ def build_parser() -> argparse.ArgumentParser:
     trigger = sub.add_parser("trigger")
     trigger_sub = trigger.add_subparsers(dest="trigger_command", required=True)
     trigger_run = trigger_sub.add_parser("run")
-    trigger_run.add_argument("--event", default="explicit_refresh", choices=["explicit_refresh", "service_reconcile", "idle_tick"])
+    trigger_run.add_argument("--event", default="explicit_refresh", choices=["explicit_refresh", "service_reconcile"])
     trigger_run.add_argument("--workspace-path", default=".")
     trigger_run.add_argument("--all-workspaces", action="store_true")
-    trigger_run.add_argument("--idle-seconds", type=int, default=0)
     trigger_run.add_argument("--min-interval-seconds", type=int, default=-1)
     trigger_run.add_argument("--force", action="store_true")
 
@@ -306,14 +309,13 @@ def dispatch(args: argparse.Namespace, sidecar: LocalSidecar) -> dict[str, Any]:
             force=getattr(args, "force", False),
         )
     if command == "index":
-        return sidecar.index_workspace_assets(args.workspace_path)
+        return sidecar.emit_context_event(args.workspace_path, event_name="index_workspace", source="cli")
     if command == "trigger":
         if args.trigger_command == "run":
             min_interval = args.min_interval_seconds if args.min_interval_seconds >= 0 else None
             return sidecar.run_context_triggers(
                 workspace_path=args.workspace_path,
                 trigger_name=args.event,
-                idle_seconds=args.idle_seconds,
                 min_interval_seconds=min_interval,
                 force=args.force,
                 all_workspaces=args.all_workspaces,
@@ -421,10 +423,12 @@ def dispatch(args: argparse.Namespace, sidecar: LocalSidecar) -> dict[str, Any]:
             config_result = install_shared_context_config(Path(args.home) if args.home else None)
             if args.target == "cursor":
                 result = install_cursor_mcp(Path(args.path) if args.path else None)
+                result["hooks"] = install_cursor_hooks()
                 result["config"] = config_result
                 return result
             if args.target == "codex":
                 result = install_codex_mcp_config(Path(args.path) if args.path else None)
+                result["hooks"] = install_codex_hooks()
                 result["config"] = config_result
                 return result
             if args.target == "codex-snippet":
@@ -433,6 +437,7 @@ def dispatch(args: argparse.Namespace, sidecar: LocalSidecar) -> dict[str, Any]:
                 return result
             if args.target == "claude-code":
                 result = install_claude_code_mcp(Path(args.workspace_path))
+                result["hooks"] = install_claude_code_hooks()
                 result["config"] = config_result
                 return result
             if args.target == "all":

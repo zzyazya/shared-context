@@ -81,6 +81,7 @@ class ProjectRecord:
 @dataclass
 class LocalPolicies:
     route_enabled: bool = True
+    hook_observation_enabled: bool = True
     upload_enabled: bool = True
     share_enabled: bool = True
     workspace_index_enabled: bool = True
@@ -176,6 +177,22 @@ class ResourceManifest:
     @property
     def id(self) -> str:
         return self.resource_id
+
+
+@dataclass
+class GeneratedContentRevision:
+    resource_id: str
+    revision: int
+    content: str
+    content_hash: str
+    parent_revision: int = 0
+    base_content_hash: str = ""
+    content_format: str = "markdown"
+    governance_run_id: str = ""
+    source_hashes: list[str] = field(default_factory=list)
+    artifact_refs: list[str] = field(default_factory=list)
+    coverage: dict[str, Any] = field(default_factory=dict)
+    generated_at: str = field(default_factory=now_iso)
 
 
 @dataclass

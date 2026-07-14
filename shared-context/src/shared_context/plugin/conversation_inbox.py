@@ -1,0 +1,560 @@
+from __future__ import annotations
+
+import json
+import os
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from ..contracts.models import WorkspaceRecord
+from ..contracts.utils import now_iso, sha256_text, stable_id
+from .artifact_provenance import transcript_artifact_observations
+from .state import LocalState
+
+
+INBOX_SCHEMA_VERSION = "conversation_inbox.v1"
+INBOX_RETENTION_DAYS = 14
+INBOX_PRUNE_INTERVAL_SECONDS = 24 * 60 * 60
+INBOX_TEXT_LIMIT = 12000
+
+
+class ConversationInbox:
+    """Local hook-captured conversation deltas. Raw text never enters ContextEvent or audit."""
+
+    def __init__(self, state: LocalState):
+        self.state = state
+        self.store = state.store
+        self.root = state.paths.conversation_inbox
+        self.index_path = state.paths.conversation_inbox_index
+
+    def capture(
+        self,
+        agent_name: str,
+        native_hook_event: str,
+        raw_input: dict[str, Any],
+        workspace: WorkspaceRecord,
+        safe_refs: dict[str, Any],
+    ) -> dict[str, Any]:
+        window_id_hash = str(safe_refs.get("window_id_hash", ""))
+        session_id_hash = str(safe_refs.get("session_id_hash", ""))
+        inbox_ref_id = self.ref_id(workspace.workspace_id, agent_name, window_id_hash, session_id_hash)
+        now_epoch = int(time.time())
+        self.prune_expired(inbox_ref_id=inbox_ref_id, now_epoch=now_epoch)
+        role, text = hook_message(native_hook_event, raw_input)
+        if not role or not text:
+            return {
+                "status": "no_supported_text",
+                "inbox_ref_id": inbox_ref_id,
+                "inbox_high_watermark": self.high_watermark(inbox_ref_id),
+                "captured_count": 0,
+                "raw_text_in_event": False,
+            }
+
+        cleaned = clean_inbox_text(text)
+        if not cleaned:
+            return {
+                "status": "no_supported_text",
+                "inbox_ref_id": inbox_ref_id,
+                "inbox_high_watermark": self.high_watermark(inbox_ref_id),
+                "captured_count": 0,
+                "raw_text_in_event": False,
+            }
+
+        observed_at = str(raw_input.get("timestamp") or raw_input.get("observed_at") or now_iso())
+        turn_ref = first_scalar(raw_input, ["turn_id", "turnId", "generation_id", "generationId", "message_id", "messageId"])
+        content_hash = sha256_text(f"{role}:{cleaned}")
+        dedupe_key = sha256_text(f"{role}:{content_hash}:{turn_ref}") if turn_ref else ""
+
+        with self.store.lock():
+            data = self.store.read_json(self.index_path, {"schema_version": INBOX_SCHEMA_VERSION, "windows": {}})
+            windows = dict(data.get("windows", {}))
+            current = dict(windows.get(inbox_ref_id, {}))
+            recent_keys = list(current.get("recent_dedupe_keys", []))
+            duplicate = bool(dedupe_key and dedupe_key in recent_keys)
+            if not turn_ref:
+                duplicate = duplicate or (
+                    str(current.get("last_role_hash", "")) == f"{role}:{content_hash}"
+                    and now_epoch - int(current.get("last_capture_epoch", 0) or 0) <= 30
+                )
+            if duplicate:
+                return {
+                    "status": "duplicate",
+                    "inbox_ref_id": inbox_ref_id,
+                    "inbox_high_watermark": int(current.get("high_watermark", 0) or 0),
+                    "captured_count": 0,
+                    "raw_text_in_event": False,
+                }
+
+            cursor = int(current.get("high_watermark", 0) or 0) + 1
+            record = {
+                "schema_version": INBOX_SCHEMA_VERSION,
+                "inbox_ref_id": inbox_ref_id,
+                "workspace_id": workspace.workspace_id,
+                "agent_name": normalize_agent(agent_name),
+                "window_id_hash": window_id_hash,
+                "session_id_hash": session_id_hash,
+                "cursor": cursor,
+                "role": role,
+                "text": cleaned,
+                "content_hash": content_hash,
+                "turn_ref_hash": stable_id("turn", turn_ref) if turn_ref else "",
+                "observed_at": observed_at,
+                "captured_at_epoch": now_epoch,
+                "native_hook_event": str(native_hook_event),
+                "retention_days": INBOX_RETENTION_DAYS,
+                "central_publish_forbidden": True,
+            }
+            self.store.append_jsonl(self.path_for(inbox_ref_id), record)
+            if dedupe_key:
+                recent_keys.append(dedupe_key)
+            current.update(
+                {
+                    "schema_version": INBOX_SCHEMA_VERSION,
+                    "inbox_ref_id": inbox_ref_id,
+                    "workspace_id": workspace.workspace_id,
+                    "agent_name": normalize_agent(agent_name),
+                    "window_id_hash": window_id_hash,
+                    "session_id_hash": session_id_hash,
+                    "high_watermark": cursor,
+                    "first_observed_at": str(current.get("first_observed_at") or observed_at),
+                    "last_observed_at": observed_at,
+                    "retained_from_cursor": int(current.get("retained_from_cursor", 0) or cursor),
+                    "retained_record_count": int(current.get("retained_record_count", 0) or 0) + 1,
+                    "last_pruned_epoch": int(current.get("last_pruned_epoch", 0) or now_epoch),
+                    "retention_cutoff_epoch": int(
+                        current.get("retention_cutoff_epoch", 0)
+                        or now_epoch - INBOX_RETENTION_DAYS * 24 * 60 * 60
+                    ),
+                    "last_role_hash": f"{role}:{content_hash}",
+                    "last_capture_epoch": now_epoch,
+                    "recent_dedupe_keys": recent_keys[-128:],
+                    "raw_text_stored_in_local_queue": True,
+                    "retention_days": INBOX_RETENTION_DAYS,
+                    "updated_at": now_iso(),
+                }
+            )
+            windows[inbox_ref_id] = current
+            self.store.write_json(
+                self.index_path,
+                {
+                    **data,
+                    "schema_version": INBOX_SCHEMA_VERSION,
+                    "updated_at": now_iso(),
+                    "windows": windows,
+                    "raw_text_in_index": False,
+                },
+            )
+        return {
+            "status": "captured",
+            "inbox_ref_id": inbox_ref_id,
+            "inbox_high_watermark": cursor,
+            "captured_count": 1,
+            "role": role,
+            "raw_text_in_event": False,
+        }
+
+    def high_watermark(self, inbox_ref_id: str) -> int:
+        data = self.store.read_json(self.index_path, {"windows": {}})
+        return int(data.get("windows", {}).get(inbox_ref_id, {}).get("high_watermark", 0) or 0)
+
+    def path_for(self, inbox_ref_id: str) -> Path:
+        return self.root / f"{inbox_ref_id}.jsonl"
+
+    def prune_expired(
+        self,
+        workspace_id: str = "",
+        inbox_ref_id: str = "",
+        now_epoch: int | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Apply the local retention cutoff without changing monotonic inbox cursors."""
+
+        current_epoch = int(time.time()) if now_epoch is None else int(now_epoch)
+        cutoff_epoch = current_epoch - INBOX_RETENTION_DAYS * 24 * 60 * 60
+        checked = 0
+        pruned_records = 0
+        with self.store.lock():
+            data = self.store.read_json(self.index_path, {"schema_version": INBOX_SCHEMA_VERSION, "windows": {}})
+            windows = dict(data.get("windows", {}))
+            for ref_id, item in list(windows.items()):
+                if inbox_ref_id and ref_id != inbox_ref_id:
+                    continue
+                current = dict(item)
+                if workspace_id and str(current.get("workspace_id", "")) != workspace_id:
+                    continue
+                last_pruned_epoch = int(current.get("last_pruned_epoch", 0) or 0)
+                if not force and current_epoch - last_pruned_epoch < INBOX_PRUNE_INTERVAL_SECONDS:
+                    continue
+                checked += 1
+                try:
+                    removed, current = self._prune_window_locked(ref_id, current, cutoff_epoch, current_epoch)
+                except OSError as exc:
+                    current["last_prune_error"] = type(exc).__name__
+                    current["updated_at"] = now_iso()
+                    windows[ref_id] = current
+                    continue
+                pruned_records += removed
+                current.pop("last_prune_error", None)
+                windows[ref_id] = current
+            if checked:
+                self.store.write_json(
+                    self.index_path,
+                    {
+                        **data,
+                        "schema_version": INBOX_SCHEMA_VERSION,
+                        "updated_at": now_iso(),
+                        "windows": windows,
+                        "raw_text_in_index": False,
+                        "retention_days": INBOX_RETENTION_DAYS,
+                        "last_retention_run_epoch": current_epoch,
+                    },
+                )
+        return {
+            "status": "ok",
+            "checked_windows": checked,
+            "pruned_records": pruned_records,
+            "retention_days": INBOX_RETENTION_DAYS,
+        }
+
+    def _prune_window_locked(
+        self,
+        inbox_ref_id: str,
+        current: dict[str, Any],
+        cutoff_epoch: int,
+        now_epoch: int,
+    ) -> tuple[int, dict[str, Any]]:
+        path = self.path_for(inbox_ref_id)
+        retained: list[dict[str, Any]] = []
+        removed = 0
+        pruned_through_cursor = int(current.get("pruned_through_cursor", 0) or 0)
+        if path.is_file():
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        removed += 1
+                        continue
+                    if not isinstance(record, dict):
+                        removed += 1
+                        continue
+                    record_epoch = record_capture_epoch(record)
+                    if record_epoch is None or record_epoch < cutoff_epoch:
+                        removed += 1
+                        pruned_through_cursor = max(pruned_through_cursor, int(record.get("cursor", 0) or 0))
+                        continue
+                    retained.append(record)
+            if removed:
+                body = "".join(
+                    json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n"
+                    for item in retained
+                )
+                self.store.write_text(path, body)
+
+        retained_from_cursor = (
+            int(retained[0].get("cursor", 0) or 0)
+            if retained
+            else int(current.get("high_watermark", 0) or 0) + 1
+        )
+        current.update(
+            {
+                "last_pruned_epoch": now_epoch,
+                "retention_cutoff_epoch": cutoff_epoch,
+                "retention_days": INBOX_RETENTION_DAYS,
+                "pruned_through_cursor": pruned_through_cursor,
+                "retained_from_cursor": retained_from_cursor,
+                "retained_record_count": len(retained),
+                "first_observed_at": str(retained[0].get("observed_at", "")) if retained else "",
+                "retained_last_observed_at": str(retained[-1].get("observed_at", "")) if retained else "",
+                "updated_at": now_iso(),
+            }
+        )
+        if removed:
+            current["recent_dedupe_keys"] = []
+            if retained:
+                last = retained[-1]
+                current["last_role_hash"] = f"{last.get('role', '')}:{last.get('content_hash', '')}"
+                current["last_capture_epoch"] = int(record_capture_epoch(last) or 0)
+            else:
+                current["last_role_hash"] = ""
+                current["last_capture_epoch"] = 0
+        return removed, current
+
+    def capture_transcript_delta(
+        self,
+        agent_name: str,
+        native_hook_event: str,
+        raw_input: dict[str, Any],
+        workspace: WorkspaceRecord,
+        safe_refs: dict[str, Any],
+    ) -> dict[str, Any]:
+        agent = normalize_agent(agent_name)
+        if agent not in {"codex", "claude-code"}:
+            return {"status": "not_applicable", "captured_count": 0}
+        raw_locator = first_scalar(raw_input, ["transcript_path", "agent_transcript_path", "transcriptPath"])
+        path = allowed_transcript_path(agent, raw_locator)
+        if path is None:
+            return {"status": "transcript_unavailable", "captured_count": 0}
+        key = "".join(ch for ch in str(native_hook_event).lower() if ch.isalnum())
+        window_id_hash = str(safe_refs.get("window_id_hash", ""))
+        session_id_hash = str(safe_refs.get("session_id_hash", ""))
+        inbox_ref_id = self.ref_id(workspace.workspace_id, agent, window_id_hash, session_id_hash)
+        end_offset = path.stat().st_size
+        if key in {"sessionstart", "userpromptsubmit", "beforesubmitprompt", "afteragentresponse", "messagedisplay"}:
+            self._update_transcript_offset(
+                inbox_ref_id,
+                workspace,
+                agent,
+                window_id_hash,
+                session_id_hash,
+                path,
+                end_offset,
+            )
+            return {
+                "status": "baseline_updated",
+                "inbox_ref_id": inbox_ref_id,
+                "inbox_high_watermark": self.high_watermark(inbox_ref_id),
+                "captured_count": 0,
+            }
+        if key not in {"stop", "sessionend"}:
+            return {"status": "not_applicable", "captured_count": 0}
+
+        data = self.store.read_json(self.index_path, {"windows": {}})
+        current = dict(data.get("windows", {}).get(inbox_ref_id, {}))
+        start_offset = current.get("native_transcript_offset")
+        if start_offset is None:
+            self._update_transcript_offset(
+                inbox_ref_id,
+                workspace,
+                agent,
+                window_id_hash,
+                session_id_hash,
+                path,
+                end_offset,
+            )
+            return {
+                "status": "baseline_missing",
+                "inbox_ref_id": inbox_ref_id,
+                "inbox_high_watermark": int(current.get("high_watermark", 0) or 0),
+                "captured_count": 0,
+            }
+        artifact_observations = transcript_artifact_observations(
+            path,
+            agent,
+            start_offset=int(start_offset or 0),
+            workspace_root=Path(workspace.root_path),
+        )
+        final_text = read_transcript_final(path, int(start_offset or 0), agent)
+        self._update_transcript_offset(
+            inbox_ref_id,
+            workspace,
+            agent,
+            window_id_hash,
+            session_id_hash,
+            path,
+            end_offset,
+        )
+        if not final_text:
+            return {
+                "status": "no_assistant_final",
+                "inbox_ref_id": inbox_ref_id,
+                "inbox_high_watermark": self.high_watermark(inbox_ref_id),
+                "captured_count": 0,
+                "artifact_observations": artifact_observations,
+            }
+        captured = self.capture(
+            agent_name=agent,
+            native_hook_event="afterAgentResponse",
+            raw_input={
+                "last_agent_message": final_text,
+                "turn_id": first_scalar(raw_input, ["turn_id", "turnId"]),
+                "timestamp": raw_input.get("timestamp") or now_iso(),
+            },
+            workspace=workspace,
+            safe_refs=safe_refs,
+        )
+        return {
+            **captured,
+            "status": f"transcript_{captured.get('status', 'captured')}",
+            "artifact_observations": artifact_observations,
+        }
+
+    def ref_id(
+        self,
+        workspace_id: str,
+        agent_name: str,
+        window_id_hash: str,
+        session_id_hash: str,
+    ) -> str:
+        return stable_id(
+            "inbox",
+            f"{workspace_id}:{normalize_agent(agent_name)}:{window_id_hash or session_id_hash or 'default'}",
+        )
+
+    def _update_transcript_offset(
+        self,
+        inbox_ref_id: str,
+        workspace: WorkspaceRecord,
+        agent: str,
+        window_id_hash: str,
+        session_id_hash: str,
+        path: Path,
+        offset: int,
+    ) -> None:
+        with self.store.lock():
+            data = self.store.read_json(self.index_path, {"schema_version": INBOX_SCHEMA_VERSION, "windows": {}})
+            windows = dict(data.get("windows", {}))
+            current = dict(windows.get(inbox_ref_id, {}))
+            current.update(
+                {
+                    "schema_version": INBOX_SCHEMA_VERSION,
+                    "inbox_ref_id": inbox_ref_id,
+                    "workspace_id": workspace.workspace_id,
+                    "agent_name": agent,
+                    "window_id_hash": window_id_hash,
+                    "session_id_hash": session_id_hash,
+                    "high_watermark": int(current.get("high_watermark", 0) or 0),
+                    "native_transcript_ref_id": stable_id("transcript", f"{agent}:{path}"),
+                    "native_transcript_offset": int(offset),
+                    "native_transcript_size": int(offset),
+                    "retention_days": INBOX_RETENTION_DAYS,
+                    "updated_at": now_iso(),
+                }
+            )
+            windows[inbox_ref_id] = current
+            self.store.write_json(
+                self.index_path,
+                {
+                    **data,
+                    "schema_version": INBOX_SCHEMA_VERSION,
+                    "updated_at": now_iso(),
+                    "windows": windows,
+                    "raw_text_in_index": False,
+                },
+            )
+
+
+def hook_message(native_hook_event: str, payload: dict[str, Any]) -> tuple[str, str]:
+    key = "".join(ch for ch in str(native_hook_event).lower() if ch.isalnum())
+    if key in {"userpromptsubmit", "beforesubmitprompt"}:
+        return "user", first_text(payload, ["prompt", "input", "user_message", "text"])
+    if key in {"afteragentresponse", "messagedisplay", "stop"}:
+        return "assistant", first_text(
+            payload,
+            [
+                "last_agent_message",
+                "last_assistant_message",
+                "response",
+                "agent_message",
+                "message",
+                "text",
+                "content",
+                "output",
+            ],
+        )
+    if key == "postcompact":
+        return "summary", first_text(payload, ["compact_summary", "summary"])
+    return "", ""
+
+
+def first_text(payload: dict[str, Any], keys: list[str]) -> str:
+    for key in keys:
+        text = extract_text(payload.get(key))
+        if text:
+            return text
+    return ""
+
+
+def extract_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        for key in ["text", "content", "message", "output"]:
+            text = extract_text(value.get(key))
+            if text:
+                return text
+        return ""
+    if isinstance(value, list):
+        return "\n".join(text for item in value if (text := extract_text(item)))
+    return ""
+
+
+def clean_inbox_text(value: str) -> str:
+    return str(value or "").replace("\x00", "").strip()[:INBOX_TEXT_LIMIT]
+
+
+def record_capture_epoch(record: dict[str, Any]) -> int | None:
+    value = record.get("captured_at_epoch")
+    if isinstance(value, (int, float)) and int(value) > 0:
+        return int(value)
+    observed_at = str(record.get("observed_at", "")).strip()
+    if not observed_at:
+        return None
+    try:
+        return int(datetime.fromisoformat(observed_at.replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return None
+
+
+def first_scalar(payload: dict[str, Any], keys: list[str]) -> str:
+    for key in keys:
+        value = payload.get(key)
+        if isinstance(value, (str, int)) and str(value).strip():
+            return str(value)
+    return ""
+
+
+def normalize_agent(value: str) -> str:
+    normalized = str(value or "unknown").strip().lower().replace("_", "-")
+    return {"claude": "claude-code", "claudecode": "claude-code"}.get(normalized, normalized)
+
+
+def allowed_transcript_path(agent_name: str, locator: str) -> Path | None:
+    if not locator:
+        return None
+    path = Path(locator).expanduser()
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return None
+    root_env = "SHARED_CONTEXT_CODEX_SESSIONS_ROOT" if agent_name == "codex" else "SHARED_CONTEXT_CLAUDE_PROJECTS_ROOT"
+    default_root = Path.home() / (".codex/sessions" if agent_name == "codex" else ".claude/projects")
+    root = Path(os.environ.get(root_env, str(default_root))).expanduser()
+    try:
+        resolved.relative_to(root.resolve())
+    except (OSError, ValueError):
+        return None
+    return resolved if resolved.is_file() else None
+
+
+def read_transcript_final(path: Path, start_offset: int, agent_name: str) -> str:
+    final_text = ""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            handle.seek(max(0, start_offset))
+            for line in handle:
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                if agent_name == "codex":
+                    payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+                    if item.get("type") == "event_msg" and payload.get("type") == "task_complete":
+                        candidate = extract_text(payload.get("last_agent_message"))
+                        if candidate:
+                            final_text = candidate
+                    elif item.get("type") == "response_item" and payload.get("type") == "message" and payload.get("role") == "assistant":
+                        candidate = extract_text(payload.get("content"))
+                        if candidate:
+                            final_text = candidate
+                elif str(item.get("type", "")).lower() == "assistant":
+                    message = item.get("message") if isinstance(item.get("message"), dict) else item
+                    candidate = extract_text(message.get("content"))
+                    if candidate:
+                        final_text = candidate
+    except OSError:
+        return ""
+    return clean_inbox_text(final_text)

@@ -17,7 +17,7 @@
 | `ensure_workspace_ready_tool` | 检查身份和工作区是否就绪 | 否 |
 | `setup_workspace_tool` | 注册身份并启用当前工作区 | 否 |
 | `set_personal_permissions_tool` | 在 Agent 聊天中查看、预览或更新本机个人权限开关；不改团队权限、项目负责人或中央 ACL | 否 |
-| `run_context_trigger_tool` | 运行通用触发器，例如显式刷新、服务恢复补偿或外部 idle_tick | 否 |
+| `run_context_trigger_tool` | 运行显式刷新或服务恢复补偿；观察型事件走通用事件入口 | 否 |
 | `recommend_context_resources_tool` | 使用端搜索入口；根据自然语言任务调用中央服 `/resources/search` 推荐候选资源，并合并当前工作区本机候选 | 否 |
 | `list_context_resources_tool` | 搜索式浏览入口；复用中央搜索和本地候选合并，不拉全量可见 manifest | 否 |
 | `inspect_context_resource_tool` | 查看单个资源详情、适用场景和限制 | 否 |
@@ -276,16 +276,20 @@ flowchart TD
 | Route | 独立文档 | 状态 |
 |---|---|---|
 | Route 1：项目上下文资产治理 | `routes/route-1-project-context-assets.md` | 已落地；旧 `workspace_enabled` 触发型语义不保留兼容 |
-| 任务判断 route | 待新增 `routes/route-task-judgement.md` | 未设计 |
-| 用户蒸馏 route | 待新增 `routes/route-user-distillation.md` | 未设计 |
+| 用户蒸馏 route | `routes/route-user-distillation.md` | 已有方案，待实现；高风险，默认不读全量聊天 |
+| 产品 / 技术设计理念 route | `routes/route-design-thinking.md` | 已有方案，待实现 |
+| 进度统计 route | `routes/route-progress-statistics.md` | 已有方案，待实现；不得演变成人效监控 |
 
 新增 route 时必须遵守：
 
 ```text
 先新增 route 文档。
 先声明 route 要治理什么，再声明 event_type、material_type、detector、route rule、ability/effect。
+每条 route 必须写清楚治理端事件、默认 hook、payload、SourceRef / Material、Detector、RouteRule、Ability / Effect 和本机状态。
+每条 route 必须写清楚中央服是否沿用通用目录、是否新增视图切片、Central Steward LLM 治理对象、结构化字段和快速搜索索引。
 确认权限和缓存边界后再实现代码。
 不把多个 route 的特殊逻辑写回通用框架。
+不把材料来源、中央服 LLM 维护流程或项目治理动作误定义为产品 Route。
 ```
 
 ### 3.3 SourceRef 与 MaterialBundle
@@ -599,7 +603,7 @@ P0-A route 判断：
 | 用户方案 / 设计看法 | 可能 | 否 | 优先读最终 artifact；必要时读相关聊天窗口。 |
 | 首次项目初始化补上下文 | 可能 | 否 | 只发现当前项目相关历史候选。 |
 | 个人方法论蒸馏 | 是 | 接近需要长期样本 | P1/P2，高风险，不能作为 P0-A hook 理由。 |
-| 工作进度统计 | 可能 | 否 | 本轮冻结，不靠全量聊天。 |
+| 工作进度统计 | 可能 | 否 | 已有进度统计 Route 方案；不靠全量聊天，不做人效统计。 |
 
 只有当未来某个 P1/P2 route 明确声明：
 

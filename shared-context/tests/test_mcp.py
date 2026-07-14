@@ -42,8 +42,10 @@ def test_mcp_json_rpc_lists_and_calls_tools(tmp_path: Path) -> None:
     tool_names = {item["name"] for item in listed["result"]["tools"]}
 
     assert "setup_workspace_tool" in tool_names
+    assert "setup_identity_tool" in tool_names
     assert "get_context_pack_tool" in tool_names
     assert "read_context_resource_tool" in tool_names
+    assert "inspect_user_context_tool" in tool_names
     assert "run_context_trigger_tool" in tool_names
     assert listed["result"]["tools"]
     assert called["result"]["structuredContent"]["status"] == "identity_required"
@@ -64,11 +66,16 @@ def test_mcp_json_rpc_uses_package_version_and_explicit_tool_schemas() -> None:
 
     assert initialized["result"]["serverInfo"]["version"] == __version__
     assert schemas["setup_workspace_tool"]["additionalProperties"] is False
+    assert schemas["setup_identity_tool"]["additionalProperties"] is False
+    assert schemas["setup_identity_tool"]["required"] == ["user_id"]
+    assert "workspace_path" not in schemas["setup_identity_tool"]["properties"]
     assert "workspace_path" in schemas["setup_workspace_tool"]["properties"]
     assert schemas["get_context_pack_tool"]["additionalProperties"] is False
     assert schemas["get_context_pack_tool"]["properties"]["resource_ids"]["type"] == "array"
     assert schemas["read_context_resource_tool"]["additionalProperties"] is False
     assert "operation" in schemas["read_context_resource_tool"]["properties"]
+    assert schemas["inspect_user_context_tool"]["required"] == ["target_user_id"]
+    assert schemas["inspect_user_context_tool"]["properties"]["target_user_id"]["pattern"] == r"^gz\d{4}$"
     assert "check_llm" in schemas["doctor_context_tool"]["properties"]
     assert "run_central_maintenance_tool" in schemas
     assert "limit" in schemas["run_central_maintenance_tool"]["properties"]
@@ -85,9 +92,7 @@ def test_mcp_json_rpc_uses_package_version_and_explicit_tool_schemas() -> None:
     assert schemas["run_context_trigger_tool"]["properties"]["event"]["enum"] == [
         "explicit_refresh",
         "service_reconcile",
-        "idle_tick",
     ]
-    assert "idle_seconds" in schemas["run_context_trigger_tool"]["properties"]
     assert schemas["create_public_project_view_tool"]["properties"]["workspace_path"]["description"]
     assert "kwargs" not in schemas["create_public_project_view_tool"]["properties"]
 
@@ -98,7 +103,7 @@ def test_all_mcp_tools_have_actionable_descriptions_and_parameter_guidance() -> 
     listed = handle_json_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, registry, descriptions)
     schemas = {item["name"]: item["inputSchema"] for item in listed["result"]["tools"]}
 
-    assert len(registry) == 18
+    assert len(registry) == 20
     assert set(descriptions) == set(registry)
     assert set(schemas) == set(registry)
     for name, description in descriptions.items():
@@ -117,6 +122,44 @@ def test_all_mcp_tools_have_actionable_descriptions_and_parameter_guidance() -> 
     assert "not" in descriptions["set_personal_permissions_tool"] or "never" in descriptions["set_personal_permissions_tool"]
     assert "does not watch files" in descriptions["run_context_trigger_tool"]
     assert "business project" in schemas["route_shared_context_command_tool"]["properties"]["workspace_path"]["description"]
+
+
+def test_usage_query_without_identity_requests_identity_not_workspace(tmp_path: Path) -> None:
+    private_project = tmp_path / "private_project"
+    private_project.mkdir()
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+
+    result = sidecar.route_shared_context_command("@shared-context 有没有做 demo 的工作流", workspace_path=str(private_project))
+
+    assert result["status"] == "identity_required"
+    assert result["workspace"]["required_for_central_usage"] is False
+    assert result["next_mcp_call"]["tool_name"] == "setup_identity_tool"
+
+
+def test_user_project_query_routes_to_identity_or_user_inspect(tmp_path: Path) -> None:
+    private_project = tmp_path / "private_project"
+    private_project.mkdir()
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+
+    missing_identity = sidecar.route_shared_context_command("@shared-context 帮我查一下 gz1188 这个用户有什么项目", workspace_path=str(private_project))
+    sidecar.setup_identity("gz1270")
+    routed = sidecar.route_shared_context_command("@shared-context 帮我查一下 gz1188 这个用户有什么项目", workspace_path=str(private_project))
+
+    assert missing_identity["status"] == "identity_required"
+    assert missing_identity["next_mcp_call"]["tool_name"] == "setup_identity_tool"
+    assert routed["target_user_id"] == "gz1188"
+
+
+def test_setup_identity_does_not_enable_workspace(tmp_path: Path) -> None:
+    private_project = tmp_path / "private_project"
+    private_project.mkdir()
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+
+    result = sidecar.setup_identity("gz1270")
+
+    assert result["status"] == "ready"
+    assert result["workspace"]["enabled"] is False
+    assert sidecar.state.find_workspace(workspace_path=private_project, exact=True) is None
 
 
 def test_fastmcp_wrapper_preserves_explicit_function_signatures_for_cursor() -> None:
@@ -172,8 +215,11 @@ def test_run_context_trigger_tool_refreshes_enabled_workspace(tmp_path: Path) ->
 
     assert result["status"] == "ok"
     assert result["trigger_name"] == "explicit_refresh"
-    assert result["routes_executed"] == 1
-    assert result["results"][0]["route_event"] == "refresh_project_context_assets"
+    assert result["routes_executed"] == 2
+    assert result["results"][0]["event_name"] == "explicit_refresh"
+    assert result["results"][0]["dispatch_result"]["event"]["action"] == "explicit_refresh"
+    assert result["results"][0]["dispatch_result"]["route_results"][0]["route_action"] == "refresh_project_context_assets"
+    assert result["results"][0]["dispatch_result"]["route_results"][1]["route_scope"] == "design_thinking"
 
 
 def test_personal_permissions_tool_previews_and_updates_only_local_policy(tmp_path: Path) -> None:

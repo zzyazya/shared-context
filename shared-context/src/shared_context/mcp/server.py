@@ -28,6 +28,16 @@ def ensure_workspace_ready(workspace_path: str = ".", user_id_hint: str = "", ct
     return sidecar(ctx_home, team_home).ensure_workspace_ready(workspace_path, user_id_hint)
 
 
+def setup_identity(
+    user_id: str,
+    display_name: str = "",
+    team_id: str = "default-team",
+    ctx_home: str | None = None,
+    team_home: str | None = None,
+) -> dict[str, Any]:
+    return sidecar(ctx_home, team_home).setup_identity(user_id=user_id, display_name=display_name, team_id=team_id)
+
+
 def setup_workspace(
     workspace_path: str = ".",
     user_id: str = "",
@@ -60,12 +70,13 @@ LoadMode = Literal["summary", "full_text"]
 PublishVisibility = Literal["team", "project"]
 PackActivation = Literal["confirmed_by_user", "explicit_context", "task_required"]
 PersonalPermissionPreset = Literal["unchanged", "default", "local_only", "strict_private", "team_sharing_off", "team_sharing_on"]
-ContextTriggerName = Literal["explicit_refresh", "service_reconcile", "idle_tick"]
+ContextTriggerName = Literal["explicit_refresh", "service_reconcile"]
 
 
 def set_personal_permissions(
     preset: PersonalPermissionPreset = "unchanged",
     route_enabled: bool | None = None,
+    hook_observation_enabled: bool | None = None,
     upload_enabled: bool | None = None,
     share_enabled: bool | None = None,
     workspace_index_enabled: bool | None = None,
@@ -89,6 +100,7 @@ def set_personal_permissions(
     return sidecar(ctx_home, team_home).set_personal_permissions(
         preset=preset,
         route_enabled=route_enabled,
+        hook_observation_enabled=hook_observation_enabled,
         upload_enabled=upload_enabled,
         share_enabled=share_enabled,
         workspace_index_enabled=workspace_index_enabled,
@@ -113,7 +125,6 @@ def run_context_trigger(
     event: ContextTriggerName = "explicit_refresh",
     workspace_path: str = ".",
     all_workspaces: bool = False,
-    idle_seconds: int = 0,
     min_interval_seconds: int | None = None,
     force: bool = False,
     ctx_home: str | None = None,
@@ -122,7 +133,6 @@ def run_context_trigger(
     return sidecar(ctx_home, team_home).run_context_triggers(
         workspace_path=workspace_path,
         trigger_name=event,
-        idle_seconds=idle_seconds,
         min_interval_seconds=min_interval_seconds,
         force=force,
         all_workspaces=all_workspaces,
@@ -149,6 +159,10 @@ def recommend_context_resources(
     team_home: str | None = None,
 ) -> dict[str, Any]:
     return list_context_resources(query=query, scope=scope, workspace_path=workspace_path, limit=limit, ctx_home=ctx_home, team_home=team_home)
+
+
+def inspect_user_context(target_user_id: str, workspace_path: str = ".", limit: int = 20, ctx_home: str | None = None, team_home: str | None = None) -> dict[str, Any]:
+    return sidecar(ctx_home, team_home).inspect_user_context(target_user_id=target_user_id, workspace_path=workspace_path, limit=limit)
 
 
 def inspect_context_resource(resource_id: str, workspace_path: str = ".", ctx_home: str | None = None, team_home: str | None = None) -> dict[str, Any]:
@@ -257,11 +271,13 @@ def tool_registry() -> dict[str, Callable[..., dict[str, Any]]]:
     return {
         "route_shared_context_command_tool": route_shared_context_command,
         "ensure_workspace_ready_tool": ensure_workspace_ready,
+        "setup_identity_tool": setup_identity,
         "setup_workspace_tool": setup_workspace,
         "set_personal_permissions_tool": set_personal_permissions,
         "run_context_trigger_tool": run_context_trigger,
         "recommend_context_resources_tool": recommend_context_resources,
         "list_context_resources_tool": list_context_resources,
+        "inspect_user_context_tool": inspect_user_context,
         "inspect_context_resource_tool": inspect_context_resource,
         "check_context_access_tool": check_context_access,
         "read_context_resource_tool": read_context_resource,
@@ -279,16 +295,18 @@ def tool_registry() -> dict[str, Callable[..., dict[str, Any]]]:
 def tool_descriptions() -> dict[str, str]:
     return {
         "route_shared_context_command_tool": "MANDATORY router for every user message that literally starts with @shared-context. Use this tool first for Chinese triggers such as “@shared-context 启用当前项目”“@shared-context 加载当前项目规则”“@shared-context 关闭团队分享”. Do not interpret “启用当前项目” as starting/running a server, npm script, backend service, database, or business app; in shared-context it means enabling/registering the current Agent-opened workspace through MCP setup. Pass command_text as the full user message and workspace_path as the absolute path of the current business project, not the shared-context plugin repository unless that repository is the target. If the result includes agent_setup_flow or next_mcp_call, continue with that exact MCP call after collecting any missing user_id in chat; do not tell normal users to run CLI commands.",
-        "ensure_workspace_ready_tool": "Read-only readiness check for the current Agent-opened project. Call this before recommending or loading resources when there was no @shared-context router call. It never writes state. If status is identity_required, ask the user for a gz#### user_id and then call setup_workspace_tool. If status is setup_required and identity exists, call setup_workspace_tool directly with confirmed_by_user after explaining the workspace path.",
+        "ensure_workspace_ready_tool": "Read-only readiness check for the current Agent-opened project. Use only for governance flows that explicitly enable, refresh, index, or publish the current project. Do not call this before normal central search/recommend/read usage; those only require identity. It never writes state. If status is identity_required for a usage-only flow, prefer setup_identity_tool; for an explicit project-enable flow, ask for gz#### user_id and then call setup_workspace_tool.",
+        "setup_identity_tool": "Use to register or update only the local shared-context identity for usage-side central search and reads. Call when the user wants to find or load shared resources from an unenabled/private project and no identity exists. This writes identity/device state and owner endpoint registration only; it does not enable, index, publish, or govern the current project.",
         "setup_workspace_tool": "Enable the current Agent-opened directory as a private local workspace after the user_id is known. This writes identity/workspace/index state and may index project context. It does not promote to a Git/SVN root and does not create a public project. workspace_path must be the business project the user has open; confirmed_by_user should be true only after the user has accepted this workspace path.",
         "set_personal_permissions_tool": "Use to view, preview, or update the current user's local personal shared-context permissions in Agent chat. This controls only LocalPolicies on this machine, such as local routing, publishing/sharing, Team Broker participation, owner read-through, workspace indexing, personal asset discovery, artifact indexing, snapshot fallback, allowed personal roots, text extensions, and max read size. It never grants team access, never changes project maintainers, and never modifies central resource ACLs. For any real mutation, first explain changed_fields to the user and call again with confirmed_by_user=true; use dry_run=true for a preview.",
-        "run_context_trigger_tool": "Run one shared-context generic trigger for route scheduling. Use explicit_refresh when the user or Agent asks to refresh project context, service_reconcile for low-frequency Sidecar startup/recovery compensation across enabled workspaces, and idle_tick only when an external Agent/hook has measured enough idle_seconds. This does not watch files, does not poll continuously, and does not enable a workspace; call setup_workspace_tool first when the workspace is not ready.",
-        "recommend_context_resources_tool": "Recommend visible Context Resource Manifests for a specific task/query. Use after the workspace is ready when the user asks whether there is an available workflow, skill, rule, method, teammate resource, example, demo flow, or reusable context, including Chinese requests like “有没有做 demo 的工作流”. Pass the user's natural-language wording as query. Returns metadata, summaries, reasons, and resource_id values only; never returns raw source text. Show candidates for the user/Agent to choose, then use get_context_pack_tool or read_context_resource_tool for authorized loading.",
+        "run_context_trigger_tool": "Run one explicit shared-context trigger. Use explicit_refresh when the user or Agent asks to refresh project context, and service_reconcile for low-frequency Sidecar startup/recovery compensation across enabled workspaces. Observed-context events such as agent_window_long_silence_observed enter through the generic event pipeline rather than this manual trigger tool. This does not watch files, does not poll continuously, and does not enable a workspace; call setup_workspace_tool first when the workspace is not ready.",
+        "recommend_context_resources_tool": "Recommend visible Context Resource Manifests for a specific task/query. Use when the user asks whether there is an available workflow, skill, rule, method, teammate resource, example, demo flow, or reusable context, including Chinese requests like “有没有做 demo 的工作流”. Requires shared-context identity but does not require the current project to be enabled; workspace_path is optional relevance context only. Returns metadata, summaries, reasons, and resource_id values only; never returns raw source text. Show candidates for the user/Agent to choose, then use get_context_pack_tool or read_context_resource_tool for authorized loading.",
         "list_context_resources_tool": "List visible Context Resource Manifests with optional query/scope filters. Use for browsing or debugging available resources, not for loading content. It does not reindex and never returns raw source text or private locators. Prefer recommend_context_resources_tool when the user has a concrete task intent.",
+        "inspect_user_context_tool": "Inspect one gz#### user's visible shared-context footprint: user profile, owner endpoint status, visible projects inferred from authorized resources, visible resource summaries, and capability summaries. Use when the user asks what projects/resources/capabilities a teammate has, such as “gz1188 这个用户有什么项目”. Requires identity but does not require the current project to be enabled. It returns only resources visible to the requester; permission-hidden resources are not disclosed beyond aggregate counts.",
         "inspect_context_resource_tool": "Inspect one visible resource by resource_id before loading it. Returns sanitized manifest metadata, applicability, limitations, usage_guidance, and next actions. It never returns raw source text or an internal owner locator. Use this when you need to decide whether to use local file tools, read_context_resource_tool, get_context_pack_tool, or request access.",
         "check_context_access_tool": "Check policy and content-strategy access for one visible resource_id. Returns statuses such as readable_now, summary_only, needs_permission, or not_found plus allowed operations and risk policy. Call before loading if the resource looks sensitive or if the user asks why something cannot be read.",
-        "read_context_resource_tool": "Progressively read exactly one visible resource_id. operation must be summary, search, line_range, or full_text. For current-workspace local files this returns guidance to use native Agent file tools instead of duplicating file reads; for teammate/team resources it reads only through shared-context authorization. Never treat path_display as a local path for remote resources.",
-        "get_context_pack_tool": "Build a Context Pack from selected resource_ids for the current task. Use after recommendations or user confirmation when multiple resources should be loaded together. Current-workspace local files appear in local_file_references for native Agent file tools; teammate/snapshot resources may appear in loaded_resources; skipped_resources must not be claimed as read. Respect max_tokens and usage_instructions.",
+        "read_context_resource_tool": "Progressively read exactly one visible resource_id. operation must be summary, search, line_range, or full_text. Requires identity but not an enabled current project for team/teammate resources. For current-workspace local files this returns guidance to use native Agent file tools instead of duplicating file reads; for teammate/team resources it reads only through shared-context authorization. Never treat path_display as a local path for remote resources.",
+        "get_context_pack_tool": "Build a Context Pack from selected resource_ids for the current task. Use after recommendations or user confirmation when multiple resources should be loaded together. Requires identity but not an enabled current project for team/teammate resources. Current-workspace local files appear in local_file_references for native Agent file tools; teammate/snapshot resources may appear in loaded_resources; skipped_resources must not be claimed as read. Respect max_tokens and usage_instructions.",
         "request_context_access_tool": "Create a local access request for a resource_id that is not readable now. Use only after inspect/check/read/pack indicates needs_permission, owner_offline, summary_only when full text is needed, or another access blocker. Include a human-readable reason tied to the current task and requested_by if known.",
         "submit_context_resource_tool": "Publish an already indexed local resource manifest to the Team Broker. Use when the owner/user explicitly confirms sharing a resource. This publishes manifest/summary/tags/permissions for central discovery; it does not upload raw source text by default. Central Steward will classify and route it after publication. Do not use this to create a public project.",
         "create_public_project_view_tool": "Create or update the current Agent-opened workspace as a public project view after maintainer/user confirmation. workspace_path must be the absolute path of the business project the user is talking about, such as weiguang, not the shared-context plugin repository unless explicitly requested. This creates project identity, route preset, and official resource view metadata; it does not upload project source files. If unsure, call route_shared_context_command_tool first with the user's @shared-context request.",
@@ -366,9 +384,9 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
         enum=["unchanged", "default", "local_only", "strict_private", "team_sharing_off", "team_sharing_on"],
     )
     context_trigger_event = text(
-        "Generic shared-context trigger to run. explicit_refresh is a user/Agent requested refresh; service_reconcile is a low-frequency startup/recovery pass; idle_tick requires measured idle_seconds from an external Agent or hook.",
+        "Explicit shared-context trigger to run. explicit_refresh is a user/Agent requested refresh; service_reconcile is a low-frequency startup/recovery pass.",
         default="explicit_refresh",
-        enum=["explicit_refresh", "service_reconcile", "idle_tick"],
+        enum=["explicit_refresh", "service_reconcile"],
     )
 
     def schema(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -399,6 +417,14 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 "user_id_hint": text("Optional known gz#### user id if already collected in chat.", default="", pattern=r"^gz\d{4}$"),
             }
         ),
+        "setup_identity_tool": schema(
+            {
+                "user_id": user_id,
+                "display_name": text("Optional human-readable user display name. Leave empty unless the user provided one.", default=""),
+                "team_id": team_id,
+            },
+            ["user_id"],
+        ),
         "setup_workspace_tool": schema(
             {
                 "workspace_path": workspace_path,
@@ -408,7 +434,7 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 "workspace_id": workspace_id,
                 "opened_by_agent": opened_by_agent,
                 "confirmed_by_user": confirmed_by_user,
-                "index_project_context": boolean_prop("Whether to index rules/skills/agents/workflows after enabling the workspace.", default=True),
+                "index_project_context": boolean_prop("Backward-compatible setup option: whether subscribed routes should perform initial processing after workspace_enabled. The workspace_enabled fact is always emitted after a real enable; false makes Route 1 skip its initial indexing without suppressing the event.", default=True),
                 "force": boolean_prop("Force re-enable/re-index when state already exists. Use only when user asks to refresh.", default=False),
             },
             ["workspace_path", "user_id"],
@@ -417,6 +443,7 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
             {
                 "preset": personal_permission_preset,
                 "route_enabled": boolean_prop("Local personal switch: allow local recommendation/routing. Omit to leave unchanged."),
+                "hook_observation_enabled": boolean_prop("Local personal switch: allow registered Agent hooks to emit low-frequency observed-context events into Sidecar. Omit to leave unchanged."),
                 "upload_enabled": boolean_prop("Local personal switch: allow publishing local manifests to Team Broker. Omit to leave unchanged."),
                 "share_enabled": boolean_prop("Local personal switch: allow this machine to participate in team sharing. Omit to leave unchanged."),
                 "workspace_index_enabled": boolean_prop("Local personal switch: allow enabled workspaces to be indexed locally. Omit to leave unchanged."),
@@ -441,13 +468,20 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 "event": context_trigger_event,
                 "workspace_path": workspace_path,
                 "all_workspaces": boolean_prop("When true, run the trigger against every enabled local workspace. Usually only service_reconcile should use this.", default=False),
-                "idle_seconds": integer_prop("Measured idle seconds supplied by an external Agent or hook. Required for idle_tick to pass its threshold.", default=0, minimum=0),
                 "min_interval_seconds": integer_prop("Optional throttle override in seconds. Omit to use the trigger default; 0 disables throttling for this call.", minimum=0),
-                "force": boolean_prop("Bypass trigger throttling. Use for explicit user refreshes or diagnostics, not for background idle/service hooks.", default=False),
+                "force": boolean_prop("Bypass trigger throttling. Use for explicit user refreshes or diagnostics, not for normal service reconciliation.", default=False),
             }
         ),
         "recommend_context_resources_tool": schema({"query": query, "scope": scope, "workspace_path": workspace_path, "limit": limit}),
         "list_context_resources_tool": schema({"query": query, "scope": scope, "workspace_path": workspace_path, "limit": limit}),
+        "inspect_user_context_tool": schema(
+            {
+                "target_user_id": text("Target shared-context user id to inspect, in gz#### format.", pattern=r"^gz\d{4}$"),
+                "workspace_path": workspace_path,
+                "limit": integer_prop("Maximum projects/resources/capabilities to return.", default=20, minimum=1, maximum=50),
+            },
+            ["target_user_id"],
+        ),
         "inspect_context_resource_tool": schema({"resource_id": resource_id, "workspace_path": workspace_path}, ["resource_id"]),
         "check_context_access_tool": schema({"resource_id": resource_id, "workspace_path": workspace_path}, ["resource_id"]),
         "read_context_resource_tool": schema(

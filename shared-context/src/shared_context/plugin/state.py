@@ -6,11 +6,16 @@ from pathlib import Path
 from typing import Any
 
 from ..contracts.identity import validate_user_id
+from ..contracts.generated_storage import (
+    persist_bounded_generated_revision,
+    read_bounded_generated_revision,
+)
 from ..contracts.models import (
     AccessPolicy,
     ContentIndex,
     ContentStrategy,
     Device,
+    GeneratedContentRevision,
     Identity,
     LocalPolicies,
     ResourceManifest,
@@ -20,7 +25,7 @@ from ..contracts.models import (
 )
 from ..contracts.paths import ContextPaths
 from ..contracts.storage import JsonStore
-from ..contracts.utils import now_iso, safe_name, stable_id, to_plain
+from ..contracts.utils import now_iso, safe_name, sha256_text, stable_id, to_plain
 
 
 class LocalState:
@@ -173,17 +178,18 @@ class LocalState:
         return None
 
     def upsert_resource(self, resource: ResourceManifest) -> None:
-        data = self.store.read_json(self.paths.resources, {"resources": []})
-        items = [item for item in data.get("resources", []) if item.get("resource_id") != resource.resource_id and item.get("id") != resource.resource_id]
-        items.append(to_plain(resource))
         with self.store.lock():
+            data = self.store.read_json(self.paths.resources, {"resources": []})
+            items = [item for item in data.get("resources", []) if item.get("resource_id") != resource.resource_id and item.get("id") != resource.resource_id]
+            items.append(to_plain(resource))
             self.store.write_json(self.paths.resources, {"resources": items})
 
     def upsert_resources(self, resources: list[ResourceManifest]) -> None:
-        existing = {resource.resource_id: resource for resource in self.list_resources()}
-        for resource in resources:
-            existing[resource.resource_id] = resource
         with self.store.lock():
+            data = self.store.read_json(self.paths.resources, {"resources": []})
+            existing = {resource.resource_id: resource for resource in [manifest_from_dict(item) for item in data.get("resources", [])]}
+            for resource in resources:
+                existing[resource.resource_id] = resource
             self.store.write_json(self.paths.resources, {"resources": [to_plain(item) for item in existing.values()]})
 
     def allow_owner_read_through(self, resource_id: str) -> None:
@@ -196,6 +202,23 @@ class LocalState:
     def owner_allowlist(self) -> set[str]:
         data = self.store.read_json(self.paths.owner_allowlist, {"resource_ids": []})
         return set(data.get("resource_ids", []))
+
+    def persist_generated_revision(self, revision: GeneratedContentRevision) -> dict[str, Any]:
+        root = self.generated_resource_dir(revision.resource_id)
+        with self.store.lock():
+            return persist_bounded_generated_revision(self.store, root, revision)
+
+    def restore_generated_snapshot(self, revision: GeneratedContentRevision) -> dict[str, Any]:
+        root = self.generated_resource_dir(revision.resource_id)
+        with self.store.lock():
+            return persist_bounded_generated_revision(self.store, root, revision, replace_latest=True)
+
+    def read_generated_revision(self, resource_id: str, revision: int = 0) -> GeneratedContentRevision | None:
+        root = self.generated_resource_dir(resource_id)
+        return read_bounded_generated_revision(self.store, root, revision)
+
+    def generated_resource_dir(self, resource_id: str) -> Path:
+        return self.paths.local_design_resources / safe_name(resource_id, "resource")
 
 
 def manifest_from_dict(data: dict[str, Any]) -> ResourceManifest:

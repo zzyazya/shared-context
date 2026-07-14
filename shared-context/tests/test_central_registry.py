@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from helpers import make_project, resource_ids, start_broker, stop_server, write_git_remote, write_runtime_config
 from shared_context.cli import main as cli_main
 from shared_context.central.broker import TeamBroker
+from shared_context.central.registry import CENTRAL_STEWARD_RETRY_JOB_TYPE
 from shared_context.central.steward_llm import llm_doctor, load_llm_config
 from shared_context.contracts.models import (
     AccessPolicy,
@@ -18,8 +20,27 @@ from shared_context.contracts.models import (
     ResourceSource,
     WorkspaceRecord,
 )
+from shared_context.contracts.paths import ContextPaths
+from shared_context.contracts.storage import JsonStore
 from shared_context.plugin.recommendation import RecommendationEngine
 from shared_context.plugin.sidecar import LocalSidecar
+
+
+def test_json_store_atomic_writes_use_unique_temp_files_under_concurrency(tmp_path: Path) -> None:
+    store = JsonStore(ContextPaths(tmp_path / "home", tmp_path / "team"))
+    target = tmp_path / "home" / "cache" / "central-search" / "candidates" / "res_same.json"
+
+    def write(index: int) -> None:
+        for iteration in range(20):
+            store.write_json(target, {"writer": index, "iteration": iteration})
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(write, range(8)))
+
+    payload = store.read_json(target, {})
+    assert payload["writer"] in range(8)
+    assert payload["iteration"] in range(20)
+    assert not list(target.parent.glob("*.tmp"))
 
 
 def test_reenable_after_local_cache_reset_is_central_noop(monkeypatch, tmp_path: Path) -> None:
@@ -155,7 +176,7 @@ def test_same_project_asset_different_hash_goes_to_engineering_conflict(monkeypa
     assert any(item["job_type"] == "central_asset_identity_conflict" for item in jobs)
 
 
-def test_publish_uses_final_central_views_without_auto_project(monkeypatch, tmp_path: Path) -> None:
+def test_project_rules_use_engineering_project_view_even_when_llm_prefers_capabilities(monkeypatch, tmp_path: Path) -> None:
     team = tmp_path / "team"
     owner_home = tmp_path / "owner_home"
     monkeypatch.setattr("shared_context.central.registry.central_steward_json", central_llm_route("capabilities"))
@@ -172,9 +193,9 @@ def test_publish_uses_final_central_views_without_auto_project(monkeypatch, tmp_
 
     assert published["status"] == "ok"
     assert json_files(team / "resources")
-    assert not json_files(team / "projects")
+    assert json_files(team / "projects")
     assert json_files(team / "users")
-    assert json_files(team / "capabilities")
+    assert not json_files(team / "capabilities")
     assert json_files(team / "overview")
     assert json_files(team / "indexes" / "search" / "by_user")
     assert json_files(team / "indexes" / "search" / "by_project")
@@ -192,7 +213,7 @@ def test_publish_uses_final_central_views_without_auto_project(monkeypatch, tmp_
     assert search_version["permission_version"]
 
 
-def test_missing_central_llm_keeps_resource_pending_without_capability_view(monkeypatch, tmp_path: Path) -> None:
+def test_missing_central_llm_keeps_resource_pending_with_engineering_capability_view(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.delenv("CHAT_API_KEY", raising=False)
     monkeypatch.delenv("SHARED_CONTEXT_CENTRAL_LLM_API_KEY", raising=False)
     monkeypatch.delenv("SHARED_CONTEXT_CENTRAL_LLM_API_KEY_ENV", raising=False)
@@ -226,8 +247,9 @@ def test_missing_central_llm_keeps_resource_pending_without_capability_view(monk
     actions = [read_json(path) for path in json_files(team / "timeline" / "steward_actions")]
     assert published["status"] == "ok"
     assert manifest["source"]["metadata"]["central_steward_status"] == "pending"
-    assert manifest["source"]["metadata"]["central_view_route"] == "steward_pending"
-    assert not json_files(team / "capabilities")
+    assert manifest["source"]["metadata"]["central_view_route"] == "capabilities"
+    assert manifest["source"]["metadata"]["central_view_route_source"] == "engineering_pending_fallback"
+    assert json_files(team / "capabilities")
     assert any(item["action_type"] == "llm_required_but_unavailable" for item in actions)
 
 
@@ -273,11 +295,169 @@ def test_publish_defers_steward_llm_when_sync_publish_disabled(monkeypatch, tmp_
     assert published["status"] == "ok"
     assert published["requires_steward"] is True
     assert manifest["source"]["metadata"]["central_steward_status"] == "pending"
-    assert manifest["source"]["metadata"]["central_view_route"] == "steward_pending"
+    assert manifest["source"]["metadata"]["central_view_route"] == "capabilities"
+    assert manifest["source"]["metadata"]["central_view_route_source"] == "engineering_pending_fallback"
     assert search_doc["resource_id"] == published["resource_id"]
     assert any(item["action_type"] == "llm_deferred_to_maintenance" for item in actions)
     assert jobs[0]["job_type"] == "central_steward_retry_classification"
     assert jobs[0]["payload"]["retryable"] is True
+
+
+def test_maintenance_prioritizes_steward_retry_before_secondary_actions(monkeypatch, tmp_path: Path) -> None:
+    team = tmp_path / "team"
+    registry = TeamBroker(team).registry
+    retry_job = MaintenanceJob(
+        job_id="job_retry",
+        job_type=CENTRAL_STEWARD_RETRY_JOB_TYPE,
+        reason="classify pending resource",
+        payload={"resource_id": "res_pending", "priority": "normal"},
+        created_at="2026-07-10T10:00:00+08:00",
+        updated_at="2026-07-10T10:00:00+08:00",
+    )
+    secondary_job = MaintenanceJob(
+        job_id="job_secondary",
+        job_type="central_steward_action_merge",
+        reason="secondary governance action",
+        payload={"resource_id": "res_secondary", "priority": "high"},
+        created_at="2026-07-10T10:01:00+08:00",
+        updated_at="2026-07-10T10:01:00+08:00",
+    )
+    registry.store.write_json(registry.paths.team_maintenance_jobs / "job_retry.json", retry_job)
+    registry.store.write_json(registry.paths.team_maintenance_jobs / "job_secondary.json", secondary_job)
+    processed: list[str] = []
+
+    def fake_process(job: MaintenanceJob) -> dict:
+        processed.append(job.job_type)
+        job.status = "completed"
+        registry.store.write_json(registry.paths.team_maintenance_jobs / f"{job.job_id}.json", job)
+        return {"job_id": job.job_id, "job_type": job.job_type, "status": job.status}
+
+    monkeypatch.setattr(registry, "_process_maintenance_job", fake_process)
+
+    result = registry.run_maintenance_jobs(limit=1)
+
+    assert result["processed"][0]["job_type"] == CENTRAL_STEWARD_RETRY_JOB_TYPE
+    assert processed == [CENTRAL_STEWARD_RETRY_JOB_TYPE]
+
+
+def test_central_steward_batches_pending_retry_classification(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH", "0")
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_STEWARD_BATCH_SIZE", "6")
+    team = tmp_path / "team"
+    broker = TeamBroker(team)
+    actor = Identity(user_id="gz1001", local_device_id="device_gz1001", team_id="weiguang")
+    calls: list[dict] = []
+
+    def steward(task: str, payload: dict, **_kwargs):
+        calls.append({"task": task, "resource_count": len(payload.get("resources", []))})
+        assert task == "classify_resources_batch"
+        return {
+            "schema_version": "central_steward.v2",
+            "decisions": [
+                {
+                    "resource_id": item["resource_id"],
+                    "summary": f"{item['title']} 的可复用工作流。",
+                    "tags": ["workflow", "demo"],
+                    "intents": ["Demo 快速验证"],
+                    "examples": ["需要快速做 Demo 时使用"],
+                    "view_route": "capabilities",
+                    "reason": "批量治理判断为可复用能力。",
+                    "recommend_reason": "当用户需要快速 Demo 工作流时推荐。",
+                    "applicability": ["适合 Demo 验证"],
+                    "anti_applicability": [],
+                    "risk_flags": [],
+                    "confidence": 0.86,
+                    "maintenance_actions": [],
+                }
+                for item in payload["resources"]
+            ],
+        }
+
+    monkeypatch.setattr("shared_context.central.registry.central_steward_json", steward)
+    for index in range(2):
+        resource = ResourceManifest(
+            resource_id=f"res_demo_workflow_{index}",
+            resource_type="workflow",
+            title=f"Demo 工作流 {index}",
+            owner_user_id=actor.user_id,
+            space="team",
+            visibility="team",
+            source=ResourceSource(
+                source_type="owner_local_file",
+                locator="owner-local-resource-locator",
+                path_display=f"workflows/demo-{index}.md",
+                relative_path=f"workflows/demo-{index}.md",
+                owner_endpoint_id=actor.local_device_id,
+                last_known_hash=f"sha256:demo-{index}",
+            ),
+            content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+            access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
+            content_index=ContentIndex(summary="客户端已生成摘要。", tags=["workflow"], intents=["Demo 快速验证"]),
+            status="shared",
+        )
+        broker.publish_resource(resource, actor)
+
+    maintenance = broker.registry.run_maintenance_jobs(limit=2)
+    manifests = [read_json(path) for path in json_files(team / "resources")]
+
+    assert calls == [{"task": "classify_resources_batch", "resource_count": 2}]
+    assert len(maintenance["processed"]) == 2
+    assert all(item["batch"] is True for item in maintenance["processed"])
+    assert all(item["source"]["metadata"]["central_steward_status"] == "classified" for item in manifests)
+    assert len(json_files(team / "capabilities")) == 2
+
+
+def test_central_steward_payload_uses_compact_related_candidates(tmp_path: Path) -> None:
+    team = tmp_path / "team"
+    broker = TeamBroker(team)
+    actor = Identity(user_id="gz1001", local_device_id="device_gz1001", team_id="weiguang")
+    resources: list[ResourceManifest] = []
+    for index in range(15):
+        resource = ResourceManifest(
+            resource_id=f"res_related_{index}",
+            resource_type="workflow",
+            title=f"相关工作流 {index}",
+            owner_user_id=actor.user_id,
+            space="team",
+            visibility="team",
+            source=ResourceSource(
+                source_type="owner_local_file",
+                locator="owner-local-resource-locator",
+                path_display=f"workflows/related-{index}.md",
+                relative_path=f"workflows/related-{index}.md",
+                owner_endpoint_id=actor.local_device_id,
+                last_known_hash=f"sha256:related-{index}",
+                metadata={
+                    "central_view_route": "capabilities",
+                    "central_applicability": ["这是一段较长的适用边界，不应该进入 related candidate。"],
+                    "central_anti_applicability": ["这是一段较长的不适用边界，不应该进入 related candidate。"],
+                },
+            ),
+            content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+            access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
+            content_index=ContentIndex(summary="用于验证技术方案的相关工作流摘要。", tags=["workflow"], intents=["Demo 快速验证"]),
+            status="shared",
+        )
+        broker.registry.store.write_json(broker.registry.paths.team_resources / f"{resource.resource_id}.json", resource)
+        resources.append(resource)
+
+    payload = broker.registry._steward_payload(resources[0], None)
+    related = payload["existing_resources"]
+
+    assert len(related) == 12
+    assert related
+    assert set(related[0]) == {
+        "resource_id",
+        "title",
+        "resource_type",
+        "view_route",
+        "summary_short",
+        "tags",
+        "intents",
+        "quality",
+        "risk_flags",
+    }
+    assert "central_applicability" not in json.dumps(related, ensure_ascii=False)
 
 
 def test_workspace_scope_search_returns_team_resources_bound_to_workspace(monkeypatch, tmp_path: Path) -> None:
@@ -357,6 +537,61 @@ def test_workspace_scope_search_returns_team_resources_bound_to_workspace(monkey
     assert result["resources"]
     assert result["resources"][0]["resource_id"] == "res_demo_workflow"
     assert result["candidate_pool_size"] == 2
+
+
+def test_central_search_uses_compact_lexical_shards_and_filters_noise(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH", "0")
+    team = tmp_path / "team"
+    broker = TeamBroker(team)
+    actor = Identity(user_id="gz1001", local_device_id="device_gz1001", team_id="weiguang")
+    resource = ResourceManifest(
+        resource_id="res_demo_workflow",
+        resource_type="workflow",
+        title="Demo Workflow",
+        owner_user_id=actor.user_id,
+        space="team",
+        visibility="team",
+        source=ResourceSource(
+            source_type="owner_local_file",
+            locator="owner-local-resource-locator",
+            path_display="workflows/demo.md",
+            relative_path="workflows/demo.md",
+            owner_endpoint_id=actor.local_device_id,
+            last_known_hash="sha256:demo-workflow",
+        ),
+        content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
+        content_index=ContentIndex(
+            summary="Use this demo workflow before and after release checks; bind port 8000 when needed.",
+            tags=["demo", "workflow"],
+            intents=["Demo 快速验证"],
+        ),
+        status="shared",
+    )
+
+    broker.publish_resource(resource, actor)
+    result = broker.registry.search_resources(actor, query="demo workflow", scope="all", limit=5, rerank="off")
+
+    search_root = team / "indexes" / "search"
+    term_shards = json_files(search_root / "lexical" / "terms")
+    entity_shards = json_files(search_root / "lexical" / "entities")
+    term_keys = compact_lexical_keys(team, "terms")
+    entity_keys = compact_lexical_keys(team, "entities")
+    search_version = read_json(search_root / "version.json")
+    assert result["status"] == "ok"
+    assert result["resources"][0]["resource_id"] == "res_demo_workflow"
+    assert not (search_root / "by_entity").exists()
+    assert not (search_root / "by_term").exists()
+    assert 1 <= len(term_shards) <= 16
+    assert 1 <= len(entity_shards) <= 16
+    assert "demo" in term_keys
+    assert "workflow" in term_keys
+    assert "demo" in entity_keys
+    assert "workflow" in entity_keys
+    assert not {"and", "before", "bind", "8000"}.intersection(term_keys)
+    assert not {"and", "before", "bind", "8000"}.intersection(entity_keys)
+    assert "lexical_terms" in search_version["index_groups"]
+    assert "lexical_entities" in search_version["index_groups"]
 
 
 def test_central_llm_doctor_reports_resolved_url_without_key(monkeypatch) -> None:
@@ -553,7 +788,8 @@ def test_public_project_resource_uses_current_checkout_reference(monkeypatch, tm
             display_name="微光服务端",
             confirmed_by_user=True,
         )
-        owner_id = resource_ids(owner.recommend_context_resources(query="Chinese", workspace_path=str(owner_project)))[0]
+        recommended = owner.recommend_context_resources(query="Chinese", workspace_path=str(owner_project))
+        owner_id = next(item["resource_id"] for item in recommended["resources"] if item["source_display"] == "AGENTS.md")
         published = owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
 
         packed = requester.get_context_pack([published["resource_id"]], task="读取公共项目规则", workspace_path=str(requester_project))
@@ -714,6 +950,146 @@ def test_public_project_resource_gets_official_candidate_proposal(monkeypatch, t
     assert official_jobs[0]["payload"]["requires_project_maintainer_confirmation"] is True
     assert any(item["action_type"] == "official_resource_candidate" for item in actions)
     assert any(item["job_type"] == "central_steward_official_resource_candidate" for item in maintenance["processed"])
+
+
+def test_central_maintenance_does_not_hold_file_lock_during_llm(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH", "0")
+    team = tmp_path / "team"
+    broker = TeamBroker(team)
+    actor = Identity(user_id="gz1001", local_device_id="device_gz1001", team_id="weiguang")
+    lock_path = tmp_path / ".lock"
+
+    def steward(_task, _payload, **_kwargs):
+        assert not lock_path.exists()
+        return {
+            "summary": "可复用的 Demo 工作流。",
+            "tags": ["demo", "workflow"],
+            "intents": ["Demo 快速验证"],
+            "view_route": "capabilities",
+            "reason": "这是跨项目可复用的工作流能力。",
+            "confidence": 0.86,
+            "maintenance_actions": [],
+        }
+
+    monkeypatch.setattr("shared_context.central.registry.central_steward_json", steward)
+    resource = ResourceManifest(
+        resource_id="res_demo_workflow",
+        resource_type="cursor_rule",
+        title="Demo 快速开发工作流",
+        owner_user_id=actor.user_id,
+        workspace_id="agent",
+        space="team",
+        visibility="team",
+        source=ResourceSource(
+            source_type="owner_local_file",
+            locator="owner-local-resource-locator",
+            path_display=".cursor/rules/mvp-demo.mdc",
+            relative_path=".cursor/rules/mvp-demo.mdc",
+            owner_endpoint_id=actor.local_device_id,
+            last_known_hash="sha256:demo-workflow",
+        ),
+        content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
+        content_index=ContentIndex(summary="用于快速验证技术方案或框架能力的 Demo 工作流。", tags=["cursor-rule"], intents=["Demo 快速验证"]),
+        status="shared",
+    )
+
+    published = broker.publish_resource(resource, actor)
+    maintenance = broker.registry.run_maintenance_jobs(limit=1)
+
+    assert published["status"] == "ok"
+    assert maintenance["processed"][0]["status"] == "completed"
+    assert json_files(team / "capabilities")
+    assert not lock_path.exists()
+
+
+def test_central_retry_maintenance_jobs_are_resource_scoped_and_deduped(tmp_path: Path) -> None:
+    team = tmp_path / "team"
+    broker = TeamBroker(team)
+
+    first = broker.registry._enqueue_steward_maintenance_job(
+        CENTRAL_STEWARD_RETRY_JOB_TYPE,
+        "res_demo_workflow",
+        "first failure",
+        {"failure_type": "timeout"},
+    )
+    second = broker.registry._enqueue_steward_maintenance_job(
+        CENTRAL_STEWARD_RETRY_JOB_TYPE,
+        "res_demo_workflow",
+        "second failure",
+        {"failure_type": "invalid_response"},
+    )
+    broker.registry._write_maintenance_job(
+        MaintenanceJob(
+            job_id="job_duplicate_retry",
+            job_type=CENTRAL_STEWARD_RETRY_JOB_TYPE,
+            status="queued",
+            reason="legacy duplicate retry job",
+            payload={"resource_id": "res_demo_workflow"},
+        )
+    )
+
+    result = broker.registry.run_maintenance_jobs(limit=0)
+    jobs = [read_json(path) for path in json_files(team / "timeline" / "maintenance_jobs")]
+    retry_jobs = [item for item in jobs if item["job_type"] == CENTRAL_STEWARD_RETRY_JOB_TYPE]
+
+    assert first.job_id == second.job_id
+    assert result["remaining_queued"] == 1
+    assert len([item for item in retry_jobs if item["status"] in {"queued", "retryable"}]) == 1
+    assert any(item["payload"].get("result") == "duplicate_retry_superseded" for item in retry_jobs)
+
+
+def test_central_steward_promotes_workflow_assets_to_capabilities(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH", "0")
+    team = tmp_path / "team"
+    broker = TeamBroker(team)
+    actor = Identity(user_id="gz1001", local_device_id="device_gz1001", team_id="weiguang")
+
+    def steward(_task, _payload, **_kwargs):
+        return {
+            "summary": "用于快速验证技术方案或框架能力的 Demo 工作流。",
+            "tags": ["cursor-rule", "workflow", "demo"],
+            "intents": ["Demo 快速验证", "MVP 原型验证"],
+            "examples": ["快速做一个可运行 Demo"],
+            "view_route": "projects",
+            "reason": "模型误把项目目录位置当成项目视图决定。",
+            "confidence": 0.86,
+            "maintenance_actions": [],
+            "duplicate_hint": {"resource_ids": [], "confidence": 0, "reason": "无重复资源。"},
+        }
+
+    monkeypatch.setattr("shared_context.central.registry.central_steward_json", steward)
+    resource = ResourceManifest(
+        resource_id="res_demo_workflow",
+        resource_type="cursor_rule",
+        title="Demo 快速开发工作流",
+        owner_user_id=actor.user_id,
+        workspace_id="agent",
+        space="team",
+        visibility="team",
+        source=ResourceSource(
+            source_type="owner_local_file",
+            locator="owner-local-resource-locator",
+            path_display=".cursor/rules/mvp-demo.mdc",
+            relative_path=".cursor/rules/mvp-demo.mdc",
+            owner_endpoint_id=actor.local_device_id,
+            last_known_hash="sha256:demo-workflow",
+            metadata={"route_hint": "project_view", "project_context_role": "project_rule"},
+        ),
+        content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
+        content_index=ContentIndex(summary="用于快速验证技术方案或框架能力的 Demo 工作流。", tags=["cursor-rule", "project-rule"], intents=["项目规则"]),
+        status="shared",
+    )
+
+    broker.publish_resource(resource, actor)
+    maintenance = broker.registry.run_maintenance_jobs(limit=1)
+    manifest = read_json(json_files(team / "resources")[0])
+
+    assert maintenance["processed"][0]["status"] == "completed"
+    assert manifest["source"]["metadata"]["central_steward_status"] == "classified"
+    assert manifest["source"]["metadata"]["central_view_route"] == "capabilities"
+    assert json_files(team / "capabilities")
 
 
 def test_project_maintainers_cli_sets_gz_ids_and_rejects_invalid_ids(tmp_path: Path) -> None:
@@ -958,7 +1334,8 @@ def test_low_confidence_central_steward_keeps_resource_pending(monkeypatch, tmp_
     jobs = [read_json(path) for path in json_files(team / "timeline" / "maintenance_jobs")]
     assert published["status"] == "ok"
     assert manifest["source"]["metadata"]["central_steward_status"] == "pending"
-    assert manifest["source"]["metadata"]["central_view_route"] == "steward_pending"
+    assert manifest["source"]["metadata"]["central_view_route"] == "users"
+    assert manifest["source"]["metadata"]["central_view_route_source"] == "engineering_pending_fallback"
     assert manifest["quality"]["review_state"] == "central_steward_pending"
     assert not json_files(team / "capabilities")
     assert any(item["action_type"] == "llm_low_confidence" for item in actions)
@@ -1249,6 +1626,14 @@ def search_doc_payloads(team: Path) -> list[dict]:
 
 def search_doc_by_id(team: Path, resource_id: str) -> dict:
     return next(item for item in search_doc_payloads(team) if item["resource_id"] == resource_id)
+
+
+def compact_lexical_keys(team: Path, index_name: str) -> set[str]:
+    keys: set[str] = set()
+    for path in json_files(team / "indexes" / "search" / "lexical" / index_name):
+        payload = read_json(path)
+        keys.update(payload.get("keys", {}).keys())
+    return keys
 
 
 def central_llm_route(view_route: str):

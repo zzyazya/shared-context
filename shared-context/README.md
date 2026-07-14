@@ -20,7 +20,7 @@
 | Team Broker | 内网 HTTP 服务形态，第一版数据库先用本地文件视图 | 已提供 `shared-context-broker` / `ctx serve broker`；底层按 `overview / resources / projects / users / capabilities / timeline / indexes` 落盘 |
 | 身份输入 | 手填 user_id，但普通用户在 Agent 对话中完成；Windows prompt 仅作为 CLI fallback | MCP 返回 `agent_setup_flow`；user_id 会规范化和校验 |
 | Read-through | owner-side read-through + 授权摘要快照 fallback | Broker 只通过 HTTP Owner Endpoint 读取；owner 不在线或不可达时走授权摘要快照 |
-| 安装分发 | 团队 git / svn 拉取后，一键安装、写入中央服默认配置、注册 Cursor / Codex / Claude Code MCP | 已支持 `install_or_update.ps1 -Target all` 和 `ctx mcp install --target all` |
+| 安装分发 | 团队 git / svn 拉取后，一键安装、写入中央服默认配置、注册 Cursor / Codex / Claude Code MCP，并默认注册 Cursor / Codex 通用 hook adapter | 已支持 `install_or_update.ps1 -Target all` 和 `ctx mcp install --target all` |
 | 云文档 | 方案未定，本轮不实现 | 仅保留文档冻结说明，无代码入口 |
 | LLM | 拆成插件侧 LLM 和中央服 LLM：插件侧服务本机抽取，中央服 Central Steward LLM 服务团队仓库治理 | 插件侧 LLM 可选启用并默认复用 `CHAT_*` 环境变量，负责本机 summary / tags / intents / `project_context_role` / evidence 预处理；中央服 Central Steward LLM 是必需能力，专注中央服视图治理 |
 | 识别与抽取路由 | 必须使用 `ContextEvent -> SourceCollector -> MaterialBundle -> SignalDetector -> RouteRule -> Ability -> EffectApplier` 分层框架 | Route 1 已按 `routes/route-1-project-context-assets.md` 落地，不再按触发时机定义；旧 `workspace_enabled` 触发型语义不保留兼容 |
@@ -60,7 +60,7 @@ python -m pip install -e .
 .\scripts\windows\install_or_update.ps1 -Target all -WorkspacePath .
 ```
 
-这一步会把仓库里的 `shared-context.config.json` 写入本机 `~/.shared-context/config.json`，并默认启动本机 owner Sidecar。只有当配置里的 central URL 指向本机时，脚本才会同时启动中央 Broker；普通成员机器不会各自启动一套中央服。
+这一步会把仓库里的 `shared-context.config.json` 写入本机 `~/.shared-context/config.json`，同时注册 shared-context MCP 和 Cursor / Codex 的用户级 hook adapter，默认启动本机 owner Sidecar。只有当配置里的 central URL 指向本机时，脚本才会同时启动中央 Broker；普通成员机器不会各自启动一套中央服。
 
 或直接使用 CLI：
 
@@ -68,7 +68,7 @@ python -m pip install -e .
 ctx mcp install --target all --workspace-path .
 ```
 
-注意：`ctx mcp install` 只写入本机运行配置并注册 MCP，不负责启动 HTTP 服务；需要一键启动时使用 Windows `install_or_update.ps1`，或手动运行 `ctx service start all`。
+注意：`ctx mcp install` 只写入本机运行配置并注册默认用户级 hook，不负责启动 HTTP 服务；需要一键启动时使用 Windows `install_or_update.ps1`，或手动运行 `ctx service start all`。Claude Code 的用户级 hook 不在 `--target all` 默认安装中写入，因为 Cursor 会读取 Claude user hooks 并显示为 `Claude User config`；需要时可显式使用 `ctx mcp install --target claude-code`。
 
 首次启用当前工作区的推荐路径是在 Agent 中输入：
 
@@ -153,6 +153,8 @@ Windows 一键 `start_services.bat` / `stop_services.bat` 是自动模式：cent
 
 未写入中央服配置时，Local Sidecar 仍可做本机 workspace 启用、索引和推荐；当前工作区本机文件只返回 `local_file_references`，由 Agent 原生文件工具读取。发布、公共项目、跨用户 read-through 等团队能力会返回 `central_not_configured`，不会再在插件进程内实例化中央服实现。
 
+中央搜索索引分两层：`by_project / by_user / by_type / by_tag / by_intent / by_question_type` 是稳定、可读的分类薄索引；高基数词项和实体线索放在 `indexes/search/lexical/terms` 与 `indexes/search/lexical/entities` 的固定 shard 中，避免为 `and`、`before` 或每个路径 token 生成大量碎文件。LLM 只看 top candidates 和 compact 摘要，不会整块读取 lexical 索引文件。
+
 ## 5. 核心命令
 
 | 命令 | 作用 |
@@ -175,7 +177,7 @@ Windows 一键 `start_services.bat` / `stop_services.bat` 是自动模式：cent
 | `ctx service start all` | 手动强制后台启动中央 Broker 和本机 Sidecar，并记录 PID / 日志 |
 | `ctx service stop all` | 手动强制停止后台中央 Broker 和本机 Sidecar；普通同事建议使用自动判断的 `stop_services.bat` |
 | `ctx service status all` | 查看后台服务 PID、状态和记录文件 |
-| `ctx mcp install --target all` | 注册 Cursor / Codex / Claude Code MCP |
+| `ctx mcp install --target all` | 注册 Cursor / Codex / Claude Code MCP，并默认注册 Cursor / Codex 用户级 hook adapter |
 | `ctx mcp uninstall` | 移除 shared-context 自己写入的 MCP 注册，保留其它 MCP 服务 |
 | `ctx config show` | 查看本机 shared-context 运行配置，敏感字段会脱敏 |
 | `ctx config init --overwrite` | 从团队默认配置重写本机运行配置 |
@@ -215,7 +217,21 @@ shared-context 的 LLM 分两层：
 | skill / rule / workflow 已声明 `description` | 直接复用 description，不调用插件侧 LLM。 |
 | 无 description 且插件侧 LLM 可用 | 生成 summary、tags、intents、examples、`project_context_role` 和项目绑定证据。 |
 | 插件侧 LLM 不可用、失败或返回非法 | 降级为确定性摘要和路径 / 类型规则，索引不阻塞。 |
-| 上传到中央服 | 只上传 manifest / summary / tags / hash / relative_path / owner_endpoint_id 等安全字段，不上传正文。 |
+| 上传外部事实型资源到中央服 | Route 1 等只上传 manifest / summary / tags / hash / relative_path / owner_endpoint_id 等安全字段，不上传项目源文件正文。 |
+
+`design_thinking` Route 的本地 LLM 只根据授权聊天安全投影和 Artifact 正文生成有界 `Design Change Proposal`；中央 Broker 的独立后台 worker 按 governed scope + 上层 object identity，把不同窗口、Codex / Cursor / Claude Code 和 endpoint 的兼容 Proposal 合并为一个 canonical `summary + evolution_text` revision。Proposal 与 canonical Note 都不包含原始聊天、LLM 思维链或项目文件正文。`upload_enabled + team_broker_enabled` 控制是否提交，`share_enabled` 只控制是否扩大现有 ACL，不新增权限。
+
+生成正文采用有界快照，而不是永久完整 revision 链：每个资源在本机和中央都只保留 `latest.md/json`、`previous.md/json` 与最多 100 条无正文的 `history.json`。新设备直接恢复 latest；parent/base hash 只校验当前写入。中央判断 Proposal 已被当前 canonical 吸收时返回 `noop`，不因 LLM 重新措辞增版。queued / retryable / conflict Proposal 保留独立文件，普通终态 Proposal 删除正文，只在单个 `receipts.json` 中保留最多 5000 条幂等回执。
+
+该 Route 只支持当前 `Admission -> Design Change Proposal -> central canonical revision` 契约：不接受旧 one-pass LLM 输出，不保留本地 Note 直接发布中央的入口，不读取无原生 turn 边界的旧 Codex transcript，也不迁移旧 adoption 状态。旧数据由试用环境清库重建，不在运行时代码中维护兼容层。
+
+Design Artifact 先批量分类并做父对象分组：只有产品 / 主要能力、系统 / 框架 / 跨模块约束和整体视觉系统成为独立 `design_artifact`；具体路由、组件和动效作为父对象的 `artifact_members`，使用端仍可定位其相对路径。开发 skill、守门 Agent、代码审查 / 测试工具和个人开发工作流默认不进入 Design Route，除非证据明确说明它本身是面向最终用户的产品能力。LLM 只输出唯一的 `artifact_disposition`，内部布尔状态由工程派生；单项分类修复失败只重试该文档，不阻塞同批合法项。精确 current-solution 查询走工程快速路径；歧义、宽泛和原因类查询才调用中央 LLM，语义缓存按实际 top-K candidate digest 失效。
+
+Design 治理只覆盖产品、技术、美术三类持久设计对象。后台先运行 Admission Pass，依次判断 Persistent Object、Design Value 和 governed object binding；只有 `bound` 对象才进入 Note Maintenance Pass。分享稿、汇报、普通文档编辑和一次性执行过程不会生成 Note；对象有长期价值但归属不足时只写本机 `runtime/design-thinking/unbound-candidates.json`，不会进入 Manifest、中央队列或搜索。聊天所在 source workspace 与对象真实 governed scope 分开保存，跨 workspace 继续讨论不会改变既有对象的归属或 ACL。
+
+`design_thinking` 首次接管只读取 adoption boundary 之前滚动最近 30 天且有可靠时间戳的聊天，以覆盖三到四周前仍有价值的设计测试和讨论。Codex 历史优先使用原生 Handoff Summary、用户输入和 `task_complete.last_agent_message` 构造窗口安全投影；双重消息表示、reasoning、工具调用 / 输出、token、patch、过程播报，以及强签名的 AGENTS/environment/system-reminder/中断注入不会进入设计治理 LLM。当前增量和显式治理请求优先于历史 backfill。旧 14 天 adoption 状态不迁移、不保留运行时兼容；试用环境按当前 30 天契约清库重建。
+
+首次接管完成后，普通 reconcile 不再枚举 Codex / Claude Code / Cursor 的历史目录。当前聊天由 Hook 在事件节流前写入本机 conversation inbox：只保留 user、原生 compact summary 和 assistant final，按 turn/content hash 幂等去重；Route 每次只消费 `last_processed_cursor..high_watermark`。Codex / Claude Code 的 `Stop` 仅从已记录 transcript byte offset 读取本 turn 新增尾部，Cursor 历史不可安全读取时从启用后的 `beforeSubmitPrompt` / `afterAgentResponse` 开始。inbox 正文使用 14 天 retention cutoff，活跃窗口按日机会式清理、后台 reconcile 清理 workspace；正文不进入 ContextEvent、audit、diagnostic 或中央服。
 
 中央服 LLM 配置使用 OpenAI API 兼容变量。默认读取项目通用 `CHAT_API_KEY`，也可以用中央服专用变量覆盖：
 
@@ -225,6 +241,7 @@ shared-context 的 LLM 分两层：
 | Model | `SHARED_CONTEXT_CENTRAL_LLM_MODEL`；未设置时读取 `CHAT_MODEL`；默认 `gpt-5.5` |
 | API Key | 优先读取 `SHARED_CONTEXT_CENTRAL_LLM_API_KEY`，否则读取 `SHARED_CONTEXT_CENTRAL_LLM_API_KEY_ENV` 指向的变量；默认变量名为 `CHAT_API_KEY` |
 | 同步发布治理 | `SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH=1` 仅用于诊断 / 同步分类测试；产品默认是 `0`，发布不等待中央 LLM |
+| 批量治理大小 | `SHARED_CONTEXT_CENTRAL_STEWARD_BATCH_SIZE`，默认 `3`；只批量传 manifest 摘要、标签、意图和轻量相关候选，不上传正文 |
 
 插件侧 LLM 和中央服 LLM 使用不同前缀：
 
@@ -241,6 +258,9 @@ shared-context 的 LLM 分两层：
 | Endpoint | `SHARED_CONTEXT_PLUGIN_LLM_ENDPOINT`；未设置时读取 `CHAT_ENDPOINT`。 |
 | Model | `SHARED_CONTEXT_PLUGIN_LLM_MODEL`；未设置时读取 `CHAT_MODEL`。 |
 | API Key | 优先读取 `SHARED_CONTEXT_PLUGIN_LLM_API_KEY`，否则读取 `SHARED_CONTEXT_PLUGIN_LLM_API_KEY_ENV` 指向的变量；默认变量名为 `CHAT_API_KEY`。 |
+| Design 后台超时 | `SHARED_CONTEXT_DESIGN_LLM_TIMEOUT_SECONDS`，默认 `120`；独立于交互式 `SHARED_CONTEXT_PLUGIN_LLM_TIMEOUT_SECONDS`。 |
+| 后台维护兜底周期 | `SHARED_CONTEXT_BACKGROUND_MAINTENANCE_SECONDS`，默认 `300`；只用于丢失 wake signal、重启和 retry 恢复，不再决定首次处理延迟。 |
+| 后台 wake 检查 | `SHARED_CONTEXT_BACKGROUND_WAKE_POLL_SECONDS`，默认 `1`；只检查本机轻量 durable signal，不扫描历史、不调用 LLM。 |
 
 工程不会把 API Key 写入源码或文档。Central Steward LLM 输出结构化 action，经工程层校验后更新 Manifest / View / Index，并在 `timeline/steward_actions` 记录原因；`risk_flags` 会进入推荐降权、确认提示和高风险读取 / snapshot 阻断，`duplicate_hint` / `maintenance_actions` / pending 重试会进入 `timeline/maintenance_jobs`，可通过 `ctx maintenance run` 或 MCP 的 `run_central_maintenance_tool` 非破坏性处理。发布快路径会先把资源写入 `resources`、授权摘要和 `indexes/search`，并记录 `llm_deferred_to_maintenance`；任何 LLM 都不能绕过 RouteRule / Ability / EffectApplier 直接写权威状态。缺少 key、调用失败或返回非法 schema 时，资源只保留在 `resources` 和基础 owner/user 索引中，`central_steward_status=pending`，不会用写死逻辑伪造分类结果。
 
@@ -385,7 +405,8 @@ python -m pytest -p no:cacheprovider
 - HTTP Sidecar token 校验和 HTTP owner read-through。
 - Route 1 已按项目上下文资产治理落地；代码验收以 `routes/route-1-project-context-assets.md` 为准，旧 `workspace_enabled` 触发型语义不作为兼容目标。高置信项目上下文资产会 manifest-only 自动提交中央服，不确定候选进入 pending/review。
 - Route 1 和 `read_context_resource` 会写 source fingerprint cache，仅保存 hash / mtime / size / access_status / 操作边界，不缓存正文、命中片段或 query。
-- MCP JSON-RPC tools/list 返回显式 inputSchema，initialize 版本读取包版本；FastMCP / Cursor 路径保留真实函数签名，17 个工具都有字段级 schema，避免参数退化为 `kwargs`；新增个人权限工具支持 Agent 对话式预览和确认写入；`@shared-context 启用当前项目` 会被路由为 workspace setup，不会被解释成启动业务服务器。
+- Design Route 的 30 天历史边界、Codex 原生 summary / turn final 投影、双记录去重、执行噪声排除、旧历史过滤和当前增量优先级。
+- MCP JSON-RPC tools/list 返回显式 inputSchema，initialize 版本读取包版本；FastMCP / Cursor 路径保留真实函数签名，20 个工具都有字段级 schema，避免参数退化为 `kwargs`；新增个人权限工具支持 Agent 对话式预览和确认写入；`@shared-context 启用当前项目` 会被路由为 workspace setup，不会被解释成启动业务服务器。
 - 服务生命周期和全量重测清理：`ctx service start/stop/status`、`ctx mcp uninstall`、`ctx dev reset --all --allow-central-reset --remove-mcp`；Windows bat 默认按中央服地址自动降级，避免成员机器误清中央服资源。
 - Central Steward LLM 默认由维护队列触发，分类、分流、更新治理置信度、提示重复/风险、记录 `llm_classification` / `duplicate_hint` / `maintenance_action` steward action；发布快路径先记录 `llm_deferred_to_maintenance`，LLM 缺失或非法时记录 `llm_required_but_unavailable` / `llm_invalid_response` 并等待重试。使用端在线推荐重排待接入，当前推荐由确定性 manifest scoring 完成。
 - Project View、Steward Action、Maintenance Job 具备文件落盘结构。

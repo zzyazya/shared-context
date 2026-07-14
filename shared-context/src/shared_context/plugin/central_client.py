@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any
 
 from ..contracts.http_client import get_json, post_json
-from ..contracts.models import Identity, MaintenanceJob, ProjectRecord, ReadResult, ResourceManifest
+from ..contracts.models import GeneratedContentRevision, Identity, MaintenanceJob, ProjectRecord, ReadResult, ResourceManifest
 from ..contracts.serde import manifest_from_dict, project_from_dict, read_result_from_dict
 from ..contracts.utils import make_id, to_plain
 
@@ -64,6 +64,91 @@ class HttpTeamBrokerClient:
         except Exception as exc:
             return {"status": "broker_unavailable", "reason": f"{type(exc).__name__}:{exc}", "resource_id": resource.resource_id}
 
+    def publish_generated_resource(
+        self,
+        resource: ResourceManifest,
+        revision: GeneratedContentRevision,
+        actor: Identity,
+    ) -> dict[str, Any]:
+        try:
+            return post_json(
+                self.base_url + "/generated-resources/publish",
+                {"resource": to_plain(resource), "revision": to_plain(revision), "actor": to_plain(actor)},
+                token=self.token,
+                timeout=max(30.0, maintenance_run_timeout_seconds(1)),
+            )
+        except Exception as exc:
+            return {"status": "broker_unavailable", "reason": f"{type(exc).__name__}:{exc}", "resource_id": resource.resource_id}
+
+    def read_generated_content(
+        self,
+        resource_id: str,
+        requester: Identity,
+        load_mode: str = "full_text",
+        revision: int = 0,
+        workspace=None,
+    ) -> ReadResult:
+        try:
+            payload = post_json(
+                self.base_url + "/generated-resources/read",
+                {
+                    "resource_id": resource_id,
+                    "requester": to_plain(requester),
+                    "workspace": to_plain(workspace) if workspace else None,
+                    "load_mode": load_mode,
+                    "revision": revision,
+                },
+                token=self.token,
+            )
+        except Exception as exc:
+            return ReadResult("owner_offline", resource_id, reason=f"broker_http_unavailable:{type(exc).__name__}", loaded_mode=load_mode)
+        return read_result_from_dict(payload, fallback_resource_id=resource_id)
+
+    def read_generated_content_slice(
+        self,
+        resource_id: str,
+        requester: Identity,
+        operation: str = "summary",
+        query: str = "",
+        start_line: int = 1,
+        line_count: int = 80,
+        max_results: int = 20,
+        revision: int = 0,
+        workspace=None,
+    ) -> dict[str, Any]:
+        try:
+            return post_json(
+                self.base_url + "/generated-resources/read-slice",
+                {
+                    "resource_id": resource_id,
+                    "requester": to_plain(requester),
+                    "workspace": to_plain(workspace) if workspace else None,
+                    "operation": operation,
+                    "query": query,
+                    "start_line": start_line,
+                    "line_count": line_count,
+                    "max_results": max_results,
+                    "revision": revision,
+                },
+                token=self.token,
+            )
+        except Exception as exc:
+            return {"status": "owner_offline", "resource_id": resource_id, "operation": operation, "reason": f"broker_http_unavailable:{type(exc).__name__}"}
+
+    def list_generated_revisions(self, resource_id: str, requester: Identity, workspace=None) -> dict[str, Any]:
+        try:
+            return post_json(
+                self.base_url + "/generated-resources/revisions",
+                {
+                    "resource_id": resource_id,
+                    "requester": to_plain(requester),
+                    "workspace": to_plain(workspace) if workspace else None,
+                },
+                token=self.token,
+            )
+        except Exception as exc:
+            return {"status": "owner_offline", "resource_id": resource_id, "reason": f"broker_http_unavailable:{type(exc).__name__}"}
+
     def revoke_resource(self, resource_id: str, actor: Identity) -> dict[str, Any]:
         try:
             return post_json(
@@ -121,6 +206,21 @@ class HttpTeamBrokerClient:
             )
         except Exception as exc:
             return {"status": "broker_unavailable", "reason": f"{type(exc).__name__}:{exc}"}
+
+    def inspect_user_context(self, target_user_id: str, identity: Identity, workspace=None, limit: int = 20) -> dict[str, Any]:
+        try:
+            return post_json(
+                self.base_url + "/users/inspect",
+                {
+                    "target_user_id": target_user_id,
+                    "identity": to_plain(identity),
+                    "workspace": to_plain(workspace) if workspace else None,
+                    "limit": limit,
+                },
+                token=self.token,
+            )
+        except Exception as exc:
+            return {"status": "broker_unavailable", "reason": f"{type(exc).__name__}:{exc}", "target_user_id": target_user_id}
 
     def upsert_project(self, project: ProjectRecord, actor: Identity) -> dict[str, Any]:
         try:
@@ -184,10 +284,12 @@ class HttpTeamBrokerClient:
 
     def run_maintenance_jobs(self, limit: int = 20, actor_user_id: str = "central_steward") -> dict[str, Any]:
         try:
+            request_timeout = maintenance_run_timeout_seconds(limit)
             return post_json(
                 self.base_url + "/maintenance/run",
                 {"limit": limit, "actor_user_id": actor_user_id},
                 token=self.token,
+                timeout=request_timeout,
             )
         except Exception as exc:
             return {"status": "broker_unavailable", "reason": f"{type(exc).__name__}:{exc}"}
@@ -264,6 +366,18 @@ class DisabledTeamClient:
     def publish_resource(self, resource: ResourceManifest, _actor: Identity) -> dict[str, Any]:
         return {"status": "central_not_configured", "reason": "central_broker_url_required", "resource_id": resource.resource_id}
 
+    def publish_generated_resource(self, resource: ResourceManifest, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {"status": "central_not_configured", "reason": "central_broker_url_required", "resource_id": resource.resource_id}
+
+    def read_generated_content(self, resource_id: str, _requester: Identity, load_mode: str = "full_text", **_kwargs: Any) -> ReadResult:
+        return ReadResult("owner_offline", resource_id, reason="central_broker_url_required", loaded_mode=load_mode)
+
+    def read_generated_content_slice(self, resource_id: str, *_args: Any, operation: str = "summary", **_kwargs: Any) -> dict[str, Any]:
+        return {"status": "owner_offline", "resource_id": resource_id, "operation": operation, "reason": "central_broker_url_required"}
+
+    def list_generated_revisions(self, resource_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {"status": "owner_offline", "resource_id": resource_id, "reason": "central_broker_url_required"}
+
     def revoke_resource(self, resource_id: str, _actor: Identity) -> dict[str, Any]:
         return {"status": "central_not_configured", "reason": "central_broker_url_required", "resource_id": resource_id}
 
@@ -275,6 +389,9 @@ class DisabledTeamClient:
 
     def search_meta(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {"status": "central_not_configured", "reason": "central_broker_url_required"}
+
+    def inspect_user_context(self, target_user_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {"status": "central_not_configured", "reason": "central_broker_url_required", "target_user_id": target_user_id}
 
     def upsert_project(self, project: ProjectRecord, _actor: Identity) -> dict[str, Any]:
         return {"status": "central_not_configured", "reason": "central_broker_url_required", "project_id": project.project_id}
@@ -299,3 +416,7 @@ class DisabledTeamClient:
 
     def read_through_slice(self, resource_id: str, *_args: Any, operation: str = "summary", **_kwargs: Any) -> dict[str, Any]:
         return {"status": "owner_offline", "resource_id": resource_id, "operation": operation, "reason": "central_broker_url_required"}
+
+
+def maintenance_run_timeout_seconds(limit: int) -> float:
+    return max(60.0, min(1800.0, 60.0 * max(1, int(limit or 1))))

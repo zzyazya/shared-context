@@ -94,6 +94,7 @@ def plugin_llm_doctor(check_connection: bool = False) -> dict[str, Any]:
     status = "ready" if config.should_try else ("missing_api_key" if not config.has_api_key else "disabled")
     payload: dict[str, Any] = {
         "required": False,
+        "required_for": {"project_context_enrichment": False, "design_evolution_governance": True},
         "status": status,
         "endpoint_configured": bool(config.endpoint),
         "endpoint": config.endpoint,
@@ -103,15 +104,20 @@ def plugin_llm_doctor(check_connection: bool = False) -> dict[str, Any]:
         "api_key_present": config.has_api_key,
         "direct_key_env": "SHARED_CONTEXT_PLUGIN_LLM_API_KEY",
         "enabled": config.enabled,
-        "role": "client_side_extraction_enrichment",
+        "role": "client_side_extraction_and_design_governance",
         "capabilities": [
             "local_summary",
             "tags_intents",
             "examples",
             "project_context_role_hint",
             "project_binding_evidence",
+            "persistent_design_object_admission",
+            "design_value_gate",
+            "governed_object_binding_gate",
+            "bound_design_note_maintenance",
+            "multi_topic_design_governance",
         ],
-        "note": "插件侧 LLM 只处理本机授权材料，输出本机预处理字段；不决定权限、发布、公共项目或中央服视图。",
+        "note": "插件侧 LLM 只处理本机授权材料；先做持久设计对象准入，再为已绑定对象维护 Note。它不决定权限、发布、公共项目或中央服 ACL。",
     }
     if check_connection and config.should_try:
         try:

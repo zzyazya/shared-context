@@ -158,10 +158,10 @@ class ProjectIdentityHintDetector:
 
 
 class ProjectContextEventRouter:
-    route_triggers = {"workspace_enabled", "index_workspace", "refresh_project_context_assets"}
+    route_actions = {"workspace_enabled", "index_workspace", "refresh_project_context_assets"}
 
-    def detectors_for(self, event_type: str) -> list[SignalDetector]:
-        if event_type not in self.route_triggers:
+    def detectors_for(self, route_action: str) -> list[SignalDetector]:
+        if route_action not in self.route_actions:
             return []
         return [ProjectContextAssetDetector(), ProjectContextUncertaintyDetector(), ProjectIdentityHintDetector()]
 

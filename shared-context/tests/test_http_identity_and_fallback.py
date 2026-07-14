@@ -80,6 +80,26 @@ def test_http_owner_read_through_uses_resource_id(tmp_path: Path) -> None:
     assert "UNIQUE_FULL_BODY_SHOULD_LOAD_ONLY_IN_PACK" in packed["pack"]
 
 
+def test_service_reconcile_refreshes_owner_endpoint_without_new_publish(tmp_path: Path) -> None:
+    team = tmp_path / "team"
+    broker = start_broker(team)
+    broker_url = f"http://127.0.0.1:{broker.server_port}"
+    owner_home = tmp_path / "owner_home"
+    write_runtime_config(owner_home, broker_url)
+    try:
+        owner = LocalSidecar(owner_home, team)
+        identity = owner.state.register_identity("gz1001", team_id="weiguang")
+
+        result = owner.run_context_triggers(trigger_name="service_reconcile", all_workspaces=True)
+
+        endpoints = json.loads((team / "users" / "owner-endpoints.json").read_text(encoding="utf-8"))["endpoints"]
+    finally:
+        stop_server(broker)
+
+    assert result["reason"] == "no_enabled_workspaces"
+    assert endpoints[identity.local_device_id]["url"] == "http://127.0.0.1:8765"
+
+
 def test_sidecar_uses_http_broker_for_publish_list_and_pack(tmp_path: Path, monkeypatch) -> None:
     team = tmp_path / "team"
     broker = make_broker_server("127.0.0.1", 0, team, token="broker-token")

@@ -5,7 +5,7 @@
 
 ---
 
-中央服不是“把大家文件都收上来”的地方。它维护的是可发现、可授权、可审计、可推荐的资源目录和视图；正文尽量留在事实来源，只有团队能力仓库或授权快照才保存内容。
+中央服不是“把大家文件都收上来”的地方。外部源文件正文尽量留在 Git / SVN / workspace / owner 等事实来源；但经 Route 生成且没有独立事实源的正式资产，必须在现有上传权限允许时持久化完整正文和 revision，不能只留下本机 cache 或相对路径。
 
 ## 1. Context Resource 抽象
 
@@ -15,7 +15,7 @@
 Context Resource = 可发现、可授权、可解析、可读取、可打包给 AI 的上下文资源。
 ```
 
-Resource 不等于内容副本。
+外部事实型 Resource 不等于内容副本；生成型 Resource 的正式正文则是 Resource 自身的一部分。
 
 ```text
 Resource Manifest 负责描述资源。
@@ -89,6 +89,15 @@ Context Pack 负责把内容交给 Agent。
 | `content_index` | 用于搜索、推荐和重排的轻量信息 |
 | `quality.review_state` | 是否经过用户或 owner 确认 |
 
+内容策略口径：
+
+| mode | 适用对象 | 读取事实源 |
+|---|---|---|
+| `source_read` | 当前工作区、Git / SVN 或其它可直接解析的外部文件 | repo fingerprint + relative path 或原生文件工具。 |
+| `owner_read_through` | 只存在 owner 设备的外部文件 | Broker 按 resource_id 转发到 owner Sidecar。 |
+| `snapshot_authorized` | 授权摘要 / 精选片段，以及没有外部事实源的正式生成资产 | 中央持久化 snapshot；生成资产可以是 `full_snapshot`。 |
+| `reference_only` | 只允许发现和查看摘要的资源 | 不提供正文。 |
+
 ---
 
 ## 2. 共享仓库与 Registry 存储边界
@@ -116,8 +125,10 @@ Differentiated Context Registry
 关键约束：
 
 ```text
-源文件不在中央服目录里。
+项目 / 个人源文件不在中央服目录里。
 中央服保存 Manifest、视图、索引、审计、steward action 和必要摘要。
+LLM 生成且无外部事实源的正式 Route 资产，保存完整正文、latest pointer 和不可变 revision。
+原始聊天、LLM 思维链和完整文件 diff 不进入中央服。
 ```
 
 ### 2.2 中央服目录视图
@@ -146,12 +157,23 @@ team-broker/
 | 目录 | 产品问题 | 保存内容 |
 |---|---|---|
 | `overview/` | 中央服整体有哪些项目、用户、能力和近期治理动作。 | 面向人和 LLM 的轻量总览。 |
-| `resources/` | 哪些差异化上下文已经成为正式 Resource。 | 标准 Resource Manifest，不保存项目文件正文。 |
+| `resources/` | 哪些差异化上下文已经成为正式 Resource。 | 标准 Resource Manifest；不保存项目源文件正文，但 `resources/generated/` 可保存已授权的正式生成资产正文和 revision。 |
 | `projects/` | 项目 a1 有哪些规则、skill、经验、设计思考和路由。 | 项目维度视图，当前包含 private / public project identity、repo fingerprint、负责人和 official resource id；独立 route config 结构待补，项目资源切片主要在 `indexes/search/by_project`。 |
 | `users/` | 用户 A 有哪些能力、artifact、方法论、项目贡献。 | 用户维度视图，不保存用户本机全文。 |
 | `capabilities/` | 有哪些跨项目可复用能力。 | 团队能力、按类型组织的能力索引。 |
 | `timeline/` | 最近新增、变更、维护任务和不确定分流记录是什么。 | steward action、risk hint、维护任务和按时间分片的变更视图。 |
 | `indexes/` | 系统快速召回需要哪些倒排索引和 compact search docs。 | `search/docs/*.jsonl`、by_project、by_user、by_tag、by_intent、by_type、by_question_type；倒排索引只存 ID 或薄候选，不重复完整 manifest。 |
+
+生成型资源复用 `resources/`，不新增中央顶层目录：
+
+```text
+resources/{resource_id}.json
+resources/generated/{resource_id}/latest.md
+resources/generated/{resource_id}/revisions/{revision}-{content_hash}.md
+timeline/resource_revisions/{resource_id}/{revision}.json
+```
+
+当前正式代码只实现 Manifest 和 authorized summary；`full_snapshot` 仍然退化为 summary。以上完整生成正文、不可变 revision、latest pointer 和中央直接读取属于 Design Evolution Route 的待实现改造。
 
 ### 2.2.1 使用端搜索目录结构
 
@@ -170,20 +192,24 @@ team-broker/
 ```text
 indexes/
   search/
-    version.json
-    docs/
-      shard_00.jsonl
-      shard_01.jsonl
-    by_project/
-    by_user/
-    by_type/
-    by_tag/
-    by_intent/
-    by_entity/
-    by_term/
-    by_question_type/
-    aliases.json
-    stats.json
+    current.json
+    generations/
+      {catalog_version}-{permission_version}/
+        version.json
+        docs/
+        by_project/
+        by_user/
+        by_type/
+        by_tag/
+        by_intent/
+        by_question_type/
+        by_design_object/
+        lexical/
+          terms/
+          entities/
+          stats.json
+        aliases.json
+        stats.json
 ```
 
 关键原则：
@@ -195,6 +221,8 @@ indexes/
 | 倒排索引只保存 ID | by_project / by_user / by_type / by_tag / by_intent / by_question_type 存 resource_id、score hint 和版本。 |
 | 使用端主路径是 `/resources/search` | 正式实现不提供 `/resources/list` 作为搜索或诊断入口；轻量版本探针使用 `/resources/search-meta`。 |
 | 权限先于 rerank | 不可发现资源不能进入候选集，也不能进入 LLM rerank。 |
+| generation 原子切换 | 后台构建和校验完整 generation 后才替换 `current.json`；使用端不会读到 clear/rebuild 的中间状态。 |
+| 候选优先 hydrate | 每个搜索请求先读倒排和已加载 compact snapshot，再按 resource_id 读取有界 Manifest；不能逐请求 `list_resources()` 或扫描全部 docs。 |
 
 Compact search doc 字段：
 
@@ -217,10 +245,17 @@ Compact search doc 字段：
 | 作者确认过的精选片段 | 可选 | 必须明确授权，带版本和来源 |
 | 团队跨项目通用能力 | 是 | 团队仓库是事实来源 |
 | 用户方法论卡 | 否，默认 manifest + summary | 从多样本蒸馏；当前路线冻结，后续由本机策略控制 |
+| Design Evolution Note | 是，完整生成正文 | 它没有可回源的项目文件；保存最新正文和每个正式 revision，不保存原始聊天或思维链 |
 | 项目公共 rules / skills / docs | 否 | 项目仓库是事实来源，不重复复制；public project 只保存项目身份和索引 |
 | 完整聊天记录 | 否 | 不进入 Registry |
 | 本地文件绝对路径 | 不公开 | 只存在 owner 本机内部映射 |
 | Embedding 向量 | 可存 | 必须和权限过滤绑定 |
+
+最终方案 Artifact 只来源于 Agent Hook / transcript 中可验证的 `.md/.mdc` 创建或修改操作，不通过中央服或本机全局扫描发现。批量分类器先识别父对象：只有产品 / 主要能力、系统 / 框架 / 跨模块约束和整体视觉系统采用独立 `resource_type=design_artifact`；具体路由、组件、动效等写入父对象 `artifact_members`。独立 Artifact 与 canonical `design_evolution` 通过 `by_design_object` 关联，child member 通过 `by_artifact_member` 回到父对象和相对路径；中央不复制 Artifact 原文。
+
+Design Proposal 的 related canonical 候选必须先由工程层按现有权限维度隔离，再交给中央 LLM：项目共享对象只和同项目共享对象归并；个人 / 私有对象只在同 owner 内归并。名称、领域和 scope 相似不能绕过 ACL，也不新增新的授权状态。
+
+Design Route 的中央写入口不兼容旧的本地 Note 直发：客户端只能提交 `design_change_proposal.v1`，`central_canonical_revision` 只能由中央 Proposal worker 通过 Registry 内部接口写入。旧 one-pass payload、仅含 `artifact_refs` 的 member fallback 和旧 generated revision 直发请求直接拒绝，不设置迁移分支。
 
 ### 2.4 项目公共内容处理原则
 
@@ -239,6 +274,20 @@ Compact search doc 字段：
 | Route | 独立文档 | 状态 |
 |---|---|---|
 | Route 1：项目上下文资产治理 | `routes/route-1-project-context-assets.md` | 已落地；中央服接收 manifest-only 和 route hint，不接收源文件正文 |
+| 用户蒸馏 route | `routes/route-user-distillation.md` | 已有方案；默认不读全量聊天，不保存 raw prompt |
+| 产品 / 技术设计理念 route | `routes/route-design-thinking.md` | 已落地；本地提交有界 Proposal，中央跨窗口 / Agent 维护 canonical Note，不接收原始聊天或项目源文档正文 |
+| 进度统计 route | `routes/route-progress-statistics.md` | 已有方案；默认本机保存，共享需确认，不能做人效监控 |
+
+中央服对四条 Route 的落盘口径：
+
+| Route | 中央服结构 | LLM 治理对象 | 快速搜索索引 |
+|---|---|---|---|
+| `project_context_assets` | `resources/` + project / user / capability view；不新增独立仓库。 | 项目上下文 manifest、project_context_role、route hint。 | `by_project`、`by_type`、`by_tag`、`by_intent`、`lexical`。 |
+| `user_distillation` | `users/{user_id}/method_lens/`，确认可复用后进入 `capabilities/methods/`。 | 用户确认共享的方法卡摘要，不含聊天原文。 | `by_user`、`by_type/user_method_card`、`by_tag`、`by_intent`。 |
+| `design_thinking` | `proposals/design-thinking/` + canonical `resources/{resource_id}.json` + `resources/generated/{resource_id}/` 完整正文 / revisions；project / user / capability 只作为视图。 | 本地 Proposal、当前 canonical Note、compact artifact members；跨窗口 / Agent 合并，不读取原始聊天。 | `by_project`、`by_user`、`by_type/design_evolution`、`by_question_type`、`by_design_object`、`by_artifact_member`、`lexical/entities`。 |
+| `progress_statistics` | `projects/{project_id}/progress/current.json`、snapshots、items、blockers、risks。 | 用户确认共享的 progress snapshot 和 compact items。 | `by_project`、`by_status`、`by_type/progress_snapshot`、`lexical`。 |
+
+Central Steward LLM 是中央服治理流程，不是 Route。它消费各 Route 产出的 manifest、summary、tags、route hint、quality signal，以及工程层按候选和片段上限提供的已授权生成内容，负责视图分流、风险、去重和维护建议；它不直接读取项目源文件、用户私有外部正文或聊天原文。
 
 ### 2.6 Resource Manifest 示例
 
@@ -298,12 +347,16 @@ Compact search doc 字段：
 
 如果资源本来就在 Git / SVN / 云文档 / 作者本机，系统不应该因为每次修改都上传一份副本。
 
+这一原则不适用于 `design_evolution` 等正式生成资产：它们没有另一个可靠事实源，用户清理 cache 或换设备后无法重新得到完全相同的 LLM 输出。因此每次正式 revision 必须持久化完整生成正文；这不是复制项目文件，而是在保存系统自己生成的资源。
+
 正确策略：
 
 ```text
 平时只维护 manifest、hash、summary、tags、access_status。
 真正需要加载时再 source_read / owner_read_through / snapshot_authorized。
 读取后将本次 hash、来源、时间写入审计。
+
+正式生成资产：先写完整不可变 revision，再更新 latest Manifest 和 compact search doc。
 ```
 
 这样可以避免：
@@ -460,12 +513,14 @@ publish_resource / upsert_resource
   -> 写 Resource Manifest、authorized summary snapshot、asset key index
   -> rebuild_indexes / rebuild_overview
   -> 若需要语义治理：标记 central_steward_status=pending
+  -> 工程层写入临时 central_view_route：明显 workflow/skill 先进 capabilities，规则/规范/项目适配先进 projects，不明确资源进 users
   -> 写 timeline/steward_actions: llm_deferred_to_maintenance
   -> 写 timeline/maintenance_jobs: central_steward_retry_classification
   -> 立即返回发布结果
   -> 后台维护触发 run_central_maintenance
-  -> central_steward_json("classify_resource", steward_payload)
-  -> validate_steward_decision(raw_decision)
+  -> 工程层优先处理明显可直分资源，必要时批量调用 Central Steward LLM
+  -> central_steward_json("classify_resources_batch", steward_batch_payload)
+  -> 对每个 decision 逐条 validate_steward_decision(raw_decision)
   -> 低置信度 / schema 非法继续 pending，等待后续重试
   -> 高置信度时应用 summary / tags / intents / examples / view_route / confidence / 推荐理由 / 适用边界
   -> 写 Resource Manifest
@@ -473,24 +528,73 @@ publish_resource / upsert_resource
   -> rebuild_indexes / rebuild_overview
 ```
 
-其中 `steward_payload` 只包含安全元数据：
+其中 `steward_batch_payload` 只包含安全元数据和轻量候选，不包含文件正文。中央服 LLM 的输入必须有明确预算：
 
 | 输入片段 | 内容 |
 |---|---|
-| `resource` | resource_id、resource_type、title、description、owner、space、visibility、workspace_id。 |
+| `resources[]` | 每个待治理资源的 resource_id、resource_type、title、description、owner、space、visibility、workspace_id。 |
 | `source` | source_type、relative_path、path_display、repo_fingerprint、metadata；不提供远端绝对路径读取能力。 |
 | `content_index` | 本机预处理后的 summary、tags、intents、最多 3 个 examples。 |
 | `source.metadata.local_preprocess` | 插件侧 LLM 或确定性预处理状态、`project_context_role`、项目绑定证据和安全边界说明。 |
 | `quality` | confidence、review_state、last_verified_at 等质量字段。 |
 | `access` | discover、read、publish_state；用于上下文判断，不由 LLM 改权限。 |
-| `matched_project` | 工程层已经匹配到的项目视图。 |
+| `matched_project` | 工程层已经匹配到的项目视图摘要。 |
 | `known_projects` | 当前中央服项目视图摘要。 |
-| `existing_resources` | 按项目、用户、类型、标签、意图和文本重叠筛出的相关资源，当前最多 50 条，用于重复提示、能力归并和视图路由判断。 |
+| `related_resources` | 按项目、用户、类型、标签、意图和文本重叠筛出的 ultra-compact 相关候选；默认只取强相关少量候选，不能固定塞 50 条厚 catalog entry。 |
 | `resource_type_guidelines` | rule、skill、workflow、artifact、methodology、context_note 等类型的分流准则。 |
 | `view_route_guidelines` | `projects`、`users`、`capabilities` 的判定准则。 |
 | `engineering_boundaries` | allowed_view_routes、公共项目需要负责人确认、不可读源文件正文、低置信度阈值、风险提示不改权限等硬边界。 |
 
-模型必须输出 JSON 对象，当前允许字段为：
+批量治理原则：
+
+| 原则 | 说明 |
+|---|---|
+| 不读全文 | Central Steward 只看 manifest 和客户端预处理字段；正文读取只发生在用户明确 read / pack 且权限通过之后。 |
+| 不重复塞上下文 | 同一批资源共享 related candidates、project hints 和治理规则，不为每个资源重复携带同一批相关资源。 |
+| 小候选 | related candidates 使用 ultra-compact entry：resource_id、title、resource_type、view_route、summary_short、tags、intents、quality、risk_flags。 |
+| 工程先缩小 | 候选由工程倒排索引和相似度先筛，LLM 不扫描 resources 目录和大 JSON。 |
+| 明显直分 | workflow / skill / 标题或意图明显是工作流、方法论、demo、MVP、研究、学习、拆解的资源可由工程优先建议 capabilities；LLM 负责治理级校正。 |
+| 批量逐条落盘 | LLM 可以一次输出多个 decision，但每条 decision 必须独立 schema 校验、工程纠偏、权限边界校验和审计落盘；一条失败不拖累整批。 |
+| 目录不空等 LLM | `central_steward_status=pending` 只表示中央治理未完成，不表示资源不可被发现；工程临时视图必须先让 `projects/`、`capabilities/` 和搜索索引可用。 |
+
+单资源兼容输出仍是 JSON 对象；批量输出使用 `decisions[]`：
+
+```json
+{
+  "schema_version": "central_steward.v2",
+  "decisions": [
+    {
+      "resource_id": "res_xxx",
+      "schema_version": "central_steward.v2",
+      "summary": "string",
+      "tags": ["string"],
+      "intents": ["string"],
+      "examples": ["string"],
+      "view_route": "projects|users|capabilities",
+      "reason": "string",
+      "recommend_reason": "string",
+      "applicability": ["string"],
+      "anti_applicability": ["string"],
+      "risk_flags": ["string"],
+      "confidence": 0.82,
+      "maintenance_actions": [
+        {
+          "action_type": "review|merge|deprecate|refresh|promote|split|owner_confirm",
+          "reason": "string",
+          "priority": "low|normal|high"
+        }
+      ],
+      "duplicate_hint": {
+        "resource_ids": ["string"],
+        "confidence": 0.7,
+        "reason": "string"
+      }
+    }
+  ]
+}
+```
+
+单资源 decision 允许字段为：
 
 ```json
 {
@@ -530,6 +634,7 @@ Central Steward LLM 的环境变量：
 | `SHARED_CONTEXT_CENTRAL_LLM_API_KEY` | 直接提供中央服 LLM key，优先级最高。 |
 | `SHARED_CONTEXT_CENTRAL_LLM_API_KEY_ENV` | 指定从哪个环境变量读取 key，默认是 `CHAT_API_KEY`。 |
 | `SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH` | 默认 `0`。发布 / 启用项目不等待 Central Steward LLM；设置为 `1` 仅用于诊断或同步分类测试。 |
+| `SHARED_CONTEXT_CENTRAL_STEWARD_BATCH_SIZE` | 默认 `3`。一次 Central Steward LLM 批量治理的 pending 资源上限；只批量传 manifest 摘要、标签、意图和轻量相关候选，不传正文。 |
 | `CHAT_ENDPOINT` / `CHAT_MODEL` / `CHAT_API_KEY` | 兼容旧配置；没有 `SHARED_CONTEXT_CENTRAL_LLM_*` 时会回退读取。 |
 
 诊断命令：
@@ -547,6 +652,10 @@ ctx maintenance run --limit 20
 ```
 
 该命令会请求中央服处理 `timeline/maintenance_jobs` 中的 queued / retryable 任务：pending 重试会重新进入 Central Steward 分类；merge proposal、official resource candidate 和高风险复核只会物化为 steward action 或 proposal，不会自动合并资源、废弃资源或加入官方资源集。
+
+维护队列必须先处理 `central_steward_retry_classification`，再处理 merge / risk / owner_confirm / promote / refresh 等二级治理建议。原因是分类重试直接决定 `projects`、`users`、`capabilities` 这些使用端视图是否完整；如果先处理二级建议，用户启用项目后可能已经上传了资源，但 `capabilities/` 仍长期为空或不完整。分类重试任务按资源去重，同一 `resource_id` 只保留一个活动重试任务；资源已 classified 后，历史重复 retry job 标记为 completed / superseded。多个 pending retry 应尽量批量治理，批量大小受 `SHARED_CONTEXT_CENTRAL_STEWARD_BATCH_SIZE` 和 payload 预算控制；超时或超预算时自动拆批，最终可以退回单资源治理。
+
+如果 Central Steward LLM 暂时不可用、超时、低置信或返回非法 schema，资源仍保持 `central_steward_status=pending`，但 `central_view_route` 使用工程临时视图，不再写成旧的 pending 专用视图。这样启用项目后用户能立刻看到能力和项目视图；LLM 后续成功时再把临时视图升级为治理后的最终视图。
 
 ### 4.3 工程层校验与应用
 
@@ -606,7 +715,9 @@ project_identity_required_for_project_view
 | `indexes/search/by_project` | 当资源匹配项目视图、workspace_id 或 official resource 时重建。 |
 | `indexes/search/by_user` | 按 owner_user_id 重建。 |
 | `indexes/search/by_tag` / `by_intent` / `by_type` | 按 LLM 归一后的 tags、intents、resource_type 重建薄索引。 |
-| `indexes/search/by_question_type` / `by_entity` / `by_term` | 支撑“项目规范、demo 工作流、某人看法、设计原因、领域能力”等真实问题召回。 |
+| `indexes/search/by_question_type` | 面向真实问题的稳定入口，例如项目规范、demo 工作流、某人看法、设计原因、领域能力。 |
+| `indexes/search/lexical/terms` | 机器读取的词项倒排索引，固定 shard 上限；普通词项不再一词一文件。 |
+| `indexes/search/lexical/entities` | 机器读取的实体 / 资产线索倒排索引，只收高信号字段；实体不等于所有 term。 |
 | `indexes/search/version.json` | 写 search schema、catalog_version、permission_version、分片信息和资源计数。 |
 | `overview/` | 重建中央服项目、用户、能力和资源总览。 |
 
@@ -614,13 +725,13 @@ LLM 不可用、输出非法或置信度低于自动应用阈值时，资源不�
 
 ```text
 central_steward_status = pending
-central_view_route = steward_pending
+central_view_route = 工程临时视图：projects | users | capabilities
 review_state = central_steward_pending
 timeline/steward_actions 写 retryable action
 timeline/maintenance_jobs 写 central_steward_retry_classification
 ```
 
-这意味着中央服选择“宁可 pending，也不退回关键词规则硬猜”。
+这意味着中央服选择“治理状态 pending，但使用端视图不空等 LLM”。工程临时视图只负责让资源可被正确索引和发现；LLM 后续成功后再升级 summary、tags、intents、推荐理由、风险和维护建议。
 
 ### 4.5 当前能力评估
 
@@ -635,7 +746,7 @@ timeline/maintenance_jobs 写 central_steward_retry_classification
 | 项目边界 | `projects` 不等于 public project；公共项目仍需负责人确认。 |
 | 失败保护 | 缺 key、调用失败、schema 非法、低置信度时资源 pending，不做错误分类。 |
 | 审计 | 每次分类、重排、风险、重复、维护建议都会写 steward action。 |
-| 索引联动 | 成功分类后会重建 `indexes/search/docs/*.jsonl`、`by_project`、`by_user`、`by_tag`、`by_intent`、`by_type`、`by_question_type`、`by_entity`、`by_term`、`version.json` 和 overview。 |
+| 索引联动 | 成功分类后会重建 `indexes/search/docs/*.jsonl`、`by_project`、`by_user`、`by_tag`、`by_intent`、`by_type`、`by_question_type`、`lexical/terms`、`lexical/entities`、`version.json` 和 overview。 |
 | Schema 强校验 | 引入 JSON Schema 子集校验，覆盖 required、type、enum、number range、minItems、minLength 和嵌套 items。 |
 | 推荐与读取风险策略 | 支持 examples、central_recommend_reason、applicability、anti_applicability；风险资源会降权、候选 payload 要求确认，高风险资源阻断非摘要读取和 snapshot fallback。 |
 | 重复保护 | duplicate_hint 只能保留现有资源 ID，不让模型凭空引用不存在资源，并生成带 alias / supersedes / tombstone candidate 的 merge proposal 维护任务。 |

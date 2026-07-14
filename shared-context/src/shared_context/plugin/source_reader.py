@@ -119,6 +119,7 @@ class LocalSourceReader:
         workspace: WorkspaceRecord | None,
         space: str,
         explicit_artifact: bool = False,
+        resource_type_override: str = "",
         local_hints: LocalExtractionHints | None = None,
     ) -> ResourceManifest:
         self.gate.validate_local_path(
@@ -128,7 +129,7 @@ class LocalSourceReader:
         )
         text = read_text_limited(path, self.policies.max_read_bytes)
         rel = display_path(path, root)
-        asset_kind = resource_type_for_path(path, rel, explicit_artifact)
+        asset_kind = str(resource_type_override or resource_type_for_path(path, rel, explicit_artifact))
         source_hash = sha256_file(path, self.policies.max_read_bytes)
         repo_fingerprint = repo_fingerprint_for_path(root)
         source_identity = source_identity_for_resource(

@@ -43,6 +43,80 @@ def test_owner_read_through_loads_by_resource_id_only(tmp_path: Path) -> None:
     assert direct_path_attempt.status in {"forbidden", "missing"}
 
 
+def test_usage_side_can_search_and_read_without_enabled_current_workspace(tmp_path: Path) -> None:
+    team = tmp_path / "team"
+    owner_home = tmp_path / "owner_home"
+    requester_home = tmp_path / "requester_home"
+    broker, broker_url = configured_broker(team)
+    owner_server = make_sidecar_server("127.0.0.1", 0, owner_home, team, token="owner-token")
+    owner_project = make_project(tmp_path, "owner_project")
+    private_project = tmp_path / "private_project"
+    private_project.mkdir()
+    try:
+        write_runtime_config(owner_home, broker_url, owner_url=f"http://127.0.0.1:{owner_server.server_port}", owner_token="owner-token")
+        write_runtime_config(requester_home, broker_url)
+        owner_thread = threading.Thread(target=owner_server.serve_forever, daemon=True)
+        owner_thread.start()
+        owner = LocalSidecar(owner_home, team)
+        requester = LocalSidecar(requester_home, team)
+        owner.setup_workspace(str(owner_project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
+        requester.setup_identity("gz1002", team_id="weiguang")
+        owner_id = resource_ids(owner.recommend_context_resources(query="Chinese", workspace_path=str(owner_project)))[0]
+        published = owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
+
+        listed = requester.recommend_context_resources(query="Chinese", workspace_path=str(private_project))
+        access = requester.check_context_access(published["resource_id"], workspace_path=str(private_project))
+        packed = requester.get_context_pack([published["resource_id"]], task="未启用项目里读取团队能力", workspace_path=str(private_project))
+        searched = requester.read_context_resource(
+            published["resource_id"],
+            operation="search",
+            query="UNIQUE_FULL_BODY",
+            workspace_path=str(private_project),
+        )
+    finally:
+        stop_server(owner_server)
+        stop_server(broker)
+
+    assert requester.state.find_workspace(workspace_path=private_project, exact=True) is None
+    assert published["resource_id"] in resource_ids(listed)
+    assert access["status"] == "readable_now"
+    assert packed["loaded_resources"][0]["resource_id"] == published["resource_id"]
+    assert "UNIQUE_FULL_BODY_SHOULD_LOAD_ONLY_IN_PACK" in packed["pack"]
+    assert searched["status"] == "readable_now"
+    assert searched["source_boundary"] == "owner_side_read_through"
+
+
+def test_inspect_user_context_lists_visible_projects_and_resources(tmp_path: Path) -> None:
+    team = tmp_path / "team"
+    owner_home = tmp_path / "owner_home"
+    requester_home = tmp_path / "requester_home"
+    broker, broker_url = configured_broker(team)
+    owner_project = make_project(tmp_path, "owner_project")
+    private_project = tmp_path / "private_project"
+    private_project.mkdir()
+    try:
+        write_runtime_config(owner_home, broker_url)
+        write_runtime_config(requester_home, broker_url)
+        owner = LocalSidecar(owner_home, team)
+        requester = LocalSidecar(requester_home, team)
+        owner.setup_workspace(str(owner_project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
+        requester.setup_identity("gz1002", team_id="weiguang")
+        owner_id = resource_ids(owner.recommend_context_resources(query="Chinese", workspace_path=str(owner_project)))[0]
+        owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
+
+        result = requester.inspect_user_context("gz1001", workspace_path=str(private_project), limit=10)
+    finally:
+        stop_server(broker)
+
+    assert result["status"] == "ok"
+    assert result["target_user"]["user_id"] == "gz1001"
+    assert result["counts"]["visible_projects"] >= 1
+    assert result["counts"]["visible_resources"] >= 1
+    assert result["projects"][0]["visible_resource_count"] >= 1
+    assert result["projects"][0]["sample_resources"]
+    assert result["does_not_return_raw_text"] is True
+
+
 def test_owner_read_through_supports_resource_scoped_search_and_lines(tmp_path: Path) -> None:
     team = tmp_path / "team"
     owner_home = tmp_path / "owner_home"

@@ -13,16 +13,22 @@
 | `04-权限与统一入口出口.md` | User Local Control、Team Role Permission、权限动作和统一入口出口。 |
 | `05-缓存与本地状态.md` | 本地目录、central search result cache、local search cache、runtime cache、source fingerprint cache 和缓存边界。 |
 | `06-去重增量与一致性.md` | 本地缓存与中央服不一致时的工程幂等、自然键、增量、冲突和跨设备去重策略。 |
-| `07-通用触发时机与路由调度.md` | 工作区启用、显式刷新、服务恢复、idle tick 等通用触发时机与 route 调度边界。 |
+| `07-通用触发时机与路由调度.md` | 唯一权威事件目录：当前代码事件、Native Hook 映射、payload、状态、节流、Route 订阅矩阵与解耦审计。 |
 | `08-中央搜索与使用端召回闭环.md` | 中央服搜索索引、`/resources/search`、使用端召回、本地缓存和 Central Steward LLM rerank 的正式闭环。 |
+| `09-事件目录与路由监听.md` | 兼容旧链接；事件目录已并入 07，不再维护第二份事件表。 |
+| `10-路由订阅方案对齐.md` | 当前 4 条产品 Route 的治理对象、产物和边界；订阅矩阵以 07 为准。 |
+| `../routes/README.md` | 每条 Route 的独立方案索引。 |
+| `../routes/路由设计原则与落地清单.md` | 新增/修改 Route 必读：Hook、事件、Route、权限、LLM、中央服、使用端和测试原则。 |
 | `../routes/route-1-project-context-assets.md` | Route 1 项目上下文资产治理：治理对象、触发事件、判定维度、中央服 manifest-only 提交和验收点。 |
 
 使用建议：
 
-1. 新增或调整 MCP / route / CLI / 客户端 LLM 时，优先加载 `01-治理端-MCP与路由框架.md`；调整 Route 1 时同时加载 `../routes/route-1-project-context-assets.md`。
+1. 新增或调整 MCP / route / CLI / 客户端 LLM 时，优先加载 `01-治理端-MCP与路由框架.md`；调整具体 Route 时必须同时加载 `../routes/路由设计原则与落地清单.md`、07、`../routes/README.md` 和对应 Route 文档。
 2. 调整 Broker、Registry、项目视图、Central Steward LLM 时，优先加载 `02-中央服-目录资源与LLM治理.md`。
 3. 调整推荐、中央服搜索、使用端召回或 `/resources/search` 时，优先加载 `08-中央搜索与使用端召回闭环.md`；调整 inspect、read-resource、Context Pack 时加载 `03-使用端-渐进式披露与内容加载.md`。
 4. 调整策略、角色和审计时，优先加载 `04-权限与统一入口出口.md`。
 5. 调整本机状态、搜索结果缓存、TTL、hash 和缓存失效时，优先加载 `05-缓存与本地状态.md`。
 6. 调整资源 ID、跨设备归一、中央服 upsert、重复上传、hash 增量或冲突处理时，优先加载 `06-去重增量与一致性.md`。
-7. 调整通用触发时机、idle tick、服务恢复补偿或 route 调度节流时，优先加载 `07-通用触发时机与路由调度.md`。
+7. 新增或调整事件、payload、Agent Hook、窗口长时静默、服务恢复、节流和 Route 订阅时，只加载并更新 `07-通用触发时机与路由调度.md`。
+8. `09-事件目录与路由监听.md` 仅用于兼容旧链接，不作为开发依据。
+9. 对齐 Route 的治理对象、产物和非事件边界时加载 `10-路由订阅方案对齐.md`；精确订阅仍以 07 为准。

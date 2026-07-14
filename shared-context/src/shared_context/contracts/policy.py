@@ -43,7 +43,11 @@ class PolicyGate:
             return denied(action, actor, event.resource_id, "upload_disabled")
         if action == "publish" and not self.policies.share_enabled:
             return denied(action, actor, event.resource_id, "share_disabled")
+        if action == "persist_generated_content" and not self.policies.upload_enabled:
+            return denied(action, actor, event.resource_id, "upload_disabled")
         if action in {"publish", "read_through", "request_access"} and not self.policies.team_broker_enabled:
+            return denied(action, actor, event.resource_id, "team_broker_disabled")
+        if action == "persist_generated_content" and not self.policies.team_broker_enabled:
             return denied(action, actor, event.resource_id, "team_broker_disabled")
         if action == "read_through" and not self.policies.owner_read_through_enabled:
             return denied(action, actor, event.resource_id, "owner_read_through_disabled")
@@ -62,7 +66,7 @@ class PolicyGate:
                 return denied(action, actor, event.resource_id, "personal_asset_discovery_disabled")
             return allowed(action, actor, event.resource_id, "personal_asset_discovery_allowed")
         project_context_index_actions = {"workspace_enabled", "index_workspace", "refresh_project_context_assets"}
-        if action in {*project_context_index_actions, "read_pack"} and workspace is None:
+        if action in project_context_index_actions and workspace is None:
             return denied(action, actor, event.resource_id, "workspace_not_enabled")
         if action in {*project_context_index_actions, "index_artifact"}:
             if identity is None:
@@ -87,7 +91,7 @@ class PolicyGate:
             if action == "read_through" and resource.content_strategy.mode != "owner_read_through":
                 return denied(action, actor, resource.resource_id, "not_owner_read_through_resource")
             return allowed(action, actor, resource.resource_id, "read_allowed")
-        if action in {"publish", "revoke"}:
+        if action in {"publish", "persist_generated_content", "revoke"}:
             if identity is None:
                 return denied(action, actor, event.resource_id, "identity_required")
             if resource and resource.owner_user_id != identity.user_id:

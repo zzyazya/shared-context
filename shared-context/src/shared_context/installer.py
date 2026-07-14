@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +15,53 @@ SHARED_CONTEXT_MCP_NAME = "shared-context"
 SHARED_CONTEXT_MCP_BEGIN = "# BEGIN shared-context MCP"
 SHARED_CONTEXT_MCP_END = "# END shared-context MCP"
 SHARED_CONTEXT_MCP_MODULE = "shared_context.mcp.server"
+SHARED_CONTEXT_HOOK_MODULE = "shared_context.hook_adapter"
+
+CURSOR_HOOK_EVENTS = [
+    "workspaceOpen",
+    "sessionStart",
+    "beforeSubmitPrompt",
+    "afterAgentResponse",
+    "afterFileEdit",
+    "stop",
+]
+CODEX_HOOK_EVENTS = [
+    "SessionStart",
+    "UserPromptSubmit",
+    "Stop",
+]
+CODEX_HOOK_DESCRIPTION = "shared-context lifecycle hooks"
+CLAUDE_CODE_HOOK_EVENTS = [
+    "Setup",
+    "SessionStart",
+    "SessionEnd",
+    "UserPromptSubmit",
+    "UserPromptExpansion",
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "PostToolBatch",
+    "PermissionRequest",
+    "PermissionDenied",
+    "Notification",
+    "SubagentStart",
+    "SubagentStop",
+    "TaskCreated",
+    "TaskCompleted",
+    "Stop",
+    "StopFailure",
+    "TeammateIdle",
+    "ConfigChange",
+    "PreCompact",
+    "PostCompact",
+    "InstructionsLoaded",
+    "CwdChanged",
+    "FileChanged",
+    "WorktreeRemove",
+    "Elicitation",
+    "ElicitationResult",
+]
+CLAUDE_CODE_FILE_CHANGED_MATCHER = "AGENTS.md|CLAUDE.md|README.md|.env|.envrc|pyproject.toml|package.json"
 
 
 def cursor_mcp_config_path(home: Path | None = None) -> Path:
@@ -24,6 +72,21 @@ def cursor_mcp_config_path(home: Path | None = None) -> Path:
 def codex_mcp_config_path(home: Path | None = None) -> Path:
     root = home or Path.home()
     return root / ".codex" / "config.toml"
+
+
+def cursor_hooks_config_path(home: Path | None = None) -> Path:
+    root = home or Path.home()
+    return root / ".cursor" / "hooks.json"
+
+
+def codex_hooks_config_path(home: Path | None = None) -> Path:
+    root = home or Path.home()
+    return root / ".codex" / "hooks.json"
+
+
+def claude_code_hooks_config_path(home: Path | None = None) -> Path:
+    root = home or Path.home()
+    return root / ".claude" / "settings.json"
 
 
 def mcp_python_command() -> str:
@@ -62,6 +125,20 @@ def shared_context_mcp_server(agent_home: Path | None = None) -> dict[str, Any]:
     }
 
 
+def shared_context_hook_command(agent_name: str, native_event: str) -> str:
+    return subprocess.list2cmdline(
+        [
+            mcp_python_command(),
+            "-m",
+            SHARED_CONTEXT_HOOK_MODULE,
+            "--agent",
+            agent_name,
+            "--event",
+            native_event,
+        ]
+    )
+
+
 def toml_string(value: str) -> str:
     return json.dumps(value)
 
@@ -73,6 +150,78 @@ def backup_agent_config(path: Path) -> str | None:
     backup = path.with_name(f"{path.name}.bak.{stamp}")
     backup.write_bytes(path.read_bytes())
     return str(backup)
+
+
+def is_shared_context_hook_command(command: Any) -> bool:
+    return isinstance(command, str) and SHARED_CONTEXT_HOOK_MODULE in command
+
+
+def upsert_command_hook(existing: Any, hook: dict[str, Any]) -> list[dict[str, Any]]:
+    items = existing if isinstance(existing, list) else []
+    kept = [item for item in items if not (isinstance(item, dict) and is_shared_context_hook_command(item.get("command")))]
+    kept.append(hook)
+    return kept
+
+
+def upsert_nested_command_hook(existing: Any, command: str, matcher: str = "") -> list[dict[str, Any]]:
+    items = existing if isinstance(existing, list) else []
+    kept: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        nested_hooks = item.get("hooks", [])
+        if isinstance(nested_hooks, list) and any(isinstance(nested, dict) and is_shared_context_hook_command(nested.get("command")) for nested in nested_hooks):
+            continue
+        kept.append(item)
+    group = {
+        "hooks": [
+            {
+                "type": "command",
+                "command": command,
+                "timeout": 5,
+            }
+        ],
+    }
+    if matcher:
+        group["matcher"] = matcher
+    kept.append(group)
+    return kept
+
+
+def prune_unlisted_shared_context_hooks(hooks: dict[str, Any], allowed_events: list[str], nested: bool) -> bool:
+    allowed = set(allowed_events)
+    removed = False
+    for event, items in list(hooks.items()):
+        if event in allowed or not isinstance(items, list):
+            continue
+        if nested:
+            kept = []
+            for item in items:
+                nested_hooks = item.get("hooks", []) if isinstance(item, dict) else []
+                if isinstance(nested_hooks, list) and any(isinstance(nested_item, dict) and is_shared_context_hook_command(nested_item.get("command")) for nested_item in nested_hooks):
+                    removed = True
+                    continue
+                kept.append(item)
+        else:
+            kept = [item for item in items if not (isinstance(item, dict) and is_shared_context_hook_command(item.get("command")))]
+            removed = removed or len(kept) != len(items)
+        if kept:
+            hooks[event] = kept
+        else:
+            hooks.pop(event, None)
+    return removed
+
+
+def claude_hook_matcher(event: str) -> str:
+    if event in {"PreCompact", "PostCompact"}:
+        return ".*"
+    if event == "FileChanged":
+        return CLAUDE_CODE_FILE_CHANGED_MATCHER
+    if event in {"SessionEnd"}:
+        return ".*"
+    if event in {"PreToolUse", "PostToolUse", "PostToolUseFailure", "PostToolBatch"}:
+        return ".*"
+    return ""
 
 
 def install_cursor_mcp(config_path: Path | None = None, agent_home: Path | None = None) -> dict[str, Any]:
@@ -164,6 +313,108 @@ def install_claude_code_mcp(workspace_path: Path) -> dict[str, Any]:
     }
 
 
+def install_cursor_hooks(config_path: Path | None = None, agent_home: Path | None = None) -> dict[str, Any]:
+    path = config_path or cursor_hooks_config_path(agent_home)
+    data = read_json(path, {"version": 1, "hooks": {}})
+    if not isinstance(data, dict):
+        data = {"version": 1, "hooks": {}}
+    data["version"] = int(data.get("version", 1) or 1)
+    hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        hooks = {}
+        data["hooks"] = hooks
+    for event in CURSOR_HOOK_EVENTS:
+        hooks[event] = upsert_command_hook(
+            hooks.get(event, []),
+            {
+                "command": shared_context_hook_command("cursor", event),
+                "timeout": 5,
+                "failClosed": False,
+            },
+        )
+    prune_unlisted_shared_context_hooks(hooks, CURSOR_HOOK_EVENTS, nested=False)
+    backup = backup_agent_config(path)
+    write_json(path, data)
+    return {
+        "status": "ok",
+        "target": "cursor-hooks",
+        "scope": "user",
+        "config_path": str(path),
+        "backup_path": backup,
+        "registered_events": CURSOR_HOOK_EVENTS,
+    }
+
+
+def install_codex_hooks(config_path: Path | None = None, agent_home: Path | None = None) -> dict[str, Any]:
+    path = config_path or codex_hooks_config_path(agent_home)
+    data = read_json(path, {"description": CODEX_HOOK_DESCRIPTION, "hooks": {}})
+    if not isinstance(data, dict):
+        data = {"description": CODEX_HOOK_DESCRIPTION, "hooks": {}}
+    data.pop("version", None)
+    if not isinstance(data.get("description"), str) or not data.get("description"):
+        data["description"] = CODEX_HOOK_DESCRIPTION
+    hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        hooks = {}
+        data["hooks"] = hooks
+    for event in CODEX_HOOK_EVENTS:
+        hooks[event] = upsert_nested_command_hook(
+            hooks.get(event, []),
+            command=shared_context_hook_command("codex", event),
+        )
+    prune_unlisted_shared_context_hooks(hooks, CODEX_HOOK_EVENTS, nested=True)
+    backup = backup_agent_config(path)
+    write_json(path, data)
+    return {
+        "status": "ok",
+        "target": "codex-hooks",
+        "scope": "user",
+        "config_path": str(path),
+        "backup_path": backup,
+        "registered_events": CODEX_HOOK_EVENTS,
+    }
+
+
+def install_claude_code_hooks(config_path: Path | None = None, agent_home: Path | None = None) -> dict[str, Any]:
+    path = config_path or claude_code_hooks_config_path(agent_home)
+    data = read_json(path, {"hooks": {}})
+    if not isinstance(data, dict):
+        data = {"hooks": {}}
+    hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        hooks = {}
+        data["hooks"] = hooks
+    for event in CLAUDE_CODE_HOOK_EVENTS:
+        hooks[event] = upsert_nested_command_hook(
+            hooks.get(event, []),
+            command=shared_context_hook_command("claude-code", event),
+            matcher=claude_hook_matcher(event),
+        )
+    prune_unlisted_shared_context_hooks(hooks, CLAUDE_CODE_HOOK_EVENTS, nested=True)
+    backup = backup_agent_config(path)
+    write_json(path, data)
+    return {
+        "status": "ok",
+        "target": "claude-code-hooks",
+        "scope": "user",
+        "config_path": str(path),
+        "backup_path": backup,
+        "registered_events": CLAUDE_CODE_HOOK_EVENTS,
+    }
+
+
+def cleanup_claude_code_hooks_for_default_install(agent_home: Path | None = None) -> dict[str, Any]:
+    result = uninstall_claude_code_hooks(agent_home=agent_home)
+    return {
+        **result,
+        "target": "claude-code-hooks",
+        "scope": "user",
+        "default_install": "not_installed",
+        "reason": "cursor_imports_claude_user_hooks",
+        "install_explicitly_with": "ctx mcp install --target claude-code",
+    }
+
+
 def install_all_agent_mcp(workspace_path: Path | None = None, agent_home: Path | None = None) -> dict[str, Any]:
     workspace = workspace_path or Path.cwd()
     runtime_config = install_shared_context_config(home=(agent_home / ".shared-context") if agent_home else None)
@@ -171,6 +422,9 @@ def install_all_agent_mcp(workspace_path: Path | None = None, agent_home: Path |
         install_cursor_mcp(agent_home=agent_home),
         install_codex_mcp_config(agent_home=agent_home),
         install_claude_code_mcp(workspace),
+        install_cursor_hooks(agent_home=agent_home),
+        install_codex_hooks(agent_home=agent_home),
+        cleanup_claude_code_hooks_for_default_install(agent_home=agent_home),
     ]
     return {"status": "ok", "target": "all", "config": runtime_config, "results": results}
 
@@ -244,12 +498,88 @@ def uninstall_claude_code_mcp(workspace_path: Path) -> dict[str, Any]:
     }
 
 
+def uninstall_cursor_hooks(config_path: Path | None = None, agent_home: Path | None = None) -> dict[str, Any]:
+    path = config_path or cursor_hooks_config_path(agent_home)
+    return uninstall_flat_hook_config(path, "cursor-hooks")
+
+
+def uninstall_codex_hooks(config_path: Path | None = None, agent_home: Path | None = None) -> dict[str, Any]:
+    path = config_path or codex_hooks_config_path(agent_home)
+    return uninstall_nested_hook_config(path, "codex-hooks")
+
+
+def uninstall_claude_code_hooks(config_path: Path | None = None, agent_home: Path | None = None) -> dict[str, Any]:
+    path = config_path or claude_code_hooks_config_path(agent_home)
+    return uninstall_nested_hook_config(path, "claude-code-hooks")
+
+
+def uninstall_nested_hook_config(path: Path, target: str) -> dict[str, Any]:
+    if not path.exists():
+        return {"status": "ok", "target": target, "config_path": str(path), "removed": False, "backup_path": None}
+    data = read_json(path, {"hooks": {}})
+    if not isinstance(data, dict):
+        return {"status": "ok", "target": target, "config_path": str(path), "removed": False, "backup_path": None}
+    hooks = data.get("hooks", {})
+    if not isinstance(hooks, dict):
+        return {"status": "ok", "target": target, "config_path": str(path), "removed": False, "backup_path": None}
+    removed = False
+    for event, items in list(hooks.items()):
+        if not isinstance(items, list):
+            continue
+        kept = []
+        for item in items:
+            nested = item.get("hooks", []) if isinstance(item, dict) else []
+            if isinstance(nested, list) and any(isinstance(value, dict) and is_shared_context_hook_command(value.get("command")) for value in nested):
+                removed = True
+                continue
+            kept.append(item)
+        if kept:
+            hooks[event] = kept
+        else:
+            hooks.pop(event, None)
+    backup = None
+    if removed:
+        backup = backup_agent_config(path)
+        write_json(path, data)
+    return {"status": "ok", "target": target, "config_path": str(path), "removed": removed, "backup_path": backup}
+
+
+def uninstall_flat_hook_config(path: Path, target: str) -> dict[str, Any]:
+    if not path.exists():
+        return {"status": "ok", "target": target, "config_path": str(path), "removed": False, "backup_path": None}
+    data = read_json(path, {"hooks": {}})
+    if not isinstance(data, dict):
+        return {"status": "ok", "target": target, "config_path": str(path), "removed": False, "backup_path": None}
+    hooks = data.get("hooks", {})
+    if not isinstance(hooks, dict):
+        return {"status": "ok", "target": target, "config_path": str(path), "removed": False, "backup_path": None}
+    removed = False
+    for event, items in list(hooks.items()):
+        if not isinstance(items, list):
+            continue
+        kept = [item for item in items if not (isinstance(item, dict) and is_shared_context_hook_command(item.get("command")))]
+        if len(kept) != len(items):
+            removed = True
+        if kept:
+            hooks[event] = kept
+        else:
+            hooks.pop(event, None)
+    backup = None
+    if removed:
+        backup = backup_agent_config(path)
+        write_json(path, data)
+    return {"status": "ok", "target": target, "config_path": str(path), "removed": removed, "backup_path": backup}
+
+
 def uninstall_all_agent_mcp(workspace_path: Path | None = None, agent_home: Path | None = None) -> dict[str, Any]:
     workspace = workspace_path or Path.cwd()
     results = [
         uninstall_cursor_mcp(agent_home=agent_home),
         uninstall_codex_mcp_config(agent_home=agent_home),
         uninstall_claude_code_mcp(workspace),
+        uninstall_cursor_hooks(agent_home=agent_home),
+        uninstall_codex_hooks(agent_home=agent_home),
+        uninstall_claude_code_hooks(agent_home=agent_home),
     ]
     return {"status": "ok", "target": "all", "results": results}
 

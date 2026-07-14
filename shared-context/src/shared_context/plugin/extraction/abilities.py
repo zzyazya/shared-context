@@ -46,6 +46,7 @@ class UpsertLocalResourceManifestAbility:
                 "material_type": signal.evidence.get("material_type", ""),
                 "route_rule": plan.rule_key,
                 "route_hint": signal.metadata.get("route_hint", ""),
+                "route_scope": "project_context_assets",
                 "project_context_role": signal.evidence.get("project_context_role", ""),
                 "project_binding_evidence": signal.evidence.get("project_binding_evidence", []),
             }

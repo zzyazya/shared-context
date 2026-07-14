@@ -8,6 +8,7 @@ from .models import (
     ContentIndex,
     ContentStrategy,
     Device,
+    GeneratedContentRevision,
     Identity,
     MaintenanceJob,
     ProjectMaintainer,
@@ -34,6 +35,10 @@ def manifest_from_dict(data: dict[str, Any]) -> ResourceManifest:
     copied["content_index"] = ContentIndex(**copied.get("content_index", {}))
     copied["quality"] = ResourceQuality(**copied.get("quality", {}))
     return ResourceManifest(**copied)
+
+
+def generated_content_revision_from_dict(data: dict[str, Any]) -> GeneratedContentRevision:
+    return dataclass_from_dict(GeneratedContentRevision, data)
 
 
 def identity_from_dict(data: dict[str, Any]) -> Identity:

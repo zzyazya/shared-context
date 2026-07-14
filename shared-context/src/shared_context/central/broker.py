@@ -9,6 +9,7 @@ from ..contracts.http_client import post_json
 from ..contracts.identity import validate_user_id
 from ..contracts.models import (
     ContextEvent,
+    GeneratedContentRevision,
     Identity,
     LocalPolicies,
     MaintenanceJob,
@@ -105,6 +106,206 @@ class TeamBroker:
             "resource_path": str(self.paths.team_resources),
         }
 
+    def publish_generated_resource(
+        self,
+        resource: ResourceManifest,
+        revision: GeneratedContentRevision,
+        actor: Identity,
+    ) -> dict[str, Any]:
+        """Submit a local Design Change Proposal without widening its ACL."""
+        try:
+            PolicyGate(LocalPolicies()).require(
+                ContextEvent(
+                    actor.user_id,
+                    "persist_generated_content",
+                    "team_broker",
+                    resource_id=resource.resource_id,
+                ),
+                identity=actor,
+                resource=resource,
+            )
+            if resource.source.metadata.get("submission_mode") != "design_change_proposal":
+                raise ValueError("design_change_proposal_mode_required")
+            result = self.registry.submit_design_change_proposal(resource, revision, actor)
+        except (PolicyError, PermissionError) as exc:
+            self._audit(
+                "persist_generated_content",
+                actor.user_id,
+                resource.resource_id,
+                "deny",
+                str(exc),
+                {"revision": revision.revision},
+            )
+            return {"status": "forbidden", "resource_id": resource.resource_id, "reason": str(exc)}
+        except ValueError as exc:
+            reason = str(exc)
+            self._audit(
+                "persist_generated_content",
+                actor.user_id,
+                resource.resource_id,
+                "deny",
+                reason,
+                {"revision": revision.revision},
+            )
+            return {"status": "conflict", "resource_id": resource.resource_id, "reason": reason}
+        self._audit(
+            "persist_generated_content",
+            actor.user_id,
+            resource.resource_id,
+            "allow",
+            str(result.get("publish_action", "proposal_queued")),
+            {"revision": revision.revision, "content_hash": revision.content_hash},
+        )
+        return to_plain(result)
+
+    def read_generated_content(
+        self,
+        resource_id: str,
+        requester: Identity,
+        load_mode: str = "full_text",
+        revision: int = 0,
+        workspace=None,
+    ) -> ReadResult:
+        resource, denied_result = self._authorize_generated_read(
+            resource_id, requester, workspace, operation=load_mode
+        )
+        if denied_result is not None:
+            return ReadResult(
+                denied_result.get("status", "needs_permission"),  # type: ignore[arg-type]
+                resource_id,
+                reason=str(denied_result.get("reason", "needs_permission")),
+                loaded_mode=load_mode,
+            )
+        assert resource is not None
+        if load_mode == "summary":
+            result = ReadResult(
+                "readable_now",
+                resource_id,
+                content=resource.content_index.summary,
+                content_hash=resource.source.last_known_hash,
+                loaded_mode="summary",
+                source_boundary="central_generated_content",
+            )
+        elif load_mode != "full_text":
+            result = ReadResult("forbidden", resource_id, reason="unsupported_load_mode", loaded_mode=load_mode)
+        else:
+            saved = self.registry.read_generated_revision(resource_id, revision=revision)
+            if saved is None:
+                result = ReadResult("missing", resource_id, reason="generated_revision_not_found", loaded_mode=load_mode)
+            else:
+                result = ReadResult(
+                    "readable_now",
+                    resource_id,
+                    content=saved.content,
+                    content_hash=saved.content_hash,
+                    loaded_mode="full_text",
+                    source_boundary="central_generated_content",
+                )
+        self._audit(
+            "read_generated_content",
+            requester.user_id,
+            resource_id,
+            "allow" if result.status == "readable_now" else "deny",
+            result.reason or result.status,
+            {"revision": revision, "load_mode": load_mode},
+        )
+        return result
+
+    def read_generated_content_slice(
+        self,
+        resource_id: str,
+        requester: Identity,
+        operation: str = "summary",
+        query: str = "",
+        start_line: int = 1,
+        line_count: int = 80,
+        max_results: int = 20,
+        revision: int = 0,
+        workspace=None,
+    ) -> dict[str, Any]:
+        operation = (operation or "summary").strip().lower()
+        if operation not in {"summary", "search", "line_range", "full_text"}:
+            return {"status": "forbidden", "resource_id": resource_id, "operation": operation, "reason": "unsupported_operation"}
+        resource, denied_result = self._authorize_generated_read(resource_id, requester, workspace, operation=operation)
+        if denied_result is not None:
+            return denied_result
+        assert resource is not None
+        if operation == "summary":
+            result = {
+                "status": "readable_now",
+                "resource_id": resource_id,
+                "operation": operation,
+                "loaded_mode": "summary",
+                "content": resource.content_index.summary,
+                "content_hash": resource.source.last_known_hash,
+                "revision": int(resource.source.metadata.get("revision", 0) or 0),
+                "source_boundary": "central_generated_content",
+                "does_not_expose_path": True,
+            }
+        else:
+            saved = self.registry.read_generated_revision(resource_id, revision=revision)
+            if saved is None:
+                result = {"status": "missing", "resource_id": resource_id, "operation": operation, "reason": "generated_revision_not_found"}
+            else:
+                result = generated_content_slice(saved, operation, query, start_line, line_count, max_results)
+        self._audit(
+            "read_generated_content_slice",
+            requester.user_id,
+            resource_id,
+            "allow" if result.get("status") == "readable_now" else "deny",
+            str(result.get("reason") or result.get("status") or ""),
+            {"operation": operation, "revision": revision},
+        )
+        return result
+
+    def list_generated_revisions(self, resource_id: str, requester: Identity, workspace=None) -> dict[str, Any]:
+        resource, denied_result = self._authorize_generated_read(resource_id, requester, workspace, operation="revisions")
+        if denied_result is not None:
+            return denied_result
+        assert resource is not None
+        revisions = self.registry.list_generated_revisions(resource_id)
+        return {
+            "status": "ok",
+            "resource_id": resource_id,
+            "latest_revision": int(resource.source.metadata.get("revision", 0) or 0),
+            "revisions": revisions,
+            "snapshot_retention": "latest_and_previous",
+            "full_historical_bodies_stored": False,
+        }
+
+    def _authorize_generated_read(
+        self,
+        resource_id: str,
+        requester: Identity,
+        workspace,
+        operation: str,
+    ) -> tuple[ResourceManifest | None, dict[str, Any] | None]:
+        resource = self.find_resource(resource_id)
+        if resource is None:
+            return None, {"status": "missing", "resource_id": resource_id, "operation": operation, "reason": "resource_not_found"}
+        if resource.resource_type != "design_evolution" or resource.source.source_type != "generated_route_asset":
+            return None, {"status": "forbidden", "resource_id": resource_id, "operation": operation, "reason": "not_generated_route_asset"}
+        if resource.source.metadata.get("binding_status") != "bound":
+            return None, {"status": "forbidden", "resource_id": resource_id, "operation": operation, "reason": "design_object_not_bound"}
+        try:
+            PolicyGate(LocalPolicies()).require(
+                ContextEvent(requester.user_id, "read_pack", "team_broker", resource_id=resource_id),
+                identity=requester,
+                resource=resource,
+                workspace=workspace,
+            )
+        except PolicyError as exc:
+            self._audit("read_generated_content", requester.user_id, resource_id, "deny", str(exc), {"operation": operation})
+            return None, {"status": "needs_permission", "resource_id": resource_id, "operation": operation, "reason": str(exc)}
+        risks = central_risk_flags(resource)
+        if operation not in {"summary", "revisions"} and blocks_full_read_for_risks(risks):
+            reason = risk_reason("central_risk_requires_owner_confirmation", risks)
+            return None, {"status": "needs_permission", "resource_id": resource_id, "operation": operation, "reason": reason}
+        allowed_modes = set(resource.content_strategy.allowed_load_modes)
+        if operation != "revisions" and operation not in allowed_modes:
+            return None, {"status": "forbidden", "resource_id": resource_id, "operation": operation, "reason": "operation_not_allowed"}
+        return resource, None
+
     def revoke_resource(self, resource_id: str, actor: Identity) -> dict[str, Any]:
         resources = self.list_resources()
         found = None
@@ -164,6 +365,31 @@ class TeamBroker:
             "allow",
             "central_search_meta_returned",
             {"resource_count": result.get("resource_count", 0)},
+        )
+        return result
+
+    def inspect_user_context(
+        self,
+        target_user_id: str,
+        identity: Identity,
+        workspace=None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        try:
+            normalized_target = validate_user_id(target_user_id)
+        except ValueError as exc:
+            return {"status": "invalid_request", "reason": str(exc), "target_user_id": target_user_id}
+        result = self.registry.inspect_user_context(normalized_target, identity, workspace, limit=limit)
+        self._audit(
+            "inspect_user_context",
+            identity.user_id,
+            normalized_target,
+            "allow",
+            "user_context_returned",
+            {
+                "visible_projects": result.get("counts", {}).get("visible_projects", 0),
+                "visible_resources": result.get("counts", {}).get("visible_resources", 0),
+            },
         )
         return result
 
@@ -531,6 +757,63 @@ def snapshot_fallback(resource: ResourceManifest, reason: str, load_mode: str) -
             source_boundary="central_resources_authorized_summary_snapshot",
         )
     return ReadResult("owner_offline", resource.resource_id, reason=reason, loaded_mode=load_mode)
+
+
+def generated_content_slice(
+    revision: GeneratedContentRevision,
+    operation: str,
+    query: str,
+    start_line: int,
+    line_count: int,
+    max_results: int,
+) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "status": "readable_now",
+        "resource_id": revision.resource_id,
+        "operation": operation,
+        "content_hash": revision.content_hash,
+        "revision": revision.revision,
+        "source_boundary": "central_generated_content",
+        "does_not_expose_path": True,
+    }
+    if operation == "full_text":
+        return {**base, "loaded_mode": "full_text", "content": revision.content}
+    lines = revision.content.splitlines()
+    if operation == "line_range":
+        start = max(1, int(start_line or 1))
+        count = min(500, max(1, int(line_count or 80)))
+        end = min(len(lines), start + count - 1)
+        selected = [{"line_number": number, "text": lines[number - 1]} for number in range(start, end + 1)]
+        return {
+            **base,
+            "loaded_mode": "line_range",
+            "start_line": start,
+            "end_line": end,
+            "line_count": len(selected),
+            "lines": selected,
+            "content": "\n".join(f"{item['line_number']}: {item['text']}" for item in selected),
+        }
+    needle = query.strip()
+    if not needle:
+        return {**base, "status": "forbidden", "reason": "query_required"}
+    max_hits = min(50, max(1, int(max_results or 20)))
+    lowered = needle.casefold()
+    matches: list[dict[str, Any]] = []
+    for index, line in enumerate(lines, start=1):
+        if lowered in line.casefold():
+            before = lines[index - 2] if index > 1 else ""
+            after = lines[index] if index < len(lines) else ""
+            matches.append({"line_number": index, "text": line, "before": before, "after": after})
+            if len(matches) >= max_hits:
+                break
+    return {
+        **base,
+        "loaded_mode": "search",
+        "query": needle,
+        "matches": matches,
+        "match_count": len(matches),
+        "content": "\n".join(f"{item['line_number']}: {item['text']}" for item in matches),
+    }
 
 
 def snapshot_slice_fallback(resource: ResourceManifest, reason: str, operation: str) -> dict[str, Any]:
