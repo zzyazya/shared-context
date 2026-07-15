@@ -1,11 +1,18 @@
 from __future__ import annotations
 
 import json
-import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from helpers import make_project, resource_ids, start_broker, stop_server, write_git_remote, write_runtime_config
+from helpers import (
+    issue_test_endpoint_enrollment,
+    make_project,
+    resource_ids,
+    start_broker,
+    stop_server,
+    write_git_remote,
+    write_runtime_config,
+)
 from shared_context.cli import main as cli_main
 from shared_context.central.broker import TeamBroker
 from shared_context.central.registry import CENTRAL_STEWARD_RETRY_JOB_TYPE
@@ -43,139 +50,6 @@ def test_json_store_atomic_writes_use_unique_temp_files_under_concurrency(tmp_pa
     assert not list(target.parent.glob("*.tmp"))
 
 
-def test_reenable_after_local_cache_reset_is_central_noop(monkeypatch, tmp_path: Path) -> None:
-    calls = {"count": 0}
-
-    def fake_llm(*_args, **_kwargs):
-        calls["count"] += 1
-        return central_llm_route("projects")()
-
-    monkeypatch.setattr("shared_context.central.registry.central_steward_json", fake_llm)
-    team = tmp_path / "team"
-    home = tmp_path / "owner_home"
-    project = make_project(tmp_path, "owner_project")
-    write_git_remote(project, "git@example.test/team/project.git")
-    broker = configured_broker(tmp_path, home)
-    try:
-        owner = LocalSidecar(home, team)
-        owner.setup_workspace(str(project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
-        first_count = len(json_files(team / "resources"))
-        first_llm_calls = calls["count"]
-
-        shutil.rmtree(home)
-        write_runtime_config(home, f"http://127.0.0.1:{broker.server_port}")
-        owner_after_reset = LocalSidecar(home, team)
-        second = owner_after_reset.setup_workspace(str(project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
-    finally:
-        stop_server(broker)
-
-    assert second["status"] == "ready"
-    assert len(json_files(team / "resources")) == first_count
-    assert calls["count"] == first_llm_calls
-    assert json_files(team / "indexes" / "by_asset_key" / "owner")
-    assert json_files(team / "indexes" / "by_asset_key" / "project")
-
-
-def test_same_user_same_repo_different_checkout_keeps_resource_identity(monkeypatch, tmp_path: Path) -> None:
-    calls = {"count": 0}
-
-    def fake_llm(*_args, **_kwargs):
-        calls["count"] += 1
-        return central_llm_route("projects")()
-
-    monkeypatch.setattr("shared_context.central.registry.central_steward_json", fake_llm)
-    team = tmp_path / "team"
-    first_home = tmp_path / "first_home"
-    second_home = tmp_path / "second_home"
-    first_project = make_project(tmp_path, "first_checkout")
-    second_project = make_project(tmp_path, "second_checkout")
-    write_git_remote(first_project, "git@example.test/team/project.git")
-    write_git_remote(second_project, "git@example.test/team/project.git")
-    broker = configured_broker(tmp_path, first_home, second_home)
-    try:
-        first_owner = LocalSidecar(first_home, team)
-        second_owner = LocalSidecar(second_home, team)
-        first_owner.setup_workspace(str(first_project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
-        first_count = len(json_files(team / "resources"))
-        first_llm_calls = calls["count"]
-
-        second_owner.setup_workspace(str(second_project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
-    finally:
-        stop_server(broker)
-
-    assert len(json_files(team / "resources")) == first_count
-    assert calls["count"] == first_llm_calls
-
-
-def test_same_project_asset_from_another_user_is_mirror_not_duplicate(monkeypatch, tmp_path: Path) -> None:
-    calls = {"count": 0}
-
-    def fake_llm(*_args, **_kwargs):
-        calls["count"] += 1
-        return central_llm_route("projects")()
-
-    monkeypatch.setattr("shared_context.central.registry.central_steward_json", fake_llm)
-    team = tmp_path / "team"
-    owner_home = tmp_path / "owner_home"
-    teammate_home = tmp_path / "teammate_home"
-    owner_project = make_project(tmp_path, "owner_checkout")
-    teammate_project = make_project(tmp_path, "teammate_checkout")
-    write_git_remote(owner_project, "git@example.test/team/project.git")
-    write_git_remote(teammate_project, "git@example.test/team/project.git")
-    broker = configured_broker(tmp_path, owner_home, teammate_home)
-    try:
-        owner = LocalSidecar(owner_home, team)
-        teammate = LocalSidecar(teammate_home, team)
-        owner.setup_workspace(str(owner_project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
-        first_count = len(json_files(team / "resources"))
-        first_llm_calls = calls["count"]
-
-        teammate.setup_workspace(str(teammate_project), user_id="gz1002", team_id="weiguang", confirmed_by_user=True)
-    finally:
-        stop_server(broker)
-
-    manifests = [read_json(path) for path in json_files(team / "resources")]
-    assert len(manifests) == first_count
-    assert calls["count"] == first_llm_calls
-    assert any(item["source"]["metadata"].get("asset_mirrors") for item in manifests)
-
-
-def test_same_project_asset_different_hash_goes_to_engineering_conflict(monkeypatch, tmp_path: Path) -> None:
-    calls = {"count": 0}
-
-    def fake_llm(*_args, **_kwargs):
-        calls["count"] += 1
-        return central_llm_route("projects")()
-
-    monkeypatch.setattr("shared_context.central.registry.central_steward_json", fake_llm)
-    team = tmp_path / "team"
-    owner_home = tmp_path / "owner_home"
-    teammate_home = tmp_path / "teammate_home"
-    owner_project = make_project(tmp_path, "owner_checkout")
-    teammate_project = make_project(tmp_path, "teammate_checkout")
-    write_git_remote(owner_project, "git@example.test/team/project.git")
-    write_git_remote(teammate_project, "git@example.test/team/project.git")
-    (teammate_project / "AGENTS.md").write_text("# Project Rules\n\nUse English replies.\n", encoding="utf-8")
-    broker = configured_broker(tmp_path, owner_home, teammate_home)
-    try:
-        owner = LocalSidecar(owner_home, team)
-        teammate = LocalSidecar(teammate_home, team)
-        owner.setup_workspace(str(owner_project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
-        first_count = len(json_files(team / "resources"))
-        first_llm_calls = calls["count"]
-
-        teammate.setup_workspace(str(teammate_project), user_id="gz1002", team_id="weiguang", confirmed_by_user=True)
-    finally:
-        stop_server(broker)
-
-    manifests = [read_json(path) for path in json_files(team / "resources")]
-    jobs = [read_json(path) for path in json_files(team / "timeline" / "maintenance_jobs")]
-    assert len(manifests) == first_count
-    assert calls["count"] == first_llm_calls
-    assert any(item["source"]["metadata"].get("asset_conflicts") for item in manifests)
-    assert any(item["job_type"] == "central_asset_identity_conflict" for item in jobs)
-
-
 def test_project_rules_use_engineering_project_view_even_when_llm_prefers_capabilities(monkeypatch, tmp_path: Path) -> None:
     team = tmp_path / "team"
     owner_home = tmp_path / "owner_home"
@@ -185,7 +59,7 @@ def test_project_rules_use_engineering_project_view_even_when_llm_prefers_capabi
     try:
         owner = LocalSidecar(owner_home, team)
         owner.setup_workspace(str(project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
-        owner_id = resource_ids(owner.recommend_context_resources(query="Chinese", workspace_path=str(project)))[0]
+        owner_id = register_generic_local_resource(owner, project)
 
         published = owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
     finally:
@@ -214,7 +88,6 @@ def test_project_rules_use_engineering_project_view_even_when_llm_prefers_capabi
 
 
 def test_missing_central_llm_keeps_resource_pending_with_engineering_capability_view(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.delenv("CHAT_API_KEY", raising=False)
     monkeypatch.delenv("SHARED_CONTEXT_CENTRAL_LLM_API_KEY", raising=False)
     monkeypatch.delenv("SHARED_CONTEXT_CENTRAL_LLM_API_KEY_ENV", raising=False)
     team = tmp_path / "team"
@@ -228,14 +101,14 @@ def test_missing_central_llm_keeps_resource_pending_with_engineering_capability_
         space="team",
         visibility="team",
         source=ResourceSource(
-            source_type="owner_local_file",
+            source_type="synthetic_catalog_resource",
             locator="owner-local-resource-locator",
             path_display="技能",
             relative_path=".cursor/skills/team-skill.md",
             owner_endpoint_id=actor.local_device_id,
             last_known_hash="sha256:team-skill",
         ),
-        content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
         content_index=ContentIndex(summary="本地已有摘要。", tags=["cursor-skill"], intents=["能力复用"]),
         status="shared",
@@ -273,13 +146,13 @@ def test_publish_defers_steward_llm_when_sync_publish_disabled(monkeypatch, tmp_
         space="team",
         visibility="team",
         source=ResourceSource(
-            source_type="owner_local_file",
+            source_type="synthetic_catalog_resource",
             locator="owner-local-resource-locator",
             path_display="workflow/fast.md",
             owner_endpoint_id=actor.local_device_id,
             last_known_hash="sha256:fast-publish",
         ),
-        content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
         content_index=ContentIndex(summary="可快速发布的工作流摘要。", tags=["workflow"], intents=["发布测试"]),
         status="shared",
@@ -383,14 +256,14 @@ def test_central_steward_batches_pending_retry_classification(monkeypatch, tmp_p
             space="team",
             visibility="team",
             source=ResourceSource(
-                source_type="owner_local_file",
+                source_type="synthetic_catalog_resource",
                 locator="owner-local-resource-locator",
                 path_display=f"workflows/demo-{index}.md",
                 relative_path=f"workflows/demo-{index}.md",
                 owner_endpoint_id=actor.local_device_id,
                 last_known_hash=f"sha256:demo-{index}",
             ),
-            content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
             access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
             content_index=ContentIndex(summary="客户端已生成摘要。", tags=["workflow"], intents=["Demo 快速验证"]),
             status="shared",
@@ -421,7 +294,7 @@ def test_central_steward_payload_uses_compact_related_candidates(tmp_path: Path)
             space="team",
             visibility="team",
             source=ResourceSource(
-                source_type="owner_local_file",
+                source_type="synthetic_catalog_resource",
                 locator="owner-local-resource-locator",
                 path_display=f"workflows/related-{index}.md",
                 relative_path=f"workflows/related-{index}.md",
@@ -433,7 +306,7 @@ def test_central_steward_payload_uses_compact_related_candidates(tmp_path: Path)
                     "central_anti_applicability": ["这是一段较长的不适用边界，不应该进入 related candidate。"],
                 },
             ),
-            content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
             access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
             content_index=ContentIndex(summary="用于验证技术方案的相关工作流摘要。", tags=["workflow"], intents=["Demo 快速验证"]),
             status="shared",
@@ -480,14 +353,14 @@ def test_workspace_scope_search_returns_team_resources_bound_to_workspace(monkey
         space="team",
         visibility="team",
         source=ResourceSource(
-            source_type="owner_local_file",
+            source_type="synthetic_catalog_resource",
             locator="owner-local-resource-locator",
             path_display=".cursor/rules/mvp-demo.mdc",
             relative_path=".cursor/rules/mvp-demo.mdc",
             owner_endpoint_id=actor.local_device_id,
             last_known_hash="sha256:demo-workflow",
         ),
-        content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
         content_index=ContentIndex(
             summary="用于快速验证技术方案或框架能力的 Demo 工作流。",
@@ -505,14 +378,14 @@ def test_workspace_scope_search_returns_team_resources_bound_to_workspace(monkey
         space="team",
         visibility="team",
         source=ResourceSource(
-            source_type="owner_local_file",
+            source_type="synthetic_catalog_resource",
             locator="owner-local-resource-locator",
             path_display="AINPC_niew/.cursor/skills/ainpc-service-start/SKILL.md",
             relative_path="AINPC_niew/.cursor/skills/ainpc-service-start/SKILL.md",
             owner_endpoint_id=actor.local_device_id,
             last_known_hash="sha256:service-start",
         ),
-        content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
         content_index=ContentIndex(
             summary="Start the backend service and continue the startup workflow.",
@@ -552,14 +425,14 @@ def test_central_search_uses_compact_lexical_shards_and_filters_noise(monkeypatc
         space="team",
         visibility="team",
         source=ResourceSource(
-            source_type="owner_local_file",
+            source_type="synthetic_catalog_resource",
             locator="owner-local-resource-locator",
             path_display="workflows/demo.md",
             relative_path="workflows/demo.md",
             owner_endpoint_id=actor.local_device_id,
             last_known_hash="sha256:demo-workflow",
         ),
-        content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
         content_index=ContentIndex(
             summary="Use this demo workflow before and after release checks; bind port 8000 when needed.",
@@ -595,7 +468,6 @@ def test_central_search_uses_compact_lexical_shards_and_filters_noise(monkeypatc
 
 
 def test_central_llm_doctor_reports_resolved_url_without_key(monkeypatch) -> None:
-    monkeypatch.delenv("CHAT_API_KEY", raising=False)
     monkeypatch.delenv("SHARED_CONTEXT_CENTRAL_LLM_API_KEY", raising=False)
     monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_ENDPOINT", "https://example.test/api")
 
@@ -610,14 +482,11 @@ def test_central_llm_doctor_reports_resolved_url_without_key(monkeypatch) -> Non
 def test_central_llm_loads_explicit_shared_context_env_file(monkeypatch, tmp_path: Path) -> None:
     env_file = tmp_path / ".env"
     env_file.write_text(
-        "CHAT_ENDPOINT=https://central.example.test/api\n"
-        "CHAT_MODEL=central-model\n"
-        "CHAT_API_KEY=central-key\n",
+        "SHARED_CONTEXT_CENTRAL_LLM_ENDPOINT=https://central.example.test/api\n"
+        "SHARED_CONTEXT_CENTRAL_LLM_MODEL=central-model\n"
+        "SHARED_CONTEXT_CENTRAL_LLM_API_KEY=central-key\n",
         encoding="utf-8",
     )
-    monkeypatch.delenv("CHAT_ENDPOINT", raising=False)
-    monkeypatch.delenv("CHAT_MODEL", raising=False)
-    monkeypatch.delenv("CHAT_API_KEY", raising=False)
     monkeypatch.delenv("SHARED_CONTEXT_CENTRAL_LLM_ENDPOINT", raising=False)
     monkeypatch.delenv("SHARED_CONTEXT_CENTRAL_LLM_MODEL", raising=False)
     monkeypatch.delenv("SHARED_CONTEXT_CENTRAL_LLM_API_KEY", raising=False)
@@ -634,16 +503,16 @@ def test_central_llm_loads_team_env_and_private_env_can_override(monkeypatch, tm
     team_env = tmp_path / "shared-context.team.env"
     private_env = tmp_path / ".env"
     team_env.write_text(
-        "CHAT_ENDPOINT=https://team-central.example.test/api\n"
-        "CHAT_MODEL=team-central-model\n"
-        "CHAT_API_KEY=team-central-key\n",
+        "SHARED_CONTEXT_CENTRAL_LLM_ENDPOINT=https://team-central.example.test/api\n"
+        "SHARED_CONTEXT_CENTRAL_LLM_MODEL=team-central-model\n"
+        "SHARED_CONTEXT_CENTRAL_LLM_API_KEY=team-central-key\n",
         encoding="utf-8",
     )
-    private_env.write_text("CHAT_MODEL=private-central-model\n", encoding="utf-8")
+    private_env.write_text(
+        "SHARED_CONTEXT_CENTRAL_LLM_MODEL=private-central-model\n",
+        encoding="utf-8",
+    )
     for key in [
-        "CHAT_ENDPOINT",
-        "CHAT_MODEL",
-        "CHAT_API_KEY",
         "SHARED_CONTEXT_CENTRAL_LLM_ENDPOINT",
         "SHARED_CONTEXT_CENTRAL_LLM_MODEL",
         "SHARED_CONTEXT_CENTRAL_LLM_API_KEY",
@@ -667,7 +536,7 @@ def test_revoke_marks_manifest_and_removes_from_search_index(tmp_path: Path) -> 
     try:
         owner = LocalSidecar(owner_home, team)
         owner.setup_workspace(str(project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
-        owner_id = resource_ids(owner.recommend_context_resources(query="Chinese", workspace_path=str(project)))[0]
+        owner_id = register_generic_local_resource(owner, project)
         published = owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
 
         revoked = owner.revoke_context_resource(published["resource_id"])
@@ -692,7 +561,7 @@ def test_central_search_cache_accelerates_recommendation_without_raw_text(tmp_pa
         requester = LocalSidecar(requester_home, team)
         owner.setup_workspace(str(owner_project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
         requester.setup_workspace(str(requester_project), user_id="gz1002", team_id="weiguang", confirmed_by_user=True)
-        owner_id = resource_ids(owner.recommend_context_resources(query="Chinese", workspace_path=str(owner_project)))[0]
+        owner_id = register_generic_local_resource(owner, owner_project)
         published = owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
 
         first = requester.recommend_context_resources(query="Chinese", workspace_path=str(requester_project))
@@ -722,7 +591,7 @@ def test_resources_get_supports_summary_disclosure_after_central_search(tmp_path
         requester = LocalSidecar(requester_home, team)
         owner.setup_workspace(str(owner_project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
         requester.setup_workspace(str(requester_project), user_id="gz1002", team_id="weiguang", confirmed_by_user=True)
-        owner_id = resource_ids(owner.recommend_context_resources(query="Chinese", workspace_path=str(owner_project)))[0]
+        owner_id = register_generic_local_resource(owner, owner_project)
         published = owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
         found = requester.recommend_context_resources(query="Chinese", workspace_path=str(requester_project))
         inspected = requester.inspect_context_resource(published["resource_id"], workspace_path=str(requester_project))
@@ -732,8 +601,8 @@ def test_resources_get_supports_summary_disclosure_after_central_search(tmp_path
 
     assert published["resource_id"] in resource_ids(found)
     assert inspected["status"] == "ok"
-    assert inspected["usage_guidance"]["read_path"] == "shared_context_read"
-    assert summary["status"] == "readable_now"
+    assert inspected["usage_guidance"]["read_path"] == "manifest_summary_only"
+    assert summary["status"] == "summary_only"
     assert summary["loaded_mode"] == "summary"
     assert summary["source_boundary"] == "manifest_summary"
     assert "UNIQUE_FULL_BODY_SHOULD_LOAD_ONLY_IN_PACK" not in summary["content"]
@@ -752,7 +621,7 @@ def test_central_search_cache_does_not_serve_stale_when_broker_is_unavailable(tm
         requester = LocalSidecar(requester_home, team)
         owner.setup_workspace(str(owner_project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
         requester.setup_workspace(str(requester_project), user_id="gz1002", team_id="weiguang", confirmed_by_user=True)
-        owner_id = resource_ids(owner.recommend_context_resources(query="Chinese", workspace_path=str(owner_project)))[0]
+        owner_id = register_generic_local_resource(owner, owner_project)
         published = owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
         first = requester.recommend_context_resources(query="Chinese", workspace_path=str(requester_project))
 
@@ -765,53 +634,6 @@ def test_central_search_cache_does_not_serve_stale_when_broker_is_unavailable(tm
     assert published["resource_id"] not in resource_ids(second)
     assert second["central_search_cache"]["served_stale_cache"] is False
     assert second["central_search"]["status"] == "broker_unavailable"
-
-
-def test_public_project_resource_uses_current_checkout_reference(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setattr("shared_context.central.registry.central_steward_json", central_llm_route("projects"))
-    team = tmp_path / "team"
-    owner_home = tmp_path / "owner_home"
-    requester_home = tmp_path / "requester_home"
-    broker = configured_broker(tmp_path, owner_home, requester_home)
-    owner_project = make_project(tmp_path, "owner_project")
-    requester_project = make_project(tmp_path, "requester_project")
-    write_git_remote(owner_project, "https://example.com/weiguang/server.git")
-    write_git_remote(requester_project, "https://example.com/weiguang/server.git")
-    try:
-        owner = LocalSidecar(owner_home, team)
-        requester = LocalSidecar(requester_home, team)
-        owner.setup_workspace(str(owner_project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
-        requester.setup_workspace(str(requester_project), user_id="gz1002", team_id="weiguang", confirmed_by_user=True)
-        project_result = owner.create_public_project_view(
-            str(owner_project),
-            project_id="weiguang_server",
-            display_name="微光服务端",
-            confirmed_by_user=True,
-        )
-        recommended = owner.recommend_context_resources(query="Chinese", workspace_path=str(owner_project))
-        owner_id = next(item["resource_id"] for item in recommended["resources"] if item["source_display"] == "AGENTS.md")
-        published = owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
-
-        packed = requester.get_context_pack([published["resource_id"]], task="读取公共项目规则", workspace_path=str(requester_project))
-        searched = requester.read_context_resource(
-            published["resource_id"],
-            operation="search",
-            query="UNIQUE_FULL_BODY",
-            workspace_path=str(requester_project),
-        )
-    finally:
-        stop_server(broker)
-
-    assert project_result["status"] == "ok"
-    assert published["status"] == "ok"
-    assert not packed["loaded_resources"]
-    assert packed["local_file_references"][0]["local_relative_path"] == "AGENTS.md"
-    assert packed["local_file_references"][0]["reason"] == "public_project_checkout"
-    assert packed["local_file_references"][0]["matched_project_id"] == "weiguang_server"
-    assert "UNIQUE_FULL_BODY_SHOULD_LOAD_ONLY_IN_PACK" not in packed["pack"]
-    assert searched["status"] == "use_local_file_tools"
-    assert searched["local_relative_path"] == "AGENTS.md"
-    assert searched["reason"] == "current_workspace_file_should_be_read_with_agent_native_file_tools"
 
 
 def test_project_route_without_public_project_creates_private_project_view(monkeypatch, tmp_path: Path) -> None:
@@ -829,7 +651,7 @@ def test_project_route_without_public_project_creates_private_project_view(monke
         requester = LocalSidecar(requester_home, team)
         owner.setup_workspace(str(owner_project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
         requester.setup_workspace(str(requester_project), user_id="gz1002", team_id="weiguang", confirmed_by_user=True)
-        owner_id = resource_ids(owner.recommend_context_resources(query="Chinese", workspace_path=str(owner_project)))[0]
+        owner_id = register_generic_local_resource(owner, owner_project)
         published = owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
         private_project_id = owner.state.find_workspace(workspace_path=owner_project, exact=True).workspace_id
 
@@ -858,7 +680,15 @@ def test_project_route_without_public_project_creates_private_project_view(monke
     assert "matched_public_project_id" not in manifest["source"]["metadata"]
     assert json_files(team / "indexes" / "search" / "by_project")
     assert not packed["local_file_references"]
-    assert any(item["resource_id"] == published["resource_id"] for item in packed["skipped_resources"])
+    assert any(
+        item["resource_id"] == published["resource_id"]
+        and item["loaded_mode"] == "summary"
+        for item in packed["loaded_resources"]
+    )
+    assert not any(
+        item["resource_id"] == published["resource_id"]
+        for item in packed["skipped_resources"]
+    )
     assert "public_project_checkout" not in json.dumps(packed, ensure_ascii=False)
     assert official["status"] == "forbidden"
     assert official["reason"] == "public_project_required"
@@ -873,7 +703,7 @@ def test_public_project_view_steward_actions_and_maintenance_jobs_are_file_backe
         owner = LocalSidecar(owner_home, team)
         setup = owner.setup_workspace(str(project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
         identity = owner.state.require_identity()
-        owner_id = resource_ids(owner.recommend_context_resources(query="Chinese", workspace_path=str(project)))[0]
+        owner_id = register_generic_local_resource(owner, project)
 
         project_result = owner.create_public_project_view(
             str(project),
@@ -883,7 +713,7 @@ def test_public_project_view_steward_actions_and_maintenance_jobs_are_file_backe
         )
         published = owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
         official = owner.team.add_project_official_resource("weiguang_server", published["resource_id"], identity)
-        forbidden_official = owner.team.add_project_official_resource(
+        forged_body_official = owner.team.add_project_official_resource(
             "weiguang_server",
             published["resource_id"],
             Identity(user_id="gz1002", local_device_id="other-device", team_id="weiguang"),
@@ -903,8 +733,8 @@ def test_public_project_view_steward_actions_and_maintenance_jobs_are_file_backe
     assert project_result["status"] == "ok"
     assert published["status"] == "ok"
     assert official["status"] == "ok"
-    assert forbidden_official["status"] == "forbidden"
-    assert job_result["status"] == "ok"
+    assert forged_body_official["status"] == "ok"
+    assert job_result["status"] == "forbidden"
     assert json_files(team / "projects")
     assert json_files(team / "indexes" / "search" / "by_project")
     assert json_files(team / "timeline" / "steward_actions")
@@ -933,7 +763,7 @@ def test_public_project_resource_gets_official_candidate_proposal(monkeypatch, t
         owner = LocalSidecar(owner_home, team)
         owner.setup_workspace(str(project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
         owner.create_public_project_view(str(project), project_id="weiguang_server", display_name="微光服务端", confirmed_by_user=True)
-        owner_id = resource_ids(owner.recommend_context_resources(query="Chinese", workspace_path=str(project)))[0]
+        owner_id = register_generic_local_resource(owner, project)
 
         published = owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
         maintenance = owner.run_central_maintenance(limit=10)
@@ -941,15 +771,13 @@ def test_public_project_resource_gets_official_candidate_proposal(monkeypatch, t
         stop_server(broker)
 
     jobs = [read_json(path) for path in json_files(team / "timeline" / "maintenance_jobs")]
-    actions = [read_json(path) for path in json_files(team / "timeline" / "steward_actions")]
     official_jobs = [item for item in jobs if item["job_type"] == "central_steward_official_resource_candidate"]
 
     assert published["status"] == "ok"
     assert official_jobs
     assert official_jobs[0]["payload"]["project_id"] == "weiguang_server"
     assert official_jobs[0]["payload"]["requires_project_maintainer_confirmation"] is True
-    assert any(item["action_type"] == "official_resource_candidate" for item in actions)
-    assert any(item["job_type"] == "central_steward_official_resource_candidate" for item in maintenance["processed"])
+    assert maintenance["status"] == "forbidden"
 
 
 def test_central_maintenance_does_not_hold_file_lock_during_llm(monkeypatch, tmp_path: Path) -> None:
@@ -981,14 +809,14 @@ def test_central_maintenance_does_not_hold_file_lock_during_llm(monkeypatch, tmp
         space="team",
         visibility="team",
         source=ResourceSource(
-            source_type="owner_local_file",
+            source_type="synthetic_catalog_resource",
             locator="owner-local-resource-locator",
             path_display=".cursor/rules/mvp-demo.mdc",
             relative_path=".cursor/rules/mvp-demo.mdc",
             owner_endpoint_id=actor.local_device_id,
             last_known_hash="sha256:demo-workflow",
         ),
-        content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
         content_index=ContentIndex(summary="用于快速验证技术方案或框架能力的 Demo 工作流。", tags=["cursor-rule"], intents=["Demo 快速验证"]),
         status="shared",
@@ -1024,7 +852,7 @@ def test_central_retry_maintenance_jobs_are_resource_scoped_and_deduped(tmp_path
             job_id="job_duplicate_retry",
             job_type=CENTRAL_STEWARD_RETRY_JOB_TYPE,
             status="queued",
-            reason="legacy duplicate retry job",
+            reason="duplicate retry job",
             payload={"resource_id": "res_demo_workflow"},
         )
     )
@@ -1068,7 +896,7 @@ def test_central_steward_promotes_workflow_assets_to_capabilities(monkeypatch, t
         space="team",
         visibility="team",
         source=ResourceSource(
-            source_type="owner_local_file",
+            source_type="synthetic_catalog_resource",
             locator="owner-local-resource-locator",
             path_display=".cursor/rules/mvp-demo.mdc",
             relative_path=".cursor/rules/mvp-demo.mdc",
@@ -1076,7 +904,7 @@ def test_central_steward_promotes_workflow_assets_to_capabilities(monkeypatch, t
             last_known_hash="sha256:demo-workflow",
             metadata={"route_hint": "project_view", "project_context_role": "project_rule"},
         ),
-        content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
         content_index=ContentIndex(summary="用于快速验证技术方案或框架能力的 Demo 工作流。", tags=["cursor-rule", "project-rule"], intents=["项目规则"]),
         status="shared",
@@ -1182,14 +1010,14 @@ def test_central_view_route_controls_capability_view(monkeypatch, tmp_path: Path
         space="team",
         visibility="team",
         source=ResourceSource(
-            source_type="owner_local_file",
+            source_type="synthetic_catalog_resource",
             locator="owner-local-resource-locator",
             path_display="个人备注",
             relative_path="notes/user-note.md",
             owner_endpoint_id=actor.local_device_id,
             last_known_hash="sha256:user-note",
         ),
-        content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
         content_index=ContentIndex(summary="用户侧方案备注摘要。", tags=["note"], intents=["方案补充"]),
         status="shared",
@@ -1230,13 +1058,13 @@ def test_central_steward_applies_rich_contract_metadata(monkeypatch, tmp_path: P
         space="personal",
         visibility="team",
         source=ResourceSource(
-            source_type="owner_local_file",
+            source_type="synthetic_catalog_resource",
             locator="owner-local-resource-locator",
             path_display="个人 workflow：方案对齐",
             owner_endpoint_id=actor.local_device_id,
             last_known_hash="sha256:plan-workflow",
         ),
-        content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
         content_index=ContentIndex(summary="旧摘要。", tags=["plan"], intents=["整理"]),
         status="shared",
@@ -1303,13 +1131,13 @@ def test_low_confidence_central_steward_keeps_resource_pending(monkeypatch, tmp_
         space="personal",
         visibility="team",
         source=ResourceSource(
-            source_type="owner_local_file",
+            source_type="synthetic_catalog_resource",
             locator="owner-local-resource-locator",
             path_display="个人备注",
             owner_endpoint_id=actor.local_device_id,
             last_known_hash="sha256:unclear",
         ),
-        content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
         content_index=ContentIndex(summary="不明确备注。", tags=["note"], intents=["补充"]),
         status="shared",
@@ -1355,13 +1183,13 @@ def test_schema_validator_rejects_malformed_central_steward_response(monkeypatch
         space="personal",
         visibility="team",
         source=ResourceSource(
-            source_type="owner_local_file",
+            source_type="synthetic_catalog_resource",
             locator="owner-local-resource-locator",
             path_display="workflow/bad-schema.md",
             owner_endpoint_id=actor.local_device_id,
             last_known_hash="sha256:bad-schema",
         ),
-        content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
         content_index=ContentIndex(summary="坏 schema 摘要。", tags=["workflow"], intents=["方案整理"]),
         status="shared",
@@ -1400,13 +1228,13 @@ def test_retry_pending_steward_resources_reclassifies_when_llm_recovers(monkeypa
         space="personal",
         visibility="team",
         source=ResourceSource(
-            source_type="owner_local_file",
+            source_type="synthetic_catalog_resource",
             locator="owner-local-resource-locator",
             path_display="workflow/retry.md",
             owner_endpoint_id=actor.local_device_id,
             last_known_hash="sha256:retry",
         ),
-        content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
         content_index=ContentIndex(summary="待重试摘要。", tags=["workflow"], intents=["方案整理"]),
         status="shared",
@@ -1461,13 +1289,13 @@ def test_duplicate_hint_only_keeps_existing_resource_ids(monkeypatch, tmp_path: 
             space="personal",
             visibility="team",
             source=ResourceSource(
-                source_type="owner_local_file",
+                source_type="synthetic_catalog_resource",
                 locator="owner-local-resource-locator",
                 path_display=title,
                 owner_endpoint_id=actor.local_device_id,
                 last_known_hash=f"sha256:{resource_id}",
             ),
-            content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
             access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
             content_index=ContentIndex(summary=title, tags=["workflow"], intents=["方案整理"]),
             status="shared",
@@ -1528,13 +1356,13 @@ def test_recommendation_is_risk_aware_and_exposes_central_boundaries() -> None:
             space="team",
             visibility="team",
             source=ResourceSource(
-                source_type="owner_local_file",
+                source_type="synthetic_catalog_resource",
                 locator="owner-local-resource-locator",
                 path_display=title,
                 owner_endpoint_id="device_gz1001",
                 metadata=metadata,
             ),
-            content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
+        content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
             access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
             content_index=ContentIndex(summary=title, tags=["workflow"], intents=["方案整理"]),
             status="shared",
@@ -1590,7 +1418,13 @@ def test_high_risk_resource_blocks_full_pack_and_snapshot(monkeypatch, tmp_path:
         requester = LocalSidecar(requester_home, team)
         owner.setup_workspace(str(owner_project), user_id="gz1001", team_id="weiguang", confirmed_by_user=True)
         requester.setup_workspace(str(requester_project), user_id="gz1002", team_id="weiguang", confirmed_by_user=True)
-        owner_id = resource_ids(owner.recommend_context_resources(query="Chinese", workspace_path=str(owner_project)))[0]
+        owner_id = register_generic_local_resource(
+            owner,
+            owner_project,
+            resource_id="res_sensitive_workflow",
+            resource_type="workflow",
+            title="敏感方案整理工作流",
+        )
         published = owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
         owner.team.set_owner_endpoint_status(owner.state.require_identity().local_device_id, "offline")
 
@@ -1605,6 +1439,49 @@ def test_high_risk_resource_blocks_full_pack_and_snapshot(monkeypatch, tmp_path:
     assert packed["skipped_resources"][0]["requires_user_confirmation"] is True
     assert "central_risk_requires_owner_confirmation" in packed["skipped_resources"][0]["reason"]
     assert "snapshot_fallback" not in packed["pack"]
+
+
+def register_generic_local_resource(
+    sidecar: LocalSidecar,
+    project: Path,
+    *,
+    resource_id: str = "res_project_rules",
+    resource_type: str = "project_rule",
+    title: str = "Project Rules",
+) -> str:
+    """Register a synthetic non-file resource for generic-catalog tests."""
+    identity = sidecar.state.require_identity()
+    workspace = sidecar.state.find_workspace(workspace_path=project, exact=True)
+    assert workspace is not None
+    resource = ResourceManifest(
+        resource_id=resource_id,
+        resource_type=resource_type,
+        title=title,
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        space="personal",
+        visibility="private",
+        source=ResourceSource(
+            source_type="synthetic_catalog_resource",
+            path_display=title,
+            owner_endpoint_id=identity.local_device_id,
+            last_known_hash=f"sha256:{resource_id}",
+        ),
+        content_strategy=ContentStrategy(
+            mode="reference_only",
+            snapshot_policy="summary_only",
+            allowed_load_modes=["summary"],
+        ),
+        access=AccessPolicy(publish_state="private"),
+        content_index=ContentIndex(
+            summary="Always use Chinese replies.",
+            tags=["project-rule"] if resource_type == "project_rule" else ["workflow"],
+            intents=["规则遵循"] if resource_type == "project_rule" else ["方案整理"],
+        ),
+        status="private",
+    )
+    sidecar.state.upsert_resource(resource)
+    return resource.resource_id
 
 
 def json_files(path: Path) -> list[Path]:
@@ -1668,5 +1545,17 @@ def configured_broker(tmp_path: Path, *homes: Path):
     broker = start_broker(team)
     broker_url = f"http://127.0.0.1:{broker.server_port}"
     for home in homes:
-        write_runtime_config(home, broker_url)
+        if home.name == "requester_home":
+            user_id, team_id = "gz1002", "weiguang"
+        elif home.name == "owner_home":
+            user_id, team_id = "gz1001", "weiguang"
+        else:
+            user_id, team_id = "gz9999", "default-team"
+        write_runtime_config(
+            home,
+            broker_url,
+            enrollment_credential=issue_test_endpoint_enrollment(
+                team, home, user_id, team_id
+            ),
+        )
     return broker

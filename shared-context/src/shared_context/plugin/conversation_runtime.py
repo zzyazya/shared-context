@@ -1,0 +1,2551 @@
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+import uuid
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterator, Mapping, Protocol
+
+from ..contracts.models import ContextEvent, Identity, WorkspaceRecord
+from ..contracts.sqlite_runtime import (
+    initialize_runtime_sqlite_statements,
+    open_runtime_sqlite,
+    runtime_sqlite_transaction,
+    sqlite_schema_statements,
+)
+from ..contracts.utils import now_iso, sha256_text, stable_id, to_plain
+from .conversation_models import (
+    ResolverCoverage,
+    SourceInventory,
+    TranscriptChunk,
+    TranscriptMessage,
+    TranscriptSource,
+)
+from .conversation_sources import AgentHistoryResolverRegistry, HookInboxResolver
+from .execution_fence import ExecutionFence, noop_execution_guard
+from .lease_heartbeat import LeaseLostError, lease_heartbeat
+from .state import LocalState
+
+
+CONTROL_SCHEMA_VERSION = "conversation_governance.v4"
+DEFAULT_LEASE_SECONDS = 300
+HISTORY_DISCOVERY_PAGE_SIZE = 200
+HISTORY_DISCOVERY_INTERVAL_SECONDS = 24 * 60 * 60
+HISTORY_DISCOVERY_CONTINUATION_SECONDS = 60 * 60
+
+
+@dataclass(frozen=True)
+class ConversationProjectionProfile:
+    profile_id: str
+    message_mode: str
+    deduplicate_content: bool
+    preserve_message_roles: bool
+
+    def __post_init__(self) -> None:
+        if not self.profile_id:
+            raise ValueError("conversation_projection_profile_id_required")
+        if self.message_mode not in {"authenticated_owner", "verified_dialogue"}:
+            raise ValueError("conversation_projection_message_mode_invalid")
+
+
+@dataclass(frozen=True)
+class ConversationInventoryPlan:
+    inventory: SourceInventory
+    history_discovery_ran: bool
+    next_history_discovery_cursor: str
+    history_discovery_exhausted: bool
+
+
+DESIGN_OWNER_DIALOGUE_PROFILE = ConversationProjectionProfile(
+    profile_id="design-owner-dialogue.v1",
+    message_mode="verified_dialogue",
+    deduplicate_content=True,
+    preserve_message_roles=True,
+)
+USER_WORK_ANCHOR_PROFILE = ConversationProjectionProfile(
+    profile_id="user-work-anchor.v2",
+    message_mode="authenticated_owner",
+    deduplicate_content=False,
+    preserve_message_roles=False,
+)
+
+
+class ConversationGovernanceError(RuntimeError):
+    pass
+
+
+class ConversationLeaseConflict(ConversationGovernanceError):
+    pass
+
+
+class ConversationProcessingConflict(ConversationGovernanceError):
+    pass
+
+
+class ConversationArtifactObserver(Protocol):
+    def __call__(
+        self,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        source_ref_id: str,
+        observations: list[dict[str, Any]],
+        *,
+        execution_guard: Callable[[], None],
+    ) -> list[dict[str, Any]]: ...
+
+
+class ConversationGovernanceRuntime:
+    """Shared WAL control plane for route consumers of local conversations.
+
+    Raw transcript locators live only in the protected locator vault. Tasks,
+    route state and receipts contain opaque source refs and safe projections.
+    Each Route owns an independent consumer binding and cursor.
+    """
+
+    def __init__(
+        self,
+        state: LocalState,
+        *,
+        resolvers: AgentHistoryResolverRegistry | None = None,
+        hook_resolver: HookInboxResolver | None = None,
+        projection_profiles: dict[str, ConversationProjectionProfile],
+        artifact_observers: Mapping[str, ConversationArtifactObserver]
+        | None = None,
+        chunk_messages: int = 40,
+        chunk_chars: int = 24_000,
+        lease_seconds: int = DEFAULT_LEASE_SECONDS,
+    ) -> None:
+        self.state = state
+        self.paths = state.paths
+        self.root = self.paths.runtime / "conversation-governance"
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.root / "control.db"
+        self.vault_path = self.root / "locator-vault.db"
+        self.resolvers = resolvers or AgentHistoryResolverRegistry()
+        self.hook_resolver = hook_resolver or HookInboxResolver(
+            self.paths.conversation_inbox,
+            self.paths.conversation_inbox_index,
+        )
+        self.projection_profiles = dict(projection_profiles)
+        if not self.projection_profiles:
+            raise ValueError("conversation_projection_profiles_required")
+        if any(not route_scope for route_scope in self.projection_profiles):
+            raise ValueError("conversation_projection_route_scope_required")
+        if any(
+            not isinstance(profile, ConversationProjectionProfile)
+            for profile in self.projection_profiles.values()
+        ):
+            raise TypeError("conversation_projection_profile_contract_required")
+        self.artifact_observers = dict(artifact_observers or {})
+        if set(self.artifact_observers) - set(self.projection_profiles):
+            raise ValueError("conversation_artifact_observer_route_scope_invalid")
+        self.chunk_messages = max(4, min(int(chunk_messages), 100))
+        self.chunk_chars = max(2_000, min(int(chunk_chars), 64_000))
+        self.lease_seconds = max(30, min(int(lease_seconds), 3_600))
+        self._initialize()
+
+    @contextmanager
+    def transaction(
+        self,
+        *,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> Iterator[sqlite3.Connection]:
+        guard = execution_guard or noop_execution_guard
+        guard()
+        with runtime_sqlite_transaction(
+            self.db_path,
+            foreign_keys=True,
+        ) as connection:
+            guard()
+            yield connection
+            guard()
+
+    @contextmanager
+    def _reconcile_transaction(
+        self,
+        execution_guard: Callable[[], None],
+    ) -> Iterator[sqlite3.Connection]:
+        """Atomically commit catalog, locator, binding, cursor and task writes."""
+
+        execution_guard()
+        with closing(self._connect(self.db_path)) as connection:
+            connection.execute(
+                "ATTACH DATABASE ? AS locator_vault",
+                (str(self.vault_path),),
+            )
+            execution_guard()
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                yield connection
+                execution_guard()
+            except Exception:
+                connection.rollback()
+                raise
+            else:
+                connection.commit()
+
+    def ensure_adoption(
+        self,
+        *,
+        route_scope: str,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        lookback_days: int,
+        policy_epoch: str,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        guard = execution_guard or noop_execution_guard
+        guard()
+        self._validate_context(route_scope, identity, workspace)
+        if not policy_epoch:
+            raise ValueError("conversation_policy_epoch_required")
+        days = max(1, min(int(lookback_days), 365))
+        created = False
+        with self.transaction(execution_guard=guard) as connection:
+            current = connection.execute(
+                """
+                SELECT * FROM adoptions
+                WHERE route_scope=? AND owner_user_id=? AND workspace_id=? AND is_current=1
+                """,
+                (route_scope, identity.user_id, workspace.workspace_id),
+            ).fetchone()
+            if current and current["policy_epoch"] == policy_epoch:
+                adoption = dict(current)
+            else:
+                replaced_at = now_iso()
+                if current is not None:
+                    previous_adoption_id = str(current["adoption_id"])
+                    connection.execute(
+                        """
+                        UPDATE projection_tasks SET status='suspended', projection_json='{}',
+                            lease_owner='', lease_token='', lease_expires_at_epoch=0,
+                            last_error='policy_epoch_replaced', updated_at=?
+                        WHERE binding_id IN (
+                            SELECT binding_id FROM consumer_bindings WHERE adoption_id=?
+                        ) AND status IN ('pending','retryable','running')
+                        """,
+                        (replaced_at, previous_adoption_id),
+                    )
+                    connection.execute(
+                        """
+                        UPDATE consumer_bindings SET status='suspended', updated_at=?
+                        WHERE adoption_id=? AND status!='complete'
+                        """,
+                        (replaced_at, previous_adoption_id),
+                    )
+                previous = connection.execute(
+                    """
+                    SELECT MAX(adoption_epoch) AS adoption_epoch FROM adoptions
+                    WHERE route_scope=? AND owner_user_id=? AND workspace_id=?
+                    """,
+                    (route_scope, identity.user_id, workspace.workspace_id),
+                ).fetchone()
+                generation = int(previous["adoption_epoch"] or 0) + 1
+                connection.execute(
+                    "UPDATE adoptions SET is_current=0, closed_at=? WHERE route_scope=? AND owner_user_id=? AND workspace_id=? AND is_current=1",
+                    (replaced_at, route_scope, identity.user_id, workspace.workspace_id),
+                )
+                boundary = datetime.now(timezone.utc)
+                history_since = boundary - timedelta(days=days)
+                adoption_id = stable_id(
+                    "adoption",
+                    f"{route_scope}:{identity.user_id}:{workspace.workspace_id}:{generation}:{policy_epoch}",
+                )
+                connection.execute(
+                    """
+                    INSERT INTO adoptions(
+                        adoption_id, route_scope, owner_user_id, endpoint_id, workspace_id,
+                        adoption_epoch, policy_epoch, lookback_days, boundary_at,
+                        history_since_at, workspace_generation, is_current, created_at, closed_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?, '')
+                    """,
+                    (
+                        adoption_id,
+                        route_scope,
+                        identity.user_id,
+                        identity.local_device_id,
+                        workspace.workspace_id,
+                        generation,
+                        policy_epoch,
+                        days,
+                        boundary.isoformat(timespec="seconds"),
+                        history_since.isoformat(timespec="seconds"),
+                        workspace_generation(workspace),
+                        1,
+                        now_iso(),
+                    ),
+                )
+                adoption = dict(
+                    connection.execute("SELECT * FROM adoptions WHERE adoption_id=?", (adoption_id,)).fetchone()
+                )
+                created = True
+        guard()
+        guard()
+        return {
+            **public_adoption(adoption),
+            "status": "created" if created else "current",
+            "inventory_status": str(adoption["bootstrap_inventory_status"]),
+            "reconcile": None,
+        }
+
+    def suspend_adoption(
+        self,
+        *,
+        route_scope: str,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Close the current policy epoch and make all of its work unclaimable."""
+
+        self._validate_context(route_scope, identity, workspace)
+        if not reason:
+            raise ValueError("conversation_adoption_suspend_reason_required")
+        closed_at = now_iso()
+        with self.transaction() as connection:
+            current = connection.execute(
+                """
+                SELECT * FROM adoptions
+                WHERE route_scope=? AND owner_user_id=? AND workspace_id=? AND is_current=1
+                """,
+                (route_scope, identity.user_id, workspace.workspace_id),
+            ).fetchone()
+            if current is None:
+                return {
+                    "status": "already_suspended",
+                    "route_scope": route_scope,
+                    "workspace_id": workspace.workspace_id,
+                }
+            adoption_id = str(current["adoption_id"])
+            connection.execute(
+                "UPDATE adoptions SET is_current=0, closed_at=? WHERE adoption_id=? AND is_current=1",
+                (closed_at, adoption_id),
+            )
+            connection.execute(
+                """
+                UPDATE consumer_bindings SET status='suspended', updated_at=?
+                WHERE adoption_id=? AND status!='complete'
+                """,
+                (closed_at, adoption_id),
+            )
+            suspended_tasks = connection.execute(
+                """
+                UPDATE projection_tasks SET status='suspended',
+                    projection_json='{}',
+                    lease_owner='', lease_token='', lease_expires_at_epoch=0,
+                    last_error=?, updated_at=?
+                WHERE binding_id IN (
+                    SELECT binding_id FROM consumer_bindings WHERE adoption_id=?
+                ) AND status IN ('pending','retryable','running')
+                """,
+                (reason[:500], closed_at, adoption_id),
+            ).rowcount
+        return {
+            "status": "suspended",
+            "route_scope": route_scope,
+            "workspace_id": workspace.workspace_id,
+            "adoption_id": adoption_id,
+            "adoption_epoch": int(current["adoption_epoch"]),
+            "suspended_tasks": int(suspended_tasks),
+            "reason": reason,
+        }
+
+    def capture_event_marker(
+        self,
+        *,
+        route_scope: str,
+        event: ContextEvent,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+    ) -> dict[str, Any]:
+        self._validate_context(route_scope, identity, workspace)
+        marker_payload = {
+            "action": event.action,
+            "source": event.source,
+            "workspace_id": workspace.workspace_id,
+            "created_at": event.created_at,
+            "window_id_hash": str(event.payload.get("window_id_hash", "")),
+            "inbox_ref_id": str(event.payload.get("inbox_ref_id", "")),
+            "inbox_high_watermark": int(event.payload.get("inbox_high_watermark", 0) or 0),
+        }
+        marker_id = stable_id(
+            "conversation-marker",
+            f"{route_scope}:{identity.user_id}:{canonical_json(marker_payload)}",
+        )
+        with self.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO event_markers(marker_id, route_scope, owner_user_id, workspace_id, payload_json, created_at)
+                VALUES(?,?,?,?,?,?) ON CONFLICT(marker_id) DO NOTHING
+                """,
+                (
+                    marker_id,
+                    route_scope,
+                    identity.user_id,
+                    workspace.workspace_id,
+                    canonical_json(marker_payload),
+                    now_iso(),
+                ),
+            )
+        return {"marker_id": marker_id, "status": "recorded", "raw_text_persisted": False}
+
+    def reconcile(
+        self,
+        *,
+        route_scope: str,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        fence = ExecutionFence.coerce(execution_guard)
+        fence.force()
+        guard = fence.checkpoint
+        self._validate_context(route_scope, identity, workspace)
+        guard()
+        adoption = self._current_adoption(route_scope, identity.user_id, workspace.workspace_id)
+        guard()
+        if adoption is None:
+            return {"status": "no_adoption", "scheduled": 0, "coverage": []}
+        inventory_plan = self._inventory(
+            workspace,
+            str(adoption["history_since_at"]),
+            adoption=adoption,
+            execution_guard=fence,
+        )
+        inventory = inventory_plan.inventory
+        fence.force()
+        source_by_ref: dict[str, TranscriptSource] = {}
+        for source in inventory.sources:
+            guard()
+            source_by_ref[source.source_id] = source
+        binding_rows: list[dict[str, Any]] = []
+        scheduled = 0
+        filtered = 0
+        unavailable = 0
+        with self._reconcile_transaction(fence.force) as connection:
+            guard()
+            if not self._adoption_is_current_locked(
+                connection,
+                adoption=adoption,
+                route_scope=route_scope,
+                identity=identity,
+                workspace=workspace,
+            ):
+                return {
+                    "status": "stale_adoption",
+                    "adoption_id": str(adoption["adoption_id"]),
+                    "adoption_epoch": int(adoption["adoption_epoch"]),
+                    "inventory_hash": inventory.inventory_hash,
+                    "sources": len(inventory.sources),
+                    "scheduled": 0,
+                    "filtered": 0,
+                    "unavailable": 0,
+                    "coverage": [asdict(item) for item in inventory.coverage],
+                }
+
+            # BEGIN IMMEDIATE keeps the exact adoption current until this
+            # transaction commits. The observer receives the same current-
+            # adoption authority check, so its external registry writes can
+            # never run for an adoption that was already replaced or closed.
+            def current_adoption_guard() -> None:
+                fence.force()
+                if not self._adoption_is_current_locked(
+                    connection,
+                    adoption=adoption,
+                    route_scope=route_scope,
+                    identity=identity,
+                    workspace=workspace,
+                ):
+                    raise ConversationProcessingConflict(
+                        "conversation_adoption_not_current"
+                    )
+
+            artifact_observer = self.artifact_observers.get(route_scope)
+            if artifact_observer:
+                for source in inventory.sources:
+                    guard()
+                    if source.access_status != "readable":
+                        continue
+                    observed = source.metadata.get("artifact_observations", [])
+                    if not isinstance(observed, list) or not observed:
+                        continue
+                    safe_observations: list[dict[str, Any]] = []
+                    for item in observed:
+                        guard()
+                        if isinstance(item, dict):
+                            safe_observations.append(item)
+                    current_adoption_guard()
+                    source.metadata["artifact_candidate_refs"] = artifact_observer(
+                        identity,
+                        workspace,
+                        source.source_id,
+                        safe_observations,
+                        execution_guard=current_adoption_guard,
+                    )[:20]
+                    current_adoption_guard()
+
+            # Reconcile is itself the recovery entrypoint: retire retention-
+            # expired work before binding snapshots are rebuilt, so a fresh
+            # tail can be reread and scheduled in this same transaction.
+            self._expire_projection_payloads_locked(
+                connection,
+                int(time.time()),
+            )
+            self._reclaim_expired_locked(connection)
+            for source in inventory.sources:
+                guard()
+                generation = self._upsert_source_locked(
+                    connection,
+                    source,
+                    execution_guard=guard,
+                )
+                guard()
+                binding = self._upsert_binding_locked(
+                    connection,
+                    adoption=adoption,
+                    source=source,
+                    source_generation=generation,
+                    execution_guard=guard,
+                )
+                binding_rows.append(binding)
+                if source.access_status != "readable":
+                    unavailable += 1
+                guard()
+            coverage_rows: list[dict[str, Any]] = []
+            for item in inventory.coverage:
+                guard()
+                coverage_rows.append(asdict(item))
+            guard()
+            coverage_json = canonical_json(coverage_rows)
+            guard()
+            reconciled_at = now_iso()
+            if inventory_plan.history_discovery_ran:
+                continuation_delay = (
+                    HISTORY_DISCOVERY_INTERVAL_SECONDS
+                    if inventory_plan.history_discovery_exhausted
+                    else HISTORY_DISCOVERY_CONTINUATION_SECONDS
+                )
+                connection.execute(
+                    """
+                    UPDATE adoptions SET inventory_hash=?, coverage_json=?,
+                        last_reconciled_at=?, bootstrap_inventory_status='closed',
+                        bootstrap_closed_at=CASE
+                            WHEN bootstrap_closed_at='' THEN ? ELSE bootstrap_closed_at END,
+                        history_discovery_cursor=?, next_history_discovery_at_epoch=?,
+                        last_history_discovery_at=?
+                    WHERE adoption_id=?
+                    """,
+                    (
+                        inventory.inventory_hash,
+                        coverage_json,
+                        reconciled_at,
+                        reconciled_at,
+                        inventory_plan.next_history_discovery_cursor,
+                        int(time.time()) + continuation_delay,
+                        reconciled_at,
+                        adoption["adoption_id"],
+                    ),
+                )
+            else:
+                connection.execute(
+                    "UPDATE adoptions SET inventory_hash=?, coverage_json=?, last_reconciled_at=? WHERE adoption_id=?",
+                    (
+                        inventory.inventory_hash,
+                        coverage_json,
+                        reconciled_at,
+                        adoption["adoption_id"],
+                    ),
+                )
+            guard()
+            for binding in binding_rows:
+                guard()
+                source = source_by_ref.get(str(binding["source_ref_id"]))
+                if (
+                    source is None
+                    or source.access_status != "readable"
+                    or str(binding["status"]) in {"complete", "unavailable"}
+                ):
+                    continue
+                try:
+                    outcome = self._schedule_next_projection_locked(
+                        connection,
+                        route_scope,
+                        identity,
+                        binding,
+                        source,
+                        execution_guard=guard,
+                    )
+                except (OSError, UnicodeError, json.JSONDecodeError, PermissionError) as exc:
+                    guard()
+                    self._mark_binding_unavailable_locked(
+                        connection,
+                        str(binding["binding_id"]),
+                        type(exc).__name__,
+                        execution_guard=guard,
+                    )
+                    unavailable += 1
+                    continue
+                guard()
+                scheduled += int(outcome == "scheduled")
+                filtered += int(outcome == "filtered")
+            guard()
+        fence.force()
+        return {
+            "status": "ok",
+            "adoption_id": adoption["adoption_id"],
+            "adoption_epoch": int(adoption["adoption_epoch"]),
+            "inventory_hash": inventory.inventory_hash,
+            "sources": len(inventory.sources),
+            "scheduled": scheduled,
+            "filtered": filtered,
+            "unavailable": unavailable,
+            "bootstrap_inventory_status": "closed"
+            if inventory_plan.history_discovery_ran
+            else str(adoption["bootstrap_inventory_status"]),
+            "history_discovery_ran": inventory_plan.history_discovery_ran,
+            "history_discovery_exhausted": inventory_plan.history_discovery_exhausted,
+            "coverage": [asdict(item) for item in inventory.coverage],
+        }
+
+    def claim_projection_batch(
+        self,
+        *,
+        route_scope: str,
+        owner_user_id: str,
+        workspace_id: str,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        batch_limit = max(1, min(int(limit), 100))
+        now_epoch = int(time.time())
+        worker_id = f"worker_{uuid.uuid4().hex}"
+        claimed: list[dict[str, Any]] = []
+        with self.transaction() as connection:
+            self._expire_projection_payloads_locked(connection, now_epoch)
+            self._reclaim_expired_locked(connection, now_epoch)
+            rows = connection.execute(
+                """
+                SELECT task.* FROM projection_tasks task
+                JOIN consumer_bindings binding ON binding.binding_id=task.binding_id
+                JOIN adoptions adoption ON adoption.adoption_id=binding.adoption_id
+                JOIN source_catalog catalog
+                  ON catalog.source_ref_id=binding.source_ref_id
+                WHERE task.route_scope=? AND task.owner_user_id=? AND task.workspace_id=?
+                  AND adoption.is_current=1
+                  AND task.source_generation=binding.source_generation
+                  AND binding.source_generation=catalog.source_generation
+                  AND binding.access_status='readable'
+                  AND catalog.access_status='readable'
+                  AND task.status IN ('pending','retryable') AND task.retry_at_epoch<=?
+                  AND task.cursor_from=binding.committed_cursor
+                ORDER BY task.created_at, task.processing_unit_id
+                LIMIT ?
+                """,
+                (route_scope, owner_user_id, workspace_id, now_epoch, batch_limit),
+            ).fetchall()
+            for row in rows:
+                lease_token = uuid.uuid4().hex
+                expires = now_epoch + self.lease_seconds
+                changed = connection.execute(
+                    """
+                    UPDATE projection_tasks
+                    SET status='running', lease_owner=?, lease_token=?, acquired_at_epoch=?,
+                        heartbeat_at_epoch=?, lease_expires_at_epoch=?, attempts=attempts+1, updated_at=?
+                    WHERE processing_unit_id=? AND status IN ('pending','retryable')
+                    """,
+                    (
+                        worker_id,
+                        lease_token,
+                        now_epoch,
+                        now_epoch,
+                        expires,
+                        now_iso(),
+                        row["processing_unit_id"],
+                    ),
+                ).rowcount
+                if not changed:
+                    continue
+                payload = json.loads(row["projection_json"])
+                payload["lease_token"] = lease_token
+                payload["lease_expires_at_epoch"] = expires
+                claimed.append(payload)
+        return claimed
+
+    @contextmanager
+    def projection_batch_lease(
+        self,
+        projections: list[dict[str, Any]],
+        *,
+        execution_guard: Callable[[], None] | None = None,
+        heartbeat_interval_seconds: float | None = None,
+    ) -> Iterator[Callable[[], None]]:
+        if not projections:
+            raise ValueError("conversation_projection_batch_required")
+        authority_guard = execution_guard or noop_execution_guard
+        lease_refs: list[tuple[str, str]] = []
+        for projection in projections:
+            processing_unit_id = str(projection.get("processing_unit_id", ""))
+            lease_token = str(projection.get("lease_token", ""))
+            if not processing_unit_id or not lease_token:
+                raise ValueError("conversation_projection_lease_ref_required")
+            lease_refs.append((processing_unit_id, lease_token))
+
+        def renew_batch() -> bool:
+            try:
+                for processing_unit_id, lease_token in lease_refs:
+                    self.heartbeat_processing_unit(
+                        processing_unit_id=processing_unit_id,
+                        lease_token=lease_token,
+                    )
+            except Exception:
+                return False
+            return True
+
+        authority_guard()
+        if not renew_batch():
+            raise LeaseLostError("conversation_projection_batch_lease_lost")
+        interval = (
+            min(30.0, max(0.1, self.lease_seconds / 3.0))
+            if heartbeat_interval_seconds is None
+            else max(0.1, float(heartbeat_interval_seconds))
+        )
+        with lease_heartbeat(
+            renew_batch,
+            interval_seconds=interval,
+        ) as batch_lease:
+            def assert_batch_owned() -> None:
+                batch_lease.assert_owned()
+                authority_guard()
+
+            assert_batch_owned()
+            yield assert_batch_owned
+            assert_batch_owned()
+
+    def heartbeat_processing_unit(
+        self,
+        *,
+        processing_unit_id: str,
+        lease_token: str,
+    ) -> int:
+        now_epoch = int(time.time())
+        with self.transaction() as connection:
+            self._expire_projection_payloads_locked(connection, now_epoch)
+            changed = connection.execute(
+                """
+                UPDATE projection_tasks SET heartbeat_at_epoch=?, lease_expires_at_epoch=?, updated_at=?
+                WHERE processing_unit_id=? AND status='running' AND lease_token=? AND lease_expires_at_epoch>=?
+                  AND EXISTS(
+                    SELECT 1 FROM consumer_bindings binding
+                    JOIN source_catalog catalog
+                      ON catalog.source_ref_id=binding.source_ref_id
+                    JOIN adoptions adoption
+                      ON adoption.adoption_id=binding.adoption_id
+                    WHERE binding.binding_id=projection_tasks.binding_id
+                      AND projection_tasks.source_generation=binding.source_generation
+                      AND binding.source_generation=catalog.source_generation
+                      AND binding.access_status='readable'
+                      AND catalog.access_status='readable'
+                      AND adoption.is_current=1
+                  )
+                """,
+                (
+                    now_epoch,
+                    now_epoch + self.lease_seconds,
+                    now_iso(),
+                    processing_unit_id,
+                    lease_token,
+                    now_epoch,
+                ),
+            ).rowcount
+            if not changed:
+                raise ConversationLeaseConflict("processing_unit_lease_not_owned")
+        return now_epoch + self.lease_seconds
+
+    def commit_processing_unit(
+        self,
+        *,
+        route_scope: str,
+        processing_unit_id: str,
+        lease_token: str,
+        target_receipts: list[dict[str, Any]],
+        execution_guard: Callable[[], None] | None = None,
+    ) -> None:
+        guard = execution_guard or noop_execution_guard
+        guard()
+        receipt_set_digest = sha256_text(canonical_json(target_receipts))
+        guard()
+        with self.transaction(execution_guard=guard) as connection:
+            self._expire_projection_payloads_locked(connection, int(time.time()))
+            task = connection.execute(
+                "SELECT * FROM projection_tasks WHERE processing_unit_id=? AND route_scope=?",
+                (processing_unit_id, route_scope),
+            ).fetchone()
+            if task is None:
+                raise KeyError("processing_unit_not_found")
+            self._require_current_source_generation(connection, task)
+            if task["status"] == "completed":
+                if task["receipt_set_digest"] != receipt_set_digest:
+                    raise ConversationProcessingConflict("processing_unit_receipt_conflict")
+                current = connection.execute(
+                    """
+                    SELECT adoption.is_current FROM consumer_bindings binding
+                    JOIN adoptions adoption ON adoption.adoption_id=binding.adoption_id
+                    WHERE binding.binding_id=?
+                    """,
+                    (task["binding_id"],),
+                ).fetchone()
+                if current is None or int(current["is_current"]) != 1:
+                    raise ConversationProcessingConflict("conversation_adoption_not_current")
+                return
+            self._require_live_lease(task, lease_token)
+            current = connection.execute(
+                """
+                SELECT adoption.is_current FROM consumer_bindings binding
+                JOIN adoptions adoption ON adoption.adoption_id=binding.adoption_id
+                WHERE binding.binding_id=?
+                """,
+                (task["binding_id"],),
+            ).fetchone()
+            if current is None or int(current["is_current"]) != 1:
+                raise ConversationProcessingConflict("conversation_adoption_not_current")
+            for receipt in target_receipts:
+                guard()
+                payload = canonical_json(receipt)
+                digest = sha256_text(payload)
+                guard()
+                connection.execute(
+                    """
+                    INSERT INTO effect_receipts(processing_unit_id, receipt_digest, payload_json, created_at)
+                    VALUES(?,?,?,?) ON CONFLICT(processing_unit_id, receipt_digest) DO NOTHING
+                    """,
+                    (processing_unit_id, digest, payload, now_iso()),
+                )
+            guard()
+            binding = connection.execute(
+                "SELECT * FROM consumer_bindings WHERE binding_id=?",
+                (task["binding_id"],),
+            ).fetchone()
+            if binding is None or int(binding["committed_cursor"]) != int(task["cursor_from"]):
+                raise ConversationProcessingConflict("consumer_cursor_conflict")
+            new_cursor = int(task["cursor_to"])
+            status = "complete" if new_cursor >= int(binding["discovered_high_watermark"]) else "active"
+            guard()
+            connection.execute(
+                """
+                UPDATE consumer_bindings SET committed_cursor=?, stage_cursor=?, status=?, updated_at=?
+                WHERE binding_id=?
+                """,
+                (new_cursor, new_cursor, status, now_iso(), task["binding_id"]),
+            )
+            guard()
+            connection.execute(
+                """
+                UPDATE projection_tasks SET status='completed', receipt_set_digest=?, completed_at=?,
+                    projection_json='{}', lease_owner='', lease_token='',
+                    lease_expires_at_epoch=0, updated_at=?
+                WHERE processing_unit_id=?
+                """,
+                (receipt_set_digest, now_iso(), now_iso(), processing_unit_id),
+            )
+            guard()
+
+    def defer_processing_unit(
+        self,
+        *,
+        route_scope: str,
+        processing_unit_id: str,
+        lease_token: str,
+        reason: str,
+        retry_at: str,
+    ) -> None:
+        retry_epoch = timestamp_epoch(retry_at)
+        with self.transaction() as connection:
+            self._expire_projection_payloads_locked(connection, int(time.time()))
+            task = connection.execute(
+                "SELECT * FROM projection_tasks WHERE processing_unit_id=? AND route_scope=?",
+                (processing_unit_id, route_scope),
+            ).fetchone()
+            if task is None:
+                raise KeyError("processing_unit_not_found")
+            self._require_current_source_generation(connection, task)
+            self._require_live_lease(task, lease_token)
+            connection.execute(
+                """
+                UPDATE projection_tasks SET status='retryable', retry_at_epoch=?, last_error=?,
+                    lease_owner='', lease_token='', lease_expires_at_epoch=0, updated_at=?
+                WHERE processing_unit_id=?
+                """,
+                (retry_epoch, reason[:500], now_iso(), processing_unit_id),
+            )
+
+    def pending_count(self, route_scope: str, owner_user_id: str, workspace_id: str) -> int:
+        with closing(self._connect(self.db_path)) as connection:
+            row = connection.execute(
+                """
+                SELECT COUNT(*) AS count FROM projection_tasks
+                WHERE route_scope=? AND owner_user_id=? AND workspace_id=?
+                  AND status IN ('pending','retryable','running')
+                """,
+                (route_scope, owner_user_id, workspace_id),
+            ).fetchone()
+        return int(row["count"])
+
+    def source_availability(
+        self,
+        *,
+        source_ref_id: str,
+        source_generation: int,
+        source_cursor_from: int,
+        source_cursor_to: int,
+    ) -> str:
+        """Resolve an opaque evidence source against the current catalog.
+
+        Retention is represented by monotonic cursor facts from the resolver;
+        no raw locator or transcript text crosses into the User ledger.
+        """
+
+        with closing(self._connect(self.db_path)) as connection:
+            row = connection.execute(
+                "SELECT source_generation, access_status, metadata_json "
+                "FROM source_catalog WHERE source_ref_id=?",
+                (source_ref_id,),
+            ).fetchone()
+        if row is None:
+            return "missing"
+        current_generation = int(row["source_generation"])
+        if int(source_generation) < current_generation:
+            return "pruned"
+        if int(source_generation) > current_generation:
+            return "missing"
+        if str(row["access_status"]) == "missing":
+            return "missing"
+        if str(row["access_status"]) != "readable":
+            return "permission_lost"
+        metadata = json.loads(str(row["metadata_json"]))
+        pruned_through = int(metadata.get("pruned_through_cursor", 0) or 0)
+        if (
+            int(source_cursor_to) > 0
+            and int(source_cursor_from) < pruned_through
+        ):
+            return "pruned"
+        return "readable"
+
+    def _inventory(
+        self,
+        workspace: WorkspaceRecord,
+        history_since_at: str,
+        *,
+        adoption: dict[str, Any],
+        execution_guard: Callable[[], None],
+    ) -> ConversationInventoryPlan:
+        fence = ExecutionFence.coerce(execution_guard)
+        fence.force()
+        guard = fence.checkpoint
+        bound_sources = self._bound_history_sources(
+            str(adoption["adoption_id"]),
+            workspace,
+            execution_guard=fence,
+        )
+        refreshed = (
+            self.resolvers.refresh_sources(
+                bound_sources,
+                workspace,
+                history_since_at=history_since_at,
+                execution_guard=fence,
+            )
+            if bound_sources
+            else SourceInventory()
+        )
+        fence.force()
+        discovery_ran = (
+            str(adoption["bootstrap_inventory_status"]) != "closed"
+            or int(adoption["next_history_discovery_at_epoch"] or 0)
+            <= int(time.time())
+        )
+        discovery_exhausted = False
+        next_cursor = str(adoption["history_discovery_cursor"] or "")
+        history_sources: list[TranscriptSource] = list(refreshed.sources)
+        history_coverage: list[ResolverCoverage] = list(refreshed.coverage)
+        if discovery_ran:
+            discovered = self.resolvers.inventory(
+                workspace,
+                history_since_at=history_since_at,
+                execution_guard=fence,
+                source_after=next_cursor,
+                source_limit=HISTORY_DISCOVERY_PAGE_SIZE,
+            )
+            fence.force()
+            page_coverage: ResolverCoverage | None = None
+            for coverage_item in discovered.coverage:
+                guard()
+                if coverage_item.agent_name == "agent-history-page":
+                    page_coverage = coverage_item
+                    break
+            if page_coverage is None:
+                raise ConversationGovernanceError(
+                    "history_discovery_page_coverage_required"
+                )
+            page_details = dict(page_coverage.details)
+            discovery_exhausted = bool(page_details.get("exhausted", False))
+            next_cursor = str(page_details.get("next_cursor", "") or "")
+            if not discovery_exhausted and not next_cursor:
+                raise ConversationGovernanceError(
+                    "history_discovery_continuation_cursor_required"
+                )
+            if discovery_exhausted:
+                next_cursor = ""
+            history_sources.extend(discovered.sources)
+            history_coverage.extend(discovered.coverage)
+            history_coverage.append(
+                ResolverCoverage(
+                    "agent-history-discovery",
+                    "complete" if discovery_exhausted else "partial",
+                    source_count=len(discovered.sources),
+                    unavailable_reason=(
+                        "" if discovery_exhausted else "bounded_discovery_page_pending"
+                    ),
+                    details={
+                        "inventory_mode": "bounded_history_discovery",
+                        "page_size": HISTORY_DISCOVERY_PAGE_SIZE,
+                        "discovered_in_page": len(discovered.sources),
+                        "discovery_exhausted": discovery_exhausted,
+                        "next_cursor_present": bool(next_cursor),
+                    },
+                )
+            )
+        else:
+            preserved_coverage = json.loads(str(adoption.get("coverage_json", "[]")))
+            bootstrap_coverage: list[ResolverCoverage] = []
+            for item in preserved_coverage:
+                guard()
+                if not isinstance(item, dict):
+                    continue
+                agent_name = str(item.get("agent_name", ""))
+                details = dict(item.get("details", {}))
+                if (
+                    not agent_name
+                    or agent_name in {"hook-inbox", "agent-history-discovery"}
+                    or details.get("inventory_mode") == "bound_source_refresh"
+                ):
+                    continue
+                bootstrap_coverage.append(
+                    ResolverCoverage(
+                        agent_name=agent_name,
+                        status=str(item.get("status", "complete")),
+                        source_count=int(item.get("source_count", 0) or 0),
+                        unavailable_reason=str(item.get("unavailable_reason", "")),
+                        details=details,
+                    )
+                )
+            history_coverage = [*bootstrap_coverage, *history_coverage]
+            history_coverage.append(
+                ResolverCoverage(
+                    "agent-history-discovery",
+                    "complete",
+                    source_count=0,
+                    details={
+                        "inventory_mode": "closed_bound_sources_only",
+                        "bootstrap_inventory_closed": True,
+                    },
+                )
+            )
+        fence.force()
+        # Inbox body and index are a single local source snapshot. Capture and
+        # retention use this same cross-process lock, so inventory can never
+        # pair an old index with a newly appended or compacted body.
+        with self.state.store.lock():
+            hook_sources, hook_coverage = self.hook_resolver.inventory(
+                workspace,
+                history_since_at=history_since_at,
+                execution_guard=fence,
+            )
+        fence.force()
+        unique: dict[str, TranscriptSource] = {}
+        for source in history_sources:
+            guard()
+            unique[source.source_id] = source
+        for source in hook_sources:
+            guard()
+            unique[source.source_id] = source
+        guard()
+        ordered = sorted(
+            unique.values(),
+            key=lambda item: _guarded_source_sort_key(item, guard),
+        )
+        guard()
+        digest_rows: list[str] = []
+        for source in ordered:
+            guard()
+            digest_rows.append(
+                f"{source.source_id}:{source.end_cursor}:"
+                f"{source.metadata.get('source_revision_proof', '')}"
+            )
+        guard()
+        digest = sha256_text("\n".join(digest_rows))
+        guard()
+        coverage: list[ResolverCoverage] = []
+        for item in history_coverage:
+            guard()
+            coverage.append(item)
+        coverage.append(hook_coverage)
+        fence.force()
+        return ConversationInventoryPlan(
+            SourceInventory(ordered, coverage, digest),
+            discovery_ran,
+            next_cursor,
+            discovery_exhausted,
+        )
+
+    def _bound_history_sources(
+        self,
+        adoption_id: str,
+        workspace: WorkspaceRecord,
+        *,
+        execution_guard: Callable[[], None],
+    ) -> list[TranscriptSource]:
+        fence = ExecutionFence.coerce(execution_guard)
+        fence.force()
+        with closing(self._connect(self.db_path)) as connection:
+            rows = connection.execute(
+                """
+                SELECT catalog.*, binding.coverage_json, binding.source_generation,
+                    binding.discovered_high_watermark AS binding_high_watermark
+                FROM consumer_bindings binding
+                JOIN source_catalog catalog
+                  ON catalog.source_ref_id=binding.source_ref_id
+                WHERE binding.adoption_id=? AND catalog.resolver_kind!='hook-inbox'
+                ORDER BY binding.source_generation DESC, catalog.source_ref_id
+                """,
+                (adoption_id,),
+            ).fetchall()
+        fence.force()
+        with closing(self._connect(self.vault_path)) as connection:
+            locator_rows = connection.execute(
+                "SELECT source_ref_id, locator FROM source_locators"
+            ).fetchall()
+        locators = {str(row["source_ref_id"]): str(row["locator"]) for row in locator_rows}
+        result: list[TranscriptSource] = []
+        seen: set[str] = set()
+        for row in rows:
+            fence.checkpoint()
+            source_ref_id = str(row["source_ref_id"])
+            if source_ref_id in seen or source_ref_id not in locators:
+                continue
+            seen.add(source_ref_id)
+            metadata = json.loads(str(row["metadata_json"]))
+            coverage = json.loads(str(row["coverage_json"]))
+            binding_evidence = list(coverage.pop("binding_evidence", []))
+            metadata.update(coverage)
+            result.append(
+                TranscriptSource(
+                    source_id=source_ref_id,
+                    agent_name=str(row["resolver_kind"]),
+                    locator=locators[source_ref_id],
+                    workspace_id=workspace.workspace_id,
+                    end_cursor=int(row["binding_high_watermark"]),
+                    binding_evidence=binding_evidence,
+                    modified_at_ns=int(
+                        metadata.get("source_stat_mtime_ns", 0) or 0
+                    ),
+                    size_bytes=int(
+                        metadata.get("source_stat_size_bytes", 0) or 0
+                    ),
+                    access_status=str(row["access_status"]),
+                    metadata=metadata,
+                )
+            )
+        fence.force()
+        return result
+
+    def _schedule_next_projection_locked(
+        self,
+        connection: sqlite3.Connection,
+        route_scope: str,
+        identity: Identity,
+        binding: dict[str, Any],
+        source: TranscriptSource,
+        *,
+        execution_guard: Callable[[], None],
+    ) -> str:
+        execution_guard()
+        existing = connection.execute(
+            """
+            SELECT 1 FROM projection_tasks
+            WHERE binding_id=? AND status IN ('pending','retryable','running') LIMIT 1
+            """,
+            (binding["binding_id"],),
+        ).fetchone()
+        execution_guard()
+        if existing:
+            return "already_pending"
+        cursor_from = int(binding["committed_cursor"])
+        high_watermark = int(binding["discovered_high_watermark"])
+        if cursor_from >= high_watermark:
+            return "complete"
+        requested_to = min(high_watermark, cursor_from + self.chunk_messages)
+        execution_guard()
+        chunk = self._read_chunk(
+            source,
+            cursor_from,
+            requested_to,
+            execution_guard=execution_guard,
+        )
+        execution_guard()
+        if not chunk.messages:
+            # A lookback filter can create a cursor gap. Advancing the shared
+            # consumer over that gap is deterministic and does not create Route evidence.
+            next_cursor = requested_to
+            self._advance_filtered_binding_locked(
+                connection,
+                str(binding["binding_id"]),
+                cursor_from,
+                next_cursor,
+                execution_guard=execution_guard,
+            )
+            return "filtered"
+        chunk, expired_through = self._trim_expired_hook_prefix(
+            chunk,
+            now_epoch=int(time.time()),
+            execution_guard=execution_guard,
+        )
+        execution_guard()
+        if expired_through > cursor_from:
+            self._advance_filtered_binding_locked(
+                connection,
+                str(binding["binding_id"]),
+                cursor_from,
+                expired_through,
+                execution_guard=execution_guard,
+            )
+            cursor_from = expired_through
+        if chunk is None:
+            return "filtered"
+        projection = self._project_chunk(
+            route_scope,
+            identity,
+            binding,
+            chunk,
+            execution_guard=execution_guard,
+        )
+        execution_guard()
+        cursor_to = int(chunk.cursor_to)
+        if projection is None:
+            self._advance_filtered_binding_locked(
+                connection,
+                str(binding["binding_id"]),
+                cursor_from,
+                cursor_to,
+                execution_guard=execution_guard,
+            )
+            return "filtered"
+        if self._projection_profile(route_scope).deduplicate_content:
+            execution_guard()
+            duplicate = connection.execute(
+                """
+                SELECT status FROM projection_tasks
+                WHERE route_scope=? AND owner_user_id=? AND workspace_id=? AND content_digest=?
+                ORDER BY created_at LIMIT 1
+                """,
+                (
+                    route_scope,
+                    identity.user_id,
+                    binding["workspace_id"],
+                    projection["content_digest"],
+                ),
+            ).fetchone()
+            execution_guard()
+            if duplicate is not None:
+                if str(duplicate["status"]) == "completed":
+                    self._advance_filtered_binding_locked(
+                        connection,
+                        str(binding["binding_id"]),
+                        cursor_from,
+                        cursor_to,
+                        execution_guard=execution_guard,
+                    )
+                    return "deduplicated"
+                return "duplicate_waiting"
+        execution_guard()
+        processing_unit_id = stable_id(
+            "processing-unit",
+            f"{binding['binding_id']}:{cursor_from}:{cursor_to}:{projection['projection_digest']}",
+        )
+        projection["processing_unit_id"] = processing_unit_id
+        projection["cursor_range"] = f"{cursor_from + 1}:{cursor_to}"
+        execution_guard()
+        assert_no_locator(projection)
+        payload = canonical_json(projection)
+        execution_guard()
+        connection.execute(
+            """
+            INSERT INTO projection_tasks(
+                processing_unit_id, route_scope, owner_user_id, workspace_id,
+                binding_id, source_ref_id, source_generation, cursor_from, cursor_to,
+                projection_digest, content_digest, projection_json, status, retry_at_epoch, attempts,
+                lease_owner, lease_token, acquired_at_epoch, heartbeat_at_epoch,
+                lease_expires_at_epoch, receipt_set_digest, last_error, created_at,
+                updated_at, completed_at, retention_expires_at_epoch
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'pending',0,0,'','',0,0,0,'','',?,?,'',?)
+            ON CONFLICT DO NOTHING
+            """,
+            (
+                processing_unit_id,
+                route_scope,
+                identity.user_id,
+                binding["workspace_id"],
+                binding["binding_id"],
+                source.source_id,
+                int(binding["source_generation"]),
+                cursor_from,
+                cursor_to,
+                projection["projection_digest"],
+                projection["content_digest"],
+                payload,
+                now_iso(),
+                now_iso(),
+                int(projection.get("retention_expires_at_epoch", 0) or 0),
+            ),
+        )
+        execution_guard()
+        connection.execute(
+            "UPDATE consumer_bindings SET stage_cursor=?, status='active', updated_at=? WHERE binding_id=?",
+            (cursor_to, now_iso(), binding["binding_id"]),
+        )
+        execution_guard()
+        return "scheduled"
+
+    def _trim_expired_hook_prefix(
+        self,
+        chunk: TranscriptChunk,
+        *,
+        now_epoch: int,
+        execution_guard: Callable[[], None],
+    ) -> tuple[TranscriptChunk | None, int]:
+        """Discard only the consecutive Hook cursor prefix already expired."""
+
+        execution_guard()
+        if str(chunk.source.metadata.get("source_kind", "")) != "hook_inbox":
+            return chunk, int(chunk.cursor_from)
+        retention_days = max(
+            1,
+            min(int(chunk.source.metadata.get("retention_days", 14) or 14), 365),
+        )
+        retention_seconds = retention_days * 24 * 60 * 60
+        previous_cursor = int(chunk.cursor_from)
+        previous_capture = 0
+        expired_count = 0
+        for index, message in enumerate(chunk.messages):
+            execution_guard()
+            cursor = int(message.cursor)
+            captured_at = int(message.captured_at_epoch)
+            if captured_at <= 0:
+                raise ConversationGovernanceError(
+                    "hook_inbox_capture_epoch_required"
+                )
+            if cursor <= previous_cursor:
+                raise ConversationGovernanceError(
+                    "hook_inbox_cursor_not_monotonic"
+                )
+            if previous_capture and captured_at < previous_capture:
+                raise ConversationGovernanceError(
+                    "hook_inbox_capture_epoch_not_monotonic"
+                )
+            previous_cursor = cursor
+            previous_capture = captured_at
+            if (
+                index == expired_count
+                and captured_at + retention_seconds <= int(now_epoch)
+            ):
+                expired_count += 1
+        if not expired_count:
+            return chunk, int(chunk.cursor_from)
+        expired_through = int(chunk.messages[expired_count - 1].cursor)
+        fresh_messages = list(chunk.messages[expired_count:])
+        if not fresh_messages:
+            return None, expired_through
+        content_hash = sha256_text(
+            "\n".join(message.content_hash for message in fresh_messages)
+        )
+        message_roles: set[str] = set()
+        evidence_window_start = ""
+        evidence_window_end = ""
+        for message in fresh_messages:
+            execution_guard()
+            message_roles.add(message.role)
+            if message.timestamp:
+                evidence_window_start = min(
+                    evidence_window_start or message.timestamp,
+                    message.timestamp,
+                )
+                evidence_window_end = max(evidence_window_end, message.timestamp)
+        coverage = {
+            **dict(chunk.coverage),
+            "message_count": len(fresh_messages),
+            "message_roles": sorted(message_roles),
+            "evidence_window_start": evidence_window_start,
+            "evidence_window_end": evidence_window_end,
+            "expired_prefix_through_cursor": expired_through,
+        }
+        execution_guard()
+        return TranscriptChunk(
+            source=chunk.source,
+            cursor_from=expired_through,
+            cursor_to=chunk.cursor_to,
+            messages=fresh_messages,
+            content_hash=content_hash,
+            truncated=chunk.truncated,
+            coverage=coverage,
+        ), expired_through
+
+    def _project_chunk(
+        self,
+        route_scope: str,
+        identity: Identity,
+        binding: dict[str, Any],
+        chunk: TranscriptChunk,
+        *,
+        execution_guard: Callable[[], None],
+    ) -> dict[str, Any] | None:
+        execution_guard()
+        profile = self._projection_profile(route_scope)
+        messages: list[TranscriptMessage] = []
+        for message in chunk.messages:
+            execution_guard()
+            messages.append(message)
+        hook_retention_seconds = 0
+        retention_cursor_deadlines: list[dict[str, int]] = []
+        if str(chunk.source.metadata.get("source_kind", "")) == "hook_inbox":
+            retention_days = max(
+                1,
+                min(
+                    int(chunk.source.metadata.get("retention_days", 14) or 14),
+                    365,
+                ),
+            )
+            hook_retention_seconds = retention_days * 24 * 60 * 60
+            previous_cursor = int(chunk.cursor_from)
+            previous_capture = 0
+            for message in messages:
+                execution_guard()
+                cursor = int(message.cursor)
+                captured_at = int(message.captured_at_epoch)
+                if captured_at <= 0:
+                    raise ConversationGovernanceError(
+                        "hook_inbox_capture_epoch_required"
+                    )
+                if cursor <= previous_cursor:
+                    raise ConversationGovernanceError(
+                        "hook_inbox_cursor_not_monotonic"
+                    )
+                if previous_capture and captured_at < previous_capture:
+                    raise ConversationGovernanceError(
+                        "hook_inbox_capture_epoch_not_monotonic"
+                    )
+                retention_cursor_deadlines.append(
+                    {
+                        "cursor": cursor,
+                        "retention_expires_at_epoch": (
+                            captured_at + hook_retention_seconds
+                        ),
+                    }
+                )
+                previous_cursor = cursor
+                previous_capture = captured_at
+        if profile.message_mode == "authenticated_owner":
+            owner_messages: list[TranscriptMessage] = []
+            source_is_local_history = bool(chunk.source.metadata.get("current_os_user_only"))
+            for message in messages:
+                execution_guard()
+                if message.role != "user" or message.quoted_or_forwarded:
+                    continue
+                explicit_attribution = (
+                    message.actor_user_id == identity.user_id
+                    and message.authenticated_endpoint_id in {"", identity.local_device_id}
+                    and message.attribution_status in {"authenticated_owner", "verified_owner"}
+                )
+                if explicit_attribution or (source_is_local_history and not message.actor_user_id):
+                    owner_messages.append(message)
+            messages = owner_messages
+        if not messages:
+            return None
+        text_rows: list[str] = []
+        message_hashes: list[str] = []
+        content_rows: list[dict[str, str]] = []
+        occurred_at = ""
+        for message in messages:
+            execution_guard()
+            text_rows.append(message.text)
+            message_hashes.append(message.content_hash)
+            content_rows.append(
+                {"role": message.role, "content_hash": message.content_hash}
+            )
+            if message.timestamp:
+                occurred_at = max(occurred_at, message.timestamp)
+        execution_guard()
+        text = "\n\n".join(text_rows)
+        if not text.strip():
+            return None
+        projection_digest = sha256_text(
+            canonical_json(
+                {
+                    "profile": profile.profile_id,
+                    "source_ref_id": chunk.source.source_id,
+                    "source_generation": int(binding["source_generation"]),
+                    "message_hashes": message_hashes,
+                }
+            )
+        )
+        execution_guard()
+        content_digest = sha256_text(canonical_json(content_rows))
+        execution_guard()
+        artifact_candidate_refs: list[Any] = []
+        for item in chunk.source.metadata.get("artifact_candidate_refs", []):
+            execution_guard()
+            artifact_candidate_refs.append(item)
+            if len(artifact_candidate_refs) >= 20:
+                break
+        projection = {
+            "source_ref_id": chunk.source.source_id,
+            "source_generation": int(binding["source_generation"]),
+            "source_range_class": "message_cursor_range",
+            "projection_digest": projection_digest,
+            "content_digest": content_digest,
+            "projection_version": profile.profile_id,
+            "text": text[: self.chunk_chars],
+            "actor_user_id": identity.user_id,
+            "speaker_role": "user" if profile.message_mode == "authenticated_owner" else "conversation",
+            "attribution_status": "authenticated_owner" if profile.message_mode == "authenticated_owner" else "verified_local_source",
+            "authenticated_endpoint_id": identity.local_device_id,
+            "quoted_or_forwarded": False,
+            "occurred_at": occurred_at or now_iso(),
+            "cluster_id": stable_id("evidence-cluster", chunk.source.source_id),
+            "coverage": {
+                **dict(chunk.coverage),
+                "workspace_id": binding["workspace_id"],
+                "adoption_epoch": int(binding["adoption_epoch"]),
+                "source_ref_is_opaque": True,
+                "opaque_source_only": True,
+            },
+            "message_count": len(messages),
+            "explicit_owner_statement": False,
+            "owner_authored": False,
+            "artifact_candidate_refs": artifact_candidate_refs,
+        }
+        if hook_retention_seconds:
+            capture_epochs = [
+                int(message.captured_at_epoch)
+                for message in messages
+                if int(message.captured_at_epoch) > 0
+            ]
+            if len(capture_epochs) != len(messages):
+                raise ConversationGovernanceError("hook_inbox_capture_epoch_required")
+            projection["retention_expires_at_epoch"] = (
+                min(capture_epochs) + hook_retention_seconds
+            )
+            projection["retention_cursor_deadlines"] = retention_cursor_deadlines
+        if profile.preserve_message_roles:
+            projected_messages: list[dict[str, Any]] = []
+            for message in messages:
+                execution_guard()
+                projected_messages.append({
+                    "cursor": int(message.cursor),
+                    "role": message.role,
+                    "text": message.text,
+                    "content_hash": message.content_hash,
+                    "timestamp": message.timestamp,
+                })
+            projection["projected_messages"] = projected_messages
+        execution_guard()
+        return projection
+
+    def _projection_profile(self, route_scope: str) -> ConversationProjectionProfile:
+        profile = self.projection_profiles.get(route_scope)
+        if profile is None:
+            raise ConversationGovernanceError(
+                f"conversation_projection_profile_not_registered:{route_scope}"
+            )
+        return profile
+
+    def _read_chunk(
+        self,
+        source: TranscriptSource,
+        cursor_from: int,
+        cursor_to: int,
+        *,
+        execution_guard: Callable[[], None],
+    ) -> TranscriptChunk:
+        execution_guard()
+        if source.agent_name == self.hook_resolver.agent_name:
+            with self.state.store.lock():
+                snapshot_stat = Path(source.locator).stat()
+                if (
+                    int(snapshot_stat.st_mtime_ns)
+                    != int(source.modified_at_ns)
+                    or int(snapshot_stat.st_size) != int(source.size_bytes)
+                ):
+                    raise ConversationProcessingConflict(
+                        "hook_inbox_source_snapshot_changed"
+                    )
+                chunk = self.hook_resolver.read_chunk(
+                    source,
+                    cursor_from,
+                    cursor_to,
+                    self.chunk_messages,
+                    self.chunk_chars,
+                    execution_guard=execution_guard,
+                )
+        else:
+            chunk = self.resolvers.read_chunk(
+                source,
+                cursor_from,
+                cursor_to,
+                self.chunk_messages,
+                self.chunk_chars,
+                execution_guard=execution_guard,
+            )
+        execution_guard()
+        return chunk
+
+    def _upsert_source_locked(
+        self,
+        connection: sqlite3.Connection,
+        source: TranscriptSource,
+        *,
+        execution_guard: Callable[[], None],
+    ) -> int:
+        execution_guard()
+        current = connection.execute(
+            "SELECT * FROM source_catalog WHERE source_ref_id=?", (source.source_id,)
+        ).fetchone()
+        execution_guard()
+        fingerprint = sha256_text(
+            canonical_json(
+                {
+                    "agent_name": source.agent_name,
+                    "projection_version": source.metadata.get("projection_version", ""),
+                    "source_revision_proof": source.metadata.get(
+                        "source_revision_proof",
+                        "",
+                    ),
+                    "size_bytes": int(source.size_bytes),
+                }
+            )
+        )
+        execution_guard()
+        incoming_high_watermark = int(source.end_cursor)
+        generation = int(current["source_generation"]) if current else 1
+        current_metadata = (
+            json.loads(str(current["metadata_json"])) if current else {}
+        )
+        incoming_access_status = str(source.access_status)
+        if incoming_access_status not in {
+            "readable",
+            "missing",
+            "permission_lost",
+        }:
+            raise ConversationGovernanceError(
+                "conversation_source_access_status_invalid"
+            )
+        reappeared_source = bool(
+            current
+            and str(current["access_status"]) != "readable"
+            and incoming_access_status == "readable"
+        )
+        monotonic_hook_source = bool(
+            not reappeared_source
+            and current
+            and source.agent_name == self.hook_resolver.agent_name
+            and str(source.metadata.get("source_kind", "")) == "hook_inbox"
+            and str(source.metadata.get("cursor_semantics", ""))
+            == "monotonic_retained_prefix"
+            and str(current["resolver_kind"]) == self.hook_resolver.agent_name
+            and str(current_metadata.get("source_kind", "")) == "hook_inbox"
+            and str(current_metadata.get("cursor_semantics", ""))
+            == "monotonic_retained_prefix"
+        )
+        if incoming_access_status != "readable":
+            replacement = False
+            if current:
+                fingerprint = str(current["source_fingerprint"])
+                unavailable_at = now_iso()
+                connection.execute(
+                    """
+                    UPDATE projection_tasks SET status='source_unavailable',
+                        projection_json='{}', lease_owner='', lease_token='',
+                        lease_expires_at_epoch=0,
+                        retention_expires_at_epoch=0,
+                        last_error=?, updated_at=?
+                    WHERE binding_id IN (
+                        SELECT binding_id FROM consumer_bindings
+                        WHERE source_ref_id=? AND source_generation=?
+                    ) AND status IN ('pending','retryable','running')
+                    """,
+                    (
+                        f"source_{incoming_access_status}",
+                        unavailable_at,
+                        source.source_id,
+                        generation,
+                    ),
+                )
+                connection.execute(
+                    """
+                    UPDATE consumer_bindings SET access_status=?,
+                        status='unavailable', stage_cursor=committed_cursor,
+                        last_error=?, updated_at=?
+                    WHERE source_ref_id=? AND source_generation=?
+                    """,
+                    (
+                        incoming_access_status,
+                        f"source_{incoming_access_status}",
+                        unavailable_at,
+                        source.source_id,
+                        generation,
+                    ),
+                )
+        elif reappeared_source:
+            replacement = True
+        elif monotonic_hook_source:
+            current_high_watermark = int(current["last_high_watermark"])
+            current_retained_from = int(
+                current_metadata.get("retained_from_cursor", 1) or 1
+            )
+            incoming_retained_from = int(
+                source.metadata.get("retained_from_cursor", 1) or 1
+            )
+            current_pruned_through = int(
+                current_metadata.get("pruned_through_cursor", 0) or 0
+            )
+            incoming_pruned_through = int(
+                source.metadata.get("pruned_through_cursor", 0) or 0
+            )
+            current_compaction_generation = int(
+                current_metadata.get("retention_compaction_generation", 0)
+                or 0
+            )
+            incoming_compaction_generation = int(
+                source.metadata.get("retention_compaction_generation", 0)
+                or 0
+            )
+            if (
+                incoming_high_watermark < current_high_watermark
+                or incoming_retained_from < current_retained_from
+                or incoming_pruned_through < current_pruned_through
+                or incoming_compaction_generation
+                < current_compaction_generation
+                or incoming_retained_from > incoming_high_watermark + 1
+                or incoming_pruned_through >= incoming_retained_from
+            ):
+                raise ConversationGovernanceError(
+                    "hook_inbox_monotonic_cursor_contract_violated"
+                )
+            monotonic_transition = bool(
+                incoming_high_watermark > current_high_watermark
+                or incoming_retained_from > current_retained_from
+                or incoming_pruned_through > current_pruned_through
+                or incoming_compaction_generation
+                > current_compaction_generation
+            )
+            retention_cursor_changed = bool(
+                incoming_retained_from > current_retained_from
+                or incoming_pruned_through > current_pruned_through
+            )
+            controlled_retention_compaction = bool(
+                incoming_compaction_generation
+                > current_compaction_generation
+            )
+            if (
+                fingerprint != str(current["source_fingerprint"])
+                and not monotonic_transition
+            ):
+                raise ConversationGovernanceError(
+                    "hook_inbox_revision_changed_without_cursor_transition"
+                )
+            replacement = bool(
+                retention_cursor_changed
+                and not controlled_retention_compaction
+            )
+        else:
+            replacement = bool(
+                current
+                and fingerprint != str(current["source_fingerprint"])
+                and incoming_high_watermark
+                <= int(current["last_high_watermark"])
+            )
+        if replacement:
+            generation += 1
+            superseded_at = now_iso()
+            connection.execute(
+                """
+                UPDATE projection_tasks SET status='superseded',
+                    projection_json='{}', lease_owner='', lease_token='',
+                    lease_expires_at_epoch=0,
+                    last_error='source_generation_superseded', updated_at=?
+                WHERE binding_id IN (
+                    SELECT binding_id FROM consumer_bindings
+                    WHERE source_ref_id=? AND source_generation<?
+                ) AND status IN ('pending','retryable','running')
+                """,
+                (superseded_at, source.source_id, generation),
+            )
+            connection.execute(
+                """
+                UPDATE consumer_bindings SET status='superseded',
+                    last_error='source_generation_superseded', updated_at=?
+                WHERE source_ref_id=? AND source_generation<?
+                """,
+                (superseded_at, source.source_id, generation),
+            )
+        safe_metadata = scrub_source_metadata(source.metadata)
+        if current and incoming_access_status != "readable":
+            safe_metadata = {**current_metadata, **safe_metadata}
+            safe_metadata["source_unavailable_reason"] = str(
+                source.unavailable_reason
+                or source.metadata.get("source_unavailable_reason", "")
+                or f"source_{incoming_access_status}"
+            )
+        safe_metadata["source_stat_mtime_ns"] = int(source.modified_at_ns or 0)
+        safe_metadata["source_stat_size_bytes"] = int(source.size_bytes or 0)
+        catalog_high_watermark = (
+            incoming_high_watermark
+            if not current or replacement
+            else max(
+                incoming_high_watermark,
+                int(current["last_high_watermark"]),
+            )
+        )
+        execution_guard()
+        connection.execute(
+            """
+            INSERT INTO source_catalog(
+                source_ref_id, resolver_kind, source_namespace_id, source_generation,
+                source_fingerprint, last_high_watermark, access_status, metadata_json,
+                created_at, updated_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(source_ref_id) DO UPDATE SET
+                resolver_kind=excluded.resolver_kind,
+                source_generation=excluded.source_generation,
+                source_fingerprint=excluded.source_fingerprint,
+                last_high_watermark=excluded.last_high_watermark,
+                access_status=excluded.access_status,
+                metadata_json=excluded.metadata_json,
+                updated_at=excluded.updated_at
+            """,
+            (
+                source.source_id,
+                source.agent_name,
+                stable_id("source-namespace", source.agent_name),
+                generation,
+                fingerprint,
+                catalog_high_watermark,
+                source.access_status,
+                canonical_json(safe_metadata),
+                str(current["created_at"]) if current else now_iso(),
+                now_iso(),
+            ),
+        )
+        execution_guard()
+        self._write_locator_locked(
+            connection,
+            source,
+            execution_guard=execution_guard,
+        )
+        execution_guard()
+        return generation
+
+    def _upsert_binding_locked(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        adoption: dict[str, Any],
+        source: TranscriptSource,
+        source_generation: int,
+        execution_guard: Callable[[], None],
+    ) -> dict[str, Any]:
+        execution_guard()
+        binding_id = stable_id(
+            "consumer-binding",
+            f"{adoption['adoption_id']}:{source.source_id}:{source_generation}",
+        )
+        current = connection.execute(
+            "SELECT * FROM consumer_bindings WHERE binding_id=?", (binding_id,)
+        ).fetchone()
+        execution_guard()
+        retained_from = max(1, int(source.metadata.get("retained_from_cursor", 1) or 1))
+        start_cursor = retained_from - 1
+        if current:
+            if int(current["committed_cursor"]) < start_cursor:
+                pruned_at = now_iso()
+                connection.execute(
+                    """
+                    UPDATE projection_tasks SET status='expired',
+                        projection_json='{}', lease_owner='', lease_token='',
+                        lease_expires_at_epoch=0,
+                        last_error='source_retention_prefix_pruned', updated_at=?
+                    WHERE binding_id=?
+                      AND status IN ('pending','retryable','running')
+                      AND cursor_from<?
+                    """,
+                    (pruned_at, binding_id, start_cursor),
+                )
+                connection.execute(
+                    """
+                    UPDATE consumer_bindings SET start_cursor=?,
+                        committed_cursor=?, stage_cursor=?,
+                        last_error='source_retention_prefix_pruned', updated_at=?
+                    WHERE binding_id=? AND committed_cursor<?
+                    """,
+                    (
+                        start_cursor,
+                        start_cursor,
+                        start_cursor,
+                        pruned_at,
+                        binding_id,
+                        start_cursor,
+                    ),
+                )
+                current = connection.execute(
+                    "SELECT * FROM consumer_bindings WHERE binding_id=?",
+                    (binding_id,),
+                ).fetchone()
+                if current is None:
+                    raise KeyError("consumer_binding_not_found")
+            high = max(int(current["discovered_high_watermark"]), int(source.end_cursor))
+            status = (
+                "unavailable"
+                if source.access_status != "readable"
+                else (
+                    "complete"
+                    if int(current["committed_cursor"]) >= high
+                    else "active"
+                )
+            )
+            connection.execute(
+                """
+                UPDATE consumer_bindings SET discovered_high_watermark=?, access_status=?,
+                    coverage_json=?, status=?,
+                    stage_cursor=CASE WHEN ?='unavailable'
+                        THEN committed_cursor ELSE stage_cursor END,
+                    updated_at=? WHERE binding_id=?
+                """,
+                (
+                    high,
+                    source.access_status,
+                    canonical_json({"binding_evidence": source.binding_evidence, **scrub_source_metadata(source.metadata)}),
+                    status,
+                    status,
+                    now_iso(),
+                    binding_id,
+                ),
+            )
+        else:
+            execution_guard()
+            connection.execute(
+                """
+                INSERT INTO consumer_bindings(
+                    binding_id, adoption_id, route_scope, owner_user_id, workspace_id,
+                    adoption_epoch, source_ref_id, source_generation, start_cursor,
+                    committed_cursor, stage_cursor, discovered_high_watermark,
+                    access_status, coverage_json, status, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    binding_id,
+                    adoption["adoption_id"],
+                    adoption["route_scope"],
+                    adoption["owner_user_id"],
+                    adoption["workspace_id"],
+                    int(adoption["adoption_epoch"]),
+                    source.source_id,
+                    source_generation,
+                    start_cursor,
+                    start_cursor,
+                    start_cursor,
+                    int(source.end_cursor),
+                    source.access_status,
+                    canonical_json({"binding_evidence": source.binding_evidence, **scrub_source_metadata(source.metadata)}),
+                    (
+                        "unavailable"
+                        if source.access_status != "readable"
+                        else (
+                            "complete"
+                            if start_cursor >= int(source.end_cursor)
+                            else "active"
+                        )
+                    ),
+                    now_iso(),
+                    now_iso(),
+                ),
+            )
+        execution_guard()
+        row = connection.execute(
+            "SELECT * FROM consumer_bindings WHERE binding_id=?",
+            (binding_id,),
+        ).fetchone()
+        execution_guard()
+        return dict(row)
+
+    def _advance_filtered_binding_locked(
+        self,
+        connection: sqlite3.Connection,
+        binding_id: str,
+        expected_cursor: int,
+        cursor_to: int,
+        *,
+        execution_guard: Callable[[], None],
+    ) -> None:
+        execution_guard()
+        binding = connection.execute(
+            "SELECT * FROM consumer_bindings WHERE binding_id=?", (binding_id,)
+        ).fetchone()
+        execution_guard()
+        if binding is None:
+            raise KeyError("consumer_binding_not_found")
+        if int(binding["committed_cursor"]) != int(expected_cursor):
+            raise ConversationProcessingConflict("consumer_cursor_conflict")
+        status = "complete" if int(cursor_to) >= int(binding["discovered_high_watermark"]) else "active"
+        execution_guard()
+        connection.execute(
+            """
+            UPDATE consumer_bindings SET committed_cursor=?, stage_cursor=?, status=?, updated_at=?
+            WHERE binding_id=?
+            """,
+            (int(cursor_to), int(cursor_to), status, now_iso(), binding_id),
+        )
+        execution_guard()
+
+    def _mark_binding_unavailable_locked(
+        self,
+        connection: sqlite3.Connection,
+        binding_id: str,
+        reason: str,
+        *,
+        execution_guard: Callable[[], None],
+    ) -> None:
+        execution_guard()
+        connection.execute(
+            "UPDATE consumer_bindings SET access_status='unavailable', last_error=?, updated_at=? WHERE binding_id=?",
+            (reason[:300], now_iso(), binding_id),
+        )
+        execution_guard()
+
+    def _write_locator_locked(
+        self,
+        connection: sqlite3.Connection,
+        source: TranscriptSource,
+        *,
+        execution_guard: Callable[[], None],
+    ) -> None:
+        execution_guard()
+        if not source.locator:
+            raise ValueError("conversation_source_locator_required")
+        connection.execute(
+            """
+            INSERT INTO locator_vault.source_locators(source_ref_id, resolver_kind, locator, updated_at)
+            VALUES(?,?,?,?) ON CONFLICT(source_ref_id) DO UPDATE SET
+                resolver_kind=excluded.resolver_kind, locator=excluded.locator, updated_at=excluded.updated_at
+            """,
+            (source.source_id, source.agent_name, source.locator, now_iso()),
+        )
+        execution_guard()
+
+    def _current_adoption(self, route_scope: str, owner_user_id: str, workspace_id: str) -> dict[str, Any] | None:
+        with closing(self._connect(self.db_path)) as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM adoptions WHERE route_scope=? AND owner_user_id=? AND workspace_id=? AND is_current=1
+                """,
+                (route_scope, owner_user_id, workspace_id),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def _adoption_is_current_locked(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        adoption: Mapping[str, Any],
+        route_scope: str,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+    ) -> bool:
+        """Verify the exact reconcile snapshot while holding the write lock."""
+
+        if (
+            str(adoption.get("route_scope", "")) != route_scope
+            or str(adoption.get("owner_user_id", "")) != identity.user_id
+            or str(adoption.get("workspace_id", "")) != workspace.workspace_id
+        ):
+            return False
+        row = connection.execute(
+            """
+            SELECT 1 FROM adoptions
+            WHERE adoption_id=? AND route_scope=? AND owner_user_id=?
+              AND workspace_id=? AND adoption_epoch=? AND policy_epoch=?
+              AND is_current=1
+            """,
+            (
+                str(adoption["adoption_id"]),
+                route_scope,
+                identity.user_id,
+                workspace.workspace_id,
+                int(adoption["adoption_epoch"]),
+                str(adoption["policy_epoch"]),
+            ),
+        ).fetchone()
+        return row is not None
+
+    def _reclaim_expired_locked(self, connection: sqlite3.Connection, now_epoch: int | None = None) -> None:
+        current = int(time.time()) if now_epoch is None else int(now_epoch)
+        connection.execute(
+            """
+            UPDATE projection_tasks SET status='retryable', retry_at_epoch=?,
+                lease_owner='', lease_token='', lease_expires_at_epoch=0,
+                last_error='lease_expired_reclaimed', updated_at=?
+            WHERE status='running' AND lease_expires_at_epoch<?
+            """,
+            (current, now_iso(), current),
+        )
+
+    def prune_expired_projection_payloads(
+        self,
+        *,
+        now_epoch: int | None = None,
+    ) -> dict[str, Any]:
+        """Delete queued hook text at the same deadline as its source inbox."""
+
+        current = int(time.time()) if now_epoch is None else int(now_epoch)
+        with self.transaction() as connection:
+            expired = self._expire_projection_payloads_locked(connection, current)
+        return {
+            "status": "ok",
+            "expired_projection_payloads": expired,
+            "checked_at_epoch": current,
+        }
+
+    def _expire_projection_payloads_locked(
+        self,
+        connection: sqlite3.Connection,
+        now_epoch: int,
+    ) -> int:
+        rows = connection.execute(
+            """
+            SELECT task.processing_unit_id, task.binding_id, task.cursor_from,
+                task.cursor_to, task.projection_json, binding.committed_cursor,
+                binding.discovered_high_watermark
+            FROM projection_tasks task
+            JOIN consumer_bindings binding ON binding.binding_id=task.binding_id
+            WHERE task.status IN ('pending','retryable','running')
+              AND task.retention_expires_at_epoch>0
+              AND task.retention_expires_at_epoch<=?
+            ORDER BY task.retention_expires_at_epoch, task.processing_unit_id
+            """,
+            (int(now_epoch),),
+        ).fetchall()
+        expired = 0
+        updated_at = now_iso()
+        for row in rows:
+            changed = connection.execute(
+                """
+                UPDATE projection_tasks SET status='expired', projection_json='{}',
+                    lease_owner='', lease_token='', lease_expires_at_epoch=0,
+                    last_error='source_retention_expired', updated_at=?
+                WHERE processing_unit_id=?
+                  AND status IN ('pending','retryable','running')
+                  AND retention_expires_at_epoch>0
+                  AND retention_expires_at_epoch<=?
+                """,
+                (updated_at, row["processing_unit_id"], int(now_epoch)),
+            ).rowcount
+            if not changed:
+                continue
+            expired += 1
+            try:
+                payload = json.loads(str(row["projection_json"]))
+                expired_through = self._expired_retention_prefix(
+                    payload,
+                    cursor_from=int(row["cursor_from"]),
+                    cursor_to=int(row["cursor_to"]),
+                    now_epoch=int(now_epoch),
+                )
+            except Exception:
+                # Retention is fail-closed: the body and lease are already
+                # gone. Without trusted cursor metadata we never guess how
+                # far to advance; reset staging so reconcile can reread the
+                # source from the last committed cursor.
+                connection.execute(
+                    """
+                    UPDATE consumer_bindings SET stage_cursor=committed_cursor,
+                        status=CASE
+                            WHEN committed_cursor>=discovered_high_watermark
+                            THEN 'complete' ELSE 'active' END,
+                        last_error='retention_metadata_invalid_replay_from_source',
+                        updated_at=?
+                    WHERE binding_id=?
+                    """,
+                    (updated_at, row["binding_id"]),
+                )
+                continue
+            if int(row["committed_cursor"]) != int(row["cursor_from"]):
+                continue
+            binding_status = (
+                "complete"
+                if expired_through >= int(row["discovered_high_watermark"])
+                else "active"
+            )
+            connection.execute(
+                """
+                UPDATE consumer_bindings SET committed_cursor=?, stage_cursor=?,
+                    status=?, last_error='source_retention_expired', updated_at=?
+                WHERE binding_id=? AND committed_cursor=?
+                """,
+                (
+                    expired_through,
+                    expired_through,
+                    binding_status,
+                    updated_at,
+                    row["binding_id"],
+                    int(row["cursor_from"]),
+                ),
+            )
+        return expired
+
+    def _expired_retention_prefix(
+        self,
+        projection: Mapping[str, Any],
+        *,
+        cursor_from: int,
+        cursor_to: int,
+        now_epoch: int,
+    ) -> int:
+        """Return the last cursor in the continuous expired metadata prefix."""
+
+        values = projection.get("retention_cursor_deadlines")
+        if not isinstance(values, list) or not values:
+            raise ConversationGovernanceError(
+                "hook_projection_retention_metadata_required"
+            )
+        previous_cursor = int(cursor_from)
+        previous_deadline = 0
+        expired_through = int(cursor_from)
+        fresh_seen = False
+        for value in values:
+            if not isinstance(value, dict):
+                raise ConversationGovernanceError(
+                    "hook_projection_retention_metadata_invalid"
+                )
+            cursor = int(value.get("cursor", 0) or 0)
+            deadline = int(value.get("retention_expires_at_epoch", 0) or 0)
+            if (
+                cursor <= previous_cursor
+                or cursor > int(cursor_to)
+                or deadline <= 0
+                or (previous_deadline and deadline < previous_deadline)
+            ):
+                raise ConversationGovernanceError(
+                    "hook_projection_retention_metadata_invalid"
+                )
+            if deadline <= int(now_epoch):
+                if fresh_seen:
+                    raise ConversationGovernanceError(
+                        "hook_projection_retention_metadata_invalid"
+                    )
+                expired_through = cursor
+            else:
+                fresh_seen = True
+            previous_cursor = cursor
+            previous_deadline = deadline
+        if previous_cursor != int(cursor_to) or expired_through <= int(cursor_from):
+            raise ConversationGovernanceError(
+                "hook_projection_retention_metadata_inconsistent"
+            )
+        return expired_through
+
+    @staticmethod
+    def _require_current_source_generation(
+        connection: sqlite3.Connection,
+        task: sqlite3.Row,
+    ) -> None:
+        current = connection.execute(
+            """
+            SELECT binding.source_generation AS binding_generation,
+                catalog.source_generation AS catalog_generation,
+                binding.access_status AS binding_access_status,
+                catalog.access_status AS catalog_access_status
+            FROM consumer_bindings binding
+            JOIN source_catalog catalog
+              ON catalog.source_ref_id=binding.source_ref_id
+            WHERE binding.binding_id=?
+            """,
+            (task["binding_id"],),
+        ).fetchone()
+        if (
+            current is None
+            or int(task["source_generation"])
+            != int(current["binding_generation"])
+            or int(current["binding_generation"])
+            != int(current["catalog_generation"])
+        ):
+            raise ConversationProcessingConflict(
+                "conversation_source_generation_not_current"
+            )
+        if (
+            str(current["binding_access_status"]) != "readable"
+            or str(current["catalog_access_status"]) != "readable"
+        ):
+            raise ConversationProcessingConflict(
+                "conversation_source_not_readable"
+            )
+
+    def _require_live_lease(self, task: sqlite3.Row, lease_token: str) -> None:
+        if (
+            task["status"] != "running"
+            or not lease_token
+            or task["lease_token"] != lease_token
+            or int(task["lease_expires_at_epoch"]) < int(time.time())
+        ):
+            raise ConversationLeaseConflict("processing_unit_lease_not_owned")
+
+    def _validate_context(self, route_scope: str, identity: Identity, workspace: WorkspaceRecord) -> None:
+        if not route_scope or not identity.user_id or not identity.local_device_id or not identity.team_id:
+            raise ValueError("conversation_authenticated_context_required")
+        if not workspace.enabled or not workspace.workspace_id:
+            raise ValueError("conversation_enabled_workspace_required")
+
+    def _connect(self, path: Path) -> sqlite3.Connection:
+        return open_runtime_sqlite(path, foreign_keys=True)
+
+    def _initialize(self) -> None:
+        initialize_runtime_sqlite_statements(
+            self.db_path,
+            schema_statements=sqlite_schema_statements(CONTROL_SCHEMA),
+            foreign_keys=True,
+        )
+        with closing(self._connect(self.db_path)) as connection:
+            schema = connection.execute("SELECT schema_version FROM schema_meta").fetchone()
+            if schema is None or str(schema["schema_version"]) != CONTROL_SCHEMA_VERSION:
+                raise ConversationGovernanceError("conversation_governance_schema_reset_required")
+        initialize_runtime_sqlite_statements(
+            self.vault_path,
+            schema_statements=sqlite_schema_statements(LOCATOR_SCHEMA),
+            foreign_keys=True,
+        )
+        try:
+            os.chmod(self.vault_path, 0o600)
+        except OSError:
+            pass
+
+
+def public_adoption(value: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "adoption_id": value["adoption_id"],
+        "route_scope": value["route_scope"],
+        "owner_user_id": value["owner_user_id"],
+        "workspace_id": value["workspace_id"],
+        "adoption_epoch": int(value["adoption_epoch"]),
+        "policy_epoch": value["policy_epoch"],
+        "lookback_days": int(value["lookback_days"]),
+        "boundary_at": value["boundary_at"],
+        "history_since_at": value["history_since_at"],
+        "bootstrap_inventory_status": value["bootstrap_inventory_status"],
+        "bootstrap_closed_at": value["bootstrap_closed_at"],
+        "next_history_discovery_at_epoch": int(
+            value["next_history_discovery_at_epoch"]
+        ),
+    }
+
+
+def workspace_generation(workspace: WorkspaceRecord) -> str:
+    return sha256_text(
+        canonical_json(
+            {
+                "workspace_id": workspace.workspace_id,
+                "root_path": workspace.root_path,
+                "enabled": workspace.enabled,
+                "updated_at": workspace.updated_at,
+            }
+        )
+    )
+
+
+def timestamp_epoch(value: str) -> int:
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("invalid_retry_timestamp") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(parsed.timestamp())
+
+
+def canonical_json(value: Any) -> str:
+    return json.dumps(to_plain(value), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _guarded_source_sort_key(
+    source: TranscriptSource,
+    execution_guard: Callable[[], None],
+) -> tuple[int, str, str]:
+    execution_guard()
+    return (-int(source.modified_at_ns or 0), source.agent_name, source.source_id)
+
+
+def assert_no_locator(value: Any) -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if str(key).lower() in {"locator", "transcript_path", "absolute_path"}:
+                raise ValueError("conversation_projection_contains_locator")
+            assert_no_locator(item)
+        return
+    if isinstance(value, list):
+        for item in value:
+            assert_no_locator(item)
+        return
+    if isinstance(value, str):
+        lowered = value.lower()
+        if "\\users\\" in lowered or lowered.startswith("/home/") or lowered.startswith("file://"):
+            raise ValueError("conversation_projection_contains_locator")
+
+
+def scrub_source_metadata(value: Any) -> Any:
+    if isinstance(value, dict):
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            lowered = str(key).lower()
+            if "path" in lowered or "locator" in lowered or lowered in {"artifact_observations"}:
+                continue
+            result[str(key)] = scrub_source_metadata(item)
+        return result
+    if isinstance(value, list):
+        return [scrub_source_metadata(item) for item in value]
+    if isinstance(value, str):
+        lowered = value.lower()
+        if "\\users\\" in lowered or lowered.startswith("/home/") or lowered.startswith("file://"):
+            return "[opaque-local-ref]"
+    return value
+
+
+CONTROL_SCHEMA = """
+PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS schema_meta(schema_version TEXT NOT NULL);
+INSERT INTO schema_meta(schema_version)
+SELECT 'conversation_governance.v4' WHERE NOT EXISTS(SELECT 1 FROM schema_meta);
+CREATE TABLE IF NOT EXISTS adoptions(
+    adoption_id TEXT PRIMARY KEY,
+    route_scope TEXT NOT NULL,
+    owner_user_id TEXT NOT NULL,
+    endpoint_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    adoption_epoch INTEGER NOT NULL,
+    policy_epoch TEXT NOT NULL,
+    lookback_days INTEGER NOT NULL,
+    boundary_at TEXT NOT NULL,
+    history_since_at TEXT NOT NULL,
+    workspace_generation TEXT NOT NULL,
+    inventory_hash TEXT NOT NULL DEFAULT '',
+    coverage_json TEXT NOT NULL DEFAULT '[]',
+    last_reconciled_at TEXT NOT NULL DEFAULT '',
+    bootstrap_inventory_status TEXT NOT NULL DEFAULT 'pending',
+    bootstrap_closed_at TEXT NOT NULL DEFAULT '',
+    history_discovery_cursor TEXT NOT NULL DEFAULT '',
+    next_history_discovery_at_epoch INTEGER NOT NULL DEFAULT 0,
+    last_history_discovery_at TEXT NOT NULL DEFAULT '',
+    is_current INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    closed_at TEXT NOT NULL,
+    UNIQUE(route_scope, owner_user_id, workspace_id, adoption_epoch)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS adoptions_current
+ON adoptions(route_scope, owner_user_id, workspace_id) WHERE is_current=1;
+CREATE TABLE IF NOT EXISTS source_catalog(
+    source_ref_id TEXT PRIMARY KEY,
+    resolver_kind TEXT NOT NULL,
+    source_namespace_id TEXT NOT NULL,
+    source_generation INTEGER NOT NULL,
+    source_fingerprint TEXT NOT NULL,
+    last_high_watermark INTEGER NOT NULL,
+    access_status TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS consumer_bindings(
+    binding_id TEXT PRIMARY KEY,
+    adoption_id TEXT NOT NULL REFERENCES adoptions(adoption_id),
+    route_scope TEXT NOT NULL,
+    owner_user_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    adoption_epoch INTEGER NOT NULL,
+    source_ref_id TEXT NOT NULL REFERENCES source_catalog(source_ref_id),
+    source_generation INTEGER NOT NULL,
+    start_cursor INTEGER NOT NULL,
+    committed_cursor INTEGER NOT NULL,
+    stage_cursor INTEGER NOT NULL,
+    discovered_high_watermark INTEGER NOT NULL,
+    access_status TEXT NOT NULL,
+    coverage_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(adoption_id, source_ref_id, source_generation)
+);
+CREATE TABLE IF NOT EXISTS projection_tasks(
+    processing_unit_id TEXT PRIMARY KEY,
+    route_scope TEXT NOT NULL,
+    owner_user_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    binding_id TEXT NOT NULL REFERENCES consumer_bindings(binding_id),
+    source_ref_id TEXT NOT NULL,
+    source_generation INTEGER NOT NULL,
+    cursor_from INTEGER NOT NULL,
+    cursor_to INTEGER NOT NULL,
+    projection_digest TEXT NOT NULL,
+    content_digest TEXT NOT NULL,
+    projection_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    retry_at_epoch INTEGER NOT NULL,
+    attempts INTEGER NOT NULL,
+    lease_owner TEXT NOT NULL,
+    lease_token TEXT NOT NULL,
+    acquired_at_epoch INTEGER NOT NULL,
+    heartbeat_at_epoch INTEGER NOT NULL,
+    lease_expires_at_epoch INTEGER NOT NULL,
+    receipt_set_digest TEXT NOT NULL,
+    last_error TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT NOT NULL,
+    retention_expires_at_epoch INTEGER NOT NULL,
+    UNIQUE(binding_id, cursor_from, cursor_to, projection_digest)
+);
+CREATE INDEX IF NOT EXISTS projection_tasks_content
+ON projection_tasks(route_scope, owner_user_id, workspace_id, content_digest, status);
+CREATE TABLE IF NOT EXISTS effect_receipts(
+    processing_unit_id TEXT NOT NULL REFERENCES projection_tasks(processing_unit_id),
+    receipt_digest TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(processing_unit_id, receipt_digest)
+);
+CREATE TABLE IF NOT EXISTS event_markers(
+    marker_id TEXT PRIMARY KEY,
+    route_scope TEXT NOT NULL,
+    owner_user_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+"""
+
+
+LOCATOR_SCHEMA = """
+CREATE TABLE IF NOT EXISTS source_locators(
+    source_ref_id TEXT PRIMARY KEY,
+    resolver_kind TEXT NOT NULL,
+    locator TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""

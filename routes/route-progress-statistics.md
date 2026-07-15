@@ -769,7 +769,7 @@ ContextEvent
   -> Central Work Progress Steward：提交 Catalog revision、按 work_package_id 合并 Note，并按 feature_id 生成派生进度
 ```
 
-事件线程只登记引用、revision 和 durable wake signal。Source Resolver、LLM 抽取、验证和中央合并由通用后台 worker 执行，Route 不创建自己的定时器或 Hook 系统。
+事件线程只登记引用、revision 和 durable pending marker。Source Resolver、LLM 抽取、验证和中央合并由通用后台 worker 周期 claim，Route 不创建自己的定时器、跨进程 wake 协议或 Hook 系统。
 
 ---
 
@@ -816,7 +816,7 @@ ContextEvent
 | Work Catalog revision 改变 | 重算 Attention Set 和阶段映射，不把旧 Note 内容自动挂到新的 Work Package。 |
 | 长时间无实质变化且没有当前里程碑 / 活跃依赖 | 只把 attention `hot -> warm -> cold` 和 freshness 标记 stale；不改变 business lifecycle。 |
 | `completed / cancelled / superseded` 已由中央确认 | 退出 hot Set，停止来源治理，写最小 tombstone 并清理可重建本机状态。 |
-| cold / archived 对象被权威事实重新激活 | 从中央恢复 latest，建立 reactivation boundary，不回放全部旧聊天。 |
+| cold / archived 对象被权威事实重新激活 | 按当前 principal、ACL 和项目 grant 解析可读 named head，恢复 exact Note / Catalog revision，再建立 reactivation boundary；不回放全部旧聊天。 |
 
 ### 11.3 Ability / Effect
 
@@ -836,7 +836,7 @@ ContextEvent
 | `CommitWorkPackageNoteRevisionAbility` | 中央 `AppendWorkPackageNoteRevision / SetCurrentRevision`。 |
 | `RefreshFeatureProgressAbility` | 中央 `UpsertDerivedFeatureProgress`。 |
 | `RetireLocalWorkStateAbility` | `StopSourceGovernance / PruneRebuildableState / UpsertLocalTombstone`。 |
-| `ReactivateWorkStateAbility` | `RestoreCentralLatest / SetReactivationBoundary / RebuildHotAttention`。 |
+| `ReactivateWorkStateAbility` | `ResolveReadableHead / RecoverExactRevision / SetReactivationBoundary / RebuildHotAttention`。 |
 | `WriteWorkConflictAbility` | `AppendWorkConflict / MarkReviewState`。 |
 | `AdvanceWorkSourceAbility` | 成功后 `AdvanceCursor / AdvanceRevision`。 |
 | `WriteWorkProgressAuditAbility` | `AppendGovernanceAudit`。 |
@@ -1040,18 +1040,20 @@ coordinator / maintainer 贡献范围调整和项目决策引用。
 复用现有顶层目录，不新增独立中央顶层仓库：
 
 ```text
-resources/{resource_id}.json
-resources/generated/{resource_id}/latest.*
-resources/generated/{resource_id}/revisions/*
+resources/generated/{canonical_resource_id}/manifest.json
+resources/generated/{canonical_resource_id}/revisions/{revision}-{content_hash}.md
+resources/generated/{canonical_resource_id}/revisions/{revision}.json
+resources/generated/{canonical_resource_id}/revision-access/{revision}.json
+resources/generated/{canonical_resource_id}/heads.json
+timeline/resource_revisions/{canonical_resource_id}/{revision}.json
 projects/{project_id}/work/catalog.json
 projects/{project_id}/work/catalog-revisions/*
 projects/{project_id}/work/proposals/pending/*
 projects/{project_id}/work/clarifications/pending/*
-projects/{project_id}/work/features/{feature_id}/current.json
+projects/{project_id}/work/features/{feature_id}/current.json                      # 可重建 Feature 投影
 projects/{project_id}/work/features/{feature_id}/revisions/*
-projects/{project_id}/work/features/{feature_id}/packages/{work_package_id}/note/current.json
+projects/{project_id}/work/features/{feature_id}/packages/{work_package_id}/note/current.json  # 可重建 exact revision ref，不含 Note 正文
 projects/{project_id}/work/features/{feature_id}/packages/{work_package_id}/note/contributions/*
-projects/{project_id}/work/features/{feature_id}/packages/{work_package_id}/note/revisions/*
 indexes/search/by_project/*
 indexes/search/by_feature/*
 indexes/search/by_work_package/*
@@ -1062,11 +1064,10 @@ indexes/search/by_lifecycle/*
 indexes/search/by_role/*
 indexes/search/by_freshness/*
 indexes/search/by_question_type/*
-timeline/resource_revisions/*
 timeline/steward_actions/*
 ```
 
-正式 `Work Package Note` 是中央持久化的生成型资源，每个 revision 保存完整自然语言正文和结构化状态。Feature Progress 是可追溯的派生 revision，保留其输入 Work Package revision 集；compact search doc 可重建，不是唯一事实源。
+正式 `Work Package Note` 是中央持久化的生成型资源，每个 canonical revision 保存完整 Markdown 正文和 revision metadata；读取必须先解析 `requested_head` 或指定 `exact_revision`。Feature `current.json` 与 Note `current.json` 只保存可重建视图和 exact revision ref，不是生成正文事实源。Feature Progress 是可追溯的派生 revision，保留其输入 Work Package revision 集；compact search doc 同样可重建。
 
 ---
 
@@ -1251,7 +1252,7 @@ Work Package 进入 `completed / cancelled / superseded` 并由中央确认 revi
 ```text
 project_id / workstream_id / feature_id / work_package_id
 aliases / stable external refs
-final lifecycle / final catalog revision / final note revision pointer
+final lifecycle / exact catalog revision / canonical Note resource id + exact revision + content hash
 superseded_by_ref（如果存在）
 retired_at / archived_at
 ```
@@ -1271,7 +1272,7 @@ retired_at / archived_at
 中央 Catalog revision 把 lifecycle 改回 active。
 ```
 
-重新激活时先从中央恢复 latest Note / Catalog revision，再建立新的 `reactivation_boundary`，只消费边界之后的新增量；不重新扫描全部旧聊天。若命中 tombstone 的 `superseded_by_ref`，默认引导到新对象，不复活旧对象。
+重新激活时先认证 principal，并按项目 grant 与 revision publish record 解析可读 named head，恢复其 exact Note revision 和权威 exact Catalog revision；不得读到 owner draft 或其它 grant 的 revision。随后建立新的 `reactivation_boundary`，只消费边界之后的新增量，不重新扫描全部旧聊天。若命中 tombstone 的 `superseded_by_ref`，默认引导到新对象，不复活旧对象。
 
 ### 16.7 新鲜度与冲突
 
@@ -1321,11 +1322,13 @@ queue/routes/public-project-task-progress/central-submit.jsonl
 cache/public-project-task-progress/work-package-candidates.jsonl
 cache/public-project-task-progress/negative-cache.jsonl
 cache/public-project-task-progress/local-tombstones.jsonl
-resources/generated/work-package-contributions/*
+resources/generated/public_project_task_progress/{local_resource_id}/asset.json
+resources/generated/public_project_task_progress/{local_resource_id}/heads.json
+resources/generated/public_project_task_progress/{local_resource_id}/revisions/*
 logs/public-project-task-progress-audit.jsonl
 ```
 
-本机正式 Work Package contribution 使用 durable generated content 保存；cache 只保存可重建候选、negative cache 和最小 tombstone。退出 hot Attention Set 后停止主动治理；进入 completed / cancelled / superseded / archived 后按 retention 清理原始 inbox、临时候选和文档片段，但不能删除已经提交的正式 contribution revision、Catalog / Note 中央指针或审计。
+本机正式 Work Package contribution 未来若实现，必须复用公共 Local Generated Repository 的 `route_scope/local_resource_id` 最终目录，不得自建 `work-package-contributions` 特例或兼容 reader；cache 只保存可重建候选、negative cache 和最小 tombstone。退出 hot Attention Set 后停止主动治理；进入 completed / cancelled / superseded / archived 后按 retention 清理原始 inbox、临时候选和文档片段，但不能删除已经提交的正式 contribution revision、Catalog / Note 中央指针或审计。
 
 ---
 

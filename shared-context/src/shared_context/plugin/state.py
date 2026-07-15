@@ -6,16 +6,11 @@ from pathlib import Path
 from typing import Any
 
 from ..contracts.identity import validate_user_id
-from ..contracts.generated_storage import (
-    persist_bounded_generated_revision,
-    read_bounded_generated_revision,
-)
 from ..contracts.models import (
     AccessPolicy,
     ContentIndex,
     ContentStrategy,
     Device,
-    GeneratedContentRevision,
     Identity,
     LocalPolicies,
     ResourceManifest,
@@ -42,33 +37,45 @@ class LocalState:
                 self.store.write_json(self.paths.workspaces, {"workspaces": []})
             if not self.paths.resources.exists():
                 self.store.write_json(self.paths.resources, {"resources": []})
-            if not self.paths.owner_allowlist.exists():
-                self.store.write_json(self.paths.owner_allowlist, {"resource_ids": []})
 
     def get_identity(self) -> Identity | None:
         data = self.store.read_json(self.paths.identity, None)
         return identity_from_dict(data) if data else None
 
-    def register_identity(self, user_id: str, display_name: str = "", team_id: str = "default-team") -> Identity:
+    def register_identity(self, user_id: str, display_name: str = "", team_id: str = "") -> Identity:
         user_id = validate_user_id(user_id)
-        existing = self.get_identity()
-        device_id = existing.local_device_id if existing else stable_id("device", user_id + str(self.paths.root))
-        identity = Identity(
-            user_id=user_id,
-            display_name=display_name or (existing.display_name if existing else ""),
-            team_id=team_id or (existing.team_id if existing else "default-team"),
-            local_device_id=device_id,
-            created_at=existing.created_at if existing else now_iso(),
-            updated_at=now_iso(),
-        )
-        device = Device(
-            local_device_id=device_id,
-            owner_user_id=user_id,
-            endpoint_id=device_id,
-            created_at=identity.created_at,
-            updated_at=identity.updated_at,
-        )
         with self.store.lock():
+            raw_existing = self.store.read_json(self.paths.identity, None)
+            existing = identity_from_dict(raw_existing) if raw_existing else None
+            normalized_team_id = str(team_id or "").strip()
+            resolved_team_id = normalized_team_id or (
+                existing.team_id if existing else "default-team"
+            )
+            if existing is not None and user_id != existing.user_id:
+                raise ValueError("local_identity_owner_is_immutable")
+            if existing is not None and resolved_team_id != existing.team_id:
+                raise ValueError("local_identity_team_is_immutable")
+            device_id = (
+                existing.local_device_id
+                if existing
+                else stable_id("device", user_id + str(self.paths.root))
+            )
+            identity = Identity(
+                user_id=user_id,
+                display_name=display_name
+                or (existing.display_name if existing else ""),
+                team_id=resolved_team_id,
+                local_device_id=device_id,
+                created_at=existing.created_at if existing else now_iso(),
+                updated_at=now_iso(),
+            )
+            device = Device(
+                local_device_id=device_id,
+                owner_user_id=user_id,
+                endpoint_id=device_id,
+                created_at=identity.created_at,
+                updated_at=identity.updated_at,
+            )
             self.store.write_json(self.paths.identity, identity)
             self.store.write_json(self.paths.device, device)
         return identity
@@ -86,7 +93,12 @@ class LocalState:
     def get_policies(self) -> LocalPolicies:
         data = self.store.read_json(self.paths.policies, to_plain(LocalPolicies()))
         allowed = {field.name for field in fields(LocalPolicies)}
-        return LocalPolicies(**{key: value for key, value in data.items() if key in allowed})
+        unknown = sorted(set(data) - allowed)
+        if unknown:
+            raise ValueError(
+                f"LocalPolicies_unknown_fields:{','.join(unknown)}"
+            )
+        return LocalPolicies(**data)
 
     def save_policies(self, policies: LocalPolicies) -> None:
         with self.store.lock():
@@ -161,69 +173,295 @@ class LocalState:
         return workspace
 
     def upsert_workspace(self, workspace: WorkspaceRecord) -> None:
-        data = self.store.read_json(self.paths.workspaces, {"workspaces": []})
-        items = [item for item in data.get("workspaces", []) if item.get("workspace_id") != workspace.workspace_id]
-        items.append(to_plain(workspace))
         with self.store.lock():
+            data = self.store.read_json(self.paths.workspaces, {"workspaces": []})
+            items = [
+                item
+                for item in data.get("workspaces", [])
+                if item.get("workspace_id") != workspace.workspace_id
+            ]
+            items.append(to_plain(workspace))
             self.store.write_json(self.paths.workspaces, {"workspaces": items})
 
     def list_resources(self) -> list[ResourceManifest]:
         data = self.store.read_json(self.paths.resources, {"resources": []})
-        return [manifest_from_dict(item) for item in data.get("resources", [])]
+        resources = [manifest_from_dict(item) for item in data.get("resources", [])]
+        artifact_resources = [
+            resource
+            for resource in resources
+            if resource.source.metadata.get("identity_kind") == "local_artifact"
+            and resource.status != "deprecated"
+        ]
+        if not artifact_resources:
+            return resources
+        from .artifact_registry import LocalArtifactRegistry
+
+        registry = LocalArtifactRegistry(self.paths.root)
+        for resource in artifact_resources:
+            record = registry.get_record(resource.resource_id)
+            if record is None:
+                raise RuntimeError(f"artifact_projection_without_registry_record:{resource.resource_id}")
+            binding_id = str(resource.source.metadata.get("binding_id", ""))
+            resource.source.locator = registry.resolve_locator(resource.resource_id, binding_id)
+            resource.source.last_known_hash = str(record["source_version"]["full_content_digest"])
+            resource.source.metadata["artifact_record_revision"] = int(record["record_revision"])
+            resource.source.metadata["full_version_digest"] = str(record["source_version"]["full_content_digest"])
+            resource.source.metadata["lifecycle_status"] = str(record["lifecycle_status"])
+            resource.source.metadata["canonical_binding"] = dict(record["canonical_binding"])
+        return resources
+
+    def list_artifact_views(
+        self,
+        *,
+        route_scope: str = "",
+        scope_ref: str | None = None,
+    ) -> list[ResourceManifest]:
+        from .artifact_registry import LocalArtifactRegistry
+
+        registry = LocalArtifactRegistry(self.paths.root)
+        return [
+            self._materialize_artifact_view(registry, item)
+            for item in registry.list_route_views(
+                route_scope=route_scope,
+                scope_ref=scope_ref,
+            )
+        ]
+
+    def list_resources_for_access(
+        self,
+        identity: Identity,
+        workspace: WorkspaceRecord | None,
+    ) -> list[ResourceManifest]:
+        """Return generic resources plus individually authorized views.
+
+        Artifact bases are intentionally excluded: they carry identity only
+        and cannot be discovered/read/published without selecting a governed
+        view.  Exposed view ids are stable selectors, while the underlying
+        local Artifact id remains in source metadata.
+        """
+
+        from ..contracts.policy import can_discover
+
+        generic = [
+            item
+            for item in self.list_resources()
+            if item.source.metadata.get("identity_kind") != "local_artifact"
+        ]
+        views: list[ResourceManifest] = []
+        for resource in self.list_artifact_views():
+            if not can_discover(identity, resource, workspace):
+                continue
+            artifact_view_id = str(
+                resource.source.metadata.get("artifact_view_id", "")
+            )
+            if not artifact_view_id:
+                raise RuntimeError("artifact_view_id_missing")
+            resource.resource_id = artifact_view_id
+            views.append(resource)
+        return [*generic, *views]
+
+    def find_artifact_view(
+        self,
+        local_artifact_id: str,
+        route_scope: str,
+        scope_ref: str | None = None,
+    ) -> ResourceManifest | None:
+        from .artifact_registry import LocalArtifactRegistry
+
+        registry = LocalArtifactRegistry(self.paths.root)
+        view = registry.resolve_route_view(
+            local_artifact_id,
+            route_scope,
+            scope_ref,
+        )
+        return (
+            self._materialize_artifact_view(registry, view)
+            if view is not None
+            else None
+        )
+
+    def upsert_artifact_view(
+        self,
+        handle: Any,
+        *,
+        route_scope: str,
+        scope_ref: str,
+        resource: ResourceManifest,
+    ) -> dict[str, Any]:
+        from .artifact_registry import (
+            ArtifactRouteView,
+            LocalArtifactRegistry,
+        )
+
+        registry = LocalArtifactRegistry(self.paths.root)
+        stored = registry.upsert_route_view(
+            handle,
+            ArtifactRouteView(
+                route_scope=route_scope,
+                scope_ref=scope_ref,
+                projection=resource_projection(resource),
+            ),
+        )
+        self.rebuild_artifact_projection(handle.local_artifact_id, registry)
+        return stored
+
+    def remove_artifact_route_views(
+        self,
+        local_artifact_id: str,
+        route_scope: str,
+        scope_ref: str | None = None,
+    ) -> int:
+        from .artifact_registry import LocalArtifactRegistry
+
+        registry = LocalArtifactRegistry(self.paths.root)
+        removed = registry.remove_route_views(
+            local_artifact_id,
+            route_scope,
+            scope_ref,
+        )
+        self.rebuild_artifact_projection(local_artifact_id, registry)
+        return removed
+
+    def rebuild_artifact_projection(
+        self,
+        local_artifact_id: str,
+        registry: Any | None = None,
+    ) -> ResourceManifest:
+        from .artifact_registry import LocalArtifactRegistry
+
+        artifacts = registry or LocalArtifactRegistry(self.paths.root)
+        record = artifacts.get_record(local_artifact_id)
+        if record is None:
+            raise RuntimeError(
+                f"artifact_projection_without_registry_record:{local_artifact_id}"
+            )
+        resource = artifact_base_projection(record)
+        with self.store.lock():
+            data = self.store.read_json(
+                self.paths.resources,
+                {"resources": []},
+            )
+            items = [
+                item
+                for item in data.get("resources", [])
+                if str(item.get("resource_id", "")) != local_artifact_id
+            ]
+            items.append(resource_projection(resource))
+            self.store.write_json(self.paths.resources, {"resources": items})
+        return resource
+
+    @staticmethod
+    def _materialize_artifact_view(
+        registry: Any,
+        view: dict[str, Any],
+    ) -> ResourceManifest:
+        resource = manifest_from_dict(dict(view["projection"]))
+        local_artifact_id = str(view["local_artifact_id"])
+        record = registry.get_record(local_artifact_id)
+        if record is None:
+            raise RuntimeError(
+                f"artifact_view_without_registry_record:{local_artifact_id}"
+            )
+        binding_id = str(resource.source.metadata.get("binding_id", ""))
+        resource.source.locator = registry.resolve_locator(
+            local_artifact_id,
+            binding_id,
+        )
+        resource.source.last_known_hash = str(
+            record["source_version"]["full_content_digest"]
+        )
+        resource.source.metadata.update(
+            {
+                "artifact_view_id": str(view["artifact_view_id"]),
+                "route_scope": str(view["route_scope"]),
+                "governed_view_scope_ref": str(view["scope_ref"]),
+                "artifact_view_revision": int(view["view_revision"]),
+                "artifact_record_revision": int(record["record_revision"]),
+                "full_version_digest": str(
+                    record["source_version"]["full_content_digest"]
+                ),
+                "lifecycle_status": str(record["lifecycle_status"]),
+            }
+        )
+        return resource
 
     def find_resource(self, resource_id: str) -> ResourceManifest | None:
+        if str(resource_id).startswith("aview_"):
+            from .artifact_registry import LocalArtifactRegistry
+
+            registry = LocalArtifactRegistry(self.paths.root)
+            view = registry.get_route_view(resource_id)
+            if view is None:
+                return None
+            resource = self._materialize_artifact_view(registry, view)
+            resource.source.metadata["local_artifact_id"] = str(
+                view["local_artifact_id"]
+            )
+            resource.resource_id = str(view["artifact_view_id"])
+            return resource
         for resource in self.list_resources():
             if resource.resource_id == resource_id:
                 return resource
         return None
 
     def upsert_resource(self, resource: ResourceManifest) -> None:
+        if resource.source.metadata.get("identity_kind") == "local_artifact":
+            raise RuntimeError("artifact_route_view_api_required")
         with self.store.lock():
             data = self.store.read_json(self.paths.resources, {"resources": []})
-            items = [item for item in data.get("resources", []) if item.get("resource_id") != resource.resource_id and item.get("id") != resource.resource_id]
-            items.append(to_plain(resource))
+            items = [item for item in data.get("resources", []) if item.get("resource_id") != resource.resource_id]
+            items.append(resource_projection(resource))
             self.store.write_json(self.paths.resources, {"resources": items})
 
     def upsert_resources(self, resources: list[ResourceManifest]) -> None:
+        if any(
+            item.source.metadata.get("identity_kind") == "local_artifact"
+            for item in resources
+        ):
+            raise RuntimeError("artifact_route_view_api_required")
         with self.store.lock():
             data = self.store.read_json(self.paths.resources, {"resources": []})
             existing = {resource.resource_id: resource for resource in [manifest_from_dict(item) for item in data.get("resources", [])]}
             for resource in resources:
                 existing[resource.resource_id] = resource
-            self.store.write_json(self.paths.resources, {"resources": [to_plain(item) for item in existing.values()]})
+            self.store.write_json(self.paths.resources, {"resources": [resource_projection(item) for item in existing.values()]})
 
-    def allow_owner_read_through(self, resource_id: str) -> None:
-        data = self.store.read_json(self.paths.owner_allowlist, {"resource_ids": []})
-        ids = set(data.get("resource_ids", []))
-        ids.add(resource_id)
+    def deprecate_resource_projection(self, resource_id: str, reason: str) -> bool:
+        if str(resource_id).startswith("lart_"):
+            resource = self.rebuild_artifact_projection(resource_id)
+            return resource.status == "deprecated"
         with self.store.lock():
-            self.store.write_json(self.paths.owner_allowlist, {"resource_ids": sorted(ids)})
-
-    def owner_allowlist(self) -> set[str]:
-        data = self.store.read_json(self.paths.owner_allowlist, {"resource_ids": []})
-        return set(data.get("resource_ids", []))
-
-    def persist_generated_revision(self, revision: GeneratedContentRevision) -> dict[str, Any]:
-        root = self.generated_resource_dir(revision.resource_id)
-        with self.store.lock():
-            return persist_bounded_generated_revision(self.store, root, revision)
-
-    def restore_generated_snapshot(self, revision: GeneratedContentRevision) -> dict[str, Any]:
-        root = self.generated_resource_dir(revision.resource_id)
-        with self.store.lock():
-            return persist_bounded_generated_revision(self.store, root, revision, replace_latest=True)
-
-    def read_generated_revision(self, resource_id: str, revision: int = 0) -> GeneratedContentRevision | None:
-        root = self.generated_resource_dir(resource_id)
-        return read_bounded_generated_revision(self.store, root, revision)
-
-    def generated_resource_dir(self, resource_id: str) -> Path:
-        return self.paths.local_design_resources / safe_name(resource_id, "resource")
-
+            data = self.store.read_json(self.paths.resources, {"resources": []})
+            changed = False
+            items: list[dict[str, Any]] = []
+            for raw in data.get("resources", []):
+                item = dict(raw)
+                if str(item.get("resource_id", "")) == resource_id:
+                    item["status"] = "deprecated"
+                    access = dict(item.get("access", {}))
+                    access["publish_state"] = "deprecated"
+                    item["access"] = access
+                    source = dict(item.get("source", {}))
+                    source.pop("locator", None)
+                    metadata = dict(source.get("metadata", {}))
+                    metadata.update(
+                        {
+                            "binding_status": "missing",
+                            "tombstone": True,
+                            "deprecation_reason": reason,
+                        }
+                    )
+                    source["metadata"] = metadata
+                    item["source"] = source
+                    item["updated_at"] = now_iso()
+                    changed = True
+                items.append(item)
+            if changed:
+                self.store.write_json(self.paths.resources, {"resources": items})
+            return changed
 
 def manifest_from_dict(data: dict[str, Any]) -> ResourceManifest:
     copied = dict(data)
-    copied.pop("id", None)
     copied["source"] = ResourceSource(**copied.get("source", {}))
     copied["content_strategy"] = ContentStrategy(**copied.get("content_strategy", {}))
     copied["access"] = AccessPolicy(**copied.get("access", {}))
@@ -232,19 +470,139 @@ def manifest_from_dict(data: dict[str, Any]) -> ResourceManifest:
     return ResourceManifest(**copied)
 
 
+def resource_projection(resource: ResourceManifest) -> dict[str, Any]:
+    projected = to_plain(resource)
+    source = dict(projected.get("source", {}))
+    metadata = dict(source.get("metadata", {}))
+    if metadata.get("identity_kind") == "local_artifact":
+        source.pop("locator", None)
+        projected["source"] = source
+    return projected
+
+
+def artifact_base_projection(record: dict[str, Any]) -> ResourceManifest:
+    """Build the deliberately non-semantic, owner-private Artifact base."""
+
+    local_artifact_id = str(record["local_artifact_id"])
+    bindings = [dict(item) for item in record.get("bindings", [])]
+    binding = next(
+        (
+            item
+            for item in bindings
+            if str(item.get("binding_status", "")) == "active"
+        ),
+        bindings[0] if bindings else {},
+    )
+    source_version = dict(record.get("source_version", {}))
+    route_views = [
+        {
+            "artifact_view_id": str(value.get("artifact_view_id", "")),
+            "route_scope": str(value.get("route_scope", "")),
+            "scope_ref": str(value.get("scope_ref", "")),
+            "view_revision": int(value.get("view_revision", 0) or 0),
+            "lifecycle_status": str(
+                value.get("lifecycle_status", "")
+            ),
+        }
+        for value in dict(record.get("route_views", {})).values()
+    ]
+    route_views.sort(
+        key=lambda item: (
+            item["route_scope"],
+            item["scope_ref"],
+            item["artifact_view_id"],
+        )
+    )
+    owner_user_id = str(record["principal_user_id"])
+    active = str(record.get("lifecycle_status", "")) == "active"
+    display = str(binding.get("binding_display", ""))
+    return ResourceManifest(
+        resource_id=local_artifact_id,
+        resource_type="artifact",
+        title=(Path(display).stem[:120] if display else local_artifact_id),
+        description=(
+            "Artifact identity. Resolve an exact route/scope view before "
+            "discovery, reading, or publication."
+        ),
+        owner_user_id=owner_user_id,
+        space="personal",
+        workspace_id="",
+        visibility="private",
+        source=ResourceSource(
+            source_type="local_artifact",
+            locator="",
+            path_display=display,
+            relative_path=display,
+            owner_endpoint_id=str(record["principal_endpoint_id"]),
+            last_known_hash=str(
+                source_version.get("full_content_digest", "")
+            ),
+            metadata={
+                "identity_kind": "local_artifact",
+                "local_artifact_id": local_artifact_id,
+                "binding_id": str(binding.get("binding_id", "")),
+                "binding_status": str(
+                    binding.get("binding_status", "")
+                ),
+                "artifact_record_revision": int(
+                    record.get("record_revision", 0) or 0
+                ),
+                "full_version_digest": str(
+                    source_version.get("full_content_digest", "")
+                ),
+                "lifecycle_status": str(
+                    record.get("lifecycle_status", "")
+                ),
+                "route_view_refs": route_views,
+                "canonical_binding": dict(
+                    record.get("canonical_binding", {})
+                ),
+                "requires_explicit_artifact_view": True,
+            },
+        ),
+        content_strategy=ContentStrategy(
+            mode="reference_only",
+            max_bytes=0,
+            allowed_load_modes=["summary"],
+        ),
+        access=AccessPolicy(
+            discover=[f"user:{owner_user_id}"],
+            read=[f"user:{owner_user_id}"],
+            publish_state="private" if active else "deprecated",
+            permission_hint="exact_artifact_route_view_required",
+        ),
+        content_index=ContentIndex(),
+        quality=ResourceQuality(confidence=1.0, review_state="auto"),
+        status="private" if active else "deprecated",
+        created_at=str(record.get("created_at", now_iso())),
+        updated_at=str(record.get("updated_at", now_iso())),
+    )
+
+
 def identity_from_dict(data: dict[str, Any]) -> Identity:
     allowed = {field.name for field in fields(Identity)}
-    return Identity(**{key: value for key, value in data.items() if key in allowed})
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise ValueError(f"Identity_unknown_fields:{','.join(unknown)}")
+    return Identity(**data)
 
 
 def device_from_dict(data: dict[str, Any]) -> Device:
     allowed = {field.name for field in fields(Device)}
-    return Device(**{key: value for key, value in data.items() if key in allowed})
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise ValueError(f"Device_unknown_fields:{','.join(unknown)}")
+    return Device(**data)
 
 
 def workspace_from_dict(data: dict[str, Any]) -> WorkspaceRecord:
     allowed = {field.name for field in fields(WorkspaceRecord)}
-    return WorkspaceRecord(**{key: value for key, value in data.items() if key in allowed})
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise ValueError(
+            f"WorkspaceRecord_unknown_fields:{','.join(unknown)}"
+        )
+    return WorkspaceRecord(**data)
 
 
 def workspace_matches(path: Path, workspace: WorkspaceRecord, exact: bool) -> bool:

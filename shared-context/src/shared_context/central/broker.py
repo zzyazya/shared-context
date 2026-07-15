@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import os
 from pathlib import Path
+import time
 from typing import Any
 
 from ..contracts.audit import AuditLog
@@ -9,7 +13,6 @@ from ..contracts.http_client import post_json
 from ..contracts.identity import validate_user_id
 from ..contracts.models import (
     ContextEvent,
-    GeneratedContentRevision,
     Identity,
     LocalPolicies,
     MaintenanceJob,
@@ -18,12 +21,38 @@ from ..contracts.models import (
     ResourceManifest,
 )
 from ..contracts.paths import ContextPaths
-from ..contracts.policy import PolicyError, PolicyGate, can_discover
+from ..contracts.policy import PolicyError, PolicyGate, can_discover, can_read
+from ..contracts.resource_planes import (
+    ARTIFACT_REGISTRY_REQUIRED_REASON,
+    GENERATED_ASSET_EXACT_READ_REQUIRED_REASON,
+    GENERATED_ASSET_OWNER_CONTROL_REQUIRED_REASON,
+    GENERATED_ASSET_PROPOSAL_REQUIRED_REASON,
+    is_artifact_registry_projection,
+    is_forbidden_generic_file_projection,
+    is_generated_asset_projection,
+    is_generated_asset_resource_id,
+)
 from ..contracts.risk import blocks_full_read_for_risks, blocks_snapshot_for_risks, central_risk_flags, risk_reason
-from ..contracts.serde import read_result_from_dict
 from ..contracts.storage import JsonStore
 from ..contracts.utils import make_id, now_iso, to_plain
 from .registry import CentralRegistry, split_ids, string_list
+
+
+OWNER_READ_CAPABILITY_SCHEMA = "owner_read_capability.v3"
+OWNER_READ_CAPABILITY_TTL_SECONDS = 30
+OWNER_READ_OPERATIONS = {"summary", "search", "line_range", "full_text"}
+ARTIFACT_CANONICAL_RESOURCE_PREFIXES = ("cart_", "cview_")
+
+
+def is_artifact_registry_resource_id(resource_id: str) -> bool:
+    return str(resource_id).strip().casefold().startswith(
+        ARTIFACT_CANONICAL_RESOURCE_PREFIXES
+    )
+
+
+def is_artifact_registry_resource(resource: ResourceManifest) -> bool:
+    return is_artifact_registry_projection(resource)
+
 
 class TeamBroker:
     def __init__(self, team_home: Path | None = None):
@@ -41,7 +70,6 @@ class TeamBroker:
         self,
         endpoint_id: str,
         owner_user_id: str,
-        ctx_home: Path,
         status: str = "online",
         url: str = "",
         token: str = "",
@@ -51,7 +79,6 @@ class TeamBroker:
         endpoints[endpoint_id] = {
             "endpoint_id": endpoint_id,
             "owner_user_id": owner_user_id,
-            "ctx_home": str(ctx_home.resolve()),
             "url": url.rstrip("/"),
             "token": token,
             "status": status,
@@ -68,6 +95,45 @@ class TeamBroker:
         self.store.write_json(self.paths.owner_endpoints, {"endpoints": endpoints})
 
     def publish_resource(self, resource: ResourceManifest, actor: Identity) -> dict[str, Any]:
+        if is_artifact_registry_resource(resource):
+            self._audit(
+                "publish",
+                actor.user_id,
+                resource.resource_id,
+                "deny",
+                ARTIFACT_REGISTRY_REQUIRED_REASON,
+            )
+            return {
+                "status": "rejected",
+                "resource_id": resource.resource_id,
+                "reason": ARTIFACT_REGISTRY_REQUIRED_REASON,
+            }
+        if is_forbidden_generic_file_projection(resource):
+            self._audit(
+                "publish",
+                actor.user_id,
+                resource.resource_id,
+                "deny",
+                ARTIFACT_REGISTRY_REQUIRED_REASON,
+            )
+            return {
+                "status": "rejected",
+                "resource_id": resource.resource_id,
+                "reason": ARTIFACT_REGISTRY_REQUIRED_REASON,
+            }
+        if is_generated_asset_projection(resource):
+            self._audit(
+                "publish",
+                actor.user_id,
+                resource.resource_id,
+                "deny",
+                GENERATED_ASSET_PROPOSAL_REQUIRED_REASON,
+            )
+            return {
+                "status": "rejected",
+                "resource_id": resource.resource_id,
+                "reason": GENERATED_ASSET_PROPOSAL_REQUIRED_REASON,
+            }
         gate = PolicyGate(LocalPolicies())
         gate.require(
             ContextEvent(
@@ -85,7 +151,17 @@ class TeamBroker:
             resource.created_at = resources[resource.resource_id].created_at
         resource.updated_at = now_iso()
         result = self.registry.upsert_resource(resource, actor)
-        canonical_resource_id = str(result.get("canonical_resource_id") or result.get("resource_id") or resource.resource_id)
+        canonical_resource_id = result.get("canonical_resource_id")
+        returned_resource_id = result.get("resource_id")
+        saved_resource = result.get("resource")
+        if (
+            not isinstance(canonical_resource_id, str)
+            or not canonical_resource_id
+            or returned_resource_id != canonical_resource_id
+            or not isinstance(saved_resource, ResourceManifest)
+            or saved_resource.resource_id != canonical_resource_id
+        ):
+            raise RuntimeError("central_registry_canonical_receipt_invalid")
         publish_action = str(result.get("publish_action") or "upsert")
         self._audit(
             "publish",
@@ -106,207 +182,33 @@ class TeamBroker:
             "resource_path": str(self.paths.team_resources),
         }
 
-    def publish_generated_resource(
-        self,
-        resource: ResourceManifest,
-        revision: GeneratedContentRevision,
-        actor: Identity,
-    ) -> dict[str, Any]:
-        """Submit a local Design Change Proposal without widening its ACL."""
-        try:
-            PolicyGate(LocalPolicies()).require(
-                ContextEvent(
-                    actor.user_id,
-                    "persist_generated_content",
-                    "team_broker",
-                    resource_id=resource.resource_id,
-                ),
-                identity=actor,
-                resource=resource,
-            )
-            if resource.source.metadata.get("submission_mode") != "design_change_proposal":
-                raise ValueError("design_change_proposal_mode_required")
-            result = self.registry.submit_design_change_proposal(resource, revision, actor)
-        except (PolicyError, PermissionError) as exc:
-            self._audit(
-                "persist_generated_content",
-                actor.user_id,
-                resource.resource_id,
-                "deny",
-                str(exc),
-                {"revision": revision.revision},
-            )
-            return {"status": "forbidden", "resource_id": resource.resource_id, "reason": str(exc)}
-        except ValueError as exc:
-            reason = str(exc)
-            self._audit(
-                "persist_generated_content",
-                actor.user_id,
-                resource.resource_id,
-                "deny",
-                reason,
-                {"revision": revision.revision},
-            )
-            return {"status": "conflict", "resource_id": resource.resource_id, "reason": reason}
-        self._audit(
-            "persist_generated_content",
-            actor.user_id,
-            resource.resource_id,
-            "allow",
-            str(result.get("publish_action", "proposal_queued")),
-            {"revision": revision.revision, "content_hash": revision.content_hash},
-        )
-        return to_plain(result)
-
-    def read_generated_content(
-        self,
-        resource_id: str,
-        requester: Identity,
-        load_mode: str = "full_text",
-        revision: int = 0,
-        workspace=None,
-    ) -> ReadResult:
-        resource, denied_result = self._authorize_generated_read(
-            resource_id, requester, workspace, operation=load_mode
-        )
-        if denied_result is not None:
-            return ReadResult(
-                denied_result.get("status", "needs_permission"),  # type: ignore[arg-type]
-                resource_id,
-                reason=str(denied_result.get("reason", "needs_permission")),
-                loaded_mode=load_mode,
-            )
-        assert resource is not None
-        if load_mode == "summary":
-            result = ReadResult(
-                "readable_now",
-                resource_id,
-                content=resource.content_index.summary,
-                content_hash=resource.source.last_known_hash,
-                loaded_mode="summary",
-                source_boundary="central_generated_content",
-            )
-        elif load_mode != "full_text":
-            result = ReadResult("forbidden", resource_id, reason="unsupported_load_mode", loaded_mode=load_mode)
-        else:
-            saved = self.registry.read_generated_revision(resource_id, revision=revision)
-            if saved is None:
-                result = ReadResult("missing", resource_id, reason="generated_revision_not_found", loaded_mode=load_mode)
-            else:
-                result = ReadResult(
-                    "readable_now",
-                    resource_id,
-                    content=saved.content,
-                    content_hash=saved.content_hash,
-                    loaded_mode="full_text",
-                    source_boundary="central_generated_content",
-                )
-        self._audit(
-            "read_generated_content",
-            requester.user_id,
-            resource_id,
-            "allow" if result.status == "readable_now" else "deny",
-            result.reason or result.status,
-            {"revision": revision, "load_mode": load_mode},
-        )
-        return result
-
-    def read_generated_content_slice(
-        self,
-        resource_id: str,
-        requester: Identity,
-        operation: str = "summary",
-        query: str = "",
-        start_line: int = 1,
-        line_count: int = 80,
-        max_results: int = 20,
-        revision: int = 0,
-        workspace=None,
-    ) -> dict[str, Any]:
-        operation = (operation or "summary").strip().lower()
-        if operation not in {"summary", "search", "line_range", "full_text"}:
-            return {"status": "forbidden", "resource_id": resource_id, "operation": operation, "reason": "unsupported_operation"}
-        resource, denied_result = self._authorize_generated_read(resource_id, requester, workspace, operation=operation)
-        if denied_result is not None:
-            return denied_result
-        assert resource is not None
-        if operation == "summary":
-            result = {
-                "status": "readable_now",
-                "resource_id": resource_id,
-                "operation": operation,
-                "loaded_mode": "summary",
-                "content": resource.content_index.summary,
-                "content_hash": resource.source.last_known_hash,
-                "revision": int(resource.source.metadata.get("revision", 0) or 0),
-                "source_boundary": "central_generated_content",
-                "does_not_expose_path": True,
-            }
-        else:
-            saved = self.registry.read_generated_revision(resource_id, revision=revision)
-            if saved is None:
-                result = {"status": "missing", "resource_id": resource_id, "operation": operation, "reason": "generated_revision_not_found"}
-            else:
-                result = generated_content_slice(saved, operation, query, start_line, line_count, max_results)
-        self._audit(
-            "read_generated_content_slice",
-            requester.user_id,
-            resource_id,
-            "allow" if result.get("status") == "readable_now" else "deny",
-            str(result.get("reason") or result.get("status") or ""),
-            {"operation": operation, "revision": revision},
-        )
-        return result
-
-    def list_generated_revisions(self, resource_id: str, requester: Identity, workspace=None) -> dict[str, Any]:
-        resource, denied_result = self._authorize_generated_read(resource_id, requester, workspace, operation="revisions")
-        if denied_result is not None:
-            return denied_result
-        assert resource is not None
-        revisions = self.registry.list_generated_revisions(resource_id)
-        return {
-            "status": "ok",
-            "resource_id": resource_id,
-            "latest_revision": int(resource.source.metadata.get("revision", 0) or 0),
-            "revisions": revisions,
-            "snapshot_retention": "latest_and_previous",
-            "full_historical_bodies_stored": False,
-        }
-
-    def _authorize_generated_read(
-        self,
-        resource_id: str,
-        requester: Identity,
-        workspace,
-        operation: str,
-    ) -> tuple[ResourceManifest | None, dict[str, Any] | None]:
-        resource = self.find_resource(resource_id)
-        if resource is None:
-            return None, {"status": "missing", "resource_id": resource_id, "operation": operation, "reason": "resource_not_found"}
-        if resource.resource_type != "design_evolution" or resource.source.source_type != "generated_route_asset":
-            return None, {"status": "forbidden", "resource_id": resource_id, "operation": operation, "reason": "not_generated_route_asset"}
-        if resource.source.metadata.get("binding_status") != "bound":
-            return None, {"status": "forbidden", "resource_id": resource_id, "operation": operation, "reason": "design_object_not_bound"}
-        try:
-            PolicyGate(LocalPolicies()).require(
-                ContextEvent(requester.user_id, "read_pack", "team_broker", resource_id=resource_id),
-                identity=requester,
-                resource=resource,
-                workspace=workspace,
-            )
-        except PolicyError as exc:
-            self._audit("read_generated_content", requester.user_id, resource_id, "deny", str(exc), {"operation": operation})
-            return None, {"status": "needs_permission", "resource_id": resource_id, "operation": operation, "reason": str(exc)}
-        risks = central_risk_flags(resource)
-        if operation not in {"summary", "revisions"} and blocks_full_read_for_risks(risks):
-            reason = risk_reason("central_risk_requires_owner_confirmation", risks)
-            return None, {"status": "needs_permission", "resource_id": resource_id, "operation": operation, "reason": reason}
-        allowed_modes = set(resource.content_strategy.allowed_load_modes)
-        if operation != "revisions" and operation not in allowed_modes:
-            return None, {"status": "forbidden", "resource_id": resource_id, "operation": operation, "reason": "operation_not_allowed"}
-        return resource, None
-
     def revoke_resource(self, resource_id: str, actor: Identity) -> dict[str, Any]:
+        if is_artifact_registry_resource_id(resource_id):
+            self._audit(
+                "revoke",
+                actor.user_id,
+                resource_id,
+                "deny",
+                ARTIFACT_REGISTRY_REQUIRED_REASON,
+            )
+            return {
+                "status": "forbidden",
+                "resource_id": resource_id,
+                "reason": ARTIFACT_REGISTRY_REQUIRED_REASON,
+            }
+        if is_generated_asset_resource_id(resource_id):
+            self._audit(
+                "revoke",
+                actor.user_id,
+                resource_id,
+                "deny",
+                GENERATED_ASSET_OWNER_CONTROL_REQUIRED_REASON,
+            )
+            return {
+                "status": "forbidden",
+                "resource_id": resource_id,
+                "reason": GENERATED_ASSET_OWNER_CONTROL_REQUIRED_REASON,
+            }
         resources = self.list_resources()
         found = None
         for resource in resources:
@@ -315,6 +217,45 @@ class TeamBroker:
                 break
         if found is None:
             return {"status": "not_found", "resource_id": resource_id}
+        if is_artifact_registry_resource(found):
+            self._audit(
+                "revoke",
+                actor.user_id,
+                resource_id,
+                "deny",
+                ARTIFACT_REGISTRY_REQUIRED_REASON,
+            )
+            return {
+                "status": "forbidden",
+                "resource_id": resource_id,
+                "reason": ARTIFACT_REGISTRY_REQUIRED_REASON,
+            }
+        if is_generated_asset_projection(found):
+            self._audit(
+                "revoke",
+                actor.user_id,
+                resource_id,
+                "deny",
+                GENERATED_ASSET_OWNER_CONTROL_REQUIRED_REASON,
+            )
+            return {
+                "status": "forbidden",
+                "resource_id": resource_id,
+                "reason": GENERATED_ASSET_OWNER_CONTROL_REQUIRED_REASON,
+            }
+        if is_forbidden_generic_file_projection(found):
+            self._audit(
+                "revoke",
+                actor.user_id,
+                resource_id,
+                "deny",
+                ARTIFACT_REGISTRY_REQUIRED_REASON,
+            )
+            return {
+                "status": "forbidden",
+                "resource_id": resource_id,
+                "reason": ARTIFACT_REGISTRY_REQUIRED_REASON,
+            }
         if found.owner_user_id != actor.user_id:
             self._audit("revoke", actor.user_id, resource_id, "deny", "owner_required")
             return {"status": "forbidden", "resource_id": resource_id, "reason": "owner_required"}
@@ -329,9 +270,33 @@ class TeamBroker:
         return self.registry.find_resource(resource_id)
 
     def get_visible_resource(self, resource_id: str, identity: Identity, workspace=None) -> dict[str, Any]:
+        if is_artifact_registry_resource_id(resource_id):
+            return {
+                "status": "forbidden",
+                "resource_id": resource_id,
+                "reason": ARTIFACT_REGISTRY_REQUIRED_REASON,
+            }
+        if is_generated_asset_resource_id(resource_id):
+            return {
+                "status": "forbidden",
+                "resource_id": resource_id,
+                "reason": GENERATED_ASSET_EXACT_READ_REQUIRED_REASON,
+            }
         resource = self.registry.find_resource(resource_id)
         if resource is None or resource.status == "revoked":
             return {"status": "not_found", "resource_id": resource_id}
+        if is_artifact_registry_resource(resource):
+            return {
+                "status": "forbidden",
+                "resource_id": resource_id,
+                "reason": ARTIFACT_REGISTRY_REQUIRED_REASON,
+            }
+        if is_generated_asset_projection(resource):
+            return {
+                "status": "forbidden",
+                "resource_id": resource_id,
+                "reason": GENERATED_ASSET_EXACT_READ_REQUIRED_REASON,
+            }
         if not can_discover(identity, resource, workspace):
             return {"status": "not_found", "resource_id": resource_id}
         return {"status": "ok", "resource": to_plain(resource)}
@@ -346,6 +311,23 @@ class TeamBroker:
         rerank: str = "auto",
     ) -> dict[str, Any]:
         result = self.registry.search_resources(identity, workspace, query=query, scope=scope, limit=limit, rerank=rerank)
+        visible_generic: list[dict[str, Any]] = []
+        removed_generated = 0
+        for item in result.get("resources", []):
+            resource_id = str(item.get("resource_id", ""))
+            stored = self.registry.find_resource(resource_id)
+            if is_generated_asset_resource_id(resource_id) or (
+                stored is not None and is_generated_asset_projection(stored)
+            ):
+                removed_generated += 1
+                continue
+            visible_generic.append(item)
+        result["resources"] = visible_generic
+        result["candidate_pool_size"] = max(
+            0,
+            int(result.get("candidate_pool_size", 0) or 0)
+            - removed_generated,
+        )
         self._audit(
             "search_resources",
             identity.user_id,
@@ -483,6 +465,53 @@ class TeamBroker:
         )
         return {"status": "ok", "project": to_plain(project)}
 
+    def set_project_members(
+        self,
+        project_id: str,
+        member_user_ids: list[str],
+        actor: Identity,
+    ) -> dict[str, Any]:
+        if not project_id:
+            return {"status": "forbidden", "reason": "project_id_required"}
+        try:
+            normalized_ids = sorted({validate_user_id(item) for item in member_user_ids})
+        except ValueError as exc:
+            return {"status": "forbidden", "project_id": project_id, "reason": str(exc)}
+        project = self.registry.find_project(project_id)
+        if project is None:
+            return {"status": "not_found", "project_id": project_id, "reason": "project_not_found"}
+        try:
+            PolicyGate(LocalPolicies()).require(
+                ContextEvent(
+                    actor.user_id,
+                    "manage_project_members",
+                    "team_broker",
+                    payload={"team_admin_user_ids": self.team_admin_user_ids()},
+                ),
+                identity=actor,
+                project=project,
+            )
+        except PolicyError as exc:
+            self._audit(
+                "set_project_members",
+                actor.user_id,
+                project_id,
+                "deny",
+                str(exc),
+                {"member_user_ids": normalized_ids},
+            )
+            return {"status": "forbidden", "project_id": project_id, "reason": str(exc)}
+        saved = self.registry.set_project_members(project_id, normalized_ids)
+        self._audit(
+            "set_project_members",
+            actor.user_id,
+            project_id,
+            "allow",
+            "project_members_set",
+            {"member_user_ids": normalized_ids},
+        )
+        return {"status": "ok", "project": to_plain(saved)}
+
     def team_admin_user_ids(self) -> list[str]:
         raw_ids: list[str] = []
         raw_ids.extend(split_ids(os.environ.get("SHARED_CONTEXT_TEAM_ADMINS", "")))
@@ -544,6 +573,161 @@ class TeamBroker:
         self._audit("run_maintenance_jobs", actor, "maintenance", "allow", "maintenance_jobs_processed", {"limit": limit, "processed": len(result.get("processed", []))})
         return result
 
+    def read_authorized_artifact_binding(
+        self,
+        binding: dict[str, Any],
+        requester: Identity,
+        *,
+        operation: str,
+        query: str = "",
+        start_line: int = 1,
+        line_count: int = 80,
+        max_results: int = 20,
+        nonce: str = "",
+    ) -> dict[str, Any]:
+        if not binding.get("allowed"):
+            return {
+                "status": "needs_permission",
+                "resource_id": str(binding.get("canonical_resource_id", "")),
+                "reason": str(binding.get("reason", "artifact_read_denied")),
+            }
+        if operation not in OWNER_READ_OPERATIONS:
+            return {"status": "forbidden", "reason": "unsupported_operation"}
+        endpoint_id = str(binding.get("owner_endpoint_id", ""))
+        endpoint = self._endpoint(endpoint_id)
+        canonical_id = str(binding.get("canonical_resource_id", ""))
+        if endpoint is None or endpoint.get("status") != "online" or not endpoint.get("url"):
+            return {
+                "status": "owner_offline",
+                "resource_id": canonical_id,
+                "operation": operation,
+                "reason": "owner_endpoint_unavailable",
+            }
+        if str(endpoint.get("owner_user_id", "")) != str(binding.get("owner_user_id", "")):
+            return {
+                "status": "forbidden",
+                "resource_id": canonical_id,
+                "reason": "owner_endpoint_binding_mismatch",
+            }
+        if not str(endpoint.get("token", "")):
+            return {
+                "status": "forbidden",
+                "resource_id": canonical_id,
+                "reason": "owner_endpoint_token_missing",
+            }
+        request = (
+            {"load_mode": operation}
+            if operation in {"summary", "full_text"} and not query
+            else {
+                "operation": operation,
+                "query": query,
+                "start_line": int(start_line),
+                "line_count": int(line_count),
+                "max_results": int(max_results),
+            }
+        )
+        issued_at = int(time.time())
+        capability = {
+            "schema_version": OWNER_READ_CAPABILITY_SCHEMA,
+            "issuer": "team_broker",
+            "issuer_endpoint_id": endpoint_id,
+            "audience_endpoint_id": endpoint_id,
+            "canonical_resource_id": canonical_id,
+            "canonical_view_id": str(binding.get("canonical_view_id", "")),
+            "canonical_view_revision": int(
+                binding.get("canonical_view_revision", 0) or 0
+            ),
+            "artifact_view_id": str(binding.get("artifact_view_id", "")),
+            "artifact_view_revision": int(
+                binding.get("artifact_view_revision", 0) or 0
+            ),
+            "route_scope": str(binding.get("route_scope", "")),
+            "local_artifact_id": str(binding.get("local_artifact_id", "")),
+            "artifact_record_revision": int(binding.get("local_record_revision", 0) or 0),
+            "binding_id": str(binding.get("local_binding_id", "")),
+            "full_content_digest": str(binding.get("full_content_digest", "")),
+            "requester_user_id": requester.user_id,
+            "requester_endpoint_id": requester.local_device_id,
+            "requester_team_id": requester.team_id,
+            "operation": operation,
+            "governed_scope_ref": str(binding.get("governed_scope_ref", "")),
+            "grant_scope_ref": str(binding.get("grant_scope_ref", "")),
+            "acl_version": int(binding.get("acl_version", 0) or 0),
+            "scope_lifecycle_epoch": int(
+                binding.get("scope_lifecycle_epoch", 0) or 0
+            ),
+            "artifact_grant_id": str(binding.get("grant_id", "")),
+            "artifact_grant_revision": int(
+                binding.get("grant_revision", 0) or 0
+            ),
+            "nonce": nonce or make_id("nonce"),
+            "issued_at_epoch": issued_at,
+            "expires_at_epoch": issued_at + OWNER_READ_CAPABILITY_TTL_SECONDS,
+            "request_hash": owner_read_payload_hash(request),
+        }
+        required = {
+            "canonical_resource_id",
+            "canonical_view_id",
+            "canonical_view_revision",
+            "artifact_view_id",
+            "artifact_view_revision",
+            "route_scope",
+            "local_artifact_id",
+            "binding_id",
+            "full_content_digest",
+            "governed_scope_ref",
+            "grant_scope_ref",
+            "acl_version",
+            "scope_lifecycle_epoch",
+            "artifact_grant_id",
+            "artifact_grant_revision",
+            "requester_user_id",
+            "requester_endpoint_id",
+            "requester_team_id",
+        }
+        if (
+            any(not capability[key] for key in required)
+            or not capability["canonical_resource_id"].startswith("cart_")
+            or not capability["canonical_view_id"].startswith("cview_")
+            or not capability["artifact_view_id"].startswith("aview_")
+            or not capability["full_content_digest"].startswith("sha256:")
+            or capability["canonical_view_revision"] <= 0
+            or capability["artifact_view_revision"] <= 0
+            or capability["artifact_record_revision"] <= 0
+        ):
+            return {
+                "status": "forbidden",
+                "resource_id": canonical_id,
+                "reason": "artifact_exact_binding_incomplete",
+            }
+        capability["signature"] = sign_owner_read_capability(
+            capability,
+            str(endpoint.get("token", "")),
+        )
+        url_path = "/owner/read" if set(request) == {"load_mode"} else "/owner/read-slice"
+        try:
+            result = post_json(
+                str(endpoint["url"]).rstrip("/") + url_path,
+                {"capability": capability, "request": request},
+                token=str(endpoint.get("token", "")),
+                timeout=10.0,
+            )
+        except Exception as exc:
+            return {
+                "status": "owner_offline",
+                "resource_id": canonical_id,
+                "operation": operation,
+                "reason": f"owner_http_unavailable:{type(exc).__name__}",
+            }
+        if result.get("status") == "readable_now" and result.get("content_hash") != capability["full_content_digest"]:
+            return {
+                "status": "forbidden",
+                "resource_id": canonical_id,
+                "operation": operation,
+                "reason": "artifact_read_digest_mismatch",
+            }
+        return result
+
     def read_through(
         self,
         resource_id: str,
@@ -552,9 +736,60 @@ class TeamBroker:
         workspace=None,
         nonce: str | None = None,
     ) -> ReadResult:
+        load_mode = str(load_mode or "").strip().lower()
+        if load_mode not in {"summary", "full_text"}:
+            return ReadResult("forbidden", resource_id, reason="unsupported_load_mode", loaded_mode=load_mode)
+        if is_artifact_registry_resource_id(resource_id):
+            return ReadResult(
+                "forbidden",
+                resource_id,
+                reason=ARTIFACT_REGISTRY_REQUIRED_REASON,
+                loaded_mode=load_mode,
+            )
+        if is_generated_asset_resource_id(resource_id):
+            return ReadResult(
+                "forbidden",
+                resource_id,
+                reason=GENERATED_ASSET_EXACT_READ_REQUIRED_REASON,
+                loaded_mode=load_mode,
+            )
         resource = self.find_resource(resource_id)
         if resource is None:
             return ReadResult("missing", resource_id, reason="resource_not_found", loaded_mode=load_mode)
+        if is_artifact_registry_resource(resource):
+            return ReadResult(
+                "forbidden",
+                resource_id,
+                reason=ARTIFACT_REGISTRY_REQUIRED_REASON,
+                loaded_mode=load_mode,
+            )
+        if is_generated_asset_projection(resource):
+            return ReadResult(
+                "forbidden",
+                resource_id,
+                reason=GENERATED_ASSET_EXACT_READ_REQUIRED_REASON,
+                loaded_mode=load_mode,
+            )
+        if is_forbidden_generic_file_projection(resource):
+            return ReadResult(
+                "needs_permission",
+                resource_id,
+                reason=ARTIFACT_REGISTRY_REQUIRED_REASON,
+                loaded_mode=load_mode,
+            )
+        if resource.content_strategy.mode == "reference_only":
+            if (
+                resource.status == "revoked"
+                or resource.access.publish_state == "revoked"
+                or not can_read(requester, resource, workspace)
+            ):
+                return ReadResult(
+                    "needs_permission",
+                    resource_id,
+                    reason="needs_permission",
+                    loaded_mode=load_mode,
+                )
+            return snapshot_fallback(resource, "reference_only", load_mode)
         gate = PolicyGate(LocalPolicies())
         try:
             gate.require(
@@ -571,33 +806,7 @@ class TeamBroker:
             reason = risk_reason("central_risk_requires_owner_confirmation", risks)
             self._audit("read_through", requester.user_id, resource_id, "deny", reason, {"nonce": nonce, "risk_flags": risks})
             return ReadResult("needs_permission", resource_id, reason=reason, loaded_mode=load_mode)
-        endpoint_id = resource.source.owner_endpoint_id
-        endpoint = self._endpoint(endpoint_id)
-        if endpoint is None or endpoint.get("status") != "online":
-            self._audit("read_through", requester.user_id, resource_id, "deny", "owner_offline", {"nonce": nonce})
-            return snapshot_fallback(resource, "owner_offline", load_mode)
-        if endpoint.get("url"):
-            result = self._read_through_http(endpoint, resource_id, requester.user_id, load_mode, nonce or make_id("nonce"))
-            self._audit(
-                "read_through",
-                requester.user_id,
-                resource_id,
-                "allow" if result.status == "readable_now" else "deny",
-                result.reason or result.status,
-                {"nonce": nonce, "loaded_mode": result.loaded_mode, "transport": "http"},
-            )
-            if result.status == "owner_offline":
-                return snapshot_fallback(resource, result.reason or "owner_offline", load_mode)
-            return self._verify_hash(resource, result)
-        self._audit(
-            "read_through",
-            requester.user_id,
-            resource_id,
-            "deny",
-            "owner_endpoint_url_missing",
-            {"nonce": nonce},
-        )
-        return snapshot_fallback(resource, "owner_endpoint_url_missing", load_mode)
+        return snapshot_fallback(resource, "reference_only", load_mode)
 
     def read_through_slice(
         self,
@@ -611,9 +820,69 @@ class TeamBroker:
         workspace=None,
         nonce: str | None = None,
     ) -> dict[str, Any]:
+        operation = str(operation or "").strip().lower()
+        if operation not in OWNER_READ_OPERATIONS:
+            return {
+                "status": "forbidden",
+                "resource_id": resource_id,
+                "operation": operation,
+                "reason": "unsupported_operation",
+            }
+        if is_artifact_registry_resource_id(resource_id):
+            return {
+                "status": "forbidden",
+                "resource_id": resource_id,
+                "operation": operation,
+                "reason": ARTIFACT_REGISTRY_REQUIRED_REASON,
+            }
+        if is_generated_asset_resource_id(resource_id):
+            return {
+                "status": "forbidden",
+                "resource_id": resource_id,
+                "operation": operation,
+                "reason": GENERATED_ASSET_EXACT_READ_REQUIRED_REASON,
+            }
         resource = self.find_resource(resource_id)
         if resource is None:
             return {"status": "missing", "resource_id": resource_id, "reason": "resource_not_found"}
+        if is_artifact_registry_resource(resource):
+            return {
+                "status": "forbidden",
+                "resource_id": resource_id,
+                "operation": operation,
+                "reason": ARTIFACT_REGISTRY_REQUIRED_REASON,
+            }
+        if is_generated_asset_projection(resource):
+            return {
+                "status": "forbidden",
+                "resource_id": resource_id,
+                "operation": operation,
+                "reason": GENERATED_ASSET_EXACT_READ_REQUIRED_REASON,
+            }
+        if is_forbidden_generic_file_projection(resource):
+            return {
+                "status": "needs_permission",
+                "resource_id": resource_id,
+                "operation": operation,
+                "reason": ARTIFACT_REGISTRY_REQUIRED_REASON,
+            }
+        if resource.content_strategy.mode == "reference_only":
+            if (
+                resource.status == "revoked"
+                or resource.access.publish_state == "revoked"
+                or not can_read(requester, resource, workspace)
+            ):
+                return {
+                    "status": "needs_permission",
+                    "resource_id": resource_id,
+                    "operation": operation,
+                    "reason": "needs_permission",
+                }
+            return snapshot_slice_fallback(
+                resource,
+                "reference_only",
+                operation,
+            )
         gate = PolicyGate(LocalPolicies())
         try:
             gate.require(
@@ -630,93 +899,140 @@ class TeamBroker:
             reason = risk_reason("central_risk_requires_owner_confirmation", risks)
             self._audit("read_through_slice", requester.user_id, resource_id, "deny", reason, {"nonce": nonce, "operation": operation, "risk_flags": risks})
             return {"status": "needs_permission", "resource_id": resource_id, "operation": operation, "reason": reason}
-        endpoint_id = resource.source.owner_endpoint_id
-        endpoint = self._endpoint(endpoint_id)
-        if endpoint is None or endpoint.get("status") != "online":
-            self._audit("read_through_slice", requester.user_id, resource_id, "deny", "owner_offline", {"nonce": nonce, "operation": operation})
-            return snapshot_slice_fallback(resource, "owner_offline", operation)
-        if endpoint.get("url"):
-            result = self._read_through_slice_http(
-                endpoint,
-                resource_id,
-                requester.user_id,
-                operation,
-                query,
-                start_line,
-                line_count,
-                max_results,
-                nonce or make_id("nonce"),
-            )
-            self._audit(
-                "read_through_slice",
-                requester.user_id,
-                resource_id,
-                "allow" if result.get("status") == "readable_now" else "deny",
-                str(result.get("reason") or result.get("status") or ""),
-                {"nonce": nonce, "operation": operation, "loaded_mode": result.get("loaded_mode", ""), "transport": "http"},
-            )
-            expected = resource.source.last_known_hash
-            if result.get("status") == "readable_now" and expected and result.get("content_hash") and expected != result.get("content_hash"):
-                result["reason"] = "hash_changed_since_manifest"
-            return result
-        self._audit("read_through_slice", requester.user_id, resource_id, "deny", "owner_endpoint_url_missing", {"nonce": nonce, "operation": operation})
-        return snapshot_slice_fallback(resource, "owner_endpoint_url_missing", operation)
+        return snapshot_slice_fallback(resource, "reference_only", operation)
 
-    def _read_through_http(self, endpoint: dict[str, Any], resource_id: str, requester_user_id: str, load_mode: str, nonce: str) -> ReadResult:
-        try:
-            payload = post_json(
-                endpoint["url"].rstrip("/") + "/owner/read",
-                {
-                    "resource_id": resource_id,
-                    "requester_user_id": requester_user_id,
-                    "load_mode": load_mode,
-                    "nonce": nonce,
-                },
-                token=endpoint.get("token", ""),
-                timeout=10.0,
-            )
-        except Exception as exc:
-            return ReadResult("owner_offline", resource_id, reason=f"owner_http_unavailable:{type(exc).__name__}", loaded_mode=load_mode)
-        return read_result_from_dict(payload, fallback_resource_id=resource_id)
-
-    def _read_through_slice_http(
+    def _artifact_owner_read_capability(
         self,
         endpoint: dict[str, Any],
-        resource_id: str,
-        requester_user_id: str,
+        resource: ResourceManifest,
+        requester: Identity,
         operation: str,
-        query: str,
-        start_line: int,
-        line_count: int,
-        max_results: int,
+        request: dict[str, Any],
         nonce: str,
     ) -> dict[str, Any]:
+        metadata = resource.source.metadata
+        endpoint_id = str(endpoint.get("endpoint_id", ""))
+        endpoint_token = str(endpoint.get("token", ""))
+        canonical_resource_id = str(
+            metadata.get("canonical_resource_id", "")
+        )
+        canonical_view_id = str(metadata.get("canonical_view_id", ""))
+        canonical_view_revision = int(
+            metadata.get("canonical_view_revision", 0) or 0
+        )
+        artifact_view_id = str(metadata.get("artifact_view_id", ""))
+        artifact_view_revision = int(
+            metadata.get("artifact_view_revision", 0) or 0
+        )
+        route_scope = str(metadata.get("route_scope", ""))
+        local_artifact_id = str(metadata.get("local_artifact_id", ""))
+        binding_id = str(metadata.get("binding_id", ""))
+        full_content_digest = str(metadata.get("full_version_digest", ""))
+        governed_scope_ref = str(
+            metadata.get("governed_view_scope_ref", "")
+        )
+        grant_scope_ref = str(metadata.get("grant_scope_ref", ""))
+        acl_version = str(metadata.get("grant_acl_version", ""))
+        scope_lifecycle_epoch = int(
+            metadata.get("grant_scope_lifecycle_epoch", 0) or 0
+        )
+        artifact_grant_id = str(metadata.get("artifact_grant_id", ""))
+        artifact_grant_revision = int(
+            metadata.get("artifact_grant_revision", 0) or 0
+        )
         try:
-            return post_json(
-                endpoint["url"].rstrip("/") + "/owner/read-slice",
-                {
-                    "resource_id": resource_id,
-                    "requester_user_id": requester_user_id,
-                    "operation": operation,
-                    "query": query,
-                    "start_line": start_line,
-                    "line_count": line_count,
-                    "max_results": max_results,
-                    "nonce": nonce,
-                },
-                token=endpoint.get("token", ""),
-                timeout=10.0,
-            )
-        except Exception as exc:
-            return {"status": "owner_offline", "resource_id": resource_id, "reason": f"owner_http_unavailable:{type(exc).__name__}"}
+            record_revision = int(metadata.get("artifact_record_revision", 0) or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("owner_read_capability_artifact_revision_required") from exc
+        if (
+            metadata.get("identity_kind") != "local_artifact"
+            or not canonical_resource_id.startswith("cart_")
+            or not canonical_view_id.startswith("cview_")
+            or canonical_view_revision < 1
+            or not artifact_view_id.startswith("aview_")
+            or artifact_view_revision < 1
+            or not route_scope
+            or resource.resource_id != canonical_view_id
+            or not local_artifact_id
+            or record_revision <= 0
+            or not binding_id
+            or not full_content_digest.startswith("sha256:")
+            or resource.source.last_known_hash != full_content_digest
+        ):
+            raise ValueError("owner_read_capability_exact_artifact_binding_required")
+        if (
+            not endpoint_id
+            or not endpoint_token
+            or endpoint_id != resource.source.owner_endpoint_id
+            or str(endpoint.get("owner_user_id", "")) != resource.owner_user_id
+        ):
+            raise ValueError("owner_read_capability_owner_endpoint_mismatch")
+        if (
+            not requester.user_id
+            or not requester.local_device_id
+            or not requester.team_id
+        ):
+            raise ValueError("owner_read_capability_requester_principal_required")
+        if (
+            operation not in OWNER_READ_OPERATIONS
+            or not governed_scope_ref
+            or not grant_scope_ref
+            or not acl_version
+            or scope_lifecycle_epoch < 1
+            or not artifact_grant_id
+            or artifact_grant_revision < 1
+            or not nonce
+        ):
+            raise ValueError("owner_read_capability_governed_scope_required")
+        issued_at = int(time.time())
+        capability: dict[str, Any] = {
+            "schema_version": OWNER_READ_CAPABILITY_SCHEMA,
+            "issuer": "team_broker",
+            "issuer_endpoint_id": endpoint_id,
+            "audience_endpoint_id": endpoint_id,
+            "canonical_resource_id": canonical_resource_id,
+            "canonical_view_id": canonical_view_id,
+            "canonical_view_revision": canonical_view_revision,
+            "artifact_view_id": artifact_view_id,
+            "artifact_view_revision": artifact_view_revision,
+            "route_scope": route_scope,
+            "local_artifact_id": local_artifact_id,
+            "artifact_record_revision": record_revision,
+            "binding_id": binding_id,
+            "full_content_digest": full_content_digest,
+            "requester_user_id": requester.user_id,
+            "requester_endpoint_id": requester.local_device_id,
+            "requester_team_id": requester.team_id,
+            "operation": operation,
+            "governed_scope_ref": governed_scope_ref,
+            "grant_scope_ref": grant_scope_ref,
+            "acl_version": int(acl_version),
+            "scope_lifecycle_epoch": scope_lifecycle_epoch,
+            "artifact_grant_id": artifact_grant_id,
+            "artifact_grant_revision": artifact_grant_revision,
+            "nonce": nonce,
+            "issued_at_epoch": issued_at,
+            "expires_at_epoch": issued_at + OWNER_READ_CAPABILITY_TTL_SECONDS,
+            "request_hash": owner_read_payload_hash(request),
+        }
+        capability["signature"] = sign_owner_read_capability(capability, endpoint_token)
+        return capability
 
-    def _verify_hash(self, resource: ResourceManifest, result: ReadResult) -> ReadResult:
-        if result.status != "readable_now":
-            return result
-        expected = resource.source.last_known_hash
-        if expected and result.content_hash and expected != result.content_hash:
-            result.reason = "hash_changed_since_manifest"
-        return result
+    def owner_endpoint_availability(
+        self,
+        endpoint_id: str,
+        owner_user_id: str,
+    ) -> dict[str, Any]:
+        endpoint = self._endpoint(endpoint_id)
+        if endpoint is None:
+            return {"available": False, "reason": "owner_endpoint_missing"}
+        if str(endpoint.get("owner_user_id", "")) != owner_user_id:
+            return {"available": False, "reason": "owner_endpoint_owner_mismatch"}
+        if endpoint.get("status") != "online" or not endpoint.get("url"):
+            return {"available": False, "reason": "owner_endpoint_offline"}
+        if not endpoint.get("token"):
+            return {"available": False, "reason": "owner_endpoint_credential_missing"}
+        return {"available": True, "reason": "owner_endpoint_online"}
 
     def _endpoint(self, endpoint_id: str) -> dict[str, Any] | None:
         data = self.store.read_json(self.paths.owner_endpoints, {"endpoints": {}})
@@ -733,6 +1049,27 @@ class TeamBroker:
             payload=payload or {},
             target=self.paths.team_audit,
         )
+
+
+def owner_read_payload_hash(payload: dict[str, Any]) -> str:
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+def sign_owner_read_capability(capability: dict[str, Any], token: str) -> str:
+    unsigned = {key: value for key, value in capability.items() if key != "signature"}
+    encoded = json.dumps(
+        unsigned,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return "hmac-sha256:" + hmac.new(token.encode("utf-8"), encoded, hashlib.sha256).hexdigest()
 
 
 
@@ -757,63 +1094,6 @@ def snapshot_fallback(resource: ResourceManifest, reason: str, load_mode: str) -
             source_boundary="central_resources_authorized_summary_snapshot",
         )
     return ReadResult("owner_offline", resource.resource_id, reason=reason, loaded_mode=load_mode)
-
-
-def generated_content_slice(
-    revision: GeneratedContentRevision,
-    operation: str,
-    query: str,
-    start_line: int,
-    line_count: int,
-    max_results: int,
-) -> dict[str, Any]:
-    base: dict[str, Any] = {
-        "status": "readable_now",
-        "resource_id": revision.resource_id,
-        "operation": operation,
-        "content_hash": revision.content_hash,
-        "revision": revision.revision,
-        "source_boundary": "central_generated_content",
-        "does_not_expose_path": True,
-    }
-    if operation == "full_text":
-        return {**base, "loaded_mode": "full_text", "content": revision.content}
-    lines = revision.content.splitlines()
-    if operation == "line_range":
-        start = max(1, int(start_line or 1))
-        count = min(500, max(1, int(line_count or 80)))
-        end = min(len(lines), start + count - 1)
-        selected = [{"line_number": number, "text": lines[number - 1]} for number in range(start, end + 1)]
-        return {
-            **base,
-            "loaded_mode": "line_range",
-            "start_line": start,
-            "end_line": end,
-            "line_count": len(selected),
-            "lines": selected,
-            "content": "\n".join(f"{item['line_number']}: {item['text']}" for item in selected),
-        }
-    needle = query.strip()
-    if not needle:
-        return {**base, "status": "forbidden", "reason": "query_required"}
-    max_hits = min(50, max(1, int(max_results or 20)))
-    lowered = needle.casefold()
-    matches: list[dict[str, Any]] = []
-    for index, line in enumerate(lines, start=1):
-        if lowered in line.casefold():
-            before = lines[index - 2] if index > 1 else ""
-            after = lines[index] if index < len(lines) else ""
-            matches.append({"line_number": index, "text": line, "before": before, "after": after})
-            if len(matches) >= max_hits:
-                break
-    return {
-        **base,
-        "loaded_mode": "search",
-        "query": needle,
-        "matches": matches,
-        "match_count": len(matches),
-        "content": "\n".join(f"{item['line_number']}: {item['text']}" for item in matches),
-    }
 
 
 def snapshot_slice_fallback(resource: ResourceManifest, reason: str, operation: str) -> dict[str, Any]:

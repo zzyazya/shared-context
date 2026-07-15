@@ -6,8 +6,15 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .plugin.hook_adapter import no_op_hook_output
+from .plugin.hook_adapter import (
+    infer_workspace_path,
+    next_observed_order,
+    no_op_hook_output,
+    normalize_agent_hook,
+)
 from .plugin.sidecar import LocalSidecar
+from .plugin.state import LocalState
+from .plugin.window_activity import WindowActivityTracker
 from .contracts.utils import now_iso
 
 
@@ -21,10 +28,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--print-result", action="store_true")
     args = parser.parse_args(argv)
 
+    hook_observed_order = next_observed_order()
     raw_text = sys.stdin.read()
     payload = parse_stdin_json(raw_text)
     result: dict[str, Any]
     sidecar: LocalSidecar | None = None
+    early_activity: dict[str, Any] = {"status": "not_attempted", "pre_recorded": False}
+    try:
+        early_activity = record_hook_activity_early(
+            home=Path(args.home) if args.home else None,
+            team_home=Path(args.team_home) if args.team_home else None,
+            agent_name=args.agent,
+            native_hook_event=args.event,
+            payload=payload,
+            workspace_path=args.workspace_path,
+            observed_order=hook_observed_order,
+        )
+    except Exception as exc:
+        early_activity = {
+            "status": "activity_record_error",
+            "pre_recorded": False,
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+        }
     try:
         sidecar = LocalSidecar(Path(args.home) if args.home else None, Path(args.team_home) if args.team_home else None)
         result = sidecar.emit_agent_hook_events(
@@ -32,14 +58,69 @@ def main(argv: list[str] | None = None) -> int:
             native_hook_event=args.event,
             raw_input=payload,
             workspace_path=args.workspace_path,
+            window_activity_pre_recorded=bool(early_activity.get("pre_recorded")),
+            observed_order=hook_observed_order,
         )
     except Exception as exc:
         result = {"status": "hook_adapter_error", "error_type": type(exc).__name__, "error": str(exc)}
+    result["early_window_activity"] = early_activity
     emit_hook_diagnostics(sidecar, args.agent, args.event, args.workspace_path, raw_text, payload, result)
 
     output = result if args.print_result else no_op_hook_output(args.event)
     print(json.dumps(output, ensure_ascii=False))
     return 0
+
+
+def record_hook_activity_early(
+    *,
+    home: Path | None,
+    team_home: Path | None,
+    agent_name: str,
+    native_hook_event: str,
+    payload: dict[str, Any],
+    workspace_path: str,
+    observed_order: int | None = None,
+) -> dict[str, Any]:
+    """Persist generic activity before constructing any Route runtime."""
+
+    state = LocalState(home, team_home)
+    if state.get_identity() is None:
+        return {"status": "skipped", "reason": "identity_required", "pre_recorded": False}
+    inferred = infer_workspace_path(payload, workspace_path)
+    workspace = state.find_workspace(workspace_path=Path(inferred), exact=False)
+    if workspace is None or not workspace.enabled:
+        return {
+            "status": "skipped",
+            "reason": "workspace_not_enabled",
+            "pre_recorded": False,
+        }
+    normalized = normalize_agent_hook(
+        agent_name,
+        native_hook_event,
+        payload,
+        workspace.root_path,
+        observed_order=observed_order,
+    )
+    if not normalized:
+        return {
+            "status": "skipped",
+            "reason": "no_normalized_events",
+            "pre_recorded": False,
+        }
+    activity = WindowActivityTracker(state).record(
+        workspace,
+        normalized[0].payload,
+    )
+    return {
+        "status": "recorded",
+        "pre_recorded": True,
+        "tracked": bool(activity.get("tracked")),
+        "lifecycle_status": str(activity.get("lifecycle_status", "")),
+        "active_operation_count": int(
+            activity.get("active_operation_count", 0) or 0
+        ),
+        "raw_text_included": False,
+    }
 
 
 def parse_stdin_json(raw_text: str) -> dict[str, Any]:

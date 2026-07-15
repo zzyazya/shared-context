@@ -322,11 +322,12 @@ def safe_result(result: dict[str, Any]) -> dict[str, Any]:
     allowed = {
         "status",
         "reason",
-        "resource_id",
+        "local_artifact_id",
+        "artifact_command_id",
+        "artifact_command_payload_hash",
+        "artifact_command_status",
         "resource_type",
         "content_hash",
-        "published",
-        "revoked",
         "classification",
     }
     return {key: value for key, value in result.items() if key in allowed}

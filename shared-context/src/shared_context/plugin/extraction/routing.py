@@ -54,6 +54,8 @@ class ProjectContextRouteRuleSet:
                 signal.confidence,
                 {},
             ),
+        ]
+        plans.append(
             make_plan(
                 "project_context_to_user_view_hint",
                 "WriteRouteHintAbility",
@@ -61,17 +63,17 @@ class ProjectContextRouteRuleSet:
                 "write_user_view_route_hint",
                 signal.confidence,
                 {"route_hint": "user_view"},
-            ),
-        ]
+            )
+        )
         if should_publish_to_central(signal, context):
             plans.append(
                 make_plan(
-                    "project_context_asset_to_central_manifest",
-                    "PublishProjectContextManifestAbility",
+                    "project_context_asset_to_artifact_command",
+                    "SubmitProjectContextArtifactCommandAbility",
                     signal,
-                    "publish_manifest_to_team_broker",
+                    "enqueue_artifact_registry_command",
                     signal.confidence,
-                    {"visibility": "team"},
+                    {"visibility": "project"},
                 )
             )
         if route == "project_view":

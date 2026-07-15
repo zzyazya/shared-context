@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import time
@@ -10,8 +11,10 @@ from typing import Any
 from urllib import request
 
 from ..contracts.utils import text_summary
+from .llm_budget import LLMBudgetExceeded, active_llm_timeout, charge_active_llm_call
 
 CLIENT_EXTRACTION_SCHEMA_VERSION = "client_extraction.v1"
+CLIENT_EXTRACTION_PROMPT_REVISION = "local_context_asset_enrichment.prompt.v2"
 
 
 class PluginLLMError(RuntimeError):
@@ -22,15 +25,12 @@ class PluginLLMError(RuntimeError):
 class PluginLLMConfig:
     endpoint: str
     model: str
-    api_key_env: str = "CHAT_API_KEY"
+    api_key_env: str = "SHARED_CONTEXT_PLUGIN_LLM_API_KEY"
     enabled: str = "auto"
     timeout_seconds: float = 8.0
 
     @property
     def api_key(self) -> str:
-        direct = os.environ.get("SHARED_CONTEXT_PLUGIN_LLM_API_KEY", "").strip()
-        if direct:
-            return direct
         return os.environ.get(self.api_key_env, "").strip()
 
     @property
@@ -72,18 +72,49 @@ class LocalExtractionHints:
             "does_not_decide_publish": True,
         }
 
+    def cache_payload(self) -> dict[str, Any]:
+        return {
+            "summary": self.summary,
+            "tags": list(self.tags),
+            "intents": list(self.intents),
+            "examples": list(self.examples),
+            "project_context_role": self.project_context_role,
+            "project_binding_evidence": list(self.project_binding_evidence),
+            "status": self.status,
+            "source": self.source,
+            "reason": self.reason,
+        }
+
+    @classmethod
+    def from_cache_payload(cls, value: dict[str, Any]) -> "LocalExtractionHints":
+        if not isinstance(value, dict) or not str(value.get("summary", "")):
+            raise ValueError("local_extraction_hint_cache_invalid")
+        return cls(
+            summary=str(value["summary"]),
+            tags=string_list(value.get("tags")),
+            intents=string_list(value.get("intents")),
+            examples=string_list(value.get("examples")),
+            project_context_role=str(value.get("project_context_role", "")),
+            project_binding_evidence=string_list(
+                value.get("project_binding_evidence")
+            ),
+            status=str(value.get("status", "deterministic_fallback")),
+            source=str(value.get("source", "deterministic")),
+            reason=str(value.get("reason", "")),
+        )
+
 
 def load_plugin_llm_config() -> PluginLLMConfig:
     load_env_file()
     timeout = parse_float(os.environ.get("SHARED_CONTEXT_PLUGIN_LLM_TIMEOUT_SECONDS"), 8.0)
     return PluginLLMConfig(
         endpoint=os.environ.get("SHARED_CONTEXT_PLUGIN_LLM_ENDPOINT")
-        or os.environ.get("CHAT_ENDPOINT")
         or "https://aicode-api.gz4399.com/api",
-        model=os.environ.get("SHARED_CONTEXT_PLUGIN_LLM_MODEL")
-        or os.environ.get("CHAT_MODEL")
-        or "gpt-5.5",
-        api_key_env=os.environ.get("SHARED_CONTEXT_PLUGIN_LLM_API_KEY_ENV", "CHAT_API_KEY"),
+        model=os.environ.get("SHARED_CONTEXT_PLUGIN_LLM_MODEL") or "gpt-5.5",
+        api_key_env=os.environ.get(
+            "SHARED_CONTEXT_PLUGIN_LLM_API_KEY_ENV",
+            "SHARED_CONTEXT_PLUGIN_LLM_API_KEY",
+        ),
         enabled=os.environ.get("SHARED_CONTEXT_PLUGIN_LLM_ENABLED", "auto"),
         timeout_seconds=timeout,
     )
@@ -153,6 +184,9 @@ def build_local_extraction_hints(
     source_display: str,
     deterministic_tags: list[str],
     deterministic_intents: list[str],
+    allow_llm: bool = True,
+    llm_skip_reason: str = "",
+    llm_timeout_seconds: float | None = None,
 ) -> LocalExtractionHints:
     existing_description = extract_existing_description(text)
     role = project_context_role_for(resource_type)
@@ -181,6 +215,10 @@ def build_local_extraction_hints(
         reason="plugin_llm_not_attempted",
     )
     config = load_plugin_llm_config()
+    if not allow_llm:
+        fallback.status = "plugin_llm_backoff_fallback"
+        fallback.reason = llm_skip_reason or "plugin_llm_retry_backoff"
+        return fallback
     if not config.should_try:
         fallback.status = "plugin_llm_unavailable_fallback"
         fallback.reason = "plugin_llm_disabled_or_missing_api_key"
@@ -203,7 +241,11 @@ def build_local_extraction_hints(
                 },
                 "text_excerpt": text[:6000],
             },
-            timeout=config.timeout_seconds,
+            timeout=(
+                min(config.timeout_seconds, llm_timeout_seconds)
+                if llm_timeout_seconds is not None
+                else config.timeout_seconds
+            ),
         )
         return merge_llm_hints(raw, fallback)
     except PluginLLMError as exc:
@@ -216,6 +258,11 @@ def plugin_extraction_json(task: str, payload: dict[str, Any], timeout: float | 
     config = load_plugin_llm_config()
     if not config.has_api_key:
         raise PluginLLMError(f"api_key_missing:{config.api_key_env}")
+    try:
+        charge_active_llm_call(task, str(payload.get("operation_id", "")))
+        request_timeout = active_llm_timeout(timeout or config.timeout_seconds)
+    except LLMBudgetExceeded as exc:
+        raise PluginLLMError(str(exc)) from exc
     body = {
         "model": config.model,
         "messages": [
@@ -236,6 +283,7 @@ def plugin_extraction_json(task: str, payload: dict[str, Any], timeout: float | 
                     {
                         "task": task,
                         "schema_version": CLIENT_EXTRACTION_SCHEMA_VERSION,
+                        "prompt_revision": CLIENT_EXTRACTION_PROMPT_REVISION,
                         "allowed_schema": {
                             "summary": "string",
                             "tags": ["string"],
@@ -263,6 +311,7 @@ def plugin_extraction_json(task: str, payload: dict[str, Any], timeout: float | 
             },
         ],
         "temperature": 0.1,
+        "max_completion_tokens": 1200,
         "response_format": {"type": "json_object"},
     }
     req = request.Request(
@@ -272,7 +321,7 @@ def plugin_extraction_json(task: str, payload: dict[str, Any], timeout: float | 
         method="POST",
     )
     try:
-        with request.urlopen(req, timeout=timeout or config.timeout_seconds) as resp:
+        with request.urlopen(req, timeout=request_timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
     except Exception as exc:
@@ -281,6 +330,27 @@ def plugin_extraction_json(task: str, payload: dict[str, Any], timeout: float | 
     if parsed is None:
         raise PluginLLMError("json_object_required")
     return parsed
+
+
+def local_extraction_contract_id(*, excerpt_limit: int = 6000) -> str:
+    """Digest of every input that can intentionally change cached hints."""
+
+    config = load_plugin_llm_config()
+    payload = {
+        "schema_version": CLIENT_EXTRACTION_SCHEMA_VERSION,
+        "prompt_revision": CLIENT_EXTRACTION_PROMPT_REVISION,
+        "model": config.model,
+        "endpoint": config.endpoint.rstrip("/"),
+        "provider_enabled": config.should_try,
+        "excerpt_limit": max(1, min(6000, int(excerpt_limit))),
+    }
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
 def merge_llm_hints(raw: dict[str, Any], fallback: LocalExtractionHints) -> LocalExtractionHints:

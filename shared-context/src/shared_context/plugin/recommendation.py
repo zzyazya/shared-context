@@ -64,7 +64,6 @@ class RecommendationEngine:
             item
             for item in resources
             if can_discover(identity, item, workspace)
-            and item.source.metadata.get("submission_mode") != "design_change_proposal"
         ]
         if scope not in {"all", "local"}:
             visible = [item for item in visible if item.space == scope or item.visibility == scope]
@@ -167,7 +166,18 @@ def candidate_payload(resource: ResourceManifest, score: float, query: str) -> d
     requires_confirmation = requires_confirmation_for_risks(risk_flags)
     return {
         "resource_id": resource.resource_id,
-        "id": resource.resource_id,
+        "local_artifact_id": str(
+            resource.source.metadata.get("local_artifact_id", "")
+        ),
+        "artifact_view_id": str(
+            resource.source.metadata.get("artifact_view_id", "")
+        ),
+        "artifact_route_scope": str(
+            resource.source.metadata.get("route_scope", "")
+        ),
+        "artifact_scope_ref": str(
+            resource.source.metadata.get("governed_view_scope_ref", "")
+        ),
         "title": resource.title,
         "resource_type": resource.resource_type,
         "owner_user_id": resource.owner_user_id,

@@ -1,13 +1,100 @@
 from __future__ import annotations
 
 import json
-import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
-from helpers import make_nested_project, make_project, start_broker, stop_server, write_runtime_config
+import pytest
+
+from helpers import make_nested_project, make_project
 from shared_context.hook_adapter import hook_diagnostic_payload, parse_stdin_json
+from shared_context.contracts.governance import GovernedScopeProjector
+from shared_context.contracts.models import ProjectMaintainer, ProjectRecord
 from shared_context.plugin.sidecar import LocalSidecar
-from shared_context.plugin.http_server import wait_for_background_maintenance
+from shared_context.plugin.artifact_registry import LocalArtifactRegistry
+
+
+def test_local_identity_owner_and_team_binding_are_immutable(tmp_path: Path) -> None:
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    original = sidecar.state.register_identity("gz1270", team_id="team-a")
+
+    with pytest.raises(ValueError, match="local_identity_owner_is_immutable"):
+        sidecar.state.register_identity("gz1271", team_id="team-a")
+    with pytest.raises(ValueError, match="local_identity_team_is_immutable"):
+        sidecar.state.register_identity("gz1270", team_id="team-b")
+
+    current = sidecar.state.require_identity()
+    assert current.user_id == original.user_id
+    assert current.team_id == original.team_id
+    assert current.local_device_id == original.local_device_id
+
+
+def test_enabling_another_workspace_inherits_existing_identity_team(tmp_path: Path) -> None:
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.setup_identity("gz1270", team_id="team-a")
+    first = make_project(tmp_path, "first")
+    second = make_project(tmp_path, "second")
+
+    assert sidecar.setup_workspace(str(first), user_id="gz1270")["status"] == "ready"
+    assert sidecar.setup_workspace(str(second), user_id="gz1270")["status"] == "ready"
+    assert sidecar.state.require_identity().team_id == "team-a"
+
+
+def test_setup_rejects_rebinding_existing_local_identity(tmp_path: Path) -> None:
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.setup_identity("gz1270", team_id="team-a")
+
+    result = sidecar.setup_identity("gz1271", team_id="team-a")
+
+    assert result["status"] == "conflict"
+    assert result["reason"] == "local_identity_owner_is_immutable"
+    assert result["allowed_next_actions"] == ["use_separate_local_state"]
+
+
+def test_repeated_identity_setup_inherits_existing_team_when_omitted(
+    tmp_path: Path,
+) -> None:
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    assert sidecar.setup_identity("gz1270", team_id="team-a")["status"] == "ready"
+
+    repeated = sidecar.setup_identity("gz1270", display_name="New name")
+
+    assert repeated["status"] == "ready"
+    assert repeated["identity"]["team_id"] == "team-a"
+    assert repeated["identity"]["display_name"] == "New name"
+
+
+def test_already_enabled_workspace_does_not_hide_identity_rebind_attempt(
+    tmp_path: Path,
+) -> None:
+    project = make_project(tmp_path)
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    assert sidecar.setup_workspace(
+        str(project),
+        user_id="gz1270",
+        team_id="team-a",
+    )["status"] == "ready"
+
+    owner_change = sidecar.setup_workspace(str(project), user_id="gz1271")
+    team_change = sidecar.setup_workspace(
+        str(project),
+        user_id="gz1270",
+        team_id="team-b",
+    )
+
+    assert owner_change["reason"] == "local_identity_owner_is_immutable"
+    assert team_change["reason"] == "local_identity_team_is_immutable"
+
+
+def test_blank_team_id_normalizes_to_default_before_identity_is_frozen(
+    tmp_path: Path,
+) -> None:
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+
+    created = sidecar.setup_identity("gz1270", team_id="   ")
+
+    assert created["status"] == "ready"
+    assert created["identity"]["team_id"] == "default-team"
 
 
 def test_setup_does_not_require_separate_confirmation(tmp_path: Path) -> None:
@@ -18,34 +105,6 @@ def test_setup_does_not_require_separate_confirmation(tmp_path: Path) -> None:
 
     assert result["status"] == "ready"
     assert result["requires_user_confirmation"] is False
-
-
-def test_workspace_enable_writes_cross_process_background_wake_signal(tmp_path: Path) -> None:
-    project = make_project(tmp_path)
-    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
-
-    result = sidecar.setup_workspace(str(project), user_id="gz1270")
-
-    wake_path = sidecar.paths.runtime / "background-maintenance-wake.json"
-    wake = json.loads(wake_path.read_text(encoding="utf-8"))
-    assert result["index"]["background_wake"]["durable_cross_process_signal"] is True
-    assert wake["reason"] == "workspace_enabled"
-    assert wake["pending_task_count"] >= 1
-    assert wake["raw_text_included"] is False
-    consumed = sidecar.consume_background_maintenance_request()
-    assert consumed["status"] == "consumed"
-    assert not wake_path.exists()
-
-
-def test_background_worker_consumes_durable_wake_without_waiting_for_periodic_interval(tmp_path: Path) -> None:
-    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
-    sidecar.request_background_maintenance("workspace_enabled", pending_task_count=3)
-
-    wake = wait_for_background_maintenance(sidecar, threading.Event(), interval_seconds=300, wake_poll_seconds=1)
-
-    assert wake["status"] == "consumed"
-    assert wake["wake_source"] == "durable_signal"
-    assert wake["pending_task_count"] == 3
 
 
 def test_setup_indexes_current_opened_directory_not_vcs_root(tmp_path: Path) -> None:
@@ -83,10 +142,8 @@ def test_workspace_route1_writes_runtime_and_route_hints_without_raw_text(tmp_pa
     runtime_policies = home / "runtime" / "policies.json"
     runtime_abilities = home / "runtime" / "abilities.json"
     route_hint_queue = home / "queue" / "route-hints" / "project_context_assets.jsonl"
-    central_publish_queue = home / "queue" / "central-publish" / "project_context_assets.jsonl"
     source_fingerprints = home / "cache" / "hashes" / "source_fingerprints.json"
     route_hint_text = route_hint_queue.read_text(encoding="utf-8")
-    central_publish_text = central_publish_queue.read_text(encoding="utf-8")
     source_fingerprint_text = source_fingerprints.read_text(encoding="utf-8")
 
     route = result["index"]["route_results"][0]
@@ -95,16 +152,15 @@ def test_workspace_route1_writes_runtime_and_route_hints_without_raw_text(tmp_pa
     assert runtime_policies.exists()
     assert runtime_abilities.exists()
     assert route_hint_queue.exists()
-    assert central_publish_queue.exists()
+    assert (home / "registry" / "artifacts.db").exists()
     assert source_fingerprints.exists()
     assert route["effects_applied"]["source_fingerprint_cache_count"] >= 1
-    assert route["effects_applied"]["central_publish_resource_ids"]
-    assert route["central_publish"]["status"] == "skipped"
+    assert route["effects_applied"]["local_artifact_ids"]
+    assert route["effects_applied"]["artifact_command_ids"] == []
+    assert LocalArtifactRegistry(home).list_commands() == []
     assert "UNIQUE_FULL_BODY_SHOULD_LOAD_ONLY_IN_PACK" not in route_hint_text
-    assert "UNIQUE_FULL_BODY_SHOULD_LOAD_ONLY_IN_PACK" not in central_publish_text
     assert "UNIQUE_FULL_BODY_SHOULD_LOAD_ONLY_IN_PACK" not in source_fingerprint_text
     assert "does_not_include_raw_text" in route_hint_text
-    assert "does_not_include_raw_text" in central_publish_text
     assert "does_not_cache_raw_text" in source_fingerprint_text
 
 
@@ -144,33 +200,164 @@ def test_explicit_refresh_trigger_runs_project_context_route(tmp_path: Path) -> 
     assert runtime["does_not_cache_raw_text"] is True
 
 
-def test_window_long_silence_event_runs_project_context_route(tmp_path: Path) -> None:
+def test_window_long_silence_event_runs_project_context_route(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("SHARED_CONTEXT_ROUTE_OPPORTUNITY_COALESCE_SECONDS", "0")
+    monkeypatch.setenv("SHARED_CONTEXT_LONG_SILENCE_SECONDS", "60")
     project = make_project(tmp_path)
     sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
     sidecar.setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
-
-    result = sidecar.emit_context_event(
-        str(project),
-        event_name="agent_window_long_silence_observed",
-        source="test_window_activity_tracker",
-        activation="observed_context",
-        payload={
-            "schema_version": "agent_window_long_silence_observed.v1",
+    workspace = sidecar.state.find_workspace(
+        workspace_path=project,
+        exact=True,
+    )
+    assert workspace is not None
+    base_epoch = 2_000_000_000
+    sidecar._record_window_activity(
+        workspace,
+        {
             "window_id_hash": "sha256:window",
-            "silence_seconds": 600,
-            "threshold_seconds": 600,
-            "silence_period_id_hash": "sha256:period",
-            "repeat_index": 0,
-            "active_operation_count": 0,
-            "raw_text_included": False,
+            "window_identity_reliable": True,
+            "session_id_hash": "sha256:session",
+            "session_identity_reliable": True,
+            "agent_name": "codex",
+            "native_hook_event": "Stop",
+            "observed_at": datetime.fromtimestamp(
+                base_epoch,
+                timezone.utc,
+            ).isoformat(),
         },
     )
+    monkeypatch.setattr(
+        "shared_context.plugin.sidecar.time.time",
+        lambda: base_epoch + 60,
+    )
+    emitted = sidecar._emit_long_silence_events(
+        sidecar.state.require_identity()
+    )
+    assert len(emitted) == 1
+    result = emitted[0]["dispatch_result"]
 
     assert result["status"] == "ok"
     assert result["event"]["action"] == "agent_window_long_silence_observed"
     assert result["routes_executed"] == 2
     assert result["route_results"][0]["source_event"]["action"] == "agent_window_long_silence_observed"
     assert result["route_results"][0]["route_action"] == "refresh_project_context_assets"
+
+
+def test_workspace_opened_rescans_route1_without_running_llm(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv(
+        "SHARED_CONTEXT_ROUTE_OPPORTUNITY_COALESCE_SECONDS",
+        "0",
+    )
+    project = make_project(tmp_path)
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.setup_workspace(
+        str(project),
+        user_id="gz1270",
+        confirmed_by_user=True,
+    )
+    added = project / ".agents" / "new-context.md"
+    added.parent.mkdir(parents=True, exist_ok=True)
+    added.write_text("# Newly copied context", encoding="utf-8")
+    llm_calls = 0
+
+    def count_llm(*_args, **_kwargs):
+        nonlocal llm_calls
+        llm_calls += 1
+        raise AssertionError("workspace_opened_must_not_call_llm")
+
+    monkeypatch.setattr(
+        "shared_context.plugin.plugin_llm.plugin_extraction_json",
+        count_llm,
+    )
+    result = sidecar.emit_context_event(
+        str(project),
+        event_name="workspace_opened",
+        source="test_agent_session_start",
+        activation="observed_context",
+        payload={
+            "workspace_id": "project",
+            "workspace_root_count": 1,
+            "raw_text_included": False,
+        },
+    )
+
+    route = next(
+        item
+        for item in result["route_results"]
+        if item["route_scope"] == "project_context_assets"
+    )
+    assert route["status"] == "ok"
+    assert route["source_event"]["action"] == "workspace_opened"
+    assert route["extraction_llm_attempts"] == 0
+    assert llm_calls == 0
+    records = LocalArtifactRegistry(tmp_path / "home").list_records()[
+        "items"
+    ]
+    assert any(
+        item["bindings"][0]["binding_display"]
+        == ".agents/new-context.md"
+        for item in records
+    )
+
+
+def test_unidentified_cursor_workspace_open_allows_only_its_own_startup_scan(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv(
+        "SHARED_CONTEXT_ROUTE_OPPORTUNITY_COALESCE_SECONDS",
+        "0",
+    )
+    project = make_project(tmp_path)
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.setup_workspace(
+        str(project),
+        user_id="gz1270",
+        confirmed_by_user=True,
+    )
+    added = project / ".agents" / "cursor-startup.md"
+    added.parent.mkdir(parents=True, exist_ok=True)
+    added.write_text("# Cursor startup context", encoding="utf-8")
+    monkeypatch.setattr(
+        "shared_context.plugin.plugin_llm.plugin_extraction_json",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("workspace_opened_must_not_call_llm")
+        ),
+    )
+
+    result = sidecar.emit_agent_hook_events(
+        "cursor",
+        "workspaceOpen",
+        {"workspace_roots": [str(project)]},
+        str(project),
+    )
+
+    emitted = next(
+        item
+        for item in result["results"]
+        if item["event_name"] == "workspace_opened"
+    )
+    route = next(
+        item
+        for item in emitted["dispatch_result"]["route_results"]
+        if item["route_scope"] == "project_context_assets"
+    )
+    assert route["status"] == "ok"
+    assert route["extraction_llm_attempts"] == 0
+    assert any(
+        item["bindings"][0]["binding_display"]
+        == ".agents/cursor-startup.md"
+        for item in LocalArtifactRegistry(
+            tmp_path / "home"
+        ).list_records()["items"]
+    )
 
 
 def test_agent_user_input_hook_event_is_workspace_throttled_without_raw_text(tmp_path: Path) -> None:
@@ -201,7 +388,9 @@ def test_agent_user_input_hook_event_is_workspace_throttled_without_raw_text(tmp
     assert first["normalized_event_count"] == 1
     assert first["emitted_count"] == 1
     assert first["results"][0]["event_name"] == "agent_user_input_observed"
-    assert first["results"][0]["dispatch_result"]["routes_executed"] == 2
+    input_dispatch = first["results"][0]["dispatch_result"]
+    assert input_dispatch["routes_executed"] == 1
+    assert all(item["route_scope"] != "project_context_assets" for item in input_dispatch["route_results"])
     event_payload = first["results"][0]["dispatch_result"]["event"]["payload"]
     assert event_payload["input_length_bucket"] == "short"
     assert event_payload["attachment_count"] == 1
@@ -432,11 +621,13 @@ def test_agent_hook_event_can_target_existing_workspace_from_payload_cwd(tmp_pat
     assert result["status"] == "ok"
     assert result["emitted_count"] == 1
     assert result["results"][0]["workspace_path"] == str(project.resolve())
-    assert result["results"][0]["dispatch_result"]["routes_executed"] == 2
+    input_dispatch = result["results"][0]["dispatch_result"]
+    assert input_dispatch["routes_executed"] == 1
+    assert all(item["route_scope"] != "project_context_assets" for item in input_dispatch["route_results"])
     assert "SECRET_RAW_PROMPT" not in json.dumps(result, ensure_ascii=False)
 
 
-def test_agent_hook_event_skips_before_normalize_when_observation_disabled(tmp_path: Path) -> None:
+def test_agent_hook_event_records_activity_before_chat_observation_policy(tmp_path: Path) -> None:
     project = make_project(tmp_path)
     home = tmp_path / "home"
     sidecar = LocalSidecar(home, tmp_path / "team")
@@ -455,7 +646,8 @@ def test_agent_hook_event_skips_before_normalize_when_observation_disabled(tmp_p
     assert result["status"] == "skipped"
     assert result["reason"] == "hook_observation_disabled"
     assert result["early_skipped"] is True
-    assert result["normalized_event_count"] == 0
+    assert result["normalized_event_count"] == 1
+    assert result["activity_recorded"] is True
     assert not (home / "runtime" / "context_events.json").exists()
     assert "SECRET_RAW_PROMPT" not in json.dumps(result, ensure_ascii=False)
 
@@ -503,16 +695,28 @@ def test_markdown_file_edit_hook_emits_document_candidate_event(tmp_path: Path) 
     assert result["normalized_event_count"] == 2
     assert sorted(by_event) == ["agent_document_candidate_changed", "agent_file_edit_observed"]
     assert by_event["agent_file_edit_observed"]["dispatch_result"]["routes_executed"] == 0
-    assert by_event["agent_document_candidate_changed"]["dispatch_result"]["routes_executed"] == 2
-    assert by_event["agent_document_candidate_changed"]["dispatch_result"]["route_results"][0]["source_event"]["action"] == "agent_document_candidate_changed"
-    assert by_event["agent_document_candidate_changed"]["dispatch_result"]["route_results"][0]["route_action"] == "refresh_project_context_assets"
+    document_dispatch = by_event["agent_document_candidate_changed"][
+        "dispatch_result"
+    ]
+    assert document_dispatch["routes_executed"] == 1
+    assert all(
+        item.get("route_scope") != "project_context_assets"
+        for item in document_dispatch["route_results"]
+    )
     assert workspace_events["agent_document_candidate_changed"]["min_interval_seconds"] == 300
     assert workspace_events["agent_file_edit_observed"]["routes_executed"] == 0
     assert "SECRET_DOC_TEXT" not in json.dumps(result, ensure_ascii=False)
     assert "SECRET_DOC_TEXT" not in runtime_text
 
 
-def test_service_reconcile_trigger_runs_all_enabled_workspaces(tmp_path: Path) -> None:
+def test_service_reconcile_trigger_runs_all_enabled_workspaces(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv(
+        "SHARED_CONTEXT_ROUTE_OPPORTUNITY_COALESCE_SECONDS",
+        "0",
+    )
     project = make_project(tmp_path, "project-a")
     sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
     sidecar.setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
@@ -529,7 +733,223 @@ def test_service_reconcile_trigger_runs_all_enabled_workspaces(tmp_path: Path) -
     assert result["results"][0]["dispatch_result"]["route_results"][0]["route_action"] == "refresh_project_context_assets"
 
 
-def test_auto_publish_fast_fails_when_central_broker_health_is_unavailable(tmp_path: Path) -> None:
+def test_all_workspace_reconcile_isolates_failure_and_avoids_starvation(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    project_a = make_project(tmp_path, "project-a")
+    project_b = make_project(tmp_path, "project-b")
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.setup_workspace(
+        str(project_a),
+        user_id="gz1270",
+        confirmed_by_user=True,
+    )
+    sidecar.setup_workspace(
+        str(project_b),
+        user_id="gz1270",
+        confirmed_by_user=True,
+    )
+    calls: list[str] = []
+
+    def run_one(workspace, **_kwargs):
+        calls.append(workspace.workspace_id)
+        if workspace.root_path == str(project_a.resolve()):
+            raise PermissionError("workspace-a-unavailable")
+        return {
+            "status": "ok",
+            "workspace_id": workspace.workspace_id,
+            "dispatch_result": {"status": "ok", "routes_executed": 1},
+        }
+
+    monkeypatch.setattr(
+        sidecar,
+        "_run_context_trigger_for_workspace",
+        run_one,
+    )
+    result = sidecar.run_context_triggers(
+        trigger_name="service_reconcile",
+        all_workspaces=True,
+    )
+
+    assert len(calls) == 2
+    assert result["status"] == "partial"
+    assert result["workspaces_failed"] == 1
+    assert result["routes_executed"] == 1
+    assert sorted(item["status"] for item in result["results"]) == [
+        "error",
+        "ok",
+    ]
+
+
+def test_background_maintenance_runs_local_jobs_when_owner_control_fails(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    project = make_project(tmp_path)
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.setup_workspace(
+        str(project),
+        user_id="gz1270",
+        confirmed_by_user=True,
+    )
+    sidecar.team = object()
+    calls: list[str] = []
+    monkeypatch.setattr(
+        sidecar,
+        "_register_owner_endpoint",
+        lambda _identity: {"status": "ok"},
+    )
+    monkeypatch.setattr(
+        sidecar,
+        "_process_owner_purge_directives",
+        lambda _identity: {"status": "ok"},
+    )
+    monkeypatch.setattr(
+        sidecar.governance_sync,
+        "sync_once",
+        lambda _identity: {"status": "ok"},
+    )
+
+    def broken_owner_control(_principal):
+        raise RuntimeError("bad_durable_owner_command")
+
+    monkeypatch.setattr(
+        sidecar.user_knowledge_commands,
+        "reconcile_pending",
+        broken_owner_control,
+    )
+    monkeypatch.setattr(
+        sidecar,
+        "_emit_long_silence_events",
+        lambda _identity: calls.append("silence") or [],
+    )
+    monkeypatch.setattr(
+        sidecar,
+        "run_context_triggers",
+        lambda **_kwargs: calls.append("reconcile")
+        or {"status": "ok", "results": []},
+    )
+
+    result = sidecar.run_background_maintenance_once()
+
+    assert calls == ["silence", "reconcile"]
+    assert result["status"] == "partial"
+    assert result["owner_controls"]["stage"] == "owner_controls"
+    assert result["stage_failures"] == [result["owner_controls"]]
+
+
+def test_partial_route_delivery_still_advances_service_interval(
+    tmp_path: Path,
+) -> None:
+    project = make_project(tmp_path)
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.setup_workspace(
+        str(project),
+        user_id="gz1270",
+        confirmed_by_user=True,
+    )
+    dispatches = 0
+
+    class PartialDispatcher:
+        def dispatch(self, event, *_args, **_kwargs):
+            nonlocal dispatches
+            dispatches += 1
+            return {
+                "status": "partial",
+                "event": {"action": event.action},
+                "routes_executed": 2,
+                "routes_failed": 1,
+                "route_results": [
+                    {
+                        "status": "error",
+                        "route_scope": "failing_route",
+                        "retry_required": True,
+                    }
+                ],
+                "routes_considered": ["failing_route"],
+            }
+
+    sidecar.event_dispatcher = PartialDispatcher()
+    first = sidecar.run_context_triggers(
+        trigger_name="service_reconcile",
+        all_workspaces=True,
+    )
+    second = sidecar.run_context_triggers(
+        trigger_name="service_reconcile",
+        all_workspaces=True,
+    )
+
+    assert first["status"] == "partial"
+    assert first["results"][0]["event_admission"]["completion"][
+        "status"
+    ] == "completed"
+    assert second["results"][0]["status"] == "skipped"
+    assert second["results"][0]["reason"] == "min_interval_not_elapsed"
+    assert dispatches == 1
+
+
+def test_successful_silence_consumption_covers_same_tick_service_reconcile(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    project = make_project(tmp_path)
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.setup_workspace(
+        str(project),
+        user_id="gz1270",
+        confirmed_by_user=True,
+    )
+    workspace = sidecar.state.find_workspace(
+        workspace_path=project,
+        exact=True,
+    )
+    assert workspace is not None
+    monkeypatch.setattr(
+        sidecar,
+        "_emit_long_silence_events",
+        lambda _identity: [
+            {
+                "workspace_id": workspace.workspace_id,
+                "window_id_hash": "window-a",
+                "claim_status": {"status": "completed"},
+                "dispatch_result": {"status": "ok"},
+            }
+        ],
+    )
+
+    result = sidecar.run_background_maintenance_once()
+
+    assert result["status"] == "ok"
+    assert result["silence_maintenance_coverage"] == [
+        {
+            "workspace_id": workspace.workspace_id,
+            "status": "covered_by_window_long_silence",
+            "completion": {"status": "completed"},
+        }
+    ]
+    assert result["reconcile"]["routes_executed"] == 0
+    assert result["reconcile"]["results"][0]["status"] == "skipped"
+    assert result["reconcile"]["results"][0]["reason"] == (
+        "min_interval_not_elapsed"
+    )
+
+
+def test_context_trigger_rejects_old_aliases_instead_of_normalizing_them(tmp_path: Path) -> None:
+    project = make_project(tmp_path)
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.setup_workspace(str(project), user_id="gz1270")
+
+    result = sidecar.run_context_triggers(
+        workspace_path=str(project),
+        trigger_name="refresh",
+    )
+
+    assert result["status"] == "invalid_request"
+    assert result["reason"] == "unknown_context_trigger"
+
+
+def test_route1_never_calls_generic_publish_or_enqueues_without_scope_grant(tmp_path: Path) -> None:
     class HealthUnavailableTeam:
         publish_calls = 0
 
@@ -537,7 +957,10 @@ def test_auto_publish_fast_fails_when_central_broker_health_is_unavailable(tmp_p
             return {"status": "broker_unavailable", "reason": "connection_refused", "url": "http://127.0.0.1:8766"}
 
         def register_owner_endpoint(self, *_args, **_kwargs):
-            return None
+            return {
+                "status": "endpoint_registration_failed",
+                "reason": "test_broker_unavailable",
+            }
 
         def publish_resource(self, *_args, **_kwargs):
             self.publish_calls += 1
@@ -550,23 +973,24 @@ def test_auto_publish_fast_fails_when_central_broker_health_is_unavailable(tmp_p
 
     result = sidecar.setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
     route = result["index"]["route_results"][0]
-    central_publish = route["central_publish"]
 
-    assert central_publish["status"] == "skipped"
-    assert central_publish["reason"] == "central_broker_unavailable"
-    assert central_publish["fast_failed"] is True
-    assert central_publish["central_status"]["url"] == "http://127.0.0.1:8766"
+    assert "central_publish" not in route
     assert fake_team.publish_calls == 0
-    assert len(central_publish["skipped"]) == len(route["effects_applied"]["central_publish_resource_ids"])
+    command_ids = route["effects_applied"]["artifact_command_ids"]
+    assert command_ids == []
+    assert LocalArtifactRegistry(tmp_path / "home").list_commands() == []
 
 
-def test_failed_auto_publish_does_not_mark_source_hash_as_published(tmp_path: Path) -> None:
+def test_route1_does_not_write_obsolete_auto_publish_command_or_metadata(tmp_path: Path) -> None:
     class PublishFailingTeam:
         def health(self):
             return {"status": "ok"}
 
         def register_owner_endpoint(self, *_args, **_kwargs):
-            return None
+            return {
+                "status": "endpoint_registration_failed",
+                "reason": "test_publish_unavailable",
+            }
 
         def publish_resource(self, resource, *_args, **_kwargs):
             return {"status": "broker_unavailable", "reason": "boom", "resource_id": resource.resource_id}
@@ -577,42 +1001,99 @@ def test_failed_auto_publish_does_not_mark_source_hash_as_published(tmp_path: Pa
 
     result = sidecar.setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
     route = result["index"]["route_results"][0]
-    resource_id = route["effects_applied"]["central_publish_resource_ids"][0]
+    resource_id = route["effects_applied"]["local_artifact_ids"][0]
     resource = sidecar.state.find_resource(resource_id)
 
-    assert route["central_publish"]["status"] == "skipped"
+    assert "central_publish" not in route
+    assert route["effects_applied"]["artifact_command_ids"] == []
+    assert LocalArtifactRegistry(tmp_path / "home").list_commands() == []
     assert resource is not None
-    assert resource.source.metadata["route_auto_publish_status"] == "broker_unavailable"
+    assert "route_auto_publish_status" not in resource.source.metadata
     assert "route_auto_published_hash" not in resource.source.metadata
 
 
-def test_project_context_assets_auto_publish_manifest_only_to_central(tmp_path: Path) -> None:
+def test_project_context_assets_only_enqueue_manifest_command(tmp_path: Path) -> None:
     team = tmp_path / "team"
     home = tmp_path / "home"
-    broker = start_broker(team)
     project = make_project(tmp_path)
-    try:
-        write_runtime_config(home, f"http://127.0.0.1:{broker.server_port}")
-        sidecar = LocalSidecar(home, team)
-        result = sidecar.setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
-    finally:
-        stop_server(broker)
+    sidecar = LocalSidecar(home, team)
+    identity = sidecar.state.register_identity("gz1270")
+    workspace = sidecar.state.enable_workspace(project)
+    GovernedScopeProjector(sidecar.scope_directory).project_project_record(
+        ProjectRecord(
+            project_id=workspace.workspace_id,
+            display_name=workspace.display_name,
+            workspace_ids=[workspace.workspace_id],
+            maintainers=[ProjectMaintainer(user_id=identity.user_id)],
+            member_user_ids=[identity.user_id],
+            created_by=identity.user_id,
+        )
+    )
+    result = sidecar.emit_context_event(
+        str(project),
+        event_name="workspace_enabled",
+        source="test",
+    )
 
-    route = result["index"]["route_results"][0]
-    central_publish = route["central_publish"]
-    resource_files = list((team / "resources").glob("*.json"))
-    assert central_publish["status"] in {"ok", "partial"}
-    assert central_publish["published"]
-    assert resource_files
-    central_text = "\n".join(path.read_text(encoding="utf-8") for path in resource_files)
-    assert "UNIQUE_FULL_BODY_SHOULD_LOAD_ONLY_IN_PACK" not in central_text
-    assert "manifest_only_publish" in central_text
+    route = result["route_results"][0]
+    commands = LocalArtifactRegistry(home).list_commands()
+    assert route["effects_applied"]["artifact_command_ids"]
+    assert commands
+    assert all(item["operation"] == "publish_manifest" for item in commands)
+    assert all("locator" not in json.dumps(item["payload"]["manifest"], ensure_ascii=False) for item in commands)
+    assert not list((team / "resources").glob("*.json"))
+
+
+def test_generic_resource_commands_reject_artifacts_without_mutating_projection(
+    tmp_path: Path,
+) -> None:
+    class GenericPlaneMustNotRun:
+        def publish_resource(self, *_args, **_kwargs):
+            raise AssertionError("Artifact publish must use the Artifact command plane")
+
+        def revoke_resource(self, *_args, **_kwargs):
+            raise AssertionError("Artifact revoke must use the Artifact command plane")
+
+    home = tmp_path / "home"
+    sidecar = LocalSidecar(home, tmp_path / "team")
+    result = sidecar.setup_workspace(
+        str(make_project(tmp_path)),
+        user_id="gz1270",
+        confirmed_by_user=True,
+    )
+    artifact_id = result["index"]["route_results"][0]["effects_applied"][
+        "local_artifact_ids"
+    ][0]
+    before_projection = sidecar.state.find_resource(artifact_id)
+    before_record = LocalArtifactRegistry(home).get_record(artifact_id)
+    assert before_projection is not None
+    assert before_record is not None
+    sidecar.team = GenericPlaneMustNotRun()  # type: ignore[assignment]
+
+    published = sidecar.submit_context_resource(
+        artifact_id,
+        confirmed_by_user=True,
+    )
+    revoked = sidecar.revoke_context_resource(artifact_id)
+
+    assert published == {
+        "status": "rejected",
+        "resource_id": artifact_id,
+        "reason": "artifact_registry_command_required",
+    }
+    assert revoked == published
+    after_projection = sidecar.state.find_resource(artifact_id)
+    after_record = LocalArtifactRegistry(home).get_record(artifact_id)
+    assert after_projection is not None
+    assert after_projection.status == before_projection.status
+    assert after_projection.access.publish_state == before_projection.access.publish_state
+    assert after_record == before_record
 
 
 def test_uncertain_project_context_goes_to_review_hint_not_manifest(monkeypatch, tmp_path: Path) -> None:
     project = make_project(tmp_path)
     sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
-    monkeypatch.setenv("CHAT_API_KEY", "fake-key")
+    monkeypatch.setenv("SHARED_CONTEXT_PLUGIN_LLM_API_KEY", "fake-key")
     monkeypatch.setenv("SHARED_CONTEXT_PLUGIN_LLM_ENABLED", "true")
 
     def uncertain_llm(*_args, **_kwargs):
@@ -626,16 +1107,44 @@ def test_uncertain_project_context_goes_to_review_hint_not_manifest(monkeypatch,
 
     monkeypatch.setattr("shared_context.plugin.plugin_llm.plugin_extraction_json", uncertain_llm)
 
-    result = sidecar.setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
-    review_hint_queue = tmp_path / "home" / "queue" / "review-hints" / "project_context_assets.jsonl"
-    central_publish_queue = tmp_path / "home" / "queue" / "central-publish" / "project_context_assets.jsonl"
+    calls = 0
 
-    route = result["index"]["route_results"][0]
-    assert route["indexed_resources"] == 0
+    def counted_uncertain_llm(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return uncertain_llm(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "shared_context.plugin.plugin_llm.plugin_extraction_json",
+        counted_uncertain_llm,
+    )
+    setup = sidecar.setup_workspace(
+        str(project),
+        user_id="gz1270",
+        confirmed_by_user=True,
+    )
+    assert setup["status"] == "ready"
+    assert calls == 0
+    before_commands = LocalArtifactRegistry(
+        tmp_path / "home"
+    ).list_commands()
+    (project / "AGENTS.md").write_text(
+        "# Changed rules\nNeeds classification.",
+        encoding="utf-8",
+    )
+    result = sidecar.run_context_triggers(
+        workspace_path=str(project),
+        trigger_name="explicit_refresh",
+        force=True,
+    )
+    review_hint_queue = tmp_path / "home" / "queue" / "review-hints" / "project_context_assets.jsonl"
+
+    route = result["results"][0]["dispatch_result"]["route_results"][0]
+    assert calls >= 1
     assert route["effects_applied"]["review_hint_count"] >= 1
     assert review_hint_queue.exists()
     assert "pending_review" in review_hint_queue.read_text(encoding="utf-8")
-    assert not central_publish_queue.exists()
+    assert LocalArtifactRegistry(tmp_path / "home").list_commands() == before_commands
 
 
 def test_child_workspace_reports_containing_workspace_without_loading_parent(tmp_path: Path) -> None:

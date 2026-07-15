@@ -18,8 +18,11 @@
 | `setup_workspace_tool` | 注册身份并启用当前工作区 | 否 |
 | `set_personal_permissions_tool` | 在 Agent 聊天中查看、预览或更新本机个人权限开关；不改团队权限、项目负责人或中央 ACL | 否 |
 | `run_context_trigger_tool` | 运行显式刷新或服务恢复补偿；观察型事件走通用事件入口 | 否 |
-| `recommend_context_resources_tool` | 使用端搜索入口；根据自然语言任务调用中央服 `/resources/search` 推荐候选资源，并合并当前工作区本机候选 | 否 |
+| `recommend_context_resources_tool` | 通用 Context Resource 与 Design Generated 的使用端搜索入口；根据自然语言任务调用中央服 `/resources/search` 推荐候选，并合并当前工作区本机候选；不召回 User Knowledge Card | 否 |
 | `list_context_resources_tool` | 搜索式浏览入口；复用中央搜索和本地候选合并，不拉全量可见 manifest | 否 |
+| `search_user_handbook_tool` | User Knowledge Card 唯一发现入口；按 owner、工作问题、卡片类型、domain、confirmation、maintenance 与 scope/grant 过滤 | 否 |
+| `read_user_handbook_card_tool` | 读取 Handbook 搜索返回的 exact canonical revision/hash；队友卡片还必须回传同一 scope/grant | 是 |
+| `resolve_user_handbook_step_components_tool` | 对选中的 exact Method Playbook 只解析一个步骤；组件正文继续独立鉴权 | 按组件授权返回 |
 | `inspect_context_resource_tool` | 查看单个资源详情、适用场景和限制 | 否 |
 | `check_context_access_tool` | 检查资源是否可读 | 否 |
 | `read_context_resource_tool` | 按 `resource_id` 渐进读取 summary / search / line_range / full_text；当前工作区本机文件返回本地工具指引，同事资源不暴露远端路径 | 按资源位置返回 |
@@ -90,7 +93,8 @@
 
 约束：
 
-- 默认请求中央服 `/resources/search`，不拉全量可见 manifest 做主排序。
+- 通用 Context Resource 与 Design Generated 默认请求中央服 `/resources/search`，不拉全量可见 manifest 做主排序。
+- User Knowledge Card 不得由 `recommend_context_resources_tool`、`list_context_resources_tool`、`/resources/get` 或 generic Generated fallback 召回；只能先调用 `search_user_handbook_tool`，再用其 exact selector 调用 Handbook read / resolve 工具。
 - `list_context_resources_tool` 也不能回退旧 `/resources/list`；它只是浏览语义的中央搜索包装。
 - 不返回完整正文。
 - 不返回未授权绝对路径。
@@ -276,8 +280,8 @@ flowchart TD
 | Route | 独立文档 | 状态 |
 |---|---|---|
 | Route 1：项目上下文资产治理 | `routes/route-1-project-context-assets.md` | 已落地；旧 `workspace_enabled` 触发型语义不保留兼容 |
-| 用户蒸馏 route | `routes/route-user-distillation.md` | 已有方案，待实现；高风险，默认不读全量聊天 |
-| 产品 / 技术设计理念 route | `routes/route-design-thinking.md` | 已有方案，待实现 |
+| 用户蒸馏 route | `routes/route-user-distillation.md` | 已实现；只接管最近 14 天授权 owner 工作消息，具备 Owner 控制与 Handbook 闭环 |
+| 产品 / 技术设计理念 route | `routes/route-design-thinking.md` | 已实现；复用公共 Conversation、Generated 与 Artifact 底座 |
 | 进度统计 route | `routes/route-progress-statistics.md` | 已有方案，待实现；不得演变成人效监控 |
 
 新增 route 时必须遵守：
@@ -546,16 +550,18 @@ Local Route / Ability
 | `post_validate` | 工程复核，失败则丢弃本次 LLM 输出并保留确定性结果。 |
 | `fallback` | LLM 不可用、输出非法或 stale 时，route 继续使用确定性规则或写 pending hint。 |
 
-客户端 LLM 和中央服 LLM 的配置必须分离，但客户端 LLM 默认复用当前通用环境变量，避免普通用户维护两套 key。可用独立配置覆盖：
+客户端 LLM 和中央服 LLM 的配置完全分离。客户端只读取 `SHARED_CONTEXT_PLUGIN_LLM_*`，不读取其它命名空间或中央服配置：
 
 ```text
-SHARED_CONTEXT_PLUGIN_LLM_ENABLED=auto
-SHARED_CONTEXT_PLUGIN_LLM_ENDPOINT=        # 未设置时读取 CHAT_ENDPOINT
-SHARED_CONTEXT_PLUGIN_LLM_MODEL=           # 未设置时读取 CHAT_MODEL
-SHARED_CONTEXT_PLUGIN_LLM_API_KEY=         # 可选直接覆盖
-SHARED_CONTEXT_PLUGIN_LLM_API_KEY_ENV=CHAT_API_KEY
+SHARED_CONTEXT_PLUGIN_LLM_ENABLED=auto     # auto 仅在 endpoint、model、key 全部可解析时启用
+SHARED_CONTEXT_PLUGIN_LLM_ENDPOINT=
+SHARED_CONTEXT_PLUGIN_LLM_MODEL=
+SHARED_CONTEXT_PLUGIN_LLM_API_KEY=         # 可直接提供 key
+SHARED_CONTEXT_PLUGIN_LLM_API_KEY_ENV=     # 或填写保存 key 的环境变量名
 SHARED_CONTEXT_PLUGIN_LLM_TIMEOUT_SECONDS=8
 ```
+
+`auto` 下配置不完整时关闭客户端 LLM，并继续使用对应 Route 的确定性结果；显式启用时配置不完整则启动失败并指出缺失项。两种情况都不尝试其它变量名。
 
 ## 5. 聊天记录策略
 

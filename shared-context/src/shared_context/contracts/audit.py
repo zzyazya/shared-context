@@ -24,17 +24,17 @@ class AuditLog:
         payload: dict[str, Any] | None = None,
         target: Path | None = None,
     ) -> None:
-        self.store.append_jsonl(
-            target or (self.paths.logs / "audit.jsonl"),
-            {
-                "time": now_iso(),
-                "event_type": event_type,
-                "actor_user_id": actor_user_id,
-                "action": action,
-                "decision": decision,
-                "reason": reason,
-                "resource_id": resource_id,
-                "payload": payload or {},
-            },
-        )
-
+        with self.store.lock():
+            self.store.append_jsonl(
+                target or (self.paths.logs / "audit.jsonl"),
+                {
+                    "time": now_iso(),
+                    "event_type": event_type,
+                    "actor_user_id": actor_user_id,
+                    "action": action,
+                    "decision": decision,
+                    "reason": reason,
+                    "resource_id": resource_id,
+                    "payload": payload or {},
+                },
+            )

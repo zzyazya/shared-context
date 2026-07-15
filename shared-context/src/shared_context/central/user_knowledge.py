@@ -1,0 +1,1874 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterator, Mapping
+
+from ..contracts.governance import (
+    AuthenticatedPrincipal,
+    GovernedScopeDirectory,
+    attest_scopes,
+)
+from ..contracts.paths import ContextPaths
+from ..contracts.sqlite_runtime import (
+    initialize_runtime_sqlite_statements,
+    open_runtime_sqlite,
+    secure_checkpoint_runtime_sqlite,
+    sqlite_schema_statements,
+)
+from ..contracts.utils import now_iso, sha256_text
+from ..plugin.user_distillation.models import CARD_TYPES, EVIDENCE_MODES, WORK_DOMAINS
+from .generated_assets import (
+    CentralGeneratedAssetRepository,
+    GeneratedRouteDecision,
+    GeneratedRouteStrategy,
+)
+from .steward_llm import (
+    CentralStewardLLMError,
+    central_steward_input_upper_bound,
+    central_steward_json,
+)
+
+
+USER_ROUTE_SCOPE = "user_distillation"
+USER_PROPOSAL_SCHEMA = "user_knowledge_change.v1"
+USER_DECISIONS = {"new", "evolve", "duplicate", "new_sense", "conflict", "supersede"}
+CENTRAL_REPLAY_RESULT_RETENTION_DAYS = 14
+CENTRAL_REPLAY_RELATION_KINDS = frozenset(
+    {
+        "proposal_id",
+        "proposal_payload_hash",
+        "local_resource_revision",
+        "canonical_resource_id",
+        "evidence_attestation_ref",
+        "evidence_claim_id",
+    }
+)
+FORBIDDEN_PROPOSAL_KEYS = {
+    "raw_chat",
+    "prompt",
+    "response",
+    "reasoning",
+    "transcript_ref",
+    "source_ref_id",
+    "source_hmac_digest",
+    "source_range",
+    "window_id",
+    "session_id",
+    "absolute_path",
+    "locator",
+    "source_workspace_ids",
+    "tool_count",
+    "message_count",
+    "efficiency",
+    "performance",
+    "owner_text",
+    "structured_patch_or_owner_text",
+}
+
+# User proposals cross the raw-conversation boundary.  Their schema is closed
+# at every semantic object boundary so that a renamed or nested raw field can
+# never be persisted in pending storage or forwarded to the central steward.
+USER_PROPOSAL_FIELDS = frozenset(
+    {
+        "proposal_id",
+        "proposal_payload_hash",
+        "route_scope",
+        "resource_type",
+        "owner_user_id",
+        "origin_endpoint_id",
+        "local_resource_id",
+        "local_revision",
+        "local_content_hash",
+        "canonical_resource_id",
+        "base_canonical_revision",
+        "base_canonical_content_hash",
+        "proposed_content_body",
+        "route_payload",
+        "source_fingerprints",
+        "governance_run_id",
+        "submitted_at",
+    }
+)
+USER_ROUTE_PAYLOAD_FIELDS = frozenset(
+    {
+        "schema_version",
+        "manifest",
+        "acl_partition",
+        "change_kind",
+        "claim_basis",
+        "proposed_maintenance_state",
+        "owner_action",
+        "candidate_match_keys",
+        "scope_application_attestations",
+        "coverage_digest",
+        "evidence_count",
+        "evidence_mode",
+        "relation_refs",
+        "method_component_refs",
+    }
+)
+USER_MANIFEST_FIELDS = frozenset(
+    {
+        "route_scope",
+        "resource_type",
+        "title",
+        "summary",
+        "work_domain",
+        "candidate_anchor",
+        "governed_scope_applications",
+        "domain_tags",
+        "problem_types",
+        "question_types",
+        "future_use_questions",
+        "relation_refs",
+        "claim_basis",
+        "confirmation_state",
+        "maintenance_state",
+        "lifecycle_status",
+        "lifecycle_epoch",
+    }
+)
+USER_SCOPE_APPLICATION_FIELDS = frozenset(
+    {"scope_ref", "scope_role", "transfer_basis", "safety_generalization_hash"}
+)
+USER_SCOPE_ATTESTATION_FIELDS = frozenset(
+    {
+        "scope_ref",
+        "scope_role",
+        "transfer_basis",
+        "safety_generalization_hash",
+        "expected_acl_version",
+        "observed_scope_lifecycle_epoch",
+        "coverage_digest",
+        "evidence_count",
+        "evidence_mode",
+    }
+)
+USER_COMPONENT_FIELDS = frozenset(
+    {
+        "component_ref_id",
+        "component_target",
+        "step_key",
+        "component_slot_key",
+        "component_role",
+        "component_kind",
+        "requiredness",
+        "purpose",
+        "input_contract",
+        "output_contract",
+        "quality_contract",
+        "substitution_contract",
+        "expected_canonical_artifact_record_revision",
+        "expected_full_content_digest",
+        "content_strategy",
+        "binding_generation",
+    }
+)
+USER_PROPOSAL_MAX_BYTES = 256_000
+USER_CONTENT_MAX_CHARS = 24_000
+USER_CONTENT_MAX_BYTES = 96_000
+USER_FIELD_MAX_BYTES = 4_096
+USER_RELATION_TYPES = frozenset(
+    {
+        "lexicon_explains_lens",
+        "lens_guides_method",
+        "method_uses_term",
+        "method_uses_component",
+        "method_variant_of",
+        "protocol_clarifies_term",
+        "card_supported_by_artifact",
+        "card_supersedes_card",
+    }
+)
+SHA256_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def central_user_budget_limits() -> dict[str, int]:
+    return {
+        "max_calls": max(
+            1,
+            int(os.environ.get("SHARED_CONTEXT_CENTRAL_USER_DAILY_CALLS", "32")),
+        ),
+        "max_input_tokens": max(
+            1_000,
+            int(
+                os.environ.get(
+                    "SHARED_CONTEXT_CENTRAL_USER_DAILY_INPUT_TOKENS",
+                    "320000",
+                )
+            ),
+        ),
+        "max_output_tokens": max(
+            1_000,
+            int(
+                os.environ.get(
+                    "SHARED_CONTEXT_CENTRAL_USER_DAILY_OUTPUT_TOKENS",
+                    "80000",
+                )
+            ),
+        ),
+    }
+
+
+class CentralUserBudgetExceeded(RuntimeError):
+    pass
+
+
+class CentralUserReplayInvalidated(CentralUserBudgetExceeded):
+    pass
+
+
+class CentralUserReplayCleanupError(OSError):
+    pass
+
+
+class CentralUserBudgetLedger:
+    """Owner-day budget aggregated across every endpoint."""
+
+    def __init__(self, paths: ContextPaths | Path) -> None:
+        self.paths = paths if isinstance(paths, ContextPaths) else ContextPaths(Path(paths))
+        self.root = self.paths.team_root / "runtime" / "user-distillation"
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.root / "central-budget.db"
+        initialize_runtime_sqlite_statements(
+            self.db_path,
+            schema_statements=sqlite_schema_statements(
+                """
+                CREATE TABLE IF NOT EXISTS reservations(
+                    reservation_id TEXT PRIMARY KEY,
+                    owner_user_id TEXT NOT NULL,
+                    budget_day TEXT NOT NULL,
+                    operation TEXT NOT NULL,
+                    reserved_input_tokens INTEGER NOT NULL,
+                    reserved_output_tokens INTEGER NOT NULL,
+                    actual_input_tokens INTEGER NOT NULL,
+                    actual_output_tokens INTEGER NOT NULL,
+                    state TEXT NOT NULL,
+                    result_json TEXT NOT NULL,
+                    result_hash TEXT NOT NULL,
+                    result_state TEXT NOT NULL,
+                    compacted_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS reservation_relations(
+                    reservation_id TEXT NOT NULL,
+                    owner_user_id TEXT NOT NULL,
+                    relation_kind TEXT NOT NULL,
+                    relation_ref TEXT NOT NULL,
+                    PRIMARY KEY(reservation_id, relation_kind, relation_ref)
+                );
+                CREATE INDEX IF NOT EXISTS reservation_relations_lookup
+                    ON reservation_relations(owner_user_id, relation_kind, relation_ref);
+                CREATE TABLE IF NOT EXISTS invalidated_replay_relations(
+                    owner_user_id TEXT NOT NULL,
+                    relation_kind TEXT NOT NULL,
+                    relation_ref TEXT NOT NULL,
+                    invalidation_reason TEXT NOT NULL,
+                    invalidated_at TEXT NOT NULL,
+                    PRIMARY KEY(owner_user_id, relation_kind, relation_ref)
+                );
+                """
+            ),
+        )
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            yield connection
+            connection.execute("COMMIT")
+        except Exception:
+            connection.execute("ROLLBACK")
+            raise
+        finally:
+            connection.close()
+
+    def reserve(
+        self,
+        *,
+        reservation_id: str,
+        owner_user_id: str,
+        operation: str,
+        input_tokens: int,
+        output_tokens: int,
+        max_calls: int = 32,
+        max_input_tokens: int = 320_000,
+        max_output_tokens: int = 80_000,
+        replay_relations: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        day = datetime.now(timezone.utc).date().isoformat()
+        relations = normalize_replay_relations(replay_relations)
+        with self.transaction() as connection:
+            self._assert_relations_not_invalidated(
+                connection,
+                owner_user_id,
+                relations,
+            )
+            existing = connection.execute(
+                "SELECT * FROM reservations WHERE reservation_id=?", (reservation_id,)
+            ).fetchone()
+            if existing:
+                if (
+                    existing["owner_user_id"] != owner_user_id
+                    or existing["operation"] != operation
+                    or int(existing["reserved_input_tokens"]) != max(0, int(input_tokens))
+                    or int(existing["reserved_output_tokens"]) != max(0, int(output_tokens))
+                ):
+                    raise CentralUserBudgetExceeded("central_budget_reservation_conflict")
+                stored_relations = self._reservation_relations(
+                    connection,
+                    reservation_id,
+                )
+                if stored_relations != relations:
+                    raise CentralUserBudgetExceeded(
+                        "central_budget_reservation_relations_conflict"
+                    )
+                return dict(existing)
+            usage = connection.execute(
+                """
+                SELECT COUNT(*) calls,
+                       COALESCE(SUM(
+                           CASE WHEN state='settled' THEN actual_input_tokens
+                                ELSE reserved_input_tokens END
+                       ),0) input_tokens,
+                       COALESCE(SUM(
+                           CASE WHEN state='settled' THEN actual_output_tokens
+                                ELSE reserved_output_tokens END
+                       ),0) output_tokens
+                FROM reservations
+                WHERE owner_user_id=? AND budget_day=?
+                  AND state IN ('reserved','inflight','settled','unknown')
+                """,
+                (owner_user_id, day),
+            ).fetchone()
+            if (
+                int(usage["calls"]) + 1 > max_calls
+                or int(usage["input_tokens"]) + input_tokens > max_input_tokens
+                or int(usage["output_tokens"]) + output_tokens > max_output_tokens
+            ):
+                raise CentralUserBudgetExceeded("central_owner_day_budget_exhausted")
+            connection.execute(
+                """
+                INSERT INTO reservations(
+                    reservation_id, owner_user_id, budget_day, operation,
+                    reserved_input_tokens, reserved_output_tokens,
+                    actual_input_tokens, actual_output_tokens, state,
+                    result_json, result_hash, result_state, compacted_at,
+                    created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,0,0,'reserved','','','none','',?,?)
+                """,
+                (
+                    reservation_id,
+                    owner_user_id,
+                    day,
+                    operation,
+                    max(0, input_tokens),
+                    max(0, output_tokens),
+                    now_iso(),
+                    now_iso(),
+                ),
+            )
+            connection.executemany(
+                """
+                INSERT INTO reservation_relations(
+                    reservation_id, owner_user_id, relation_kind, relation_ref
+                ) VALUES(?,?,?,?)
+                """,
+                [
+                    (reservation_id, owner_user_id, relation_kind, relation_ref)
+                    for relation_kind, relation_ref in relations
+                ],
+            )
+            return dict(
+                connection.execute(
+                    "SELECT * FROM reservations WHERE reservation_id=?",
+                    (reservation_id,),
+                ).fetchone()
+            )
+
+    def mark_inflight(self, reservation_id: str) -> None:
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT state FROM reservations WHERE reservation_id=?",
+                (reservation_id,),
+            ).fetchone()
+            if not row:
+                raise KeyError("central_budget_reservation_not_found")
+            if row["state"] == "inflight":
+                return
+            if row["state"] != "reserved":
+                raise CentralUserBudgetExceeded(
+                    "central_budget_reservation_already_closed"
+                )
+            connection.execute(
+                "UPDATE reservations SET state='inflight', updated_at=? WHERE reservation_id=?",
+                (now_iso(), reservation_id),
+            )
+
+    def settle(
+        self,
+        reservation_id: str,
+        *,
+        input_tokens: int,
+        output_tokens: int,
+        state: str,
+        result: Mapping[str, Any] | None = None,
+    ) -> None:
+        if state not in {"settled", "unknown", "cancelled"}:
+            raise ValueError("central_budget_settlement_invalid")
+        actual_input = 0 if state == "cancelled" else max(0, int(input_tokens))
+        actual_output = 0 if state == "cancelled" else max(0, int(output_tokens))
+        result_json = canonical_json(dict(result)) if result is not None else ""
+        result_hash = sha256_text(result_json) if result_json else ""
+        if state == "settled" and not result_json:
+            raise ValueError("central_budget_settled_result_required")
+        if state != "settled" and result_json:
+            raise ValueError("central_budget_terminal_result_forbidden")
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM reservations WHERE reservation_id=?", (reservation_id,)
+            ).fetchone()
+            if not row:
+                raise KeyError("central_budget_reservation_not_found")
+            if (
+                actual_input > int(row["reserved_input_tokens"])
+                or actual_output > int(row["reserved_output_tokens"])
+            ):
+                raise CentralUserBudgetExceeded(
+                    "central_budget_settlement_exceeds_reservation"
+                )
+            if row["state"] not in {"reserved", "inflight"}:
+                if (
+                    row["state"] == state
+                    and int(row["actual_input_tokens"]) == actual_input
+                    and int(row["actual_output_tokens"]) == actual_output
+                    and str(row["result_hash"]) == result_hash
+                ):
+                    return
+                raise CentralUserBudgetExceeded(
+                    "central_budget_settlement_conflict"
+                )
+            connection.execute(
+                """
+                UPDATE reservations SET actual_input_tokens=?, actual_output_tokens=?,
+                    state=?, result_json=?, result_hash=?, result_state=?, updated_at=?
+                WHERE reservation_id=?
+                """,
+                (
+                    actual_input,
+                    actual_output,
+                    state,
+                    result_json,
+                    result_hash,
+                    "replayable" if state == "settled" else "none",
+                    now_iso(),
+                    reservation_id,
+                ),
+            )
+
+    def compact_settled_result(
+        self,
+        reservation_id: str,
+        *,
+        owner_user_id: str,
+    ) -> dict[str, Any]:
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM reservations WHERE reservation_id=?",
+                (reservation_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError("central_budget_reservation_not_found")
+            if row["owner_user_id"] != owner_user_id:
+                raise PermissionError("central_budget_reservation_owner_mismatch")
+            if row["state"] != "settled" or not row["result_hash"]:
+                raise CentralUserBudgetExceeded(
+                    "central_budget_settled_result_required"
+                )
+            if row["result_state"] == "replayable":
+                connection.execute(
+                    """
+                    UPDATE reservations SET result_json='', result_state='compacted',
+                        compacted_at=?, updated_at=? WHERE reservation_id=?
+                    """,
+                    (now_iso(), now_iso(), reservation_id),
+                )
+            elif row["result_state"] != "compacted":
+                raise CentralUserBudgetExceeded(
+                    "central_budget_result_state_invalid"
+                )
+        secure_checkpoint_runtime_sqlite(self.db_path)
+        return self.get(reservation_id) or {}
+
+    def prune_replay_results(
+        self,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        current = now or datetime.now(timezone.utc)
+        cutoff = (
+            current - timedelta(days=CENTRAL_REPLAY_RESULT_RETENTION_DAYS)
+        ).isoformat(timespec="seconds")
+        compacted_at = current.isoformat(timespec="seconds")
+        with self.transaction() as connection:
+            changed = connection.execute(
+                """
+                UPDATE reservations SET result_json='', result_state='compacted',
+                    compacted_at=?, updated_at=?
+                WHERE state='settled' AND result_state='replayable' AND created_at<?
+                """,
+                (compacted_at, compacted_at, cutoff),
+            ).rowcount
+        if changed:
+            secure_checkpoint_runtime_sqlite(self.db_path)
+        return {
+            "status": "ok",
+            "compacted_results": int(changed),
+            "retention_days": CENTRAL_REPLAY_RESULT_RETENTION_DAYS,
+        }
+
+    def invalidate_replay_relations(
+        self,
+        *,
+        owner_user_id: str,
+        replay_relations: Mapping[str, Any],
+        reason: str,
+    ) -> dict[str, Any]:
+        """Fence deleted semantic subjects and securely erase replay results.
+
+        The relation tombstones and reservation state transition share the same
+        IMMEDIATE transaction.  A racing reserve is therefore either included
+        in this cleanup or observes the tombstone and is rejected before an LLM
+        dispatch.  The checkpoint is intentionally retried even for an
+        idempotent call so a crash after COMMIT but before WAL truncation can be
+        repaired without recreating semantic payload.
+        """
+
+        owner = str(owner_user_id).strip()
+        if not owner:
+            raise ValueError("central_budget_replay_owner_required")
+        relations = normalize_replay_relations(replay_relations)
+        if not relations:
+            raise ValueError("central_budget_replay_relations_required")
+        invalidation_reason = str(reason).strip()
+        if (
+            not invalidation_reason
+            or len(invalidation_reason.encode("utf-8")) > 256
+            or any(ord(character) < 32 for character in invalidation_reason)
+        ):
+            raise ValueError("central_budget_replay_invalidation_reason_invalid")
+        timestamp = now_iso()
+        matched_ids: list[str] = []
+        newly_invalidated = 0
+        replay_results_compacted = 0
+        with self.transaction() as connection:
+            connection.execute(
+                """
+                CREATE TEMP TABLE current_replay_invalidations(
+                    relation_kind TEXT NOT NULL,
+                    relation_ref TEXT NOT NULL,
+                    PRIMARY KEY(relation_kind, relation_ref)
+                ) WITHOUT ROWID
+                """
+            )
+            connection.executemany(
+                """
+                INSERT INTO current_replay_invalidations(
+                    relation_kind, relation_ref
+                ) VALUES(?,?)
+                """,
+                relations,
+            )
+            for relation_kind, relation_ref in relations:
+                inserted = connection.execute(
+                    """
+                    INSERT OR IGNORE INTO invalidated_replay_relations(
+                        owner_user_id, relation_kind, relation_ref,
+                        invalidation_reason, invalidated_at
+                    ) VALUES(?,?,?,?,?)
+                    """,
+                    (
+                        owner,
+                        relation_kind,
+                        relation_ref,
+                        invalidation_reason,
+                        timestamp,
+                    ),
+                ).rowcount
+                newly_invalidated += int(inserted)
+            rows = connection.execute(
+                """
+                SELECT DISTINCT reservation.reservation_id
+                FROM reservation_relations AS reservation
+                JOIN current_replay_invalidations AS invalidation
+                  ON invalidation.relation_kind=reservation.relation_kind
+                 AND invalidation.relation_ref=reservation.relation_ref
+                WHERE reservation.owner_user_id=?
+                ORDER BY reservation.reservation_id
+                """,
+                (owner,),
+            ).fetchall()
+            matched_ids = [str(row["reservation_id"]) for row in rows]
+            for reservation_id in matched_ids:
+                reservation = connection.execute(
+                    "SELECT * FROM reservations WHERE reservation_id=?",
+                    (reservation_id,),
+                ).fetchone()
+                if reservation is None or reservation["owner_user_id"] != owner:
+                    raise CentralUserBudgetExceeded(
+                        "central_budget_replay_relation_owner_conflict"
+                    )
+                had_replay_result = bool(reservation["result_json"]) or (
+                    reservation["result_state"] == "replayable"
+                )
+                next_state = str(reservation["state"])
+                actual_input = int(reservation["actual_input_tokens"])
+                actual_output = int(reservation["actual_output_tokens"])
+                if next_state == "reserved":
+                    next_state = "cancelled"
+                    actual_input = 0
+                    actual_output = 0
+                elif next_state == "inflight":
+                    next_state = "unknown"
+                    actual_input = int(reservation["reserved_input_tokens"])
+                    actual_output = int(reservation["reserved_output_tokens"])
+                next_result_state = (
+                    "compacted"
+                    if reservation["state"] == "settled"
+                    and reservation["result_hash"]
+                    else "none"
+                )
+                compacted_at = (
+                    str(reservation["compacted_at"])
+                    or (timestamp if had_replay_result else "")
+                )
+                connection.execute(
+                    """
+                    UPDATE reservations SET state=?, actual_input_tokens=?,
+                        actual_output_tokens=?, result_json='', result_state=?,
+                        compacted_at=?, updated_at=? WHERE reservation_id=?
+                    """,
+                    (
+                        next_state,
+                        actual_input,
+                        actual_output,
+                        next_result_state,
+                        compacted_at,
+                        timestamp,
+                        reservation_id,
+                    ),
+                )
+                replay_results_compacted += int(had_replay_result)
+        try:
+            secure_checkpoint_runtime_sqlite(self.db_path)
+        except Exception as exc:
+            raise CentralUserReplayCleanupError(
+                "central_budget_replay_secure_checkpoint_failed"
+            ) from exc
+        return {
+            "status": "ok",
+            "matched_reservations": len(matched_ids),
+            "replay_results_compacted": replay_results_compacted,
+            "newly_invalidated_relations": newly_invalidated,
+        }
+
+    @staticmethod
+    def _reservation_relations(
+        connection: sqlite3.Connection,
+        reservation_id: str,
+    ) -> tuple[tuple[str, str], ...]:
+        rows = connection.execute(
+            """
+            SELECT relation_kind, relation_ref FROM reservation_relations
+            WHERE reservation_id=? ORDER BY relation_kind, relation_ref
+            """,
+            (reservation_id,),
+        ).fetchall()
+        return tuple(
+            (str(row["relation_kind"]), str(row["relation_ref"]))
+            for row in rows
+        )
+
+    @staticmethod
+    def _assert_relations_not_invalidated(
+        connection: sqlite3.Connection,
+        owner_user_id: str,
+        relations: tuple[tuple[str, str], ...],
+    ) -> None:
+        for relation_kind, relation_ref in relations:
+            invalidated = connection.execute(
+                """
+                SELECT 1 FROM invalidated_replay_relations
+                WHERE owner_user_id=? AND relation_kind=? AND relation_ref=?
+                """,
+                (owner_user_id, relation_kind, relation_ref),
+            ).fetchone()
+            if invalidated is not None:
+                raise CentralUserReplayInvalidated(
+                    "central_budget_replay_relation_invalidated"
+                )
+
+    def get(self, reservation_id: str) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM reservations WHERE reservation_id=?",
+                (reservation_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = open_runtime_sqlite(self.db_path)
+        connection.isolation_level = None
+        return connection
+
+
+UserStewardCallable = Callable[[dict[str, Any], int], dict[str, Any]]
+
+
+class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
+    route_scope = USER_ROUTE_SCOPE
+    supported_resource_types = CARD_TYPES
+
+    def __init__(
+        self,
+        repository: CentralGeneratedAssetRepository,
+        *,
+        scope_directory: GovernedScopeDirectory,
+        analyzer: UserStewardCallable | None = None,
+        budget: CentralUserBudgetLedger | None = None,
+        top_k: int = 8,
+    ) -> None:
+        self.repository = repository
+        self.scope_directory = scope_directory
+        self.analyzer = analyzer
+        self.budget = budget or CentralUserBudgetLedger(repository.paths)
+        self.top_k = max(1, min(int(top_k), 20))
+
+    def validate_proposal(
+        self,
+        proposal: Mapping[str, Any],
+        principal: AuthenticatedPrincipal,
+    ) -> None:
+        validate_user_proposal_shape(proposal)
+        if proposal.get("route_scope") != self.route_scope:
+            raise ValueError("user_proposal_route_scope_invalid")
+        if proposal.get("owner_user_id") != principal.user_id:
+            raise PermissionError("user_proposal_owner_mismatch")
+        if proposal.get("origin_endpoint_id") != principal.endpoint_id:
+            raise PermissionError("user_proposal_endpoint_mismatch")
+        if proposal.get("resource_type") not in CARD_TYPES:
+            raise ValueError("user_proposal_card_type_invalid")
+        route_payload = dict(proposal.get("route_payload", {}))
+        if route_payload.get("schema_version") != USER_PROPOSAL_SCHEMA:
+            raise ValueError("user_proposal_schema_invalid")
+        manifest = safe_user_manifest(route_payload.get("manifest", {}))
+        if manifest.get("work_domain") not in WORK_DOMAINS:
+            raise ValueError("user_proposal_work_domain_invalid")
+        if manifest.get("confirmation_state", "inferred") != "inferred":
+            raise ValueError("user_proposal_cannot_assert_confirmation")
+        if not manifest.get("future_use_questions") or not manifest.get("candidate_anchor"):
+            raise ValueError("user_proposal_future_use_contract_incomplete")
+        if route_payload.get("owner_action") not in {"none", "teach", "correct"}:
+            raise ValueError("user_proposal_owner_action_invalid")
+        if route_payload.get("change_kind") == "supersede" and not (
+            route_payload.get("owner_action") == "correct"
+            and route_payload.get("claim_basis") in {"owner_correction", "explicit_owner_statement"}
+        ):
+            raise PermissionError("user_supersede_requires_verified_owner_correction")
+        acl_partition = dict(route_payload.get("acl_partition", {}))
+        if acl_partition != {
+            "kind": "owner_private",
+            "owner_user_id": principal.user_id,
+        }:
+            raise PermissionError("user_proposal_owner_private_partition_required")
+        coverage_digest = str(route_payload.get("coverage_digest", ""))
+        if not SHA256_PATTERN.fullmatch(coverage_digest):
+            raise ValueError("user_proposal_coverage_digest_invalid")
+        if int(route_payload.get("evidence_count", 0) or 0) < 1:
+            raise ValueError("user_proposal_evidence_count_invalid")
+        if str(route_payload.get("evidence_mode", "")) not in EVIDENCE_MODES:
+            raise ValueError("user_proposal_evidence_mode_invalid")
+        assert_no_forbidden_user_fields(proposal)
+        attestations = route_payload.get("scope_application_attestations", [])
+        if not isinstance(attestations, list):
+            raise ValueError("user_scope_attestations_required")
+        validate_scope_application_contract(manifest, attestations)
+        validate_canonical_scope_expansion(self.repository, proposal, manifest)
+        attest_scopes(self.scope_directory, principal, attestations, "propose")
+        components = route_payload.get("method_component_refs", [])
+        validate_canonical_component_refs(components)
+
+    def partition_key(
+        self,
+        proposal: Mapping[str, Any],
+        principal: AuthenticatedPrincipal,
+    ) -> str:
+        route_payload = dict(proposal.get("route_payload", {}))
+        manifest = dict(route_payload.get("manifest", {}))
+        return sha256_text(
+            canonical_json(
+                {
+                    "owner_user_id": principal.user_id,
+                    "card_type": proposal.get("resource_type", ""),
+                    "work_domain": manifest.get("work_domain", ""),
+                    "scope_refs": sorted(
+                        str(item.get("scope_ref", ""))
+                        for item in route_payload.get("scope_application_attestations", [])
+                        if isinstance(item, dict)
+                    ),
+                }
+            )
+        )
+
+    def candidate_ids(
+        self,
+        repository: CentralGeneratedAssetRepository,
+        proposal: Mapping[str, Any],
+        principal: AuthenticatedPrincipal,
+    ) -> list[str]:
+        route_payload = dict(proposal.get("route_payload", {}))
+        desired_manifest = dict(route_payload.get("manifest", {}))
+        anchor = normalize_anchor(str(desired_manifest.get("candidate_anchor", "")))
+        domain = str(desired_manifest.get("work_domain", ""))
+        requested_id = str(proposal.get("canonical_resource_id", ""))
+        scored: list[tuple[int, str]] = []
+        for candidate in repository.candidate_manifests(principal, proposal):
+            if candidate.get("owner_user_id") != principal.user_id:
+                continue
+            candidate_id = str(candidate.get("canonical_resource_id", ""))
+            candidate_anchor = normalize_anchor(str(candidate.get("candidate_anchor", "")))
+            score = 100 if candidate_id == requested_id and requested_id else 0
+            if anchor and candidate_anchor == anchor:
+                score += 50
+            elif anchor and candidate_anchor and (anchor in candidate_anchor or candidate_anchor in anchor):
+                score += 20
+            if candidate.get("work_domain") == domain:
+                score += 10
+            if set(candidate.get("problem_types", [])) & set(desired_manifest.get("problem_types", [])):
+                score += 5
+            if score:
+                scored.append((score, candidate_id))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        return [item[1] for item in scored[: self.top_k]]
+
+    def decide(
+        self,
+        proposal: Mapping[str, Any],
+        current: Mapping[str, Any] | None,
+        candidates: list[Mapping[str, Any]],
+        principal: AuthenticatedPrincipal,
+    ) -> GeneratedRouteDecision:
+        route_payload = dict(proposal.get("route_payload", {}))
+        manifest = dict(route_payload.get("manifest", {}))
+        proposed_hash = str(proposal.get("local_content_hash", ""))
+        if current:
+            current_ref = dict(dict(current.get("heads", {})).get("latest_owner") or {})
+            if current_ref.get("canonical_content_hash") == proposed_hash:
+                return self._same_content_decision(
+                    proposal,
+                    current,
+                    engine_action="noop",
+                )
+        for candidate in candidates:
+            ref = dict(dict(candidate.get("heads", {})).get("latest_owner") or {})
+            if ref.get("canonical_content_hash") == proposed_hash:
+                return self._same_content_decision(
+                    proposal,
+                    candidate,
+                    engine_action="bind_existing",
+                )
+        if not current and not candidates:
+            return self._decision("new", proposal, None)
+        if not current and len(candidates) == 1:
+            candidate = candidates[0]
+            if (
+                normalize_anchor(str(candidate.get("candidate_anchor", "")))
+                == normalize_anchor(str(manifest.get("candidate_anchor", "")))
+                and candidate.get("work_domain") == manifest.get("work_domain")
+            ):
+                current = candidate
+
+        response = self._analyze(proposal, current, candidates, principal)
+        code = str(response.get("decision", ""))
+        if code not in USER_DECISIONS:
+            raise ValueError("user_central_decision_invalid")
+        allowed_ids = {str(item.get("canonical_resource_id", "")) for item in candidates}
+        if current:
+            allowed_ids.add(str(current.get("canonical_resource_id", "")))
+        selected_id = str(response.get("candidate_canonical_resource_id", ""))
+        if selected_id and selected_id not in allowed_ids:
+            raise ValueError("user_central_candidate_outside_top_k")
+        if code == "supersede" and not (
+            route_payload.get("owner_action") == "correct"
+            and route_payload.get("change_kind") == "supersede"
+        ):
+            raise PermissionError("user_central_supersede_not_owner_explicit")
+        content = str(response.get("canonical_content", "")) or str(proposal.get("proposed_content_body", ""))
+        if code == "duplicate":
+            candidate = next((item for item in candidates if item.get("canonical_resource_id") == selected_id), current)
+            return self._decision("duplicate", proposal, candidate, engine_action="bind_existing")
+        if code in {"conflict"}:
+            candidate = next((item for item in candidates if item.get("canonical_resource_id") == selected_id), current)
+            if candidate is None:
+                return self._decision("new_sense", proposal, None, content=content)
+            return self._decision(
+                "conflict",
+                proposal,
+                candidate,
+                content=content,
+                stale_base_action="review",
+                reason=str(response.get("reason", "semantic_conflict_requires_owner_review")),
+            )
+        if code == "new_sense":
+            return self._decision("new_sense", proposal, None, content=content)
+        candidate = next((item for item in candidates if item.get("canonical_resource_id") == selected_id), current)
+        if code in {"evolve", "supersede"} and candidate is None:
+            raise ValueError("user_central_evolve_candidate_required")
+        return self._decision(
+            code,
+            proposal,
+            candidate,
+            content=content,
+            stale_base_action="rebase" if code in {"evolve", "supersede"} else "conflict",
+            reason=str(response.get("reason", "")),
+        )
+
+    def _same_content_decision(
+        self,
+        proposal: Mapping[str, Any],
+        candidate: Mapping[str, Any],
+        *,
+        engine_action: str,
+    ) -> GeneratedRouteDecision:
+        duplicate = self._decision(
+            "duplicate",
+            proposal,
+            candidate,
+            engine_action=engine_action,
+        )
+        if normalized_user_revision_metadata(candidate) == (
+            normalized_user_revision_metadata(duplicate.manifest)
+        ):
+            return duplicate
+        return self._decision(
+            "evolve",
+            proposal,
+            candidate,
+            content=str(proposal.get("proposed_content_body", "")),
+            stale_base_action="rebase",
+            reason="same_content_canonical_metadata_changed",
+            same_content_revision_required=True,
+        )
+
+    def finalize_commit(
+        self,
+        proposal: Mapping[str, Any],
+        receipt: Mapping[str, Any],
+        principal: AuthenticatedPrincipal,
+    ) -> None:
+        del receipt
+        proposal_id = str(proposal.get("proposal_id", ""))
+        proposal_payload_hash = str(proposal.get("proposal_payload_hash", ""))
+        if not proposal_id or not proposal_payload_hash:
+            raise ValueError("central_budget_terminal_proposal_identity_required")
+        self.budget.invalidate_replay_relations(
+            owner_user_id=principal.user_id,
+            replay_relations={
+                "proposal_id": [proposal_id],
+                "proposal_payload_hash": [proposal_payload_hash],
+            },
+            reason="proposal_terminal",
+        )
+
+    def _analyze(
+        self,
+        proposal: Mapping[str, Any],
+        current: Mapping[str, Any] | None,
+        candidates: list[Mapping[str, Any]],
+        principal: AuthenticatedPrincipal,
+    ) -> dict[str, Any]:
+        compact_candidates = [compact_candidate(item) for item in candidates[: self.top_k]]
+        payload = {
+            "task": "user_knowledge_canonical_maintenance",
+            "allowed_decisions": sorted(USER_DECISIONS),
+            "proposal": safe_steward_proposal(proposal),
+            "current": compact_candidate(current) if current else None,
+            "candidates": compact_candidates,
+            "rules": {
+                "same_owner_only": principal.user_id,
+                "candidate_ids_must_come_from_input": True,
+                "cannot_confirm_or_share": True,
+                "cannot_expand_scope": True,
+                "cannot_read_component_content": True,
+            },
+        }
+        steward_task = "user_knowledge_canonical_maintenance.v1"
+        operation_id = sha256_text(
+            f"central-user-proposal:{proposal.get('proposal_id', '')}:{proposal.get('proposal_payload_hash', '')}"
+        )
+        input_tokens = central_steward_input_upper_bound(steward_task, payload)
+        output_tokens = 2_000
+        limits = central_user_budget_limits()
+        replay_relations = user_budget_replay_relations(
+            proposal,
+            current,
+            candidates,
+        )
+        attempt = 0
+        while True:
+            reservation_id = sha256_text(
+                f"{operation_id}:attempt:{attempt}"
+            )
+            existing = self.budget.get(reservation_id)
+            if existing is None:
+                self.budget.reserve(
+                    reservation_id=reservation_id,
+                    owner_user_id=principal.user_id,
+                    operation="canonical_maintenance",
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    replay_relations=replay_relations,
+                    **limits,
+                )
+                break
+            if (
+                existing["owner_user_id"] != principal.user_id
+                or existing["operation"] != "canonical_maintenance"
+                or int(existing["reserved_input_tokens"]) != input_tokens
+                or int(existing["reserved_output_tokens"]) != output_tokens
+            ):
+                raise CentralUserBudgetExceeded(
+                    "central_budget_reservation_conflict"
+                )
+            if existing["state"] == "settled":
+                if existing.get("result_state") == "compacted":
+                    attempt += 1
+                    continue
+                if existing.get("result_state") != "replayable":
+                    raise CentralUserBudgetExceeded("central_budget_result_state_invalid")
+                result = json.loads(str(existing["result_json"]) or "{}")
+                if not isinstance(result, dict) or not result:
+                    raise CentralUserBudgetExceeded(
+                        "central_budget_settled_result_missing"
+                    )
+                return result
+            if existing["state"] == "reserved":
+                self.budget.settle(
+                    reservation_id,
+                    input_tokens=0,
+                    output_tokens=0,
+                    state="cancelled",
+                )
+            elif existing["state"] == "inflight":
+                self.budget.settle(
+                    reservation_id,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    state="unknown",
+                )
+            attempt += 1
+        reservation = self.budget.get(reservation_id)
+        if reservation is None or reservation["state"] != "reserved":
+            raise CentralUserBudgetExceeded(
+                "central_budget_reservation_not_dispatchable"
+            )
+        completion_limit = int(reservation["reserved_output_tokens"])
+        if completion_limit <= 0:
+            raise CentralUserBudgetExceeded(
+                "central_budget_output_reservation_required"
+            )
+        try:
+            self.budget.mark_inflight(reservation_id)
+            result = (
+                self.analyzer(payload, completion_limit)
+                if self.analyzer
+                else central_steward_json(
+                    steward_task,
+                    payload,
+                    max_completion_tokens=completion_limit,
+                )
+            )
+            if not isinstance(result, dict):
+                raise ValueError("user_central_json_object_required")
+            self.budget.settle(
+                reservation_id,
+                input_tokens=input_tokens,
+                output_tokens=completion_limit,
+                state="settled",
+                result=result,
+            )
+            return result
+        except Exception:
+            current_budget = self.budget.get(reservation_id)
+            if current_budget and current_budget["state"] == "inflight":
+                self.budget.settle(
+                    reservation_id,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    state="unknown",
+                )
+            elif current_budget and current_budget["state"] == "reserved":
+                self.budget.settle(
+                    reservation_id,
+                    input_tokens=0,
+                    output_tokens=0,
+                    state="cancelled",
+                )
+            raise
+
+    def _decision(
+        self,
+        code: str,
+        proposal: Mapping[str, Any],
+        candidate: Mapping[str, Any] | None,
+        *,
+        engine_action: str = "create_revision",
+        content: str = "",
+        stale_base_action: str = "conflict",
+        reason: str = "",
+        same_content_revision_required: bool = False,
+    ) -> GeneratedRouteDecision:
+        route_payload = dict(proposal.get("route_payload", {}))
+        manifest = safe_user_manifest(route_payload.get("manifest", {}))
+        existing_attestations = [
+            dict(item)
+            for item in (candidate or {}).get("evidence_attestations", [])
+            if isinstance(item, dict)
+        ]
+        coverage_digest = str(route_payload.get("coverage_digest", ""))
+        attestation_ref = sha256_text(
+            f"user-evidence-attestation.v1:{proposal.get('owner_user_id', '')}:"
+            f"{proposal.get('origin_endpoint_id', '')}:{coverage_digest}"
+        )
+        existing_attestations = [
+            item for item in existing_attestations if item.get("attestation_ref") != attestation_ref
+        ]
+        existing_attestations.append(
+            {
+                "attestation_ref": attestation_ref,
+                "endpoint_subject_hash": sha256_text(
+                    f"{proposal.get('owner_user_id', '')}:{proposal.get('origin_endpoint_id', '')}"
+                ),
+                "coverage_digest": coverage_digest,
+                "evidence_count": int(route_payload.get("evidence_count", 0) or 0),
+                "evidence_mode": str(route_payload.get("evidence_mode", "")),
+                "state": "active",
+            }
+        )
+        manifest["scope_application_attestations"] = [
+            json.loads(json.dumps(item, ensure_ascii=False))
+            for item in route_payload.get("scope_application_attestations", [])
+        ]
+        manifest.update(
+            {
+                "confirmation_state": "inferred",
+                "candidate_anchor": manifest.get("candidate_anchor", ""),
+                "work_domain": manifest.get("work_domain", ""),
+                "problem_types": list(manifest.get("problem_types", []))[:20],
+                "question_types": list(manifest.get("question_types", []))[:20],
+                "future_use_questions": list(manifest.get("future_use_questions", []))[:10],
+                "maintenance_state": manifest.get("maintenance_state", "clean"),
+                "relation_refs": list(route_payload.get("relation_refs", []))[:20],
+                "method_component_refs": list(route_payload.get("method_component_refs", []))[:20],
+                "evidence_attestations": existing_attestations[-100:],
+            }
+        )
+        search_projection = {
+            "owner_user_id": proposal.get("owner_user_id", ""),
+            "resource_type": proposal.get("resource_type", ""),
+            "title": manifest.get("title", ""),
+            "summary": manifest.get("summary", ""),
+            "work_domain": manifest.get("work_domain", ""),
+            "candidate_anchor": manifest.get("candidate_anchor", ""),
+            "problem_types": manifest.get("problem_types", []),
+            "question_types": manifest.get("question_types", []),
+            "confirmation_state": "inferred",
+            "maintenance_state": manifest.get("maintenance_state", "clean"),
+        }
+        return GeneratedRouteDecision(
+            route_decision_code=code,
+            engine_action=engine_action,
+            canonical_resource_id=str((candidate or {}).get("canonical_resource_id", "")),
+            content=content or str(proposal.get("proposed_content_body", "")),
+            manifest=manifest,
+            search_projection=search_projection,
+            head_name="latest_owner",
+            stale_base_action=stale_base_action,
+            reason=reason,
+            actual_candidate_id=str((candidate or {}).get("canonical_resource_id", "")),
+            same_content_revision_required=same_content_revision_required,
+        )
+
+
+def normalized_user_revision_metadata(
+    manifest: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Canonical User metadata whose change requires an immutable revision.
+
+    Transport bindings, generated heads, confirmation access state, timestamps,
+    and catalog fields are intentionally excluded.  The remaining fields are
+    the semantic/evidence contract materialized into an exact User revision.
+    """
+
+    scalar_defaults = {
+        "title": "",
+        "summary": "",
+        "work_domain": "",
+        "candidate_anchor": "",
+        "claim_basis": "observed_pattern",
+        "maintenance_state": "clean",
+        "lifecycle_status": "active",
+    }
+    result: dict[str, Any] = {
+        field: str(manifest.get(field, default) or default)
+        for field, default in scalar_defaults.items()
+    }
+    for field in (
+        "domain_tags",
+        "problem_types",
+        "question_types",
+        "future_use_questions",
+    ):
+        raw = manifest.get(field, [])
+        values = raw if isinstance(raw, list) else []
+        result[field] = sorted(
+            {
+                str(item)
+                for item in values
+                if str(item)
+            }
+        )
+    for field in (
+        "governed_scope_applications",
+        "scope_application_attestations",
+        "relation_refs",
+        "method_component_refs",
+        "evidence_attestations",
+    ):
+        raw = manifest.get(field, [])
+        items = raw if isinstance(raw, list) else []
+        values = [
+            json.loads(canonical_json(item))
+            for item in items
+            if isinstance(item, Mapping)
+        ]
+        result[field] = sorted(values, key=canonical_json)
+    return result
+
+
+def safe_steward_proposal(proposal: Mapping[str, Any]) -> dict[str, Any]:
+    route_payload = dict(proposal.get("route_payload", {}))
+    return {
+        "proposal_id": proposal.get("proposal_id", ""),
+        "resource_type": proposal.get("resource_type", ""),
+        "proposed_content_body": str(proposal.get("proposed_content_body", "")),
+        "base_canonical_revision": int(proposal.get("base_canonical_revision", 0) or 0),
+        "base_canonical_content_hash": proposal.get("base_canonical_content_hash", ""),
+        "manifest": safe_user_manifest(route_payload.get("manifest", {})),
+        "candidate_match_keys": safe_candidate_match_keys(
+            route_payload.get("candidate_match_keys", {})
+        ),
+        "change_kind": route_payload.get("change_kind", ""),
+        "owner_action": route_payload.get("owner_action", "none"),
+        "method_component_refs": list(route_payload.get("method_component_refs", []))[:20],
+    }
+
+
+def user_budget_replay_relations(
+    proposal: Mapping[str, Any],
+    current: Mapping[str, Any] | None,
+    candidates: list[Mapping[str, Any]],
+) -> dict[str, list[str]]:
+    route_payload = dict(proposal.get("route_payload", {}))
+    canonical_ids = {
+        str(proposal.get("canonical_resource_id", "")),
+        str((current or {}).get("canonical_resource_id", "")),
+        *(
+            str(candidate.get("canonical_resource_id", ""))
+            for candidate in candidates
+        ),
+    }
+    coverage_digest = str(route_payload.get("coverage_digest", ""))
+    owner_user_id = str(proposal.get("owner_user_id", ""))
+    origin_endpoint_id = str(proposal.get("origin_endpoint_id", ""))
+    evidence_attestation_ref = (
+        sha256_text(
+            f"user-evidence-attestation.v1:{owner_user_id}:"
+            f"{origin_endpoint_id}:{coverage_digest}"
+        )
+        if owner_user_id and origin_endpoint_id and coverage_digest
+        else ""
+    )
+    local_revision_ref = local_resource_revision_ref(
+        str(proposal.get("local_resource_id", "")),
+        int(proposal.get("local_revision", 0) or 0),
+        str(proposal.get("local_content_hash", "")),
+    )
+    return {
+        "proposal_id": [str(proposal.get("proposal_id", ""))],
+        "proposal_payload_hash": [
+            str(proposal.get("proposal_payload_hash", ""))
+        ],
+        "local_resource_revision": [local_revision_ref],
+        "canonical_resource_id": sorted(item for item in canonical_ids if item),
+        "evidence_attestation_ref": [evidence_attestation_ref],
+    }
+
+
+def local_resource_revision_ref(
+    local_resource_id: str,
+    local_revision: int,
+    local_content_hash: str,
+) -> str:
+    if not local_resource_id or int(local_revision) < 1 or not local_content_hash:
+        return ""
+    return sha256_text(
+        "user-local-resource-revision.v1:"
+        f"{local_resource_id}:{int(local_revision)}:{local_content_hash}"
+    )
+
+
+def compact_candidate(value: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not value:
+        return {}
+    return {
+        "canonical_resource_id": value.get("canonical_resource_id", ""),
+        "resource_type": value.get("resource_type", ""),
+        "title": value.get("title", ""),
+        "summary": value.get("summary", ""),
+        "work_domain": value.get("work_domain", ""),
+        "candidate_anchor": value.get("candidate_anchor", ""),
+        "problem_types": list(value.get("problem_types", []))[:20],
+        "question_types": list(value.get("question_types", []))[:20],
+        "heads": dict(value.get("heads", {})),
+        "maintenance_state": value.get("maintenance_state", "clean"),
+    }
+
+
+def validate_canonical_component_refs(values: Any) -> None:
+    if not isinstance(values, list):
+        raise ValueError("user_method_component_refs_array_required")
+    allowed = {
+        "canonical_artifact_view",
+        "endpoint_scoped_binding_ref",
+        "unresolved_contract_ref",
+    }
+    for item in values:
+        if not isinstance(item, dict):
+            raise ValueError("user_method_component_ref_invalid")
+        require_closed_fields(item, USER_COMPONENT_FIELDS, "route_payload.method_component_refs[]")
+        target = item.get("component_target")
+        if not isinstance(target, dict) or target.get("kind") not in allowed:
+            raise ValueError("user_method_component_target_invalid")
+        target_kind = str(target["kind"])
+        required_fields = {
+            "canonical_artifact_view": {
+                "canonical_artifact_resource_id",
+                "canonical_artifact_view_id",
+                "canonical_view_revision",
+                "route_scope",
+                "governed_scope_ref",
+            },
+            "endpoint_scoped_binding_ref": {"binding_ref"},
+            "unresolved_contract_ref": {"contract_ref"},
+        }[target_kind]
+        if set(target) != {"kind", *required_fields}:
+            raise ValueError("user_method_component_target_shape_invalid")
+        for field in required_fields - {"canonical_view_revision"}:
+            if not isinstance(target.get(field), str) or not str(target[field]).strip():
+                raise ValueError("user_method_component_target_ref_required")
+        if target_kind == "canonical_artifact_view":
+            view_revision = target.get("canonical_view_revision")
+            if (
+                not isinstance(view_revision, int)
+                or isinstance(view_revision, bool)
+                or int(view_revision) < 1
+                or target.get("route_scope") != USER_ROUTE_SCOPE
+            ):
+                raise ValueError("user_method_component_view_contract_invalid")
+        serialized = canonical_json(target)
+        if "local_artifact_id" in serialized and target.get("kind") != "endpoint_scoped_binding_ref":
+            raise ValueError("bare_local_artifact_id_forbidden")
+        if str(item.get("requiredness", "optional")) not in {
+            "required",
+            "replaceable",
+            "optional",
+        }:
+            raise ValueError("user_method_component_requiredness_invalid")
+        if str(item.get("content_strategy", "local_only")) not in {
+            "owner_read_through",
+            "local_only",
+        }:
+            raise ValueError("user_method_component_content_strategy_invalid")
+        revision_value = item.get("expected_canonical_artifact_record_revision", 0)
+        if not isinstance(revision_value, int) or isinstance(revision_value, bool):
+            raise ValueError("user_method_component_revision_type_invalid")
+        revision = int(revision_value)
+        digest = str(item.get("expected_full_content_digest", ""))
+        strategy = str(item.get("content_strategy", "local_only"))
+        if target_kind == "canonical_artifact_view":
+            if (
+                strategy != "owner_read_through"
+                or revision < 1
+                or not SHA256_PATTERN.fullmatch(digest)
+            ):
+                raise ValueError("user_method_component_version_contract_invalid")
+        elif revision != 0 or digest or strategy != "local_only":
+            raise ValueError("user_method_component_version_contract_invalid")
+
+
+def validate_user_proposal_shape(proposal: Mapping[str, Any]) -> None:
+    if not isinstance(proposal, Mapping):
+        raise ValueError("user_proposal_object_required")
+    require_closed_fields(proposal, USER_PROPOSAL_FIELDS, "proposal")
+    validate_user_proposal_bounds(proposal)
+    for field in (
+        "proposal_id",
+        "proposal_payload_hash",
+        "route_scope",
+        "resource_type",
+        "owner_user_id",
+        "origin_endpoint_id",
+        "local_resource_id",
+        "local_content_hash",
+        "canonical_resource_id",
+        "base_canonical_content_hash",
+        "proposed_content_body",
+        "governance_run_id",
+        "submitted_at",
+    ):
+        require_string_field(proposal, field, "proposal")
+    for field in (
+        "local_revision",
+        "base_canonical_revision",
+    ):
+        require_integer_field(proposal, field, "proposal")
+    require_string_list(proposal.get("source_fingerprints"), "proposal.source_fingerprints")
+    route_payload = require_mapping(proposal.get("route_payload"), "route_payload")
+    require_closed_fields(route_payload, USER_ROUTE_PAYLOAD_FIELDS, "route_payload")
+
+    manifest = require_mapping(route_payload.get("manifest"), "route_payload.manifest")
+    require_closed_fields(manifest, USER_MANIFEST_FIELDS, "route_payload.manifest")
+    validate_mapping_list(
+        manifest.get("governed_scope_applications", []),
+        USER_SCOPE_APPLICATION_FIELDS,
+        "route_payload.manifest.governed_scope_applications",
+    )
+    validate_relation_refs(
+        manifest.get("relation_refs", []),
+        "route_payload.manifest.relation_refs",
+    )
+    for field in (
+        "route_scope",
+        "resource_type",
+        "title",
+        "summary",
+        "work_domain",
+        "candidate_anchor",
+        "claim_basis",
+        "confirmation_state",
+        "maintenance_state",
+        "lifecycle_status",
+    ):
+        if field in manifest:
+            require_string_field(manifest, field, "route_payload.manifest")
+    for field in (
+        "domain_tags",
+        "problem_types",
+        "question_types",
+        "future_use_questions",
+    ):
+        if field in manifest:
+            require_string_list(
+                manifest.get(field),
+                f"route_payload.manifest.{field}",
+            )
+
+    acl_partition = require_mapping(
+        route_payload.get("acl_partition"),
+        "route_payload.acl_partition",
+    )
+    require_closed_fields(
+        acl_partition,
+        frozenset({"kind", "owner_user_id"}),
+        "route_payload.acl_partition",
+    )
+    require_string_field(acl_partition, "kind", "route_payload.acl_partition")
+    require_string_field(
+        acl_partition,
+        "owner_user_id",
+        "route_payload.acl_partition",
+    )
+    candidate_keys = require_mapping(
+        route_payload.get("candidate_match_keys"),
+        "route_payload.candidate_match_keys",
+    )
+    require_closed_fields(
+        candidate_keys,
+        frozenset({"anchor", "domain", "problem_types", "question_types"}),
+        "route_payload.candidate_match_keys",
+    )
+    for field in ("anchor", "domain"):
+        if field in candidate_keys:
+            require_string_field(
+                candidate_keys,
+                field,
+                "route_payload.candidate_match_keys",
+            )
+    for field in ("problem_types", "question_types"):
+        if field in candidate_keys:
+            require_string_list(
+                candidate_keys.get(field),
+                f"route_payload.candidate_match_keys.{field}",
+            )
+    validate_mapping_list(
+        route_payload.get("scope_application_attestations", []),
+        USER_SCOPE_ATTESTATION_FIELDS,
+        "route_payload.scope_application_attestations",
+    )
+    validate_relation_refs(
+        route_payload.get("relation_refs", []),
+        "route_payload.relation_refs",
+    )
+    components = route_payload.get("method_component_refs", [])
+    if not isinstance(components, list):
+        raise ValueError("user_method_component_refs_array_required")
+    for item in components:
+        if not isinstance(item, Mapping):
+            raise ValueError("user_method_component_ref_invalid")
+        require_closed_fields(
+            item,
+            USER_COMPONENT_FIELDS,
+            "route_payload.method_component_refs[]",
+        )
+
+
+def validate_scope_application_contract(
+    manifest: Mapping[str, Any],
+    attestations: list[Any],
+) -> None:
+    applications = manifest.get("governed_scope_applications", [])
+    if not isinstance(applications, list) or not applications:
+        raise ValueError("user_governed_scope_applications_required")
+    if not attestations:
+        raise ValueError("user_scope_attestations_required")
+    app_by_ref: dict[str, Mapping[str, Any]] = {}
+    for raw in applications:
+        item = require_mapping(raw, "route_payload.manifest.governed_scope_applications[]")
+        for field in (
+            "scope_ref",
+            "scope_role",
+            "transfer_basis",
+            "safety_generalization_hash",
+        ):
+            require_string_field(
+                item,
+                field,
+                "route_payload.manifest.governed_scope_applications[]",
+            )
+        scope_ref = str(item.get("scope_ref", ""))
+        if not scope_ref or scope_ref in app_by_ref:
+            raise ValueError("user_scope_application_identity_invalid")
+        role = str(item.get("scope_role", ""))
+        transfer = str(item.get("transfer_basis", ""))
+        safety_hash = str(item.get("safety_generalization_hash", ""))
+        if role not in {"primary", "applicable"}:
+            raise ValueError("user_scope_application_role_invalid")
+        if transfer not in {
+            "current_work_application",
+            "repeated_cross_task",
+            "explicit_owner_transfer",
+        }:
+            raise ValueError("user_scope_application_transfer_invalid")
+        if transfer == "current_work_application" and role != "primary":
+            raise ValueError("user_current_work_scope_must_be_primary")
+        if transfer != "current_work_application" and not SHA256_PATTERN.fullmatch(
+            safety_hash
+        ):
+            raise ValueError("user_scope_safety_generalization_invalid")
+        if safety_hash and not SHA256_PATTERN.fullmatch(safety_hash):
+            raise ValueError("user_scope_safety_generalization_invalid")
+        app_by_ref[scope_ref] = item
+    primary = [
+        item
+        for item in app_by_ref.values()
+        if str(item.get("scope_role", "")) == "primary"
+    ]
+    if len(primary) != 1 or str(primary[0].get("transfer_basis", "")) != (
+        "current_work_application"
+    ):
+        raise ValueError("user_scope_exact_primary_current_required")
+    if any(
+        str(item.get("scope_role", "")) == "applicable"
+        and str(item.get("transfer_basis", "")) == "current_work_application"
+        for item in app_by_ref.values()
+    ):
+        raise ValueError("user_applicable_scope_transfer_required")
+    attestation_refs: set[str] = set()
+    for raw in attestations:
+        item = require_mapping(raw, "route_payload.scope_application_attestations[]")
+        scope_ref = str(item.get("scope_ref", ""))
+        application = app_by_ref.get(scope_ref)
+        if application is None or scope_ref in attestation_refs:
+            raise ValueError("user_scope_attestation_application_mismatch")
+        attestation_refs.add(scope_ref)
+        for field in (
+            "expected_acl_version",
+            "observed_scope_lifecycle_epoch",
+            "evidence_count",
+        ):
+            require_integer_field(
+                item,
+                field,
+                "route_payload.scope_application_attestations[]",
+            )
+        for field in (
+            "scope_ref",
+            "scope_role",
+            "transfer_basis",
+            "safety_generalization_hash",
+            "coverage_digest",
+            "evidence_mode",
+        ):
+            require_string_field(
+                item,
+                field,
+                "route_payload.scope_application_attestations[]",
+            )
+        if (
+            int(item.get("expected_acl_version", 0) or 0) < 1
+            or int(item.get("observed_scope_lifecycle_epoch", 0) or 0) < 1
+            or int(item.get("evidence_count", 0) or 0) < 1
+            or str(item.get("evidence_mode", "")) not in EVIDENCE_MODES
+            or not SHA256_PATTERN.fullmatch(str(item.get("coverage_digest", "")))
+        ):
+            raise ValueError("user_scope_attestation_semantics_invalid")
+        for field in (
+            "scope_role",
+            "transfer_basis",
+            "safety_generalization_hash",
+        ):
+            if str(item.get(field, "")) != str(application.get(field, "")):
+                raise ValueError("user_scope_attestation_application_mismatch")
+    if attestation_refs != set(app_by_ref):
+        raise ValueError("user_scope_attestation_application_mismatch")
+
+
+def validate_canonical_scope_expansion(
+    repository: CentralGeneratedAssetRepository,
+    proposal: Mapping[str, Any],
+    manifest: Mapping[str, Any],
+) -> None:
+    canonical_id = str(proposal.get("canonical_resource_id", ""))
+    base_revision = int(proposal.get("base_canonical_revision", 0) or 0)
+    if not canonical_id or base_revision < 1:
+        return
+    metadata = repository.get_revision_metadata(canonical_id, base_revision)
+    if not metadata:
+        raise ValueError("user_scope_expansion_base_revision_missing")
+    snapshot = metadata.get("revision_manifest_snapshot", {})
+    if not isinstance(snapshot, Mapping):
+        raise ValueError("user_scope_expansion_base_manifest_missing")
+    previous = {
+        str(item.get("scope_ref", ""))
+        for item in snapshot.get("governed_scope_applications", [])
+        if isinstance(item, Mapping) and item.get("scope_ref")
+    }
+    for raw in manifest.get("governed_scope_applications", []):
+        item = require_mapping(raw, "route_payload.manifest.governed_scope_applications[]")
+        scope_ref = str(item.get("scope_ref", ""))
+        if scope_ref in previous:
+            continue
+        if str(item.get("transfer_basis", "")) not in {
+            "repeated_cross_task",
+            "explicit_owner_transfer",
+        } or not SHA256_PATTERN.fullmatch(
+            str(item.get("safety_generalization_hash", ""))
+        ):
+            raise ValueError("user_scope_expansion_requires_safe_owner_transfer")
+
+
+def safe_user_manifest(value: Any) -> dict[str, Any]:
+    manifest = require_mapping(value, "route_payload.manifest")
+    return {
+        key: json.loads(json.dumps(manifest[key], ensure_ascii=False))
+        for key in USER_MANIFEST_FIELDS
+        if key in manifest
+    }
+
+
+def safe_candidate_match_keys(value: Any) -> dict[str, Any]:
+    candidate = require_mapping(value, "route_payload.candidate_match_keys")
+    allowed = {"anchor", "domain", "problem_types", "question_types"}
+    return {
+        key: json.loads(json.dumps(candidate[key], ensure_ascii=False))
+        for key in allowed
+        if key in candidate
+    }
+
+
+def validate_relation_refs(values: Any, path: str) -> None:
+    if not isinstance(values, list):
+        raise ValueError(f"user_proposal_array_required:{path}")
+    for item in values:
+        relation = require_mapping(item, f"{path}[]")
+        require_closed_fields(relation, frozenset({"relation_type", "target"}), f"{path}[]")
+        if str(relation.get("relation_type", "")) not in USER_RELATION_TYPES:
+            raise ValueError("user_relation_type_invalid")
+        target = require_mapping(relation.get("target"), f"{path}[].target")
+        kind = str(target.get("kind", ""))
+        field = {
+            "canonical_user_card": "canonical_resource_id",
+            "unresolved_relation_contract": "contract_ref",
+        }.get(kind)
+        if not field:
+            raise ValueError("user_relation_target_kind_invalid")
+        require_closed_fields(target, frozenset({"kind", field}), f"{path}[].target")
+
+
+def validate_mapping_list(values: Any, allowed: frozenset[str], path: str) -> None:
+    if not isinstance(values, list):
+        raise ValueError(f"user_proposal_array_required:{path}")
+    for item in values:
+        mapping = require_mapping(item, f"{path}[]")
+        require_closed_fields(mapping, allowed, f"{path}[]")
+
+
+def validate_user_proposal_bounds(proposal: Mapping[str, Any]) -> None:
+    serialized = canonical_json(proposal).encode("utf-8")
+    if len(serialized) > USER_PROPOSAL_MAX_BYTES:
+        raise ValueError("user_proposal_size_limit_exceeded")
+    content = str(proposal.get("proposed_content_body", ""))
+    if (
+        len(content) > USER_CONTENT_MAX_CHARS
+        or len(content.encode("utf-8")) > USER_CONTENT_MAX_BYTES
+    ):
+        raise ValueError("user_proposal_content_limit_exceeded")
+    validate_bounded_user_value(proposal, "proposal", depth=0)
+    raw_route_payload = proposal.get("route_payload", {})
+    route_payload = raw_route_payload if isinstance(raw_route_payload, Mapping) else {}
+    manifest = route_payload.get("manifest", {}) if isinstance(route_payload.get("manifest", {}), Mapping) else {}
+    limits = (
+        (manifest.get("governed_scope_applications", []), 20, "manifest_scopes"),
+        (manifest.get("domain_tags", []), 20, "manifest_domain_tags"),
+        (manifest.get("problem_types", []), 20, "manifest_problem_types"),
+        (manifest.get("question_types", []), 20, "manifest_question_types"),
+        (manifest.get("future_use_questions", []), 10, "manifest_future_questions"),
+        (manifest.get("relation_refs", []), 20, "manifest_relations"),
+        (route_payload.get("scope_application_attestations", []), 20, "scope_attestations"),
+        (route_payload.get("relation_refs", []), 20, "relation_refs"),
+        (route_payload.get("method_component_refs", []), 20, "method_components"),
+        (proposal.get("source_fingerprints", []), 100, "source_fingerprints"),
+    )
+    for value, limit, label in limits:
+        if not isinstance(value, list) or len(value) > limit:
+            raise ValueError(f"user_proposal_array_limit_exceeded:{label}")
+
+
+def validate_bounded_user_value(value: Any, path: str, *, depth: int) -> None:
+    if depth > 8:
+        raise ValueError("user_proposal_depth_limit_exceeded")
+    if isinstance(value, Mapping):
+        if len(value) > 64:
+            raise ValueError(f"user_proposal_object_limit_exceeded:{path}")
+        for key, item in value.items():
+            validate_bounded_user_value(item, f"{path}.{key}", depth=depth + 1)
+        return
+    if isinstance(value, list):
+        if len(value) > 100:
+            raise ValueError(f"user_proposal_array_limit_exceeded:{path}")
+        for index, item in enumerate(value):
+            validate_bounded_user_value(item, f"{path}[{index}]", depth=depth + 1)
+        return
+    if isinstance(value, str) and path != "proposal.proposed_content_body":
+        if len(value.encode("utf-8")) > USER_FIELD_MAX_BYTES:
+            raise ValueError(f"user_proposal_field_limit_exceeded:{path}")
+
+
+def require_mapping(value: Any, path: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"user_proposal_object_required:{path}")
+    return value
+
+
+def require_closed_fields(value: Mapping[str, Any], allowed: frozenset[str] | set[str], path: str) -> None:
+    unknown = sorted(str(key) for key in value if str(key) not in allowed)
+    if unknown:
+        raise ValueError(f"user_proposal_unknown_field:{path}.{unknown[0]}")
+
+
+def require_string_field(value: Mapping[str, Any], field: str, path: str) -> None:
+    if field not in value or not isinstance(value[field], str):
+        raise ValueError(f"user_proposal_string_required:{path}.{field}")
+
+
+def require_integer_field(value: Mapping[str, Any], field: str, path: str) -> None:
+    if (
+        field not in value
+        or not isinstance(value[field], int)
+        or isinstance(value[field], bool)
+    ):
+        raise ValueError(f"user_proposal_integer_required:{path}.{field}")
+
+
+def require_string_list(value: Any, path: str) -> None:
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise ValueError(f"user_proposal_string_array_required:{path}")
+
+
+def assert_no_forbidden_user_fields(value: Any, path: tuple[str, ...] = ()) -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            normalized = str(key).casefold()
+            if normalized in FORBIDDEN_PROPOSAL_KEYS:
+                raise ValueError(f"user_proposal_forbidden_field:{'.'.join((*path, str(key)))}")
+            assert_no_forbidden_user_fields(item, (*path, str(key)))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            assert_no_forbidden_user_fields(item, (*path, str(index)))
+
+
+def normalize_anchor(value: str) -> str:
+    return " ".join(str(value or "").casefold().split())[:200]
+
+
+def canonical_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def normalize_replay_relations(
+    value: Mapping[str, Any] | None,
+) -> tuple[tuple[str, str], ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, Mapping):
+        raise ValueError("central_budget_replay_relations_object_required")
+    unknown = sorted(set(str(key) for key in value) - CENTRAL_REPLAY_RELATION_KINDS)
+    if unknown:
+        raise ValueError(
+            "central_budget_replay_relation_kind_invalid:" + unknown[0]
+        )
+    normalized: set[tuple[str, str]] = set()
+    for raw_kind, raw_refs in value.items():
+        relation_kind = str(raw_kind)
+        if not isinstance(raw_refs, (list, tuple, set, frozenset)):
+            raise ValueError("central_budget_replay_relation_refs_array_required")
+        for raw_ref in raw_refs:
+            relation_ref = str(raw_ref).strip()
+            if not relation_ref:
+                continue
+            if (
+                len(relation_ref.encode("utf-8")) > 512
+                or any(ord(character) < 32 for character in relation_ref)
+            ):
+                raise ValueError("central_budget_replay_relation_ref_invalid")
+            normalized.add((relation_kind, relation_ref))
+    return tuple(sorted(normalized))

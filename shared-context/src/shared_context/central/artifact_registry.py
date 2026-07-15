@@ -1,0 +1,4663 @@
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import time
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterator, Mapping, Sequence
+from uuid import uuid4
+
+from ..contracts.artifact_access import (
+    artifact_read_grant_directive_digest,
+    artifact_read_grant_id,
+    artifact_read_grant_withdrawal_digest,
+    artifact_read_installation_proof_digest,
+)
+from ..contracts.sqlite_runtime import (
+    ensure_runtime_sqlite_wal,
+    open_runtime_sqlite,
+    sqlite_schema_statements,
+)
+from ..contracts.utils import now_iso, sha256_text
+
+
+SCHEMA_VERSION = "central_artifact_registry.v9"
+COMMAND_OPERATIONS = frozenset(
+    {
+        "publish_manifest",
+        "observe_version",
+        "move_binding",
+        "unregister_binding",
+        "revoke_canonical",
+        "grant_read_access",
+        "withdraw_read_access",
+    }
+)
+NON_TERMINAL = frozenset({"queued", "leased", "retryable", "review_required"})
+TERMINAL = frozenset({"completed", "rejected", "conflict", "cancelled"})
+READ_OPERATIONS = frozenset({"summary", "search", "line_range", "full_text"})
+ARTIFACT_ROUTE_SCOPES = frozenset(
+    {"project_context_assets", "design_thinking", "user_distillation"}
+)
+ARTIFACT_COMMAND_MAX_BYTES = 256_000
+ARTIFACT_COMMAND_MAX_DEPTH = 8
+ARTIFACT_COMMAND_MAX_ARRAY_ITEMS = 100
+ARTIFACT_COMMAND_MAX_STRING_BYTES = 24_000
+ARTIFACT_SEARCH_CANDIDATE_SCAN_BUDGET = 256
+ARTIFACT_SEARCH_INDEX_KIND = "sqlite_token_postings"
+ARTIFACT_SEARCH_MAX_QUERY_TERMS = 24
+ARTIFACT_SEARCH_MAX_RECALL_TERMS = 64
+ARTIFACT_SEARCH_MAX_DOCUMENT_TERMS = 768
+_SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+_ARTIFACT_COMMON_FIELDS = frozenset(
+    {
+        "operation",
+        "local_artifact_id",
+        "local_binding_id",
+        "local_record_revision",
+        "full_content_digest",
+        "canonical_resource_id",
+        "base_canonical_record_revision",
+        "base_canonical_content_digest",
+        "principal_user_id",
+        "principal_endpoint_id",
+    }
+)
+_ARTIFACT_PUBLISH_FIELDS = _ARTIFACT_COMMON_FIELDS | frozenset(
+    {
+        "bytes_hashed",
+        "file_size",
+        "visibility",
+        "scope_ref",
+        "canonical_key",
+        "artifact_view_id",
+        "artifact_view_revision",
+        "route_scope",
+        "view_scope_ref",
+        "manifest",
+        "read_operations",
+        "read_principals",
+        "read_scopes",
+        "acl_version",
+        "scope_lifecycle_epoch",
+        "reason",
+        "does_not_include_raw_text",
+    }
+)
+_ARTIFACT_OPERATION_FIELDS = {
+    "publish_manifest": _ARTIFACT_PUBLISH_FIELDS,
+    "observe_version": _ARTIFACT_PUBLISH_FIELDS,
+    "move_binding": _ARTIFACT_COMMON_FIELDS | frozenset({"source_binding_id", "binding_display"}),
+    "unregister_binding": _ARTIFACT_COMMON_FIELDS
+    | frozenset({"binding_display", "reason", "does_not_include_raw_text"}),
+    "revoke_canonical": _ARTIFACT_COMMON_FIELDS | frozenset({"scope_ref", "reason"}),
+    "grant_read_access": frozenset(
+        {
+            "operation",
+            "canonical_resource_id",
+            "canonical_view_id",
+            "expected_canonical_view_revision",
+            "route_scope",
+            "expected_canonical_record_revision",
+            "expected_full_content_digest",
+            "scope_ref",
+            "expected_acl_version",
+            "expected_scope_lifecycle_epoch",
+            "read_operations",
+            "expected_grant_id",
+            "expected_grant_revision",
+            "initiating_source_binding_id",
+            "initiating_endpoint_installation",
+            "basis_playbook_resource_id",
+            "basis_playbook_revision",
+            "basis_playbook_grant_id",
+        }
+    ),
+    "withdraw_read_access": frozenset(
+        {
+            "operation",
+            "canonical_resource_id",
+            "canonical_view_id",
+            "expected_canonical_view_revision",
+            "route_scope",
+            "scope_ref",
+            "expected_grant_id",
+            "expected_grant_revision",
+        }
+    ),
+}
+_PROJECT_CONTEXT_MANIFEST_FIELDS = frozenset(
+    {
+        "schema_version",
+        "resource_type",
+        "title",
+        "description",
+        "workspace_id",
+        "visibility",
+        "binding_display",
+        "repo_fingerprint",
+        "content_index",
+        "project_context_role",
+        "route_scope",
+        "does_not_include_raw_text",
+    }
+)
+_DESIGN_ARTIFACT_MANIFEST_FIELDS = frozenset(
+    {
+        "schema_version",
+        "resource_type",
+        "route_scope",
+        "title",
+        "description",
+        "artifact_role",
+        "binding_display",
+        "repo_fingerprint",
+        "governed_scope_type",
+        "governed_scope_id",
+        "governed_scope_ref",
+        "scope_acl_version",
+        "scope_lifecycle_epoch",
+        "design_domain",
+        "object_kind",
+        "object_level",
+        "design_object_key",
+        "parent_object_key",
+        "canonical_name",
+        "summary",
+        "module_terms",
+        "document_role",
+        "lifecycle_state",
+        "full_version_digest",
+        "does_not_include_raw_text",
+    }
+)
+_USER_ARTIFACT_MANIFEST_FIELDS = frozenset(
+    {
+        "schema_version",
+        "resource_type",
+        "title",
+        "description",
+        "content_strategy",
+        "route_scope",
+        "route_claims",
+        "repo_fingerprint",
+        "binding_display",
+        "does_not_include_raw_text",
+    }
+)
+_ARTIFACT_MANIFEST_FIELDS = {
+    "project_context_assets": _PROJECT_CONTEXT_MANIFEST_FIELDS,
+    "design_thinking": _DESIGN_ARTIFACT_MANIFEST_FIELDS,
+    "user_distillation": _USER_ARTIFACT_MANIFEST_FIELDS,
+}
+_INSTALLATION_PROOF_FIELDS = frozenset(
+    {
+        "grant_id",
+        "grant_revision",
+        "canonical_resource_id",
+        "canonical_view_id",
+        "canonical_view_revision",
+        "artifact_view_id",
+        "artifact_view_revision",
+        "route_scope",
+        "governed_scope_ref",
+        "source_binding_id",
+        "source_binding_revision",
+        "local_artifact_id",
+        "local_binding_id",
+        "local_record_revision",
+        "full_content_digest",
+        "scope_ref",
+        "acl_version",
+        "scope_lifecycle_epoch",
+        "operations",
+        "directive_digest",
+        "installation_state",
+        "installation_proof_digest",
+    }
+)
+_FORBIDDEN_ARTIFACT_KEYS = frozenset(
+    {
+        "raw_chat",
+        "prompt",
+        "response",
+        "reasoning",
+        "transcript",
+        "transcript_ref",
+        "locator",
+        "absolute_path",
+        "local_absolute_path",
+        "patch",
+    }
+)
+
+
+class CentralArtifactRegistryError(RuntimeError):
+    pass
+
+
+class CentralArtifactConflict(CentralArtifactRegistryError):
+    pass
+
+
+class CentralArtifactPermissionDenied(CentralArtifactRegistryError):
+    pass
+
+
+@dataclass(frozen=True)
+class AuthenticatedArtifactPrincipal:
+    user_id: str
+    endpoint_id: str
+    scope_grants: frozenset[str] = field(default_factory=frozenset)
+    maintainer_scopes: frozenset[str] = field(default_factory=frozenset)
+    is_admin: bool = False
+    scope_acl_versions: dict[str, int] = field(default_factory=dict)
+    scope_lifecycle_epochs: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def subject(self) -> str:
+        return f"user:{self.user_id}:endpoint:{self.endpoint_id}"
+
+
+@dataclass(frozen=True)
+class CentralReadDecision:
+    allowed: bool
+    reason: str
+    source_binding_id: str = ""
+    owner_user_id: str = ""
+    owner_endpoint_id: str = ""
+    full_content_digest: str = ""
+    local_artifact_id: str = ""
+    local_binding_id: str = ""
+    local_record_revision: int = 0
+    source_binding_revision: int = 0
+    governed_scope_ref: str = ""
+    grant_scope_ref: str = ""
+    acl_version: str = ""
+    canonical_record_revision: int = 0
+    scope_lifecycle_epoch: int = 0
+    grant_id: str = ""
+    grant_revision: int = 0
+    canonical_view_id: str = ""
+    canonical_view_revision: int = 0
+    artifact_view_id: str = ""
+    artifact_view_revision: int = 0
+    route_scope: str = ""
+    canonical_resource_id: str = ""
+
+
+class CentralArtifactRegistry:
+    """Standalone canonical Artifact command processor.
+
+    It deliberately has no dependency on the existing central Registry/Broker/HTTP stack.
+    Canonical record, binding, catalog cursor, change feed, commit journal, and terminal
+    receipt are committed in one SQLite WAL transaction.
+    """
+
+    def __init__(self, root: Path):
+        self.root = Path(root).expanduser().resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.root / "artifact-registry.db"
+        self._initialize()
+
+    def _connect(self) -> sqlite3.Connection:
+        return open_runtime_sqlite(self.db_path, foreign_keys=True)
+
+    @contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
+        db = self._connect()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def _initialize(self) -> None:
+        ensure_runtime_sqlite_wal(self.db_path)
+        with self._transaction() as db:
+            for statement in sqlite_schema_statements(
+                """
+                CREATE TABLE IF NOT EXISTS registry_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS canonical_artifacts(
+                    canonical_resource_id TEXT PRIMARY KEY,
+                    canonical_key TEXT NOT NULL UNIQUE,
+                    visibility TEXT NOT NULL,
+                    scope_ref TEXT NOT NULL,
+                    owner_user_id TEXT NOT NULL,
+                    lifecycle_status TEXT NOT NULL,
+                    canonical_record_revision INTEGER NOT NULL,
+                    full_content_digest TEXT NOT NULL,
+                    manifest_json TEXT NOT NULL,
+                    last_change_cursor INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS canonical_artifact_bindings(
+                    source_binding_id TEXT PRIMARY KEY,
+                    canonical_resource_id TEXT NOT NULL REFERENCES canonical_artifacts(canonical_resource_id) ON DELETE CASCADE,
+                    owner_user_id TEXT NOT NULL,
+                    owner_endpoint_id TEXT NOT NULL,
+                    local_artifact_id TEXT NOT NULL,
+                    local_binding_id TEXT NOT NULL,
+                    local_record_revision INTEGER NOT NULL,
+                    binding_key TEXT NOT NULL UNIQUE,
+                    full_content_digest TEXT NOT NULL,
+                    binding_revision INTEGER NOT NULL,
+                    binding_status TEXT NOT NULL,
+                    endpoint_status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS canonical_artifact_views(
+                    canonical_view_id TEXT PRIMARY KEY,
+                    canonical_resource_id TEXT NOT NULL REFERENCES canonical_artifacts(canonical_resource_id) ON DELETE CASCADE,
+                    route_scope TEXT NOT NULL,
+                    governed_scope_ref TEXT NOT NULL,
+                    visibility TEXT NOT NULL,
+                    owner_user_id TEXT NOT NULL,
+                    lifecycle_status TEXT NOT NULL,
+                    view_revision INTEGER NOT NULL,
+                    manifest_json TEXT NOT NULL,
+                    last_change_cursor INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(canonical_resource_id, route_scope, governed_scope_ref)
+                );
+                CREATE TABLE IF NOT EXISTS artifact_read_grants(
+                    grant_id TEXT PRIMARY KEY,
+                    canonical_resource_id TEXT NOT NULL REFERENCES canonical_artifacts(canonical_resource_id) ON DELETE CASCADE,
+                    canonical_view_id TEXT NOT NULL REFERENCES canonical_artifact_views(canonical_view_id) ON DELETE CASCADE,
+                    canonical_view_revision INTEGER NOT NULL,
+                    route_scope TEXT NOT NULL,
+                    owner_user_id TEXT NOT NULL,
+                    scope_ref TEXT NOT NULL,
+                    acl_version INTEGER NOT NULL,
+                    scope_lifecycle_epoch INTEGER NOT NULL,
+                    operations_json TEXT NOT NULL,
+                    principals_json TEXT NOT NULL,
+                    canonical_record_revision INTEGER NOT NULL,
+                    full_content_digest TEXT NOT NULL,
+                    grant_revision INTEGER NOT NULL,
+                    state TEXT NOT NULL,
+                    basis_playbook_resource_id TEXT NOT NULL DEFAULT '',
+                    basis_playbook_revision INTEGER NOT NULL DEFAULT 0,
+                    basis_playbook_grant_id TEXT NOT NULL DEFAULT '',
+                    command_id TEXT NOT NULL,
+                    command_payload_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(owner_user_id, canonical_resource_id, canonical_view_id, scope_ref)
+                );
+                CREATE TABLE IF NOT EXISTS artifact_read_grant_bindings(
+                    grant_id TEXT NOT NULL REFERENCES artifact_read_grants(grant_id) ON DELETE CASCADE,
+                    source_binding_id TEXT NOT NULL REFERENCES canonical_artifact_bindings(source_binding_id) ON DELETE CASCADE,
+                    artifact_view_id TEXT NOT NULL,
+                    expected_artifact_view_revision INTEGER NOT NULL,
+                    owner_endpoint_id TEXT NOT NULL,
+                    expected_source_binding_revision INTEGER NOT NULL,
+                    expected_local_record_revision INTEGER NOT NULL,
+                    expected_full_content_digest TEXT NOT NULL,
+                    installation_state TEXT NOT NULL,
+                    directive_digest TEXT NOT NULL,
+                    acknowledgement_json TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(grant_id, source_binding_id)
+                );
+                CREATE TABLE IF NOT EXISTS artifact_commands(
+                    command_id TEXT PRIMARY KEY,
+                    submit_sequence INTEGER NOT NULL UNIQUE,
+                    command_payload_hash TEXT NOT NULL,
+                    operation TEXT NOT NULL,
+                    principal_user_id TEXT NOT NULL,
+                    principal_endpoint_id TEXT NOT NULL,
+                    auth_scope_grants_json TEXT NOT NULL,
+                    auth_scope_acl_versions_json TEXT NOT NULL,
+                    auth_scope_lifecycle_epochs_json TEXT NOT NULL,
+                    auth_maintainer_scopes_json TEXT NOT NULL,
+                    auth_is_admin INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    status_reason TEXT NOT NULL DEFAULT '',
+                    lease_owner TEXT NOT NULL DEFAULT '',
+                    lease_expires_at REAL NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS artifact_command_receipts(
+                    command_id TEXT PRIMARY KEY REFERENCES artifact_commands(command_id) ON DELETE CASCADE,
+                    command_payload_hash TEXT NOT NULL,
+                    terminal_status TEXT NOT NULL,
+                    receipt_json TEXT NOT NULL,
+                    change_cursor INTEGER NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS artifact_change_feed(
+                    change_cursor INTEGER PRIMARY KEY AUTOINCREMENT,
+                    canonical_resource_id TEXT NOT NULL,
+                    owner_user_id TEXT NOT NULL,
+                    scope_ref TEXT NOT NULL,
+                    change_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS artifact_commit_journal(
+                    commit_id TEXT PRIMARY KEY,
+                    command_id TEXT NOT NULL,
+                    command_payload_hash TEXT NOT NULL,
+                    commit_state TEXT NOT NULL,
+                    decision_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS artifact_catalog_snapshots(
+                    snapshot_id TEXT PRIMARY KEY,
+                    principal_partition TEXT NOT NULL,
+                    reconciliation_high_watermark INTEGER NOT NULL,
+                    items_json TEXT NOT NULL,
+                    created_at_epoch REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS artifact_search_documents(
+                    canonical_view_id TEXT PRIMARY KEY REFERENCES canonical_artifact_views(canonical_view_id) ON DELETE CASCADE,
+                    canonical_resource_id TEXT NOT NULL REFERENCES canonical_artifacts(canonical_resource_id) ON DELETE CASCADE,
+                    view_revision INTEGER NOT NULL,
+                    searchable_text TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS artifact_search_partitions(
+                    canonical_view_id TEXT NOT NULL REFERENCES artifact_search_documents(canonical_view_id) ON DELETE CASCADE,
+                    partition_key TEXT NOT NULL,
+                    PRIMARY KEY(partition_key, canonical_view_id)
+                ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS artifact_search_postings(
+                    token TEXT NOT NULL,
+                    partition_key TEXT NOT NULL,
+                    canonical_view_id TEXT NOT NULL REFERENCES artifact_search_documents(canonical_view_id) ON DELETE CASCADE,
+                    PRIMARY KEY(token, partition_key, canonical_view_id)
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS central_commands_by_status
+                    ON artifact_commands(status, lease_expires_at, submit_sequence);
+                CREATE INDEX IF NOT EXISTS central_bindings_by_resource
+                    ON canonical_artifact_bindings(canonical_resource_id, binding_status, endpoint_status);
+                CREATE INDEX IF NOT EXISTS central_views_by_resource
+                    ON canonical_artifact_views(canonical_resource_id, lifecycle_status, route_scope, governed_scope_ref);
+                CREATE INDEX IF NOT EXISTS central_artifact_read_grants_by_resource
+                    ON artifact_read_grants(canonical_resource_id, canonical_view_id, state, scope_ref);
+                CREATE INDEX IF NOT EXISTS central_artifact_grant_bindings_by_endpoint
+                    ON artifact_read_grant_bindings(owner_endpoint_id, installation_state);
+                CREATE INDEX IF NOT EXISTS central_changes_by_owner
+                    ON artifact_change_feed(owner_user_id, change_cursor);
+                CREATE INDEX IF NOT EXISTS central_changes_by_scope
+                    ON artifact_change_feed(scope_ref, change_cursor);
+                CREATE INDEX IF NOT EXISTS central_artifact_search_documents_by_recency
+                    ON artifact_search_documents(updated_at DESC, canonical_view_id);
+                CREATE INDEX IF NOT EXISTS central_artifact_search_partitions_by_view
+                    ON artifact_search_partitions(canonical_view_id, partition_key);
+                CREATE INDEX IF NOT EXISTS central_artifact_search_postings_by_view
+                    ON artifact_search_postings(canonical_view_id);
+                """
+            ):
+                db.execute(statement)
+            current = db.execute("SELECT value FROM registry_meta WHERE key='schema_version'").fetchone()
+            if current is None:
+                db.execute("INSERT INTO registry_meta(key,value) VALUES('schema_version',?)", (SCHEMA_VERSION,))
+                db.execute("INSERT INTO registry_meta(key,value) VALUES('submit_sequence','0')")
+            elif str(current["value"]) != SCHEMA_VERSION:
+                raise CentralArtifactConflict("central_artifact_registry_schema_mismatch")
+            self._validate_schema(db)
+
+    def _validate_schema(self, db: sqlite3.Connection) -> None:
+        required = {
+            "canonical_artifacts": {
+                "canonical_resource_id", "canonical_key", "visibility", "scope_ref", "owner_user_id",
+                "lifecycle_status", "canonical_record_revision", "full_content_digest", "manifest_json",
+                "last_change_cursor", "created_at", "updated_at",
+            },
+            "canonical_artifact_bindings": {
+                "source_binding_id", "canonical_resource_id", "owner_user_id", "owner_endpoint_id",
+                "local_artifact_id", "local_binding_id", "local_record_revision", "binding_key",
+                "full_content_digest", "binding_revision",
+                "binding_status", "endpoint_status", "created_at", "updated_at",
+            },
+            "canonical_artifact_views": {
+                "canonical_view_id", "canonical_resource_id", "route_scope",
+                "governed_scope_ref", "visibility", "owner_user_id",
+                "lifecycle_status", "view_revision", "manifest_json",
+                "last_change_cursor", "created_at", "updated_at",
+            },
+            "artifact_read_grants": {
+                "grant_id", "canonical_resource_id", "canonical_view_id",
+                "canonical_view_revision", "route_scope", "owner_user_id",
+                "scope_ref", "acl_version",
+                "scope_lifecycle_epoch", "operations_json", "principals_json",
+                "canonical_record_revision", "full_content_digest", "grant_revision", "state",
+                "basis_playbook_resource_id", "basis_playbook_revision", "basis_playbook_grant_id",
+                "command_id", "command_payload_hash", "created_at", "updated_at",
+            },
+            "artifact_read_grant_bindings": {
+                "grant_id", "source_binding_id", "artifact_view_id",
+                "expected_artifact_view_revision", "owner_endpoint_id",
+                "expected_source_binding_revision", "expected_local_record_revision",
+                "expected_full_content_digest", "installation_state", "directive_digest",
+                "acknowledgement_json", "updated_at",
+            },
+            "artifact_commands": {
+                "command_id", "submit_sequence", "command_payload_hash", "operation", "principal_user_id", "principal_endpoint_id",
+                "auth_scope_grants_json", "auth_scope_acl_versions_json",
+                "auth_scope_lifecycle_epochs_json", "auth_maintainer_scopes_json", "auth_is_admin", "status",
+                "payload_json", "status_reason", "lease_owner", "lease_expires_at", "created_at", "updated_at",
+            },
+            "artifact_command_receipts": {
+                "command_id", "command_payload_hash", "terminal_status", "receipt_json", "change_cursor", "created_at",
+            },
+            "artifact_change_feed": {
+                "change_cursor", "canonical_resource_id", "owner_user_id", "scope_ref",
+                "change_type", "payload_json", "created_at",
+            },
+            "artifact_commit_journal": {
+                "commit_id", "command_id", "command_payload_hash", "commit_state",
+                "decision_json", "created_at", "updated_at",
+            },
+            "artifact_catalog_snapshots": {
+                "snapshot_id", "principal_partition", "reconciliation_high_watermark",
+                "items_json", "created_at_epoch",
+            },
+            "artifact_search_documents": {
+                "canonical_view_id", "canonical_resource_id", "view_revision",
+                "searchable_text", "updated_at",
+            },
+            "artifact_search_partitions": {
+                "canonical_view_id", "partition_key",
+            },
+            "artifact_search_postings": {
+                "token", "partition_key", "canonical_view_id",
+            },
+        }
+        for table, expected_columns in required.items():
+            actual_columns = {str(row["name"]) for row in db.execute(f"PRAGMA table_info({table})").fetchall()}
+            if not expected_columns.issubset(actual_columns):
+                raise CentralArtifactConflict(f"central_artifact_registry_schema_invalid:{table}")
+
+    def submit_command(
+        self,
+        command_id: str,
+        command_payload_hash: str,
+        operation: str,
+        payload: dict[str, Any],
+        principal: AuthenticatedArtifactPrincipal,
+    ) -> dict[str, Any]:
+        if not command_id or operation not in COMMAND_OPERATIONS or not principal.user_id or not principal.endpoint_id:
+            raise CentralArtifactConflict("artifact_command_invalid")
+        if not isinstance(payload, Mapping):
+            raise CentralArtifactConflict(
+                "artifact_command_payload_object_required"
+            )
+        if str(payload.get("operation", "")) != operation:
+            raise CentralArtifactConflict("artifact_command_operation_mismatch")
+        _validate_artifact_command_ingress(payload, operation)
+        expected_hash = sha256_text(_canonical_json(payload))
+        if command_payload_hash != expected_hash:
+            raise CentralArtifactConflict("artifact_command_payload_hash_invalid")
+        for key, actual in (
+            ("principal_user_id", principal.user_id),
+            ("principal_endpoint_id", principal.endpoint_id),
+        ):
+            claimed = str(payload.get(key, ""))
+            if claimed and claimed != actual:
+                raise CentralArtifactPermissionDenied("artifact_command_principal_spoofed")
+        now = now_iso()
+        with self._transaction() as db:
+            existing = db.execute("SELECT * FROM artifact_commands WHERE command_id=?", (command_id,)).fetchone()
+            if existing:
+                if (
+                    str(existing["command_payload_hash"]) != command_payload_hash
+                    or str(existing["operation"]) != operation
+                    or str(existing["principal_user_id"]) != principal.user_id
+                    or str(existing["principal_endpoint_id"]) != principal.endpoint_id
+                ):
+                    raise CentralArtifactConflict("artifact_command_id_payload_conflict")
+                return self._status_dict(db, existing)
+            submit_sequence = self._next_submit_sequence(db)
+            db.execute(
+                """INSERT INTO artifact_commands(
+                    command_id, submit_sequence, command_payload_hash, operation, principal_user_id,
+                    principal_endpoint_id, auth_scope_grants_json, auth_scope_acl_versions_json,
+                    auth_scope_lifecycle_epochs_json, auth_maintainer_scopes_json, auth_is_admin,
+                    status, payload_json, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?, 'queued',?,?,?)""",
+                (
+                    command_id,
+                    submit_sequence,
+                    command_payload_hash,
+                    operation,
+                    principal.user_id,
+                    principal.endpoint_id,
+                    _canonical_json(sorted(principal.scope_grants)),
+                    _canonical_json(
+                        {
+                            key: int(value)
+                            for key, value in sorted(principal.scope_acl_versions.items())
+                        }
+                    ),
+                    _canonical_json(
+                        {
+                            key: int(value)
+                            for key, value in sorted(principal.scope_lifecycle_epochs.items())
+                        }
+                    ),
+                    _canonical_json(sorted(principal.maintainer_scopes)),
+                    int(principal.is_admin),
+                    _canonical_json(payload),
+                    now,
+                    now,
+                ),
+            )
+            row = db.execute("SELECT * FROM artifact_commands WHERE command_id=?", (command_id,)).fetchone()
+            return self._status_dict(db, row)
+
+    def get_status(self, command_id: str, principal: AuthenticatedArtifactPrincipal) -> dict[str, Any]:
+        with closing(self._connect()) as db:
+            row = self._command_row(db, command_id)
+            self._require_command_visibility(row, principal)
+            return self._status_dict(db, row)
+
+    def get_terminal_receipt(self, command_id: str, principal: AuthenticatedArtifactPrincipal) -> dict[str, Any] | None:
+        with closing(self._connect()) as db:
+            command = self._command_row(db, command_id)
+            self._require_command_visibility(command, principal)
+            row = db.execute("SELECT receipt_json FROM artifact_command_receipts WHERE command_id=?", (command_id,)).fetchone()
+            return json.loads(str(row["receipt_json"])) if row else None
+
+    def claim_commands(self, worker_id: str, limit: int = 20, lease_seconds: int = 60) -> list[dict[str, Any]]:
+        if not worker_id:
+            raise CentralArtifactConflict("artifact_worker_id_required")
+        now_epoch = time.time()
+        now = now_iso()
+        page_limit = max(1, min(200, int(limit)))
+        with self._transaction() as db:
+            db.execute(
+                """UPDATE artifact_commands SET status='retryable', lease_owner='', lease_expires_at=0, updated_at=?
+                    WHERE status='leased' AND lease_expires_at>0 AND lease_expires_at<=?""",
+                (now, now_epoch),
+            )
+            rows = db.execute(
+                "SELECT * FROM artifact_commands WHERE status IN ('queued','retryable') ORDER BY submit_sequence LIMIT ?",
+                (page_limit,),
+            ).fetchall()
+            result: list[dict[str, Any]] = []
+            for row in rows:
+                db.execute(
+                    "UPDATE artifact_commands SET status='leased', lease_owner=?, lease_expires_at=?, updated_at=? WHERE command_id=?",
+                    (worker_id, now_epoch + max(1, lease_seconds), now, str(row["command_id"])),
+                )
+                item = _command_dict(row)
+                item.update({"status": "leased", "lease_owner": worker_id, "lease_expires_at": now_epoch + max(1, lease_seconds)})
+                result.append(item)
+            return result
+
+    def process_command(self, command_id: str, worker_id: str) -> dict[str, Any]:
+        with self._transaction() as db:
+            command = self._command_row(db, command_id)
+            if str(command["status"]) in TERMINAL:
+                receipt = db.execute("SELECT receipt_json FROM artifact_command_receipts WHERE command_id=?", (command_id,)).fetchone()
+                return json.loads(str(receipt["receipt_json"])) if receipt else self._status_dict(db, command)
+            if str(command["status"]) != "leased" or str(command["lease_owner"]) != worker_id:
+                raise CentralArtifactConflict("artifact_command_lease_required")
+            principal = self._command_principal(command)
+            return self._apply_command(db, command, principal, bypass_base=False)
+
+    def process_submitted_command(
+        self,
+        command_id: str,
+        principal: AuthenticatedArtifactPrincipal,
+        worker_id: str = "inline-artifact-worker",
+    ) -> dict[str, Any]:
+        with self._transaction() as db:
+            command = self._command_row(db, command_id)
+            self._require_command_visibility(command, principal)
+            if not principal.is_admin and str(command["principal_endpoint_id"]) != principal.endpoint_id:
+                raise CentralArtifactPermissionDenied("artifact_command_submitter_endpoint_required")
+            if str(command["status"]) in TERMINAL:
+                receipt = db.execute("SELECT receipt_json FROM artifact_command_receipts WHERE command_id=?", (command_id,)).fetchone()
+                return json.loads(str(receipt["receipt_json"])) if receipt else self._status_dict(db, command)
+            db.execute(
+                "UPDATE artifact_commands SET status='leased', lease_owner=?, lease_expires_at=?, updated_at=? WHERE command_id=?",
+                (worker_id, time.time() + 60, now_iso(), command_id),
+            )
+            command = self._command_row(db, command_id)
+            return self._apply_command(db, command, self._command_principal(command), bypass_base=False)
+
+    def resolve_review(
+        self,
+        command_id: str,
+        decision: str,
+        principal: AuthenticatedArtifactPrincipal,
+    ) -> dict[str, Any]:
+        if decision not in {"accept", "reject"}:
+            raise CentralArtifactConflict("artifact_review_decision_invalid")
+        with self._transaction() as db:
+            command = self._command_row(db, command_id)
+            if str(command["status"]) != "review_required":
+                raise CentralArtifactConflict("artifact_command_not_in_review")
+            payload = _json_payload(command)
+            scope_ref = str(payload.get("scope_ref", ""))
+            if not (principal.is_admin or scope_ref in principal.maintainer_scopes):
+                raise CentralArtifactPermissionDenied("artifact_review_maintainer_required")
+            if decision == "reject":
+                return self._terminal_no_commit(
+                    db,
+                    command,
+                    "rejected",
+                    "review_rejected",
+                    self._command_principal(command),
+                    decided_by=principal.subject,
+                )
+            db.execute(
+                "UPDATE artifact_commands SET status='leased', lease_owner=?, lease_expires_at=?, updated_at=? WHERE command_id=?",
+                (principal.subject, time.time() + 60, now_iso(), command_id),
+            )
+            command = self._command_row(db, command_id)
+            return self._apply_command(
+                db,
+                command,
+                self._command_principal(command),
+                bypass_base=True,
+                approval_principal=principal,
+            )
+
+    def withdraw_command(self, command_id: str, principal: AuthenticatedArtifactPrincipal) -> dict[str, Any]:
+        with self._transaction() as db:
+            command = self._command_row(db, command_id)
+            self._require_command_visibility(command, principal)
+            if str(command["status"]) in TERMINAL:
+                receipt = db.execute("SELECT receipt_json FROM artifact_command_receipts WHERE command_id=?", (command_id,)).fetchone()
+                return json.loads(str(receipt["receipt_json"])) if receipt else self._status_dict(db, command)
+            return self._terminal_no_commit(db, command, "cancelled", "withdrawn_by_submitter", principal)
+
+    def cancel_command(self, command_id: str, principal: AuthenticatedArtifactPrincipal) -> dict[str, Any]:
+        with self._transaction() as db:
+            command = self._command_row(db, command_id)
+            payload = _json_payload(command)
+            scope_ref = str(payload.get("scope_ref", ""))
+            if not (principal.is_admin or scope_ref in principal.maintainer_scopes):
+                raise CentralArtifactPermissionDenied("artifact_cancel_maintainer_required")
+            if str(command["status"]) in TERMINAL:
+                receipt = db.execute("SELECT receipt_json FROM artifact_command_receipts WHERE command_id=?", (command_id,)).fetchone()
+                return json.loads(str(receipt["receipt_json"])) if receipt else self._status_dict(db, command)
+            return self._terminal_no_commit(db, command, "cancelled", "cancelled_by_maintainer", principal)
+
+    def recover(self, now_epoch: float | None = None) -> dict[str, Any]:
+        now_value = time.time() if now_epoch is None else now_epoch
+        now = now_iso()
+        with self._transaction() as db:
+            leased = db.execute(
+                "SELECT command_id FROM artifact_commands WHERE status='leased' AND lease_expires_at>0 AND lease_expires_at<=?",
+                (now_value,),
+            ).fetchall()
+            db.execute(
+                """UPDATE artifact_commands SET status='retryable', lease_owner='', lease_expires_at=0, updated_at=?
+                    WHERE status='leased' AND lease_expires_at>0 AND lease_expires_at<=?""",
+                (now, now_value),
+            )
+            prepared = db.execute(
+                "SELECT commit_id, command_id FROM artifact_commit_journal WHERE commit_state='prepared'",
+            ).fetchall()
+            aborted: list[str] = []
+            for item in prepared:
+                receipt = db.execute(
+                    "SELECT command_id FROM artifact_command_receipts WHERE command_id=?",
+                    (str(item["command_id"]),),
+                ).fetchone()
+                if receipt:
+                    db.execute(
+                        "UPDATE artifact_commit_journal SET commit_state='committed', updated_at=? WHERE commit_id=?",
+                        (now, str(item["commit_id"])),
+                    )
+                else:
+                    db.execute(
+                        "UPDATE artifact_commit_journal SET commit_state='aborted', updated_at=? WHERE commit_id=?",
+                        (now, str(item["commit_id"])),
+                    )
+                    db.execute(
+                        "UPDATE artifact_commands SET status='retryable', lease_owner='', lease_expires_at=0, updated_at=? WHERE command_id=? AND status NOT IN ('completed','rejected','conflict','cancelled')",
+                        (now, str(item["command_id"])),
+                    )
+                    aborted.append(str(item["commit_id"]))
+            return {"reclaimed_command_ids": [str(item["command_id"]) for item in leased], "aborted_commit_ids": aborted}
+
+    def list_change_feed(
+        self,
+        principal: AuthenticatedArtifactPrincipal,
+        after_cursor: int = 0,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        page_limit = max(1, min(500, int(limit)))
+        scan_cursor = max(0, int(after_cursor))
+        items: list[dict[str, Any]] = []
+        with closing(self._connect()) as db:
+            high = int(
+                db.execute(
+                    "SELECT COALESCE(MAX(change_cursor),0) FROM artifact_change_feed"
+                ).fetchone()[0]
+            )
+            while scan_cursor < high and len(items) < page_limit:
+                rows = db.execute(
+                    """SELECT * FROM artifact_change_feed WHERE change_cursor>?
+                        ORDER BY change_cursor LIMIT ?""",
+                    (scan_cursor, max(100, page_limit * 4)),
+                ).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    scan_cursor = int(row["change_cursor"])
+                    owner_visible = str(row["owner_user_id"]) == principal.user_id
+                    scope_visible = (
+                        bool(str(row["scope_ref"]))
+                        and str(row["scope_ref"]) in principal.scope_grants
+                    )
+                    if not (principal.is_admin or owner_visible or scope_visible):
+                        continue
+                    payload = json.loads(str(row["payload_json"]))
+                    payload.update(
+                        {
+                            "change_cursor": scan_cursor,
+                            "change_type": str(row["change_type"]),
+                        }
+                    )
+                    items.append(payload)
+                    if len(items) >= page_limit:
+                        break
+            return {
+                "items": items,
+                "next_cursor": scan_cursor,
+                "high_watermark": high,
+                "has_more": scan_cursor < high,
+            }
+
+    def catalog_reconcile(
+        self,
+        principal: AuthenticatedArtifactPrincipal,
+        cursor: str = "",
+        limit: int = 100,
+        reconciliation_high_watermark: int | None = None,
+        catalog_snapshot_id: str = "",
+    ) -> dict[str, Any]:
+        page_limit = max(1, min(500, int(limit)))
+        partition = _principal_partition(principal)
+        with self._transaction() as db:
+            db.execute(
+                "DELETE FROM artifact_catalog_snapshots WHERE created_at_epoch<?",
+                (time.time() - 900,),
+            )
+            if not catalog_snapshot_id:
+                if cursor:
+                    raise CentralArtifactConflict("artifact_catalog_snapshot_required")
+                max_row = db.execute(
+                    "SELECT COALESCE(MAX(change_cursor),0) AS high FROM artifact_change_feed"
+                ).fetchone()
+                high = int(max_row["high"])
+                if (
+                    reconciliation_high_watermark is not None
+                    and int(reconciliation_high_watermark) != high
+                ):
+                    raise CentralArtifactConflict(
+                        "artifact_reconciliation_high_watermark_changed"
+                    )
+                rows = db.execute(
+                    """SELECT * FROM canonical_artifacts
+                       WHERE last_change_cursor<=?
+                       ORDER BY canonical_resource_id""",
+                    (high,),
+                ).fetchall()
+                items = [
+                    self._canonical_record(db, row, principal)
+                    for row in rows
+                    if self._visible_views(
+                        db,
+                        str(row["canonical_resource_id"]),
+                        principal,
+                        include_inactive=True,
+                    )
+                ]
+                catalog_snapshot_id = _random_id("artifact-catalog")
+                db.execute(
+                    """INSERT INTO artifact_catalog_snapshots(
+                        snapshot_id, principal_partition, reconciliation_high_watermark,
+                        items_json, created_at_epoch
+                    ) VALUES(?,?,?,?,?)""",
+                    (
+                        catalog_snapshot_id,
+                        partition,
+                        high,
+                        _canonical_json(items),
+                        time.time(),
+                    ),
+                )
+            else:
+                snapshot = db.execute(
+                    "SELECT * FROM artifact_catalog_snapshots WHERE snapshot_id=?",
+                    (catalog_snapshot_id,),
+                ).fetchone()
+                if snapshot is None:
+                    raise CentralArtifactConflict("artifact_catalog_snapshot_expired")
+                if str(snapshot["principal_partition"]) != partition:
+                    raise CentralArtifactPermissionDenied(
+                        "artifact_catalog_snapshot_partition_mismatch"
+                    )
+                high = int(snapshot["reconciliation_high_watermark"])
+                if (
+                    reconciliation_high_watermark is not None
+                    and int(reconciliation_high_watermark) != high
+                ):
+                    raise CentralArtifactConflict(
+                        "artifact_reconciliation_high_watermark_changed"
+                    )
+                items = json.loads(str(snapshot["items_json"]))
+
+        remaining = [
+            item
+            for item in items
+            if str(item.get("canonical_resource_id", "")) > cursor
+        ]
+        page = remaining[:page_limit]
+        has_more = len(remaining) > page_limit
+        return {
+            "items": page,
+            "next_cursor": (
+                str(page[-1]["canonical_resource_id"]) if page else cursor
+            ),
+            "has_more": has_more,
+            "catalog_snapshot_id": catalog_snapshot_id,
+            "reconciliation_high_watermark": high,
+        }
+
+    def search_resources(
+        self,
+        principal: AuthenticatedArtifactPrincipal,
+        *,
+        query: str = "",
+        scope: str = "all",
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        page_limit = max(1, min(100, int(limit)))
+        normalized_tokens = _artifact_search_query_terms(query)
+        recall_tokens = _artifact_search_posting_tokens(
+            " ".join(normalized_tokens),
+            limit=ARTIFACT_SEARCH_MAX_RECALL_TERMS,
+        )
+        partition_keys = _artifact_search_principal_partitions(principal)
+        with closing(self._connect()) as db:
+            high = int(
+                db.execute(
+                    "SELECT COALESCE(MAX(change_cursor),0) FROM artifact_change_feed"
+                ).fetchone()[0]
+            )
+            indexed_candidates = self._recall_artifact_search_candidates(
+                db,
+                recall_tokens,
+                partition_keys,
+                empty_query=not normalized_tokens,
+            )
+            truncated = (
+                len(indexed_candidates)
+                > ARTIFACT_SEARCH_CANDIDATE_SCAN_BUDGET
+            )
+            indexed_candidates = indexed_candidates[
+                :ARTIFACT_SEARCH_CANDIDATE_SCAN_BUDGET
+            ]
+            candidates: list[tuple[int, dict[str, Any]]] = []
+            for indexed in indexed_candidates:
+                view = db.execute(
+                    """SELECT * FROM canonical_artifact_views
+                       WHERE canonical_view_id=? AND lifecycle_status='active'""",
+                    (str(indexed["canonical_view_id"]),),
+                ).fetchone()
+                if view is None:
+                    continue
+                if not self._view_visible(db, view, principal):
+                    continue
+                if scope in {"project", "workspace"} and str(view["visibility"]) != "project":
+                    continue
+                if scope in {"personal", "private"} and (
+                    str(view["visibility"]) != "private"
+                    or str(view["owner_user_id"]) != principal.user_id
+                ):
+                    continue
+                row = db.execute(
+                    """SELECT * FROM canonical_artifacts
+                       WHERE canonical_resource_id=? AND lifecycle_status='active'""",
+                    (str(view["canonical_resource_id"]),),
+                ).fetchone()
+                if row is None:
+                    continue
+                projection = self._resource_projection(
+                    row,
+                    principal,
+                    view,
+                )
+                searchable = _artifact_searchable_text(
+                    projection,
+                    json.loads(str(view["manifest_json"])),
+                )
+                score = sum(1 for token in normalized_tokens if token in searchable)
+                if normalized_tokens and score == 0:
+                    continue
+                projection["score"] = float(score or 1)
+                projection["recommend_reason"] = "canonical_artifact_manifest_match"
+                candidates.append((score, projection))
+            candidates.sort(
+                key=lambda item: (
+                    -item[0],
+                    str(item[1].get("title", "")),
+                    str(item[1].get("resource_id", "")),
+                )
+            )
+            resources = [item[1] for item in candidates[:page_limit]]
+        return {
+            "status": "ok",
+            "resources": resources,
+            "candidate_pool_size": len(candidates),
+            "candidate_scan_budget": ARTIFACT_SEARCH_CANDIDATE_SCAN_BUDGET,
+            "candidate_scanned": len(indexed_candidates),
+            "truncated": truncated,
+            "index_kind": ARTIFACT_SEARCH_INDEX_KIND,
+            "search_engine": "canonical_artifact_registry",
+            "catalog_version": f"artifact:{high}",
+            "permission_version": _principal_partition(principal),
+            "rerank": {"used": False, "reason": "deterministic_artifact_manifest_search"},
+        }
+
+    def _recall_artifact_search_candidates(
+        self,
+        db: sqlite3.Connection,
+        recall_tokens: Sequence[str],
+        partition_keys: Sequence[str],
+        *,
+        empty_query: bool,
+    ) -> list[sqlite3.Row]:
+        fetch_limit = ARTIFACT_SEARCH_CANDIDATE_SCAN_BUDGET + 1
+        if not partition_keys:
+            return []
+        partition_marks = ",".join("?" for _ in partition_keys)
+        if empty_query:
+            return db.execute(
+                """SELECT document.canonical_view_id, document.updated_at
+                   FROM artifact_search_documents AS document
+                   JOIN artifact_search_partitions AS partition
+                     ON partition.canonical_view_id=document.canonical_view_id
+                   WHERE partition.partition_key IN ("""
+                + partition_marks
+                + ") "
+                + """GROUP BY document.canonical_view_id, document.updated_at
+                   ORDER BY document.updated_at DESC,
+                            document.canonical_view_id
+                   LIMIT ?""",
+                (*partition_keys, fetch_limit),
+            ).fetchall()
+        if not recall_tokens:
+            return []
+        # Each posting lookup is independently limited and uses the
+        # (token, canonical_view_id) primary key.  Round-robin union keeps one
+        # common query term from consuming the whole recall budget while
+        # ensuring the index itself never walks an unbounded match set.
+        by_token = [
+            db.execute(
+                """SELECT canonical_view_id
+                   FROM artifact_search_postings
+                   WHERE token=? AND partition_key IN ("""
+                + partition_marks
+                + ") "
+                + """ 
+                   ORDER BY canonical_view_id
+                   LIMIT ?""",
+                (token, *partition_keys, fetch_limit),
+            ).fetchall()
+            for token in recall_tokens
+        ]
+        recalled: list[sqlite3.Row] = []
+        seen: set[str] = set()
+        for offset in range(fetch_limit):
+            for rows in by_token:
+                if offset >= len(rows):
+                    continue
+                candidate = rows[offset]
+                canonical_view_id = str(candidate["canonical_view_id"])
+                if canonical_view_id in seen:
+                    continue
+                seen.add(canonical_view_id)
+                recalled.append(candidate)
+                if len(recalled) >= fetch_limit:
+                    return recalled
+        return recalled
+
+    def _upsert_artifact_search_document(
+        self,
+        db: sqlite3.Connection,
+        *,
+        canonical_view_id: str,
+        canonical_resource_id: str,
+        partition_keys: Sequence[str],
+        view_revision: int,
+        manifest: Mapping[str, Any],
+        updated_at: str,
+    ) -> None:
+        searchable_text = _artifact_searchable_text(
+            _artifact_search_projection(manifest),
+            manifest,
+        )
+        db.execute(
+            """INSERT INTO artifact_search_documents(
+                   canonical_view_id, canonical_resource_id, view_revision,
+                   searchable_text, updated_at
+               ) VALUES(?,?,?,?,?)
+               ON CONFLICT(canonical_view_id) DO UPDATE SET
+                   canonical_resource_id=excluded.canonical_resource_id,
+                   view_revision=excluded.view_revision,
+                   searchable_text=excluded.searchable_text,
+                   updated_at=excluded.updated_at""",
+            (
+                canonical_view_id,
+                canonical_resource_id,
+                int(view_revision),
+                searchable_text,
+                updated_at,
+            ),
+        )
+        self._replace_artifact_search_partitions(
+            db,
+            canonical_view_id=canonical_view_id,
+            partition_keys=partition_keys,
+            searchable_text=searchable_text,
+        )
+
+    def _replace_artifact_search_partitions(
+        self,
+        db: sqlite3.Connection,
+        *,
+        canonical_view_id: str,
+        partition_keys: Sequence[str],
+        searchable_text: str,
+    ) -> None:
+        normalized_partitions = sorted(
+            {
+                str(partition_key).strip()
+                for partition_key in partition_keys
+                if str(partition_key).strip()
+            }
+        )
+        if not normalized_partitions:
+            raise CentralArtifactConflict(
+                "artifact_search_partition_required"
+            )
+        db.execute(
+            "DELETE FROM artifact_search_partitions WHERE canonical_view_id=?",
+            (canonical_view_id,),
+        )
+        db.execute(
+            "DELETE FROM artifact_search_postings WHERE canonical_view_id=?",
+            (canonical_view_id,),
+        )
+        db.executemany(
+            """INSERT INTO artifact_search_partitions(
+                   canonical_view_id, partition_key)
+               VALUES(?,?)""",
+            (
+                (canonical_view_id, partition_key)
+                for partition_key in normalized_partitions
+            ),
+        )
+        tokens = _artifact_search_posting_tokens(
+            searchable_text,
+            limit=ARTIFACT_SEARCH_MAX_DOCUMENT_TERMS,
+        )
+        db.executemany(
+            """INSERT INTO artifact_search_postings(
+                   token, partition_key, canonical_view_id)
+               VALUES(?,?,?)""",
+            (
+                (token, partition_key, canonical_view_id)
+                for partition_key in normalized_partitions
+                for token in tokens
+            ),
+        )
+
+    def _refresh_artifact_search_partitions(
+        self,
+        db: sqlite3.Connection,
+        canonical_view_id: str,
+    ) -> None:
+        row = db.execute(
+            """SELECT view.visibility, view.owner_user_id,
+                      view.governed_scope_ref, view.view_revision,
+                      artifact.canonical_record_revision,
+                      artifact.full_content_digest,
+                      document.searchable_text
+               FROM canonical_artifact_views AS view
+               JOIN canonical_artifacts AS artifact
+                 ON artifact.canonical_resource_id=view.canonical_resource_id
+               JOIN artifact_search_documents AS document
+                 ON document.canonical_view_id=view.canonical_view_id
+               WHERE view.canonical_view_id=?
+                 AND view.lifecycle_status='active'
+                 AND artifact.lifecycle_status='active'""",
+            (canonical_view_id,),
+        ).fetchone()
+        if row is None:
+            return
+        partitions = {
+            (
+                f"owner:{row['owner_user_id']}"
+                if str(row["visibility"]) == "private"
+                else f"scope:{row['governed_scope_ref']}"
+            )
+        }
+        grant_rows = db.execute(
+            """SELECT DISTINCT grant.scope_ref
+               FROM artifact_read_grants AS grant
+               WHERE grant.canonical_view_id=?
+                 AND grant.state='active'
+                 AND grant.canonical_view_revision=?
+                 AND grant.canonical_record_revision=?
+                 AND grant.full_content_digest=?
+                 AND grant.scope_ref<>''""",
+            (
+                canonical_view_id,
+                int(row["view_revision"]),
+                int(row["canonical_record_revision"]),
+                str(row["full_content_digest"]),
+            ),
+        ).fetchall()
+        partitions.update(
+            f"scope:{grant['scope_ref']}" for grant in grant_rows
+        )
+        self._replace_artifact_search_partitions(
+            db,
+            canonical_view_id=canonical_view_id,
+            partition_keys=partitions,
+            searchable_text=str(row["searchable_text"]),
+        )
+
+    def get_visible_resource(
+        self,
+        canonical_resource_id: str,
+        principal: AuthenticatedArtifactPrincipal,
+        canonical_view_id: str = "",
+    ) -> dict[str, Any] | None:
+        with closing(self._connect()) as db:
+            selector_view = None
+            base_id = canonical_resource_id
+            if str(canonical_resource_id).startswith("cview_"):
+                selector_view = db.execute(
+                    """SELECT * FROM canonical_artifact_views
+                       WHERE canonical_view_id=?""",
+                    (canonical_resource_id,),
+                ).fetchone()
+                if selector_view is None:
+                    return None
+                base_id = str(selector_view["canonical_resource_id"])
+            row = db.execute(
+                "SELECT * FROM canonical_artifacts WHERE canonical_resource_id=?",
+                (base_id,),
+            ).fetchone()
+            if row is None or str(row["lifecycle_status"]) != "active":
+                return None
+            views = self._visible_views(
+                db,
+                base_id,
+                principal,
+            )
+            if selector_view is not None:
+                canonical_view_id = str(
+                    selector_view["canonical_view_id"]
+                )
+            if canonical_view_id:
+                views = [
+                    item
+                    for item in views
+                    if str(item["canonical_view_id"])
+                    == canonical_view_id
+                ]
+            if len(views) != 1:
+                return None
+            return self._resource_projection(row, principal, views[0])
+
+    def get_exact_record(
+        self,
+        canonical_resource_id: str,
+        principal: AuthenticatedArtifactPrincipal,
+    ) -> dict[str, Any] | None:
+        """Return one exact canonical Artifact record without locator or content."""
+
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT * FROM canonical_artifacts WHERE canonical_resource_id=?",
+                (canonical_resource_id,),
+            ).fetchone()
+            if row is None or str(row["lifecycle_status"]) != "active":
+                return None
+            if not self._visible_views(
+                db,
+                canonical_resource_id,
+                principal,
+            ):
+                return None
+            return self._canonical_record(db, row, principal)
+
+    def search_meta(self, principal: AuthenticatedArtifactPrincipal) -> dict[str, Any]:
+        with closing(self._connect()) as db:
+            high = int(
+                db.execute(
+                    "SELECT COALESCE(MAX(change_cursor),0) FROM artifact_change_feed"
+                ).fetchone()[0]
+            )
+        return {
+            "catalog_version": f"artifact:{high}",
+            "permission_version": _principal_partition(principal),
+        }
+
+    def select_read_binding(
+        self,
+        canonical_view_id: str,
+        principal: AuthenticatedArtifactPrincipal,
+        operation: str,
+        expected_full_content_digest: str,
+        acl_version: str = "",
+        *,
+        expected_canonical_view_revision: int,
+    ) -> CentralReadDecision:
+        if not acl_version:
+            return CentralReadDecision(False, "artifact_read_acl_version_required")
+        if not expected_full_content_digest:
+            return CentralReadDecision(False, "artifact_expected_digest_required")
+        return self._select_read_binding(
+            canonical_view_id,
+            principal,
+            operation,
+            expected_full_content_digest=expected_full_content_digest,
+            expected_record_revision=0,
+            expected_canonical_view_revision=expected_canonical_view_revision,
+            required_acl_version=acl_version,
+        )
+
+    def select_current_read_binding(
+        self,
+        canonical_view_id: str,
+        principal: AuthenticatedArtifactPrincipal,
+        operation: str,
+        *,
+        expected_full_content_digest: str = "",
+        expected_record_revision: int = 0,
+        expected_canonical_view_revision: int,
+    ) -> CentralReadDecision:
+        return self._select_read_binding(
+            canonical_view_id,
+            principal,
+            operation,
+            expected_full_content_digest=expected_full_content_digest,
+            expected_record_revision=expected_record_revision,
+            expected_canonical_view_revision=expected_canonical_view_revision,
+            required_acl_version="",
+        )
+
+    def _select_read_binding(
+        self,
+        canonical_view_id: str,
+        principal: AuthenticatedArtifactPrincipal,
+        operation: str,
+        *,
+        expected_full_content_digest: str,
+        expected_record_revision: int,
+        expected_canonical_view_revision: int,
+        required_acl_version: str,
+    ) -> CentralReadDecision:
+        if operation not in READ_OPERATIONS:
+            return CentralReadDecision(False, "artifact_read_operation_invalid")
+        with closing(self._connect()) as db:
+            if not str(canonical_view_id).startswith("cview_"):
+                return CentralReadDecision(
+                    False,
+                    "artifact_exact_canonical_view_required",
+                )
+            selected_view = db.execute(
+                """SELECT * FROM canonical_artifact_views
+                   WHERE canonical_view_id=? AND lifecycle_status='active'""",
+                (canonical_view_id,),
+            ).fetchone()
+            if selected_view is None:
+                return CentralReadDecision(False, "artifact_view_not_active")
+            if not self._view_visible(db, selected_view, principal):
+                return CentralReadDecision(
+                    False,
+                    "artifact_view_discovery_not_granted",
+                )
+            base_id = str(selected_view["canonical_resource_id"])
+            selected_view_revision = int(selected_view["view_revision"])
+            if (
+                int(expected_canonical_view_revision) < 1
+                or int(expected_canonical_view_revision)
+                != selected_view_revision
+            ):
+                return CentralReadDecision(
+                    False,
+                    "artifact_expected_view_revision_stale",
+                )
+            record = db.execute(
+                "SELECT * FROM canonical_artifacts WHERE canonical_resource_id=?",
+                (base_id,),
+            ).fetchone()
+            if record is None or str(record["lifecycle_status"]) != "active":
+                return CentralReadDecision(False, "artifact_not_active")
+            current_digest = str(record["full_content_digest"])
+            current_revision = int(record["canonical_record_revision"])
+            if expected_full_content_digest and expected_full_content_digest != current_digest:
+                return CentralReadDecision(False, "artifact_expected_digest_stale")
+            if expected_record_revision and expected_record_revision != current_revision:
+                return CentralReadDecision(False, "artifact_expected_revision_stale")
+            digest = current_digest
+            rows = db.execute(
+                """SELECT binding.*, grant.grant_id, grant.scope_ref AS grant_scope_ref,
+                       grant.acl_version AS grant_acl_version,
+                       grant.scope_lifecycle_epoch AS grant_scope_lifecycle_epoch,
+                       grant.operations_json, grant.principals_json,
+                       grant.grant_revision, grant.canonical_record_revision AS grant_canonical_revision,
+                       grant.canonical_view_revision AS grant_canonical_view_revision,
+                       grant.route_scope AS grant_route_scope,
+                       grant.full_content_digest AS grant_full_content_digest,
+                        installed.artifact_view_id,
+                        installed.expected_artifact_view_revision,
+                        installed.installation_state,
+                        installed.directive_digest,
+                        installed.acknowledgement_json
+                    FROM canonical_artifact_bindings binding
+                    JOIN artifact_read_grant_bindings installed
+                      ON installed.source_binding_id=binding.source_binding_id
+                    JOIN artifact_read_grants grant ON grant.grant_id=installed.grant_id
+                    WHERE binding.canonical_resource_id=?
+                      AND grant.canonical_view_id=?
+                      AND binding.binding_status='active'
+                      AND binding.full_content_digest=?
+                      AND grant.state='active'
+                      AND installed.installation_state='acknowledged'
+                    ORDER BY (binding.endpoint_status='online') DESC,
+                      binding.updated_at DESC, binding.source_binding_id""",
+                (
+                    base_id,
+                    str(selected_view["canonical_view_id"]),
+                    digest,
+                ),
+            ).fetchall()
+            authorized_offline = False
+            for row in rows:
+                if (
+                    int(row["grant_canonical_revision"]) != current_revision
+                    or int(row["grant_canonical_view_revision"])
+                    != selected_view_revision
+                    or str(row["grant_route_scope"])
+                    != str(selected_view["route_scope"])
+                    or int(row["expected_artifact_view_revision"]) < 1
+                    or str(row["grant_full_content_digest"]) != digest
+                ):
+                    continue
+                operations = set(
+                    str(item)
+                    for item in json.loads(str(row["operations_json"]))
+                )
+                try:
+                    acknowledgement = json.loads(
+                        str(row["acknowledgement_json"])
+                    )
+                    local_effect = dict(
+                        acknowledgement.get("local_effect", {})
+                    )
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+                expected_exact_ack = {
+                    "canonical_resource_id": base_id,
+                    "canonical_view_id": str(
+                        selected_view["canonical_view_id"]
+                    ),
+                    "canonical_view_revision": selected_view_revision,
+                    "artifact_view_id": str(row["artifact_view_id"]),
+                    "artifact_view_revision": int(
+                        row["expected_artifact_view_revision"]
+                    ),
+                    "route_scope": str(selected_view["route_scope"]),
+                    "governed_scope_ref": str(
+                        selected_view["governed_scope_ref"]
+                    ),
+                }
+                if (
+                    str(acknowledgement.get("effect", "")) != "installed"
+                    or str(acknowledgement.get("grant_id", ""))
+                    != str(row["grant_id"])
+                    or int(
+                        acknowledgement.get("grant_revision", 0) or 0
+                    )
+                    != int(row["grant_revision"])
+                    or str(
+                        acknowledgement.get("source_binding_id", "")
+                    )
+                    != str(row["source_binding_id"])
+                    or str(
+                        acknowledgement.get("directive_digest", "")
+                    )
+                    != str(row["directive_digest"])
+                    or any(
+                        acknowledgement.get(key) != value
+                        for key, value in expected_exact_ack.items()
+                    )
+                ):
+                    continue
+                expected_local_proof = {
+                    "grant_id": str(row["grant_id"]),
+                    "grant_revision": int(row["grant_revision"]),
+                    **expected_exact_ack,
+                    "source_binding_id": str(row["source_binding_id"]),
+                    "source_binding_revision": int(row["binding_revision"]),
+                    "local_artifact_id": str(row["local_artifact_id"]),
+                    "local_binding_id": str(row["local_binding_id"]),
+                    "local_record_revision": int(
+                        row["local_record_revision"]
+                    ),
+                    "full_content_digest": str(row["full_content_digest"]),
+                    "scope_ref": str(row["grant_scope_ref"]),
+                    "acl_version": int(row["grant_acl_version"]),
+                    "scope_lifecycle_epoch": int(
+                        row["grant_scope_lifecycle_epoch"]
+                    ),
+                    "operations": sorted(operations),
+                    "directive_digest": str(row["directive_digest"]),
+                }
+                if (
+                    any(
+                        local_effect.get(key) != value
+                        for key, value in expected_local_proof.items()
+                    )
+                    or str(local_effect.get("installation_state", ""))
+                    not in {"prepared", "active"}
+                    or str(
+                        local_effect.get("installation_proof_digest", "")
+                    )
+                    != artifact_read_installation_proof_digest(local_effect)
+                ):
+                    continue
+                allowed_principals = set(
+                    str(item)
+                    for item in json.loads(str(row["principals_json"]))
+                )
+                governed_scope_ref = str(
+                    selected_view["governed_scope_ref"]
+                )
+                grant_scope_ref = str(row["grant_scope_ref"])
+                if operation not in operations:
+                    continue
+                grant_acl = str(row["grant_acl_version"])
+                if required_acl_version and grant_acl != required_acl_version:
+                    continue
+                if (
+                    principal.user_id not in allowed_principals
+                    and grant_scope_ref not in principal.scope_grants
+                    and not principal.is_admin
+                ):
+                    continue
+                if not governed_scope_ref or not grant_scope_ref:
+                    continue
+                current_acl = int(
+                    principal.scope_acl_versions.get(grant_scope_ref, 0)
+                    or 0
+                )
+                current_lifecycle = int(
+                    principal.scope_lifecycle_epochs.get(
+                        grant_scope_ref, 0
+                    )
+                    or 0
+                )
+                if not principal.is_admin and (
+                    current_acl < 1 or grant_acl != str(current_acl)
+                ):
+                    continue
+                if not principal.is_admin and (
+                    current_lifecycle < 1
+                    or int(row["grant_scope_lifecycle_epoch"])
+                    != current_lifecycle
+                ):
+                    continue
+                if str(row["endpoint_status"]) != "online":
+                    authorized_offline = True
+                    continue
+                return CentralReadDecision(
+                    allowed=True,
+                    reason="allowed",
+                    source_binding_id=str(row["source_binding_id"]),
+                    owner_user_id=str(row["owner_user_id"]),
+                    owner_endpoint_id=str(row["owner_endpoint_id"]),
+                    full_content_digest=str(row["full_content_digest"]),
+                    local_artifact_id=str(row["local_artifact_id"]),
+                    local_binding_id=str(row["local_binding_id"]),
+                    local_record_revision=int(row["local_record_revision"]),
+                    source_binding_revision=int(row["binding_revision"]),
+                    governed_scope_ref=governed_scope_ref,
+                    grant_scope_ref=grant_scope_ref,
+                    acl_version=grant_acl,
+                    canonical_record_revision=current_revision,
+                    scope_lifecycle_epoch=int(
+                        row["grant_scope_lifecycle_epoch"]
+                    ),
+                    grant_id=str(row["grant_id"]),
+                    grant_revision=int(row["grant_revision"]),
+                    canonical_view_id=str(selected_view["canonical_view_id"]),
+                    canonical_view_revision=selected_view_revision,
+                    artifact_view_id=str(row["artifact_view_id"]),
+                    artifact_view_revision=int(
+                        row["expected_artifact_view_revision"]
+                    ),
+                    route_scope=str(selected_view["route_scope"]),
+                    canonical_resource_id=base_id,
+                )
+            if authorized_offline:
+                return CentralReadDecision(False, "artifact_owner_endpoint_offline")
+            return CentralReadDecision(False, "artifact_read_through_grant_missing")
+
+    def set_endpoint_status(
+        self,
+        source_binding_id: str,
+        status: str,
+        principal: AuthenticatedArtifactPrincipal,
+    ) -> None:
+        if status not in {"online", "offline"}:
+            raise CentralArtifactConflict("artifact_endpoint_status_invalid")
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT * FROM canonical_artifact_bindings WHERE source_binding_id=?",
+                (source_binding_id,),
+            ).fetchone()
+            if row is None:
+                raise CentralArtifactConflict("artifact_source_binding_not_found")
+            if not principal.is_admin and (
+                str(row["owner_user_id"]) != principal.user_id or str(row["owner_endpoint_id"]) != principal.endpoint_id
+            ):
+                raise CentralArtifactPermissionDenied("artifact_source_binding_owner_required")
+            db.execute(
+                "UPDATE canonical_artifact_bindings SET endpoint_status=?, updated_at=? WHERE source_binding_id=?",
+                (status, now_iso(), source_binding_id),
+            )
+
+    def list_read_grants(
+        self,
+        canonical_resource_id: str,
+        principal: AuthenticatedArtifactPrincipal,
+    ) -> list[dict[str, Any]]:
+        with closing(self._connect()) as db:
+            record = db.execute(
+                "SELECT * FROM canonical_artifacts WHERE canonical_resource_id=?",
+                (canonical_resource_id,),
+            ).fetchone()
+            if record is None:
+                return []
+            if not principal.is_admin and str(record["owner_user_id"]) != principal.user_id:
+                raise CentralArtifactPermissionDenied("artifact_owner_required")
+            rows = db.execute(
+                """SELECT * FROM artifact_read_grants
+                   WHERE canonical_resource_id=? ORDER BY scope_ref, grant_id""",
+                (canonical_resource_id,),
+            ).fetchall()
+            return [self._read_grant_dict(db, row) for row in rows]
+
+    def pending_read_grant_directives(
+        self,
+        principal: AuthenticatedArtifactPrincipal,
+    ) -> list[dict[str, Any]]:
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """SELECT installed.*, grant.scope_ref, grant.acl_version,
+                       grant.scope_lifecycle_epoch, grant.operations_json,
+                       grant.grant_revision, grant.state, grant.canonical_resource_id,
+                       grant.canonical_view_id, grant.canonical_view_revision,
+                       grant.route_scope,
+                       canonical_view.governed_scope_ref,
+                       binding.local_artifact_id, binding.local_binding_id
+                    FROM artifact_read_grant_bindings installed
+                    JOIN artifact_read_grants grant ON grant.grant_id=installed.grant_id
+                    JOIN canonical_artifact_views canonical_view
+                      ON canonical_view.canonical_view_id=grant.canonical_view_id
+                    JOIN canonical_artifact_bindings binding
+                      ON binding.source_binding_id=installed.source_binding_id
+                    WHERE installed.owner_endpoint_id=?
+                      AND grant.owner_user_id=?
+                      AND installed.installation_state IN ('pending','withdraw_pending')
+                    ORDER BY grant.grant_id, installed.source_binding_id""",
+                (principal.endpoint_id, principal.user_id),
+            ).fetchall()
+            return [
+                {
+                    "grant_id": str(row["grant_id"]),
+                    "grant_revision": int(row["grant_revision"]),
+                    "canonical_resource_id": str(row["canonical_resource_id"]),
+                    "canonical_view_id": str(row["canonical_view_id"]),
+                    "canonical_view_revision": int(
+                        row["canonical_view_revision"]
+                    ),
+                    "artifact_view_id": str(row["artifact_view_id"]),
+                    "expected_artifact_view_revision": int(
+                        row["expected_artifact_view_revision"]
+                    ),
+                    "route_scope": str(row["route_scope"]),
+                    "governed_scope_ref": str(
+                        row["governed_scope_ref"]
+                    ),
+                    "source_binding_id": str(row["source_binding_id"]),
+                    "local_artifact_id": str(row["local_artifact_id"]),
+                    "local_binding_id": str(row["local_binding_id"]),
+                    "expected_source_binding_revision": int(
+                        row["expected_source_binding_revision"]
+                    ),
+                    "expected_local_record_revision": int(
+                        row["expected_local_record_revision"]
+                    ),
+                    "expected_full_content_digest": str(
+                        row["expected_full_content_digest"]
+                    ),
+                    "scope_ref": str(row["scope_ref"]),
+                    "acl_version": int(row["acl_version"]),
+                    "scope_lifecycle_epoch": int(
+                        row["scope_lifecycle_epoch"]
+                    ),
+                    "operations": json.loads(str(row["operations_json"])),
+                    "action": (
+                        "withdraw"
+                        if str(row["installation_state"])
+                        == "withdraw_pending"
+                        else "install"
+                    ),
+                    "directive_digest": str(row["directive_digest"]),
+                }
+                for row in rows
+            ]
+
+    def acknowledge_read_grant_directive(
+        self,
+        principal: AuthenticatedArtifactPrincipal,
+        acknowledgement: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        grant_id = str(acknowledgement.get("grant_id", ""))
+        source_binding_id = str(
+            acknowledgement.get("source_binding_id", "")
+        )
+        directive_digest = str(
+            acknowledgement.get("directive_digest", "")
+        )
+        effect = str(acknowledgement.get("effect", ""))
+        if effect not in {"installed", "withdrawn"}:
+            raise CentralArtifactConflict("artifact_grant_ack_effect_invalid")
+        with self._transaction() as db:
+            row = db.execute(
+                """SELECT installed.*, grant.owner_user_id, grant.grant_revision,
+                       grant.state, grant.canonical_resource_id,
+                       grant.canonical_view_id, grant.canonical_view_revision,
+                       grant.route_scope, grant.scope_ref, grant.acl_version,
+                       grant.scope_lifecycle_epoch, grant.operations_json,
+                       canonical_view.governed_scope_ref,
+                       binding.owner_endpoint_id, binding.local_artifact_id,
+                       binding.local_binding_id, binding.local_record_revision,
+                       binding.binding_revision, binding.full_content_digest
+                    FROM artifact_read_grant_bindings installed
+                     JOIN artifact_read_grants grant ON grant.grant_id=installed.grant_id
+                     JOIN canonical_artifact_views canonical_view
+                       ON canonical_view.canonical_view_id=grant.canonical_view_id
+                    JOIN canonical_artifact_bindings binding
+                      ON binding.source_binding_id=installed.source_binding_id
+                    WHERE installed.grant_id=? AND installed.source_binding_id=?""",
+                (grant_id, source_binding_id),
+            ).fetchone()
+            if row is None:
+                raise CentralArtifactConflict("artifact_grant_directive_not_found")
+            if (
+                str(row["owner_user_id"]) != principal.user_id
+                or str(row["owner_endpoint_id"]) != principal.endpoint_id
+            ):
+                raise CentralArtifactPermissionDenied(
+                    "artifact_grant_directive_endpoint_required"
+                )
+            if str(row["directive_digest"]) != directive_digest:
+                raise CentralArtifactConflict(
+                    "artifact_grant_directive_digest_mismatch"
+                )
+            if int(acknowledgement.get("grant_revision", 0) or 0) != int(
+                row["grant_revision"]
+            ):
+                raise CentralArtifactConflict(
+                    "artifact_grant_directive_revision_stale"
+                )
+            exact_ack_fields = {
+                "canonical_resource_id": str(row["canonical_resource_id"]),
+                "canonical_view_id": str(row["canonical_view_id"]),
+                "canonical_view_revision": int(
+                    row["canonical_view_revision"]
+                ),
+                "artifact_view_id": str(row["artifact_view_id"]),
+                "artifact_view_revision": int(
+                    row["expected_artifact_view_revision"]
+                ),
+                "route_scope": str(row["route_scope"]),
+                "governed_scope_ref": str(row["governed_scope_ref"]),
+            }
+            if any(
+                acknowledgement.get(key) != value
+                for key, value in exact_ack_fields.items()
+            ):
+                raise CentralArtifactConflict(
+                    "artifact_grant_ack_exact_view_mismatch"
+                )
+            local_effect = acknowledgement.get("local_effect", {})
+            if not isinstance(local_effect, dict):
+                raise CentralArtifactConflict(
+                    "artifact_grant_ack_local_proof_required"
+                )
+            expected_local_proof = {
+                "grant_id": grant_id,
+                "grant_revision": int(row["grant_revision"]),
+                **exact_ack_fields,
+                "source_binding_id": source_binding_id,
+                "source_binding_revision": int(row["binding_revision"]),
+                "local_artifact_id": str(row["local_artifact_id"]),
+                "local_binding_id": str(row["local_binding_id"]),
+                "local_record_revision": int(row["local_record_revision"]),
+                "full_content_digest": str(row["full_content_digest"]),
+                "scope_ref": str(row["scope_ref"]),
+                "acl_version": int(row["acl_version"]),
+                "scope_lifecycle_epoch": int(
+                    row["scope_lifecycle_epoch"]
+                ),
+                "operations": json.loads(str(row["operations_json"])),
+                "directive_digest": str(row["directive_digest"]),
+            }
+            if any(
+                local_effect.get(key) != value
+                for key, value in expected_local_proof.items()
+            ):
+                raise CentralArtifactConflict(
+                    "artifact_grant_ack_local_proof_mismatch"
+                )
+            if effect == "installed":
+                if (
+                    str(local_effect.get("installation_state", ""))
+                    != "active"
+                    or str(
+                        local_effect.get("installation_proof_digest", "")
+                    )
+                    != artifact_read_installation_proof_digest(local_effect)
+                ):
+                    raise CentralArtifactConflict(
+                        "artifact_grant_ack_installation_proof_invalid"
+                    )
+            elif str(local_effect.get("installation_state", "")) != "withdrawn":
+                raise CentralArtifactConflict(
+                    "artifact_grant_ack_withdrawal_proof_invalid"
+                )
+            expected_state = "pending" if effect == "installed" else "withdraw_pending"
+            terminal_state = "acknowledged" if effect == "installed" else "withdrawn"
+            current_state = str(row["installation_state"])
+            if current_state == terminal_state:
+                existing = json.loads(str(row["acknowledgement_json"]) or "{}")
+                if existing != dict(acknowledgement):
+                    raise CentralArtifactConflict(
+                        "artifact_grant_acknowledgement_conflict"
+                    )
+                return existing
+            if current_state != expected_state:
+                raise CentralArtifactConflict(
+                    "artifact_grant_directive_state_conflict"
+                )
+            db.execute(
+                """UPDATE artifact_read_grant_bindings
+                   SET installation_state=?, acknowledgement_json=?, updated_at=?
+                   WHERE grant_id=? AND source_binding_id=?""",
+                (
+                    terminal_state,
+                    _canonical_json(dict(acknowledgement)),
+                    now_iso(),
+                    grant_id,
+                    source_binding_id,
+                ),
+            )
+            return dict(acknowledgement)
+
+    def _read_grant_dict(
+        self,
+        db: sqlite3.Connection,
+        grant: sqlite3.Row,
+    ) -> dict[str, Any]:
+        bindings = db.execute(
+            """SELECT source_binding_id, artifact_view_id,
+               expected_artifact_view_revision, owner_endpoint_id,
+               expected_source_binding_revision, expected_local_record_revision,
+               expected_full_content_digest, installation_state, directive_digest,
+               updated_at FROM artifact_read_grant_bindings
+               WHERE grant_id=? ORDER BY source_binding_id""",
+            (str(grant["grant_id"]),),
+        ).fetchall()
+        return {
+            **dict(grant),
+            "operations": json.loads(str(grant["operations_json"])),
+            "principals": json.loads(str(grant["principals_json"])),
+            "bindings": [dict(item) for item in bindings],
+        }
+
+    def _apply_command(
+        self,
+        db: sqlite3.Connection,
+        command: sqlite3.Row,
+        principal: AuthenticatedArtifactPrincipal,
+        bypass_base: bool,
+        approval_principal: AuthenticatedArtifactPrincipal | None = None,
+    ) -> dict[str, Any]:
+        payload = _json_payload(command)
+        operation = str(command["operation"])
+        if operation in {"publish_manifest", "observe_version"}:
+            return self._apply_publish(db, command, payload, principal, bypass_base)
+        if operation == "move_binding":
+            return self._apply_move(db, command, payload, principal)
+        if operation == "unregister_binding":
+            return self._apply_unregister(db, command, payload, principal)
+        if operation == "revoke_canonical":
+            return self._apply_revoke(db, command, payload, principal, approval_principal)
+        if operation == "grant_read_access":
+            return self._apply_read_grant(db, command, payload, principal)
+        if operation == "withdraw_read_access":
+            return self._apply_read_grant_withdrawal(db, command, payload, principal)
+        raise CentralArtifactConflict("artifact_command_operation_invalid")
+
+    def _apply_publish(
+        self,
+        db: sqlite3.Connection,
+        command: sqlite3.Row,
+        payload: dict[str, Any],
+        principal: AuthenticatedArtifactPrincipal,
+        bypass_base: bool,
+    ) -> dict[str, Any]:
+        digest = str(payload.get("full_content_digest", ""))
+        local_artifact_id = str(payload.get("local_artifact_id", ""))
+        local_binding_id = str(payload.get("local_binding_id", ""))
+        local_record_revision = int(payload.get("local_record_revision", 0) or 0)
+        if not local_artifact_id or not local_binding_id or local_record_revision <= 0:
+            return self._terminal_no_commit(db, command, "rejected", "exact_local_artifact_binding_required", principal)
+        if not digest.startswith("sha256:") or int(payload.get("bytes_hashed", 0) or 0) != int(payload.get("file_size", 0) or 0):
+            return self._terminal_no_commit(db, command, "rejected", "full_stable_digest_required", principal)
+        visibility = str(payload.get("visibility", "private"))
+        if visibility not in {"private", "project"}:
+            return self._terminal_no_commit(db, command, "rejected", "artifact_visibility_invalid", principal)
+        scope_ref = str(payload.get("scope_ref", ""))
+        if visibility == "private" and scope_ref:
+            return self._terminal_no_commit(
+                db,
+                command,
+                "rejected",
+                "artifact_private_scope_forbidden",
+                principal,
+            )
+        if visibility == "project":
+            if not scope_ref:
+                return self._terminal_no_commit(db, command, "rejected", "artifact_project_scope_required", principal)
+            if scope_ref not in principal.scope_grants and not principal.is_admin:
+                raise CentralArtifactPermissionDenied("artifact_project_scope_grant_required")
+        read_scopes = sorted(
+            {str(item).strip() for item in payload.get("read_scopes", []) if str(item).strip()}
+        )
+        if len(read_scopes) != 1:
+            return self._terminal_no_commit(
+                db,
+                command,
+                "rejected",
+                "artifact_exact_read_scope_required",
+                principal,
+            )
+        read_scope = read_scopes[0]
+        route_scope = str(payload.get("route_scope", "")).strip()
+        view_scope_ref = str(payload.get("view_scope_ref", "")).strip()
+        local_artifact_view_id = str(
+            payload.get("artifact_view_id", "")
+        ).strip()
+        local_artifact_view_revision = int(
+            payload.get("artifact_view_revision", 0) or 0
+        )
+        if (
+            not route_scope
+            or not view_scope_ref
+            or not local_artifact_view_id
+            or local_artifact_view_revision < 1
+        ):
+            return self._terminal_no_commit(
+                db,
+                command,
+                "rejected",
+                "artifact_route_view_identity_required",
+                principal,
+            )
+        if view_scope_ref != read_scope:
+            return self._terminal_no_commit(
+                db,
+                command,
+                "rejected",
+                "artifact_route_view_read_scope_mismatch",
+                principal,
+            )
+        expected_local_artifact_view_id = "aview_" + sha256_text(
+            f"{local_artifact_id}:{route_scope}:{view_scope_ref}"
+        ).removeprefix("sha256:")[:32]
+        if local_artifact_view_id != expected_local_artifact_view_id:
+            return self._terminal_no_commit(
+                db,
+                command,
+                "conflict",
+                "artifact_route_view_identity_conflict",
+                principal,
+            )
+        if not principal.is_admin and read_scope not in principal.scope_grants:
+            raise CentralArtifactPermissionDenied("artifact_read_scope_grant_required")
+        if visibility == "project" and read_scope != scope_ref:
+            return self._terminal_no_commit(
+                db,
+                command,
+                "rejected",
+                "artifact_project_read_scope_mismatch",
+                principal,
+            )
+        try:
+            requested_acl_version = int(payload.get("acl_version", 0) or 0)
+        except (TypeError, ValueError):
+            requested_acl_version = 0
+        current_acl_version = int(principal.scope_acl_versions.get(read_scope, 0) or 0)
+        if requested_acl_version < 1 or (
+            not principal.is_admin and requested_acl_version != current_acl_version
+        ):
+            raise CentralArtifactPermissionDenied("artifact_read_scope_acl_stale")
+        requested_scope_lifecycle_epoch = int(
+            payload.get("scope_lifecycle_epoch", 0) or 0
+        )
+        current_scope_lifecycle_epoch = int(
+            principal.scope_lifecycle_epochs.get(read_scope, 0) or 0
+        )
+        if requested_scope_lifecycle_epoch < 1 or (
+            not principal.is_admin
+            and requested_scope_lifecycle_epoch != current_scope_lifecycle_epoch
+        ):
+            raise CentralArtifactPermissionDenied(
+                "artifact_read_scope_lifecycle_stale"
+            )
+        raw_canonical_key = str(payload.get("canonical_key", "")).strip()
+        if not raw_canonical_key:
+            return self._terminal_no_commit(db, command, "rejected", "canonical_key_required", principal)
+        canonical_key = raw_canonical_key
+        publish_operations = sorted(
+            set(str(item) for item in payload.get("read_operations", []))
+            & READ_OPERATIONS
+        )
+        if not publish_operations:
+            return self._terminal_no_commit(
+                db,
+                command,
+                "rejected",
+                "artifact_read_grant_operations_required",
+                principal,
+            )
+        publish_principals = sorted(
+            set(str(item) for item in payload.get("read_principals", []))
+        )
+        manifest_payload = payload.get("manifest", {})
+        if not isinstance(manifest_payload, dict) or _contains_locator_field(manifest_payload):
+            return self._terminal_no_commit(db, command, "rejected", "artifact_manifest_locator_forbidden", principal)
+        incoming_manifest = dict(manifest_payload)
+        incoming_manifest.update(
+            {
+                "route_scope": route_scope,
+                "governed_scope_ref": view_scope_ref,
+                "read_operations": publish_operations,
+            }
+        )
+        requested_id = str(payload.get("canonical_resource_id", ""))
+        record = None
+        if requested_id:
+            record = db.execute("SELECT * FROM canonical_artifacts WHERE canonical_resource_id=?", (requested_id,)).fetchone()
+            if record is None:
+                return self._terminal_no_commit(db, command, "conflict", "canonical_resource_not_found", principal)
+        if record is None:
+            record = db.execute("SELECT * FROM canonical_artifacts WHERE canonical_key=?", (canonical_key,)).fetchone()
+        now = now_iso()
+        creating = record is None
+        if creating:
+            canonical_id = _random_id("cart")
+            current_revision = 0
+            current_digest = ""
+        else:
+            canonical_id = str(record["canonical_resource_id"])
+            if str(record["canonical_key"]) != canonical_key:
+                return self._terminal_no_commit(db, command, "conflict", "canonical_identity_partition_conflict", principal)
+            current_revision = int(record["canonical_record_revision"])
+            current_digest = str(record["full_content_digest"])
+            base_revision = int(payload.get("base_canonical_record_revision", 0) or 0)
+            base_digest = str(payload.get("base_canonical_content_digest", ""))
+            if not bypass_base and current_digest != digest and (
+                base_revision != current_revision or base_digest != current_digest
+            ):
+                db.execute(
+                    "UPDATE artifact_commands SET status='review_required', status_reason='canonical_base_conflict', lease_owner='', lease_expires_at=0, updated_at=? WHERE command_id=?",
+                    (now, str(command["command_id"])),
+                )
+                return {"command_id": str(command["command_id"]), "status": "review_required", "reason": "canonical_base_conflict"}
+        canonical_view = None
+        if not creating:
+            canonical_view = db.execute(
+                """SELECT * FROM canonical_artifact_views
+                   WHERE canonical_resource_id=? AND route_scope=?
+                     AND governed_scope_ref=?""",
+                (canonical_id, route_scope, view_scope_ref),
+            ).fetchone()
+        if canonical_view is not None and (
+            str(canonical_view["visibility"]) != visibility
+            or (
+                visibility == "private"
+                and str(canonical_view["owner_user_id"])
+                != principal.user_id
+            )
+        ):
+            return self._terminal_no_commit(
+                db,
+                command,
+                "conflict",
+                "canonical_view_identity_partition_conflict",
+                principal,
+            )
+        manifest_changed = bool(
+            canonical_view is None
+            or _manifest_semantic(
+                json.loads(str(canonical_view["manifest_json"]))
+            )
+            != incoming_manifest
+        )
+        binding_key = sha256_text(
+            f"{principal.user_id}:{principal.endpoint_id}:{local_artifact_id}:{local_binding_id}"
+        )
+        binding = db.execute(
+            "SELECT * FROM canonical_artifact_bindings WHERE binding_key=?",
+            (binding_key,),
+        ).fetchone()
+        if binding and local_record_revision < int(binding["local_record_revision"]):
+            return self._terminal_no_commit(db, command, "conflict", "local_artifact_revision_regressed", principal)
+        if (
+            binding
+            and local_record_revision == int(binding["local_record_revision"])
+            and str(binding["full_content_digest"]) != digest
+        ):
+            return self._terminal_no_commit(
+                db,
+                command,
+                "conflict",
+                "local_artifact_revision_digest_immutable",
+                principal,
+            )
+        if binding and str(binding["canonical_resource_id"]) != canonical_id and not bypass_base:
+            db.execute(
+                "UPDATE artifact_commands SET status='review_required', status_reason='binding_identity_conflict', lease_owner='', lease_expires_at=0, updated_at=? WHERE command_id=?",
+                (now, str(command["command_id"])),
+            )
+            return {"command_id": str(command["command_id"]), "status": "review_required", "reason": "binding_identity_conflict"}
+
+        if creating:
+            action = "create"
+            new_revision = 1
+        elif current_digest == digest:
+            action = "touch" if binding else "mirror"
+            new_revision = current_revision
+        else:
+            action = "update"
+            new_revision = current_revision + 1
+        canonical_view_id = (
+            str(canonical_view["canonical_view_id"])
+            if canonical_view is not None
+            else _random_id("cview")
+        )
+        view_revision = (
+            1
+            if canonical_view is None
+            else int(canonical_view["view_revision"])
+            + (1 if manifest_changed else 0)
+        )
+        commit_id = _random_id("acommit")
+        decision = {
+            "canonical_resource_id": canonical_id,
+            "canonical_record_revision": new_revision,
+            "full_content_digest": digest,
+            "action": action,
+            "local_artifact_id": local_artifact_id,
+            "local_binding_id": local_binding_id,
+            "local_record_revision": local_record_revision,
+            "artifact_view_id": local_artifact_view_id,
+            "artifact_view_revision": local_artifact_view_revision,
+            "canonical_view_id": canonical_view_id,
+            "canonical_view_revision": view_revision,
+        }
+        db.execute(
+            "INSERT INTO artifact_commit_journal(commit_id,command_id,command_payload_hash,commit_state,decision_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+            (commit_id, str(command["command_id"]), str(command["command_payload_hash"]), "prepared", _canonical_json(decision), now, now),
+        )
+        manifest = incoming_manifest
+        manifest.update(
+            {
+                "canonical_resource_id": canonical_id,
+                "canonical_record_revision": new_revision,
+                "canonical_view_id": canonical_view_id,
+                "canonical_view_revision": view_revision,
+                "full_content_digest": digest,
+                "identity_kind": "canonical_artifact",
+                "route_scope": route_scope,
+                "governed_scope_ref": view_scope_ref,
+            }
+        )
+        base_manifest = {
+            "schema_version": "canonical_artifact_base.v1",
+            "identity_kind": "canonical_artifact",
+            "canonical_resource_id": canonical_id,
+        }
+        if creating:
+            db.execute(
+                """INSERT INTO canonical_artifacts(
+                    canonical_resource_id, canonical_key, visibility, scope_ref, owner_user_id,
+                    lifecycle_status, canonical_record_revision, full_content_digest, manifest_json,
+                    last_change_cursor, created_at, updated_at
+                ) VALUES(?,?,?,?,?,'active',?,?,?,0,?,?)""",
+                (
+                    canonical_id,
+                    canonical_key,
+                    "base",
+                    "",
+                    principal.user_id,
+                    new_revision,
+                    digest,
+                    _canonical_json(base_manifest),
+                    now,
+                    now,
+                ),
+            )
+        elif action == "update":
+            db.execute(
+                """UPDATE canonical_artifacts SET lifecycle_status='active', canonical_record_revision=?,
+                    full_content_digest=?, updated_at=? WHERE canonical_resource_id=?""",
+                (new_revision, digest, now, canonical_id),
+            )
+        else:
+            # A touch/mirror may refresh its source binding, but cannot silently mutate
+            # canonical Manifest content without advancing the canonical revision.
+            db.execute(
+                "UPDATE canonical_artifacts SET lifecycle_status='active', updated_at=? WHERE canonical_resource_id=?",
+                (now, canonical_id),
+            )
+        view_created_at = (
+            str(canonical_view["created_at"])
+            if canonical_view is not None
+            else now
+        )
+        db.execute(
+            """INSERT INTO canonical_artifact_views(
+                canonical_view_id, canonical_resource_id, route_scope,
+                governed_scope_ref, visibility, owner_user_id,
+                lifecycle_status, view_revision, manifest_json,
+                last_change_cursor, created_at, updated_at
+            ) VALUES(?,?,?,?,?,?,'active',?,?,0,?,?)
+            ON CONFLICT(canonical_resource_id, route_scope, governed_scope_ref)
+            DO UPDATE SET visibility=excluded.visibility,
+                lifecycle_status='active', view_revision=excluded.view_revision,
+                manifest_json=excluded.manifest_json,
+                updated_at=excluded.updated_at""",
+            (
+                canonical_view_id,
+                canonical_id,
+                route_scope,
+                view_scope_ref,
+                visibility,
+                principal.user_id,
+                view_revision,
+                _canonical_json(manifest),
+                view_created_at,
+                now,
+            ),
+        )
+        self._upsert_artifact_search_document(
+            db,
+            canonical_view_id=canonical_view_id,
+            canonical_resource_id=canonical_id,
+            partition_keys=(
+                [f"owner:{principal.user_id}"]
+                if visibility == "private"
+                else [f"scope:{view_scope_ref}"]
+            ),
+            view_revision=view_revision,
+            manifest=manifest,
+            updated_at=now,
+        )
+        source_binding_id = str(binding["source_binding_id"]) if binding else _random_id("sbind")
+        binding_revision = (
+            int(binding["binding_revision"])
+            + (
+                1
+                if local_record_revision
+                > int(binding["local_record_revision"])
+                else 0
+            )
+            if binding
+            else 1
+        )
+        db.execute(
+            """INSERT INTO canonical_artifact_bindings(
+                source_binding_id, canonical_resource_id, owner_user_id, owner_endpoint_id,
+                local_artifact_id, local_binding_id, local_record_revision, binding_key,
+                full_content_digest, binding_revision,
+                binding_status, endpoint_status, created_at, updated_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,'active','online',?,?)
+            ON CONFLICT(binding_key) DO UPDATE SET canonical_resource_id=excluded.canonical_resource_id,
+                local_record_revision=excluded.local_record_revision,
+                full_content_digest=excluded.full_content_digest, binding_revision=excluded.binding_revision,
+                binding_status='active', endpoint_status='online',
+                updated_at=excluded.updated_at""",
+            (
+                source_binding_id,
+                canonical_id,
+                principal.user_id,
+                principal.endpoint_id,
+                local_artifact_id,
+                local_binding_id,
+                local_record_revision,
+                binding_key,
+                digest,
+                binding_revision,
+                now,
+                now,
+            ),
+        )
+        existing_publish_grant = db.execute(
+            """SELECT grant_id, grant_revision FROM artifact_read_grants
+               WHERE owner_user_id=? AND canonical_resource_id=?
+                 AND canonical_view_id=? AND scope_ref=?""",
+            (
+                principal.user_id,
+                canonical_id,
+                canonical_view_id,
+                read_scope,
+            ),
+        ).fetchone()
+        publish_grant = self._upsert_read_grant(
+            db,
+            command=command,
+            principal=principal,
+            canonical_resource_id=canonical_id,
+            canonical_view_id=canonical_view_id,
+            canonical_view_revision=view_revision,
+            route_scope=route_scope,
+            governed_scope_ref=view_scope_ref,
+            canonical_record_revision=new_revision,
+            full_content_digest=digest,
+            scope_ref=read_scope,
+            acl_version=requested_acl_version,
+            scope_lifecycle_epoch=requested_scope_lifecycle_epoch,
+            operations=publish_operations,
+            principals=publish_principals,
+            source_bindings=[
+                {
+                    "source_binding_id": source_binding_id,
+                    "owner_endpoint_id": principal.endpoint_id,
+                    "binding_revision": binding_revision,
+                    "artifact_view_id": local_artifact_view_id,
+                    "artifact_view_revision": local_artifact_view_revision,
+                    "local_record_revision": local_record_revision,
+                    "full_content_digest": digest,
+                    "installation_state": "pending",
+                }
+            ],
+            expected_grant_id=(
+                str(existing_publish_grant["grant_id"])
+                if existing_publish_grant
+                else ""
+            ),
+            expected_grant_revision=(
+                int(existing_publish_grant["grant_revision"])
+                if existing_publish_grant
+                else 0
+            ),
+            basis={},
+        )
+        change_cursor = self._append_change(
+            db,
+            canonical_id,
+            principal.user_id,
+            view_scope_ref,
+            action,
+            {
+                "canonical_resource_id": canonical_id,
+                "canonical_record_revision": new_revision,
+                "full_content_digest": digest,
+                "source_binding_id": source_binding_id,
+                "binding_revision": binding_revision,
+                "local_artifact_id": local_artifact_id,
+                "local_binding_id": local_binding_id,
+                "local_record_revision": local_record_revision,
+                "lifecycle_status": "active",
+                "read_grant_id": publish_grant["grant_id"],
+                "read_grant_revision": publish_grant["grant_revision"],
+                "artifact_view_id": local_artifact_view_id,
+                "artifact_view_revision": local_artifact_view_revision,
+                "canonical_view_id": canonical_view_id,
+                "canonical_view_revision": view_revision,
+                "route_scope": route_scope,
+            },
+        )
+        db.execute(
+            "UPDATE canonical_artifacts SET last_change_cursor=? WHERE canonical_resource_id=?",
+            (change_cursor, canonical_id),
+        )
+        db.execute(
+            """UPDATE canonical_artifact_views SET last_change_cursor=?
+               WHERE canonical_view_id=?""",
+            (change_cursor, canonical_view_id),
+        )
+        receipt = {
+            "command_id": str(command["command_id"]),
+            "command_payload_hash": str(command["command_payload_hash"]),
+            "terminal_status": "completed",
+            "action": action,
+            "canonical_resource_id": canonical_id,
+            "canonical_view_id": canonical_view_id,
+            "accepted_canonical_view_revision": view_revision,
+            "artifact_view_id": local_artifact_view_id,
+            "accepted_artifact_view_revision": local_artifact_view_revision,
+            "route_scope": route_scope,
+            "view_scope_ref": view_scope_ref,
+            "accepted_canonical_record_revision": new_revision,
+            "accepted_full_content_digest": digest,
+            "source_binding_id": source_binding_id,
+            "binding_revision": binding_revision,
+            "read_grant_id": publish_grant["grant_id"],
+            "read_grant_revision": publish_grant["grant_revision"],
+            "read_grant_scope_ref": read_scope,
+            "local_artifact_id": local_artifact_id,
+            "local_binding_id": local_binding_id,
+            "accepted_local_record_revision": local_record_revision,
+            "binding_action": "created" if creating else ("unchanged" if action == "touch" else "bound"),
+            "change_cursor": change_cursor,
+            "completed_at": now,
+        }
+        self._commit_receipt(db, command, receipt, change_cursor, commit_id)
+        return receipt
+
+    def _apply_read_grant(
+        self,
+        db: sqlite3.Connection,
+        command: sqlite3.Row,
+        payload: dict[str, Any],
+        principal: AuthenticatedArtifactPrincipal,
+    ) -> dict[str, Any]:
+        canonical_id = str(payload.get("canonical_resource_id", ""))
+        canonical_view_id = str(payload.get("canonical_view_id", ""))
+        expected_canonical_view_revision = int(
+            payload.get("expected_canonical_view_revision", 0) or 0
+        )
+        route_scope = str(payload.get("route_scope", ""))
+        if (
+            not canonical_id
+            or not canonical_view_id
+            or expected_canonical_view_revision < 1
+            or not route_scope
+        ):
+            return self._terminal_no_commit(
+                db,
+                command,
+                "rejected",
+                "artifact_exact_canonical_view_required",
+                principal,
+            )
+        record = db.execute(
+            "SELECT * FROM canonical_artifacts WHERE canonical_resource_id=?",
+            (canonical_id,),
+        ).fetchone()
+        if record is None or str(record["lifecycle_status"]) != "active":
+            return self._terminal_no_commit(
+                db, command, "rejected", "artifact_not_active", principal
+            )
+        expected_revision = int(
+            payload.get("expected_canonical_record_revision", 0) or 0
+        )
+        expected_digest = str(payload.get("expected_full_content_digest", ""))
+        if (
+            expected_revision != int(record["canonical_record_revision"])
+            or expected_digest != str(record["full_content_digest"])
+        ):
+            return self._terminal_no_commit(
+                db,
+                command,
+                "conflict",
+                "artifact_canonical_version_stale",
+                principal,
+            )
+        canonical_view = db.execute(
+            """SELECT * FROM canonical_artifact_views
+               WHERE canonical_view_id=? AND canonical_resource_id=?
+                 AND lifecycle_status='active'""",
+            (canonical_view_id, canonical_id),
+        ).fetchone()
+        if canonical_view is None:
+            return self._terminal_no_commit(
+                db,
+                command,
+                "rejected",
+                "artifact_canonical_view_not_active",
+                principal,
+            )
+        if (
+            int(canonical_view["view_revision"])
+            != expected_canonical_view_revision
+        ):
+            return self._terminal_no_commit(
+                db,
+                command,
+                "conflict",
+                "artifact_canonical_view_revision_stale",
+                principal,
+            )
+        if str(canonical_view["route_scope"]) != route_scope:
+            return self._terminal_no_commit(
+                db,
+                command,
+                "conflict",
+                "artifact_canonical_view_route_scope_mismatch",
+                principal,
+            )
+        if (
+            str(canonical_view["owner_user_id"]) != principal.user_id
+            and not principal.is_admin
+        ):
+            raise CentralArtifactPermissionDenied(
+                "artifact_canonical_view_owner_required"
+            )
+        scope_ref = str(payload.get("scope_ref", ""))
+        acl_version = int(payload.get("expected_acl_version", 0) or 0)
+        lifecycle_epoch = int(
+            payload.get("expected_scope_lifecycle_epoch", 0) or 0
+        )
+        if (
+            not scope_ref
+            or scope_ref not in principal.scope_grants
+            or acl_version < 1
+            or lifecycle_epoch < 1
+        ):
+            raise CentralArtifactPermissionDenied(
+                "artifact_read_grant_scope_required"
+            )
+        governed_scope_ref = str(canonical_view["governed_scope_ref"])
+        if not governed_scope_ref:
+            raise CentralArtifactConflict(
+                "artifact_canonical_view_governed_scope_missing"
+            )
+        if not principal.is_admin and (
+            int(principal.scope_acl_versions.get(scope_ref, 0) or 0)
+            != acl_version
+        ):
+            raise CentralArtifactPermissionDenied(
+                "artifact_read_grant_scope_acl_stale"
+            )
+        if not principal.is_admin and (
+            int(principal.scope_lifecycle_epochs.get(scope_ref, 0) or 0)
+            != lifecycle_epoch
+        ):
+            raise CentralArtifactPermissionDenied(
+                "artifact_read_grant_scope_lifecycle_stale"
+            )
+        operations = sorted(
+            set(str(item) for item in payload.get("read_operations", []))
+            & READ_OPERATIONS
+        )
+        if not operations:
+            return self._terminal_no_commit(
+                db,
+                command,
+                "rejected",
+                "artifact_read_grant_operations_required",
+                principal,
+            )
+        declared_operations = {
+            str(item)
+            for item in json.loads(str(canonical_view["manifest_json"])).get(
+                "read_operations", []
+            )
+        }
+        if not set(operations).issubset(declared_operations):
+            raise CentralArtifactPermissionDenied(
+                "artifact_read_grant_operation_not_declared_by_view"
+            )
+        bindings = db.execute(
+            """SELECT * FROM canonical_artifact_bindings
+               WHERE canonical_resource_id=? AND owner_user_id=?
+                 AND binding_status='active' AND full_content_digest=?
+               ORDER BY source_binding_id""",
+            (canonical_id, principal.user_id, expected_digest),
+        ).fetchall()
+        if not bindings:
+            raise CentralArtifactPermissionDenied(
+                "artifact_read_grant_owned_binding_required"
+            )
+        initiating_source_binding_id = str(
+            payload.get("initiating_source_binding_id", "")
+        )
+        installation = payload.get("initiating_endpoint_installation", {})
+        if not isinstance(installation, dict):
+            installation = {}
+        existing_grant = db.execute(
+            """SELECT * FROM artifact_read_grants
+               WHERE owner_user_id=? AND canonical_resource_id=?
+                 AND canonical_view_id=? AND scope_ref=?""",
+            (
+                principal.user_id,
+                canonical_id,
+                canonical_view_id,
+                scope_ref,
+            ),
+        ).fetchone()
+        expected_grant_id = str(payload.get("expected_grant_id", ""))
+        expected_grant_revision = int(
+            payload.get("expected_grant_revision", 0) or 0
+        )
+        if existing_grant is None:
+            if expected_grant_id or expected_grant_revision:
+                raise CentralArtifactConflict(
+                    "artifact_read_grant_expected_existing_missing"
+                )
+            projected_grant_id = artifact_read_grant_id(
+                principal.user_id,
+                canonical_id,
+                canonical_view_id,
+                scope_ref,
+            )
+            projected_grant_revision = 1
+        else:
+            if (
+                expected_grant_id != str(existing_grant["grant_id"])
+                or expected_grant_revision
+                != int(existing_grant["grant_revision"])
+            ):
+                raise CentralArtifactConflict(
+                    "artifact_read_grant_exact_cas_required"
+                )
+            projected_grant_id = str(existing_grant["grant_id"])
+            projected_grant_revision = int(
+                existing_grant["grant_revision"]
+            ) + 1
+        known_view_bindings: dict[str, sqlite3.Row] = {}
+        if existing_grant is not None:
+            known_view_bindings = {
+                str(item["source_binding_id"]): item
+                for item in db.execute(
+                    """SELECT * FROM artifact_read_grant_bindings
+                       WHERE grant_id=?""",
+                    (str(existing_grant["grant_id"]),),
+                ).fetchall()
+            }
+        source_bindings: list[dict[str, Any]] = []
+        initiating_matched = False
+        initiating_proof_valid = False
+        for binding in bindings:
+            source_binding_id = str(binding["source_binding_id"])
+            expected_artifact_view_id = "aview_" + sha256_text(
+                f"{binding['local_artifact_id']}:{route_scope}:{governed_scope_ref}"
+            ).removeprefix("sha256:")[:32]
+            known_view_binding = known_view_bindings.get(source_binding_id)
+            artifact_view_revision = (
+                int(known_view_binding["expected_artifact_view_revision"])
+                if known_view_binding is not None
+                and str(known_view_binding["artifact_view_id"])
+                == expected_artifact_view_id
+                else 0
+            )
+            acknowledged = False
+            acknowledgement: dict[str, Any] = {}
+            if source_binding_id == initiating_source_binding_id:
+                initiating_matched = True
+                artifact_view_revision = int(
+                    installation.get("artifact_view_revision", 0) or 0
+                )
+                if artifact_view_revision < 1:
+                    continue
+                directive_digest = artifact_read_grant_directive_digest(
+                    grant_id=projected_grant_id,
+                    grant_revision=projected_grant_revision,
+                    canonical_resource_id=canonical_id,
+                    canonical_view_id=canonical_view_id,
+                    canonical_view_revision=expected_canonical_view_revision,
+                    artifact_view_id=expected_artifact_view_id,
+                    expected_artifact_view_revision=artifact_view_revision,
+                    route_scope=route_scope,
+                    governed_scope_ref=governed_scope_ref,
+                    source_binding_id=source_binding_id,
+                    owner_endpoint_id=str(binding["owner_endpoint_id"]),
+                    scope_ref=scope_ref,
+                    acl_version=acl_version,
+                    scope_lifecycle_epoch=lifecycle_epoch,
+                    operations=operations,
+                    expected_source_binding_revision=int(
+                        binding["binding_revision"]
+                    ),
+                    expected_local_record_revision=int(
+                        binding["local_record_revision"]
+                    ),
+                    expected_full_content_digest=expected_digest,
+                )
+                acknowledged = (
+                    str(binding["owner_endpoint_id"]) == principal.endpoint_id
+                    and str(installation.get("grant_id", ""))
+                    == projected_grant_id
+                    and int(installation.get("grant_revision", 0) or 0)
+                    == projected_grant_revision
+                    and str(
+                        installation.get("canonical_resource_id", "")
+                    )
+                    == canonical_id
+                    and str(installation.get("canonical_view_id", ""))
+                    == canonical_view_id
+                    and int(
+                        installation.get("canonical_view_revision", 0) or 0
+                    )
+                    == expected_canonical_view_revision
+                    and str(installation.get("artifact_view_id", ""))
+                    == expected_artifact_view_id
+                    and artifact_view_revision > 0
+                    and str(installation.get("route_scope", ""))
+                    == route_scope
+                    and str(
+                        installation.get("governed_scope_ref", "")
+                    )
+                    == governed_scope_ref
+                    and str(installation.get("source_binding_id", ""))
+                    == source_binding_id
+                    and int(installation.get("source_binding_revision", 0) or 0)
+                    == int(binding["binding_revision"])
+                    and str(installation.get("local_artifact_id", ""))
+                    == str(binding["local_artifact_id"])
+                    and str(installation.get("local_binding_id", ""))
+                    == str(binding["local_binding_id"])
+                    and int(installation.get("local_record_revision", 0) or 0)
+                    == int(binding["local_record_revision"])
+                    and str(installation.get("full_content_digest", ""))
+                    == expected_digest
+                    and str(installation.get("scope_ref", ""))
+                    == scope_ref
+                    and int(installation.get("acl_version", 0) or 0)
+                    == acl_version
+                    and int(
+                        installation.get("scope_lifecycle_epoch", 0) or 0
+                    )
+                    == lifecycle_epoch
+                    and sorted(
+                        {str(item) for item in installation.get("operations", [])}
+                    )
+                    == operations
+                    and str(installation.get("directive_digest", ""))
+                    == directive_digest
+                    and str(installation.get("installation_state", ""))
+                    == "prepared"
+                    and str(
+                        installation.get("installation_proof_digest", "")
+                    )
+                    == artifact_read_installation_proof_digest(installation)
+                )
+                initiating_proof_valid = acknowledged
+                if acknowledged:
+                    acknowledgement = {
+                        "grant_id": projected_grant_id,
+                        "grant_revision": projected_grant_revision,
+                        "canonical_resource_id": canonical_id,
+                        "canonical_view_id": canonical_view_id,
+                        "canonical_view_revision": expected_canonical_view_revision,
+                        "artifact_view_id": expected_artifact_view_id,
+                        "artifact_view_revision": artifact_view_revision,
+                        "route_scope": route_scope,
+                        "governed_scope_ref": governed_scope_ref,
+                        "source_binding_id": source_binding_id,
+                        "directive_digest": directive_digest,
+                        "effect": "installed",
+                        "local_effect": dict(installation),
+                    }
+            elif artifact_view_revision < 1:
+                continue
+            source_bindings.append(
+                {
+                    "source_binding_id": source_binding_id,
+                    "owner_endpoint_id": str(binding["owner_endpoint_id"]),
+                    "binding_revision": int(binding["binding_revision"]),
+                    "artifact_view_id": expected_artifact_view_id,
+                    "artifact_view_revision": artifact_view_revision,
+                    "local_record_revision": int(binding["local_record_revision"]),
+                    "full_content_digest": str(binding["full_content_digest"]),
+                    "installation_state": (
+                        "acknowledged" if acknowledged else "pending"
+                    ),
+                    "acknowledgement": acknowledgement,
+                }
+            )
+        if initiating_source_binding_id and not initiating_matched:
+            raise CentralArtifactPermissionDenied(
+                "artifact_read_grant_initiating_binding_forbidden"
+            )
+        if initiating_source_binding_id and not initiating_proof_valid:
+            raise CentralArtifactPermissionDenied(
+                "artifact_read_grant_installation_proof_invalid"
+            )
+        if not source_bindings:
+            raise CentralArtifactPermissionDenied(
+                "artifact_read_grant_exact_view_binding_required"
+            )
+        grant = self._upsert_read_grant(
+            db,
+            command=command,
+            principal=principal,
+            canonical_resource_id=canonical_id,
+            canonical_view_id=canonical_view_id,
+            canonical_view_revision=expected_canonical_view_revision,
+            route_scope=route_scope,
+            governed_scope_ref=governed_scope_ref,
+            canonical_record_revision=expected_revision,
+            full_content_digest=expected_digest,
+            scope_ref=scope_ref,
+            acl_version=acl_version,
+            scope_lifecycle_epoch=lifecycle_epoch,
+            operations=operations,
+            principals=[],
+            source_bindings=source_bindings,
+            expected_grant_id=expected_grant_id,
+            expected_grant_revision=expected_grant_revision,
+            basis={
+                "playbook_resource_id": str(
+                    payload.get("basis_playbook_resource_id", "")
+                ),
+                "playbook_revision": int(
+                    payload.get("basis_playbook_revision", 0) or 0
+                ),
+                "playbook_grant_id": str(
+                    payload.get("basis_playbook_grant_id", "")
+                ),
+            },
+        )
+        cursor = self._append_change(
+            db,
+            canonical_id,
+            principal.user_id,
+            scope_ref,
+            "grant_read_access",
+            {
+                "canonical_resource_id": canonical_id,
+                "canonical_view_id": canonical_view_id,
+                "canonical_view_revision": expected_canonical_view_revision,
+                "route_scope": route_scope,
+                "governed_scope_ref": governed_scope_ref,
+                "grant_id": grant["grant_id"],
+                "grant_revision": grant["grant_revision"],
+                "scope_ref": scope_ref,
+                "state": "active",
+                "acknowledged_binding_count": grant[
+                    "acknowledged_binding_count"
+                ],
+            },
+        )
+        receipt = {
+            "command_id": str(command["command_id"]),
+            "command_payload_hash": str(command["command_payload_hash"]),
+            "terminal_status": "completed",
+            "action": "grant_read_access",
+            "canonical_resource_id": canonical_id,
+            "canonical_view_id": canonical_view_id,
+            "accepted_canonical_view_revision": expected_canonical_view_revision,
+            "route_scope": route_scope,
+            "governed_scope_ref": governed_scope_ref,
+            "accepted_canonical_record_revision": expected_revision,
+            "accepted_full_content_digest": expected_digest,
+            "grant_id": grant["grant_id"],
+            "grant_revision": grant["grant_revision"],
+            "scope_ref": scope_ref,
+            "acl_version": acl_version,
+            "scope_lifecycle_epoch": lifecycle_epoch,
+            "acknowledged_binding_count": grant[
+                "acknowledged_binding_count"
+            ],
+            "pending_binding_count": grant["pending_binding_count"],
+            "change_cursor": cursor,
+            "completed_at": now_iso(),
+        }
+        self._commit_receipt(
+            db, command, receipt, cursor, _random_id("acommit")
+        )
+        return receipt
+
+    def _apply_read_grant_withdrawal(
+        self,
+        db: sqlite3.Connection,
+        command: sqlite3.Row,
+        payload: dict[str, Any],
+        principal: AuthenticatedArtifactPrincipal,
+    ) -> dict[str, Any]:
+        grant_id = str(payload.get("expected_grant_id", ""))
+        expected_revision = int(
+            payload.get("expected_grant_revision", 0) or 0
+        )
+        grant = db.execute(
+            "SELECT * FROM artifact_read_grants WHERE grant_id=?",
+            (grant_id,),
+        ).fetchone()
+        if grant is None:
+            raise CentralArtifactConflict("artifact_read_grant_not_found")
+        if str(grant["owner_user_id"]) != principal.user_id:
+            raise CentralArtifactPermissionDenied(
+                "artifact_read_grant_owner_required"
+            )
+        if int(grant["grant_revision"]) != expected_revision:
+            raise CentralArtifactConflict("artifact_read_grant_revision_stale")
+        canonical_id = str(grant["canonical_resource_id"])
+        if str(payload.get("canonical_resource_id", "")) != canonical_id:
+            raise CentralArtifactConflict("artifact_read_grant_target_mismatch")
+        canonical_view_id = str(grant["canonical_view_id"])
+        canonical_view_revision = int(grant["canonical_view_revision"])
+        route_scope = str(grant["route_scope"])
+        canonical_view = db.execute(
+            """SELECT governed_scope_ref FROM canonical_artifact_views
+               WHERE canonical_view_id=?""",
+            (canonical_view_id,),
+        ).fetchone()
+        if canonical_view is None:
+            raise CentralArtifactConflict(
+                "artifact_read_grant_canonical_view_missing"
+            )
+        governed_scope_ref = str(canonical_view["governed_scope_ref"])
+        if (
+            str(payload.get("canonical_view_id", ""))
+            != canonical_view_id
+            or int(
+                payload.get("expected_canonical_view_revision", 0) or 0
+            )
+            != canonical_view_revision
+            or str(payload.get("route_scope", "")) != route_scope
+        ):
+            raise CentralArtifactConflict(
+                "artifact_read_grant_exact_view_mismatch"
+            )
+        scope_ref = str(grant["scope_ref"])
+        if str(payload.get("scope_ref", "")) != scope_ref:
+            raise CentralArtifactConflict("artifact_read_grant_scope_mismatch")
+        next_revision = expected_revision + 1
+        db.execute(
+            """UPDATE artifact_read_grants SET state='withdrawn', grant_revision=?,
+               command_id=?, command_payload_hash=?, updated_at=? WHERE grant_id=?""",
+            (
+                next_revision,
+                str(command["command_id"]),
+                str(command["command_payload_hash"]),
+                now_iso(),
+                grant_id,
+            ),
+        )
+        installed_rows = db.execute(
+            """SELECT * FROM artifact_read_grant_bindings
+               WHERE grant_id=? AND installation_state<>'withdrawn'""",
+            (grant_id,),
+        ).fetchall()
+        for installed in installed_rows:
+            withdrawal_digest = artifact_read_grant_withdrawal_digest(
+                grant_id=grant_id,
+                grant_revision=next_revision,
+                canonical_resource_id=canonical_id,
+                canonical_view_id=canonical_view_id,
+                canonical_view_revision=canonical_view_revision,
+                artifact_view_id=str(installed["artifact_view_id"]),
+                artifact_view_revision=int(
+                    installed["expected_artifact_view_revision"]
+                ),
+                route_scope=route_scope,
+                governed_scope_ref=governed_scope_ref,
+                scope_ref=scope_ref,
+                source_binding_id=str(installed["source_binding_id"]),
+                owner_endpoint_id=str(installed["owner_endpoint_id"]),
+            )
+            db.execute(
+                """UPDATE artifact_read_grant_bindings
+                   SET installation_state='withdraw_pending', directive_digest=?,
+                       acknowledgement_json='', updated_at=?
+                   WHERE grant_id=? AND source_binding_id=?""",
+                (
+                    withdrawal_digest,
+                    now_iso(),
+                    grant_id,
+                    str(installed["source_binding_id"]),
+                ),
+            )
+        self._refresh_artifact_search_partitions(
+            db,
+            canonical_view_id,
+        )
+        cursor = self._append_change(
+            db,
+            canonical_id,
+            principal.user_id,
+            scope_ref,
+            "withdraw_read_access",
+            {
+                "canonical_resource_id": canonical_id,
+                "canonical_view_id": canonical_view_id,
+                "canonical_view_revision": canonical_view_revision,
+                "route_scope": route_scope,
+                "governed_scope_ref": governed_scope_ref,
+                "grant_id": grant_id,
+                "grant_revision": next_revision,
+                "scope_ref": scope_ref,
+                "state": "withdrawn",
+            },
+        )
+        receipt = {
+            "command_id": str(command["command_id"]),
+            "command_payload_hash": str(command["command_payload_hash"]),
+            "terminal_status": "completed",
+            "action": "withdraw_read_access",
+            "canonical_resource_id": canonical_id,
+            "canonical_view_id": canonical_view_id,
+            "accepted_canonical_view_revision": canonical_view_revision,
+            "route_scope": route_scope,
+            "governed_scope_ref": governed_scope_ref,
+            "accepted_canonical_record_revision": int(
+                grant["canonical_record_revision"]
+            ),
+            "accepted_full_content_digest": str(
+                grant["full_content_digest"]
+            ),
+            "grant_id": grant_id,
+            "grant_revision": next_revision,
+            "scope_ref": scope_ref,
+            "change_cursor": cursor,
+            "completed_at": now_iso(),
+        }
+        self._commit_receipt(
+            db, command, receipt, cursor, _random_id("acommit")
+        )
+        return receipt
+
+    def _upsert_read_grant(
+        self,
+        db: sqlite3.Connection,
+        *,
+        command: sqlite3.Row,
+        principal: AuthenticatedArtifactPrincipal,
+        canonical_resource_id: str,
+        canonical_view_id: str,
+        canonical_view_revision: int,
+        route_scope: str,
+        governed_scope_ref: str,
+        canonical_record_revision: int,
+        full_content_digest: str,
+        scope_ref: str,
+        acl_version: int,
+        scope_lifecycle_epoch: int,
+        operations: list[str],
+        principals: list[str],
+        source_bindings: list[dict[str, Any]],
+        expected_grant_id: str,
+        expected_grant_revision: int,
+        basis: dict[str, Any],
+    ) -> dict[str, Any]:
+        if (
+            not canonical_resource_id
+            or not canonical_view_id
+            or canonical_view_revision < 1
+            or not route_scope
+            or not governed_scope_ref
+            or not scope_ref
+        ):
+            raise CentralArtifactConflict(
+                "artifact_read_grant_exact_view_required"
+            )
+        existing = db.execute(
+            """SELECT * FROM artifact_read_grants
+               WHERE owner_user_id=? AND canonical_resource_id=?
+                 AND canonical_view_id=? AND scope_ref=?""",
+            (
+                principal.user_id,
+                canonical_resource_id,
+                canonical_view_id,
+                scope_ref,
+            ),
+        ).fetchone()
+        source_bindings = [dict(item) for item in source_bindings]
+        provided_source_ids = {
+            str(item["source_binding_id"]) for item in source_bindings
+        }
+        if existing is not None:
+            for row in db.execute(
+                """SELECT installed.*, binding.owner_endpoint_id,
+                          binding.local_artifact_id,
+                          binding.local_record_revision,
+                          binding.binding_revision,
+                          binding.full_content_digest
+                   FROM artifact_read_grant_bindings installed
+                   JOIN canonical_artifact_bindings binding
+                     ON binding.source_binding_id=installed.source_binding_id
+                   WHERE installed.grant_id=?
+                     AND binding.canonical_resource_id=?
+                     AND binding.binding_status='active'
+                     AND binding.full_content_digest=?""",
+                (
+                    str(existing["grant_id"]),
+                    canonical_resource_id,
+                    full_content_digest,
+                ),
+            ).fetchall():
+                source_binding_id = str(row["source_binding_id"])
+                expected_artifact_view_id = "aview_" + sha256_text(
+                    f"{row['local_artifact_id']}:{route_scope}:{governed_scope_ref}"
+                ).removeprefix("sha256:")[:32]
+                if (
+                    source_binding_id in provided_source_ids
+                    or str(row["artifact_view_id"])
+                    != expected_artifact_view_id
+                    or int(row["expected_artifact_view_revision"]) < 1
+                ):
+                    continue
+                source_bindings.append(
+                    {
+                        "source_binding_id": source_binding_id,
+                        "owner_endpoint_id": str(row["owner_endpoint_id"]),
+                        "binding_revision": int(row["binding_revision"]),
+                        "artifact_view_id": expected_artifact_view_id,
+                        "artifact_view_revision": int(
+                            row["expected_artifact_view_revision"]
+                        ),
+                        "local_record_revision": int(
+                            row["local_record_revision"]
+                        ),
+                        "full_content_digest": str(
+                            row["full_content_digest"]
+                        ),
+                        "installation_state": "pending",
+                        "acknowledgement": {},
+                    }
+                )
+        if existing:
+            if (
+                expected_grant_id != str(existing["grant_id"])
+                or expected_grant_revision
+                != int(existing["grant_revision"])
+            ):
+                raise CentralArtifactConflict(
+                    "artifact_read_grant_exact_cas_required"
+                )
+            grant_id = str(existing["grant_id"])
+            desired = {
+                "canonical_view_revision": int(canonical_view_revision),
+                "route_scope": route_scope,
+                "acl_version": int(acl_version),
+                "scope_lifecycle_epoch": int(scope_lifecycle_epoch),
+                "operations_json": _canonical_json(operations),
+                "principals_json": _canonical_json(principals),
+                "canonical_record_revision": int(canonical_record_revision),
+                "full_content_digest": full_content_digest,
+                "state": "active",
+                "basis_playbook_resource_id": str(
+                    basis.get("playbook_resource_id", "")
+                ),
+                "basis_playbook_revision": int(
+                    basis.get("playbook_revision", 0) or 0
+                ),
+                "basis_playbook_grant_id": str(
+                    basis.get("playbook_grant_id", "")
+                ),
+            }
+            # Every new, exact-CAS grant command advances the grant revision.
+            # Same-command retries are returned from the immutable command
+            # receipt before this method is reached.
+            grant_revision = int(existing["grant_revision"]) + 1
+            db.execute(
+                """UPDATE artifact_read_grants SET canonical_view_revision=?,
+                   route_scope=?, acl_version=?, scope_lifecycle_epoch=?,
+                   operations_json=?, principals_json=?, canonical_record_revision=?,
+                   full_content_digest=?, grant_revision=?, state='active',
+                   basis_playbook_resource_id=?, basis_playbook_revision=?,
+                   basis_playbook_grant_id=?, command_id=?, command_payload_hash=?,
+                   updated_at=? WHERE grant_id=?""",
+                (
+                    desired["canonical_view_revision"],
+                    desired["route_scope"],
+                    acl_version,
+                    scope_lifecycle_epoch,
+                    desired["operations_json"],
+                    desired["principals_json"],
+                    canonical_record_revision,
+                    full_content_digest,
+                    grant_revision,
+                    desired["basis_playbook_resource_id"],
+                    desired["basis_playbook_revision"],
+                    desired["basis_playbook_grant_id"],
+                    str(command["command_id"]),
+                    str(command["command_payload_hash"]),
+                    now_iso(),
+                    grant_id,
+                ),
+            )
+        else:
+            if expected_grant_id or expected_grant_revision:
+                raise CentralArtifactConflict(
+                    "artifact_read_grant_expected_existing_missing"
+                )
+            grant_id = artifact_read_grant_id(
+                principal.user_id,
+                canonical_resource_id,
+                canonical_view_id,
+                scope_ref,
+            )
+            grant_revision = 1
+            now = now_iso()
+            db.execute(
+                """INSERT INTO artifact_read_grants(
+                   grant_id, canonical_resource_id, canonical_view_id,
+                   canonical_view_revision, route_scope, owner_user_id, scope_ref,
+                   acl_version, scope_lifecycle_epoch, operations_json,
+                   principals_json, canonical_record_revision,
+                   full_content_digest, grant_revision, state,
+                   basis_playbook_resource_id, basis_playbook_revision,
+                   basis_playbook_grant_id, command_id,
+                   command_payload_hash, created_at, updated_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'active',?,?,?,?,?,?,?)""",
+                (
+                    grant_id,
+                    canonical_resource_id,
+                    canonical_view_id,
+                    canonical_view_revision,
+                    route_scope,
+                    principal.user_id,
+                    scope_ref,
+                    acl_version,
+                    scope_lifecycle_epoch,
+                    _canonical_json(operations),
+                    _canonical_json(principals),
+                    canonical_record_revision,
+                    full_content_digest,
+                    grant_revision,
+                    str(basis.get("playbook_resource_id", "")),
+                    int(basis.get("playbook_revision", 0) or 0),
+                    str(basis.get("playbook_grant_id", "")),
+                    str(command["command_id"]),
+                    str(command["command_payload_hash"]),
+                    now,
+                    now,
+                ),
+            )
+        for binding in source_bindings:
+            if (
+                not str(binding.get("artifact_view_id", ""))
+                or int(binding.get("artifact_view_revision", 0) or 0) < 1
+            ):
+                raise CentralArtifactConflict(
+                    "artifact_read_grant_exact_local_view_required"
+                )
+            directive_digest = artifact_read_grant_directive_digest(
+                grant_id=grant_id,
+                grant_revision=grant_revision,
+                canonical_resource_id=canonical_resource_id,
+                canonical_view_id=canonical_view_id,
+                canonical_view_revision=canonical_view_revision,
+                artifact_view_id=str(binding["artifact_view_id"]),
+                expected_artifact_view_revision=int(
+                    binding["artifact_view_revision"]
+                ),
+                route_scope=route_scope,
+                governed_scope_ref=governed_scope_ref,
+                source_binding_id=str(binding["source_binding_id"]),
+                owner_endpoint_id=str(binding["owner_endpoint_id"]),
+                scope_ref=scope_ref,
+                acl_version=int(acl_version),
+                scope_lifecycle_epoch=int(scope_lifecycle_epoch),
+                operations=operations,
+                expected_source_binding_revision=int(
+                    binding["binding_revision"]
+                ),
+                expected_local_record_revision=int(
+                    binding["local_record_revision"]
+                ),
+                expected_full_content_digest=str(
+                    binding["full_content_digest"]
+                ),
+            )
+            existing_binding = db.execute(
+                """SELECT * FROM artifact_read_grant_bindings
+                   WHERE grant_id=? AND source_binding_id=?""",
+                (grant_id, str(binding["source_binding_id"])),
+            ).fetchone()
+            state = str(binding.get("installation_state", "pending"))
+            if (
+                existing_binding
+                and str(existing_binding["installation_state"])
+                == "acknowledged"
+                and str(existing_binding["directive_digest"])
+                == directive_digest
+                and str(existing_binding["artifact_view_id"])
+                == str(binding["artifact_view_id"])
+                and int(
+                    existing_binding["expected_artifact_view_revision"]
+                )
+                == int(binding["artifact_view_revision"])
+                and int(existing_binding["expected_source_binding_revision"])
+                == int(binding["binding_revision"])
+                and int(existing_binding["expected_local_record_revision"])
+                == int(binding["local_record_revision"])
+                and str(existing_binding["expected_full_content_digest"])
+                == str(binding["full_content_digest"])
+            ):
+                state = "acknowledged"
+            db.execute(
+                """INSERT INTO artifact_read_grant_bindings(
+                   grant_id, source_binding_id, artifact_view_id,
+                   expected_artifact_view_revision, owner_endpoint_id,
+                   expected_source_binding_revision,
+                   expected_local_record_revision,
+                   expected_full_content_digest, installation_state,
+                   directive_digest, acknowledgement_json, updated_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(grant_id, source_binding_id) DO UPDATE SET
+                   artifact_view_id=excluded.artifact_view_id,
+                   expected_artifact_view_revision=excluded.expected_artifact_view_revision,
+                   owner_endpoint_id=excluded.owner_endpoint_id,
+                   expected_source_binding_revision=excluded.expected_source_binding_revision,
+                   expected_local_record_revision=excluded.expected_local_record_revision,
+                   expected_full_content_digest=excluded.expected_full_content_digest,
+                   installation_state=excluded.installation_state,
+                   directive_digest=excluded.directive_digest,
+                   acknowledgement_json=excluded.acknowledgement_json,
+                   updated_at=excluded.updated_at""",
+                (
+                    grant_id,
+                    str(binding["source_binding_id"]),
+                    str(binding["artifact_view_id"]),
+                    int(binding["artifact_view_revision"]),
+                    str(binding["owner_endpoint_id"]),
+                    int(binding["binding_revision"]),
+                    int(binding["local_record_revision"]),
+                    str(binding["full_content_digest"]),
+                    state,
+                    directive_digest,
+                    _canonical_json(
+                        dict(binding.get("acknowledgement", {}))
+                    )
+                    if state == "acknowledged"
+                    else "",
+                    now_iso(),
+                ),
+            )
+        active_source_ids = {
+            str(item["source_binding_id"]) for item in source_bindings
+        }
+        if active_source_ids:
+            placeholders = ",".join("?" for _ in active_source_ids)
+            db.execute(
+                f"""DELETE FROM artifact_read_grant_bindings
+                    WHERE grant_id=?
+                      AND source_binding_id NOT IN ({placeholders})""",
+                (grant_id, *sorted(active_source_ids)),
+            )
+        counts = db.execute(
+            """SELECT
+               SUM(CASE WHEN installation_state='acknowledged' THEN 1 ELSE 0 END) AS acknowledged,
+               SUM(CASE WHEN installation_state='pending' THEN 1 ELSE 0 END) AS pending
+               FROM artifact_read_grant_bindings WHERE grant_id=?""",
+            (grant_id,),
+        ).fetchone()
+        self._refresh_artifact_search_partitions(
+            db,
+            canonical_view_id,
+        )
+        return {
+            "grant_id": grant_id,
+            "grant_revision": grant_revision,
+            "acknowledged_binding_count": int(counts["acknowledged"] or 0),
+            "pending_binding_count": int(counts["pending"] or 0),
+        }
+
+    def _apply_move(
+        self,
+        db: sqlite3.Connection,
+        command: sqlite3.Row,
+        payload: dict[str, Any],
+        principal: AuthenticatedArtifactPrincipal,
+    ) -> dict[str, Any]:
+        binding = self._owned_binding(db, payload, principal)
+        local_record_revision = self._require_local_binding_progress(binding, payload)
+        revision = int(binding["binding_revision"]) + 1
+        now = now_iso()
+        db.execute(
+            """UPDATE canonical_artifact_bindings
+                SET binding_status='active', binding_revision=?,
+                    local_record_revision=?, updated_at=?
+                WHERE source_binding_id=?""",
+            (revision, local_record_revision, now, str(binding["source_binding_id"])),
+        )
+        return self._terminal_binding_change(
+            db,
+            command,
+            binding,
+            principal,
+            "move",
+            revision,
+            local_record_revision,
+        )
+
+    def _apply_unregister(
+        self,
+        db: sqlite3.Connection,
+        command: sqlite3.Row,
+        payload: dict[str, Any],
+        principal: AuthenticatedArtifactPrincipal,
+    ) -> dict[str, Any]:
+        binding = self._owned_binding(db, payload, principal)
+        local_record_revision = self._require_local_binding_progress(binding, payload)
+        revision = int(binding["binding_revision"]) + 1
+        db.execute(
+            """UPDATE canonical_artifact_bindings SET binding_status='unregistered', binding_revision=?,
+                local_record_revision=?, updated_at=? WHERE source_binding_id=?""",
+            (revision, local_record_revision, now_iso(), str(binding["source_binding_id"])),
+        )
+        return self._terminal_binding_change(
+            db,
+            command,
+            binding,
+            principal,
+            "unregister_binding",
+            revision,
+            local_record_revision,
+        )
+
+    def _apply_revoke(
+        self,
+        db: sqlite3.Connection,
+        command: sqlite3.Row,
+        payload: dict[str, Any],
+        principal: AuthenticatedArtifactPrincipal,
+        approval_principal: AuthenticatedArtifactPrincipal | None,
+    ) -> dict[str, Any]:
+        canonical_id = str(payload.get("canonical_resource_id", ""))
+        record = db.execute("SELECT * FROM canonical_artifacts WHERE canonical_resource_id=?", (canonical_id,)).fetchone()
+        if record is None:
+            return self._terminal_no_commit(db, command, "rejected", "canonical_resource_not_found", principal)
+        base_revision = int(payload.get("base_canonical_record_revision", 0) or 0)
+        base_digest = str(payload.get("base_canonical_content_digest", ""))
+        if base_revision != int(record["canonical_record_revision"]) or base_digest != str(record["full_content_digest"]):
+            return self._terminal_no_commit(db, command, "conflict", "canonical_revoke_base_conflict", principal)
+        active = db.execute(
+            "SELECT * FROM canonical_artifact_bindings WHERE canonical_resource_id=? AND binding_status='active'",
+            (canonical_id,),
+        ).fetchall()
+        views = db.execute(
+            """SELECT * FROM canonical_artifact_views
+               WHERE canonical_resource_id=? AND lifecycle_status='active'""",
+            (canonical_id,),
+        ).fetchall()
+        private_allowed = (
+            bool(views)
+            and all(
+                str(item["visibility"]) == "private"
+                and str(item["owner_user_id"]) == principal.user_id
+                for item in views
+            )
+            and len(active) <= 1
+            and all(str(item["owner_user_id"]) == principal.user_id for item in active)
+        )
+        authorizer = approval_principal or principal
+        maintainer_allowed = (
+            (
+                authorizer.is_admin
+                or (
+                    bool(views)
+                    and all(
+                        str(item["governed_scope_ref"])
+                        in authorizer.maintainer_scopes
+                        for item in views
+                    )
+                )
+            )
+            and len(active) == 0
+        )
+        if not (private_allowed or maintainer_allowed):
+            db.execute(
+                "UPDATE artifact_commands SET status='review_required', status_reason='canonical_revoke_guard', lease_owner='', lease_expires_at=0, updated_at=? WHERE command_id=?",
+                (now_iso(), str(command["command_id"])),
+            )
+            return {"command_id": str(command["command_id"]), "status": "review_required", "reason": "canonical_revoke_guard"}
+        now = now_iso()
+        accepted_revision = int(record["canonical_record_revision"]) + 1
+        db.execute(
+            "UPDATE canonical_artifacts SET lifecycle_status='revoked', canonical_record_revision=canonical_record_revision+1, updated_at=? WHERE canonical_resource_id=?",
+            (now, canonical_id),
+        )
+        db.execute(
+            "UPDATE canonical_artifact_bindings SET binding_status='unregistered', binding_revision=binding_revision+1, updated_at=? WHERE canonical_resource_id=?",
+            (now, canonical_id),
+        )
+        db.execute(
+            """UPDATE canonical_artifact_views
+               SET lifecycle_status='revoked', updated_at=?
+               WHERE canonical_resource_id=?""",
+            (now, canonical_id),
+        )
+        db.execute(
+            "DELETE FROM artifact_search_documents WHERE canonical_resource_id=?",
+            (canonical_id,),
+        )
+        cursor = self._append_change(
+            db,
+            canonical_id,
+            str(record["owner_user_id"]),
+            str(views[0]["governed_scope_ref"]) if views else "",
+            "revoke_canonical",
+            {"canonical_resource_id": canonical_id, "lifecycle_status": "revoked"},
+        )
+        db.execute("UPDATE canonical_artifacts SET last_change_cursor=? WHERE canonical_resource_id=?", (cursor, canonical_id))
+        receipt = {
+            "command_id": str(command["command_id"]),
+            "command_payload_hash": str(command["command_payload_hash"]),
+            "terminal_status": "completed",
+            "action": "revoke_canonical",
+            "canonical_resource_id": canonical_id,
+            "accepted_canonical_record_revision": accepted_revision,
+            "accepted_full_content_digest": str(record["full_content_digest"]),
+            "binding_action": "revoked",
+            "change_cursor": cursor,
+            "completed_at": now,
+        }
+        self._commit_receipt(db, command, receipt, cursor, _random_id("acommit"))
+        return receipt
+
+    def _terminal_binding_change(
+        self,
+        db: sqlite3.Connection,
+        command: sqlite3.Row,
+        binding: sqlite3.Row,
+        principal: AuthenticatedArtifactPrincipal,
+        action: str,
+        binding_revision: int,
+        local_record_revision: int,
+    ) -> dict[str, Any]:
+        record = db.execute(
+            "SELECT * FROM canonical_artifacts WHERE canonical_resource_id=?",
+            (str(binding["canonical_resource_id"]),),
+        ).fetchone()
+        now = now_iso()
+        cursor = self._append_change(
+            db,
+            str(binding["canonical_resource_id"]),
+            principal.user_id,
+            str(record["scope_ref"]),
+            action,
+            {
+                "canonical_resource_id": str(binding["canonical_resource_id"]),
+                "source_binding_id": str(binding["source_binding_id"]),
+                "binding_revision": binding_revision,
+                "local_artifact_id": str(binding["local_artifact_id"]),
+                "local_binding_id": str(binding["local_binding_id"]),
+                "local_record_revision": local_record_revision,
+            },
+        )
+        db.execute(
+            "UPDATE canonical_artifacts SET last_change_cursor=?, updated_at=? WHERE canonical_resource_id=?",
+            (cursor, now, str(binding["canonical_resource_id"])),
+        )
+        receipt = {
+            "command_id": str(command["command_id"]),
+            "command_payload_hash": str(command["command_payload_hash"]),
+            "terminal_status": "completed",
+            "action": action,
+            "canonical_resource_id": str(binding["canonical_resource_id"]),
+            "accepted_canonical_record_revision": int(record["canonical_record_revision"]),
+            "accepted_full_content_digest": str(record["full_content_digest"]),
+            "source_binding_id": str(binding["source_binding_id"]),
+            "binding_revision": binding_revision,
+            "local_artifact_id": str(binding["local_artifact_id"]),
+            "local_binding_id": str(binding["local_binding_id"]),
+            "accepted_local_record_revision": local_record_revision,
+            "binding_action": (
+                "bound"
+                if action == "move"
+                and str(binding["binding_status"]) != "active"
+                else "unchanged"
+                if action == "move"
+                else "unregistered"
+            ),
+            "change_cursor": cursor,
+            "completed_at": now,
+        }
+        self._commit_receipt(db, command, receipt, cursor, _random_id("acommit"))
+        return receipt
+
+    def _terminal_no_commit(
+        self,
+        db: sqlite3.Connection,
+        command: sqlite3.Row,
+        status: str,
+        reason: str,
+        principal: AuthenticatedArtifactPrincipal,
+        *,
+        decided_by: str = "",
+    ) -> dict[str, Any]:
+        now = now_iso()
+        receipt = {
+            "command_id": str(command["command_id"]),
+            "command_payload_hash": str(command["command_payload_hash"]),
+            "terminal_status": status,
+            "action": "no_commit",
+            "reason": reason,
+            "completed_at": now,
+            "principal_subject": principal.subject,
+            "change_cursor": 0,
+        }
+        if decided_by:
+            receipt["decided_by"] = decided_by
+        self._commit_receipt(db, command, receipt, 0, _random_id("acommit"))
+        return receipt
+
+    def _commit_receipt(
+        self,
+        db: sqlite3.Connection,
+        command: sqlite3.Row,
+        receipt: dict[str, Any],
+        change_cursor: int,
+        commit_id: str,
+    ) -> None:
+        now = now_iso()
+        existing = db.execute(
+            "SELECT receipt_json FROM artifact_command_receipts WHERE command_id=?",
+            (str(command["command_id"]),),
+        ).fetchone()
+        receipt_json = _canonical_json(receipt)
+        if existing:
+            if str(existing["receipt_json"]) != receipt_json:
+                raise CentralArtifactConflict("artifact_receipt_conflict")
+            return
+        journal = db.execute("SELECT commit_id FROM artifact_commit_journal WHERE commit_id=?", (commit_id,)).fetchone()
+        if journal is None:
+            db.execute(
+                "INSERT INTO artifact_commit_journal(commit_id,command_id,command_payload_hash,commit_state,decision_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                (commit_id, str(command["command_id"]), str(command["command_payload_hash"]), "prepared", receipt_json, now, now),
+            )
+        db.execute(
+            "INSERT INTO artifact_command_receipts(command_id,command_payload_hash,terminal_status,receipt_json,change_cursor,created_at) VALUES(?,?,?,?,?,?)",
+            (
+                str(command["command_id"]),
+                str(command["command_payload_hash"]),
+                str(receipt["terminal_status"]),
+                receipt_json,
+                change_cursor,
+                now,
+            ),
+        )
+        db.execute(
+            "UPDATE artifact_commands SET status=?, status_reason=?, lease_owner='', lease_expires_at=0, updated_at=? WHERE command_id=?",
+            (str(receipt["terminal_status"]), str(receipt.get("reason", "")), now, str(command["command_id"])),
+        )
+        db.execute(
+            "UPDATE artifact_commit_journal SET commit_state='committed', decision_json=?, updated_at=? WHERE commit_id=?",
+            (receipt_json, now, commit_id),
+        )
+
+    def _owned_binding(
+        self,
+        db: sqlite3.Connection,
+        payload: dict[str, Any],
+        principal: AuthenticatedArtifactPrincipal,
+    ) -> sqlite3.Row:
+        source_binding_id = str(payload.get("source_binding_id", ""))
+        if source_binding_id:
+            row = db.execute(
+                "SELECT * FROM canonical_artifact_bindings WHERE source_binding_id=?",
+                (source_binding_id,),
+            ).fetchone()
+        else:
+            key = sha256_text(
+                f"{principal.user_id}:{principal.endpoint_id}:"
+                f"{payload.get('local_artifact_id','')}:{payload.get('local_binding_id','')}"
+            )
+            row = db.execute("SELECT * FROM canonical_artifact_bindings WHERE binding_key=?", (key,)).fetchone()
+        if row is None:
+            raise CentralArtifactConflict("artifact_source_binding_not_found")
+        if str(row["owner_user_id"]) != principal.user_id or str(row["owner_endpoint_id"]) != principal.endpoint_id:
+            raise CentralArtifactPermissionDenied("artifact_source_binding_owner_required")
+        if (
+            str(payload.get("local_artifact_id", "")) != str(row["local_artifact_id"])
+            or str(payload.get("local_binding_id", "")) != str(row["local_binding_id"])
+        ):
+            raise CentralArtifactConflict("artifact_source_binding_identity_mismatch")
+        return row
+
+    def _require_local_binding_progress(
+        self,
+        binding: sqlite3.Row,
+        payload: dict[str, Any],
+    ) -> int:
+        local_record_revision = int(payload.get("local_record_revision", 0) or 0)
+        if local_record_revision <= int(binding["local_record_revision"]):
+            raise CentralArtifactConflict("artifact_local_record_revision_not_advanced")
+        if str(payload.get("full_content_digest", "")) != str(binding["full_content_digest"]):
+            raise CentralArtifactConflict("artifact_local_binding_digest_mismatch")
+        return local_record_revision
+
+    def _append_change(
+        self,
+        db: sqlite3.Connection,
+        canonical_resource_id: str,
+        owner_user_id: str,
+        scope_ref: str,
+        change_type: str,
+        payload: dict[str, Any],
+    ) -> int:
+        cursor = db.execute(
+            "INSERT INTO artifact_change_feed(canonical_resource_id,owner_user_id,scope_ref,change_type,payload_json,created_at) VALUES(?,?,?,?,?,?)",
+            (canonical_resource_id, owner_user_id, scope_ref, change_type, _canonical_json(payload), now_iso()),
+        ).lastrowid
+        return int(cursor)
+
+    def _status_dict(self, db: sqlite3.Connection, command: sqlite3.Row) -> dict[str, Any]:
+        receipt = db.execute(
+            "SELECT receipt_json FROM artifact_command_receipts WHERE command_id=?",
+            (str(command["command_id"]),),
+        ).fetchone()
+        result = {
+            "command_id": str(command["command_id"]),
+            "command_payload_hash": str(command["command_payload_hash"]),
+            "operation": str(command["operation"]),
+            "status": str(command["status"]),
+            "reason": str(command["status_reason"]),
+        }
+        if receipt:
+            result["terminal_receipt"] = json.loads(str(receipt["receipt_json"]))
+        return result
+
+    def _command_row(self, db: sqlite3.Connection, command_id: str) -> sqlite3.Row:
+        row = db.execute("SELECT * FROM artifact_commands WHERE command_id=?", (command_id,)).fetchone()
+        if row is None:
+            raise CentralArtifactConflict("artifact_command_not_found")
+        return row
+
+    def _require_command_visibility(self, command: sqlite3.Row, principal: AuthenticatedArtifactPrincipal) -> None:
+        if principal.is_admin:
+            return
+        if str(command["principal_user_id"]) != principal.user_id:
+            raise CentralArtifactPermissionDenied("artifact_command_not_visible")
+
+    def _command_principal(self, command: sqlite3.Row) -> AuthenticatedArtifactPrincipal:
+        return AuthenticatedArtifactPrincipal(
+            str(command["principal_user_id"]),
+            str(command["principal_endpoint_id"]),
+            frozenset(str(item) for item in json.loads(str(command["auth_scope_grants_json"]))),
+            frozenset(str(item) for item in json.loads(str(command["auth_maintainer_scopes_json"]))),
+            bool(command["auth_is_admin"]),
+            {
+                str(key): int(value)
+                for key, value in json.loads(
+                    str(command["auth_scope_acl_versions_json"])
+                ).items()
+            },
+            {
+                str(key): int(value)
+                for key, value in json.loads(
+                    str(command["auth_scope_lifecycle_epochs_json"])
+                ).items()
+            },
+        )
+
+    def _next_submit_sequence(self, db: sqlite3.Connection) -> int:
+        row = db.execute("SELECT value FROM registry_meta WHERE key='submit_sequence'").fetchone()
+        value = int(row["value"] if row else 0) + 1
+        db.execute(
+            "INSERT INTO registry_meta(key,value) VALUES('submit_sequence',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(value),),
+        )
+        return value
+
+    def _view_visible(
+        self,
+        db: sqlite3.Connection,
+        view: sqlite3.Row,
+        principal: AuthenticatedArtifactPrincipal,
+    ) -> bool:
+        if principal.is_admin:
+            return True
+        if (
+            str(view["visibility"]) == "private"
+            and str(view["owner_user_id"]) == principal.user_id
+        ):
+            return True
+        if bool(
+            str(view["visibility"]) == "project"
+            and str(view["governed_scope_ref"])
+            in principal.scope_grants
+        ):
+            return True
+        grants = db.execute(
+            """SELECT grant.*,
+                      artifact.canonical_record_revision AS current_record_revision,
+                      artifact.full_content_digest AS current_content_digest
+               FROM artifact_read_grants grant
+               JOIN canonical_artifacts artifact
+                 ON artifact.canonical_resource_id=grant.canonical_resource_id
+               WHERE grant.canonical_view_id=? AND grant.state='active'
+                 AND artifact.lifecycle_status='active'""",
+            (str(view["canonical_view_id"]),),
+        ).fetchall()
+        for grant in grants:
+            scope_ref = str(grant["scope_ref"])
+            principals = {
+                str(item)
+                for item in json.loads(str(grant["principals_json"]))
+            }
+            if (
+                principal.user_id not in principals
+                and scope_ref not in principal.scope_grants
+            ):
+                continue
+            if (
+                int(grant["canonical_view_revision"])
+                != int(view["view_revision"])
+                or int(grant["canonical_record_revision"])
+                != int(grant["current_record_revision"])
+                or str(grant["full_content_digest"])
+                != str(grant["current_content_digest"])
+            ):
+                continue
+            if (
+                int(principal.scope_acl_versions.get(scope_ref, 0) or 0)
+                != int(grant["acl_version"])
+                or int(
+                    principal.scope_lifecycle_epochs.get(scope_ref, 0)
+                    or 0
+                )
+                != int(grant["scope_lifecycle_epoch"])
+            ):
+                continue
+            return True
+        return False
+
+    def _visible_views(
+        self,
+        db: sqlite3.Connection,
+        canonical_resource_id: str,
+        principal: AuthenticatedArtifactPrincipal,
+        *,
+        include_inactive: bool = False,
+    ) -> list[sqlite3.Row]:
+        status_clause = "" if include_inactive else " AND lifecycle_status='active'"
+        rows = db.execute(
+            """SELECT * FROM canonical_artifact_views
+               WHERE canonical_resource_id=?"""
+            + status_clause
+            + " ORDER BY route_scope, governed_scope_ref, canonical_view_id",
+            (canonical_resource_id,),
+        ).fetchall()
+        return [
+            item for item in rows if self._view_visible(db, item, principal)
+        ]
+
+    def _canonical_record(
+        self,
+        db: sqlite3.Connection,
+        record: sqlite3.Row,
+        principal: AuthenticatedArtifactPrincipal,
+    ) -> dict[str, Any]:
+        bindings = db.execute(
+            """SELECT source_binding_id, owner_user_id, owner_endpoint_id, full_content_digest,
+                binding_revision, binding_status, endpoint_status, updated_at
+                FROM canonical_artifact_bindings WHERE canonical_resource_id=? ORDER BY source_binding_id""",
+            (str(record["canonical_resource_id"]),),
+        ).fetchall()
+        views = self._visible_views(
+            db,
+            str(record["canonical_resource_id"]),
+            principal,
+            include_inactive=(
+                str(record["lifecycle_status"]) != "active"
+            ),
+        )
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "canonical_resource_id": str(record["canonical_resource_id"]),
+            "canonical_record_revision": int(record["canonical_record_revision"]),
+            "full_content_digest": str(record["full_content_digest"]),
+            "owner_user_id": str(record["owner_user_id"]),
+            "lifecycle_status": str(record["lifecycle_status"]),
+            "views": [
+                {
+                    "canonical_view_id": str(item["canonical_view_id"]),
+                    "route_scope": str(item["route_scope"]),
+                    "governed_scope_ref": str(
+                        item["governed_scope_ref"]
+                    ),
+                    "visibility": str(item["visibility"]),
+                    "owner_user_id": str(item["owner_user_id"]),
+                    "lifecycle_status": str(item["lifecycle_status"]),
+                    "view_revision": int(item["view_revision"]),
+                    "manifest": json.loads(str(item["manifest_json"])),
+                    "last_change_cursor": int(
+                        item["last_change_cursor"]
+                    ),
+                }
+                for item in views
+            ],
+            "source_bindings": [dict(item) for item in bindings],
+            "last_change_cursor": int(record["last_change_cursor"]),
+            "updated_at": str(record["updated_at"]),
+        }
+
+    def _resource_projection(
+        self,
+        record: sqlite3.Row,
+        principal: AuthenticatedArtifactPrincipal,
+        view: sqlite3.Row,
+    ) -> dict[str, Any]:
+        manifest = json.loads(str(view["manifest_json"]))
+        raw_index = manifest.get("content_index", {})
+        content_index = dict(raw_index) if isinstance(raw_index, dict) else {}
+        summary = str(
+            content_index.get("summary")
+            or manifest.get("description")
+            or manifest.get("summary")
+            or ""
+        )
+        if str(view["route_scope"]) == "user_distillation":
+            strategy = str(manifest["content_strategy"])
+        elif str(view["route_scope"]) in {
+            "project_context_assets",
+            "design_thinking",
+        }:
+            # These Route contracts publish canonical Artifact metadata while
+            # serving authorized content through owner read-through.  Unlike
+            # User components, this is a fixed Route contract, not a missing
+            # manifest field fallback.
+            strategy = "owner_read_through"
+        else:
+            raise CentralArtifactConflict(
+                "artifact_projection_route_scope_invalid"
+            )
+        remote_mode = "owner_read_through" if strategy == "owner_read_through" else "reference_only"
+        caller = f"user:{principal.user_id}"
+        project_visible = str(view["visibility"]) == "project"
+        return {
+            "resource_id": str(view["canonical_view_id"]),
+            "resource_type": str(manifest.get("resource_type", "artifact")),
+            "title": str(manifest.get("title") or "Artifact"),
+            "description": str(manifest.get("description") or manifest.get("summary") or summary),
+            "owner_user_id": str(record["owner_user_id"]),
+            "space": "workspace" if project_visible else "personal",
+            "workspace_id": str(manifest.get("workspace_id", "")),
+            "visibility": "workspace" if project_visible else "private",
+            "source": {
+                "source_type": "canonical_artifact",
+                "locator": "",
+                "path_display": str(manifest.get("binding_display", "")),
+                "repo_fingerprint": str(manifest.get("repo_fingerprint", "")),
+                "relative_path": "",
+                "owner_endpoint_id": "",
+                "last_known_hash": str(record["full_content_digest"]),
+                "metadata": {
+                    "identity_kind": "canonical_artifact",
+                    "canonical_resource_id": str(record["canonical_resource_id"]),
+                    "canonical_record_revision": int(record["canonical_record_revision"]),
+                    "full_content_digest": str(record["full_content_digest"]),
+                    "canonical_view_id": str(view["canonical_view_id"]),
+                    "canonical_view_revision": int(view["view_revision"]),
+                    "governed_scope_ref": str(
+                        view["governed_scope_ref"]
+                    ),
+                    "route_scope": str(view["route_scope"]),
+                    "content_strategy": strategy,
+                    "artifact_role": str(manifest.get("artifact_role", "")),
+                    "project_context_role": str(manifest.get("project_context_role", "")),
+                    "design_domain": str(manifest.get("design_domain", "")),
+                    "object_kind": str(manifest.get("object_kind", "")),
+                    "design_object_key": str(
+                        manifest.get("design_object_key", "")
+                    ),
+                    "canonical_name": str(
+                        manifest.get("canonical_name", "")
+                    ),
+                    "module_terms": [
+                        str(item) for item in manifest.get("module_terms", [])
+                    ],
+                    "document_role": str(
+                        manifest.get("document_role", "")
+                    ),
+                    "lifecycle_state": str(
+                        manifest.get("lifecycle_state", "")
+                    ),
+                    "does_not_expose_locator": True,
+                },
+            },
+            "content_strategy": {
+                "mode": remote_mode,
+                "snapshot_policy": "summary_only",
+                "max_bytes": int(manifest.get("content_max_bytes", 32768) or 32768),
+                "allowed_load_modes": ["summary", "search", "line_range", "full_text"],
+            },
+            "access": {
+                "discover": [caller],
+                "read": [caller],
+                "publish_state": "shared" if project_visible else "private",
+                "permission_hint": "canonical_artifact_current_grant_required",
+            },
+            "content_index": {
+                "summary": summary,
+                "tags": [str(item) for item in content_index.get("tags", [])],
+                "intents": [str(item) for item in content_index.get("intents", [])],
+                "examples": [str(item) for item in content_index.get("examples", [])],
+            },
+            "quality": {"confidence": 1.0, "review_state": "canonical"},
+            "status": "shared" if project_visible else "private",
+            "updated_at": str(view["updated_at"]),
+        }
+
+
+def _artifact_search_query_terms(query: Any) -> list[str]:
+    terms = list(
+        dict.fromkeys(
+            token.casefold()
+            for token in re.findall(
+                r"[a-z0-9]+|[\u4e00-\u9fff]+",
+                str(query).casefold(),
+            )
+            if token.strip()
+        )
+    )
+    if len(terms) > ARTIFACT_SEARCH_MAX_QUERY_TERMS:
+        raise CentralArtifactConflict(
+            "artifact_search_query_term_limit_exceeded"
+        )
+    return terms
+
+
+def _artifact_search_posting_tokens(
+    value: str,
+    *,
+    limit: int,
+) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+
+    def append(term: str) -> bool:
+        if not term or term in seen:
+            return False
+        seen.add(term)
+        result.append(term)
+        return len(result) >= max(1, int(limit))
+
+    bases = re.findall(
+        r"[a-z0-9]+|[\u4e00-\u9fff]+",
+        str(value).casefold(),
+    )
+    # Put every exact lexical unit in the index before spending the bounded
+    # remainder on substrings.  A long first field must not crowd every later
+    # title/tag/scope signal out of the document budget.
+    for base in bases:
+        if append(base):
+            return result
+    for width in range(1, 9):
+        max_start = max(
+            (len(base) - width for base in bases),
+            default=-1,
+        )
+        for start in range(max_start + 1):
+            for base in bases:
+                is_cjk = bool(
+                    re.fullmatch(r"[\u4e00-\u9fff]+", base)
+                )
+                minimum = 1 if is_cjk else 2
+                if width < minimum or start + width > len(base):
+                    continue
+                if append(base[start : start + width]):
+                    return result
+    return result
+
+
+def _artifact_search_principal_partitions(
+    principal: AuthenticatedArtifactPrincipal,
+) -> list[str]:
+    scopes = {
+        *principal.scope_grants,
+        *principal.maintainer_scopes,
+        *principal.scope_acl_versions,
+        *principal.scope_lifecycle_epochs,
+    }
+    return [
+        f"owner:{principal.user_id}",
+        *(f"scope:{scope_ref}" for scope_ref in sorted(scopes) if scope_ref),
+    ]
+
+
+def _artifact_search_projection(
+    manifest: Mapping[str, Any],
+) -> dict[str, Any]:
+    raw_index = manifest.get("content_index", {})
+    content_index = dict(raw_index) if isinstance(raw_index, Mapping) else {}
+    summary = str(
+        content_index.get("summary")
+        or manifest.get("description")
+        or manifest.get("summary")
+        or ""
+    )
+    return {
+        "resource_type": str(manifest.get("resource_type", "artifact")),
+        "title": str(manifest.get("title") or "Artifact"),
+        "description": str(
+            manifest.get("description")
+            or manifest.get("summary")
+            or summary
+        ),
+        "content_index": {
+            "summary": summary,
+            "tags": [str(item) for item in content_index.get("tags", [])],
+            "intents": [
+                str(item) for item in content_index.get("intents", [])
+            ],
+            "examples": [
+                str(item) for item in content_index.get("examples", [])
+            ],
+        },
+    }
+
+
+def _artifact_searchable_text(
+    projection: Mapping[str, Any],
+    manifest: Mapping[str, Any],
+) -> str:
+    raw_index = projection.get("content_index", {})
+    content_index = (
+        dict(raw_index) if isinstance(raw_index, Mapping) else {}
+    )
+    signal_fields = (
+        "route_scope",
+        "project_context_role",
+        "artifact_role",
+        "design_domain",
+        "object_kind",
+        "object_level",
+        "design_object_key",
+        "parent_object_key",
+        "canonical_name",
+        "document_role",
+        "content_strategy",
+        "binding_display",
+        "repo_fingerprint",
+        "module_terms",
+        "route_claims",
+    )
+    parts = [
+        _bounded_artifact_search_text(projection.get("title", ""), 512),
+        _bounded_artifact_search_text(
+            projection.get("resource_type", ""), 128
+        ),
+        _bounded_artifact_search_text(content_index.get("tags", []), 2048),
+        _bounded_artifact_search_text(
+            content_index.get("intents", []), 2048
+        ),
+        _bounded_artifact_search_text(
+            content_index.get("examples", []), 2048
+        ),
+        _bounded_artifact_search_text(
+            content_index.get("summary", ""), 4096
+        ),
+        *(
+            _bounded_artifact_search_text(manifest.get(field, ""), 2048)
+            for field in signal_fields
+        ),
+        _bounded_artifact_search_text(
+            projection.get("description", ""), 4096
+        ),
+    ]
+    return "\n".join(part for part in parts if part).casefold()
+
+
+def _bounded_artifact_search_text(value: Any, limit: int) -> str:
+    if isinstance(value, Mapping):
+        text = _canonical_json(dict(value))
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        text = " ".join(str(item) for item in value)
+    else:
+        text = str(value or "")
+    return text[: max(0, int(limit))]
+
+
+def _json_payload(command: sqlite3.Row) -> dict[str, Any]:
+    return json.loads(str(command["payload_json"]))
+
+
+def _command_dict(command: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "command_id": str(command["command_id"]),
+        "submit_sequence": int(command["submit_sequence"]),
+        "command_payload_hash": str(command["command_payload_hash"]),
+        "operation": str(command["operation"]),
+        "status": str(command["status"]),
+        "payload": _json_payload(command),
+        "lease_owner": str(command["lease_owner"]),
+        "lease_expires_at": float(command["lease_expires_at"]),
+    }
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _principal_partition(principal: AuthenticatedArtifactPrincipal) -> str:
+    return sha256_text(
+        _canonical_json(
+            {
+                "user_id": principal.user_id,
+                "endpoint_id": principal.endpoint_id,
+                "scope_grants": sorted(principal.scope_grants),
+                "scope_acl_versions": {
+                    key: int(value)
+                    for key, value in sorted(principal.scope_acl_versions.items())
+                },
+                "scope_lifecycle_epochs": {
+                    key: int(value)
+                    for key, value in sorted(
+                        principal.scope_lifecycle_epochs.items()
+                    )
+                },
+                "maintainer_scopes": sorted(principal.maintainer_scopes),
+                "is_admin": principal.is_admin,
+            }
+        )
+    )
+
+
+def _random_id(prefix: str) -> str:
+    return f"{prefix}_{uuid4().hex}"
+
+
+def _validate_artifact_command_ingress(
+    payload: Mapping[str, Any],
+    operation: str,
+) -> None:
+    """Validate the one central Artifact wire shape before durable enqueue.
+
+    Local registries are not an authority boundary: callers can reach this
+    method through HTTP.  Consequently the central ingress owns a closed
+    schema for the envelope and every nested semantic object.  Unknown data is
+    rejected instead of being retained in ``artifact_commands.payload_json``.
+    """
+
+    if not isinstance(payload, Mapping):
+        raise CentralArtifactConflict("artifact_command_payload_object_required")
+    allowed = _ARTIFACT_OPERATION_FIELDS.get(operation)
+    if allowed is None:
+        raise CentralArtifactConflict("artifact_command_operation_invalid")
+    _require_artifact_closed_fields(payload, allowed, "command")
+    _assert_no_forbidden_artifact_fields(payload)
+    try:
+        serialized = _canonical_json(payload).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise CentralArtifactConflict("artifact_command_payload_json_invalid") from exc
+    if len(serialized) > ARTIFACT_COMMAND_MAX_BYTES:
+        raise CentralArtifactConflict("artifact_command_payload_size_exceeded")
+    _validate_artifact_value_bounds(payload, "command", depth=0)
+
+    _require_artifact_string(payload, "operation", "command")
+    if str(payload["operation"]) != operation:
+        raise CentralArtifactConflict("artifact_command_operation_mismatch")
+    string_fields = {
+        "local_artifact_id",
+        "local_binding_id",
+        "full_content_digest",
+        "canonical_resource_id",
+        "base_canonical_content_digest",
+        "principal_user_id",
+        "principal_endpoint_id",
+        "source_binding_id",
+        "binding_display",
+        "reason",
+        "visibility",
+        "scope_ref",
+        "canonical_key",
+        "artifact_view_id",
+        "route_scope",
+        "view_scope_ref",
+        "canonical_view_id",
+        "expected_full_content_digest",
+        "expected_grant_id",
+        "initiating_source_binding_id",
+        "basis_playbook_resource_id",
+        "basis_playbook_grant_id",
+    }
+    integer_fields = {
+        "local_record_revision",
+        "base_canonical_record_revision",
+        "bytes_hashed",
+        "file_size",
+        "artifact_view_revision",
+        "acl_version",
+        "scope_lifecycle_epoch",
+        "expected_canonical_view_revision",
+        "expected_canonical_record_revision",
+        "expected_acl_version",
+        "expected_scope_lifecycle_epoch",
+        "expected_grant_revision",
+        "basis_playbook_revision",
+    }
+    for field in string_fields & set(payload):
+        _require_artifact_string(payload, field, "command")
+    for field in integer_fields & set(payload):
+        _require_artifact_integer(payload, field, "command")
+    if "does_not_include_raw_text" in payload and payload[
+        "does_not_include_raw_text"
+    ] is not True:
+        raise CentralArtifactConflict(
+            "artifact_command_raw_text_attestation_required"
+        )
+    for field in ("full_content_digest", "base_canonical_content_digest", "expected_full_content_digest"):
+        digest = str(payload.get(field, ""))
+        if digest and not _SHA256.fullmatch(digest):
+            raise CentralArtifactConflict(
+                f"artifact_command_digest_invalid:{field}"
+            )
+    for field in ("read_operations", "read_principals", "read_scopes"):
+        if field in payload:
+            _require_artifact_string_list(payload[field], f"command.{field}")
+    if "read_operations" in payload and any(
+        item not in READ_OPERATIONS for item in payload["read_operations"]
+    ):
+        raise CentralArtifactConflict("artifact_command_read_operation_invalid")
+    for field in ("binding_display",):
+        display = str(payload.get(field, ""))
+        if display and _looks_like_absolute_path(display):
+            raise CentralArtifactConflict(
+                "artifact_command_absolute_binding_display_forbidden"
+            )
+
+    if operation in {"publish_manifest", "observe_version"}:
+        _validate_artifact_manifest(payload)
+    if operation == "grant_read_access" and "initiating_endpoint_installation" in payload:
+        proof = payload["initiating_endpoint_installation"]
+        if not isinstance(proof, Mapping):
+            raise CentralArtifactConflict(
+                "artifact_installation_proof_object_required"
+            )
+        _require_artifact_closed_fields(
+            proof,
+            _INSTALLATION_PROOF_FIELDS,
+            "command.initiating_endpoint_installation",
+        )
+        _validate_installation_proof_types(proof)
+
+
+def _validate_artifact_manifest(payload: Mapping[str, Any]) -> None:
+    manifest = payload.get("manifest")
+    if not isinstance(manifest, Mapping):
+        raise CentralArtifactConflict("artifact_manifest_object_required")
+    route_scope = str(payload.get("route_scope", ""))
+    if route_scope not in ARTIFACT_ROUTE_SCOPES:
+        raise CentralArtifactConflict("artifact_manifest_route_scope_invalid")
+    if manifest.get("route_scope") != route_scope:
+        raise CentralArtifactConflict("artifact_manifest_route_scope_mismatch")
+    _require_artifact_closed_fields(
+        manifest,
+        _ARTIFACT_MANIFEST_FIELDS[route_scope],
+        f"command.manifest[{route_scope}]",
+    )
+    if "schema_version" in manifest and manifest["schema_version"] != "artifact_manifest.v1":
+        raise CentralArtifactConflict("artifact_manifest_schema_invalid")
+    if route_scope == "user_distillation" and manifest.get(
+        "content_strategy"
+    ) not in {"owner_read_through", "local_only"}:
+        raise CentralArtifactConflict(
+            "artifact_manifest_content_strategy_required"
+        )
+    for field, value in manifest.items():
+        if field in {
+            "scope_acl_version",
+            "scope_lifecycle_epoch",
+        }:
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise CentralArtifactConflict(
+                    f"artifact_manifest_integer_required:{field}"
+                )
+        elif field == "does_not_include_raw_text":
+            if value is not True:
+                raise CentralArtifactConflict(
+                    "artifact_manifest_raw_text_attestation_required"
+                )
+        elif field not in {"content_index", "route_claims", "module_terms"}:
+            if not isinstance(value, str):
+                raise CentralArtifactConflict(
+                    f"artifact_manifest_string_required:{field}"
+                )
+    display = str(manifest.get("binding_display", ""))
+    if display and _looks_like_absolute_path(display):
+        raise CentralArtifactConflict("artifact_manifest_absolute_path_forbidden")
+    if "module_terms" in manifest:
+        _require_artifact_string_list(
+            manifest["module_terms"], "command.manifest.module_terms"
+        )
+    if "content_index" in manifest:
+        index = manifest["content_index"]
+        if not isinstance(index, Mapping):
+            raise CentralArtifactConflict("artifact_content_index_object_required")
+        _require_artifact_closed_fields(
+            index,
+            frozenset({"summary", "tags", "intents", "examples"}),
+            "command.manifest.content_index",
+        )
+        if "summary" in index and not isinstance(index["summary"], str):
+            raise CentralArtifactConflict("artifact_content_index_summary_string_required")
+        for field in ("tags", "intents", "examples"):
+            if field in index:
+                _require_artifact_string_list(
+                    index[field], f"command.manifest.content_index.{field}"
+                )
+    if "route_claims" in manifest:
+        claims = manifest["route_claims"]
+        if not isinstance(claims, Mapping):
+            raise CentralArtifactConflict("artifact_route_claims_object_required")
+        unknown_routes = sorted(set(str(key) for key in claims) - ARTIFACT_ROUTE_SCOPES)
+        if unknown_routes:
+            raise CentralArtifactConflict(
+                f"artifact_route_claim_unknown_scope:{unknown_routes[0]}"
+            )
+        for claim_scope, raw_claim in claims.items():
+            if not isinstance(raw_claim, Mapping):
+                raise CentralArtifactConflict("artifact_route_claim_object_required")
+            _require_artifact_closed_fields(
+                raw_claim,
+                frozenset({"claim_type"}),
+                f"command.manifest.route_claims.{claim_scope}",
+            )
+            _require_artifact_string(
+                raw_claim,
+                "claim_type",
+                f"command.manifest.route_claims.{claim_scope}",
+            )
+
+
+def _validate_installation_proof_types(proof: Mapping[str, Any]) -> None:
+    for field in {
+        "grant_id",
+        "canonical_resource_id",
+        "canonical_view_id",
+        "artifact_view_id",
+        "route_scope",
+        "governed_scope_ref",
+        "source_binding_id",
+        "local_artifact_id",
+        "local_binding_id",
+        "full_content_digest",
+        "scope_ref",
+        "directive_digest",
+        "installation_state",
+        "installation_proof_digest",
+    } & set(proof):
+        _require_artifact_string(
+            proof, field, "command.initiating_endpoint_installation"
+        )
+    for field in {
+        "grant_revision",
+        "canonical_view_revision",
+        "artifact_view_revision",
+        "source_binding_revision",
+        "local_record_revision",
+        "acl_version",
+        "scope_lifecycle_epoch",
+    } & set(proof):
+        _require_artifact_integer(
+            proof, field, "command.initiating_endpoint_installation"
+        )
+    if "operations" in proof:
+        _require_artifact_string_list(
+            proof["operations"],
+            "command.initiating_endpoint_installation.operations",
+        )
+        if any(item not in READ_OPERATIONS for item in proof["operations"]):
+            raise CentralArtifactConflict(
+                "artifact_installation_proof_operation_invalid"
+            )
+
+
+def _require_artifact_closed_fields(
+    value: Mapping[str, Any],
+    allowed: frozenset[str] | set[str],
+    path: str,
+) -> None:
+    unknown = sorted(str(key) for key in value if str(key) not in allowed)
+    if unknown:
+        raise CentralArtifactConflict(
+            f"artifact_command_unknown_field:{path}.{unknown[0]}"
+        )
+
+
+def _require_artifact_string(
+    value: Mapping[str, Any], field: str, path: str
+) -> None:
+    if field not in value or not isinstance(value[field], str):
+        raise CentralArtifactConflict(
+            f"artifact_command_string_required:{path}.{field}"
+        )
+
+
+def _require_artifact_integer(
+    value: Mapping[str, Any], field: str, path: str
+) -> None:
+    if (
+        field not in value
+        or not isinstance(value[field], int)
+        or isinstance(value[field], bool)
+    ):
+        raise CentralArtifactConflict(
+            f"artifact_command_integer_required:{path}.{field}"
+        )
+
+
+def _require_artifact_string_list(value: Any, path: str) -> None:
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise CentralArtifactConflict(
+            f"artifact_command_string_array_required:{path}"
+        )
+
+
+def _assert_no_forbidden_artifact_fields(
+    value: Any, path: tuple[str, ...] = ()
+) -> None:
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            normalized = str(key).casefold()
+            if normalized in _FORBIDDEN_ARTIFACT_KEYS:
+                raise CentralArtifactConflict(
+                    "artifact_command_forbidden_field:"
+                    + ".".join((*path, str(key)))
+                )
+            _assert_no_forbidden_artifact_fields(item, (*path, str(key)))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _assert_no_forbidden_artifact_fields(
+                item, (*path, str(index))
+            )
+
+
+def _validate_artifact_value_bounds(
+    value: Any, path: str, *, depth: int
+) -> None:
+    if depth > ARTIFACT_COMMAND_MAX_DEPTH:
+        raise CentralArtifactConflict("artifact_command_depth_exceeded")
+    if isinstance(value, Mapping):
+        if len(value) > 64:
+            raise CentralArtifactConflict(
+                f"artifact_command_object_size_exceeded:{path}"
+            )
+        for key, item in value.items():
+            _validate_artifact_value_bounds(
+                item, f"{path}.{key}", depth=depth + 1
+            )
+        return
+    if isinstance(value, list):
+        if len(value) > ARTIFACT_COMMAND_MAX_ARRAY_ITEMS:
+            raise CentralArtifactConflict(
+                f"artifact_command_array_size_exceeded:{path}"
+            )
+        for index, item in enumerate(value):
+            _validate_artifact_value_bounds(
+                item, f"{path}[{index}]", depth=depth + 1
+            )
+        return
+    if isinstance(value, str) and len(value.encode("utf-8")) > ARTIFACT_COMMAND_MAX_STRING_BYTES:
+        raise CentralArtifactConflict(
+            f"artifact_command_string_size_exceeded:{path}"
+        )
+    if value is not None and not isinstance(value, (str, int, float, bool)):
+        raise CentralArtifactConflict(
+            f"artifact_command_scalar_type_invalid:{path}"
+        )
+
+
+def _looks_like_absolute_path(value: str) -> bool:
+    stripped = value.strip()
+    return bool(
+        stripped.startswith(("/", "\\"))
+        or re.match(r"^[A-Za-z]:[\\/]", stripped)
+    )
+
+
+def command_payload_hash(payload: dict[str, Any]) -> str:
+    return sha256_text(_canonical_json(payload))
+
+
+def _contains_locator_field(value: Any) -> bool:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if str(key).casefold() in {"locator", "absolute_path", "local_absolute_path"}:
+                return True
+            if _contains_locator_field(item):
+                return True
+        return False
+    if isinstance(value, (list, tuple)):
+        return any(_contains_locator_field(item) for item in value)
+    return False
+
+
+def _manifest_semantic(value: dict[str, Any]) -> dict[str, Any]:
+    result = dict(value)
+    for key in (
+        "canonical_resource_id",
+        "canonical_record_revision",
+        "canonical_view_id",
+        "canonical_view_revision",
+        "full_content_digest",
+        "identity_kind",
+    ):
+        result.pop(key, None)
+    return result

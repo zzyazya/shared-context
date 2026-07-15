@@ -1,0 +1,2705 @@
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import shutil
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from shared_context.contracts.governance import GovernedScopeDirectory
+from shared_context.contracts.models import ContextEvent, LocalPolicies
+from shared_context.contracts.utils import sha256_text
+from shared_context.plugin import conversation_runtime as conversation_runtime_module
+from shared_context.plugin.conversation_models import (
+    ResolverCoverage,
+    SourceInventory,
+    TranscriptChunk,
+    TranscriptMessage,
+    TranscriptSource,
+)
+from shared_context.plugin.conversation_runtime import (
+    ConversationGovernanceRuntime,
+    ConversationLeaseConflict,
+    ConversationProcessingConflict,
+    DESIGN_OWNER_DIALOGUE_PROFILE,
+    HISTORY_DISCOVERY_INTERVAL_SECONDS,
+    HISTORY_DISCOVERY_PAGE_SIZE,
+    USER_WORK_ANCHOR_PROFILE,
+)
+from shared_context.plugin.lease_heartbeat import LeaseLostError
+from shared_context.plugin.artifact_registry import LocalArtifactRegistry
+from shared_context.plugin.conversation_inbox import (
+    ConversationInbox,
+    INBOX_RETENTION_SECONDS,
+)
+from shared_context.plugin.conversation_sources import (
+    AgentHistoryResolverRegistry,
+    JsonlAgentResolver,
+)
+from shared_context.plugin.sidecar import LocalSidecar
+from shared_context.plugin.state import LocalState
+from shared_context.plugin.user_distillation import adapters as user_adapters_module
+from shared_context.plugin.user_distillation.adapters import UserArtifactRegistryAdapter
+
+
+class FakeResolverRegistry:
+    def __init__(self, source: TranscriptSource, messages: list[TranscriptMessage]):
+        self.source = source
+        self.messages = messages
+
+    def inventory(
+        self,
+        workspace,
+        history_since_at="",
+        *,
+        execution_guard=None,
+        source_after="",
+        source_limit=0,
+    ):
+        guard = execution_guard or (lambda: None)
+        guard()
+        del workspace, history_since_at, source_limit
+        selected = [] if source_after else [self.source]
+        return SourceInventory(
+            selected,
+            [
+                ResolverCoverage(
+                    "fake",
+                    "complete",
+                    source_count=len(selected),
+                    details={
+                        "candidate_scanned": len(selected),
+                        "candidate_scan_cursor": "",
+                        "candidate_scan_exhausted": True,
+                    },
+                ),
+                ResolverCoverage(
+                    "agent-history-page",
+                    "complete",
+                    source_count=len(selected),
+                    details={
+                        "inventory_mode": "bounded_history_discovery",
+                        "candidate_limit": 0,
+                        "candidate_scanned": len(selected),
+                        "visited_resolvers": 1,
+                        "next_cursor": "",
+                        "exhausted": True,
+                    },
+                ),
+            ],
+            sha256_text(
+                f"{self.source.source_id}:{self.source.end_cursor}"
+                if selected
+                else ""
+            ),
+        )
+
+    def refresh_sources(
+        self,
+        sources,
+        workspace,
+        history_since_at="",
+        *,
+        execution_guard=None,
+    ):
+        guard = execution_guard or (lambda: None)
+        guard()
+        del workspace, history_since_at
+        selected = [
+            self.source
+            for source in sources
+            if source.source_id == self.source.source_id
+        ]
+        return SourceInventory(
+            selected,
+            [ResolverCoverage("fake", "complete", source_count=len(selected))],
+            sha256_text(
+                "\n".join(
+                    f"{source.source_id}:{source.end_cursor}" for source in selected
+                )
+            ),
+        )
+
+    def read_chunk(
+        self,
+        source,
+        cursor_from,
+        cursor_to,
+        max_messages=40,
+        max_chars=24000,
+        *,
+        execution_guard=None,
+    ):
+        guard = execution_guard or (lambda: None)
+        guard()
+        selected = [
+            item
+            for item in self.messages
+            if cursor_from < item.cursor <= cursor_to
+        ][:max_messages]
+        guard()
+        actual_to = selected[-1].cursor if selected else cursor_from
+        return TranscriptChunk(
+            source=source,
+            cursor_from=cursor_from,
+            cursor_to=actual_to,
+            messages=selected,
+            content_hash=sha256_text("\n".join(item.content_hash for item in selected)),
+            truncated=actual_to < cursor_to,
+            coverage={"message_count": len(selected)},
+        )
+
+
+class BlockingResolverRegistry(FakeResolverRegistry):
+    def __init__(
+        self,
+        source: TranscriptSource,
+        messages: list[TranscriptMessage],
+        *,
+        block_phase: str,
+    ) -> None:
+        super().__init__(source, messages)
+        self.block_phase = block_phase
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def _block(self, execution_guard) -> None:
+        guard = execution_guard or (lambda: None)
+        self.entered.set()
+        if not self.release.wait(timeout=10):
+            raise TimeoutError("blocking_history_resolver_not_released")
+        guard()
+
+    def inventory(
+        self,
+        workspace,
+        history_since_at="",
+        *,
+        execution_guard=None,
+        source_after="",
+        source_limit=0,
+    ):
+        if self.block_phase == "inventory":
+            self._block(execution_guard)
+        return super().inventory(
+            workspace,
+            history_since_at=history_since_at,
+            execution_guard=execution_guard,
+            source_after=source_after,
+            source_limit=source_limit,
+        )
+
+    def read_chunk(
+        self,
+        source,
+        cursor_from,
+        cursor_to,
+        max_messages=40,
+        max_chars=24000,
+        *,
+        execution_guard=None,
+    ):
+        if self.block_phase == "read_chunk":
+            self._block(execution_guard)
+        return super().read_chunk(
+            source,
+            cursor_from,
+            cursor_to,
+            max_messages,
+            max_chars,
+            execution_guard=execution_guard,
+        )
+
+
+class CountingResolverRegistry(FakeResolverRegistry):
+    def __init__(self, source, messages) -> None:
+        super().__init__(source, messages)
+        self.inventory_calls = 0
+        self.refresh_calls = 0
+        self.read_calls = 0
+
+    def inventory(self, *args, **kwargs):
+        self.inventory_calls += 1
+        return super().inventory(*args, **kwargs)
+
+    def refresh_sources(self, *args, **kwargs):
+        self.refresh_calls += 1
+        return super().refresh_sources(*args, **kwargs)
+
+    def read_chunk(self, *args, **kwargs):
+        self.read_calls += 1
+        return super().read_chunk(*args, **kwargs)
+
+
+def runtime_fixture(tmp_path: Path):
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_path = tmp_path / "project"
+    workspace_path.mkdir()
+    workspace = state.enable_workspace(workspace_path, workspace_id="workspace-a")
+    locator = tmp_path / "private-transcript.jsonl"
+    locator.write_text("private", encoding="utf-8")
+    observed_at = datetime.now(timezone.utc).isoformat()
+    messages = [
+        TranscriptMessage(1, "user", "先横向调研三个框架", sha256_text("m1"), observed_at),
+        TranscriptMessage(2, "assistant", "可以比较约束", sha256_text("m2"), observed_at),
+        TranscriptMessage(3, "user", "再纵向验证关键路径", sha256_text("m3"), observed_at),
+        TranscriptMessage(4, "assistant", "最后设置质量门", sha256_text("m4"), observed_at),
+        TranscriptMessage(5, "user", "然后开始实现", sha256_text("m5"), observed_at),
+    ]
+    source = TranscriptSource(
+        source_id="history_opaque_a",
+        agent_name="fake",
+        locator=str(locator.resolve()),
+        workspace_id=workspace.workspace_id,
+        end_cursor=5,
+        binding_evidence=["workspace_binding_verified"],
+        modified_at_ns=locator.stat().st_mtime_ns,
+        size_bytes=locator.stat().st_size,
+        metadata={
+            "current_os_user_only": True,
+            "projection_version": "fake.v1",
+            "retained_from_cursor": 1,
+        },
+    )
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=FakeResolverRegistry(source, messages),
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+        chunk_messages=4,
+    )
+    return state, identity, workspace, runtime, source
+
+
+def adopt_and_reconcile(
+    runtime,
+    identity,
+    workspace,
+    *,
+    route_scope="user_distillation",
+    lookback_days=14,
+    policy_epoch,
+    execution_guard=None,
+):
+    adopted = runtime.ensure_adoption(
+        route_scope=route_scope,
+        identity=identity,
+        workspace=workspace,
+        lookback_days=lookback_days,
+        policy_epoch=policy_epoch,
+        execution_guard=execution_guard,
+    )
+    runtime.reconcile(
+        route_scope=route_scope,
+        identity=identity,
+        workspace=workspace,
+        execution_guard=execution_guard,
+    )
+    return adopted
+
+
+def test_adoption_is_pending_until_explicit_reconcile_and_history_inventory_closes(
+    tmp_path: Path,
+) -> None:
+    _state, identity, workspace, runtime, source = runtime_fixture(tmp_path)
+    original = runtime.resolvers
+    counting = CountingResolverRegistry(source, list(original.messages))
+    runtime.resolvers = counting
+
+    adopted = runtime.ensure_adoption(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        lookback_days=14,
+        policy_epoch="pending-only",
+    )
+
+    assert adopted["inventory_status"] == "pending"
+    assert adopted["reconcile"] is None
+    assert counting.inventory_calls == 0
+    assert counting.refresh_calls == 0
+    assert counting.read_calls == 0
+
+    first = runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+    second = runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+
+    assert first["history_discovery_ran"] is True
+    assert first["bootstrap_inventory_status"] == "closed"
+    assert second["history_discovery_ran"] is False
+    assert counting.inventory_calls == 1
+    assert counting.refresh_calls == 1
+    assert counting.read_calls == 1
+    with sqlite3.connect(runtime.db_path) as connection:
+        status, closed_at, next_discovery = connection.execute(
+            "SELECT bootstrap_inventory_status, bootstrap_closed_at, next_history_discovery_at_epoch FROM adoptions WHERE is_current=1"
+        ).fetchone()
+    assert status == "closed"
+    assert closed_at
+    assert next_discovery > 0
+
+
+def test_history_discovery_reads_one_durable_candidate_page_then_continues(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    history_root = tmp_path / "history"
+    history_root.mkdir()
+    observed_at = datetime.now(timezone.utc).isoformat()
+    for index in range(HISTORY_DISCOVERY_PAGE_SIZE + 5):
+        (history_root / f"session-{index:04d}.jsonl").write_text(
+            json.dumps(
+                {
+                    "timestamp": observed_at,
+                    "cwd": str(workspace_root),
+                    "role": "user",
+                    "content": f"owner-method-{index}",
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    class CountingPagedResolver(JsonlAgentResolver):
+        agent_name = "paged-history"
+
+        def __init__(self, root: Path) -> None:
+            super().__init__(root)
+            self.inventory_requests: list[tuple[str, int]] = []
+            self.binding_evidence_calls = 0
+
+        def binding_evidence(
+            self,
+            path,
+            workspace,
+            *,
+            execution_guard=None,
+        ):
+            self.binding_evidence_calls += 1
+            return super().binding_evidence(
+                path,
+                workspace,
+                execution_guard=execution_guard,
+            )
+
+        def inventory(
+            self,
+            workspace,
+            history_since_at="",
+            *,
+            execution_guard=None,
+            source_after="",
+            source_limit=0,
+        ):
+            self.inventory_requests.append((source_after, source_limit))
+            return super().inventory(
+                workspace,
+                history_since_at=history_since_at,
+                execution_guard=execution_guard,
+                source_after=source_after,
+                source_limit=source_limit,
+            )
+
+    resolver = CountingPagedResolver(history_root)
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=AgentHistoryResolverRegistry(resolvers=[resolver]),
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+    )
+    runtime.ensure_adoption(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        lookback_days=14,
+        policy_epoch="paged-history",
+    )
+
+    first = runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+    assert resolver.inventory_requests == [("", HISTORY_DISCOVERY_PAGE_SIZE)]
+    assert resolver.binding_evidence_calls == HISTORY_DISCOVERY_PAGE_SIZE
+    assert first["history_discovery_ran"] is True
+    assert first["history_discovery_exhausted"] is False
+    assert first["sources"] == HISTORY_DISCOVERY_PAGE_SIZE
+    first_page = next(
+        item
+        for item in first["coverage"]
+        if item["agent_name"] == "agent-history-page"
+    )
+    assert first_page["details"]["candidate_scanned"] == HISTORY_DISCOVERY_PAGE_SIZE
+    assert first_page["details"]["next_cursor"]
+    with sqlite3.connect(runtime.db_path) as connection:
+        bootstrap_status, first_cursor, continuation_at = connection.execute(
+            "SELECT bootstrap_inventory_status, history_discovery_cursor, next_history_discovery_at_epoch FROM adoptions WHERE is_current=1"
+        ).fetchone()
+    assert bootstrap_status == "closed"
+    assert first_cursor == first_page["details"]["next_cursor"]
+    assert continuation_at > int(datetime.now(timezone.utc).timestamp())
+
+    immediate = runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+    assert immediate["history_discovery_ran"] is False
+    assert resolver.inventory_requests == [("", HISTORY_DISCOVERY_PAGE_SIZE)]
+
+    with sqlite3.connect(runtime.db_path) as connection:
+        connection.execute(
+            "UPDATE adoptions SET next_history_discovery_at_epoch=1 WHERE is_current=1"
+        )
+    continued = runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+    assert resolver.inventory_requests == [
+        ("", HISTORY_DISCOVERY_PAGE_SIZE),
+        (first_cursor, HISTORY_DISCOVERY_PAGE_SIZE),
+    ]
+    assert continued["history_discovery_ran"] is True
+    assert continued["history_discovery_exhausted"] is True
+    assert continued["sources"] == HISTORY_DISCOVERY_PAGE_SIZE + 5
+    continued_page = next(
+        item
+        for item in continued["coverage"]
+        if item["agent_name"] == "agent-history-page"
+    )
+    assert continued_page["details"]["candidate_scanned"] == 5
+    assert continued_page["details"]["next_cursor"] == ""
+    with sqlite3.connect(runtime.db_path) as connection:
+        final_cursor, next_full_discovery = connection.execute(
+            "SELECT history_discovery_cursor, next_history_discovery_at_epoch FROM adoptions WHERE is_current=1"
+        ).fetchone()
+    assert final_cursor == ""
+    assert next_full_discovery >= (
+        int(datetime.now(timezone.utc).timestamp())
+        + HISTORY_DISCOVERY_INTERVAL_SECONDS
+        - 5
+    )
+
+    runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+    assert len(resolver.inventory_requests) == 2
+
+
+def test_history_registry_page_cursor_follows_resolver_order_not_agent_sort(
+    tmp_path: Path,
+) -> None:
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    observed_at = datetime.now(timezone.utc).isoformat()
+
+    class NamedResolver(JsonlAgentResolver):
+        def __init__(self, root: Path, agent_name: str) -> None:
+            super().__init__(root)
+            self.agent_name = agent_name
+            self.inventory_calls = 0
+
+        def inventory(self, *args, **kwargs):
+            self.inventory_calls += 1
+            return super().inventory(*args, **kwargs)
+
+    def write_history(root: Path, count: int) -> None:
+        root.mkdir()
+        for index in range(count):
+            (root / f"session-{index}.jsonl").write_text(
+                json.dumps(
+                    {
+                        "timestamp": observed_at,
+                        "cwd": str(workspace_root),
+                        "role": "user",
+                        "content": f"method-{root.name}-{index}",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+    first_root = tmp_path / "first"
+    second_root = tmp_path / "second"
+    write_history(first_root, 2)
+    write_history(second_root, 1)
+    first_resolver = NamedResolver(first_root, "z-first-by-contract")
+    second_resolver = NamedResolver(second_root, "a-second-by-contract")
+    registry = AgentHistoryResolverRegistry(
+        resolvers=[first_resolver, second_resolver]
+    )
+
+    first_page = registry.inventory(
+        workspace,
+        history_since_at="2000-01-01T00:00:00+00:00",
+        source_limit=2,
+    )
+    first_page_contract = next(
+        item
+        for item in first_page.coverage
+        if item.agent_name == "agent-history-page"
+    )
+    assert {item.agent_name for item in first_page.sources} == {
+        "z-first-by-contract"
+    }
+    assert first_page_contract.details["exhausted"] is False
+    assert first_page_contract.details["next_cursor"] == "a-second-by-contract|"
+    assert first_resolver.inventory_calls == 1
+    assert second_resolver.inventory_calls == 0
+
+    second_page = registry.inventory(
+        workspace,
+        history_since_at="2000-01-01T00:00:00+00:00",
+        source_after=first_page_contract.details["next_cursor"],
+        source_limit=2,
+    )
+    second_page_contract = next(
+        item
+        for item in second_page.coverage
+        if item.agent_name == "agent-history-page"
+    )
+    assert [item.agent_name for item in second_page.sources] == [
+        "a-second-by-contract"
+    ]
+    assert second_page_contract.details["exhausted"] is True
+    assert second_page_contract.details["next_cursor"] == ""
+    assert first_resolver.inventory_calls == 1
+    assert second_resolver.inventory_calls == 1
+
+
+def test_first_user_prompt_creates_pending_adoption_without_history_or_llm(
+    tmp_path: Path,
+) -> None:
+    sidecar = LocalSidecar(tmp_path / "local", tmp_path / "team")
+    identity = sidecar.state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = sidecar.state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+
+    class ForbiddenHistoryRuntime:
+        inventory_calls = 0
+        refresh_calls = 0
+        read_calls = 0
+
+        def inventory(self, *args, **kwargs):
+            self.inventory_calls += 1
+            raise AssertionError("ordinary_hook_must_not_inventory_history")
+
+        def refresh_sources(self, *args, **kwargs):
+            self.refresh_calls += 1
+            raise AssertionError("ordinary_hook_must_not_refresh_history")
+
+        def read_chunk(self, *args, **kwargs):
+            self.read_calls += 1
+            raise AssertionError("ordinary_hook_must_not_read_history")
+
+    forbidden = ForbiddenHistoryRuntime()
+    sidecar.conversation_runtime.resolvers = forbidden
+    route = next(
+        item
+        for item in sidecar.route_registry.all_routes()
+        if item.route_scope == "user_distillation"
+    )
+
+    class ForbiddenLLM:
+        def __getattr__(self, name):
+            raise AssertionError(f"ordinary_hook_must_not_call_llm:{name}")
+
+    route.llm = ForbiddenLLM()
+    policies = LocalPolicies(
+        route_enabled=True,
+        distill_enabled=True,
+        hook_observation_enabled=True,
+        artifact_index_enabled=True,
+    )
+    sidecar.state.save_policies(policies)
+    policies = sidecar.state.get_policies()
+    result = route.run_event(
+        ContextEvent(
+            actor_user_id=identity.user_id,
+            action="agent_user_input_observed",
+            source="test",
+            workspace_path=workspace.root_path,
+        ),
+        identity,
+        workspace,
+        policies,
+        execution_guard=lambda: None,
+    )
+
+    assert result["runtime_summary"]["llm_calls"] == 0
+    assert forbidden.inventory_calls == 0
+    assert forbidden.refresh_calls == 0
+    assert forbidden.read_calls == 0
+    with sqlite3.connect(sidecar.conversation_runtime.db_path) as connection:
+        status = connection.execute(
+            "SELECT bootstrap_inventory_status FROM adoptions WHERE route_scope='user_distillation' AND is_current=1"
+        ).fetchone()[0]
+    assert status == "pending"
+
+
+def test_projection_batch_lease_renews_during_slow_processing(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    _state, identity, workspace, runtime, _source = runtime_fixture(tmp_path)
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="slow-batch-lease",
+    )
+    projection = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+    original_heartbeat = runtime.heartbeat_processing_unit
+    heartbeat_calls = 0
+    background_renewed = threading.Event()
+
+    def counting_heartbeat(*, processing_unit_id, lease_token):
+        nonlocal heartbeat_calls
+        heartbeat_calls += 1
+        result = original_heartbeat(
+            processing_unit_id=processing_unit_id,
+            lease_token=lease_token,
+        )
+        if heartbeat_calls >= 2:
+            background_renewed.set()
+        return result
+
+    monkeypatch.setattr(runtime, "heartbeat_processing_unit", counting_heartbeat)
+    authority_calls = 0
+
+    def authority_guard() -> None:
+        nonlocal authority_calls
+        authority_calls += 1
+
+    with runtime.projection_batch_lease(
+        [projection],
+        execution_guard=authority_guard,
+        heartbeat_interval_seconds=0.1,
+    ) as batch_guard:
+        assert background_renewed.wait(timeout=2)
+        batch_guard()
+
+    assert heartbeat_calls >= 2
+    assert authority_calls >= 3
+
+
+def test_touching_unchanged_history_does_not_create_generation_or_replay(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(workspace_root, workspace_id="workspace-a")
+    history_root = tmp_path / "history"
+    history_root.mkdir()
+    transcript = history_root / "session.jsonl"
+    timestamp = datetime.now(timezone.utc).isoformat()
+    transcript.write_text(
+        json.dumps(
+            {
+                "timestamp": timestamp,
+                "cwd": str(workspace_root),
+                "role": "user",
+                "content": "先调研，再验证。",
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=AgentHistoryResolverRegistry(
+            resolvers=[JsonlAgentResolver(history_root)],
+        ),
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+    )
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="stable-touch",
+    )
+    projection = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+    runtime.commit_processing_unit(
+        route_scope="user_distillation",
+        processing_unit_id=projection["processing_unit_id"],
+        lease_token=projection["lease_token"],
+        target_receipts=[],
+    )
+
+    os.utime(transcript, None)
+    runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+
+    with sqlite3.connect(runtime.db_path) as connection:
+        generation = connection.execute(
+            "SELECT source_generation FROM source_catalog"
+        ).fetchone()[0]
+        binding_count = connection.execute(
+            "SELECT COUNT(*) FROM consumer_bindings"
+        ).fetchone()[0]
+        task_count = connection.execute(
+            "SELECT COUNT(*) FROM projection_tasks"
+        ).fetchone()[0]
+    assert generation == 1
+    assert binding_count == 1
+    assert task_count == 1
+    assert runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    ) == []
+
+
+def test_same_cursor_and_size_content_rewrite_creates_new_source_generation(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    history_root = tmp_path / "history"
+    history_root.mkdir()
+    transcript = history_root / "session.jsonl"
+    timestamp = datetime.now(timezone.utc).isoformat()
+
+    def write_owner_message(content: str) -> None:
+        transcript.write_text(
+            json.dumps(
+                {
+                    "timestamp": timestamp,
+                    "cwd": str(workspace_root),
+                    "role": "user",
+                    "content": content,
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    original_text = "先调研，再验证。"
+    rewritten_text = "先验证，再调研。"
+    write_owner_message(original_text)
+    original_size = transcript.stat().st_size
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=AgentHistoryResolverRegistry(
+            resolvers=[JsonlAgentResolver(history_root)],
+        ),
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+    )
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="same-size-rewrite",
+    )
+    original = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+    runtime.commit_processing_unit(
+        route_scope="user_distillation",
+        processing_unit_id=original["processing_unit_id"],
+        lease_token=original["lease_token"],
+        target_receipts=[],
+    )
+
+    write_owner_message(rewritten_text)
+    assert transcript.stat().st_size == original_size
+    runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+
+    with sqlite3.connect(runtime.db_path) as connection:
+        generation = connection.execute(
+            "SELECT source_generation FROM source_catalog"
+        ).fetchone()[0]
+        binding_count = connection.execute(
+            "SELECT COUNT(*) FROM consumer_bindings"
+        ).fetchone()[0]
+    assert generation == 2
+    assert binding_count == 2
+    rewritten = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )
+    assert len(rewritten) == 1
+    assert rewritten[0]["text"] == rewritten_text
+    assert rewritten[0]["cursor_range"] == "1:1"
+
+
+def test_genuine_source_replacement_atomically_fences_old_running_generation(
+    tmp_path: Path,
+) -> None:
+    _state, identity, workspace, runtime, source = runtime_fixture(tmp_path)
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="running-source-replacement",
+    )
+    old = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+
+    source.metadata["source_revision_proof"] = sha256_text(
+        "same-cursor-genuine-rewrite"
+    )
+    reconciled = runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+
+    assert reconciled["scheduled"] == 1
+    with sqlite3.connect(runtime.db_path) as connection:
+        catalog_generation = connection.execute(
+            "SELECT source_generation FROM source_catalog"
+        ).fetchone()[0]
+        old_task = connection.execute(
+            """
+            SELECT status, projection_json, lease_token
+            FROM projection_tasks WHERE processing_unit_id=?
+            """,
+            (old["processing_unit_id"],),
+        ).fetchone()
+        binding_states = connection.execute(
+            """
+            SELECT source_generation, status FROM consumer_bindings
+            ORDER BY source_generation
+            """
+        ).fetchall()
+    assert catalog_generation == 2
+    assert old_task == ("superseded", "{}", "")
+    assert binding_states == [(1, "superseded"), (2, "active")]
+    with pytest.raises(ConversationLeaseConflict):
+        runtime.heartbeat_processing_unit(
+            processing_unit_id=old["processing_unit_id"],
+            lease_token=old["lease_token"],
+        )
+    with pytest.raises(
+        ConversationProcessingConflict,
+        match="conversation_source_generation_not_current",
+    ):
+        runtime.commit_processing_unit(
+            route_scope="user_distillation",
+            processing_unit_id=old["processing_unit_id"],
+            lease_token=old["lease_token"],
+            target_receipts=[],
+        )
+    current = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=10,
+    )
+    assert len(current) == 1
+    assert current[0]["source_generation"] == 2
+
+
+def test_missing_bound_source_atomically_clears_work_and_reappears_as_new_generation(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    history_root = tmp_path / "history"
+    history_root.mkdir()
+    transcript = history_root / "session.jsonl"
+    timestamp = datetime.now(timezone.utc).isoformat()
+
+    def write_owner_message(content: str) -> None:
+        transcript.write_text(
+            json.dumps(
+                {
+                    "timestamp": timestamp,
+                    "cwd": str(workspace_root),
+                    "role": "user",
+                    "content": content,
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    write_owner_message("旧事实源中的方法。")
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=AgentHistoryResolverRegistry(
+            resolvers=[JsonlAgentResolver(history_root)],
+        ),
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+    )
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="missing-bound-source",
+    )
+    old = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+
+    transcript.unlink()
+    missing = runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+
+    assert missing["unavailable"] == 1
+    with sqlite3.connect(runtime.db_path) as connection:
+        catalog = connection.execute(
+            "SELECT source_generation, access_status FROM source_catalog"
+        ).fetchone()
+        binding = connection.execute(
+            """
+            SELECT source_generation, access_status, status,
+                committed_cursor, stage_cursor
+            FROM consumer_bindings
+            """
+        ).fetchone()
+        task = connection.execute(
+            """
+            SELECT status, projection_json, lease_token,
+                lease_expires_at_epoch, retention_expires_at_epoch
+            FROM projection_tasks WHERE processing_unit_id=?
+            """,
+            (old["processing_unit_id"],),
+        ).fetchone()
+    assert catalog == (1, "missing")
+    assert binding == (1, "missing", "unavailable", 0, 0)
+    assert task == ("source_unavailable", "{}", "", 0, 0)
+    assert runtime.source_availability(
+        source_ref_id=old["source_ref_id"],
+        source_generation=1,
+        source_cursor_from=0,
+        source_cursor_to=1,
+    ) == "missing"
+    assert runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    ) == []
+    with pytest.raises(ConversationLeaseConflict):
+        runtime.heartbeat_processing_unit(
+            processing_unit_id=old["processing_unit_id"],
+            lease_token=old["lease_token"],
+        )
+    with pytest.raises(
+        ConversationProcessingConflict,
+        match="conversation_source_not_readable",
+    ):
+        runtime.commit_processing_unit(
+            route_scope="user_distillation",
+            processing_unit_id=old["processing_unit_id"],
+            lease_token=old["lease_token"],
+            target_receipts=[],
+        )
+
+    write_owner_message("重现事实源中的新方法。")
+    recovered = runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+
+    assert recovered["scheduled"] == 1
+    with sqlite3.connect(runtime.db_path) as connection:
+        assert connection.execute(
+            "SELECT source_generation, access_status FROM source_catalog"
+        ).fetchone() == (2, "readable")
+        assert connection.execute(
+            """
+            SELECT source_generation, status FROM consumer_bindings
+            ORDER BY source_generation
+            """
+        ).fetchall() == [(1, "superseded"), (2, "active")]
+    current = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )
+    assert len(current) == 1
+    assert current[0]["source_generation"] == 2
+    assert current[0]["text"] == "重现事实源中的新方法。"
+
+
+def test_missing_hook_inbox_body_is_fenced_and_recreated_as_new_generation(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    inbox = ConversationInbox(state)
+    refs = {"window_id_hash": "window-a", "session_id_hash": "session-a"}
+    captured = inbox.capture(
+        "codex",
+        "beforeSubmitPrompt",
+        {"prompt": "旧窗口内容", "turn_id": "turn-old"},
+        workspace,
+        refs,
+        identity,
+    )
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=AgentHistoryResolverRegistry(resolvers=[]),
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+    )
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="missing-hook-inbox",
+    )
+    old = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+
+    inbox.path_for(captured["inbox_ref_id"]).unlink()
+    missing = runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+    assert missing["unavailable"] == 1
+    assert runtime.source_availability(
+        source_ref_id=old["source_ref_id"],
+        source_generation=1,
+        source_cursor_from=0,
+        source_cursor_to=1,
+    ) == "missing"
+    with sqlite3.connect(runtime.db_path) as connection:
+        assert connection.execute(
+            """
+            SELECT status, projection_json, lease_token
+            FROM projection_tasks WHERE processing_unit_id=?
+            """,
+            (old["processing_unit_id"],),
+        ).fetchone() == ("source_unavailable", "{}", "")
+
+    inbox.capture(
+        "codex",
+        "beforeSubmitPrompt",
+        {"prompt": "重建后的窗口内容", "turn_id": "turn-new"},
+        workspace,
+        refs,
+        identity,
+    )
+    recovered = runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+    assert recovered["scheduled"] == 1
+    with sqlite3.connect(runtime.db_path) as connection:
+        assert connection.execute(
+            "SELECT source_generation, access_status FROM source_catalog"
+        ).fetchone() == (2, "readable")
+    current = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )
+    assert len(current) == 1
+    assert current[0]["source_generation"] == 2
+    assert current[0]["text"] == "重建后的窗口内容"
+
+
+def test_source_access_loss_rolls_back_catalog_binding_and_task_together(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _state, identity, workspace, runtime, source = runtime_fixture(tmp_path)
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="source-loss-atomic-rollback",
+    )
+    running = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+    source.access_status = "missing"
+    source.unavailable_reason = "bound_history_source_missing"
+
+    def fail_after_source_fence(*_args, **_kwargs):
+        raise LeaseLostError("fail_after_source_fence")
+
+    monkeypatch.setattr(
+        runtime,
+        "_upsert_binding_locked",
+        fail_after_source_fence,
+    )
+    with pytest.raises(LeaseLostError, match="fail_after_source_fence"):
+        runtime.reconcile(
+            route_scope="user_distillation",
+            identity=identity,
+            workspace=workspace,
+        )
+
+    with sqlite3.connect(runtime.db_path) as connection:
+        assert connection.execute(
+            "SELECT access_status FROM source_catalog"
+        ).fetchone() == ("readable",)
+        assert connection.execute(
+            "SELECT access_status, status, committed_cursor, stage_cursor FROM consumer_bindings"
+        ).fetchone() == ("readable", "active", 0, 4)
+        task = connection.execute(
+            """
+            SELECT status, projection_json, lease_token
+            FROM projection_tasks WHERE processing_unit_id=?
+            """,
+            (running["processing_unit_id"],),
+        ).fetchone()
+    assert task[0] == "running"
+    assert task[1] != "{}"
+    assert task[2] == running["lease_token"]
+
+
+def test_route_lookback_changes_do_not_create_phantom_source_generations(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    history_root = tmp_path / "history"
+    history_root.mkdir()
+    transcript = history_root / "session.jsonl"
+    recent_at = datetime.now(timezone.utc).isoformat()
+    older_at = (
+        datetime.now(timezone.utc) - timedelta(days=20)
+    ).isoformat()
+    transcript.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "timestamp": occurred_at,
+                    "cwd": str(workspace_root),
+                    "role": "user",
+                    "content": text,
+                },
+                ensure_ascii=False,
+            )
+            for occurred_at, text in (
+                (older_at, "二十天前的设计判断"),
+                (recent_at, "最近的工作方法"),
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=AgentHistoryResolverRegistry(
+            resolvers=[JsonlAgentResolver(history_root)],
+        ),
+        projection_profiles={
+            "user_distillation": USER_WORK_ANCHOR_PROFILE,
+            "design_thinking": DESIGN_OWNER_DIALOGUE_PROFILE,
+        },
+    )
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        route_scope="user_distillation",
+        lookback_days=14,
+        policy_epoch="user-lookback",
+    )
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        route_scope="design_thinking",
+        lookback_days=30,
+        policy_epoch="design-lookback",
+    )
+    runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+
+    with sqlite3.connect(runtime.db_path) as connection:
+        source_generation = connection.execute(
+            "SELECT source_generation FROM source_catalog"
+        ).fetchone()[0]
+        binding_generations = connection.execute(
+            "SELECT DISTINCT source_generation FROM consumer_bindings"
+        ).fetchall()
+    assert source_generation == 1
+    assert binding_generations == [(1,)]
+
+
+def test_artifact_observer_guard_loss_before_hash_completion_writes_nothing(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    state, identity, workspace, _runtime, source = runtime_fixture(tmp_path)
+    component = Path(workspace.root_path) / "learning-workflow.md"
+    component.write_text("# 学习工作流\n\n先调研，再验证。", encoding="utf-8")
+    source.metadata["artifact_observations"] = [
+        {"relative_path": "learning-workflow.md"}
+    ]
+    state.save_policies(
+        LocalPolicies(
+            route_enabled=True,
+            distill_enabled=True,
+            artifact_index_enabled=True,
+        )
+    )
+    registry = LocalArtifactRegistry(state.paths.root)
+    adapter = UserArtifactRegistryAdapter(
+        registry,
+        state,
+        GovernedScopeDirectory(state.paths),
+    )
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=FakeResolverRegistry(source, list(_runtime.resolvers.messages)),
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+        artifact_observers={
+            "user_distillation": adapter.observe_referenced_components,
+        },
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    lost = threading.Event()
+    errors: list[BaseException] = []
+    original_version = user_adapters_module.stable_full_file_version
+
+    def blocking_version(path, attempts=3, cancel_check=None):
+        entered.set()
+        if not release.wait(timeout=10):
+            raise TimeoutError("artifact_observer_not_released")
+        (cancel_check or (lambda: None))()
+        return original_version(
+            path,
+            attempts=attempts,
+            cancel_check=cancel_check,
+        )
+
+    monkeypatch.setattr(
+        user_adapters_module,
+        "stable_full_file_version",
+        blocking_version,
+    )
+
+    def execution_guard() -> None:
+        if lost.is_set():
+            raise LeaseLostError("artifact_observer_authority_lost")
+
+    def run() -> None:
+        try:
+            runtime.ensure_adoption(
+                route_scope="user_distillation",
+                identity=identity,
+                workspace=workspace,
+                lookback_days=14,
+                policy_epoch="observer-cancel",
+                execution_guard=execution_guard,
+            )
+            runtime.reconcile(
+                route_scope="user_distillation",
+                identity=identity,
+                workspace=workspace,
+                execution_guard=execution_guard,
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(timeout=10)
+        lost.set()
+    finally:
+        release.set()
+        worker.join(timeout=10)
+
+    assert not worker.is_alive()
+    assert len(errors) == 1
+    assert isinstance(errors[0], LeaseLostError)
+    assert registry.list_records()["items"] == []
+    assert state.list_artifact_views() == []
+
+
+@pytest.mark.parametrize("block_phase", ["inventory", "read_chunk"])
+def test_lost_execution_guard_during_history_scan_commits_no_conversation_state(
+    tmp_path: Path,
+    block_phase: str,
+) -> None:
+    _state, identity, workspace, runtime, source = runtime_fixture(tmp_path)
+    original = runtime.resolvers
+    blocking = BlockingResolverRegistry(
+        source,
+        list(original.messages),
+        block_phase=block_phase,
+    )
+    runtime.resolvers = blocking
+    lost = threading.Event()
+    errors: list[BaseException] = []
+
+    def execution_guard() -> None:
+        if lost.is_set():
+            raise LeaseLostError("test_execution_lease_lost")
+
+    def adopt() -> None:
+        try:
+            runtime.ensure_adoption(
+                route_scope="user_distillation",
+                identity=identity,
+                workspace=workspace,
+                lookback_days=14,
+                policy_epoch=f"guard-loss-{block_phase}",
+                execution_guard=execution_guard,
+            )
+            runtime.reconcile(
+                route_scope="user_distillation",
+                identity=identity,
+                workspace=workspace,
+                execution_guard=execution_guard,
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=adopt, daemon=True)
+    worker.start()
+    try:
+        assert blocking.entered.wait(timeout=10)
+        lost.set()
+    finally:
+        blocking.release.set()
+        worker.join(timeout=10)
+
+    assert not worker.is_alive()
+    assert len(errors) == 1
+    assert isinstance(errors[0], LeaseLostError)
+    with sqlite3.connect(runtime.db_path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM source_catalog").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM consumer_bindings").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM projection_tasks").fetchone()[0] == 0
+        adoption = connection.execute(
+            "SELECT inventory_hash, last_reconciled_at FROM adoptions WHERE is_current=1"
+        ).fetchone()
+    assert adoption == ("", "")
+    with sqlite3.connect(runtime.vault_path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM source_locators").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("transition", ["replace", "suspend"])
+def test_stale_reconcile_cannot_restore_tasks_or_artifact_observer_effects(
+    tmp_path: Path,
+    transition: str,
+) -> None:
+    _state, identity, workspace, runtime, source = runtime_fixture(tmp_path)
+    source.metadata["artifact_observations"] = [
+        {"relative_path": "docs/learning-workflow.md"}
+    ]
+    blocking = BlockingResolverRegistry(
+        source,
+        list(runtime.resolvers.messages),
+        block_phase="inventory",
+    )
+    observed_sources: list[str] = []
+
+    def observe(
+        _identity,
+        _workspace,
+        source_ref_id,
+        _observations,
+        *,
+        execution_guard,
+    ):
+        execution_guard()
+        observed_sources.append(source_ref_id)
+        return [{"artifact_candidate_ref": "must-not-exist"}]
+
+    runtime.resolvers = blocking
+    runtime.artifact_observers = {"user_distillation": observe}
+    old = runtime.ensure_adoption(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        lookback_days=14,
+        policy_epoch="old-policy",
+    )
+    outcomes: list[dict[str, object]] = []
+    errors: list[BaseException] = []
+
+    def run_stale_reconcile() -> None:
+        try:
+            outcomes.append(
+                runtime.reconcile(
+                    route_scope="user_distillation",
+                    identity=identity,
+                    workspace=workspace,
+                )
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=run_stale_reconcile, daemon=True)
+    worker.start()
+    try:
+        assert blocking.entered.wait(timeout=10)
+        if transition == "replace":
+            runtime.ensure_adoption(
+                route_scope="user_distillation",
+                identity=identity,
+                workspace=workspace,
+                lookback_days=14,
+                policy_epoch="new-policy",
+            )
+        else:
+            runtime.suspend_adoption(
+                route_scope="user_distillation",
+                identity=identity,
+                workspace=workspace,
+                reason="route_disabled",
+            )
+    finally:
+        blocking.release.set()
+        worker.join(timeout=10)
+
+    assert not worker.is_alive()
+    assert errors == []
+    assert len(outcomes) == 1
+    assert outcomes[0]["status"] == "stale_adoption"
+    assert observed_sources == []
+    with sqlite3.connect(runtime.db_path) as connection:
+        old_task_count = connection.execute(
+            """
+            SELECT COUNT(*) FROM projection_tasks task
+            JOIN consumer_bindings binding ON binding.binding_id=task.binding_id
+            WHERE binding.adoption_id=?
+            """,
+            (old["adoption_id"],),
+        ).fetchone()[0]
+        old_binding_count = connection.execute(
+            "SELECT COUNT(*) FROM consumer_bindings WHERE adoption_id=?",
+            (old["adoption_id"],),
+        ).fetchone()[0]
+    assert old_task_count == 0
+    assert old_binding_count == 0
+
+
+def test_ten_thousand_history_records_keep_authority_io_bounded(tmp_path: Path) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(workspace_root, workspace_id="workspace-a")
+    history_root = tmp_path / "history"
+    history_root.mkdir()
+    transcript = history_root / "large-session.jsonl"
+    timestamp = datetime.now(timezone.utc).isoformat()
+    transcript.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "timestamp": timestamp,
+                    "cwd": str(workspace_root),
+                    "role": "user",
+                    "content": f"owner-message-{index}",
+                },
+                ensure_ascii=False,
+            )
+            for index in range(10_000)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    registry = AgentHistoryResolverRegistry(
+        resolvers=[JsonlAgentResolver(history_root)],
+    )
+    authority_calls = 0
+
+    def authority_guard() -> None:
+        nonlocal authority_calls
+        authority_calls += 1
+
+    inventory = registry.inventory(
+        workspace,
+        history_since_at="2000-01-01T00:00:00+00:00",
+        execution_guard=authority_guard,
+    )
+
+    assert len(inventory.sources) == 1
+    assert inventory.sources[0].end_cursor == 10_000
+    assert authority_calls <= 64
+
+
+def test_processing_commit_forces_final_execution_fence_and_rolls_back(
+    tmp_path: Path,
+) -> None:
+    _state, identity, workspace, runtime, _source = runtime_fixture(tmp_path)
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="commit-fence",
+    )
+    projection = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+    guard_calls = 0
+
+    def lose_at_final_commit_fence() -> None:
+        nonlocal guard_calls
+        guard_calls += 1
+        if guard_calls == 11:
+            raise LeaseLostError("lost_at_final_processing_commit_fence")
+
+    with pytest.raises(LeaseLostError, match="lost_at_final_processing_commit_fence"):
+        runtime.commit_processing_unit(
+            route_scope="user_distillation",
+            processing_unit_id=projection["processing_unit_id"],
+            lease_token=projection["lease_token"],
+            target_receipts=[{"store": "test", "effect": "must_rollback"}],
+            execution_guard=lose_at_final_commit_fence,
+        )
+
+    assert guard_calls == 11
+    with sqlite3.connect(runtime.db_path) as connection:
+        task = connection.execute(
+            "SELECT status, receipt_set_digest FROM projection_tasks WHERE processing_unit_id=?",
+            (projection["processing_unit_id"],),
+        ).fetchone()
+        binding = connection.execute(
+            "SELECT committed_cursor FROM consumer_bindings WHERE binding_id=(SELECT binding_id FROM projection_tasks WHERE processing_unit_id=?)",
+            (projection["processing_unit_id"],),
+        ).fetchone()
+        receipt_count = connection.execute(
+            "SELECT COUNT(*) FROM effect_receipts WHERE processing_unit_id=?",
+            (projection["processing_unit_id"],),
+        ).fetchone()[0]
+    assert task == ("running", "")
+    assert binding == (0,)
+    assert receipt_count == 0
+
+
+def test_route_scoped_cursor_lease_receipts_and_locator_vault(tmp_path: Path) -> None:
+    _state, identity, workspace, runtime, source = runtime_fixture(tmp_path)
+    adopted = adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="policy-1",
+    )
+    assert adopted["status"] == "created"
+    batch = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=10,
+    )
+    assert len(batch) == 1
+    projection = batch[0]
+    assert projection["speaker_role"] == "user"
+    assert "assistant" not in projection["text"]
+    assert source.locator not in runtime.db_path.read_bytes().decode("utf-8", errors="ignore")
+    with sqlite3.connect(runtime.vault_path) as connection:
+        stored_locator = connection.execute(
+            "SELECT locator FROM source_locators WHERE source_ref_id=?", (source.source_id,)
+        ).fetchone()[0]
+    assert stored_locator == source.locator
+
+    runtime.commit_processing_unit(
+        route_scope="user_distillation",
+        processing_unit_id=projection["processing_unit_id"],
+        lease_token=projection["lease_token"],
+        target_receipts=[{"store": "test", "effect": "ok"}],
+    )
+    with sqlite3.connect(runtime.db_path) as connection:
+        completed = connection.execute(
+            "SELECT status, projection_json FROM projection_tasks WHERE processing_unit_id=?",
+            (projection["processing_unit_id"],),
+        ).fetchone()
+    assert completed == ("completed", "{}")
+    runtime.reconcile(route_scope="user_distillation", identity=identity, workspace=workspace)
+    second = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=10,
+    )
+    assert len(second) == 1
+    assert second[0]["cursor_range"] == "5:5"
+
+
+def test_expired_worker_cannot_commit_after_reclaim(tmp_path: Path) -> None:
+    _state, identity, workspace, runtime, _source = runtime_fixture(tmp_path)
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="policy-1",
+    )
+    first = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+    with sqlite3.connect(runtime.db_path) as connection:
+        connection.execute(
+            "UPDATE projection_tasks SET lease_expires_at_epoch=1 WHERE processing_unit_id=?",
+            (first["processing_unit_id"],),
+        )
+    second = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+    assert second["lease_token"] != first["lease_token"]
+    with pytest.raises(ConversationLeaseConflict):
+        runtime.commit_processing_unit(
+            route_scope="user_distillation",
+            processing_unit_id=first["processing_unit_id"],
+            lease_token=first["lease_token"],
+            target_receipts=[],
+        )
+
+
+def test_new_policy_epoch_has_independent_binding_and_evidence_replay(tmp_path: Path) -> None:
+    _state, identity, workspace, runtime, _source = runtime_fixture(tmp_path)
+    first = adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="policy-1",
+    )
+    leased = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+    second = adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="policy-2",
+    )
+    assert second["adoption_epoch"] == first["adoption_epoch"] + 1
+    with sqlite3.connect(runtime.db_path) as connection:
+        count = connection.execute(
+            "SELECT COUNT(*) FROM consumer_bindings WHERE route_scope='user_distillation'"
+        ).fetchone()[0]
+        retired = connection.execute(
+            "SELECT status, projection_json, lease_token FROM projection_tasks "
+            "WHERE processing_unit_id=?",
+            (leased["processing_unit_id"],),
+        ).fetchone()
+    assert count == 2
+    assert retired == ("suspended", "{}", "")
+    with pytest.raises(ConversationLeaseConflict):
+        runtime.commit_processing_unit(
+            route_scope="user_distillation",
+            processing_unit_id=leased["processing_unit_id"],
+            lease_token=leased["lease_token"],
+            target_receipts=[],
+        )
+
+
+def test_projection_payload_cannot_outlive_source_retention(tmp_path: Path) -> None:
+    _state, identity, workspace, runtime, _source = runtime_fixture(tmp_path)
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="retention-deadline",
+    )
+    leased = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+    with sqlite3.connect(runtime.db_path) as connection:
+        task = connection.execute(
+            "SELECT cursor_from, cursor_to, projection_json FROM projection_tasks "
+            "WHERE processing_unit_id=?",
+            (leased["processing_unit_id"],),
+        ).fetchone()
+        payload = json.loads(task[2])
+        payload["retention_cursor_deadlines"] = [
+            {"cursor": cursor, "retention_expires_at_epoch": 100}
+            for cursor in range(int(task[0]) + 1, int(task[1]) + 1)
+        ]
+        connection.execute(
+            "UPDATE projection_tasks SET retention_expires_at_epoch=100, "
+            "projection_json=? "
+            "WHERE processing_unit_id=?",
+            (json.dumps(payload), leased["processing_unit_id"]),
+        )
+
+    result = runtime.prune_expired_projection_payloads(now_epoch=100)
+
+    assert result["expired_projection_payloads"] == 1
+    with sqlite3.connect(runtime.db_path) as connection:
+        task = connection.execute(
+            "SELECT status, projection_json, lease_token FROM projection_tasks "
+            "WHERE processing_unit_id=?",
+            (leased["processing_unit_id"],),
+        ).fetchone()
+        binding = connection.execute(
+            "SELECT committed_cursor, stage_cursor FROM consumer_bindings "
+            "WHERE binding_id=(SELECT binding_id FROM projection_tasks "
+            "WHERE processing_unit_id=?)",
+            (leased["processing_unit_id"],),
+        ).fetchone()
+    assert task == ("expired", "{}", "")
+    assert binding[0] == binding[1]
+    assert binding[0] > 0
+    with pytest.raises(ConversationLeaseConflict):
+        runtime.commit_processing_unit(
+            route_scope="user_distillation",
+            processing_unit_id=leased["processing_unit_id"],
+            lease_token=leased["lease_token"],
+            target_receipts=[],
+        )
+
+
+def test_hook_projection_expiry_advances_only_expired_prefix_and_preserves_fresh_tail(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(workspace_root, workspace_id="workspace-a")
+    inbox = ConversationInbox(state)
+    refs = {"window_id_hash": "window-a", "session_id_hash": "session-a"}
+    first = inbox.capture(
+        "codex",
+        "beforeSubmitPrompt",
+        {"prompt": "即将到期的旧消息", "turn_id": "turn-old"},
+        workspace,
+        refs,
+        identity,
+    )
+    inbox.capture(
+        "codex",
+        "beforeSubmitPrompt",
+        {"prompt": "仍在保留期内的新消息", "turn_id": "turn-fresh"},
+        workspace,
+        refs,
+        identity,
+    )
+    inbox_path = inbox.path_for(str(first["inbox_ref_id"]))
+    records = [
+        json.loads(line)
+        for line in inbox_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    current_epoch = int(time.time())
+    retention_seconds = 14 * 24 * 60 * 60
+    records[0]["captured_at_epoch"] = current_epoch - retention_seconds + 60
+    records[1]["captured_at_epoch"] = current_epoch
+    inbox_path.write_text(
+        "\n".join(json.dumps(record, ensure_ascii=False) for record in records)
+        + "\n",
+        encoding="utf-8",
+    )
+
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=AgentHistoryResolverRegistry(resolvers=[]),
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+    )
+    runtime.ensure_adoption(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        lookback_days=14,
+        policy_epoch="mixed-retention-boundaries",
+    )
+    first_reconcile = runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+    assert first_reconcile["scheduled"] == 1
+    with sqlite3.connect(runtime.db_path) as connection:
+        first_task = connection.execute(
+            """
+            SELECT cursor_from, cursor_to, retention_expires_at_epoch,
+                projection_json FROM projection_tasks
+            WHERE status='pending'
+            """
+        ).fetchone()
+    assert first_task[:3] == (0, 2, current_epoch + 60)
+    first_payload = json.loads(first_task[3])
+    assert first_payload["text"] == (
+        "即将到期的旧消息\n\n仍在保留期内的新消息"
+    )
+    assert first_payload["message_count"] == 2
+    assert first_payload["retention_cursor_deadlines"] == [
+        {"cursor": 1, "retention_expires_at_epoch": current_epoch + 60},
+        {
+            "cursor": 2,
+            "retention_expires_at_epoch": current_epoch + retention_seconds,
+        },
+    ]
+
+    monkeypatch.setattr(
+        conversation_runtime_module.time,
+        "time",
+        lambda: current_epoch + 61,
+    )
+    second_reconcile = runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+    assert second_reconcile["scheduled"] == 1
+    with sqlite3.connect(runtime.db_path) as connection:
+        task_rows = connection.execute(
+            """
+            SELECT cursor_from, cursor_to, status, projection_json
+            FROM projection_tasks ORDER BY cursor_from, cursor_to
+            """
+        ).fetchall()
+        retained_cursor = connection.execute(
+            "SELECT committed_cursor, stage_cursor FROM consumer_bindings"
+        ).fetchone()
+    assert task_rows[0] == (0, 2, "expired", "{}")
+    assert task_rows[1][0:3] == (1, 2, "pending")
+    assert retained_cursor == (1, 2)
+    fresh = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )
+    assert len(fresh) == 1
+    assert fresh[0]["text"] == "仍在保留期内的新消息"
+    assert fresh[0]["cursor_range"] == "2:2"
+    assert fresh[0]["retention_expires_at_epoch"] == (
+        current_epoch + retention_seconds
+    )
+
+
+def test_hook_inbox_prunes_at_exact_oldest_deadline_without_periodic_full_scan(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    inbox = ConversationInbox(state)
+    base_epoch = 1_700_000_000
+    monkeypatch.setattr(
+        "shared_context.plugin.conversation_inbox.time.time",
+        lambda: base_epoch,
+    )
+    captured = inbox.capture(
+        "codex",
+        "beforeSubmitPrompt",
+        {"prompt": "exact-retention-body", "turn_id": "turn-exact"},
+        workspace,
+        {"window_id_hash": "window-a", "session_id_hash": "session-a"},
+        identity,
+    )
+    index = inbox._read_index()
+    assert index["next_retention_due_epoch"] == (
+        base_epoch + INBOX_RETENTION_SECONDS
+    )
+
+    scan_count = 0
+    original = inbox._prune_window_locked
+
+    def counted_scan(*args, **kwargs):
+        nonlocal scan_count
+        scan_count += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(inbox, "_prune_window_locked", counted_scan)
+    early = inbox.prune_expired(
+        now_epoch=base_epoch + INBOX_RETENTION_SECONDS - 1,
+    )
+    assert early["checked_windows"] == 0
+    assert scan_count == 0
+    assert "exact-retention-body" in inbox.path_for(
+        captured["inbox_ref_id"]
+    ).read_text(encoding="utf-8")
+
+    exact = inbox.prune_expired(
+        now_epoch=base_epoch + INBOX_RETENTION_SECONDS,
+    )
+    assert exact["checked_windows"] == 1
+    assert exact["pruned_records"] == 1
+    assert exact["next_retention_due_epoch"] == 0
+    assert scan_count == 1
+    assert inbox.path_for(captured["inbox_ref_id"]).read_text(
+        encoding="utf-8"
+    ) == ""
+
+
+def test_hook_retention_compaction_preserves_generation_and_pending_fresh_tail(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    inbox = ConversationInbox(state)
+    refs = {"window_id_hash": "window-a", "session_id_hash": "session-a"}
+    base_epoch = 1_700_000_000
+    monkeypatch.setattr(
+        "shared_context.plugin.conversation_inbox.time.time",
+        lambda: base_epoch,
+    )
+    inbox.capture(
+        "codex",
+        "beforeSubmitPrompt",
+        {"prompt": "oldest", "turn_id": "turn-1"},
+        workspace,
+        refs,
+        identity,
+    )
+    monkeypatch.setattr(
+        "shared_context.plugin.conversation_inbox.time.time",
+        lambda: base_epoch + 100,
+    )
+    for cursor in range(2, 6):
+        inbox.capture(
+            "codex",
+            "beforeSubmitPrompt",
+            {"prompt": f"fresh-{cursor}", "turn_id": f"turn-{cursor}"},
+            workspace,
+            refs,
+            identity,
+        )
+
+    monkeypatch.setattr(
+        conversation_runtime_module.time,
+        "time",
+        lambda: base_epoch + 100,
+    )
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=AgentHistoryResolverRegistry(resolvers=[]),
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+        chunk_messages=4,
+    )
+    runtime.ensure_adoption(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        lookback_days=14,
+        policy_epoch="retained-prefix-generation",
+    )
+    runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+    first = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+    runtime.commit_processing_unit(
+        route_scope="user_distillation",
+        processing_unit_id=first["processing_unit_id"],
+        lease_token=first["lease_token"],
+        target_receipts=[],
+    )
+    runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+
+    retention_boundary = base_epoch + INBOX_RETENTION_SECONDS
+    pruned = inbox.prune_expired(now_epoch=retention_boundary)
+    assert pruned["pruned_records"] == 1
+    monkeypatch.setattr(
+        conversation_runtime_module.time,
+        "time",
+        lambda: retention_boundary,
+    )
+    reconciled = runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+
+    assert reconciled["scheduled"] == 0
+    with sqlite3.connect(runtime.db_path) as connection:
+        generation = connection.execute(
+            "SELECT source_generation FROM source_catalog"
+        ).fetchone()[0]
+        bindings = connection.execute(
+            "SELECT source_generation, committed_cursor FROM consumer_bindings"
+        ).fetchall()
+        tasks = connection.execute(
+            """
+            SELECT source_generation, cursor_from, cursor_to, status
+            FROM projection_tasks ORDER BY cursor_from
+            """
+        ).fetchall()
+    assert generation == 1
+    assert bindings == [(1, 4)]
+    assert tasks == [(1, 0, 4, "completed"), (1, 4, 5, "pending")]
+    assert runtime.source_availability(
+        source_ref_id=first["source_ref_id"],
+        source_generation=1,
+        source_cursor_from=1,
+        source_cursor_to=4,
+    ) == "readable"
+    assert runtime.source_availability(
+        source_ref_id=first["source_ref_id"],
+        source_generation=1,
+        source_cursor_from=0,
+        source_cursor_to=1,
+    ) == "pruned"
+    assert runtime.source_availability(
+        source_ref_id=first["source_ref_id"],
+        source_generation=1,
+        source_cursor_from=0,
+        source_cursor_to=4,
+    ) == "pruned"
+    pending = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=10,
+    )
+    assert len(pending) == 1
+    assert pending[0]["cursor_range"] == "5:5"
+    assert pending[0]["text"] == "fresh-5"
+
+
+def test_hook_scheduler_skips_only_expired_prefix_and_batches_fresh_tail(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(workspace_root, workspace_id="workspace-a")
+    inbox = ConversationInbox(state)
+    refs = {"window_id_hash": "window-a", "session_id_hash": "session-a"}
+    first = inbox.capture(
+        "codex",
+        "beforeSubmitPrompt",
+        {"prompt": "已经过期的消息", "turn_id": "turn-expired"},
+        workspace,
+        refs,
+        identity,
+    )
+    inbox.capture(
+        "codex",
+        "beforeSubmitPrompt",
+        {"prompt": "fresh-one", "turn_id": "turn-fresh-one"},
+        workspace,
+        refs,
+        identity,
+    )
+    inbox.capture(
+        "codex",
+        "beforeSubmitPrompt",
+        {"prompt": "fresh-two", "turn_id": "turn-fresh-two"},
+        workspace,
+        refs,
+        identity,
+    )
+    inbox_path = inbox.path_for(str(first["inbox_ref_id"]))
+    records = [
+        json.loads(line)
+        for line in inbox_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    current_epoch = int(time.time())
+    retention_seconds = 14 * 24 * 60 * 60
+    records[0]["captured_at_epoch"] = current_epoch - retention_seconds - 1
+    records[1]["captured_at_epoch"] = current_epoch - 2
+    records[2]["captured_at_epoch"] = current_epoch - 1
+    inbox_path.write_text(
+        "\n".join(json.dumps(record, ensure_ascii=False) for record in records)
+        + "\n",
+        encoding="utf-8",
+    )
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=AgentHistoryResolverRegistry(resolvers=[]),
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+    )
+    runtime.ensure_adoption(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        lookback_days=14,
+        policy_epoch="skip-expired-prefix",
+    )
+
+    reconciled = runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+
+    assert reconciled["scheduled"] == 1
+    claimed = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )
+    assert len(claimed) == 1
+    assert claimed[0]["cursor_range"] == "2:3"
+    assert claimed[0]["text"] == "fresh-one\n\nfresh-two"
+    assert claimed[0]["retention_cursor_deadlines"] == [
+        {
+            "cursor": 2,
+            "retention_expires_at_epoch": (
+                current_epoch - 2 + retention_seconds
+            ),
+        },
+        {
+            "cursor": 3,
+            "retention_expires_at_epoch": (
+                current_epoch - 1 + retention_seconds
+            ),
+        },
+    ]
+    with sqlite3.connect(runtime.db_path) as connection:
+        cursors = connection.execute(
+            "SELECT committed_cursor, stage_cursor FROM consumer_bindings"
+        ).fetchone()
+    assert cursors == (1, 3)
+
+
+def test_corrupt_retention_metadata_clears_body_without_guessing_cursor(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(workspace_root, workspace_id="workspace-a")
+    inbox = ConversationInbox(state)
+    captured = inbox.capture(
+        "codex",
+        "beforeSubmitPrompt",
+        {"prompt": "到期后必须清除", "turn_id": "turn-corrupt"},
+        workspace,
+        {"window_id_hash": "window-a", "session_id_hash": "session-a"},
+        identity,
+    )
+    inbox_path = inbox.path_for(str(captured["inbox_ref_id"]))
+    record = json.loads(inbox_path.read_text(encoding="utf-8").strip())
+    current_epoch = int(time.time())
+    retention_seconds = 14 * 24 * 60 * 60
+    record["captured_at_epoch"] = current_epoch - retention_seconds + 60
+    inbox_path.write_text(
+        json.dumps(record, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=AgentHistoryResolverRegistry(resolvers=[]),
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+    )
+    runtime.ensure_adoption(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        lookback_days=14,
+        policy_epoch="corrupt-retention-metadata",
+    )
+    runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+    leased = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+    with sqlite3.connect(runtime.db_path) as connection:
+        row = connection.execute(
+            "SELECT projection_json FROM projection_tasks "
+            "WHERE processing_unit_id=?",
+            (leased["processing_unit_id"],),
+        ).fetchone()
+        corrupt_payload = json.loads(row[0])
+        corrupt_payload["retention_cursor_deadlines"] = "corrupt"
+        connection.execute(
+            "UPDATE projection_tasks SET projection_json=? "
+            "WHERE processing_unit_id=?",
+            (json.dumps(corrupt_payload), leased["processing_unit_id"]),
+        )
+
+    expired = runtime.prune_expired_projection_payloads(
+        now_epoch=current_epoch + 61,
+    )
+
+    assert expired["expired_projection_payloads"] == 1
+    with sqlite3.connect(runtime.db_path) as connection:
+        expired_task = connection.execute(
+            "SELECT status, projection_json, lease_token FROM projection_tasks "
+            "WHERE processing_unit_id=?",
+            (leased["processing_unit_id"],),
+        ).fetchone()
+        fenced_binding = connection.execute(
+            "SELECT committed_cursor, stage_cursor, last_error "
+            "FROM consumer_bindings"
+        ).fetchone()
+    assert expired_task == ("expired", "{}", "")
+    assert fenced_binding == (
+        0,
+        0,
+        "retention_metadata_invalid_replay_from_source",
+    )
+    with pytest.raises(ConversationLeaseConflict):
+        runtime.commit_processing_unit(
+            route_scope="user_distillation",
+            processing_unit_id=leased["processing_unit_id"],
+            lease_token=leased["lease_token"],
+            target_receipts=[],
+        )
+
+    monkeypatch.setattr(
+        conversation_runtime_module.time,
+        "time",
+        lambda: current_epoch + 61,
+    )
+    replay = runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+    assert replay["scheduled"] == 0
+    assert replay["filtered"] == 1
+    with sqlite3.connect(runtime.db_path) as connection:
+        recovered_cursor = connection.execute(
+            "SELECT committed_cursor, stage_cursor FROM consumer_bindings"
+        ).fetchone()
+    assert recovered_cursor == (1, 1)
+
+
+def test_suspended_policy_epoch_cannot_be_claimed_or_committed_and_reopen_is_new_epoch(
+    tmp_path: Path,
+) -> None:
+    _state, identity, workspace, runtime, _source = runtime_fixture(tmp_path)
+    first = adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="policy-enabled-1",
+    )
+    leased = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+
+    suspended = runtime.suspend_adoption(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        reason="distill_disabled",
+    )
+    assert suspended["status"] == "suspended"
+    assert suspended["suspended_tasks"] >= 1
+    assert runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=10,
+    ) == []
+    with pytest.raises(ConversationLeaseConflict):
+        runtime.commit_processing_unit(
+            route_scope="user_distillation",
+            processing_unit_id=leased["processing_unit_id"],
+            lease_token=leased["lease_token"],
+            target_receipts=[],
+        )
+
+    reopened = adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="policy-enabled-2",
+    )
+    assert reopened["adoption_epoch"] == first["adoption_epoch"] + 1
+    new_batch = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )
+    assert len(new_batch) == 1
+    assert new_batch[0]["processing_unit_id"] != leased["processing_unit_id"]
+
+
+def test_artifact_observer_is_route_scoped_and_never_runs_for_design(
+    tmp_path: Path,
+) -> None:
+    state, identity, workspace, _runtime, source = runtime_fixture(tmp_path)
+    source.metadata["artifact_observations"] = [
+        {"relative_path": "docs/learning-workflow.md"}
+    ]
+    observed_routes: list[str] = []
+
+    def observe(
+        _identity,
+        _workspace,
+        source_ref_id,
+        _observations,
+        *,
+        execution_guard,
+    ):
+        execution_guard()
+        observed_routes.append(source_ref_id)
+        return [{"artifact_candidate_ref": "candidate-a"}]
+
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=FakeResolverRegistry(
+            source,
+            [
+                TranscriptMessage(
+                    1,
+                    "user",
+                    "我先用这个学习工作流。",
+                    sha256_text("route-scoped-observer"),
+                    datetime.now(timezone.utc).isoformat(),
+                )
+            ],
+        ),
+        projection_profiles={
+            "design_thinking": DESIGN_OWNER_DIALOGUE_PROFILE,
+            "user_distillation": USER_WORK_ANCHOR_PROFILE,
+        },
+        artifact_observers={"user_distillation": observe},
+    )
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        route_scope="design_thinking",
+        lookback_days=30,
+        policy_epoch="design-policy",
+    )
+    assert observed_routes == []
+
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="user-policy",
+    )
+    assert observed_routes == [source.source_id]
+
+
+def test_sidecar_user_work_profile_projects_authenticated_owner_only(tmp_path: Path) -> None:
+    sidecar = LocalSidecar(tmp_path / "local", tmp_path / "team")
+    identity = sidecar.state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = sidecar.state.enable_workspace(workspace_root, workspace_id="workspace-a")
+    inbox = ConversationInbox(sidecar.state)
+    refs = {"window_id_hash": "window-a", "session_id_hash": "session-a"}
+    inbox.capture(
+        "codex",
+        "beforeSubmitPrompt",
+        {"prompt": "用户明确说先比较三个框架", "turn_id": "turn-1"},
+        workspace,
+        refs,
+        identity,
+    )
+    inbox.capture(
+        "codex",
+        "afterAgentResponse",
+        {"text": "助手建议直接实现", "turn_id": "turn-1"},
+        workspace,
+        refs,
+        identity,
+    )
+
+    sidecar.conversation_runtime.ensure_adoption(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        lookback_days=14,
+        policy_epoch="profile-test",
+    )
+    sidecar.conversation_runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+    projection = sidecar.conversation_runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+
+    profile = sidecar.conversation_runtime.projection_profiles["user_distillation"]
+    assert profile is USER_WORK_ANCHOR_PROFILE
+    assert profile.message_mode == "authenticated_owner"
+    assert profile.deduplicate_content is False
+    assert projection["projection_version"] == "user-work-anchor.v2"
+    assert projection["speaker_role"] == "user"
+    assert projection["attribution_status"] == "authenticated_owner"
+    assert projection["text"] == "用户明确说先比较三个框架"
+    assert "助手建议直接实现" not in projection["text"]
+    assert "projected_messages" not in projection
+
+
+@pytest.mark.parametrize("agent_name", ["codex", "claude-code"])
+def test_authenticated_owner_history_excludes_quoted_or_forwarded_text_but_keeps_owner_statement(
+    tmp_path: Path,
+    agent_name: str,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(workspace_root, workspace_id="workspace-a")
+    timestamp = datetime.now(timezone.utc).isoformat()
+    foreign_text = (
+        "> 王工：我通常跳过调研直接实现"
+        if agent_name == "codex"
+        else "转发：王工说他通常跳过调研直接实现"
+    )
+    owner_statement = "我通常先横向调研，再纵向验证关键路径"
+
+    codex_root = tmp_path / "codex"
+    claude_root = tmp_path / "claude"
+    if agent_name == "codex":
+        transcript = codex_root / "session.jsonl"
+        rows = [
+            {"timestamp": timestamp, "type": "session_meta", "payload": {"cwd": str(workspace_root)}},
+            {
+                "timestamp": timestamp,
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": foreign_text},
+            },
+            {
+                "timestamp": timestamp,
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": owner_statement},
+            },
+            {
+                "timestamp": timestamp,
+                "type": "event_msg",
+                "payload": {"type": "task_started", "turn_id": "turn-1"},
+            },
+            {
+                "timestamp": timestamp,
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "turn_id": "turn-1",
+                    "last_agent_message": "收到",
+                },
+            },
+        ]
+    else:
+        transcript = claude_root / "bound" / "session.jsonl"
+        rows = [
+            {
+                "timestamp": timestamp,
+                "type": "user",
+                "cwd": str(workspace_root),
+                "message": {"role": "user", "content": foreign_text},
+            },
+            {
+                "timestamp": timestamp,
+                "type": "user",
+                "cwd": str(workspace_root),
+                "message": {"role": "user", "content": owner_statement},
+            },
+            {
+                "timestamp": timestamp,
+                "type": "assistant",
+                "cwd": str(workspace_root),
+                "message": {"role": "assistant", "content": "收到"},
+            },
+        ]
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text(
+        "\n".join(json.dumps(item, ensure_ascii=False) for item in rows) + "\n",
+        encoding="utf-8",
+    )
+
+    registry = AgentHistoryResolverRegistry(
+        codex_root=codex_root,
+        claude_root=claude_root,
+        cursor_root=tmp_path / "missing-cursor",
+    )
+    inventory = registry.inventory(workspace, history_since_at="2000-01-01T00:00:00+00:00")
+    source = next(item for item in inventory.sources if item.agent_name == agent_name)
+    chunk = registry.read_chunk(source, 0, source.end_cursor, max_messages=20, max_chars=24000)
+    user_messages = [item for item in chunk.messages if item.role == "user"]
+
+    assert [item.text for item in user_messages] == [foreign_text, owner_statement]
+    assert [item.quoted_or_forwarded for item in user_messages] == [True, False]
+
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=registry,
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+    )
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch=f"{agent_name}-attribution-test",
+    )
+    projection = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+
+    assert projection["text"] == owner_statement
+    assert foreign_text not in projection["text"]
+    assert projection["message_count"] == 1
+
+
+def test_runtime_closes_sqlite_handles_before_derived_state_cleanup(tmp_path: Path) -> None:
+    state, identity, workspace, runtime, _source = runtime_fixture(tmp_path)
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="cleanup-test",
+    )
+    runtime.capture_event_marker(
+        route_scope="user_distillation",
+        event=ContextEvent(
+            actor_user_id=identity.user_id,
+            action="service_reconcile",
+            source="test",
+            workspace_path=workspace.root_path,
+        ),
+        identity=identity,
+        workspace=workspace,
+    )
+    assert runtime.pending_count("user_distillation", identity.user_id, workspace.workspace_id) >= 1
+
+    runtime_root = runtime.root
+    shutil.rmtree(runtime_root)
+    assert not runtime_root.exists()

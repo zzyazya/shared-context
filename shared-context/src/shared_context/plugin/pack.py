@@ -23,7 +23,6 @@ def build_context_pack(
         "loaded_resources": [
             {
                 "resource_id": resource.resource_id,
-                "id": resource.resource_id,
                 "title": resource.title,
                 "loaded_mode": result.loaded_mode,
                 "content_hash": result.content_hash or resource.source.last_known_hash,
@@ -44,10 +43,10 @@ def build_context_pack(
             "个人能力资源只能作为建议或方法，不要直接提升为项目强制规范。",
         ],
         "must_not_claim": [
-            f"不要声称已读取 {item.get('resource_id') or item.get('id')} 的原文。"
+            f"不要声称已读取 {item.get('resource_id')} 的原文。"
             for item in budgeted_skipped
         ] + [
-            f"不要声称 shared-context 已读取 {item.get('resource_id') or item.get('id')} 的原文；请先用本地文件工具读取 {item.get('local_relative_path') or item.get('path_display')}。"
+            f"不要声称 shared-context 已读取 {item.get('resource_id')} 的原文；请先用本地文件工具读取 {item.get('local_relative_path') or item.get('path_display')}。"
             for item in local_file_references
         ],
         "resource_boundaries": [
@@ -118,14 +117,14 @@ def render_pack(
         lines.append("以下资源位于当前工作区，shared-context 只提供路径引用；请使用 Agent 原生文件工具读取、搜索和编辑。")
         for item in local_file_references:
             lines.append(
-                f"- {item.get('title')}（{item.get('resource_id') or item.get('id')}）：{item.get('local_relative_path') or item.get('path_display')}"
+                f"- {item.get('title')}（{item.get('resource_id')}）：{item.get('local_relative_path') or item.get('path_display')}"
             )
     lines.extend(["", "## 未加载资源"])
     if not skipped:
         lines.append("无。")
     else:
         for item in skipped:
-            lines.append(f"- {item.get('resource_id') or item.get('id')}：{item.get('reason')}")
+            lines.append(f"- {item.get('resource_id')}：{item.get('reason')}")
     if trimmed:
         lines.extend(["", "## 裁剪说明"])
         for item in trimmed:

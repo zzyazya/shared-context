@@ -12,7 +12,7 @@ def make_resource(resource_id: str, resource_type: str, title: str, summary: str
         owner_user_id="gz1270",
         space="personal",
         visibility="team",
-        source=ResourceSource(source_type="owner_local_file", path_display=title, last_known_hash=f"sha256:{resource_id}"),
+        source=ResourceSource(source_type="synthetic_catalog_resource", path_display=title, last_known_hash=f"sha256:{resource_id}"),
         content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
         access=AccessPolicy(discover=["team:default-team"], read=["team:default-team"], publish_state="shared"),
         content_index=ContentIndex(summary=summary, tags=tags, intents=intents),

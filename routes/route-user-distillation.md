@@ -2,19 +2,19 @@
 
 > route_scope：`user_distillation`
 >
-> 当前状态：重新设计稿；工作知识准入、公共聊天治理复用、LLM 成本边界和跨 Agent / 跨设备 canonical 卡片收敛方案已补齐，待产品 / 技术对齐后进入实现
+> 当前状态：工作知识准入、公共聊天治理、中央 canonical 收敛、Owner 控制链、Artifact 组件解析和 Handbook 查询链均使用本文契约
 >
 > 必读原则：`路由设计原则与落地清单.md`
 >
 > 事件事实源：`../确定性上下文加载MVP技术方案拆分/07-通用触发时机与路由调度.md`
 >
-> 目标实现位置：`shared_context/plugin/routes/user_distillation/`
+> 实现位置：Route 为 `shared_context/plugin/user_distillation/`；中央卡片治理与 Handbook 为 `shared_context/central/user_knowledge.py`、`shared_context/central/user_handbook.py`；使用端入口为 `shared_context/plugin/sidecar.py` 与 `shared_context/mcp/server.py`
 
-本文件只定义用户蒸馏 Route 收到已登记事件后的行为，不重新定义事件 payload、节流、生产器状态或跨 Route 订阅。本文中的订阅表是待评审提案；确认后再同步到 07 的权威订阅矩阵。
+本文件只定义用户蒸馏 Route 收到已登记事件后的行为，不重新定义事件 payload、节流、生产器状态或跨 Route 订阅。本文中的订阅说明与代码保持一致，事件契约和订阅矩阵仍以 07 为唯一权威来源。
 
-本稿扩展了当前总原则中“稳定 AI 协作方法”的旧定位：AI 协作方法仍是证据来源和方法类型之一，但不再是治理对象的全部。评审通过后，需要同步更新总原则中的 `user_distillation` 定位。
+AI 协作方法只是证据来源和方法类型之一；本 Route 治理的是更完整的 owner-specific 工作知识。
 
-设计演进 Route 已经实现跨 Agent 历史读取、当前窗口 Conversation Inbox、14 天保留、adoption / backfill / catch-up、游标、队列、重试和长时静默生产器。本 Route 不重复实现这套输入治理基础设施；进入开发前先将其中 Route 无关的部分抽到公共 `conversation_governance` 层，再由设计演进和用户蒸馏共同使用。
+跨 Agent 历史读取、当前窗口 Conversation Inbox、adoption / backfill / catch-up、Route 隔离游标、lease / retry 和长时静默生产器由公共 `ConversationGovernanceRuntime` 提供；其控制库 schema 固定为 `conversation_governance.v4`。Design 与本 Route 共享运行时，但分别使用明确的 projection profile：Design 保留可信对话角色并跨 Agent 去重；User 只投影 authenticated owner 消息且保留重复出现的稳定性证据。
 
 ---
 
@@ -168,12 +168,49 @@ User Collaboration Protocol -> 和他讨论、反馈、澄清时怎样减少误�
 聊天属于当前 workspace，只能证明材料从哪里被观察到，不能证明其中所有内容都与当前项目或当前组织相关。候选必须分开记录：
 
 ~~~text
-source_workspace_ids          # 材料在哪里被观察到
-governed_work_scope_type      # organization | team | role_domain | project_family | owner_private_professional
-governed_work_scope_ref       # 不透明授权 scope ref
-work_domain                   # product | technology | art | production_collaboration
-transfer_basis                # current_work_application | repeated_cross_task | explicit_owner_transfer
+source_workspace_ids                    # 材料在哪里被观察到
+work_domain                             # product | technology | art | production_collaboration
+scope_applications[]:
+  scope_ref
+  scope_role: primary | applicable
+  transfer_basis: current_work_application | repeated_cross_task | explicit_owner_transfer
+  basis_evidence_refs / safety_generalization_hash
+  expected_acl_version / observed_scope_lifecycle_epoch
 ~~~
+
+`basis_evidence_refs` 只存在于本机。Proposal / canonical revision 使用 `scope_application_attestations[]`：保留 scope ref / role / transfer basis / safety-generalization hash、`expected_acl_version` 与 `observed_scope_lifecycle_epoch`，并把依据替换成 device-scoped coverage digest、count 和 mode；不得上传本机 claim id、workspace id 或 source ref。中央提交前必须逐 scope 调用 Directory 做 ACL version + lifecycle CAS；任一 scope stale / revoked 时整份 Proposal fail-closed 进入 review，不得只丢掉该 scope 后继续扩大卡片语义。
+
+每个 scope ref 由工程 `Governed Scope Directory` 发放，至少包含 `scope_type / opaque_scope_id / parent refs / ACL version / binding source / lifecycle`：
+
+| scope type | 合法事实源 |
+|---|---|
+| `owner_private_professional` | verified owner identity 派生的稳定私有 scope。 |
+| `project` | 中央 ProjectRecord、maintainer / member ACL 与当前 lifecycle。 |
+| `team` | Identity / 中央 team directory 中的有效 membership。 |
+| `organization` | 中央 organization directory 和 membership；未配置时不可由 LLM 发明。 |
+| `role_domain` | organization / team 明确登记的专业角色域和 ACL；普通 domain tag 不能冒充。 |
+| `project_family` | 中央显式维护的项目组 / 产品族关系；repo 相似、同目录或主题相似均不算。 |
+
+Directory 是公共、确定性的 ACL read model，不是让 Route 自己拼字符串。最终 contract 必须同时提供：
+
+~~~text
+resolve_owner_private_scope(AuthenticatedPrincipal)
+resolve_workspace_project_scope(AuthenticatedPrincipal, workspace_id)
+get_governed_scope(scope_ref)
+list_authorized_governed_scopes(AuthenticatedPrincipal, operation, cursor)
+authorize_governed_scope(AuthenticatedPrincipal, scope_ref, operation, expected_acl_version)
+resolve_scope_change_feed(cursor)
+
+GovernedScopeRecord
+  opaque_scope_id / scope_type / parent_refs
+  identity_fact_refs / binding_source
+  acl_ref / acl_version / lifecycle_epoch / lifecycle_status
+  updated_at
+~~~
+
+事实来自现有 Identity、Team、Organization、Project 与显式 project-family / role-domain 记录；Directory 只做版本化解析和授权，不复制成员身份真相。Directory 可由这些当前事实重建且不清理 Identity / LocalPolicies。Directory 不可用、scope 已撤销、membership 过期或 ACL version 不匹配时必须 fail-closed：自动任务保持 deferred、不推进 cursor，Proposal / share / search 拒绝，后续 reconcile 通过 change feed 重试。
+
+Directory 尚未支持或 caller 无权的 scope 只能进入 `unbound_work_candidate`，不能先用字符串占位再上传。卡片 canonical identity 不由 scope 字符串生成；scope 扩大时保持 card identity，但必须有 owner 显式 transfer / 新应用证据、重新安全泛化并更新 ACL。若不同 scope 下含义、步骤或边界实质不同，应建立 `new_sense / method_variant`，不能把互相冲突的内容塞进一张卡。
 
 无关项目内容的处理规则：
 
@@ -210,7 +247,6 @@ Handbook(owner_user_id)
   -> judgment lenses
   -> method playbooks
   -> collaboration protocols
-  -> derived expertise lens
 ~~~
 
 设计规则：
@@ -223,6 +259,32 @@ Handbook(owner_user_id)
 Handbook index 可由正式卡片重建，不是唯一事实源。
 ~~~
 
+#### 4.1.1 Handbook 使用端最终接口
+
+Handbook 查询已经固定为三种能力，不复用通用 Resource Search 猜测卡片 head，也不允许使用端提交可信身份：
+
+| 能力 | 中央 HTTP | Sidecar / MCP | 关键约束 |
+|---|---|---|---|
+| 查询卡片 | `POST /user-handbook/search` | `search_user_handbook` / `search_user_handbook_tool` | 接收可选目标 owner 和查询意图；指定 owner 时查一个人的 Handbook，省略 owner 时只在 caller 已授权的共享卡片中回答“团队里谁有这类方法”；在排序与 reranker 前完成 principal、ACL、lifecycle、confirmation、maintenance 和 grant 过滤。 |
+| 读取卡片 | `POST /user-handbook/read-exact` | `read_user_handbook_card` / `read_user_handbook_card_tool` | 必须回传搜索结果中的 `canonical_resource_id + resolved_revision + content_hash`；队友还必须回传同一结果的 `scope_ref + grant_id`。 |
+| 解析方法步骤 | `POST /user-handbook/resolve-step-components` | `resolve_user_handbook_step_components` / `resolve_user_handbook_step_components_tool` | 必须固定 Playbook exact revision / hash、一个 `step_key` 和显式 `operation=availability | summary | search | line_range | full_text`；`availability` 只探测该组件被独立授予的操作，不读取正文，其余操作严格按各自 grant 和参数执行，不允许从较小权限升级到 `full_text`。只解析该步骤，并明确返回 available / permission_required / owner_offline / missing / stale。 |
+
+身份边界：
+
+~~~text
+MCP / Sidecar 只发送查询意图，不发送 requester、actor 或 owner 身份事实。
+HTTP transport 用 endpoint credential 注入 AuthenticatedPrincipal。
+endpoint credential 的首次建立必须使用中央管理员在中央服本机签发的短期一次性 enrollment credential；它精确绑定 user / team / endpoint，并与 deployment bearer 同时校验、原子消费。中央没有 bearer 可调用的签发 HTTP API；后续 refresh 和所有业务请求只接受已登记 endpoint secret。
+即使 body 伪造 _authenticated_principal、requester 或 requester_user_id，也不会改变 caller。
+owner 可以读取自己的 inferred exact revision，但结果必须标记 inferred。
+非 owner 只能发现 owner-confirmed + active grant 指向的 exact revision。
+needs_refresh 不进入默认搜索，只允许显式 scope + grant + exact revision，并返回 stale warning。
+withdrawn / inactive / deleted 一律不可读。
+没有 owner-specific 证据时返回 unknown 和 1–3 个澄清问题，不调用 LLM 猜答案。
+~~~
+
+使用端只依赖上述 Handbook API。派生索引删除后，从正式 immutable revisions、heads、grant 和 change feed 重建。
+
 ### 4.2 User Knowledge Card 基础契约
 
 四类正式卡片共享以下基础字段：
@@ -234,30 +296,24 @@ resource_type:
   user_method_playbook
   user_collaboration_protocol
 
-provisional_card_id: 本机首次形成正式卡时由工程生成并持久化
-provisional_resource_id: stable_id(owner_user_id + resource_type + provisional_card_id)
-card_id: 中央确认后的 canonical card id；local_only / pending_canonical 时可空
-resource_id: 中央确认后的 canonical resource id；本机确认前使用 provisional_resource_id
-canonical_status: local_only | pending_canonical | canonical | redirected | identity_conflict
-canonical_resource_id: 可空；中央 ack 后填写
-revision: 单调递增
-parent_revision
-base_content_hash
+local_resource_id: 本机随机生成的 128-bit opaque id，创建后永久不变；唯一的本机卡片 identity
+local_revision: 本机单调递增
+parent_local_revision / parent_local_content_hash
+canonical_resource_id: 可空；中央 receipt 接受后填写，不替换 local_resource_id
+canonical_binding_status: local_only | pending | bound | conflict | rejected
+based_on_canonical_resource_id / based_on_canonical_revision / based_on_canonical_content_hash: 可空
+accepted_canonical_revision / accepted_canonical_content_hash: 可空；只由终态 receipt 写入
+binding_proposal_id / binding_proposal_payload_hash / binding_receipt_cursor / binding_terminal_outcome
 owner_user_id
 title
 summary
 work_domain: product | technology | art | production_collaboration
-governed_work_scope_type: organization | team | role_domain | project_family | owner_private_professional
-governed_work_scope_ref
+scope_applications[]
 source_workspace_ids
 domain_tags
 problem_types
 question_types
 future_use_questions
-transfer_basis:
-  current_work_application
-  repeated_cross_task
-  explicit_owner_transfer
 content_body
 evidence_refs
 relation_refs
@@ -265,20 +321,20 @@ claim_basis:
   explicit_owner_statement
   owner_authored
   observed_pattern
-review_state:
+confirmation_state:
   inferred
   owner_confirmed
+maintenance_state:
+  clean
   conflict
   needs_refresh
 lifecycle_status:
   active
   superseded
   revoked
-visibility:
-  local_private
-  owner_private
-  project_shared
-  team_shared
+  deleted_tombstone
+publication_grants[]:
+  grant_id / scope_ref / exact_revision / content_hash / acl_version / active | needs_refresh | withdrawn
 extraction_confidence
 last_confirmed_at
 content_hash
@@ -289,22 +345,53 @@ updated_at
 
 | 字段 | 含义 |
 |---|---|
-| `provisional_*` | 本机 durable identity；允许离线形成正式本机卡，但不能因此声称已经获得跨设备 canonical 身份。 |
-| `card_id / resource_id` | 中央 canonical 身份。中央确认没有已有卡时可提升本机 provisional ID；命中已有卡时返回已有 canonical ID，并保留 provisional → canonical redirect。 |
-| `canonical_status` | 区分本机可用与全局已收敛。`redirected` 不是复制一份卡，而是本机 identity 已映射到另一个 canonical resource。 |
+| `local_*` | 本机 durable identity 与 revision 时间线；允许离线形成正式本机卡，任何中央 receipt 都不重命名本机主键或历史目录。 |
+| `canonical_*` | 中央 canonical identity、binding 和 accepted base；只由终态 Proposal receipt / sync 写入，queued 不能伪装成已持久化。 |
+| `canonical_binding_status` | `bound` 同时覆盖中央新建与绑定已有 canonical resource；`conflict` 表示中央要求 owner review，`rejected` 表示本次 Proposal 已终止但未接受。 |
+| `based_on_* / accepted_*` | 前者是本机生成 Proposal 时看到的中央 base，后者是中央最终接受结果；local revision 号永远不能写入这组字段。 |
 | `content_body` | 可读的完整正式卡片正文；按 card type 使用不同模板。 |
 | `work_domain` | 卡片服务的专业工作域，不允许使用 `life / personality / general_profile` 等开放值。 |
-| `governed_work_scope_*` | 这张卡真正适用于哪个授权工作范围；不能由 source workspace 自动预填。 |
+| `scope_applications` | 这张卡真正适用于哪些授权工作范围；每个 scope 独立保存 role、transfer basis、依据与安全泛化 hash，不能由 source workspace 自动预填。 |
 | `source_workspace_ids` | 只表示 evidence 从哪里被观察到，不代表卡片属于这些项目；默认只留本机 provenance / digest，不随共享卡暴露原始 workspace 标识。 |
 | `future_use_questions` | 至少一个未来真实问题；无法提出问题的内容不形成正式卡。 |
-| `transfer_basis` | 无关项目或跨项目经验为何可以迁移到当前工作知识；没有迁移依据时不得正式化。 |
 | `claim_basis` | 这张卡来自明确陈述、owner 自己写的材料，还是多次观察形成的模式。 |
-| `review_state` | 表示系统解释是否被 owner 确认，不表示对 owner 本人的可信度评价。 |
+| `confirmation_state` | 只表示该 exact revision 是否被 owner 明确确认，不表示对 owner 本人的可信度评价。 |
+| `maintenance_state` | 表示证据是否出现冲突或需要刷新；与历史确认事实正交。 |
 | `extraction_confidence` | 只表示语义抽取、目标匹配和连续性判断置信度，不能作为人员评分。 |
-| `evidence_refs` | 本机 opaque ref、hash、cursor range 和短摘要；不含完整聊天。 |
-| `visibility` | 每张卡独立控制，不允许用“分享 Handbook”一次暴露全部卡片。 |
+| `evidence_refs` | 只保存本机 opaque claim id、mode 和 count；安全 claim summary 位于可删除的 Evidence Ledger，不嵌入不可变卡片正文。 |
+| `publication_grants` | 每个 scope 对一个 exact revision 独立授权；每张卡独立控制，不允许用“分享 Handbook”一次暴露全部卡片。 |
 
-正式卡片属于 LLM 生成且没有独立完整事实源的 Route 资产。它的完整正文和每个 revision 必须进入 durable resource content，不得只放在 cache、搜索摘要或 route hint 中。本机 formal card 与中央 canonical card 是两个状态维度：前者表示证据和内容门槛已经通过，后者表示跨 Agent / 跨设备身份与 revision 已由中央收敛。
+以上字段是 API aggregate view，不是一个可原地改写的 JSON。存储必须拆开：
+
+~~~text
+UserKnowledgeContentRevision（不可变）
+  resource_type / title / summary / work domain / scope applications（本机 refs）
+  problem / question / future-use
+  content_body / opaque evidence refs / relation refs / claim basis / content hash
+
+UserKnowledgeRevisionControl（CAS + append-only audit）
+  resource id + exact revision/hash
+  confirmation_state / maintenance_state / last_confirmed_at / control_revision
+
+UserKnowledgeResourceControl（CAS + append-only audit）
+  local/canonical binding / lifecycle status + epoch
+  named heads / publication grants / head generation
+~~~
+
+confirm、needs_refresh、share、unshare、revoke 不修改不可变正文；它们只更新 control record 并追加审计。正式卡片属于 LLM 生成且没有独立完整事实源的 Route 资产。本机每个 formal local revision 与中央每个正式 canonical revision 都必须保存不可变完整正文，不得只放在 cache、搜索摘要或 route hint 中。本机 formal card 与中央 canonical card 是两个状态维度：前者表示证据和内容门槛已经通过，后者表示跨 Agent / 跨设备身份与 revision 已由中央收敛。
+
+中央 canonical revision 使用独立 contract：
+
+~~~text
+canonical_resource_id
+canonical_revision / parent_canonical_revision / base_canonical_content_hash
+完整 content_body / content_hash
+accepted_proposal_ids / governance_run_id
+evidence attestation（coverage digest / count / mode）/ safe relation refs / canonical scope application attestations
+updated_at
+~~~
+
+相应 `UserKnowledgeRevisionControl / UserKnowledgeResourceControl` 使用上一段同一契约；不能把 grant 或 lifecycle 回写进历史 revision blob。
 
 ### 4.3 User Lexicon Entry
 
@@ -334,7 +421,7 @@ context_variants
 不能用通用词典定义覆盖 owner 的个人含义。
 同一个 surface form 在不同 domain 中可以有多个 sense。
 不同 owner 使用同一个词时，资源绝不自动合并。
-团队已确认的通用术语不应冒充个人术语；个人义项被团队采纳时，通过显式 promotion 形成新的团队资产。
+团队已确认的通用术语不应冒充个人术语；个人义项若被团队采纳，由另一条显式团队术语治理流程形成新资产，本 Route 只保留原个人义项与外部关系。
 只看到频繁用词不能证明含义；必须有解释、用法对比或足够一致的语境证据。
 感性和审美词优先要求正例 + 反例 / near miss，仅有抽象形容词时保持 inferred。
 ~~~
@@ -418,7 +505,7 @@ Method Playbook 必须同时回答：
 
 `outcome_evidence` 只用于说明方法曾在何种任务中得到支持，不用于计算个人效率、质量分、缺陷率排名或“强弱”评价。
 
-当 Playbook 已具备稳定触发条件、步骤、分支、质量门和例子时，可以生成 `skill_candidate` / `capability_candidate` 提升建议；是否转成正式 skill 或团队 capability 必须由 owner 和现有治理流程明确确认。
+Playbook 是否进一步转成 skill / capability 属于另一条资产提升产品链。本 Route 不生成 promotion candidate，也不预留半实现 Effect；未来若建设，必须由 owner 和对应资产治理流程显式触发。
 
 #### 4.5.1 方法本体、方法组件和证据必须分层
 
@@ -435,7 +522,7 @@ Method Playbook 必须同时回答：
 
 | 对象 | 含义 | 本机持久化 | 中央服持久化 |
 |---|---|---|---|
-| `User Method Playbook` | 步骤、顺序、判断点、质量门、理由和适用边界。 | 完整 latest + 每个正式 revision。 | 它是本 Route 生成的新资产；权限允许时保存完整正式正文。 |
+| `User Method Playbook` | 步骤、顺序、判断点、质量门、理由和适用边界。 | local head + 每个正式完整 revision。 | 它是本 Route 生成的新资产；权限允许时保存每个正式完整 canonical revision。 |
 | Method Component | Playbook 实际调用的 md、Agent、workflow、skill、template、checklist 或 tool。 | 原文件留在原事实源；本机只建立稳定 artifact identity、内容 hash 和 compact 索引。 | 默认只保存 Manifest，不因被 Playbook 引用而上传组件正文。 |
 | `Method Component Ref` | “哪一步为什么使用哪个组件、输入输出是什么、能否替换”的关系和接口契约。 | 写入 Playbook revision 和本机方法依赖图。 | 随 Playbook 保存关系与安全 metadata；不包含组件正文。 |
 | Evidence | 证明 owner 确实这样做过的聊天、任务和 artifact 证据。 | opaque ref、摘要、hash 和 coverage。 | 只保存 count / mode / coverage digest，不上传原始 evidence。 |
@@ -459,14 +546,18 @@ Playbook 正文必须保存足够的组件接口信息，即使 learner 暂时�
 
 #### 4.5.2 Method Component Ref 契约
 
-每个组件槽位建议使用以下闭合契约：
+每个组件槽位使用以下闭合契约：
 
 ~~~text
-component_ref_id: stable_id(playbook_resource_id + component_slot_key)
-playbook_resource_id / playbook_revision
+component_ref_id: 工程生成的 opaque slot ref；创建后永久不变
+playbook_resource_ref / playbook_revision_ref   # 显式携带 local_resource 或 canonical_resource kind
 step_key / component_slot_key
-artifact_id: 可空；unresolved slot 尚未绑定
-component_resource_id: 可空；中央已有 Manifest 时填写
+local_artifact_id: 可空；unresolved slot 尚未绑定
+canonical_artifact_resource_id: 可空；Artifact Registry 收到终态 binding receipt 后解析
+local_artifact_view_id / local_artifact_view_revision: 可空；绑定后必须指向 user_distillation + owner-private scope 的 exact aview
+canonical_artifact_view_id / canonical_view_revision: 可空；中央绑定后必须指向同一 User owner-private view 的 exact cview
+route_scope: 绑定后固定为 user_distillation
+governed_scope_ref: 绑定后固定为该 User view 自身的 owner-private scope
 component_role:
   exploration_agent
   research_source
@@ -492,73 +583,100 @@ input_contract
 output_contract
 quality_contract
 substitution_contract
-expected_revision / expected_content_hash
-content_strategy: central_full | owner_read_through | local_only
-availability_state: available | permission_required | owner_offline | missing | stale
+expected_local_artifact_record_revision
+expected_canonical_artifact_record_revision / expected_full_content_digest
+content_strategy: owner_read_through | local_only
+availability_state: available | permission_required | owner_offline | missing | stale   # 读取时派生，不进入不可变 revision hash
 access_policy_ref
-last_verified_at
+last_verified_at                                                          # projection metadata
 ~~~
 
-`component_ref_id` 标识 Playbook 中稳定的“组件槽位”，不由组件标题或内容 hash 生成。某一步从 `learning-plan-v1.md` 换成另一份等价模板时，槽位仍可保持稳定，并随 Playbook 新 revision 更新目标 artifact。
+`component_ref_id` 标识 Playbook 中稳定的“组件槽位”，不由组件标题、路径、内容 hash 或尚未取得的 canonical ID 生成。某一步从 `learning-plan-v1.md` 换成另一份等价模板时，槽位仍可保持稳定，并随 Playbook 新 revision 更新目标 artifact。不可变 Playbook revision 永远保留当时的 local artifact base ref、User exact view ref 与 expected full hash；中央 binding 变化由 Registry resolver 解释，不能回写历史正文。`local_artifact_id / canonical_artifact_resource_id` 只表示基座身份，不能单独作为发现或读取授权；使用端必须解析并校验对应的 `aview / cview`。
 
 `content_strategy` 的含义：
 
 | 状态 | 含义 |
 |---|---|
-| `central_full` | 组件经过独立、显式的资产治理后，中央已有授权全文；不是本 Route 因引用而上传。 |
-| `owner_read_through` | 中央只有 Manifest；调用时按 ACL 经 Broker 回源 owner，owner 必须在线。 |
+| `owner_read_through` | 中央只有 Manifest；调用时必须选择 exact User cview，并命中绑定 exact cart/cview revision、安装端 aview revision、source binding、operation 和授权 scope 的 Artifact grant，再经 Broker 回源 owner。 |
 | `local_only` | 没有远程正文；组件 metadata 可能只在本机，也可能已有中央 Manifest。其他用户不能读取正文，共享 Playbook 只能提供组件契约或等价替代建议。 |
 
 `availability_state` 是面向当前 caller 和当前时刻的动态结果，不能只根据 Manifest 静态推断。`owner_read_through + owner_offline`、没有 ACL、文件移动或 hash 过期都必须明确返回，不能降级成假装已经读取组件。
 
+当前方法组件链不提供“中央组件全文”策略。组件即使被其它产品独立治理，也不会因此改变这里的两种 `content_strategy`，更不会由 Playbook 引用复制正文。
+
 #### 4.5.3 Route 无关的 artifact identity
 
-用户蒸馏不能依赖 Route 1 是否先发现或发布某个文件。两个 Route 应先复用同一个本机 `LocalArtifactRef`，再分别给它增加治理关系：
+用户蒸馏不能依赖 Route 1 是否先发现或发布某个文件。公共 Registry 将“物理 Artifact 基座”和“Route / scope 解释与权限”拆成两层：同一外部资产复用一个本机 `lart_*` 基座和一个中央 `cart_*` 基座，但 Route 1 与 User 必须各自持有独立 view，不能仅靠追加 claim 共享权限。
 
 ~~~text
-LocalArtifactRef
-  artifact_id: stable_id(owner_user_id + source_namespace + opaque_source_id)
-  resource_id: 首次资源登记后固定
-  owner_user_id
-  source_namespace / opaque_source_id
-  source_kind
-  resolver_kind
-  local_locator                     # 只保存在本机
-  repo_fingerprint / relative_path  # 仅 repo 资产且策略允许时可进入 Manifest
-  content_hash / source_revision / mtime
-  access_status / acl_ref
-  route_claims
+LocalArtifactRecord
+  local_artifact_id: lart_*；Registry 随机发放的 128-bit opaque base ID，永久不变
+  owner_user_id / source_kind / lifecycle_status / record_revision
+  bindings[]:
+    binding_id / resolver_kind / source_namespace_id
+    local_locator                    # 只保存在本机 locator vault
+    portable project / VCS scope + logical relative path（有证据时）
+    active | missing | retired
+  source_version:
+    full_content_digest / bytes_hashed / file_size / mtime / stable_read_proof
+  canonical_resource_id: 可空；绑定后的 cart_* base ID
+  canonical_status / canonical_manifest_revision / canonical_base_hash
+  route_claims{}
+
+ArtifactRouteView
+  artifact_view_id: aview_*
+  local_artifact_id / route_scope / governed_scope_ref
+  route-specific projection / discover principals / read principals
+  view_revision / source_record_revision / full_content_digest / lifecycle_status
+
+ArtifactCanonicalView
+  canonical_view_id: cview_*
+  canonical_resource_id: cart_* base ID
+  artifact_view_id: 对应本机 aview_*
+  route_scope / governed_scope_ref / visibility / ACL + lifecycle
+  canonical_view_revision
 
 route_claims:
   project_context_assets -> project_context_asset_ref
   user_distillation      -> method_component_ref
+
+同一实际组件：
+  Route 1 -> lart_* / cart_* base + project-scoped aview_* / cview_*
+  User    -> 同一 lart_* / cart_* base + owner-private user_distillation aview_* / cview_*
 ~~~
 
 身份规则：
 
 ~~~text
-content_hash 只标识版本，不能作为 artifact_id；文件更新不能变成另一个资源。
-opaque_source_id 必须是 Registry / Resolver 发放的不透明稳定 ID，不能是原始绝对路径或可被字典反推的裸 path hash。
+content hash、relative path、resource type、Route、visibility、space、标题和摘要都不是 artifact identity。
+自动跨设备归并必须使用完整 digest 和确认过的 portable scope；只读前 N 字节的前缀 hash 不能证明同一版本。
 本机绝对路径、盘符和用户名不能进入中央 Manifest。
-同一客户端内所有 Route 必须先查共享 Local Artifact Registry，不能各自产生一套 resource_id。
-Route 1 先登记：用户蒸馏复用其 artifact_id / resource_id，只新增 method_component_ref。
-用户蒸馏先登记：Route 1 后续识别同一 artifact 时复用身份，只新增 project claim。
-同一个 artifact 可以同时是 project workflow 和某个个人方法的组件，不需要复制两份资源。
+同一客户端内所有 Route 必须调用 Registry 的 resolve_or_register / attach_route_claim / upsert_route_view，不能由 source_reader、Inbox 或 LLM 各自产生 resource_id 或 ACL。
+Route claim 只说明某 Route 对基座有治理关系，不是 discover / read ACL，也不能替代 exact view。
+Route 1 先登记：用户蒸馏复用其 lart base 和 binding，追加 method_component_ref claim，同时创建 user_distillation + owner-private aview；不得复用 Route 1 的 project aview。
+用户蒸馏先登记：Route 1 后续复用同一 lart base 和 binding，追加 project claim，同时创建自己的 project-scoped aview；不得改写 User view。
+中央归并后两个 Route 共享同一 cart base 与 source binding，但分别绑定 owner-private User cview 和 project-scoped Route 1 cview；一个 view 的 ACL、lifecycle、Manifest 或撤销不会传给另一个 view。
+同一个 artifact 可以同时是 project workflow 和某个个人方法的组件，不复制物理 / canonical base，但必须保留两份隔离的治理 view。
+任何发现、搜索或读取都必须选择 caller 有权的 exact aview / cview；base ID 在有多个 view 时不能被当作隐式授权选择器。owner read-through 的 capability 同时固定 `cart + canonical record revision + cview/revision + aview/revision + source binding/revision + route_scope + governed_scope_ref + grant_scope_ref + operation + digest`，任一项 stale 或缺失都拒绝读取。`governed_scope_ref` 表示 User view 自身的 owner-private scope，`grant_scope_ref` 表示本次授权给 caller 的 project / team scope；二者独立，不能互相覆盖。
 无法确定是同一 artifact 时保留两个候选并进入维护，不允许仅凭标题或相似摘要强行合并。
 换设备后无法解析个人本地 artifact 时，保留中央 resource_id 并标记 missing，等待 owner 显式 rebind；不能仅凭相同 content hash 自动绑定另一文件。
+明确 move / rename、同一 file-id 或 VCS rename proof 才保留 identity；copy 即使 full hash 相同也默认是新 artifact。
+一台设备 rename 不会使另一台旧 checkout 的 binding 失效；canonical 可以同时拥有多个受 ACL 约束的 endpoint binding。
 ~~~
+
+Artifact Inbox 只是 Design 的 `.md/.mdc` 观察队列，不是 Registry；用户方法组件还可能是 Agent、workflow、skill、template 或其它文本资产。Registry 不扫描、不决定候选后缀，只接收各 Source Resolver 已通过 PolicyGate 的 typed observation。
 
 #### 4.5.4 Route 1 已收录与未收录时的统一决策
 
 | 组件现状 | 用户蒸馏行为 | 中央结果 |
 |---|---|---|
-| Route 1 已有中央 Manifest | 复用其 `resource_id`，新增 Playbook → component 关系和组件契约。 | 不创建第二个文件资源，不上传正文。 |
-| Route 1 只有本机 artifact / Manifest，但因“不属于项目上下文”未发布 | 复用本机 `artifact_id`；正式 Playbook 需要它时，按本 Route 权限提交 metadata-only Method Component Manifest。 | 一个 canonical resource + user_distillation claim；正文仍留 owner。 |
-| Route 1 从未见过，但聊天、owner-authored 方法或显式 teach 引用了该组件 | 用户蒸馏 SourceCollector 在授权边界内解析它，先登记 LocalArtifactRef 和本机 compact 索引。 | upload 允许且 metadata 安全时提交 metadata-only Manifest；否则 `local_only`。 |
+| Route 1 已有中央 Manifest | 复用其 `cart_*` base 和 source binding；新增 Playbook → component 关系，并创建 / 解析 User 的 owner-private `aview_* / cview_*`。 | 不创建第二个 base、不上传正文；User 不能继承 Route 1 project cview 的 ACL。 |
+| Route 1 只有本机 artifact / Manifest，但因“不属于项目上下文”未发布 | 复用本机 `lart_*` base；正式 Playbook 需要它时，按 User owner-private scope 创建独立 aview 并提交 metadata-only view Manifest。 | 后续归并到同一 cart base，但形成独立 owner-private User cview；正文仍留 owner。 |
+| Route 1 从未见过，但聊天、owner-authored 方法或显式 teach 引用了该组件 | 用户蒸馏 SourceCollector 在授权边界内解析它，登记 lart base、method_component_ref claim、owner-private User aview 和本机 compact 索引。 | upload 允许且 metadata 安全时提交 metadata-only User view Manifest；否则 view 保持 `local_only`。 |
 | Route 1 因 `upload_enabled=false` 或 `team_broker_enabled=false` 未发布 | 本 Route 不得绕过同一上传权限。 | Playbook 和组件都只留本机。 |
-| Route 1 因 `share_enabled=false` 未对团队发布，但 upload / Broker 允许 | 本 Route 可以为 owner 自己提交 owner-private Playbook 和 metadata-only 组件 Manifest。 | 其他用户不可发现；只有 owner 显式分享后才扩大 ACL。 |
+| Route 1 因 `share_enabled=false` 未对团队发布，但 upload / Broker 允许 | 本 Route 可以为 owner 自己提交 owner-private Playbook 和 metadata-only User view Manifest。 | 其他用户不可发现 User cview；组件对外读取仍需独立 view + Artifact grant，不能由 Playbook 分享自动扩大。 |
 | Route 1 因敏感、越界、不可读或 ACL 阻断 | 本 Route 不得用“方法组件”名义绕过。 | 关系保留为 `permission_required` / `missing` 占位；不提交敏感标题、路径或摘要。 |
-| 组件后来被显式提升为 skill / capability / snapshot-authorized 资产 | 更新 ref 的 `content_strategy`，不改变 artifact identity。 | 可切为 `central_full`；该全文来自独立提升流程，不来自 Playbook 自动上传。 |
+| 组件后来被其它产品独立治理 | 继续保留同一 artifact identity 与 User owner-private view；本 Route 不接管其正文策略。 | 方法组件关系仍只使用 `owner_read_through` 或 `local_only`，不会因引用复制中央全文。 |
 
 本 Route 不扫描所有 md 来填充这个目录。组件发现只来自 owner 显式绑定、Playbook 步骤中的实际引用、已授权 Agent Source Resolver 提供的 artifact ref，或其它 Route 已登记的 canonical artifact。无法解析的 `xxx.md` 先形成带角色和接口的 unresolved slot，等待 owner 绑定，不得按文件名在整台设备上搜索。
 
@@ -591,31 +709,11 @@ owner_confirmed_examples
 
 它不能写“他不喜欢被质疑”“他情绪敏感”“他是视觉型思考者”等心理或人格推断。
 
-`User Collaboration Protocol` 若要进入 `project_shared / team_shared`，必须经过 owner 对卡片正文的明确确认。多次观察只能形成本机 inferred candidate。
+`User Collaboration Protocol` 若要创建 project / team publication grant，必须经过 owner 对 exact 卡片正文的明确确认。多次独立观察达到证据门槛后可以形成 owner-private inferred formal local revision，但不能自动 confirmed 或 shared；未达门槛时仍只是 candidate。
 
-### 4.7 Derived Expertise Lens
+### 4.7 明确排除 Derived Expertise Lens
 
-“这个人的强项”不单独做成 AI 评分资源。使用端从 owner 已确认并允许共享的 Lexicon、Judgment Lens 和 Method Playbook 派生 `Expertise Lens`：
-
-~~~text
-owner_user_id
-domain / problem types
-supported_question_types
-published_card_refs
-demonstrated_artifact_types
-scope / boundaries
-updated_at
-~~~
-
-规则：
-
-~~~text
-只表示“公开沉淀过哪些可复用知识”，不表示能力等级。
-搜索排序卡片和问题匹配度，不按人排名。
-不能因为某人聊天多、工具多、卡片多就判定更强。
-允许 owner 显式增加“可以来问我什么”的声明。
-没有已发布卡片时，不从私有证据生成团队 expertise view。
-~~~
+“找谁擅长什么”、skill / capability promotion 和人员问题路由是独立产品，不属于本 User Distillation Route 的首次或后续隐含阶段。本方案不定义 `Expertise Lens` schema、索引、Detector、Effect 或空壳接口；需要时另立 Route 方案，并且只能基于 owner 明确发布的卡片，不得按聊天量、工具量、卡片量对人评分。
 
 ### 4.8 卡片关系、身份与 revision
 
@@ -632,7 +730,7 @@ card_supported_by_artifact
 card_supersedes_card
 ~~~
 
-工程先按 owner、domain、term、problem type 和本机索引生成 top K relation candidates，并为每个候选提供 opaque `card_ref_id`；该引用由工程解析为 provisional 或 canonical resource。LLM 只能引用候选集内 `card_ref_id`。`method_uses_component` 的 artifact identity 必须由工程通过 Local Artifact Registry 解析，LLM 只能选择已提供的 artifact candidate 或输出 unresolved slot，不能自行发明路径、artifact_id 或 resource_id。
+工程先按 owner、domain、term、problem type 和本机索引生成 top K relation candidates，并为每个候选提供 opaque `card_ref_id`；该引用由工程解析为 local asset 或 canonical binding。LLM 只能引用候选集内 `card_ref_id`。`method_uses_component` 的 artifact identity 必须由工程通过 Local Artifact Registry 解析，LLM 只能选择已提供的 artifact candidate 或输出 unresolved slot，不能自行发明路径、artifact_id 或 resource_id。
 
 自动持久化关系默认限制在同一 owner 内。不同 owner 之间的相似性只作为权限过滤后的搜索 / compare 结果或 maintenance suggestion，不自动建立“谁继承谁、谁更好”的长期关系。
 
@@ -653,31 +751,36 @@ owner correction 优先于自动观察，新 revision 保留被修正内容的�
 
 ### 4.9 User Knowledge Change Proposal 与 canonical Card
 
-本地插件不能把每个 Agent、窗口或设备形成的卡片直接宣布为全局 canonical card。达到本机 formal card 门槛后，先保存完整 provisional revision；在上传策略允许时，再生成有界的 `User Knowledge Change Proposal`：
+本地插件不能把每个 Agent、窗口或设备形成的卡片直接宣布为全局 canonical card。达到本机 formal card 门槛后，先保存完整 local revision；在上传策略允许时，再通过公共 Generated Proposal Engine 生成有界的 `User Knowledge Change Proposal`：
+
+用户知识卡写入 generic catalog 的 Manifest 只承担本机检索 / 读取投影。generic `submit_context_resource/revoke_context_resource` 与 Team Broker ingress 必须拒绝 `generated_route_asset` 和 `local/canonical_generated_asset`；卡片提交、分享、撤回、删除只能分别走 Generated Proposal 与 Owner Control。
 
 归并前先做“父卡片价值”判断：单次任务、一次措辞、某个案例或 artifact 只是 evidence / component / relation，不因内容完整就成为独立中央卡。只有能独立回答未来协作问题的稳定 term sense、decision lens、problem-class method 或 collaboration situation 才是 canonical card；局部证据应吸收到父卡 coverage、example、counterexample 或 relation 中。
 
 ~~~text
 proposal_id
+proposal_payload_hash
 owner_user_id
-origin_endpoint_id（仅 Broker 内部使用）
-provisional_card_id / provisional_resource_id
+authenticated origin endpoint（由 transport principal 注入）
+local_resource_id / local_revision / local_content_hash
 card_type
-work_domain / governed_work_scope_ref
+work_domain / scope_application_attestations[]
 candidate_match_keys: term / aliases / problem class / situation / domain
-change_kind: create | extend | correct | confirm | supersede
+change_kind: create | extend | correct | supersede
 proposed_content_body / content_delta
-claim_basis / proposed_review_state
+claim_basis / proposed_maintenance_state          # 新 canonical revision 的 confirmation 强制 inferred
 evidence_count / evidence_mode / coverage_digest
 relation_refs / safe method component refs
-base_resource_id / base_revision / base_content_hash
-owner_action: none | teach | correct | confirm
+base_canonical_resource_id / base_canonical_revision / base_canonical_content_hash
+owner_action: none | teach | correct
 confidence
 ~~~
 
-Proposal 是中央治理输入，不是可推荐的 Context Resource。它只包含已经通过本机准入、安全检查和证据门槛的紧凑工作知识、完整候选卡正文或变化量，以及不可逆的 evidence digest；不包含 raw chat、transcript locator、source range、完整 evidence summary、思维链、工具过程、绝对路径或外部项目标识。
+Proposal 是中央治理输入，不是可推荐的 Context Resource。它只包含已经通过本机准入、安全检查和证据门槛的紧凑工作知识、完整候选卡正文或变化量，以及 device-scoped coverage digest / count / mode；不包含 source HMAC、raw chat、transcript locator、source range、完整 evidence summary、思维链、工具过程、绝对路径或外部项目标识。
 
-同一 Sidecar 可以按已验证 owner + card type + governed scope + 明确 candidate anchor 合并明显重复的 pending proposal，减少中央请求；不能凭标题或语义相似度在本机静默认定 canonical 身份。中央先用工程索引按 `owner + card type + scope / domain + semantic anchors` 取得少量候选，再由 Central Steward 在候选内给出：
+Proposal 的 scope 只有一个事实源：`route_payload.manifest.governed_scope_applications[]` 定义卡片应用范围，`route_payload.scope_application_attestations[]` 为同一组 scope 提供 ACL / lifecycle CAS 证据。User wire envelope 不重复保存顶层 governed scope、ACL version 或 scope lifecycle epoch；hash、outbox 和中央校验都使用这一闭合 wire shape，避免两个 scope 副本漂移。
+
+同一 Sidecar 只能合并 `local_resource_id` 相同、canonical base 相同且变化兼容的 pending Proposal；先把多个窗口 evidence 治理为该本机卡的新固定 local revision，再只提交这一 revision。不同 local identity / branch 即使 owner、card type、scope 或 semantic anchor 相同也不能合并成单 origin Proposal，否则终态 receipt 无法逐一建立 binding。中央先用工程索引按 `owner + card type + scope / domain + semantic anchors` 取得少量候选，再由 Central Steward 在候选内给出：
 
 ~~~text
 new：没有已有对象，建立新的 canonical card。
@@ -688,11 +791,84 @@ conflict：变化与当前义项或并发分支不兼容，保留候选，不覆
 supersede：owner 明确替代旧方法或旧义项，保留旧历史并更新 lifecycle。
 ~~~
 
-中央 ack 必须返回 `canonical_card_id / canonical_resource_id / action / accepted_revision / content_hash`。若命中已有卡，本机原子写入 provisional → canonical redirect，并把尚未发布的关系和后续 revision 改为引用 canonical ID；历史 provisional revision 仍保留审计，不能伪造为从未存在。
+`supersede` 是工程受控的 owner lifecycle 动作：只有 transport 已验证 owner、材料带明确 correction / “不再采用”标记，且 Proposal 为 `owner_action=correct + change_kind=supersede` 时才能进入中央判断。自动 observation、重复模式或任一本地 / 中央 LLM 的独立建议最多把 exact revision 标为 `needs_refresh`，不能推进 `superseded`。
 
-这套归并只发生在同一 owner 内。不同 owner 即使使用同一词、同一方法或同一组件也保持独立卡片；跨 owner 相似性只能用于 ACL 过滤后的搜索、比较或维护建议。同一 owner 的同名词若 sense 不确定，默认 `new_sense_candidate / identity_conflict`，不能为了减少卡片数强行合并。
+提交只返回 `proposal_submitted`，不能写 `centrally_persisted`。公共 Engine 完成不可变 canonical revision、timeline、named heads、Manifest、route catalog/change feed 的提交后，才写持久终态 receipt；User 不创建 Generated search generation：
 
-中央自动归并只能形成 `inferred` 的 owner-private revision。`owner_action=correct / confirm` 必须由工程验证确实来自 owner，其权重高于自动观察；中央可以为原正文分配 canonical identity 和 revision，但不能在改写正文后继续冒充 `owner_confirmed`。任何中央改写都只能成为新的 inferred draft，重新等待 owner 确认。中央也不能推进 `latest_shared_revision`。歧义、冲突或可能改变已确认含义时进入 owner review，不阻塞已有 revision 的读取。
+~~~text
+proposal_id / proposal_payload_hash
+outcome: completed | review_required | rejected
+engine_action: create_revision | bind_existing | noop | no_commit
+route_decision_code: new | evolve | duplicate | new_sense | conflict | supersede
+canonical_resource_id（可空）
+accepted_canonical_revision / accepted_canonical_content_hash（可空）
+binding_action: created | bound | unchanged
+input_base / actual_committed_parent
+reason / completed_at / receipt_cursor
+~~~
+
+`service_reconcile` 先让公共 Generated 层持久化 terminal receipt 与 canonical-link，再调用 Route 注册的 receipt projector。User projector 必须校验 route、owner、origin endpoint、Proposal payload hash、exact local revision / hash 和公共 binding；以 `receipt_cursor` 做 CAS，旧 cursor 不回退，同 cursor 异 payload 直接冲突。`card_controls` 只是可重建的 User 读模型：completed 才写 accepted base，review_required 写 `conflict`，rejected 写 `rejected`。若命中已有卡，新的 relation 使用同一个 canonical binding；不可变 local revision 与历史 card / component ref 不重写。Receipt 正文清理后仍必须持久支持恢复 binding，不能依赖发起进程内存或限长单文件。
+
+`review_required` 不是无人可解的终点。复用公共 Generated Proposal review control plane：
+
+~~~text
+GeneratedProposalReviewCommand
+  review_command_id / command_payload_hash
+  proposal_id / proposal_payload_hash / expected_receipt_cursor
+  AuthenticatedPrincipal（transport 注入）
+  action: bind_existing | create_new_sense | submit_revised | discard
+  target_canonical_resource_id / expected canonical revision/hash（按 action 必填）
+  revised_proposal_id / revised_proposal_payload_hash（仅 submit_revised）
+
+GeneratedProposalReviewReceipt
+  review_command_id / outcome / resolved_action
+  canonical binding（可空）/ new terminal proposal receipt ref（可空）
+  completed_at / change_feed_cursor
+~~~
+
+原 `review_required` receipt 永久不可改写；resolve / discard 使用 principal + `proposal_payload_hash` + receipt cursor CAS，产生新的 review receipt / change。owner 必须能分页查询、解决和删除 review payload；删除 payload 不能删除原终态 receipt、binding 防重放信息或已提交 canonical revision。
+
+这套归并只发生在同一 owner 内。不同 owner 即使使用同一词、同一方法或同一组件也保持独立卡片；跨 owner 相似性只能用于 ACL 过滤后的搜索、比较或维护建议。同一 owner 的同名词若 sense 不确定，返回 `review_required`，route decision 只能是 `new_sense / conflict`，且不建立 binding；不能为了减少卡片数强行合并。
+
+中央自动归并只能形成 `inferred` 的 owner-private revision，并只推进 `latest_owner`。`owner_action=correct` 必须由工程验证确实来自 owner，其权重高于自动观察；中央可以为原正文分配 canonical identity 和 revision，但不能因 owner 提交过修正就把中央改写后的正文冒充 `owner_confirmed`。confirm 不进入 Proposal，必须由 Owner Knowledge Command 对 exact local / canonical revision + hash 执行；canonical confirm 才推进 `latest_owner_confirmed`，其后的显式 share 才写入指定 `latest_shared[grant_id]`。歧义、冲突或 stale command 进入 owner review，不阻塞已有 revision 的读取。
+
+本机 `latest_local_confirmed` 不能跨身份时间线继承为 canonical confirmation：即使中央接受后的正文 hash 与已确认 local revision 相同，canonical revision 初始仍为 `inferred`。owner 必须在 binding receipt 应用后对 exact canonical resource / revision / hash 再执行 confirm；不能把 Proposal 中的 owner_action 或本机 confirmation 字段当作中央确认凭证。
+
+自然语言 teach / correct 只产生待确认 draft；owner 直接编辑最终正文并对 exact hash 确认时才形成 confirmed revision。若 confirm 所依据的 canonical base 已过期，中央不能自动 rebase 后继续保留 confirmed 状态，必须返回 review_required，让 owner 审阅合并后的新正文。
+
+### 4.10 状态轴与不变量
+
+实现不能把 candidate、identity、confirmation、maintenance、lifecycle 和 publication 混成一个 `status`。六个状态轴独立；named heads 只是这些状态的派生索引，不是第七个状态：
+
+```text
+admission: unseen -> triaged -> admitted | unbound | rejected
+binding: local_only -> pending -> bound | conflict | rejected
+confirmation: inferred | owner_confirmed
+maintenance: clean | conflict | needs_refresh
+lifecycle:
+  active -> superseded | revoked | deleted_tombstone
+  superseded -> revoked | deleted_tombstone
+  revoked -> deleted_tombstone
+  deleted_tombstone -> terminal
+publication_grants: none | active(grant_id, scope_ref, exact revision/hash) | needs_refresh | withdrawn
+derived heads: latest_owner / latest_owner_confirmed / latest_shared{grant_id -> exact revision/hash}
+```
+
+不变量：
+
+```text
+rejected / unbound 不创建 formal local revision，也不提交 Proposal。
+binding=`pending` 不等于 centrally_persisted；只有 completed receipt 才能推进为 `bound`，review_required / rejected 分别进入 `conflict / rejected`，且都不能伪造 accepted base。
+owner_confirmed 总是绑定 exact revision + hash；任何正文变化都产生新 revision 并失去 confirmed 状态。
+latest_owner_confirmed 只能指 owner_confirmed revision。
+latest_local_confirmed / latest_owner_confirmed 始终指对应时间线上 revision number 最高的 confirmed revision；确认较早 revision 只记录历史确认，不允许 head 倒退。owner 想恢复旧正文时必须基于它创建并确认一个新的更高 revision。
+latest_shared 的每个 grant entry 只能指 owner_confirmed 且具有该 grant publish record 的 revision；不同 project / team grant 可以安全地指向不同 exact revision。
+confirmed revision 出现冲突或过期证据时，confirmation 仍保留为历史事实，只把 maintenance 改为 conflict / needs_refresh；自动观察不能伪造 owner 撤销确认。
+duplicate / bind-existing 只把本机卡绑定到已有 canonical resource，不产生第二份 canonical 卡，也不修改 local_resource_id、local revision 或历史正文。
+superseded 保留历史可解释性但退出默认召回；revoked / deleted 按权限和删除策略进一步收窄。
+```
+
+所有状态转换由工程 closed enum + CAS 执行并写审计；LLM 只能建议 `continuity / decision`，不能直接推进状态或 head。
 
 ---
 
@@ -720,11 +896,13 @@ Evidence 数量不能绕过工作知识准入。材料必须先通过 Work Scope
 | Lexicon Entry | 一次明确 owner 定义 / owner-authored 说明，或至少两个独立语境中的一致用法与对比。 | owner 确认卡片正文；感性词需要例子和边界。 |
 | Judgment Lens | 明确解释并有实例，或多个独立决策中出现同一判断逻辑。 | owner 确认；必须有 scope、tradeoff 和反例 / exception。 |
 | Method Playbook | owner-authored playbook，或多个非重叠任务中出现稳定步骤、决策点和质量门。 | owner 确认；必须有适用边界和失败模式。 |
-| Collaboration Protocol | 多次观察只能形成 inferred candidate。 | 必须 owner 确认，不允许系统自行发布。 |
+| Collaboration Protocol | owner 明确 teach / owner-authored protocol，或多个独立协作语境达到门槛后，形成 owner-private `inferred` formal local revision；绝不自动确认。 | 必须 owner 对 exact revision 确认，不允许系统自行发布。 |
 
 “两个窗口”不是所有卡片的统一真理。证据门槛按 claim 类型计算，工程层校验 source 独立性、窗口去重和 owner 身份；LLM 判断语义是否表达同一个 term / lens / method / protocol。
 
-达到本机 formal card 门槛只说明系统已有足够证据维护一张稳定卡，不等于 owner 已审阅系统生成的措辞。只有显式 `confirm` 操作才能写 `review_state=owner_confirmed`。
+达到本机 formal card 门槛只说明系统已有足够证据维护一张稳定卡，不等于 owner 已审阅系统生成的措辞。只有显式 `confirm` 操作才能写 `confirmation_state=owner_confirmed`。
+
+`candidate` 没有 formal revision，不能成为 `confirm` target。所有四类卡在达到各自门槛后都必须先写不可变、owner-private、`confirmation_state=inferred` 的 local revision；owner 随后才能确认 exact revision/hash。不能为 Collaboration Protocol 偷加一条“确认 candidate 时顺便 materialize”的隐式旁路。
 
 ### 5.3 Evidence 独立性
 
@@ -738,16 +916,49 @@ Evidence 数量不能绕过工作知识准入。材料必须先通过 Work Scope
 同一 source range 可以支持多类卡片，但每个具体 claim 只能计一次。
 ~~~
 
+#### 5.3.1 Durable Evidence Ledger 与 claim subject
+
+正式卡不能把唯一证据说明放在可清理 cache。每个通过 Work Knowledge Admission、需要跨窗口累计的 claim 都必须在推进 `evidence_committed_cursor` 前写入本机 durable Evidence Ledger；不必等到 formal card 门槛。Ledger entry 可以处于 `candidate | attached | contradicted | discarded`，到期清理规则由 admission / card 引用共同决定：
+
+~~~text
+claim_id / owner_user_id / card candidate ref
+ledger_state / live_card_ref_count
+safe claim summary / evidence mode / claim basis
+distinct cluster count / task-time-workspace diversity
+opaque source ref / range class / occurred_at
+source_hmac_digest / projection version
+source_availability: readable | pruned | missing | permission_lost
+coverage / contradiction / correction refs
+retention / created_at / updated_at
+~~~
+
+Ledger 不保存 raw chat、工具过程或大段引文。摘要必须足以让 owner 理解“系统依据了哪类工作事实”，同时不能泄露外部项目细节。源文本 hash 使用本机密钥 HMAC / opaque digest；短术语、短句和路径不能直接用裸 SHA256 后上传或长期保存为可字典反推标识。
+
+HMAC contract 固定为：
+
+~~~text
+key：OS-protected secret store 中的 per-owner device key；Ledger 只存 key_id，不把 key 写进 state / log / backup。
+canonical input：digest_schema_version + owner_user_id + source_ref_id + source_generation + normalized cursor range + projection_digest。
+rotation：新 entry 使用新 key_id；source 仍可读时后台可重算，source 已清理时旧 digest 只保留本机去重能力，不跨 key 猜等价。
+missing / locked key：自动 evidence commit fail-closed、任务 deferred、不推进 evidence cursor；不得退化为裸 hash。
+central boundary：source_hmac_digest 永不上传；Proposal 只携带 device-scoped 随机 coverage_digest、计数和 mode。中央不得把不同 device coverage 直接相加跨越 evidence 门槛；它们只解释各自已在本机通过的 Proposal，跨设备归并依赖卡片语义与 owner identity。
+reset：Ledger 与本插件 HMAC key namespace 一起清理，随后生成新 key；Identity、LocalPolicies、workspace 和原生 transcript 不受影响。
+~~~
+
+Conversation Inbox 14 天到期后，Ledger 仍然保留安全依据和 `source_availability=pruned`；不能把它称为“可由原文重建”。owner 明确要求删除卡片 / evidence 时按删除契约处理，不以 audit 名义无限保留可读语义。
+
+工程确认消息 actor，不等于确认 claim subject。自动抽取还必须判断 owner 是否在表达自己的术语 / 判断 / 方法；粘贴、引用、转述同事、让 Agent分析他人观点或角色扮演内容不能成为 owner claim。无法区分时只留待核实 hint，不计正式 evidence。
+
 ### 5.4 修正、冲突和新鲜度
 
 ~~~text
 owner 明确修正 -> 生成下一 revision，旧义项保留历史但停止作为当前解释。
 新 evidence 扩大 / 缩小适用范围 -> 同一 card revision 演进。
 同一 owner 在不同 domain 使用同一词 -> 建立多个 sense，并显式标注 context。
-可信 evidence 冲突 -> 保留最近 owner-confirmed revision，review_state=conflict。
-只有自动观察、没有明确解释 -> review_state=inferred。
+可信 evidence 冲突 -> 保留最近 owner-confirmed revision，maintenance_state=conflict。
+只有自动观察、没有明确解释 -> confirmation_state=inferred。
 长时间没有聊天 -> 不自动把卡片判为失效。
-出现反例、领域变化或 owner 表示“不再这样做” -> review_state=needs_refresh 或 superseded。
+出现反例或领域变化 -> maintenance_state=needs_refresh；owner 明确表示“不再这样做”时才进入 superseded / revoked 命令流程。
 ~~~
 
 ---
@@ -760,7 +971,7 @@ owner 明确修正 -> 生成下一 revision，旧义项保留历史但停止作�
 
 | 权限 | 本 Route 的解释 |
 |---|---|
-| `route_enabled` | 关闭后 Route 不处理任何事件。 |
+| `route_enabled` | 关闭后不处理自动事件，也不创建新的 teach / correct draft；既有卡片仍可审阅，unshare / revoke / delete 永远保留为已认证安全控制面，不能用开关锁死隐私操作。 |
 | `distill_enabled` | 默认关闭；只有开启后才允许读取授权聊天增量并生成用户知识候选。 |
 | `hook_observation_enabled` | 控制 Hook 来源的自动观察事件；关闭后不影响用户显式提供或确认卡片。 |
 | `workspace_index_enabled` | 允许建立 transcript 与已启用 workspace 的确定性关联。 |
@@ -774,15 +985,27 @@ owner 明确修正 -> 生成下一 revision，旧义项保留历史但停止作�
 
 ~~~text
 distill_enabled=false：不建聊天 cursor、不读取 transcript、不生成 inferred candidate。
-distill_enabled=true：允许本机后台蒸馏；新卡默认 local_private。
+distill_enabled=true：允许本机后台蒸馏；新卡默认 local_only、无 publication grant。
 upload_enabled=false：完整卡片 revision 只保存本机 durable resources，标记 local_only。
 upload_enabled=true + team_broker_enabled=true：可提交 Proposal 并做 owner-private canonical 持久化，不要求 share_enabled。
 share_enabled=false：其他用户不可发现或读取 owner-private 卡片。
-project_shared / team_shared：必须由 owner 对具体 card revision 显式确认和发布。
+project / team publication grant：必须由 owner 对具体 card revision 显式确认，并通过 Governed Scope Directory ACL 校验后创建。
 撤回某张卡：只撤回该卡，不影响 Handbook 其它内容。
 ~~~
 
-`distill_enabled` 只控制自动读取聊天和自动生成 inferred candidate；owner 主动 teach / correct / confirm 属于显式资源操作，在 `route_enabled=true` 时仍可使用。
+`distill_enabled` 只控制自动读取聊天和自动生成 inferred candidate；owner 主动 teach / correct / confirm 属于显式资源操作，在 `route_enabled=true` 时仍可使用。review / unshare / revoke / delete 面向既有数据，即使 `route_enabled=false` 也必须可用。
+
+`distill_enabled` 必须带单调 `policy_revision / changed_at`，不能只在一次性的 `workspace_enabled` 时读取：
+
+~~~text
+首次 false -> true：service_reconcile 为每个仍启用 workspace 幂等创建 adoption epoch，boundary=max(policy_changed_at, workspace_enabled_at, runtime_bootstrap_at)，自动回补 boundary 前 14 天。
+true -> false：立即 suspend adoption；新 claim 不再领取，运行中任务在读取 Source、调用 LLM 和提交 Effect 前再次校验 policy revision，失配则释放临时投影、安全退出且不推进 cursor。
+再次 false -> true：对每个 workspace 创建新的 adoption epoch，仍按三者最大时间固定 boundary，视为 owner 再次授权最近 14 天；Evidence Ledger / projection digest 去重已治理区间，不重复计数。
+policy 已开启后新启用 / 重新启用 workspace：workspace generation 变化触发独立 epoch，boundary 取新的 workspace_enabled_at，不复用其它 workspace boundary。
+clean bootstrap 时 policy 已为 true：首次 service_reconcile 以 bootstrap_at 建立 epoch；不要求重新触发 workspace_enabled。
+~~~
+
+正式卡片、owner-private canonical 内容和显式命令能力不因关闭自动蒸馏而删除；删除必须走 Owner Knowledge Command。若产品不希望重开时读取禁用期，必须新增明确的策略选项，不能由实现自行猜测；本方案当前选择“重开即重新授权最近 14 天”。
 
 不能提供“分享我的整个用户画像”按钮。Handbook 的分享必须是卡片级、可审阅、可撤回的。
 
@@ -805,12 +1028,12 @@ Hook 捕获的当前窗口 user / assistant final / compact summary 可以进入
 每张正式卡片的完整 `content_body` 是不可由外部事实源直接恢复的生成资产，必须：
 
 ~~~text
-在本机 durable resource content 区保存 latest 和每个不可变完整 revision。
-cache 只保存候选、evidence 摘要和可重建索引。
-中央接受 Proposal 后，以 owner-private 方式保存完整 canonical 正文、content hash、latest pointer 和 revision 历史。
-第一版保存完整 revision snapshot，不依赖 diff 链恢复。
+在公共 Generated Asset Local Repository 中按 local_resource_id 保存每个不可变完整 local revision、local head 和 canonical link。
+cache 只保存候选和可重建索引；正式 Evidence Ledger 也属于 durable data，不在 cache。
+中央接受 Proposal 后，以 owner-private 方式保存每个完整 canonical revision、timeline 和 named heads。
+每个正式 revision 保存完整 snapshot，不依赖 diff 链，也不退化成 latest + previous。
 清理 cache 不得删除正式卡片。
-新设备先同步 owner 的 ACL-filtered canonical card index 和 provisional redirect，再按 canonical resource_id 拉取 `latest_owner_revision`、content hash 和必要的完整 revision；后续提案以它作为 base。不得先按标题、term 或本机重新抽取结果创建另一张“看起来相同”的卡。
+新设备通过 `POST /generated/catalog` 分页同步自己的 User canonical catalog，再通过 `POST /generated/changes` 从 high watermark 继续单调 feed；两者都必须携带 `sync_contract=user_owner_sync.v1`。服务端只接受 closed request fields，`owner_user_id`、route scope 和资源类型由 endpoint 与契约固定，owner 只能从 `AuthenticatedPrincipal` 推导，不能由 body 自报。owner-sync catalog/feed 只返回 principal 自己的 owner-private User 资源；队友即使拥有共享 grant，也不能借这两个接口发现卡片，只能走 Handbook。一次分页遍历固定 `catalog_snapshot_id + reconciliation_high_watermark`，所有页属于同一快照；客户端完整遍历后才能对本机旧 binding 做差集清理，再从 high watermark 继续 change feed。客户端再按 canonical resource id 安装当前可读 exact revision；后续 local revision 显式记录 canonical base。不得通过关键词搜索、固定 limit、标题或 term 猜完整资源清单，也不得把 local revision 号当 canonical revision。
 ~~~
 
 ### 6.5 方法组件正文边界
@@ -822,7 +1045,7 @@ Playbook content_body：本机 durable full revisions；权限允许且 Proposal
 组件 md / Agent / workflow 正文：留在原事实源；本 Route 默认只建立本机索引和中央 Manifest。
 组件 compact summary / role / contract：可按 ACL 进入中央检索和关系索引。
 组件本机绝对路径：永远不进入中央。
-组件正文中央全文：只有组件经独立显式提升并获得 snapshot_authorized 后才允许，不由 Playbook 引用触发。
+当前方法组件链不保存中央全文；其它产品的正文策略与本 Route 分离，不由 Playbook 引用触发。
 ~~~
 
 分享 Playbook 时，组件 metadata 的可见范围取 `min(playbook ACL, component ACL)`。若组件标题、摘要或存在性本身敏感，团队只看到 `component_role + interface contract + restricted`，不能看到真实文件名、路径或可反推私有项目的信息。
@@ -830,8 +1053,7 @@ Playbook content_body：本机 durable full revisions；权限允许且 Proposal
 当 learner 请求执行一个方法：
 
 ~~~text
-central_full：读取独立授权的组件资源。
-owner_read_through：先做 ACL 校验，再按 resource_id 回源 owner；不暴露 locator。
+owner_read_through：先校验 exact cart/cview/aview、两个 scope、grant 和 source binding，再回源 owner；不暴露 locator。
 local_only / permission_required / owner_offline：继续返回 Playbook，但明确组件不可用。
 replaceable：可以按 substitution_contract 创建临时等价组件，不冒充原文件。
 required 且不可替换：停止该步骤，给出最小访问申请，不猜测组件正文。
@@ -842,38 +1064,123 @@ required 且不可替换：停止该步骤，给出最小访问申请，不猜�
 后台蒸馏不能取代 owner 对自身知识的控制。产品需要提供不打断日常工作的显式操作：
 
 ~~~text
-teach：主动告诉 Handbook 一个术语、判断、方法或协作约定。
-review：查看 inferred candidate、卡片正文、evidence 类型和 coverage。
-correct：修改定义、步骤、边界、例子或 scope，生成下一 revision。
-confirm：确认当前卡片准确表达自己的意思，review_state=owner_confirmed。
-share：只发布所选 card revision，并选择 project / team ACL。
+teach：主动提供术语、判断、方法或协作约定；自然语言输入先形成 draft，不自动 confirmed。
+review：查看 inferred candidate、卡片正文、evidence 类型和 coverage。正文只在当前 submit / retry 响应中按 exact selector 临时读取；本机与中央 durable receipt 只保存 resource id、exact revision 和 content hash，status / list、SQLite、receipt JSON 与 immutable change feed 都不能保存 review 正文。
+correct：修改定义、步骤、边界、例子或 scope；自然语言修正生成 draft，直接编辑最终正文仍需对 exact hash confirm。
+confirm：确认 exact local / canonical resource + revision + content hash；local-only 推进 `latest_local_confirmed`，canonical 推进 `latest_owner_confirmed`。stale base 或中央改写后必须重新审阅。
+share：只发布所选 owner-confirmed canonical revision，并选择一个已授权 project / team scope，创建 grant-specific latest_shared entry。
+unshare：撤销指定 grant，停止该 scope 的默认发现和读取，不删除 owner-private 卡片或其它 grant；旧 publish record 保留审计。
 bind component：把 unresolved slot 绑定到一个已登记 artifact，或声明只保留可替换接口。
 grant component access：单独授权某个组件 read-through；不等于分享全部方法文件。
-revoke：撤回卡片的发现和读取权限，保留审计历史。
+revoke：使卡片停止当前发现 / 推荐 / 默认读取，但保留 owner 可管理的 tombstone 与最小审计。
+delete / forget：按删除策略移除 owner-private 正文与 durable evidence；只保留防重放 / 合规所需的不可读 tombstone，不能以 audit 名义永久保留可读个人语义。
 ~~~
 
-这些是显式资源操作，不要求发明 Route 专用 ContextEvent。系统不应在每次发现 candidate 时打断用户；未处理 candidate 留在本机 review queue，用户方便时统一审阅。
+这些操作使用独立的已认证命令闭环，不要求发明 Route 专用 ContextEvent：
 
-卡片内容继承来源的敏感边界：若正文仍能识别某个私有项目、客户或 artifact，visibility 不得超过相关 evidence ACL。只有 owner 将内容安全泛化、去除受限细节并确认新 revision 后，才允许扩大分享范围。
+`teach / correct` 是发起 endpoint 的本机起草操作，不是中央 Owner Command。自然语言和结构化 draft 只保存在本机命令库并由本机 LLM / 确定性 schema 形成完整 local revision；中央只接收随后产生的安全 `UserKnowledgeChangeProposal`。中央 Owner operation 的唯一集合是 `review / confirm / share / unshare / revoke / delete / delete_evidence / bind_component / grant_component_access`，请求按 operation 使用严格字段 allowlist；`teach`、`correct` 或任意多余 `structured_patch_or_owner_text` 必须在写中央 `control.db` 前拒绝，中央不存在 `pending_draft`。
+
+对 canonical 卡执行 `correct` 时，endpoint 先通过 Handbook owner exact-read 读取指定 revision。响应只增加过滤后的 `revision_card_manifest + head_generation + lifecycle_epoch + latest_owner`，不返回 Evidence、聊天或本机引用。endpoint 必须同时核验 canonical id、exact revision/hash、当前 owner head generation、lifecycle epoch 和 `latest_owner`；任一不一致立即进入 review。已有同一 canonical binding 时复用原 local resource；新 PC 则从该 exact canonical 正文创建真实 base asset / immutable local base revision / canonical binding / card control，再复用同一条本机 `correct -> owner draft -> local revision -> UserKnowledgeChangeProposal` 链。canonical base attach 不是 Proposal receipt，不得伪造 proposal id、receipt cursor 或中央已接受状态。
+
+`grant component access` 中，组件 `component_control.governed_scope_ref` 固定为 owner-private User cview 的 scope；命令顶层 `scope_ref` 是这次授权的 `grant_scope_ref`。前者回答“这个 view 属于哪里”，后者回答“谁在什么范围内可读取”，允许不同但都必须存在，任何一方都不能覆盖另一方。
+
+~~~text
+OwnerKnowledgeCommand（发起 endpoint 的本机 durable command）
+  command_id / command_payload_hash
+  operation: teach | correct | confirm | share | unshare | revoke | delete | delete_evidence | bind_component | grant_component_access
+  principal / endpoint                    # transport 注入，请求 body 不得自报 owner
+  target_resource_ref                     # teach 新建 / delete_evidence 可空；其它资源操作必填，kind 明确
+  requested_resource_type                 # teach 新建时必填；repository 在事务中分配 local_resource_id
+  expected_revision / expected_content_hash
+  expected_head_generation / expected_lifecycle_epoch
+  scope_ref / expected_acl_version（share 必填；unshare 由 grant 反查并复核）
+  expected_grant_id（新 share 为空、更新 share / unshare 必填）
+  structured_patch_or_owner_text（仅本机 teach / correct，可空；不得进入中央请求）
+  card_evidence_mode: detach_only | delete_unreferenced（仅 delete）
+  evidence_claim_ids[] / expected_ledger_revisions[]（仅 delete_evidence）
+  affected_card_controls[]（仅 delete_evidence；唯一契约，不接受别名或旧字段）
+    local_resource_id
+    exact_local_revision / exact_local_content_hash
+    expected_local_control_revision
+    expected_local_head_generation / expected_local_lifecycle_epoch
+    canonical_control（该 local card 已绑定中央卡时必填，否则省略）
+      canonical_resource_id
+      exact_canonical_revision / exact_canonical_content_hash
+      expected_canonical_head_generation / expected_canonical_lifecycle_epoch
+      revoked_attestation_refs[]（非空 exact attestation ref 集合）
+
+CentralOwnerKnowledgeCommand（中央 transport allowlist）
+  operation: review | confirm | share | unshare | revoke | delete | delete_evidence | bind_component | grant_component_access
+  # teach / correct、structured_patch_or_owner_text 与任意 operation 外字段均在持久化前拒绝
+
+OwnerKnowledgeCommandStatus（非终态）
+  command_id / command_payload_hash
+  phase: submitted | queued | pending_draft（仅本机 teach / correct）| deleting | retryable
+  retry_at / status_cursor / updated_at
+
+OwnerKnowledgeCommandReceipt（只在控制效果终态存在）
+  command_id / command_payload_hash
+  outcome: completed | review_required | rejected
+  allocated_local_resource_id（teach 新建时可空）
+  applied_revision / applied_content_hash
+  applied_head_generation / lifecycle_epoch / grant_id
+  reason / completed_at / change_feed_cursor
+
+DeletionStatus（delete / delete_evidence 独立查询）
+  central_control: committed
+  central_content_purge: pending | completed | failed
+  initiating_endpoint_purge: pending | completed | failed
+  other_endpoint_purge: {endpoint_hash -> directive_pending | acknowledged | unreachable}
+~~~
+
+同 command id + 同 hash 幂等返回现有 status / receipt；同 id + 不同 hash 拒绝。所有命令都校验 principal；资源变更按 operation 校验 exact revision/hash、head generation 与 lifecycle epoch，share / unshare 额外校验 scope ACL version / grant，delete_evidence 校验 ledger revision 与全部 affected card control revision，不能要求无 scope 的命令伪造 scope version。grant id 由中央工程层分配；同一 canonical card + exact scope 同时最多存在一个 active grant。首次分享不携带 `expected_grant_id`；更新 active grant 或 unshare 必须携带并匹配 exact grant id。withdrawn grant 是永久历史事实，绝不重新激活；再次分享必须不携带旧 grant id，由中央创建新的 active grant，旧 grant 继续保持 withdrawn。shared 读取必须带请求 scope；caller 同时命中多个 scope 时返回带 scope 的多个候选，不擅自选一个 revision。系统不应在每次发现 candidate 时打断用户；未处理 candidate 留在本机 review queue，用户方便时统一审阅。
+
+命令原子效果：
+
+~~~text
+confirm -> 只标记 exact revision 的 confirmation_state；仅当它比现 confirmed head 更新时才推进 latest_local_confirmed / latest_owner_confirmed，绝不倒退 head。
+share -> 创建 / 更新指定 publish grant，并写 latest_shared[grant_id]；不同 scope 可以指向不同 confirmed revision。
+unshare -> 撤销指定 grant、删除该 scope 的 search / Handbook 投影；其它 grant 和 owner-private 正文不变。
+revoke -> 先提升 lifecycle_epoch、撤销所有默认 head / grant / search 入口，再保留 owner 可管理的不可推荐 tombstone。
+delete -> 先 fail-closed 写 deleted_tombstone 并原子失效 heads、grants、search、Handbook 和 relations；Generated 正文 purge 完成后，必须在同一全局锁下物理删除 `indexes/user-handbook/state.json` 与全部 `generations/**`，成功后才允许写 `central_content_purge=completed`。文件占用或删除失败进入 retryable，不能只删 pointer 或提前完成；发起 endpoint 清除完成后 command 才返回 completed，且不能声称其它离线 endpoint 已物理清除。
+delete_evidence -> 本机先对全部 claim、全部 affected local card 和本机 Generated Asset 做只读 CAS 预检；预检通过后才向中央提交完整 canonical control。中央把全部 canonical card 的 exact revision/hash、head generation、lifecycle、active attestation refs 连同各卡 manifest/head/revision access、catalog、feed、搜索指针和 receipts 合成一个 multi-object WAL commit；单一 control transaction 一次发布全部 active target pointers，任意一张卡在计划后发生竞争都使整个 commit 失败，零卡改变，不能预检后逐卡提交。canonical control 生效后同样必须物理删除全部 Handbook generations，成功后才能标记中央内容清除完成；失败保持 retryable。只有中央成功建立 purge directive 后，本机才删除 Ledger。中央冲突时本机 Evidence 仍保持可读。不可变卡片中的 opaque ref 继续存在，但只能在 purge 成功后解析到不可读 evidence tombstone。
+~~~
+
+一条 Evidence Ledger claim 可以被多张卡引用。删除卡片只删除自己的引用；`delete_unreferenced` 也只能清除无其它 live card / candidate 引用的 claim。执行 `delete_evidence` 前，本机必须从 durable relation index 计算完整 affected local / canonical control 集合。每个 local control 只使用 `exact_local_* / expected_local_*` 字段；已绑定中央卡的项必须携带完整嵌套 `canonical_control`，不能把 canonical id 或 attestation refs 放在顶层，也不能省略嵌套控制后让中央以空计划成功。中央删除 attestation 后按剩余 attestations 重新执行 evidence policy；各 endpoint 执行 purge directive 后也按剩余本机 evidence threshold 分别重算 `clean / needs_refresh`，不能无条件把所有受影响卡置为 `needs_refresh`。其它设备仍有独立 attestation 且门槛仍满足时保持 clean；不足时受影响 exact revision control 进入 `maintenance_state=needs_refresh`，其中 owner-confirmed revision 仍保留历史确认事实。retry 与崩溃恢复重放同一持久化计划、directive effect 和 terminal receipt，不二次撤销、不覆盖已回传的 endpoint acknowledgement。任一 delete purge 步骤失败时资源仍保持不可发现、不可读取并可重试，不能回滚成 active。中央按 canonical base 与当前卡片 lifecycle 校验晚到 Proposal，已 revoke / delete 的卡片不得被复活。离线设备通过 change feed 收到 command receipt、grant、head、lifecycle、tombstone 和本机 purge directive，清除本机 card / Ledger 后回传 endpoint acknowledgement；`DeletionStatus` 在其上线前如实显示 unreachable / pending。
+
+显式操作通过 authenticated Owner Knowledge API / MCP 完成，不走通用事件 payload。每个写操作必须带 expected local / canonical revision 与 hash，使用 CAS；owner principal 由 transport 注入，不能相信请求 body 自报。`route_enabled=false` 拒绝新 teach / correct / confirm / share，但不能拒绝 review / unshare / revoke / delete / delete_evidence；`distill_enabled=false` 只关闭自动聊天观察。
+
+publication grant 的读取矩阵固定如下，所有读取仍需当前 Directory ACL 通过：
+
+| grant state | 默认发现 / search / Handbook | 显式 exact revision、summary、slice | 后续动作 |
+|---|---|---|---|
+| `active` | 允许，只解析该 grant 的 exact revision。 | 允许，必须显式携带 scope / grant，并校验该 revision publish record。 | share 可 CAS 更新到另一 confirmed revision。 |
+| `needs_refresh` | 禁止，立即退出默认推荐和 search projection。 | 允许，但 caller 必须显式指定原 scope / grant / exact revision，并返回 stale 警告；不能借它解析 owner draft。 | owner 重新审阅后可 share 任一 confirmed revision 使其恢复 active，或 unshare。 |
+| `withdrawn` | 禁止。 | 禁止；旧 publish record 只用于审计，绝不再充当授权。 | 再次分享创建新的 active grant / publish record，不复活旧授权。 |
+
+owner 对已分享内容发出 correction 时，引用旧 revision 的 active grant 原子进入 `needs_refresh` 并退出默认推荐。新正文只有再次 confirm + 针对各 grant share 后才成为相应 scope 的团队默认版本；unshare 后 summary / slice / exact revision 都必须立即 fail-closed。
+
+卡片内容继承来源的敏感边界：若正文仍能识别某个私有项目、客户或 artifact，publication grant 不得超过相关 evidence ACL。只有 owner 将内容安全泛化、去除受限细节并确认新 revision 后，才允许扩大分享范围。
 
 ---
 
-## 7. 事件订阅提案
+## 7. 事件订阅（已实现）
 
 本 Route 不要求新增事件名。以下全部引用 07 已登记事件；实现状态、生产 surface、payload 和节流以 07 为准。
 
 | 事件 | Route 内部 action | Route 行为 |
 |---|---|---|
-| `workspace_enabled` | `adopt_owner_knowledge_history` | 固定接管边界，只枚举与 workspace 确定关联且位于接管前最近 14 天的历史窗口，建立有界 backfill / catch-up；不在事件线程读取正文或运行 LLM。 |
+| `workspace_enabled` | `adopt_owner_knowledge_history` | 仅当当时 `distill_enabled=true` 时快速建立 adoption；固定接管边界并枚举最近 14 天。它不是唯一入口，错过时由 policy-aware `service_reconcile` 补建。 |
 | `agent_session_started` | `open_observation_window` | 建立或恢复 window runtime，只记录安全引用。 |
 | `workspace_opened` | `bind_window_workspace_context` | 绑定 workspace 语境和已有来源，不生成用户卡片。 |
 | `agent_user_input_observed` | `mark_owner_expression_delta` | 更新 owner 输入 cursor hint；事件本身不携带正文。 |
 | `agent_response_observed` | `mark_agent_context_delta` | 只登记上下文边界；Agent 响应不能直接成为 owner evidence。 |
 | `agent_turn_completed` | `enqueue_window_delta` | 合并未消费增量为后台候选，不在每轮同步调用 LLM。 |
 | `agent_conversation_compacting` | `flush_window_delta` | 在压缩前把未消费增量加入后台队列。 |
+| `agent_conversation_compacted` | `resume_compacted_window` | 登记压缩后的安全边界并继续使用同一 consumer cursor，不把 compact summary 当作 owner 原话。 |
 | `agent_session_ended` | `flush_window_delta` | 会话结束时把剩余增量加入后台队列。 |
 | `agent_window_long_silence_observed` | `process_pending_user_knowledge` | 将 pending window 提高为适合后台处理的候选；不承诺立即完成。 |
-| `service_reconcile` | `resume_pending_user_knowledge` | 恢复 pending / retryable 的 backfill、catch-up、incremental 和中央备份任务。 |
+| `service_reconcile` | `reconcile_user_knowledge_policy_and_tasks` | 先按 LocalPolicies revision 创建 / suspend / reopen adoption epoch，再恢复允许的 backfill、catch-up、incremental、Proposal 和 Owner Command 同步任务。 |
 | `explicit_refresh` | `prioritize_pending_user_knowledge` | 用户明确要求更新 Handbook 时，提高已有候选和来源对账优先级；不绕过权限或证据门槛。 |
 
 不监听：
@@ -898,18 +1205,18 @@ Route 只声明订阅和内部适配，不安装 Route 专用 Hook。
 事件 payload 不承载聊天正文；正文由本机 Resolver 读取。
 ~~~
 
-### 7.2 当前生产状态与前置缺口
+### 7.2 已实现的生产与解析边界
 
-| 事件 / 来源 | 当前状态 | Route 要求 |
-|---|---|---|
-| `workspace_enabled`、`explicit_refresh`、`service_reconcile` | 已有生产入口。 | 可用于接管、优先级和恢复。 |
-| Agent lifecycle / turn 事件 | 已登记；不同 Agent 的默认 Hook 覆盖不同。 | 缺失时允许 transcript Resolver / reconcile 降级。 |
-| `agent_response_observed` | 生产 surface 仍不完整。 | 只作为 context marker，不能成为 owner evidence。 |
-| `agent_window_long_silence_observed` | 事件目录、通用窗口活动追踪器和 Sidecar 生产器均已实现。 | 直接复用；本 Route 只声明订阅，不自建 timer。 |
-| Conversation Inbox | 已在 Hook 事件节流前捕获 user / assistant final / compact summary，并提供单调 cursor、14 天 retention 和重复抑制。 | 直接复用同一份本机 inbox；本 Route 维护独立消费 cursor，不重复抓取正文。 |
-| Codex / Claude Code / Cursor Resolver | 已在设计演进 Route 实现原生窗口投影、workspace binding、coverage 和 HookInboxResolver。 | 抽到公共命名空间后复用；不允许用户蒸馏反向依赖 `design_thinking`。 |
+| 事件 / 来源 | 已实现行为 |
+|---|---|
+| `workspace_enabled`、`workspace_opened`、`explicit_refresh`、`service_reconcile` | 已由 Sidecar / setup 入口生产；User Route 建立或恢复 adoption、登记 marker，并只在 reconcile / long-silence / explicit refresh 执行有界后台治理。 |
+| Agent lifecycle / turn / compact 事件 | 通用 Hook Adapter 已归一为事件目录中的安全 payload；User Route 只登记 opaque window / session marker。某 Agent 缺少某个 Hook surface 时，由已绑定 transcript Resolver 与 reconcile 补齐来源，不伪造事件。 |
+| `agent_response_observed` | 已接入为 context marker；assistant final 可进入公共安全投影，但永远不能成为 owner claim evidence。 |
+| `agent_window_long_silence_observed` | 通用窗口活动追踪器、claim / fence 和 Sidecar 生产器均已实现；本 Route 只订阅，不自建 timer。 |
+| Conversation Inbox | Hook 事件节流前捕获 user / assistant final / compact summary，使用单调 cursor、14 天 retention、可信 attribution 和重复抑制；Design / User 共享一次捕获并维护独立 consumer cursor。 |
+| Codex / Claude Code / Cursor / Hook Inbox Resolver | 已位于公共 `conversation_sources.py`，实现确定性 workspace binding、安全投影、coverage、分页 history discovery 与 bound-source refresh；User 不依赖 `design_thinking` 私有 reader。 |
 
-正式订阅直接复用公共层已经收口的 window / session hash 和本机 opaque ref；本 Route 不重新生成身份，也不持久化原始外部会话 ID。
+正式订阅直接复用公共层已经收口的 window / session hash、本机 opaque source ref 和 Resolver coverage；本 Route 不重新生成身份，也不持久化原始外部会话 ID。Resolver 缺失或只覆盖部分历史时明确写 coverage 且不推进未成功 cursor。
 
 ---
 
@@ -924,52 +1231,67 @@ Route 只声明订阅和内部适配，不安装 Route 专用 Hook。
 | `explicit_owner_assertion_ref` | owner 明确解释、修正或确认某张卡的安全引用 | 可读取该次显式提交内容；优先级高于自动观察。 |
 | `owner_authored_knowledge_ref` | owner 已登记的术语表、方法文档、复盘、协作说明 | 按 workspace / artifact 权限读取必要片段。 |
 | `work_artifact_evidence_ref` | 代码、测试、设计、评审或交付 artifact 的摘要引用 | 只支持方法 / 判断 claim，不能用于人员评价。 |
-| `method_component_artifact_ref` | Playbook 步骤实际引用的 canonical artifact、组件 kind、hash 和 Resolver 状态 | `artifact_index_enabled=true` 时按 ACL 读取识别角色与接口所需的最小片段；长期不复制正文。 |
-| `existing_artifact_identity_ref` | 共享 Local Artifact Registry 或中央 Manifest 中的 artifact_id / resource_id 候选 | 只用于跨 Route 身份复用和去重，不允许凭摘要扩大读取权限。 |
+| `method_component_artifact_ref` | Playbook 步骤实际引用的 lart/cart base、User exact view、组件 kind、hash 和 Resolver 状态 | `artifact_index_enabled=true` 时按 owner-private aview/cview 与 active grant 读取识别角色与接口所需的最小片段；长期不复制正文。 |
+| `existing_artifact_identity_ref` | 共享 Local Artifact Registry 或中央 Manifest 中的 lart/cart base 与 aview/cview 候选 | base 只用于跨 Route 身份复用和去重；读取必须另选授权 view，不能凭摘要或 Route 1 project ACL 扩权。 |
 | `existing_user_card_revision_ref` | 当前 owner 已有卡片的 compact revision / durable content ref | 用于 continuity、relation 和 conflict 判断。 |
 
 #### 8.1.1 复用公共 Conversation Governance Runtime
 
-以下能力已经由设计演进 Route 验证，不进入用户蒸馏的重复开发范围：
+以下公共能力已按最终契约实现；表格只描述当前运行边界：
 
-| 公共能力 | 复用口径 |
+| 公共能力 | 当前实现边界 |
 |---|---|
 | `EventDefinitionRegistry` / `ContextEventDispatcher` / `RouteRegistry` | 只新增 Route 注册和订阅，不修改 Dispatcher 算法。 |
 | 通用 Hook Adapter 与 Sidecar 事件入口 | 继续负责多 Agent Hook 归一、事件节流和安全 payload；不安装用户蒸馏专用 Hook。 |
 | `ConversationInbox` | 一次捕获供多 Route 消费；保留 user、assistant final 和原生 compact summary，排除 reasoning、tool、patch 和过程播报。 |
-| Codex / Claude Code / Cursor / HookInbox Resolver | 复用 workspace 绑定、原生 turn 投影、14 天时间过滤、安全读取和 coverage。 |
+| Codex / Claude Code / Cursor / HookInbox Resolver | 复用 workspace 绑定、原生 turn 投影、安全读取和 coverage；时间窗口由 consumer policy 注入，本 Route 为 14 天，Design 为 30 天。 |
 | adoption / source inventory / backfill / catch-up / incremental | 复用固定 boundary、bootstrap cursor、live high watermark、失败不推进和接管期间不丢增量。 |
-| 后台任务队列 | 复用任务合并、优先级、claim、retry、指数退避和重启恢复；当前增量高于 catch-up，高于历史 backfill。 |
-| 内容 hash 与 cursor 幂等 | 复用同一 Route 内的精确重复抑制和跨 Agent 内容 hash 去重。 |
-| Generated Route Asset revision 基础能力 | 复用完整正文、不可变 revision、hash 校验、latest 和中央恢复算法；存储路径和中央类型校验需从 `design_evolution` 泛化。 |
-| Central Proposal / canonical revision engine | 复用 Proposal 持久队列、proposal idempotency、base / parent revision、兼容 rebase、冲突分支、canonical ack 和换机恢复；身份候选与 merge policy 由各 Route 注入，不能复用 Design Route 的跨 owner 对象身份。 |
 
-这些实现当前部分位于 `plugin/design_thinking/`。正确落地顺序是先抽取：
+| 最终公共契约（已实现） | 已落地边界 |
+|---|---|
+| Source identity / locator vault / attribution-aware Inbox | 拆分 source / generation / projection / consumer identity；locator 只进 vault；新记录带可信 actor / endpoint / speaker / attribution。 |
+| Conversation control plane | Route-isolated staged cursor、processing unit、batch、公平预算、可回收 lease、retry、WAL / Effect receipt；当前增量高于 catch-up，高于 backfill。 |
+| Generated Route Asset Repository | local / canonical 双时间线、不可变完整 revision、named heads、revision 授权、WAL commit、change feed 和分页恢复；正文策略由 Route 注入。 |
+| Generated Proposal Engine | 安全 envelope、durable outbox、proposal idempotency、canonical base CAS、terminal receipt / sync、冲突分支和 worker lease；User 策略注入 owner / sense / confirmation 规则。 |
+| AuthenticatedPrincipal + Governed Scope Directory | Proposal、catalog、Owner Command、delete、share 与 Artifact grant 使用同一 principal；scope / membership / ACL version 由工程事实源解析。 |
 
-~~~text
-plugin/conversation_governance/
-  models.py       # TranscriptSource / Message / Chunk / Coverage
-  resolvers.py    # Codex / Claude Code / Cursor / HookInbox
-  adoption.py     # boundary / source inventory / backfill / catch-up
-  scheduler.py    # merge / priority / budget / retry / cursor
-  projection.py   # 窗口安全投影 builder 与无正文 projection index
-~~~
-
-然后由 `design_thinking` 和 `user_distillation` 依赖公共层。禁止把现有文件复制一份改名，也禁止 `user_distillation -> design_thinking` 的反向依赖。
-
-抽取时必须修正三项通用契约：
+最终代码已经抽到 Route 无关模块并由装配根强制注入：
 
 ~~~text
-transcript_ref_id 与 lookback / projection query 分离：同一原生聊天不能因两个 workspace 启用时间不同而获得两个事实身份。
-Conversation Inbox 记录安全 owner_user_id / actor scope：用户蒸馏不能只凭 role=user 认定当前 owner。
-source inventory 可以共享；last_processed_cursor、negative cache 和 detector version 必须按 Route 隔离。
+plugin/conversation_models.py
+plugin/conversation_sources.py
+plugin/conversation_runtime.py
+plugin/generated_assets/
+plugin/artifact_registry/
+central/generated_assets.py
+central/artifact_registry.py
+contracts/governance.py
 ~~~
+
+`design_thinking` 和 `user_distillation` 只依赖公共层；代码中不存在复制的 scheduler / reader，也不存在 `user_distillation -> design_thinking` 的反向依赖。
+
+公共运行时遵循以下契约：
+
+~~~text
+source_ref_id / source_generation / projection_ref_id / consumer_binding_id 分离；lookback 和 projection version 不进入事实身份。
+绝对 transcript locator 只进入 Source Catalog vault，不进入 Route runtime、Proposal、audit 或 LLM。
+Conversation Inbox 写 actor_user_id / endpoint hash / speaker role / attribution status；缺少可信 attribution 的记录不能进入自动 owner claim。
+source inventory 与 projection digest 可以共享；processing unit、staged cursor、negative cache 和 outcome digest 必须按 Route 隔离。
+running task 使用可回收 lease；Effect receipt 与 stage cursor 在 WAL / transaction 内提交，重放不新增 revision。
+公共 scheduler 支持 projection batch；User triage 批量处理，Design 可保留自己的 batch policy。
+~~~
+
+User consumer partition 使用 `owner + workspace adoption`，不能只建立一个全局 owner boundary：后来启用的新 workspace 仍需独立接管自己的最近 14 天历史。跨 workspace 的 owner evidence 去重发生在 durable Evidence Ledger，不通过共享 adoption cursor 完成。
+
+RouteRegistry 只装配公共 consumer 与完整 User Route；`service_reconcile` 从授权事实源建立和续接 adoption。公共 Runtime、Generated Repository、Artifact Registry、权限与中央治理必须同时可用，不能由 Route 私自维护第二套 scheduler、reader 或 writer。
+
+User consumer 只接受 `projection_version=user-work-anchor.v2`：内容必须是经过可信 attribution 的 owner 用户消息锚点，不接受其它 projection version，也不在 Evidence 中保留版本 fallback。
 
 设计演进对某个分片判定“不是设计活动”，不能证明其中没有个人术语或方法；不同 Route 只能共享来源和安全投影，不能共享语义 negative result。
 
 Route 不扫描任意聊天目录，不枚举其他 owner 的历史，不按主题相似度扩大到用户全部对话。首次历史发现必须由 Agent 专用 Resolver 用 workspace root、记录 cwd、repo fingerprint 或 Agent project binding 等确定性证据绑定。
 
-同样，Route 不扫描任意文件目录寻找“看起来像方法”的 md。只有已在材料中被实际引用、由 owner 显式登记、由 Agent Resolver 提供稳定 artifact ref，或已在 Local Artifact Registry 中存在的文件，才能成为方法组件候选。
+同样，Route 不扫描任意文件目录寻找“看起来像方法”的 md。只有已在材料中被实际引用、由 owner 通过 Artifact Registry 操作明确登记、由 Agent Resolver 提供稳定 artifact ref，或已在 Local Artifact Registry 中存在的文件，才能成为方法组件候选。旧 `discover-personal`、`ctx artifact` 和 generic file Manifest writer 已删除；个人根目录配置只授权 Resolver 回读，不会产生扫描任务。
 
 ### 8.2 Material
 
@@ -1010,14 +1332,14 @@ MethodComponentMaterial
 ExistingArtifactIdentityBundle
   - exact canonical match
   - owner + source namespace 内 top K identity candidates
-  - route claims / resource_id / hash / locator availability
+  - lart/cart base / route claims / isolated aview/cview / hash / locator availability
   - 工程生成，LLM 不负责身份归一
 
 ExistingUserCardBundle
   - verified owner + card type + governed scope / domain 内 top K compact canonical cards
-  - canonical resource_id / latest owner revision / content hash
-  - review_state / latest shared revision
-  - known provisional redirect / pending branch digest
+  - canonical resource_id / latest_owner head ref / content hash
+  - confirmation_state / maintenance_state / ACL-filtered latest_shared grant refs
+  - known local -> canonical binding / terminal receipt / pending branch digest
   - candidate relation refs
 
 UserKnowledgeEvidenceBundle
@@ -1030,12 +1352,15 @@ UserKnowledgeEvidenceBundle
 
 ### 8.3 游标、hash 与幂等
 
-每个本机来源维护：
+每个 consumer binding 独立维护，主键不能只是 source：
 
 ~~~text
+CursorKey = route_scope + owner_user_id + adoption_id + source_ref_id + source_generation
 last_observed_cursor
 last_queued_cursor
-last_processed_cursor
+last_triaged_cursor
+last_evidence_committed_cursor
+deep_candidate_queue_ref
 last_successful_material_hash
 source_inventory_revision
 coverage / source_unavailable_reason
@@ -1047,10 +1372,11 @@ updated_at
 ~~~text
 重复事件只合并 marker，不重复排队同一 cursor range。
 相同 source range + material hash + detector version 幂等 no-op。
-同一 transcript_ref_id + native turn / cursor range 在多个 workspace 中只能作为同一份 owner evidence 计数一次。
+同一 source 绑定多个 workspace / adoption epoch 时各自拥有 cursor，先消费的 binding 不能推进其它 binding；Evidence Ledger 再按 owner + source generation + native turn / range identity 跨 binding 只计一次。
 source projection hash 可以跨 Route 共享；processed hash 和 negative cache 必须包含 route_scope / detector version。
 没有可复用用户知识时写按 card type 区分的 negative cache。
 正式 revision、candidate 或 negative cache 与 cursor advance 原子提交。
+triage / evidence 已 durable 提交后推进对应 stage cursor；deep extraction 延迟时消费 deep candidate，不重新 triage 原聊天。
 Source Resolver、LLM 或 Effect 失败时不推进游标。
 多个高频事件合并为一个 pending window task。
 owner correction 即使只出现一次，也不能被旧 cursor 的回补结果覆盖。
@@ -1061,7 +1387,9 @@ Playbook revision 必须固定当时的 component slot、target artifact 和 exp
 ### 8.4 首次接管与跨 Agent 历史回补
 
 ~~~text
-workspace_enabled.created_at -> adoption_boundary_at
+eligibility_at = max(distill policy epoch start, workspace enable generation time, runtime bootstrap time)
+  -> adoption_boundary_at = eligibility_at（workspace_enabled 仅作快速调度机会）
+  -> adoption_id = owner + workspace + policy_revision + workspace_generation + runtime_bootstrap_epoch
   -> history_window_start_at = adoption_boundary_at - 14 days
   -> 每个已支持 Agent Resolver 枚举当前 owner、与 workspace 确定关联的 transcript ref
   -> 按消息 / turn 真实时间戳排除 14 天窗口之前的记录；时间戳缺失不进入自动回补
@@ -1074,6 +1402,8 @@ workspace_enabled.created_at -> adoption_boundary_at
   -> backfill 完成后处理 catch-up range
   -> 追平后进入普通 incremental
 ~~~
+
+历史发现不是一次无界扫描。每次 discovery 最多读取并解析 200 个 transcript 候选，游标由公共 Registry 按 Codex、Claude Code、Cursor 等 Resolver 的注册顺序持久推进；候选页未读完时，一小时后继续下一页，全部穷尽后才进入 24 小时低频发现周期。首次显式 reconcile 完成第一候选页后即可关闭 bootstrap 状态，后续普通 reconcile 只刷新已经绑定的 transcript 和 Hook Inbox，不会因任务重试反复重读全历史。候选文件的轻量枚举可以覆盖事实源目录，但 workspace binding、消息投影、Artifact observation 和正文解析只在当前有界页内执行。
 
 工程去重至少使用：
 
@@ -1109,23 +1439,85 @@ Resolver 不可用、历史删除或只能读取部分区间时保存 `source_un
   -> 生成 candidate / revision / negative cache，并原子推进该 Route cursor
 ~~~
 
-成本边界必须是显式配置且有保守的有限默认值：
+成本边界由“所有本机 Route 共享的外层预算”和“User Route 自己的语义预算”同时约束；通过任意一层都不能绕过另一层。
+
+共享外层 `LocalLLMBudgetLedger` 的默认值为：
+
+| 外层配置 | 默认 | 含义 |
+|---|---:|---|
+| endpoint 全 Route 调用总量 / UTC day | 128 | 同一 endpoint 上 Route 1、Design、User 及其它本机 Route 共用。 |
+| workspace 全 Route 调用总量 / UTC day | 48 | 同一 workspace 的所有 Route 共用。 |
+| endpoint 为 `explicit_refresh` 保留 | 16 | 后台最多先用 112 次；保留量只识别事件 action，不是 User 的 owner teach / correct 额度。 |
+| workspace 为 `explicit_refresh` 保留 | 8 | 后台最多先用 40 次；不增加 48 的总上限。 |
+| 单次后台事件 LLM wall-clock deadline | 300 秒 | deadline 覆盖同一事件内所有 workspace / Route；provider timeout 取剩余时间，耗尽后剩余任务 deferred。 |
+
+外层账本按 UTC day、endpoint、workspace、route、event 和稳定 operation id 原子记账。User 的 triage、deep extraction 和需要 LLM 的 owner draft 都要先通过该外层；User 自己的 32/day 或 cycle 尚有余额，不代表可以突破 128 / 48 或 300 秒。
+
+User 自动蒸馏层使用以下有界配置：
 
 ~~~text
-max_windows_per_triage_batch       # 第一版建议不超过 8
+max_windows_per_triage_batch
 max_triage_calls_per_cycle
 max_deep_calls_per_cycle
 max_llm_input_tokens_per_cycle
+max_llm_output_tokens_per_cycle
 max_background_llm_calls_per_owner_per_day
 max_background_llm_input_tokens_per_owner_per_day
-reserved_explicit_owner_calls_per_day
+max_background_llm_output_tokens_per_owner_per_day
+max_cards_per_deep_response
+max_card_body_chars
+explicit_owner_draft_calls_per_day
 ~~~
+
+当前实现使用以下有限默认值并允许部署覆盖：
+
+| 配置 | 默认 |
+|---|---:|
+| `max_windows_per_triage_batch` | 3 |
+| `max_triage_calls_per_cycle` | 2 |
+| `max_deep_calls_per_cycle` | 2 |
+| `max_llm_input_tokens_per_cycle` | 48,000 |
+| `max_llm_output_tokens_per_cycle` | 12,000 |
+| `max_background_llm_calls_per_owner_per_day` | 32 |
+| `max_background_llm_input_tokens_per_owner_per_day` | 320,000 |
+| `max_background_llm_output_tokens_per_owner_per_day` | 80,000 |
+| `max_cards_per_deep_response` | 6 |
+| `max_card_body_chars` | 12,000 |
+| `explicit_owner_draft_calls_per_day` | 8（独立账本） |
+
+`max_windows_per_triage_batch=3` 是当前 `cycle_batch_size` 的真实默认值。一个 cycle 是后台 worker 对某个 owner consumer partition 的一次有界 claim / process / commit；同一 cycle id 重试不重新获得预算。User 本机自动预算固定使用持久化 UTC day key，不能因本机时区或进程重启重复发放额度。所有调用同时受 call、input token、output token、cards 数量和字段长度上限；模型返回超限时整次输出不进入正式资源，只允许一次受控 schema repair，仍超限则 retry / reject，不能静默截断正文。
+
+预算必须在调用前原子 reservation，不能调用后再记账：
+
+~~~text
+reserve_llm_budget(llm_operation_id, owner_day, max_calls=1, max_input, max_output)
+  -> 与并发 worker 共享同一 WAL transaction；额度不足不发请求
+  -> 调用完成后 settle actual usage 并退还未使用 reservation
+  -> 请求尚未发出即崩溃：lease expiry 可全额释放
+  -> 已发出但结果未知：按预留上限计费，除非 provider request receipt 能证明未执行
+  -> 同 llm_operation_id 重放只能读取原 reservation / settlement
+~~~
+
+插件侧自动 `per_owner_per_day=32` 是同一 Sidecar / device 内跨 Agent 共享的设备级上限，并且仍包含在共享外层的 endpoint / workspace 额度中；它不宣称跨设备全局。自然语言 teach / correct 的 `explicit_owner_draft_calls_per_day=8` 使用独立的 User owner-draft ledger（默认 input 320,000、output 32,000 token / UTC day），不会被自动历史蒸馏消耗；这 8 次也不是共享外层为 `explicit_refresh` 保留的 endpoint 16 / workspace 8。
+
+中央 Steward 另有按 verified owner 聚合、跨 endpoint 共享的服务端预算，不能让多台设备分别领取完整额度：
+
+| 中央配置 | 默认 |
+|---|---:|
+| `max_proposals_per_owner_batch` | 16 |
+| `max_central_llm_calls_per_owner_per_day` | 32 |
+| `max_central_llm_input_tokens_per_owner_per_day` | 320,000 |
+| `max_central_llm_output_tokens_per_owner_per_day` | 80,000 |
+
+中央 owner-day 同样固定为 UTC day，使用调用前 reservation / settle，主键包含 verified owner + central operation id，所有 endpoint 共用。超额 Proposal 保持 durable `ProposalStatus.phase=budget_deferred` 并通过 status / change feed 暴露；终态 receipt 尚不存在。任务不丢弃、不阻塞已提交 canonical 卡读取。confirm / share / unshare / revoke / delete 等确定性 Owner Command 不调用中央 LLM，也不消耗该预算。
+
+confirm、share、unshare、revoke、delete 和 exact structured edit 的确定性部分不调用 LLM，也不受 LLM 日额度阻塞。自然语言 teach / correct 需要生成 draft 时使用 reserved explicit budget；额度耗尽则保存安全显式输入为 owner-pending draft request，允许 owner 直接结构化编辑，不能丢失或冒充已完成。
 
 任何 `0`、缺省或配置错误都不能解释为 unlimited。达到预算后：
 
 ~~~text
 任务进入 budget_deferred，不算失败，不指数退避。
-不推进尚未治理的 Route cursor。
+不推进尚未完成当前 durable stage 的 cursor；已经提交的 triage / evidence stage 不回退。
 当前窗口优先于历史 backfill；owner 显式 teach / correct 使用预留的显式操作额度，不能被自动历史队列耗尽。
 保留 remaining source count、oldest pending time 和 coverage reason。
 下一维护周期在预算恢复后继续；不要求为“最终收敛”突破预算。
@@ -1148,11 +1540,11 @@ ContextEvent
   -> SourceCollector 只为 admitted 或显式 owner 操作的候选解析 expression、artifact、component 和已有 card revision
   -> MaterialBuilder 构建 OwnerExpressionMaterial / MethodDemonstrationMaterial / MethodComponentMaterial / EvidenceBundle
   -> Detector 输出 lexicon / lens / playbook / protocol / component contract / relation / safety signal
-  -> RouteRule 生成 candidate、本机 provisional / canonical-base revision、User Knowledge Change Proposal、pending、negative cache、promotion hint 或 no-op
+  -> RouteRule 生成 candidate、本机 local revision、canonical-base Proposal、pending、negative cache 或 no-op
   -> Ability 只生成 ContextEffect
   -> EffectApplier 原子写 runtime / cache / durable resource / queue / audit
   -> 中央异步按同一 owner 的 top K canonical candidates 执行 new / evolve / duplicate / new_sense / conflict / supersede
-  -> 客户端应用 canonical ack、provisional redirect 和已接受 base revision
+  -> 客户端通过 receipt / sync 应用 local → canonical binding、terminal state 和 accepted base
 ~~~
 
 事件快路径只登记安全 marker、cursor、source inventory 和 pending task。正文读取、批量 triage、语义抽取和卡片治理进入通用后台 worker；Route 不创建自己的计时器或轮询器。预算不足时任务保持 `budget_deferred`，不能为了清空历史队列连续调用 LLM。
@@ -1166,13 +1558,13 @@ ContextEvent
 | Detector | 输入 | Signal | AI / 工程分工 |
 |---|---|---|---|
 | `UserWorkKnowledgeAdmissionDetector` | 多个 WorkKnowledgeAdmissionMaterial | `admitted_work_candidate` / `unbound_work_candidate` / `rejected` | LLM 判断 work domain、owner specificity、future use、reuse horizon、actionability 和 transfer；工程校验 scope candidate、权限、枚举和 rejection reason。 |
-| `UserKnowledgeBatchTriageDetector` | admitted admission results + compact existing card anchors | `candidate_anchor_found` / `needs_more_evidence` / `no_user_knowledge_signal` | 识别可能 card type 和 candidate anchor；不能生成正式卡、owner 定义或人格结论。第一版可与 Admission 共用一次 batch LLM 输出，不允许串行重复调用。 |
+| `UserKnowledgeBatchTriageDetector` | admitted admission results + compact existing card anchors | `candidate_anchor_found` / `needs_more_evidence` / `no_user_knowledge_signal` | 识别可能 card type 和 candidate anchor；不能生成正式卡、owner 定义或人格结论。当前与 Admission 共用一次 batch LLM 输出，不允许串行重复调用。 |
 | `UserLexiconCandidateDetector` | OwnerExpressionMaterial | `lexicon_candidate_found` / `ambiguous_term_usage` | LLM 识别个人义项、例子和边界；工程固定 owner、surface form、source range。 |
 | `UserJudgmentLensDetector` | expression + decisions / examples | `judgment_lens_candidate_found` | LLM 提取领域判断逻辑；禁止扩写人格和泛价值观。 |
 | `UserMethodPlaybookDetector` | expression + demonstration + artifact evidence | `method_candidate_found` | LLM 提取步骤、分支、质量门和失败模式；工程验证 evidence refs。 |
 | `UserMethodComponentDetector` | playbook step + MethodComponentMaterial | `method_component_found` / `unresolved_component_slot` | LLM 只判断组件角色和接口契约；工程解析 artifact identity、ACL、hash、content strategy 和可用性。 |
 | `UserCollaborationProtocolDetector` | 多次协作 evidence | `protocol_candidate_found` | LLM 生成可执行约定；团队分享必须 owner 确认。 |
-| `UserKnowledgeContinuityDetector` | candidate + owner / type 内本机卡与已同步 canonical anchors | `new` / `evolve` / `duplicate` / `conflict` / `new_sense` | 插件侧结果只用于形成 Proposal 和本机 provisional 关系，不能宣布全局 canonical；LLM 只能引用候选集内 opaque `card_ref_id`，工程管理身份和 revision。 |
+| `UserKnowledgeContinuityDetector` | candidate + owner / type 内本机卡与已同步 canonical anchors | `new` / `evolve` / `duplicate` / `conflict` / `new_sense` | 插件侧结果只用于形成 Proposal 和本机 local 关系，不能宣布全局 canonical；LLM 只能引用候选集内 opaque `card_ref_id`，工程管理两条身份 / revision 时间线。 |
 | `UserKnowledgeRelationDetector` | candidate + top K related cards | `relation_candidate_found` | LLM 建议受控关系；工程校验 relation enum 和 owner 边界。 |
 | `UserKnowledgeEvidenceDetector` | claim + EvidenceBundle | `sufficient` / `insufficient` / `contradicted` | LLM 判断语义一致性；工程校验 evidence cluster 数量和独立性。 |
 | `UserDistillationSafetyDetector` | 任意 candidate | `privacy_or_profile_risk` / `performance_inference_risk` | 确定性敏感扫描优先，LLM 辅助识别画像、冒充和人员评价。 |
@@ -1188,24 +1580,25 @@ ContextEvent
 | `unbound_work_to_expiring_candidate` | 专业工作属性可能成立，但 work scope、future use 或 transfer basis 不足 | 只写本机最小候选和 missing evidence，默认 90 天 TTL；不深度抽取、不上传。 |
 | `admitted_work_to_card_triage` | 六道工作知识闸门通过 | 进入 card type / candidate anchor triage 和 evidence ledger。 |
 | `triage_negative_to_negative_cache` | 已准入工作材料仍没有目标 card signal | 按 card type / detector version 写 negative cache并提交 cursor。 |
-| `budget_exhausted_to_deferred` | 当前 cycle / owner day 调用数或 token 达到上限 | 标记 `budget_deferred`，不调用 LLM、不推进 cursor、不算失败。 |
+| `budget_exhausted_to_deferred` | 当前 cycle / owner day 调用数或 token 达到上限 | 标记 `budget_deferred`，不调用 LLM、不推进尚未完成的当前 stage；已 durable 提交的 triage / evidence stage 不回退。 |
 | `explicit_owner_claim_to_candidate` | owner 明确解释 / 修正一项已通过工作知识准入的内容 | 建立高优先级本机 candidate，保留 claim_basis；显式不代表可绕过生活 / 私人 / scope 安全边界。 |
 | `single_observation_to_inferred_candidate` | 已准入但只有一次观察且无明确解释 | 本机 inferred candidate，不形成可分享卡。 |
-| `sufficient_claim_to_card_proposal` | 达到该 card type 门槛、风险低 | 先写本机正式完整 provisional revision；upload 允许时以最近 canonical base 生成 User Knowledge Change Proposal，不把本机判断直接发布为 canonical。 |
-| `owner_confirmation_to_confirmed_proposal` | owner 审阅并确认当前正文 | 本机 durable 记录 owner-confirmed revision；已有 canonical base 时提交高优先级 confirm Proposal，中央 ack 前不扩大团队 ACL。 |
-| `resolved_component_to_local_dependency` | 组件已由 Local Artifact Registry 精确解析 | 复用 artifact_id / resource_id，写 component ref 和方法依赖边。 |
+| `sufficient_claim_to_card_proposal` | 达到该 card type 门槛、风险低 | 先追加本机正式完整 local revision；upload 允许时把该固定 revision 与最近 canonical base 组成 User Knowledge Change Proposal，不把本机判断直接发布为 canonical。 |
+| `owner_confirmation_command` | authenticated owner 确认 exact local / canonical revision + hash | local_only 时 CAS 推进本机 confirmed ref；canonical 时走确定性 Owner Knowledge Command，原子更新 confirmation state 与 latest_owner_confirmed，不调用治理 LLM。 |
+| `resolved_component_to_local_dependency` | 组件已由 Local Artifact Registry 精确解析 | 复用 ArtifactHandle，写 component ref 和方法依赖边。 |
 | `unresolved_component_to_slot` | 只知道组件角色或名称，无法安全解析 artifact | 保留接口契约和 unresolved slot，不扫描整台设备、不伪造资源。 |
 | `formal_playbook_component_to_manifest` | 正式 Playbook 引用组件、metadata 安全且 upload policy 允许 | 已有中央资源则只写关系；否则提交 metadata-only Method Component Manifest，绝不携带组件正文。 |
 | `restricted_component_to_redacted_relation` | 组件敏感、越界、不可读或 ACL 小于 Playbook ACL | 不提交标题 / 路径 / 摘要；只保留受限角色、接口和 unavailable reason。 |
 | `correction_to_revision_proposal` | owner 修正 term / lens / method / protocol | 本机生成高优先级 correction revision 和 Proposal，旧义项进入历史；中央不能被更旧自动观察覆盖。 |
-| `conflict_to_pending` | 可信 evidence 冲突 | 保留最近 confirmed revision，review_state=conflict。 |
-| `canonical_ack_to_identity_mapping` | 中央返回 new / evolve / duplicate / new_sense / supersede | 原子写 canonical ID、accepted revision 和 provisional redirect；关系与后续提案切到 canonical ID。 |
+| `conflict_to_pending` | 可信 evidence 冲突 | 保留最近 confirmed revision，写 `maintenance_state=conflict`。 |
+| `canonical_receipt_to_identity_binding` | 中央 receipt 返回合法 engine action + User route decision | 原子写 local → canonical binding 和 accepted base；新关系使用 canonical binding，历史 local revision 不改写。 |
 | `canonical_conflict_to_review` | 中央返回 identity / revision conflict | 保留本机分支与最近 canonical revision，进入 review，不静默覆盖。 |
 | `no_reusable_knowledge_to_negative_cache` | 分片没有目标知识 | 按 source range + card type 写 negative cache。 |
 | `profile_risk_to_reject` | 人格、心理、敏感属性、能力 / 效率评价 | 不建卡，写安全审计。 |
 | `confirmed_card_to_share_hint` | owner-confirmed 且风险低 | 只写卡片级分享 hint，不自动扩大 ACL。 |
-| `playbook_to_promotion_hint` | Playbook 结构达到可执行门槛 | 写 skill / capability candidate；不自动提升。 |
-| `published_cards_to_expertise_lens` | 存在可见 confirmed cards | 工程派生问题 / 领域 lens，不打人员分。 |
+| `owner_share_command` | authenticated owner 指定 exact confirmed revision、scope、ACL version | CAS 创建 / 更新 grant 与 `latest_shared[grant_id]`，原子发布该 scope search / Handbook 投影。 |
+| `owner_unshare_command` | authenticated owner 指定 active grant | CAS 撤销该 grant 和对应投影；不影响其它 grant 或 owner-private revision。 |
+| `owner_revoke_or_delete_command` | authenticated owner + lifecycle epoch CAS | 先 fail-closed 失效 heads / grants / search / relations，再按 receipt 跟踪 revoke / purge；stale Proposal 不得复活。 |
 
 ### 10.3 Ability / Effect
 
@@ -1214,27 +1607,27 @@ ContextEvent
 | `UpdateUserObservationWindowAbility` | `UpsertObservationWindowRuntime`。 |
 | `RegisterUserDistillationAdoptionAbility` | `UpsertAdoptionBoundary` / `UpsertSourceInventory` / `UpdateCoverage`。 |
 | `EnqueueUserDistillationTaskAbility` | `UpsertPendingRouteTask`。 |
-| `WriteUserDistillationBudgetAbility` | `ConsumeGovernanceBudget` / `MarkBudgetDeferred` / `UpdateBudgetCoverage`。 |
+| `WriteUserDistillationBudgetAbility` | `ReserveGovernanceBudgetCAS` / `SettleGovernanceBudgetUsage` / `MarkBudgetDeferred` / `UpdateBudgetCoverage`；LLM 请求前预占，不能事后超扣。 |
 | `WriteUserWorkAdmissionAbility` | `AppendAdmissionCheckpoint` / `UpsertExpiringUnboundCandidate` / `WriteAdmissionNegativeCache`。 |
-| `WriteUserKnowledgeEvidenceAbility` | `UpsertEvidenceSummary`；不含 raw chat。 |
+| `WriteUserKnowledgeEvidenceAbility` | `AppendDurableEvidenceClaim` / `UpsertEvidenceIndex`；只写安全 summary、HMAC digest 和 coverage，不含 raw chat。 |
 | `WriteUserKnowledgeCandidateAbility` | `UpsertLocalCandidate`。 |
-| `CommitUserKnowledgeCardAbility` | `AppendDurableCardRevision` / `SetLatestLocalCardRevision` / `UpsertLocalResourceManifest`；中央 ack 前标记 provisional / pending_canonical。 |
-| `EnqueueUserKnowledgeProposalAbility` | `UpsertCentralUserKnowledgeProposalTask`；只携带安全 Proposal 和 durable proposed content ref，不携带原始 evidence。 |
-| `ApplyCanonicalCardAckAbility` | `UpsertCanonicalCardMapping` / `RedirectProvisionalResource` / `SetAcceptedBaseRevision` / `RebindPendingRelations`。 |
+| `CommitUserKnowledgeCardAbility` | `AppendLocalGeneratedRevision` / `SetLocalHead` / `UpsertLocalGeneratedAsset`；local ID 永久不变。 |
+| `EnqueueUserKnowledgeProposalAbility` | `EnqueueGeneratedRouteProposal`；固定 local revision、canonical base、安全正文 / delta 和 evidence digest，不携带原始 evidence。 |
+| `ApplyCanonicalCardReceiptAbility` | `ApplyCanonicalBinding` / `SetAcceptedCanonicalBase` / `ResolvePendingRelations`；只消费公共 Engine 终态 receipt。 |
+| `ApplyOwnerKnowledgeCommandAbility` | `SetRevisionConfirmationCAS` / `UpsertOrWithdrawPublicationGrantCAS` / `AdvanceNamedHeadGeneration` / `AdvanceLifecycleEpoch` / `InvalidateSearchAndHandbook` / `AppendCommandReceiptAndChangeFeed` / `ScheduleDeletePurge`。 |
 | `UpsertUserKnowledgeRelationAbility` | `UpsertTypedCardRelation`。 |
-| `RegisterLocalMethodArtifactAbility` | `UpsertLocalArtifactRef` / `AttachRouteClaim`；只在本机保存 locator。 |
+| `RegisterLocalMethodArtifactAbility` | `ResolveOrRegisterArtifact` / `AttachRouteClaimCAS`；locator 只进入公共 Registry vault。 |
 | `UpsertMethodDependencyAbility` | `UpsertMethodComponentRef` / `UpsertMethodDependencyEdge` / `UpdateComponentIndex`。 |
-| `EnqueueMethodComponentManifestAbility` | `UpsertCentralManifestTask` / `UpsertCentralMethodComponentRelationTask`；effect 不含组件正文。 |
-| `RebuildUserHandbookIndexAbility` | `UpsertDerivedHandbookIndex` / `UpsertDerivedExpertiseLens`。 |
+| `EnqueueMethodComponentManifestAbility` | `EnqueueArtifactRegistryCommand(operation=publish_manifest)`；terminal receipt 应用 cart base + owner-private User cview binding 后再 `UpsertCentralMethodComponentRelationTask`，effect 不含组件正文。 |
+| `RebuildUserHandbookIndexAbility` | `UpsertDerivedHandbookIndex`；只写 ACL-aware card refs。 |
 | `WriteUserDistillationPendingAbility` | `AppendReviewHint` / `MarkRetryable`。 |
 | `WriteUserDistillationNegativeCacheAbility` | `WriteNegativeCache`。 |
 | `WriteCardShareHintAbility` | `AppendRouteHint`，不执行发布。 |
-| `WriteCardPromotionHintAbility` | `AppendCapabilityCandidateHint`，不创建 skill / capability。 |
 | `EnqueueUserCardBackupAbility` | local_only 模式切换为允许上传时，基于 durable revision 生成 Proposal；不能绕过 canonical 归并直接覆盖中央资源。 |
 | `AdvanceUserDistillationCursorAbility` | `AdvanceProcessedCursor`；只在治理结果原子成功后提交。 |
 | `WriteUserDistillationAuditAbility` | `AppendEventLog` / `AppendGovernanceLog`。 |
 
-LLM 不能直接写资源、创建 canonical card_id、增加 revision、推进 cursor、确认卡片、发布卡片、评价人员或创建团队 capability。插件侧 LLM 只能建议 candidate match；中央 canonical ID、revision 顺序、redirect 和 ACL 由工程层提交。
+LLM 不能直接写资源、创建 canonical resource_id、增加 revision、推进 cursor、确认卡片、发布卡片、评价人员或创建团队 capability。插件侧 LLM 只能建议 candidate match；中央 canonical ID、revision 顺序、binding、grant 和 ACL 由工程层提交。
 
 ---
 
@@ -1242,31 +1635,33 @@ LLM 不能直接写资源、创建 canonical card_id、增加 revision、推进 
 
 | 路径 | 内容 |
 |---|---|
-| `runtime/conversation-inbox/index.json` | 多 Route 共用的 workspace / agent / window、high watermark、retention coverage 和安全 owner scope；不含正文。 |
 | `queue/conversation-inbox/{inbox_ref_id}.jsonl` | Hook 捕获的 user / assistant final / compact summary；多 Route 共用、仅本机、14 天 retention，禁止中央发布。 |
-| `runtime/conversation-governance/source-inventory.json` | 公共稳定 transcript_ref、Agent、workspace binding、projection version 和 coverage；不保存 Route 语义结论。 |
-| `runtime/user-distillation/windows.json` | 本 Route 对共享 window 的 pending / processed 状态；不复制 inbox 正文。 |
-| `runtime/user-distillation/cursors.json` | observed / queued / processed cursor。 |
-| `runtime/user-distillation/adoptions.json` | owner 级 adoption boundary、固定 14 天历史窗口、Route cursor、coverage、backfill / catch-up；引用公共 source inventory。 |
-| `runtime/user-distillation/budgets.json` | cycle / owner-day 的 triage、deep call 和 input token 消耗，budget deferred 数量与最老 pending 时间。 |
-| `queue/routes/user_distillation/pending.jsonl` | 合并后的 backfill、incremental、retry 和 reconcile 任务。 |
+| `runtime/conversation-governance/source-catalog.vault` | 公共稳定 source_ref / generation、Agent、workspace binding、attribution 和受保护 locator；Route 只持 opaque ref。 |
+| `runtime/conversation-governance/control.db` | `conversation_governance.v4`；WAL / transaction 管理 consumer adoption、staged cursor、pending、lease、budget、processing unit、Effect receipt 和 commit。新 policy/adoption epoch 会原子取消旧任务；terminal、过期或取消时清空 projection payload。 |
+| `runtime/routes/user_distillation/state.db` | schema 11；保存 User-specific marker、admission outcome、90 天 expiring unbound candidate、confirmation / maintenance state、terminal receipt cursor / binding 投影、processing relation index 与有界 crash-replay 状态；不复制 Inbox 正文或 locator。 |
 | `cache/conversation-governance/projection-index.json` | 可重建的 source hash、projection version、turn ranges、角色和大小索引；不保存投影正文。窗口安全投影只在处理期从原事实源 / Conversation Inbox 构建并供同一 worker batch 复用。 |
 | `cache/user-distillation/admission-negative-cache.jsonl` | admission version、projection hash、rejection reason 和 scope digest；不保存生活 / 私人正文。 |
-| `cache/user-distillation/unbound-work-candidates.json` | work domain、future question hint、missing scope / transfer evidence、opaque refs 和 expires_at；默认 90 天，不进入中央。 |
-| `cache/user-distillation/evidence/*.json` | 可重建 evidence summary、hash、source range。 |
+| `resources/user-distillation/evidence-ledger/{owner}/{claim_id}.json` | durable 的安全 claim summary、evidence mode、独立性、coverage、可回读状态和 HMAC source digest；不含 raw chat。原 Inbox 过期后仍可解释卡片依据。 |
+| `cache/user-distillation/evidence-index.json` | 可由 durable Evidence Ledger 重建的 candidate / source / card 倒排，不是事实源。 |
 | `cache/user-distillation/candidates/*.json` | inferred / insufficient / conflict candidates。 |
 | `cache/user-distillation/negative-cache.jsonl` | 已检查但没有可复用知识或触发安全拒绝的 range。 |
 | `cache/user-distillation/handbook-index.json` | 可重建的本机 compact Handbook index。 |
-| `resources/user-distillation/canonical-card-mappings.json` | durable 的 provisional → canonical redirect、中央 action、accepted revision / hash 和最近同步时间；不是 cache。 |
-| `artifacts.local.json` | Route 无关的 durable Local Artifact Registry：artifact identity、resource_id、locator、hash、ACL 和 route claims；不是 cache。 |
+| `resources/generated/user_distillation/{local_resource_id}/canonical-link.json` | durable 的 local → canonical binding、binding action、accepted canonical revision / content hash 和 receipt cursor；不是 cache。 |
+| `registry/artifacts.db`：`artifact_records / artifact_bindings / artifact_route_claims` | Route 无关的 `lart_*` base identity、locator vault binding、full source version 与 Route 关系；base 和 claim 本身不授予 discover / read。SQLite WAL 是唯一 Artifact 身份事实源。 |
+| `registry/artifacts.db`：`artifact_route_views / artifact_canonical_views` | 按 `lart + route_scope + governed scope` 隔离的 `aview_*` 及其 `cview_*` terminal binding；User 必须拥有 owner-private view，不能继承 Route 1 project view 的 ACL。 |
+| `registry/artifacts.db`：`artifact_scope_grants` | Artifact 级 owner read-through grant；固定 exact cart/cview、source endpoint aview、binding / version、view scope、grant scope、operation、ACL version 与 lifecycle，缺失或 stale 时 fail-closed。 |
+| `registry/artifacts.db`：`artifact_commands / artifact_command_receipts / registry_meta` | 公共 Artifact Registry Command durable outbox、terminal receipt 和单调 sync cursor；User view Manifest 固定 record / view / full digest，不含正文。 |
 | `cache/user-distillation/method-component-index.json` | 可重建的组件 kind、role、safe summary、content strategy、可用性和 artifact_id 索引，不保存组件正文。 |
 | `cache/user-distillation/method-dependency-graph.json` | 可由正式 Playbook revision 重建的 method → component slot → artifact 关系图。 |
-| `resources/user-distillation/{resource_ref_id}/latest.md` | 当前正式完整卡片正文，不是 cache；中央 ack 前 `resource_ref_id` 为 provisional，ack 后当前视图通过 redirect 指向 canonical。 |
-| `resources/user-distillation/{resource_ref_id}/revisions/{revision}-{content_hash}.md` | 每个不可变完整 revision；redirect 不删除 provisional 历史。 |
-| `resources.local.json` | 卡片 Manifest、latest revision、durable content ref，以及 metadata-only 方法组件 Manifest。 |
-| `queue/route-hints/user_distillation.jsonl` | owner 可审阅的分享 / promotion 候选。 |
-| `queue/central-proposals/user_distillation.jsonl` | User Knowledge Change Proposal、durable proposed content ref、base revision / hash 和重试状态；不含 raw evidence。 |
-| `queue/central-publish/user_distillation-components.jsonl` | 显式标记为 manifest-only 的组件 / 关系任务；与卡片 Proposal 使用不同 schema，组件正文必须为空。 |
+| `resources/generated/user_distillation/{local_resource_id}/revisions/{local_revision}-{content_hash}.md` | 每个本机不可变完整 local revision；canonical binding 不重命名或删除历史。 |
+| `resources/generated/user_distillation/{local_resource_id}/heads.json` | 本机 `latest_local / latest_local_confirmed` exact refs；与中央 named heads 分离。 |
+| `resources.local.json` | 本机卡片服务投影和可重建 Artifact base 投影；`lart_*` base 不可直接发现 / 读取，实际 Artifact 访问从 `artifacts.db` 物化 caller 有权的 `aview_*`。每条 ref 的 `identity_kind` 不是身份事实源。 |
+| `queue/route-hints/user_distillation.jsonl` | owner 可审阅的卡片级分享候选。 |
+| `queue/generated-proposals/user_distillation/{proposal_id}-{proposal_payload_hash}.json` | 固定 local revision 正文、canonical base、安全 Route payload、lease / retry；重试不读取后来 local head，不含 raw evidence。 |
+| `queue/owner-commands/user_distillation/{command_id}-{command_payload_hash}.json` | authenticated Owner Knowledge Command durable outbox；固定 target revision/hash、head generation、lifecycle epoch、scope / ACL version。 |
+| `runtime/routes/user_distillation/owner-command-status/{command_id}.json` | 非终态 `OwnerKnowledgeCommandStatus`；只记录 phase / retry / status cursor，不伪装成 receipt。 |
+| `resources/user-distillation/command-receipts/{command_id}.json` | 本机已应用的 command terminal receipt / change-feed cursor；供离线重试和幂等恢复。 |
+| `resources/user-distillation/deletion-status/{command_id}.json` | delete / delete_evidence 的 central、发起 endpoint 与其它 endpoint purge / acknowledgement 状态。 |
 | `queue/review-hints/user_distillation.jsonl` | 冲突、隐私、证据不足和待确认卡片。 |
 | `logs/user-distillation-events.jsonl` | 安全事件和治理审计。 |
 
@@ -1275,7 +1670,7 @@ LLM 不能直接写资源、创建 canonical card_id、增加 revision、推进 
 ~~~text
 Identity Index
   -> “这是不是同一个文件 / Agent / workflow”
-  -> artifact_id、resource_id、source namespace、locator、hash、route claims
+  -> lart/cart base、bindings、full source version、route claims、隔离的 aview/cview binding
 
 Component Semantic Index
   -> “它在方法里能做什么”
@@ -1283,12 +1678,14 @@ Component Semantic Index
 
 Method Dependency Graph
   -> “哪张 Playbook 的哪一步依赖它，是否可替换”
-  -> playbook revision、step、slot、requiredness、expected hash、substitution contract
+  -> playbook local/canonical revision ref、step、slot、requiredness、expected full hash、substitution contract
 ~~~
 
-Route 1 是否发布只会改变 Identity Index 中有没有既有中央 `resource_id`，不会阻止后两层在本机建立。组件全文继续由原文件或原 Agent / workflow 事实源提供，本机 compact index 不是正文副本。
+Route 1 是否发布只会改变 Identity Index 中是否已有 cart base 与 Route 1 project view，不会阻止 User 在本机建立 owner-private aview、组件语义索引和依赖图。即使复用同一 cart base，User 也必须发布 / 解析自己的 owner-private cview。组件全文继续由原文件或原 Agent / workflow 事实源提供，本机 compact index 不是正文副本。
 
 除通用、14 天有界且禁止中央发布的 Conversation Inbox 外，本机 runtime / cache / Route queue / logs 禁止保存 raw prompt、raw response、reasoning、tool result、shell command 和完整聊天。Conversation Inbox 也只能保存受支持的 user、assistant final 和 compact summary，不保存 reasoning、tool、patch 或过程播报。正式卡片正文只保存治理后的工作知识，不保存生成过程或原始 evidence；方法组件正文继续留在原文件，不复制进 cache 或 publish queue。
+
+LLM 结果和 deep-card payload 只为崩溃重放短暂存在：正式 admission / card effect 落盘后立即压缩为 `{}`，未闭合副本最多保留 14 天。删除 evidence、卡片或 owner draft 时，schema 11 的 durable relation index 会先取消命中的非终态 processing unit、压缩关联 LLM effect，再执行语义删除；安全 checkpoint 同时清理 SQLite 主库与 WAL 中的旧正文。后台维护会主动完成同样的 TTL 清理，不依赖下一次聊天事件。
 
 ---
 
@@ -1301,53 +1698,47 @@ Route 1 是否发布只会改变 Identity Index 中有没有既有中央 `resour
 ~~~text
 windows:
   - projection_ref_id（只能来自输入）
-  - admission_status: admitted_work_candidate | unbound_work_candidate | rejected
-  - rejection_reason:
-      life_or_private
-      unrelated_external_context
-      one_off_content_production
-      generic_knowledge
-      project_fact_or_progress
-      transient_state
-      no_future_use
-      not_actionable
-      privacy_or_scope_risk
-  - work_domain: product | technology | art | production_collaboration | none
-  - governed_work_scope_candidate（只能来自工程候选，可空）
-  - future_use_questions
-  - transfer_basis: current_work_application | repeated_cross_task | explicit_owner_transfer | none
-  - missing_admission_evidence
-  - likely_card_types
-  - candidate_anchors
-  - disposition: deep_extract | accumulate_evidence | negative
-  - short_reason
-risk_flags
+    anchors[]:
+      - anchor_id（工程为本次 projection 预分配，不能由 LLM 发明）
+        safe_slice_ref（只能引用输入投影中的有界 range class）
+        admission_status: admitted_work_candidate | unbound_work_candidate | rejected
+        rejection_reason:
+          life_or_private | unrelated_external_context | one_off_content_production
+          generic_knowledge | project_fact_or_progress | transient_state
+          no_future_use | not_actionable | privacy_or_scope_risk | none
+        work_domain: product | technology | art | production_collaboration | none
+        scope_application_candidates[]:
+          scope_ref（只能来自工程候选）
+          scope_role: primary | applicable
+          transfer_basis: current_work_application | repeated_cross_task | explicit_owner_transfer
+        future_use_questions / missing_admission_evidence
+        likely_card_types / disposition: deep_extract | accumulate_evidence | negative
+        short_reason / risk_flags
+    window_risk_flags
 ~~~
 
-Triage 不能输出卡片正文、owner 定义、正式 relation、artifact identity 或分享建议。`governed_work_scope_candidate` 只能从工程提供的授权 scope 中选择；workspace binding 不能自动成为 governed scope。`negative` 只对当前 projection hash + admission / triage version + card type 生效。
+Triage 不能用一个 window-level admission 覆盖整个窗口：同一窗口里的工作方法、私人插话和一次性内容必须形成不同 anchor，只有 admitted anchor 的安全 slice 才能进入 Evidence Ledger / deep extraction。工程在 LLM 前预分配可引用 slice，LLM 不能输出任意 source offset；提交前再次做 actor、范围和敏感扫描。Triage 不能输出卡片正文、owner 定义、正式 relation、artifact identity 或分享建议。每个 `scope_application_candidate` 只能从工程提供的授权 scope 中选择，且 transfer basis 按 scope 记录；workspace binding 不能自动成为 governed scope。`negative` 只对当前 anchor slice digest + admission / triage version + card type 生效。
 
-深度抽取只处理已通过 Work Knowledge Admission，且通过 triage、达到 evidence 门槛或来自 owner 显式工作知识操作的本机授权 material，以及工程预筛的 top K cards，基础输出：
+深度抽取只处理已通过 Work Knowledge Admission，且通过 triage、达到 evidence 门槛或来自 owner 显式工作知识操作的本机授权 material，以及工程预筛的 top K cards。一个窗口可以同时包含术语、判断、方法和协作约定；一次 deep call 必须返回有界 `cards[]`，不能用单卡 schema 丢内容或为每个 anchor 串行重跑 LLM。`max_cards_per_deep_response=6`，超出只返回 deferred anchors：
 
 ~~~text
-candidate_card_type
-candidate_title
-summary
-admission_ref_id（只能来自 admitted 输入）
-work_domain
-governed_work_scope_ref（只能复用工程确认值）
-domain_tags
-problem_types
-question_types
-future_use_questions
-transfer_basis
-claim_basis
-matched_card_ref_id（只能来自工程候选集，可空）
-continuity_suggestion: new | evolve | duplicate | conflict | new_sense | supersede
-proposed_change_kind: create | extend | correct | confirm | supersede
-relation_candidates（只能引用工程候选）
-evidence_claims
-owner_confirmation_needed
-extraction_confidence
+cards:
+  - candidate_card_type
+  - candidate_anchor_id（只能来自 triage anchors）
+  - candidate_title / summary
+  - admission_ref_id（只能来自 admitted 输入）
+  - work_domain / scope_applications（只能复用工程确认的 scope + per-scope transfer basis）
+  - domain_tags / problem_types / question_types / future_use_questions
+  - claim_basis
+  - matched_card_ref_id（只能来自该 anchor 的工程候选集，可空）
+  - continuity_suggestion: new | evolve | duplicate | conflict | new_sense | supersede
+  - proposed_change_kind: create | extend | correct | supersede
+  - relation_candidates（只能引用工程候选）
+  - evidence_claims
+  - owner_confirmation_needed
+  - extraction_confidence
+  - typed_content
+deferred_anchor_ids
 risk_flags
 decision_summary
 ~~~
@@ -1408,12 +1799,13 @@ collaboration_protocol:
 工程必须校验：
 
 ~~~text
-matched_card_ref_id 和 relation refs 属于传入 top K，且 card owner 必须与当前 verified owner 完全一致。
+每个 card 的 candidate_anchor_id 必须来自 triage；同一 anchor 可以支持 term / lens / method / protocol 多张不同类型卡。工程以 `(candidate_anchor_id, candidate_card_type, normalized candidate anchor)` 去重，拒绝同一 anchor 的同类重复卡；cards 数量和 deferred anchors 不超过工程上限。
+matched_card_ref_id 和 relation refs 属于该 anchor 的传入 top K，且 card owner 必须与当前 verified owner 完全一致。
 triage projection_ref_id 属于当前 batch；窗口数、输入 token、cycle budget 和 owner-day budget 均未越界。
 admission status、work domain、rejection reason 和 transfer basis 属于闭合枚举；governed scope 来自工程候选且 caller 有权。
 life / private、无未来问题、一次性内容和无 transfer basis 的外部项目材料不能 disposition=deep_extract。
 只有 admitted 且 disposition=deep_extract、显式 owner 工作知识操作或已满足 evidence 门槛的候选可以进入深度抽取。显式操作可以跳过重复证据等待，但不能跳过 Work Scope、Safety 和权限闸门。
-深度输出 admission_ref_id 必须指向 admitted input；work_domain / governed scope / transfer basis 不能被 LLM 扩大，future_use_questions 至少保留一个可执行问题。
+每个深度 card 的 admission_ref_id 必须指向 admitted input；work_domain / governed scope / transfer basis 不能被 LLM 扩大，future_use_questions 至少保留一个可执行问题。
 future_use_questions 必须映射到允许的 explain_term / understand_judgment / apply_method / collaborate_with 等 question type，并引用材料中的明确对象或场景；“以后可能有用”不能作为准入理由。
 matched_artifact_candidate_id 属于工程传入的 artifact candidate；若没有候选，只能输出 unresolved slot。
 artifact_id、resource_id、locator、hash、content strategy 和 availability 由工程确定，LLM 不能生成或改写。
@@ -1426,7 +1818,8 @@ domain-scoped judgment 没有被扩大为泛化人格 / 世界观。
 正式 card type 满足各自 required sections。
 team share candidate 必须 owner_confirmed。
 共享正文不得暴露超出 evidence ACL 的项目、客户、artifact 或内部术语细节；泛化后的正文需要 owner 再确认。
-provisional / canonical card_id、resource_id、revision、base / parent、redirect、visibility 和权限由工程确定；插件侧 continuity 只是 Proposal 建议，不是 canonical 决议。
+local / canonical card identity、两条 revision 时间线、base / parent、binding、heads、publication grants 和权限由工程确定；插件侧 continuity 只是 Proposal 建议，不是 canonical 决议。
+`continuity_suggestion / proposed_change_kind=supersede` 只有在 verified owner explicit correction marker 存在时才合法；其它输入一律降为 `needs_refresh` suggestion，LLM 输出不能直接推进 lifecycle。
 组件 contract 不能摘录受限文件正文，也不能把本机路径写入共享 Playbook。
 decision_summary 只能是短治理结论，不保存 LLM 思维链。
 ~~~
@@ -1449,15 +1842,19 @@ LLM 不可用时不使用关键词硬造个人术语或方法；任务保持 pen
 按 verified owner + card type + governed work scope / domain 取得少量 canonical 候选。
 判断 Proposal 是 new、evolve、duplicate、new_sense、conflict 还是 supersede。
 跨窗口、Agent 和设备归并同一 owner 的兼容变化。
-按 base revision / parent revision / content hash 处理幂等、重放、乱序、rebase 和并发冲突。
-为已接受的 canonical revision 保存完整不可变正文、timeline、latest_owner pointer 和搜索视图。
-返回 canonical ID、accepted revision / hash、action 和 provisional redirect。
-在 owner 显式确认与 ACL 允许时维护独立 latest_shared pointer。
+按 Proposal 声明的 canonical base、`proposal_payload_hash` 和 canonical head CAS 处理幂等、重放、乱序、rebase 和并发冲突。
+为已接受的 canonical revision 保存完整不可变正文、timeline、三个 named heads 和按 head 生成的搜索视图。
+写持久 receipt，供原始 endpoint 同步 canonical ID、accepted revision / hash、terminal action 和 binding；其它设备通过 owner canonical catalog / exact read 获得同一结果，不伪造原 endpoint 的 local identity。
+按 User policy 只允许 automatic / confirm / share 分别推进 latest_owner / latest_owner_confirmed / latest_shared。
 ~~~
 
-canonical 候选召回必须先由工程索引按 `owner_user_id + card type + governed scope / work domain + semantic anchors` 收窄。term、alias、problem type、question type、situation 和 summary 只用于候选召回；不能直接生成 resource_id，也不能扫描整个 Handbook 后把最相似卡片强行合并。
+工程机制由公共 `Generated Route Asset Repository + Generated Proposal Engine` 负责；本 Route 只注册 `UserDistillationGeneratedRouteStrategy`，提供 owner partition、card candidate lookup、new sense / conflict / supersede 判断、卡片正文 renderer、head transition 和 Handbook projection fields。公共引擎不能理解个人术语或替 owner 确认，User strategy 也不能直接写 revision、head、receipt 或索引。
+
+canonical 候选召回必须先由工程索引按 `owner_user_id + card type + authorized governed scopes / work domain + semantic anchors` 收窄。先取 exact scope，再补少量同 owner / type 的跨 scope 高精度候选，用于识别 scope expansion、new sense 或 method variant；不能因为 scope 改变就自动建重复卡。term、alias、problem type、question type、situation 和 summary 只用于候选召回，不能直接生成 resource_id，也不能扫描整个 Handbook 后把最相似卡片强行合并。
 
 User Knowledge Card 的身份规则与 Design Evolution Note 不同：owner 是 canonical 身份的必要组成部分。不同 owner 的 Proposal 永不进入同一个 canonical card；只有 identity 服务确认是同一 owner 的不同 endpoint，才允许跨设备归并。同一 owner 的相似表达仍可能是 `new_sense`，置信度不足时保留分支或请求 owner review。
+
+verified owner / endpoint 必须来自 transport 层 `AuthenticatedPrincipal`，不能来自请求 body 自报的 Identity；全局共享 Bearer token 不足以证明 owner。Proposal、confirm、share、delete 和 Artifact grant 都必须校验 principal 与 owner / endpoint registration 一致。
 
 各层职责：
 
@@ -1465,9 +1862,13 @@ User Knowledge Card 的身份规则与 Design Evolution Note 不同：owner 是 
 |---|---|---|---|
 | 本地插件 LLM | 当前 owner 授权的窗口安全投影、owner-authored artifact 必要片段、已有本机 / 已同步 card anchors | 工作知识准入、证据聚合、抽取安全候选正文和变化、形成 Proposal | 不能把本机结论宣布为跨设备 canonical，也不能读取未授权来源 |
 | Central Steward LLM | 待治理 Proposal、当前 canonical revision、工程筛选的同 owner top K candidates、compact relation / component refs | 同卡连续性、new sense、兼容变化归并、冲突和 supersede 判断，生成 inferred owner-private revision；owner-confirmed 原文只做身份 / revision 治理 | 不能读取原始聊天 / evidence，不能跨 owner 合并，不能决定 ACL、替 owner 确认或改写后保留 confirmed 状态 |
-| 工程层 | identity、owner、scope、ACL、proposal id、base revision、hash、时间和状态 | 幂等、顺序、redirect、冲突保护、原子持久化、索引和审计 | 不能用关键词或 hash 猜个人含义 |
+| 工程层 | identity、owner、scope、ACL、proposal id、base revision、hash、时间和状态 | 幂等、顺序、binding、冲突保护、原子持久化、索引和审计 | 不能用关键词或 hash 猜个人含义 |
 
-中央治理在后台运行，不阻塞 Agent。使用端只读取最近一次已经提交并建索引的 canonical revision；pending Proposal 只能提供“可能存在待治理变化”的新鲜度提示，不能在查询时同步触发全量蒸馏或 canonical 维护。中央不可用时，本机 provisional / 已知 canonical-base revision 继续可读，Proposal 留 durable queue 重试，不能静默覆盖中央当前状态。
+中央治理在后台运行，不阻塞 Agent。使用端只读取最近一次已经提交并建索引的 canonical revision；pending Proposal 只能提供“可能存在待治理变化”的新鲜度提示，不能在查询时同步触发全量蒸馏或 canonical 维护。中央不可用时，本机 local revision / 已知 canonical-base snapshot 继续可读，固定 Proposal 留 durable outbox 重试，不能静默覆盖中央当前状态。
+
+owner 本机同时存在 `latest_local` 与更新后的 canonical head 时，读取规则固定为：`latest_local` 明确基于当前已同步 canonical base 且无 conflict 时，owner 默认看到 `latest_local` 并同时返回 base resource / revision / hash 与 pending 状态；base 已 stale 或存在 conflict 时，默认返回 `latest_owner` canonical 内容，把 local branch 作为独立待审 draft 展示。本机不定义第三个 working selector 或持久 head 名。其它设备和非 owner 永远不能读取尚未被中央接受的 local branch。
+
+`sync_contract=user_owner_sync.v1` 的分页 catalog 负责 owner 初始安装，同一契约的单调 change feed 负责持续同步。每条 change 至少携带 canonical binding、accepted revision / hash、head generation、grant 变化、lifecycle epoch、tombstone、Proposal / Command receipt ref；客户端按 cursor 幂等应用。feed 可以越过其它 owner 的事件推进全局 cursor，但绝不返回其资源内容或标识。cursor gap 时必须重新读取一个包含当前 owner active records、bindings 与 tombstones 的一致 catalog snapshot，并以返回的 `reconciliation_high_watermark` 续订 feed；catalog 在 tombstone 防重放保留期内不得隐藏删除记录。不能通过搜索猜状态，也不能让离线设备的 stale Proposal 复活已撤销或删除的卡片。
 
 ### 13.2 Owner-private 持久化与团队分享分开
 
@@ -1481,34 +1882,39 @@ upload_enabled=true + team_broker_enabled=true
   -> 不要求 share_enabled
 
 owner 明确确认某张 canonical card + share_enabled=true + ACL 通过
-  -> project_shared 或 team_shared
-  -> 只扩大该 revision / 后续授权 revision 的可见范围
+  -> 为指定 project / team scope 创建 publication grant
+  -> grant 固定 exact revision；后续 revision 不自动继承可见范围
 ~~~
 
-owner-private 最新版本和对外已发布版本使用不同指针：
+owner-private 当前版本和对外已发布版本使用不同 named heads：
 
 ~~~text
-latest_owner_revision：owner 当前可见的最新 canonical 正式 revision。
-latest_shared_revision：最近一次 owner 明确确认并分享的 revision。
-自动观察 Proposal 生成的新 revision 默认只推进 latest_owner_revision，不能自动替换团队正在读取的版本。
-owner 明确修正已分享卡片时，旧 shared revision 先标记 needs_refresh；新 revision 经确认后再推进 shared pointer。
+latest_owner：owner 当前可见的最新 canonical revision，可以是 inferred draft。
+latest_owner_confirmed：owner 对 exact content hash 明确确认过的最新 revision。
+latest_shared：`grant_id -> exact confirmed revision/hash + scope_ref + ACL version` 的映射。
+自动观察 Proposal 只推进 latest_owner，不能推进 confirmed / shared。
+owner 明确修正已分享卡片时，指向旧 revision 的 grant 标记 needs_refresh 并退出默认推荐；新 revision 经 confirm + 针对各 scope share 后再更新相应 entry。
 ~~~
+
+读取 API 必须显式传 `requested_head` 或 `exact_revision`，不保留 `revision=0` / 通用 latest 魔法值。owner 默认解析 `latest_owner`；其他 caller 必须先由 Governed Scope Directory 和 publication grant 选中自己可用的 `latest_shared[grant_id]`。显式 exact revision 仍校验该 revision 自己的 publish record。当前 Manifest ACL 不能替代 revision 级授权，否则团队可能越过 shared grant 读取 owner draft。
 
 中央 Proposal 接收字段：
 
 ~~~text
-proposal_id / owner_user_id / Broker 内部 endpoint identity
-provisional_card_id / provisional_resource_id
-card type / work domain / governed work scope ref
+proposal_id / proposal_payload_hash / verified owner principal
+local_resource_id / local_revision / local content hash
+card type / work domain / canonical-safe scope application attestations
 candidate match keys / change kind
 proposed content body / content delta
-base resource id / revision / content hash
-claim basis / proposed review state / owner action
+base canonical resource id / revision / content hash
+claim basis / proposed maintenance state / owner action（confirmation 强制 inferred）
 evidence count / mode / coverage digest
 safe relation refs / method component refs
 transfer basis（不含外部项目细节）
 updated_at
 ~~~
+
+中央按 manifest applications 与 attestations 的 exact scope 集合逐项校验 Directory；envelope 没有第二份 scope authority。卡片自身的 lifecycle 由当前 canonical record 和提交事务管理，不借顶层 scope 字段表达。
 
 中央服不接收：
 
@@ -1524,7 +1930,7 @@ rejected / unbound / insufficient candidate、生活 / 私人材料和外部项�
 
 ### 13.3 方法组件只发 Manifest，不随方法卡上传正文
 
-中央入口必须区分两种 payload，不能用同一个“resource upload”模糊处理：
+中央入口必须区分生成卡 Proposal 与公共 Artifact Registry Command，不能用同一个“resource upload”模糊处理，也不能再定义 Route 专用组件 transport：
 
 ~~~text
 user_knowledge_change_proposal
@@ -1532,29 +1938,35 @@ user_knowledge_change_proposal
   -> proposed content + base revision + evidence digest
   -> 中央治理后才形成 canonical Manifest + immutable full revision
 
-external_method_component_manifest
+artifact_registry_command(operation=publish_manifest)
   -> md / Agent / workflow / template 等外部事实资产
-  -> Manifest + component contract + relation only
+  -> 复用公共 Artifact Registry 的认证、CAS、receipt 和 binding
+  -> Manifest + component contract only；User relation 等 terminal binding 后另写
   -> full_content 必须为空
 ~~~
 
-若组件尚无中央资源，本 Route 可以在正式 Playbook 确实引用它、metadata 已脱敏且权限允许时提交：
+若组件尚无中央资源，本 Route 可以在正式 Playbook 确实引用它、metadata 已脱敏且权限允许时，向公共 Registry 提交：
 
 ~~~text
-resource_id / artifact_id
-resource_type = user_method_component
-owner_user_id
+command_id / command_payload_hash / operation=publish_manifest
+local_artifact_id / local_binding_id / local_record_revision / full_content_digest
+artifact_view_id / artifact_view_revision / route_scope=user_distillation / view_scope_ref=owner-private scope
+authenticated principal / endpoint binding（transport 注入）
+primary_resource_type（只用于 Manifest 展示 / 主索引，不参与 identity）
 component_kind
 resolver_kind
 safe title / summary
-content_hash / source_revision
+full content digest / artifact record revision
 content_strategy = owner_read_through | local_only
-owner_endpoint_id（仅 Broker 内部使用）
 repo_fingerprint / relative_path（仅 repo 资产且既有策略允许）
-route_claims = [user_distillation]
-visibility / acl_ref
+route_claims.user_distillation.claim_type = method_component_ref
+owner-private discover/read principals + ACL version + scope lifecycle epoch
 last_verified_at
 ~~~
+
+组件在本 Route 中使用 `route_claims.user_distillation.claim_type=method_component_ref`，不创建 `user_method_component` resource type；但 claim 不是权限。即使同一 Artifact 已有 Route 1 primary type 与 project cview，User 仍必须创建 / 更新 `user_distillation + owner-private scope` 的 aview，并由 terminal receipt 绑定独立 cview。中央 search 以 caller 有权的 view 建索引；owner / endpoint 由认证 transport 与 Artifact source binding 注入，不能信任 payload 自报，也不能把 Route 1 project ACL 复制到 User view。
+
+本机 command 的 `view_scope_ref` 在中央 cview 与读取 capability 中规范化为 `governed_scope_ref`；它始终表示 view 自身范围，不是向 caller 授权时使用的 `grant_scope_ref`。
 
 中央组件 Manifest 禁止包含：
 
@@ -1565,96 +1977,116 @@ last_verified_at
 为了让别人“顺便能学”而绕过组件自身 ACL 的 snapshot。
 ~~~
 
-方法关系另存为：
+本机方法依赖图可以使用当前 endpoint 内的 `local_artifact_id`。中央方法关系必须使用带 kind 的 target，禁止保存裸 local ID：
 
 ~~~text
-playbook_resource_id / playbook_revision
+canonical_playbook_resource_id / canonical_playbook_revision
 component_ref_id / component_slot_key / step_key
-component_resource_id
+component_target:
+  kind=canonical_artifact_view
+  canonical_artifact_resource_id + canonical_artifact_view_id + canonical_view_revision
+  route_scope=user_distillation + governed_scope_ref=owner-private User view scope
+  | endpoint_scoped_binding_ref(principal_subject_hash, endpoint_id_hash, local_artifact_id)
+  | unresolved_contract_ref
 component_role / component_kind / requiredness
 purpose / input / output / quality / substitution contract
-expected_revision / expected_content_hash
+expected_canonical_artifact_record_revision / expected_full_content_digest
 content_strategy
-ACL-filtered availability
+availability inputs / last verified projection metadata
 ~~~
+
+`endpoint_scoped_binding_ref` 只用于已经认证、可 read-through、尚待 canonical User view binding 的 endpoint；它不能参与跨设备 identity、搜索去重或被返回给 caller。收到 Registry terminal receipt 后关系 CAS 替换为 `cart base + exact owner-private cview/revision`；无法发布 / 绑定时使用 `unresolved_contract_ref`，不能把 bare `local_artifact_id`、bare `cart_*` 或 Route 1 cview 当作 User 读取授权。
+
+中央 relation 不持久化某个 caller 的 `availability_state`；查询时依据当前 component ACL、binding、owner endpoint health 与 expected hash 派生。索引里的 availability 只能是带 generation / TTL 的可重建 projection，不能成为永久资源事实。
 
 跨 Route 合并规则：
 
 ~~~text
-中央已有 Route 1 resource_id：只新增 relation 和 user_distillation route claim。
-中央没有、但本机已有 canonical resource_id：以同一 resource_id 创建 metadata-only Manifest。
-用户蒸馏先创建后 Route 1 再识别：Route 1 追加 project claim，不创建第二个资源。
-旧 schema 暂不支持多 route_claim 时：进入 maintenance migration，不能退化成两个长期 resource_id。
-同一 canonical source 的组件 hash 更新：以更高 source revision 更新同一资源，并把引用旧 hash 的 Playbook 标成 component_stale；不同 source / mirror 的 hash 冲突继续走外部文件资产冲突治理，不静默覆盖，也不重写历史 Playbook revision。
+中央已有 Route 1 canonical resource：公共 Registry 复用 cart base / source binding，增加 user_distillation claim、owner-private User cview 和 relation；绝不复用 Route 1 project cview。
+中央没有、本机只有 local Artifact：提交公共 `ArtifactRegistryCommand(operation=publish_manifest)` 的 metadata-only User aview observation，terminal receipt 后建立 cart base + owner-private cview binding；不创建第二个 base identity，也不借 User Knowledge Proposal 处理。
+用户蒸馏先登记后 Route 1 再识别：Route 1 复用同一 LocalArtifactRecord / cart base，追加 project claim并建立自己的 project aview / cview；不修改 User owner-private view。
+公共 schema 同时支持多 route claims 和隔离 route/scope views；同基座不等于同可见性。
+同一 canonical Artifact 的 full hash 更新：以 base record revision / hash 做 CAS，更新同一资源并把引用旧 hash 的 Playbook 标成 component_stale；stale base、不同 source / mirror 冲突不静默覆盖，也不重写历史 Playbook revision。
 ~~~
 
-中央能否发现某个组件也受 ACL 控制。共享 Playbook 可以公开“这里需要一份学习计划模板”的接口契约，但只有组件 ACL 允许时，才能公开它的真实标题、摘要和 resource_id。
+中央 relation 固定 exact `cart + owner-private User cview/revision`，但不把某个 endpoint 的 `aview` 写进跨设备关系。真正读取时，Artifact Registry 再从 active grant 解析出获授权 source binding 对应的 exact `aview/revision`，并连同 canonical record revision、full digest、route scope、view scope 和 grant scope 一起签入 capability。共享 Playbook 可以公开“这里需要一份学习计划模板”的接口契约，但只有 caller 可发现该 cview，且完整 exact chain 校验通过时，才能公开真实标题、摘要、view selector 或正文。
 
 ### 13.4 中央目录
 
 复用现有顶层目录：
 
 ~~~text
-resources/{resource_id}.json
-resources/generated/{resource_id}/latest.md
-resources/generated/{resource_id}/revisions/{revision}-{content_hash}.md
-proposals/user-distillation/{proposal_id}.json
-users/{user_id}/collaboration_handbook/index.json
-users/{user_id}/collaboration_handbook/cards/{resource_id}.json
-indexes/canonical-cards/by_owner_type_scope/*
-indexes/canonical-cards/by_semantic_anchor/*
-indexes/search/docs/user_collaboration_cards.jsonl
-indexes/search/by_user/*
-indexes/search/by_type/*
-indexes/search/by_domain/*
-indexes/search/by_work_domain/*
-indexes/search/by_governed_work_scope/*
-indexes/search/by_term/*
-indexes/search/by_problem/*
-indexes/search/by_question_type/*
-indexes/search/by_component_role/*
-indexes/search/by_component_type/*
-indexes/search/by_component_availability/*
-indexes/search/by_visibility/*
-indexes/search/by_review_state/*
-indexes/search/lexical/*
-indexes/relations/method_components/{playbook_resource_id}.json
-timeline/resource_revisions/*
+resources/generated/{canonical_resource_id}/manifest.json
+resources/generated/{canonical_resource_id}/revisions/{revision}-{content_hash}.md
+resources/generated/{canonical_resource_id}/revisions/{revision}.json
+resources/generated/{canonical_resource_id}/revision-access/{revision}.json
+resources/generated/{canonical_resource_id}/heads.json
+proposals/user_distillation/pending/{proposal_id}-{proposal_payload_hash}.json
+proposals/user_distillation/status/{proposal_id}.json
+proposals/user_distillation/review/{proposal_id}.json
+proposals/user_distillation/receipts/{shard}/{proposal_id}.json
+proposals/user_distillation/review-receipts/{command_id}.json
+commands/user_distillation/control.db
+commands/user_distillation/status/{command_id}.json
+commands/user_distillation/receipts/{command_id}.json
+commands/user_distillation/deletions/{command_id}.json
+commands/user_distillation/purge-directives/{directive_id}.json
+commands/generated/user_distillation/receipts/{command_id}.json
+catalog/generated/user_distillation.json
+timeline/generated-change-feed/user_distillation/state.json
+timeline/generated-change-feed/user_distillation/changes/{cursor}.json
+indexes/user-handbook/state.json
+indexes/user-handbook/generations/{generation}/postings.sqlite3
+timeline/resource_revisions/{canonical_resource_id}/{revision}.json
 timeline/steward_actions/*
 timeline/maintenance_jobs/*
 ~~~
 
-`resources/generated/*` 只保存 User Knowledge Card 这类生成资产；metadata-only Method Component 不得创建对应的 `latest.md` 或 revision 正文文件。组件若后来经其它治理流程获得 `central_full`，由该正式资产类型自己的 content policy 和存储路径负责。
+`resources/generated/*` 同时保存 Generated Manifest、revision access、named heads 和 User Knowledge Card 的完整不可变 revision；旧的通用 `resources/{id}.json` 不属于 Generated 资产，也不存在兼容读取。metadata-only Method Component 不得创建 generated revision 正文；其它产品即使独立治理同一 Artifact，也不改变本 Route 的 `owner_read_through | local_only` 组件策略。
 
-`users/{user_id}/collaboration_handbook/index.json` 是派生视图，只包含当前 caller 有权看到的卡片引用，不是一份中央“完整人格档案”。
+Handbook 搜索只使用 `user_collaboration_handbook_index.v3`：`indexes/user-handbook/state.json` 原子指向一个全局 immutable generation，实际候选文档与倒排位于 `indexes/user-handbook/generations/{generation}/postings.sqlite3`。generation 内每个当前可见 exact revision 是一个独立 document：`document_id=hdoc_<sha256(canonical_resource_id:revision)>`，保存 canonical id、owner、card type、indexed revision/hash、partition keys 和有界 revision projection。只物化 `latest_owner`、`latest_owner_confirmed` 与 active `latest_shared` 当前引用的 revisions；历史、withdrawn 与已替换 grant revision 不进入索引，但 owner 仍可通过 `/user-handbook/read-exact` 读取未删除的历史 revision。不存在聚合全部历史的单卡大 JSON、per-owner JSON、v2 reader 或兼容 fallback。owner 隔离由 `owner:{owner_user_id}`、`shared-owner:{owner_user_id}`、`shared` 三类 ACL partition 表达。卡片完整正文仍只存在 Generated revision 中，不另存 `cards/` 副本，也不写入通用 `indexes/search`。
 
-所有 search doc、组件关系和倒排 posting 继承相应 card / component ACL；权限过滤必须发生在返回 term、domain、governed work scope、owner、组件存在性和摘要之前，不能通过 `by_term`、`by_governed_work_scope`、`by_component_*` 或统计接口侧漏私有资源是否存在。`by_component_availability` 只保存权限过滤后的可重建状态，不把 owner 在线状态当作永久事实。
+Handbook query 最多接收 24 个 lexical term，每次最多召回 256 个 revision document candidate，并回显 `candidate_scan_budget / candidate_scanned / candidate_total_hint / truncated / index_kind`。partition 只做有界粗召回，不是权限事实源；每个候选返回前都必须回到当前 canonical Manifest、heads、revision-access、publication grant 与 Governed Scope Directory，按 `AuthenticatedPrincipal` 逐项复核 indexed revision/hash 是否仍与当前授权 head exact 一致。单个 resource 的坏 heads、metadata、access、UTF-8 body、hash、manifest projection 或超大 document 只跳过该 resource / revision，并在 rebuild 结果记录 skipped / oversized 计数，不能终止其它卡片的 generation。generation 不是按 caller 固化的“可见清单”，也不是中央“完整人格档案”。
 
-`proposals/user-distillation/*` 只保存已通过本机准入与脱敏的 Proposal，不是使用端资源，不进入普通搜索；完成治理后保留最小 action、canonical ID、accepted revision 和审计字段，按 retention policy 清理 proposed content。
+`user_distillation` 不注册 Generated 主搜索，也不产生 `indexes/generated-route-search/user_distillation/` 的 docs、postings 或空 pointer。公共 Generated 提交与 Owner Control 只原子更新 canonical revision/heads、catalog、change feed 和 receipt；Handbook rebuild 再从这些权威事实整体生成新的 immutable postings generation 并切换 `state.json`。rebuild 的“读取权威事实 -> 构建 SQLite -> 切换 state”和物理 purge 使用同一全局锁；任一 owner mutation 失效 Handbook 时删除整个全局 generation，而不是尝试局部改一个 owner partition。Handbook index 不可用时只能重建或 fail-closed，不能 fallback 到 Design、generic search、v2 或旧 per-owner 文件。
+
+generation 内只保存 recall 所需的 compact revision projection；`method_component_refs` 只投影有界的 component / step / role selector，不保存组件正文、locator 或授权结果。当前授权复核必须发生在返回 term、domain、governed work scope、owner、组件存在性和摘要之前。组件 availability 在 `/user-handbook/resolve-step-components` 请求时依据当前授权、binding、owner endpoint health、显式 operation 与 expected hash 派生，不写成永久索引事实，也不能通过统计接口侧漏私有资源是否存在。
+
+`proposals/user_distillation/*` 只保存已通过本机准入与脱敏的 Proposal，不是使用端资源，不进入普通搜索；终态后按 retention 清理 proposed content，但分片 receipt、binding record 和单调 change feed 持久保留 `proposal_payload_hash`、action、canonical binding、accepted revision、heads、publication grants、lifecycle epoch 与 tombstone，支持幂等、持续同步和离线设备追平。Conflict / review Proposal 必须有 owner 查询、解决和删除 API，不能无期限隐藏堆积。
+
+`review_required` 的完整 Proposal 只允许暂存在 owner-only mutable open-review record，供解决冲突使用；immutable change feed 只保存 proposal id/hash、candidate selector、current ref、reason、status 与 cursor，不复制 Proposal 或 proposed decision。review 解决后 mutable record 必须清除 Proposal / decision。Owner Command 的 review receipt 同样只持久化 exact selector/hash；submit / retry 可临时 hydrate 正文，status / list 永不返回正文，已撤销或删除的 exact 内容也不能被 retry 复活。
+
+中央治理预算只在 canonical commit 前保留可重放的 LLM result，commit 后立即压缩为 `{}`；异常未闭合副本最多保留 14 天。discard / delete 会按 durable owner、proposal、local / canonical resource relation 立即围栏并压缩命中的结果，随后执行 SQLite secure checkpoint，防止已删除语义从预算库或 WAL 重放。
 
 ### 13.5 revision、rebase、冲突与撤回
 
 ~~~text
-同 proposal_id，或同 owner + 同 source coverage digest + 同 proposed content hash
-  -> 幂等 no-op，返回原 canonical ack
+同 proposal_id + 同 proposal_payload_hash
+  -> 幂等返回原 receipt
 
-base revision 匹配且变化兼容
+同 proposal_id + 不同 payload hash
+  -> receipt conflict，拒绝覆盖
+
+canonical base 匹配且变化兼容，head CAS 成功
   -> 写不可变 revision
-  -> 原子更新 latest_owner pointer
-  -> 更新 Manifest / search docs / user view
+  -> 按 User policy 原子更新允许的 named head
+  -> 更新 Manifest / head-specific search docs / user view
   -> 写 revision audit
+  -> 最后写终态 receipt
 
 Proposal 基于旧 revision，但与当前变化兼容
   -> 在当前 canonical revision 上 rebase
   -> 生成更高 revision，不复活已被替代的旧内容
+  -> 若 Proposal 带 owner confirm，rebase 后只能形成 inferred draft，返回 review_required
 
 Proposal 与当前义项不兼容，或同名表达属于不同语境
   -> conflict branch 或 new_sense candidate
   -> 不静默覆盖 canonical state
 
 显式分享 confirmed revision
-  -> 原子更新 latest_shared pointer 和 ACL
-  -> 团队 search docs 才切换到该 revision
+  -> CAS 校验 exact canonical revision / hash 的 confirmation control；不要求它等于 latest_owner_confirmed
+  -> 原子创建 / 更新 exact scope grant 与 latest_shared[grant_id]
+  -> 该 scope 的 search docs 才切换到该 revision
 
 同 revision + 同 hash：幂等成功。
 同 revision + 不同 hash：记录 conflict，不覆盖。
@@ -1663,21 +2095,21 @@ Proposal 与当前义项不兼容，或同名表达属于不同语境
 owner correction：优先形成下一 revision，不修改旧历史。
 自动观察不能改写 owner-confirmed 语义；需要变化时生成 inferred draft / needs_refresh，等待 owner review。
 组件目标或 expected hash 变化：生成新的 Playbook revision；旧 revision 的依赖图保持可审计。
-revoked：停止发现、推荐和读取；审计历史保留。
+unshare：撤回指定 latest_shared[grant_id] 的默认发现 / 读取，不删除 owner-private 正文或其它 grant。
+revoked：停止当前发现、推荐和默认读取；保留最小 tombstone / audit。
+delete / forget：删除 owner-private 正文和 durable evidence，保留不可读防重放 tombstone；具体合规保留由策略声明。
 同一词在不同 owner 之间：不得合并。
 ~~~
 
-客户端只有在 durable full revision、timeline 和 canonical ack 均成功后，才应用新的 accepted base。新设备先同步 canonical card index 和 redirect，再按 `latest_owner_revision` 恢复正文；只下载 latest 不得伪造缺失的 revision timeline，按需审计时必须能读取任一正式完整 revision。
+客户端只有在 durable full revision、timeline、heads、Manifest、catalog/change feed 和终态 receipt 均成功后，才应用新的 accepted base。Handbook index 是随后可重建的派生投影，不进入 canonical commit 成功判定。新设备先分页同步 generated catalog、terminal receipts、bindings、change feed 和 heads，再把 `latest_owner` 解析为 exact revision 安装；按需审计时任一正式 revision 可读取完整正文。只安装当前 head 是下载策略，不等于中央删除历史。
 
-### 13.6 Handbook、项目视图与 capability 提升
+### 13.6 Handbook 与项目 / 团队视图
 
 ~~~text
 卡片首先进入 users 视图。
-project_shared 卡片可以在项目视图中建立引用，不复制成项目事实。
-team_shared 卡片可以参与团队方法搜索。
-Derived Expertise Lens 只由当前 caller 可见的 confirmed cards 构建。
-Central Steward 只能提出 capability / skill promotion suggestion。
-正式 capability / skill 必须经过 owner 确认和现有资产治理流程。
+具有 project grant 的卡片可以在对应项目视图中建立引用，不复制成项目事实。
+具有 team grant 的卡片可以参与该团队的方法搜索。
+本 Route 不生成 Expertise Lens、人员排名或 capability / skill promotion suggestion。
 ~~~
 
 ---
@@ -1705,7 +2137,7 @@ Central Steward 有两类独立任务，不能混成一次“读全库并回答�
 对同一 canonical artifact 的跨 Route claims 去重，提出 stale ref、缺失组件和迁移建议。
 检查卡片是否有足够 scope、例子、反例、边界和澄清问题。
 生成 compact search doc 和推荐理由。
-提出 skill / capability promotion、merge、refresh maintenance suggestion。
+提出 card merge / refresh maintenance suggestion。
 ~~~
 
 不能做：
@@ -1723,13 +2155,13 @@ Central Steward 有两类独立任务，不能混成一次“读全库并回答�
 扩大 governed work scope、替 owner 声明跨项目可迁移，或根据 source workspace 猜测资源归属。
 按“谁更强”对人员排序。
 决定 owner confirmation、权限、发布或撤回。
-自动改写 owner-confirmed 语义，或推进 latest_shared_revision。
+自动改写 owner-confirmed 语义，或推进 latest_owner_confirmed / latest_shared head。
 自动把个人 playbook 变成团队规范、skill 或 capability。
-因为 Playbook 已共享就自动扩大组件 ACL、复制组件正文或把 local_only 改成 central_full。
+因为 Playbook 已共享就自动扩大组件 ACL、复制组件正文或把 `local_only` 改成可远程读取。
 代表 owner 发言。
 ~~~
 
-中央 LLM 只能在工程提供的候选 ID 中引用 existing card。`canonical_card_id / resource_id`、revision、parent、hash、redirect、owner identity、ACL 和指针更新由工程层确定；LLM 只能返回结构化维护决策和候选正文。
+中央 LLM 只能在工程提供的候选 ID 中引用 existing card。`canonical_resource_id`、revision、parent、hash、binding、owner identity、ACL 和 named head 更新由工程层确定；LLM 只能返回结构化维护决策和候选正文。
 
 中央 LLM 失败时，最近一次有效 canonical revision 和 search docs 继续可用；Proposal 保持 pending / retryable，不阻塞旧卡片读取，也不回退为客户端直接覆盖中央资源。
 
@@ -1749,7 +2181,6 @@ question_type:
   understand_judgment
   apply_method
   collaborate_with
-  find_expertise
   compare_methods
   card_evolution
 surface_term / aliases
@@ -1762,33 +2193,39 @@ required_component_roles
 component_access_requirement
 allow_equivalent_substitute
 required_confirmation_state
-visibility / updated_at requirement
+publication scope / confirmation / maintenance / updated_at requirement
 ~~~
 
 当“他说的”无法确定指向哪个 owner 时，系统必须先澄清人物，不能从团队术语索引里任选一个人并代入。
 
 ### 15.2 工程候选召回
 
+User 卡片的产品检索入口固定为 `/user-handbook/search`，不并入通用 `/resources/search`。通用资源搜索中的 Generated 分支只召回 `design_thinking`；`/resources/get` 不能按裸 canonical id 返回 User 卡片或回退到同名 generic 资源，`/generated/read` 在识别到 `route_scope=user_distillation` 后也必须拒绝并要求 Handbook exact read。这个边界不能用 fallback、别名路由或通用 Generated 候选补齐，否则会绕过 Handbook 对 `owner_user_id`、`include_inferred`、`confirmation_state`、`maintenance_state`、`scope_ref + grant_id` 的专用过滤。搜索结果后的正文读取固定走 `/user-handbook/read-exact`，并逐次复核 canonical id、exact / resolved revision、content hash、scope、grant 和 operation；任一 selector 回显错配都丢弃正文并 fail-closed。
+
 不同问题使用不同快路径：
 
 ~~~text
 解释某人术语：
   ACL + owner_user_id + exact surface / alias + domain
-  -> by_term / lexical top K
+  -> 从 owner:{owner_user_id} 或 shared-owner:{owner_user_id} postings 做有界结构化 / lexical 召回
+  -> 对最多 256 个候选逐项复核当前 canonical ACL 与 exact revision/hash
+  -> top K exact card selectors
   -> 不能先用通用语义搜索替代个人定义
 
 复用方法：
   ACL + domain + problem + desired outcome
-  -> by_problem / by_domain / by_type
+  -> 从授权 partition 按 work_domain / problem_types / card type postings 过滤并评分
+  -> 对最多 256 个候选逐项复核当前 canonical ACL 与 exact revision/hash
   -> top K playbooks + related judgment lenses / lexicon
-  -> 对选中的 Playbook 再读取 ACL-filtered method component relations
+  -> 对选中的 Playbook 再解析卡片 revision 内 ACL-filtered method_component_refs
   -> 不在第一轮批量回源所有组件正文
 
 查找方法组件：
   ACL + selected playbook + component role / kind
-  -> method_components relation + by_component_role / type
+  -> 精确读取选中 Playbook revision 内的 method_component_refs
+  -> 按 component role / kind 过滤
   -> 先返回 contract / content strategy / availability
-  -> 只有执行到该步骤且 caller 有权时，才读取 central_full 或发起 owner read-through
+  -> 只有执行到该步骤且 caller 有权时，才发起 owner read-through
 
 怎样和某人协作：
   ACL + owner + situation
@@ -1800,7 +2237,7 @@ visibility / updated_at requirement
   -> owner 作为资源归属展示，不做人员能力排名
 ~~~
 
-工程候选集必须先完成 ACL 和 review_state 过滤。中央 LLM 只能在 top K resource_id 中筛选、rerank 和选择受控内容读取。
+工程候选集必须先完成 ACL、confirmation_state 和 maintenance_state 过滤。中央 LLM 只能在 top K resource_id 中筛选、rerank 和选择受控内容读取。
 
 owner 查询自己的 Handbook 时可以选择查看 inferred card，但必须带显著标记；其他用户只能检索 owner-confirmed 且已显式共享的 revision。
 
@@ -1814,14 +2251,14 @@ owner_user_id
 title / summary
 surface terms / work domain / governed work scope / problem types
 future use questions / transfer basis
-review_state / visibility
+confirmation_state / maintenance_state / publication grants
 applicable boundaries
 relation refs
 method component roles / content strategy / availability summary
-revision / updated_at
+resolved_head / resolved_revision / content_hash / updated_at
 ~~~
 
-必要时通过受控工具读取候选内完整授权卡片或某个 revision；不能读取 evidence 原文，也不能引入候选集外 card。方法组件必须二次经过 component ACL：card 可见不代表 component 可读，中央 LLM 也不能把 Manifest 摘要当作组件正文。
+必要时通过受控工具以 `selector=head | exact_revision` 读取候选内完整授权卡片；summary / search / line_range / full_text 都必须来自同一个 resolved revision，不能让历史或 shared-head 请求返回 owner latest 的 Manifest summary。不能读取 evidence 原文，也不能引入候选集外 card。方法组件必须二次经过 exact Artifact view + grant：card 可见不代表 component 可发现或可读，Route 1 project cview 也不能替代 User owner-private cview。中央 LLM 不能把 Manifest 摘要当作组件正文。
 
 ### 15.4 学习 / 执行方法时的组件解析
 
@@ -1830,9 +2267,9 @@ revision / updated_at
 ~~~text
 读取中央完整 Playbook revision
   -> 取得 method component slots 和接口契约
-  -> 对当前即将执行的 step 做 component ACL + availability 检查
-  -> central_full：读取已授权的独立组件资源
-  -> owner_read_through：Broker 用 resource_id 请求 owner Sidecar，locator 只在 owner 本机解析
+  -> 将 cart base 解析为 caller 有权的 exact cview/revision；没有唯一授权 view 则 fail-closed
+  -> 对当前即将执行的 step 校验 cview lifecycle / ACL，并由 exact Artifact grant 解析 source endpoint 的 aview/revision（view scope、grant scope、operation、source binding、digest）
+  -> owner_read_through：Broker 携带 exact cart/cview/aview、grant、两个 scope 和 source binding 请求 owner Sidecar，locator 只在 owner 本机解析
   -> local_only / permission_required / owner_offline / missing / stale：不读取、不猜测
        -> replaceable：按 substitution contract 生成或选择等价组件
        -> required：请求最小授权或停止该步骤
@@ -1875,10 +2312,15 @@ shared revision 是否被后续 correction 标记 needs_refresh。
 
 | 失败 | 行为 |
 |---|---|
-| identity / workspace 未就绪 | 自动事件安全跳过，不影响 Agent。 |
-| `distill_enabled=false` | 不建 cursor、不读 transcript、不生成自动 / inferred candidate；`route_enabled=true` 时 owner 显式 teach / correct / confirm 仍可工作。 |
+| identity / workspace 未就绪 | 自动任务保持 deferred 并记录 coverage，不推进 cursor；后续 reconcile 可重新发现，不影响 Agent。 |
+| `distill_enabled=false` | 不新建 / 领取自动聊天任务，已有 adoption suspend，运行中任务提交前再次校验 policy；不读 transcript、不生成 inferred candidate、不推进 cursor。`route_enabled=true` 时 owner 显式命令仍可工作。 |
+| policy 已开启后新启用 / 重新启用 workspace | 以新的 workspace generation 建独立 adoption epoch，boundary 取本轮 eligibility_at；不能复用其它 workspace cursor / boundary。 |
+| Governed Scope Directory 不可用或 ACL version stale | fail-closed，自动任务 deferred、不推进 cursor；Proposal、share 和 search 拒绝，等待 change feed / reconcile。 |
+| AuthenticatedPrincipal / endpoint registration 不可用 | 所有中央 Proposal、catalog、Owner Command、delete 和 Artifact grant 拒绝；不退化为全局 token或 body Identity。 |
+| HMAC key 缺失或 secret store 锁定 | evidence commit deferred、不推进 evidence cursor；不生成裸 hash，也不把未落 ledger 的 claim 当作已处理。 |
+| HMAC key rotation 后旧 source 已 pruned | 保留旧 claim 的本机 tombstone / 去重索引，不跨 key 猜等价；新 evidence 使用新 key_id，不能上传旧 / 新 digest。 |
 | Hook / Adapter 缺失 | 接受覆盖不足，使用已授权 transcript Resolver、reconcile 或显式输入。 |
-| 长时静默事件暂时未产生 | 依赖 turn / session / service reconcile 合并后台任务；已实现的通用 producer 后续恢复即可，不自建 timer。 |
+| 已实现的长时静默 producer 运行故障 / 暂时不可用 | 依赖 turn / session / service reconcile 继续合并后台任务并记录 coverage；producer 恢复后按公共 cursor 补发 / 对账，本 Route 不自建 timer。 |
 | Source Resolver 不可用 | 标记 source_unavailable，不推进 cursor，不生成卡片。 |
 | workspace binding 不确定 | 记录 coverage，跳过该来源，不按主题扩大扫描。 |
 | 材料属于生活 / 私人或与工作无关 | 直接 admission rejected；不深度抽取、不生成卡片、不把私人摘要长期保存。 |
@@ -1894,45 +2336,40 @@ shared revision 是否被后续 correction 标记 needs_refresh。
 | 插件侧 LLM 不可用 | pending / retryable，不用关键词猜个人含义。 |
 | Evidence 不足 | 留 inferred candidate；使用端回答“不足以确定”，不打扰用户。 |
 | 新 evidence 与 confirmed 卡冲突 | 保留 confirmed revision，写 conflict / review hint。 |
-| Effect 写入失败 | revision / candidate / negative cache 不提交，cursor 不推进。 |
-| 中央服不可用 | 本机 durable provisional / canonical-base revision 正常保存，Proposal 留 durable queue 重试；不能把本机分支静默宣布为中央当前状态。 |
-| 中央找不到高置信 canonical match | 返回 `new_sense_candidate / identity_conflict`，保留本机分支等待更多 evidence 或 owner review，不以“最相似”卡强行归并。 |
+| Effect 写入失败 | Evidence Ledger、revision、candidate、negative cache、budget receipt、Artifact relation、Proposal outbox 与 cursor 通过 processing unit / WAL 一致提交；任一失败都不产生部分成功，重放不重复副作用。 |
+| 中央服不可用 | 本机 durable local revision 正常保存，固定 Proposal 留 durable outbox 重试；不能把本机分支静默宣布为中央当前状态。 |
+| 中央 owner-day LLM 预算耗尽 | Proposal 标记 budget_deferred 并进入 change feed，不丢失、不阻塞确定性 Owner Command或已有 canonical revision 读取。 |
+| 中央找不到高置信 canonical match | 终态 receipt 为 `review_required`，route decision 为 `new_sense / conflict`，保留本机分支；owner 通过公共 review API 选择 bind existing / create new sense / submit revised / discard，不能以“最相似”卡强行归并。 |
 | Proposal 基于旧 revision | 兼容变化在当前 canonical revision 上 rebase；不兼容变化保留 conflict branch，不覆盖。 |
-| 两台设备创建同一张卡 | 中央选定或创建一个 canonical resource，返回 provisional redirect；后续 relation / revision 统一引用 canonical ID。 |
-| 新设备尚未同步 canonical index | 不凭 term / 标题直接创建全局新卡；本机可先形成 provisional，恢复 index 后再提交 Proposal 归并。 |
+| 两台设备创建同一张卡 | 中央选定或创建一个 canonical resource，receipt 分别返回 local → canonical binding；后续 relation 通过 binding resolver 引用 canonical，历史 local revision 不改写。 |
+| 新设备尚未同步 generated catalog | 不凭 term / 标题直接创建全局新卡；本机可先形成 local card，catalog / receipt 同步后再提交 Proposal 归并。 |
+| change-feed cursor gap | 丢弃不完整增量视图，读取包含 tombstone 的一致 catalog snapshot；完整分页并应用 reconciliation high watermark 后再续订 feed。 |
 | upload 关闭 | 正式卡仅本机 durable，标记 local_only，不能声称跨设备恢复。 |
 | share 关闭 | 仍可 owner-private 备份；其他用户不可发现或读取。 |
 | owner 离线 | 已中央持久化且授权的完整卡片继续可读；`owner_read_through` 组件标记 owner_offline，按 substitution contract 降级，不读取 owner 原始 evidence。 |
-| cache 被清理 | 重建索引和 candidate cache，不删除正式 revision。 |
+| cache 被清理 | 从正式 revisions、durable Evidence Ledger、Artifact Registry 和 receipts 重建索引；尚未写入 durable ledger 的短期 hint 允许丢失，原文已过期时不能声称可重建其语义。 |
 | 同名术语跨 owner 冲突 | 分开返回各自定义，不尝试选一个“正确的人”。 |
-| 卡片被撤回 | 停止搜索和读取，保留审计。 |
+| 卡片 unshare / revoke / delete / delete_evidence 部分失败 | 先 fail-closed 提升对应 control generation / lifecycle epoch 并失效目标 grant、搜索、Handbook 与关系；purge / 投影清理通过 command status / deletion status 重试。不能恢复旧可见状态，也不能用一个含混状态代替四种语义。 |
 
 ---
 
-## 17. 实现切片
+## 17. 当前实现组成
 
-| 阶段 | 目标 |
+`UserDistillationRoute` 的产品闭环由以下部分共同组成：
+
+| 组成 | 当前能力 |
 |---|---|
-| P0 | 从 `design_thinking` 抽取公共 Conversation Governance Runtime：模型、Codex / Claude Code / Cursor / HookInbox Resolver、窗口投影、adoption、队列、cursor、coverage、去重和预算；禁止复制代码。 |
-| P0 | 让设计演进 Route 先迁移到公共层并通过现有回归，证明抽取没有改变其当前 30 天历史接管、14 天 Conversation Inbox retention、当前窗口增量、长时静默和 generated revision 行为。 |
-| P0 | 注册 UserDistillationRoute，订阅现有事件并复用 Conversation Inbox、通用长时静默 producer、公共 Resolver、PolicyGate 和后台 worker；不新增 Hook / timer / Dispatcher 分支。 |
-| P0 | 实现 owner 级 14 天 adoption、稳定 transcript_ref_id、跨 workspace evidence 去重和 Route 独立 cursor / negative cache。 |
-| P0 | 实现工程预检、多窗口 batch triage、candidate ledger、deep extraction 门槛和 cycle / owner-day 硬预算；budget deferred 不推进 cursor。 |
-| P0 | 实现 Work Knowledge Admission：work domain、source workspace / governed scope 分离、future use test、transfer basis、closed rejection reasons、90 天 unbound TTL 和 admission negative cache。 |
-| P0 | 建立 User Knowledge Card 基础契约、四种 card type、candidate / evidence 模型、provisional / canonical identity 和 closed enums。 |
-| P0 | 泛化现有 generated content 基础能力，使 User Knowledge Card 可使用本机 durable latest / immutable revisions；不能继续硬编码 `design_evolution` 路径和类型。 |
-| P0 | 建立 Route 无关的 Local Artifact Registry、稳定 artifact identity、route claims 和跨 Route resource_id 复用；content hash 只作版本。 |
-| P1 | 实现 Lexicon、Judgment Lens、Method Playbook、Collaboration Protocol detectors 和各自 evidence 门槛。 |
-| P1 | 实现 Method Component Ref、组件接口抽取、本机 compact component index、方法依赖图、unresolved slot 和 stale 检测。 |
-| P1 | 实现 owner correction / confirmation、关系图、Handbook index 和 derived Expertise Lens。 |
-| P1 | 完成人格 / 敏感属性 / 人效 / voice clone 安全测试，以及“不知道 + 澄清问题”降级。 |
-| P2 | 实现 User Knowledge Change Proposal、同 owner top K canonical 候选召回、new / evolve / duplicate / new_sense / conflict / supersede 和 provisional redirect。 |
-| P2 | 实现 base revision / rebase / 并发分支、中央 owner-private 完整 revision、canonical index / 换机恢复、latest owner/shared 双指针、card-level ACL 分享和撤回。 |
-| P2 | 实现 metadata-only Method Component Manifest、method → component 关系、Route 1 资源复用、ACL redaction 和 owner read-through availability。 |
-| P2 | 实现 by_term / by_domain / by_problem / by_question_type 搜索、top K LLM 和受控 full card 读取。 |
-| P3 | 接入显式 skill / capability promotion 流程；只消费 owner-confirmed playbook，不自动提升。 |
+| A. Principal 与 Scope | `AuthenticatedPrincipal`、endpoint registration、Governed Scope Directory、ACL version / lifecycle change feed；scope attestation 固定 expected ACL version / observed lifecycle epoch 并逐 scope CAS；Proposal、catalog、Owner Command、delete 和 Artifact grant 使用同一认证边界。 |
+| B. 公共 Conversation Runtime | `conversation_governance.v4` 提供 source catalog / locator vault、attribution-aware Inbox、Codex / Claude Code / Cursor / Hook Inbox Resolver、projection、policy-aware owner + workspace adoption、staged cursor、batch / budget、task lease 和 WAL / Effect receipt；history discovery 每页最多 200 个候选，未穷尽 1 小时续页，穷尽后 24 小时 rediscovery，并保持 30 天 / 14 天 retention / backfill / catch-up / coverage 行为。 |
+| C. 公共 Generated Asset / Proposal | local / canonical 双身份与双时间线、固定 Proposal outbox、canonical base CAS、不可变全文 revision、WAL commit、grant-aware named heads、revision ACL、terminal receipt / binding、review control plane、change feed 和包含 tombstone / reconciliation high watermark 的一致分页 catalog。 |
+| D. 公共 Local Artifact Registry | 在 `registry/artifacts.db` 保存共享 lart/cart base、bindings、full digest、route claims，以及按 route + governed scope 隔离的 aview/cview、terminal view binding、CAS、artifact grant 和多 endpoint read-through failover；User owner-private view 与 Route 1 project view 不继承彼此 ACL。 |
+| E. User 本机纵向链 | schema 11 的 User 状态库、Work Knowledge Admission、四种 card type、policy enable/reopen 14 天接管、consumer-binding cursor、anchor-level multi-window triage、同 anchor 多类型 `cards[]` deep extraction、durable Evidence Ledger、HMAC key contract、candidate / negative cache、四类 inferred local full revisions、Method Component Ref、terminal receipt CAS 投影、关系化删除围栏与安全控制面。 |
+| F. User 中央与 Owner 控制链 | User strategy、同 owner top K canonical 候选、new / evolve / duplicate / new_sense / conflict / owner-explicit supersede、grant-aware heads、Owner Command status / terminal receipt / deletion status、confirm/share/unshare/revoke/delete/delete_evidence、Proposal review resolve / discard、中央完整 revisions、Handbook search、revision 内 `method_component_refs` 的按步解析、持续 change feed 和 owner 离线读取。 |
+| G. 安全与故障保护 | 人格 / 敏感 / 人效 / voice clone 拒绝、跨 owner 隔离、并发 CAS、worker lease 回收、reset / bootstrap 重试、revision / head / Artifact view 防泄露、HMAC / Directory fail-closed、共享 128/48 + 16/8 + 300 秒外层预算，以及 User 自动 / 显式 owner / 中央预算。 |
 
-在 RouteRegistry 登记正式订阅前，必须把确认后的订阅同步到 07 权威矩阵；新增 Route 不修改 Dispatcher 算法。
+Derived Expertise Lens 和 skill / capability promotion 不属于本 Route。
+
+正式订阅已经同步到 07 权威矩阵；后续新增 Route 仍不得修改 Dispatcher 算法。
 
 ---
 
@@ -1946,15 +2383,20 @@ shared revision 是否被后续 correction 标记 needs_refresh。
 事件 payload 不包含正文、user_distillation、Route Action、Rule 或 Ability。
 未监听事件 routes_executed=0。
 高频事件只合并 marker / pending task，不同步运行完整 LLM。
-workspace_enabled 能发现接入前最近 14 天的跨 Agent 来源并固定 adoption boundary；更早记录和时间戳缺失记录不会自动进入。
+首次开启 distill、workspace 已提前启用后再开启、关闭后重开、policy 已开启后新启用 / 重新启用 workspace 四种情况都由 policy revision + workspace generation + service_reconcile 幂等建立正确 adoption epoch；workspace_enabled 只提供一次快速调度机会。
+每个新 epoch 只发现 boundary 前最近 14 天的跨 Agent 来源；更早记录和时间戳缺失记录不会自动进入，重复区间由 projection / Evidence Ledger 去重。
+history discovery 每次最多处理 200 个 transcript 候选；未穷尽时持久化 Resolver 顺序 cursor 并在 1 小时后续页，穷尽后清 cursor 并在 24 小时后重新发现。
 至少两个受支持 Agent 的 workspace 关联历史能够分片回补，并按 opaque source + range / hash 去重。
 同一 transcript 被多个 workspace 绑定时使用同一稳定 transcript_ref_id，owner evidence 只计一次。
+同一 source 的不同 workspace / adoption epoch 使用不同 CursorKey；先完成的 consumer binding 不会推进其它 binding，跨 binding 只由 Evidence Ledger 去重计数。
 backfill 期间的新增量最终由 catch-up 消费。
 失败 / 重启不推进未成功 cursor，也不重复提交成功 range。
 Resolver 缺失和部分历史会写 coverage。
-构造上千个唯一历史窗口时，实际 LLM 调用数仍被 batch、cycle 和 owner-day budget 硬限制；超出部分为 budget_deferred，不连续跑数小时。
+triage 默认每批 3 个 projection；构造上千个唯一历史窗口时，实际 LLM 调用数仍被共享 endpoint/workspace 外层预算、300 秒后台 deadline、User cycle/token 和 UTC owner-day budget 共同硬限制；超出部分为 budget_deferred，不连续跑数小时。
+并发 worker 在调用 LLM 前原子 reservation；额度不足时 provider 收不到请求。请求前崩溃释放 reservation，请求结果未知按上限结算，同 operation 重放不二次领额度。
 批量 triage 能一次处理多个窗口，只有显式 owner 操作、重复候选、冲突或达到 evidence 门槛的材料进入 deep extraction。
-设计演进 Route 迁移公共 runtime 后，原有 backfill、inbox retention、cross-agent dedupe 和长时静默测试继续通过。
+设计演进 Route 切到公共 runtime 后，原有 backfill、inbox retention、cross-agent dedupe、adoption 同轮首批消费和长时静默测试继续通过。
+User budget 耗尽或任务堆积不会消费 Design consumer 的 cursor、outcome 或保留预算，也不会阻塞 Design 当前增量。
 ~~~
 
 ### 18.2 证据与安全
@@ -1964,22 +2406,28 @@ Agent 响应不能被当成 owner 的术语 / 方法 evidence。
 Conversation Inbox / historical projection 的 owner_user_id、speaker_role 和当前 identity 必须由工程校验；不能只凭 role=user 归属 owner。
 只有 product / technology / art / production_collaboration 工作域可以准入；生活、私人和一般人物信息没有兜底 domain。
 source workspace 与 governed work scope 分离；在当前项目聊天中提到其它项目，不会自动挂到当前项目或当前组织。
+每个 scope application attestation 携带 expected ACL version / observed lifecycle epoch；任一 scope 在提交前 stale / revoked 时整份 Proposal fail-closed，不静默删除 scope 后继续。
 每个 admitted candidate 都能给出至少一个 future use question；只能回答“那次聊了什么”的内容被拒绝。
 Vibecoding 分享稿的案例编排和叙事修改被识别为 one_off_content_production；不会生成 Method Playbook。
 同一材料若能证明背后方法跨独立任务稳定复用，可以另建方法候选，但不继承原分享稿正文和项目细节。
 无关项目方法没有 current_work_application / repeated_cross_task / explicit_owner_transfer 时不能正式化或上传。
 生活经验即使重复出现也不能靠次数绕过 Work Scope Gate；工作中的隐喻只保存工作义项，不保存生活细节。
 unbound_work_candidate 在 90 天内没有新证据、owner 确认或 scope 绑定时自动清理。
-route_enabled=false 时不处理事件；distill_enabled=false 时不建 cursor、不读 transcript，但显式 owner 操作仍按 route_enabled 和资源权限处理。
+route_enabled=false 时不处理自动事件或新建内容；distill_enabled=false 时不建 cursor、不读 transcript。无论开关状态，已认证 owner 都能 review / unshare / revoke / delete 既有数据。
+route_enabled=false 时已认证 owner 仍能 delete_evidence；删除一条多卡共享 claim 会以 control CAS 重算全部 affected cards，不保留可读 evidence summary。
 hook_observation_enabled=false 时 Hook 来源安全跳过，但 owner 显式 teach / correct / confirm 仍可工作。
 artifact_index_enabled=false 时不读取 artifact 作为 evidence。
 单次普通用词不能直接生成 owner 定义。
 显式 owner 修正优先于旧观察 evidence。
 同一 transcript 连续多轮不能伪装成多个独立证据。
+同一窗口同时包含工作方法、私人插话和一次性内容时产生独立 anchors；只有 admitted anchor 的工程预分配 safe slice 进入 Ledger / deep extraction，LLM 不能发明 offset 或把整窗标为 admitted。
 工具、提交、消息、Bug 数量不能生成能力或效率评价。
 不输出人格、心理、敏感价值、强弱、排名或 voice clone。
 “世界观”只有能落成 domain-scoped、可观察、可回答未来工作问题的 Judgment Lens 才能准入。
-Collaboration Protocol 未经 owner 确认不能 team_shared。
+Collaboration Protocol 未经 owner 对 exact revision 确认，不能创建任何 team publication grant。
+Collaboration Protocol 达到证据门槛后先形成 owner-private inferred formal local revision；owner 可以直接确认该 exact revision，不存在 confirm candidate 的隐式 materialize 旁路。
+自动 observation / LLM suggestion 即使认为旧方法失效也只能 needs_refresh；只有 verified owner explicit correction 才能产生 supersede Proposal 并推进 lifecycle。
+HMAC key locked 时 evidence cursor 不推进；key rotation 后新 claim 使用新 key_id，旧 pruned source 不跨 key 猜等价，source HMAC 永不上传。
 不同 owner 的同名术语不能合并。
 ~~~
 
@@ -1989,33 +2437,62 @@ Collaboration Protocol 未经 owner 确认不能 team_shared。
 正式卡片完整正文和每个 revision 位于 durable resources，不在 cache。
 正式卡片保存 work domain、governed work scope、future use questions 和 transfer basis；source workspace 不能替代 governed scope。
 rejected / unbound candidate 不进入中央 resources、users view 或搜索索引。
-本机 formal card 在中央 ack 前具有 provisional identity；不能在不同设备上把 provisional ID 当作已收敛 canonical ID。
+本机 formal card 永久使用 local identity；completed receipt 前 canonical binding 为空，不能把 local ID 当作跨设备 canonical ID。
+每个基于中央内容形成的 local revision 同时保存 based_on_canonical_resource_id / revision / hash；本机读取 selector 只使用 latest_local / latest_local_confirmed，不存在第三套 working head。
 同一 owner 在 Codex、Cursor、Claude Code 和不同设备提交的兼容 Proposal 最终收敛到同一 canonical resource_id。
 不同 owner 的卡片永不归并；endpoint identity 无法验证为同一 owner 时必须分开。
 term、标题、summary 和相似度只用于候选召回，不能直接决定 canonical identity。
-两台设备为同一知识对象生成不同 provisional ID 时，中央返回一个 canonical ID 和 redirect，不长期保留两份可搜索卡。
+两台设备为同一知识对象生成不同 local ID 时，中央 receipt 分别绑定一个 canonical ID，不长期保留两份可搜索 canonical 卡，也不改写本机历史。
+Sidecar 只合并同一 local_resource_id + 同一 canonical base 的兼容 pending Proposal；两个 local identity / branch 不因 semantic anchor 相似而丢失任一 binding。
 同一 owner 的同名表达属于不同 domain / sense 时建立独立 card；歧义时进入 review，不能为了去重强行合并。
 Playbook 正文与依赖组件正文能被明确区分；组件内容不会被嵌入生成卡的 publish payload。
 同一 canonical card 演进保持固定 resource_id；不同 sense / 不同 owner 不因 surface form 相同而合并。
-同一组件被 Route 1 和用户蒸馏识别时共享 artifact_id / resource_id，只增加不同 route claim 和 relation。
+同一组件被 Route 1 和用户蒸馏识别时共享一个 lart/cart base 与 source binding，但分别拥有 project-scoped Route 1 aview/cview 和 owner-private User aview/cview；route claim / relation 不能替代隔离 view。
+中央 method relation 只保存 `cart base + exact User cview/revision`、endpoint-scoped binding ref 或 unresolved contract；不存在 bare local_artifact_id，也不能用 bare cart 或 Route 1 cview 读取 User 组件。Artifact Manifest 只走公共 ArtifactRegistryCommand，User Route 不创建 Route 专用 Manifest transport 或 outbox。
+删除 / 撤销 User claim 或 owner-private view 只收缩 User 投影与读取，不删除仍被 Route 1 使用的 lart/cart base、project view 或 source binding；反方向同理。
+同一 caller 可见多个 Artifact view 时，bare lart/cart 读取必须因 selector 不唯一而 fail-closed；只有 exact aview/cview revision 加匹配 operation、view scope、grant scope、ACL/lifecycle、source binding 与 digest 的 active grant 才能读取组件正文。
 Route 1 没有收录的实际方法组件仍可由本 Route 建立本机索引和 metadata-only Manifest。
 Route 1 因权限、风险或不可读而阻断的组件不能被本 Route 绕过。
-组件内容 hash 变化不改变 artifact identity；旧 Playbook revision 仍固定旧 target / expected hash。
-清 cache 后可以从 durable latest / revision 重建索引。
+组件完整 content hash 变化不改变 artifact identity；旧 Playbook revision 仍固定旧 target / expected full hash。
+清 cache 后可以从 durable local / canonical revisions、Evidence Ledger 和 Artifact Registry 重建索引。
 upload=false 时 local_only；share=false 时可 owner-private 备份但不扩大 ACL。
 card-level 显式分享只暴露被确认卡片，不暴露 Handbook 全部内容。
-自动生成的新 revision 只推进 owner pointer；未经再次确认不能替换 latest_shared_revision。
-旧 base 的兼容 Proposal 可以在当前 canonical revision 上 rebase；不兼容并发分支不能静默覆盖。
+自动生成的新 revision 只推进 latest_owner；exact canonical confirm 推进 latest_owner_confirmed，显式 share 任一 confirmed revision 才写入对应 latest_shared[grant_id]。
+local-only revision 被 owner 确认后再上传时，中央新 revision仍强制 inferred；只有 owner 对 exact canonical revision/hash 再确认才推进 latest_owner_confirmed。
+确认较早 revision 只记录历史确认，不让 latest_local_confirmed / latest_owner_confirmed 倒退；恢复旧正文必须创建更高 revision。
+基于较早 canonical revision 的 Proposal 只有在当前收敛规则判定可安全 rebase 时才能落到新 revision；发生语义冲突的并发分支不能静默覆盖。
 owner correction / confirm 的优先级高于自动观察；中央不能自动改写 owner-confirmed 语义。
-owner 可以 teach / review / correct / confirm / share / revoke，自动 candidate 不频繁打断用户。
+owner 可以 teach / review / correct / confirm / share / unshare / revoke / delete / delete_evidence；supersede、unshare、revoke、delete 与 delete_evidence 各有独立状态和副作用，不用一个含混 status 代替。
+Owner Knowledge Command 的非终态 status、terminal receipt 与 deletion status 使用不同 schema / path；pending_draft / deleting 不能伪装成 terminal receipt，同 command id + 不同 payload hash 必须拒绝。
 私有项目 evidence 生成的正文不能在未安全泛化和重新确认时扩大 ACL。
 中央持久化完整生成卡正文，不持久化 raw chat、reasoning 或外部方法组件正文。
 中央只接收通过本机准入和安全收窄的 Proposal；pending Proposal 不进入使用端搜索，也不在查询时同步触发治理。
-组件 Manifest 不含绝对路径；Playbook ACL 不会自动扩大组件 ACL。
+组件 Manifest 不含绝对路径；Playbook ACL 不会自动扩大组件 view / grant。caller 即使能读取 Playbook，也必须对 exact cart/cview revision、source endpoint 的 aview revision、view scope、grant scope 和 operation-specific grant 重新鉴权。
 owner 离线、组件无权限或组件缺失时，Playbook 仍可读并返回精确 availability；系统不会假装读取过组件。
-同 revision 幂等、hash 冲突、低 revision、并发分支和撤回都有确定语义。
+local / canonical revision 分离；`proposal_payload_hash` 幂等、canonical base CAS、低 revision、并发分支和撤回都有确定语义。
 owner 离线时，已中央持久化且授权的卡片仍可读取。
-新设备先恢复 canonical card index、redirect、latest_owner revision / hash，再产生后续 Proposal；不会按同名 term 重建重复卡。
+新设备通过 route-scoped 分页 catalog 恢复 canonical bindings、receipts、heads 和 current readable revision，再产生后续 Proposal；超过 100 张卡、标题不含检索词时也不会漏。
+change-feed gap 后必须完整读取同一 catalog snapshot；snapshot 含 tombstone 与 reconciliation high watermark，删除资源不会因 gap 留在本机可读缓存。
+每个 canonical revision 保存不可变完整正文；当前内容只从 named head 解析 exact revision，不创建 latest / previous 事实文件。
+队友的 requested shared head / exact revision / summary / slice 均只能通过自己的 active publication grant 解析到 `latest_shared[grant_id]`，不会读到 owner draft 或其它 scope 的 revision。
+grant active 时允许默认与 exact；needs_refresh 退出默认/search、只允许显式 scope+grant+exact 并返回 stale；withdrawn 对 summary/slice/exact 全部拒绝。两个 scope 可指不同 confirmed revision，任一 unshare 不影响另一 grant。
+queued / leased Proposal 不写 centrally_persisted；revision、timeline、heads、Manifest、catalog/change feed 全部提交后才产生 completed receipt，User 不等待或生成 Generated search generation。
+同一 deep extraction 可输出多个有界 cards；一个窗口同时出现 term + lens + method 时不会丢卡或串行重跑三次 LLM。
+同一 admitted anchor 可以支持多 card type；工程只拒绝 `(anchor, card type, normalized candidate)` 同类重复，不把 anchor 全局唯一误当成单卡限制。
+Conversation Inbox 原文过期后，durable Evidence Ledger 仍能显示安全依据和 source_availability=pruned；裸短文本 hash 不进入中央。
+新 Inbox 缺少可信 actor / endpoint / speaker attribution 时不进入自动用户蒸馏；粘贴 / 引用他人内容不会变成 owner claim。
+公共 Runtime worker 在 LLM / Effect 任一点崩溃后可 reclaim lease，重放 processing_unit 不重复卡片 revision 或错误推进 stage cursor。
+Route 1 / Design / User 并发登记同一 Artifact 时 CAS 得到一个 lart/cart base、多个 claims 和彼此隔离的 route/scope aview/cview；rename 保持 base ID、copy 同 hash 产生新 base ID、前缀相同但尾部不同的大文件不被错误 mirror。
+派生状态可从授权事实源、durable revisions、receipts、catalog 和 change feed 重建；Identity、LocalPolicies、workspace 和原生 transcript 不属于派生状态。
+Route 1 的固定候选发现、manifest-only 发布、read-through grant、关系、full digest 和多 endpoint failover 继续使用同一公共 Registry；缺失 grant 默认 deny 并可重新授权。
+AuthenticatedPrincipal、Governed Scope Directory 或 HMAC key 不可用 / 过期时 fail-closed、不推进对应 cursor，也不降级为 body 自报 owner、scope 字符串或裸 hash。
+共享外层默认 endpoint 128 / UTC day、workspace 48 / UTC day，并分别为 `explicit_refresh` 保留 16 / 8 次；后台事件总 LLM 时间默认 300 秒。User 自动预算默认 32 calls / UTC owner-day 且另有 cycle/token 上限，显式 owner draft 独立为 8 calls / UTC day；三者不得互相冒充或绕过。
+中央 owner-day 的 calls / input / output budget 按 UTC day 跨设备聚合；超额 Proposal deferred，不影响已提交卡片和确定性 Owner Command。
+同一张卡对两个 project grant 分享不同 confirmed revision，任一 unshare 只撤销目标 grant；搜索和 Handbook 不串 scope。
+一台设备 revoke / delete 后，离线设备上线能从 change feed 收到 lifecycle epoch 与 tombstone；stale Proposal 无法复活卡片。
+同一 Evidence Ledger claim 被多张卡引用时，删除一张卡不会误删其它卡的依据；显式删 evidence 会把所有依赖卡置为 needs_refresh。
+delete / delete_evidence 的 terminal receipt 不冒充所有离线 endpoint 已物理清除；DeletionStatus 持续展示 pending / unreachable，endpoint 上线执行 purge directive 并 acknowledgement。
+review_required Proposal 可分页查询，并通过 principal + `proposal_payload_hash` + receipt cursor CAS 选择 bind existing / create new sense / submit revised / discard；原终态 receipt 不改写，review payload 可按 retention 删除。
 ~~~
 
 ### 18.4 真实问题端到端
@@ -2038,7 +2515,7 @@ owner 离线时，已中央持久化且授权的卡片仍可读取。
 “我想照着他的技术学习方法学一个新框架。”
   -> 返回完整 Playbook：技术摸底 Agent -> 学习计划模板 -> 学习 workflow -> 分享 / 演讲 workflow。
   -> 对每一步返回组件角色、输入输出、质量门、requiredness、content strategy 和 availability。
-  -> learning-plan.md 已被 Route 1 收录时复用同一 resource_id，不创建副本。
+  -> learning-plan.md 已被 Route 1 收录时复用同一 lart/cart base，不创建基座副本；User 仍使用独立 owner-private aview/cview。
   -> learning workflow 未被 Route 1 收录时，本 Route 仍有本机 artifact identity，并只提交 metadata-only Manifest。
   -> 中央存有 Playbook 完整生成正文和 method-component 关系，但没有这些 md 的正文。
   -> owner 离线或 caller 无组件权限时，按 substitution contract 生成等价模板建议或申请访问；required 且不可替换时停止。
@@ -2059,7 +2536,7 @@ owner 离线时，已中央持久化且授权的卡片仍可读取。
   -> 明确不属于本 Route，不搜索或生成个人画像。
 ~~~
 
-必须验证 ACL 预过滤发生在中央 LLM 前，LLM 只能引用 top K resource_id；返回结果正确展示 owner、card type、revision、review_state、scope、边界和未读取事实。
+必须验证 ACL 预过滤发生在中央 LLM 前，LLM 只能引用 top K resource_id；返回结果正确展示 owner、card type、revision、confirmation_state、maintenance_state、scope、边界和未读取事实。
 
 ---
 
@@ -2079,9 +2556,9 @@ owner 离线时，已中央持久化且授权的卡片仍可读取。
 
 ---
 
-## 20. 本轮待对齐决策
+## 20. 已确认的最终决策
 
-以下是本稿的明确提议，需 Reviewer 确认：
+以下决策已经进入最终实现口径：
 
 1. `user_distillation` 的核心从“AI 协作方法”扩展为“降低人与人协作摩擦的个人工作知识沉淀”；AI 只是来源和使用端之一。
 2. 正式产物拆成 `User Lexicon Entry`、`User Judgment Lens`、`User Method Playbook`、`User Collaboration Protocol` 四类卡片。
@@ -2090,24 +2567,36 @@ owner 离线时，已中央持久化且授权的卡片仍可读取。
 5. 不再使用“统一两个窗口”作为所有卡片门槛；不同 claim type 使用不同 evidence policy。
 6. 团队可见卡片必须 owner-confirmed 并逐卡显式发布；`distill_enabled` 继续默认关闭并只控制自动聊天蒸馏，owner 显式 teach / correct / confirm 不依赖它。
 7. 正式卡片是生成资产：本机保存完整 durable revisions；upload 允许时中央 owner-private 保存完整正文，share 只控制 ACL 扩大；这不适用于卡片引用的外部组件正文。
-8. Expertise Lens 只从可见 confirmed cards 派生，不做人员能力分、强弱或排名。
-9. Method Playbook 可以产生 skill / capability promotion suggestion，但不能自动生成团队规范。
+8. Expertise Lens、人员问题路由和能力排名不属于本 Route；不在本次 schema / Effect 中留下空壳。
+9. Method Playbook 到 skill / capability 的提升属于另一条显式资产治理产品链，本 Route 不生成 promotion suggestion。
 10. 本 Route 不新增事件名、不新增 Native Hook、不新增个人权限字段；原始聊天和 LLM reasoning 不进入正式卡片或中央服。
 11. Playbook、Method Component、Method Component Ref 和 Evidence 是四层对象：中央保存完整 Playbook，但组件默认只保存 Manifest 和接口关系。
-12. 用户蒸馏必须能独立发现和索引实际引用的方法组件，不能把 Route 1 是否收录当作前置条件，也不能因此扫描所有 md。
-13. 所有 Route 复用同一个 Local Artifact Registry 和 canonical resource_id；Route 1 已收录就复用，未收录则由本 Route 按权限创建 metadata-only Manifest。
+12. 用户蒸馏必须能独立发现和索引实际引用的方法组件，不能把 Route 1 是否收录当作前置条件，也不能因此扫描所有 md；发现后必须建立 user_distillation + owner-private exact view。
+13. 所有 Route 复用同一个 Local Artifact Registry；同一外部资产共享一个 lart/cart base、source binding 和 full version，同时按 route + governed scope 建立隔离 aview/cview。本 Route 使用 `method_component_ref` claim 和 owner-private User view，不制造第二个 base identity，也不继承 Route 1 project view ACL；中央 relation 只用 `cart + exact User cview/revision`、endpoint-scoped 或 unresolved typed ref，不保存裸 local ID / bare cart。读取 capability 还必须固定 source endpoint 的 exact aview/revision，并分开携带 view scope 与 grant scope。
 14. 共享方法不等于共享依赖文件；组件不可用时必须显示权限 / 在线 / stale 状态，并通过 substitution contract、访问申请或停止执行来降级。
 15. 自动历史接管默认只读取 adoption boundary 之前最近 14 天；该边界只限制原始聊天，不限制正式卡片寿命，更早材料只能显式导入。
-16. 用户蒸馏不重复实现 Hook、Conversation Inbox、跨 Agent Resolver、adoption、backfill / catch-up、长时静默或后台队列；先从设计演进 Route 抽取公共 Conversation Governance Runtime。
-17. 用户蒸馏必须使用“工程预检 -> 多窗口 batch triage -> evidence ledger -> 有条件 deep extraction”的成本漏斗，并设置有限的 cycle / owner-day 调用和 token 预算；后台最终收敛不能突破预算。
+16. 用户蒸馏不重复实现 Hook、Conversation Inbox、跨 Agent Resolver、adoption、backfill / catch-up、长时静默或后台队列；这些能力由 `conversation_governance.v4` 统一提供。
+17. 用户蒸馏必须使用“工程预检 -> 默认 3 个 projection 的 batch triage -> evidence ledger -> 有条件 deep extraction”的成本漏斗；所有调用先受共享 endpoint 128 / workspace 48、`explicit_refresh` 保留 16 / 8 和后台 300 秒外层约束，再受 User cycle / token / UTC owner-day 预算，后台最终收敛不能突破预算。
 18. 来源身份跨 Route 共享，但处理结论按 Route 隔离：设计演进的 processed hash / negative cache 不能代替用户蒸馏证据和 cursor。
 19. “能抽取”不等于“值得治理”：候选必须通过 Work Scope、Owner-specific、Future Use、Reuse Horizon、Actionability、Transfer & Safety 六道准入闸门。
 20. 自动准入只接受 product / technology / art / production_collaboration 工作域；生活、私人、通用人物信息和抽象人生观不存在兜底类型。
 21. source workspace 与 governed work scope 分离；无关项目经验必须具备 current-work application、跨任务重复或 owner 显式 transfer，且完成安全泛化，才能正式化。
 22. 分享稿、汇报、文案、案例编排等一次性内容生产默认拒绝；只有其背后跨任务稳定的方法可以另建卡片候选。
 23. 专业属性可能成立但 future use / scope / transfer 不足的材料只形成 90 天本机 unbound_work_candidate；到期无补证自动清理，永不上传。
-24. 本机达到证据门槛后先形成 durable provisional revision；中央只通过 User Knowledge Change Proposal 收敛 canonical card，不接受客户端直接覆盖中央当前版本。
+24. 四类卡在本机达到各自证据门槛后都先形成 owner-private inferred durable local revision；candidate 不能被直接 confirm。local identity / revision 永久独立于 canonical identity / revision，中央只通过 User Knowledge Change Proposal + terminal receipt 建立 binding，不接受客户端直接覆盖中央当前版本。
 25. canonical 归并只允许发生在 identity 服务确认的同一 owner 内；不同 owner 永不自动合并，owner 是 User Knowledge Card 身份边界的一部分。
-26. 中央按 owner + card type + governed scope / domain + semantic anchors 取得 top K 候选，再判断 new / evolve / duplicate / new_sense / conflict / supersede；语义字段只用于召回，不直接生成 resource_id。
-27. 中央 revision 维护复用 Design Route 的 proposal idempotency、base revision、rebase、不可变全文、并发分支和换机恢复能力，但保留用户卡特有的 owner correction 优先、owner/shared 双指针与 owner-confirmed 防改写规则。
-28. Proposal 只携带经过准入和脱敏的候选卡正文 / delta 与 evidence digest；raw chat、完整 evidence、source locator、rejected / unbound candidate 永不进入中央。
+26. 中央按 owner + card type + governed scope / domain + semantic anchors 取得 top K 候选，再判断 new / evolve / duplicate / new_sense / conflict；supersede 额外要求 verified owner explicit correction。语义字段只用于召回，不直接生成 resource_id 或 lifecycle 动作。
+27. 中央 revision 维护依赖公共 Generated Asset Repository / Proposal Engine，不依赖 Design Route；复用 proposal idempotency、canonical base CAS、terminal receipt、review resolve / discard、change feed、完整 revision、并发分支和含 tombstone / high watermark 的分页恢复，同时由 User strategy 实现 `latest_owner`、`latest_owner_confirmed` 与 grant-scoped `latest_shared`。
+28. Proposal 只携带经过准入和脱敏的候选卡正文 / delta、逐 scope ACL / lifecycle attestation、device-scoped coverage digest、count 和 mode；scope 唯一来自 manifest applications 与一一对应的 attestations，envelope 不重复 scope authority。raw chat、source HMAC、完整 evidence、source locator、rejected / unbound candidate 永不进入中央。
+29. 每个正式 local / canonical revision 保存不可变完整正文；当前视图只由 local / canonical named head 解析，不创建 latest / previous 事实文件，也不能为控制存储增长删除正式历史。
+30. User Route 依赖公共 Conversation Runtime、Generated Repository / Proposal Engine、Artifact Registry、中央治理、权限 heads、恢复和搜索；任一关键能力不可用时 Route fail-closed。
+31. 正式 evidence 使用本机 durable Evidence Ledger 和 HMAC source digest；14 天原文清理后仍可解释依据，粘贴 / 引用他人内容不成为 owner claim。
+32. governed work scope 只能引用工程 Governed Scope Directory 中有 ACL 事实源的 owner / project / team / organization / role / project-family scope；每个 attestation 固定 expected ACL version / observed lifecycle epoch 并逐 scope CAS，scope 缺失或 stale 时保持 unbound / review，不能让 LLM 发明字符串或静默丢 scope。
+33. Reset 只处理本插件派生状态；Identity、LocalPolicies、workspace 和原生 transcript 保持不变。
+34. User Knowledge Card 只有一个随机 `local_resource_id` 和一个可空 `canonical_resource_id`；外部 Artifact 只有一个 `local_artifact_id`，不再维护 card_id / 第二套本机 resource ID。
+35. `latest_shared` 是按 publication grant 映射 exact revision 的 head map，不是单一全局指针；不同 project / team 可以安全分享不同 confirmed revision，active / needs_refresh / withdrawn 使用固定读取矩阵。
+36. `distill_enabled` 首次开启、重开以及 policy 已开启后新启用 / 重启用 workspace 都由 policy revision + workspace generation + service_reconcile 建立独立 adoption epoch；本方案选择“重开即重新授权最近 14 天”，并通过 durable ledger 跨 binding 去重。
+37. confirm / share / unshare / revoke / delete / delete_evidence 使用已认证、幂等、CAS 的 Owner Knowledge Command status + terminal receipt / deletion status / change feed，不借 Proposal LLM 或事件 payload 偷做控制面。
+38. AuthenticatedPrincipal 与 Governed Scope Directory 是 Route 注册前的硬前置；全局 token、body 自报 owner、scope 字符串或 stale ACL 均 fail-closed。
+39. 本机与中央 LLM 同时限制 calls、input、output、batch、cards 数和字段长度，并在调用前原子 reservation / 调用后 settle。User 自动蒸馏 32 calls / UTC owner-day、cycle/token 上限和显式 owner draft 独立 8 calls / UTC day 分账；共享外层仍统一计费。本机额度是 device-local，中央 owner-day 按 UTC 跨 endpoint 聚合，预算耗尽 deferred。
+40. User `state.db` 使用 schema 11；processing relation index 将删除命令与非终态 replay 副本绑定，binding receipt cursor 负责无序回执 CAS。terminal / commit 后立即压缩语义 payload，异常副本最多保留 14 天，删除与 TTL 清理都执行 secure SQLite checkpoint。

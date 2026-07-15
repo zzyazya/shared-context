@@ -8,6 +8,12 @@ from typing import Any, Callable
 from .auth import AuthManager
 from .utils import to_plain
 
+MAX_JSON_REQUEST_BYTES = 8 * 1024 * 1024
+
+
+class RequestEntityTooLarge(ValueError):
+    pass
+
 class JsonHandler(BaseHTTPRequestHandler):
     server_version = "shared-context-json/1.0"
 
@@ -29,14 +35,46 @@ class JsonHandler(BaseHTTPRequestHandler):
             return
         try:
             payload = self._read_json()
+            principal_factory = getattr(self.server, "principal_factory", None)
+            if principal_factory is not None:
+                principal = principal_factory(self.path, self.headers)
+                if principal is not None:
+                    payload["_authenticated_principal"] = to_plain(principal)
             result = callback(payload)
             self._send(result, HTTPStatus.OK)
+        except RequestEntityTooLarge as exc:
+            self._send(
+                {
+                    "status": "invalid_request",
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                },
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            )
+        except PermissionError as exc:
+            self._send(
+                {"status": "unauthorized", "error_type": type(exc).__name__, "error": str(exc)},
+                HTTPStatus.UNAUTHORIZED,
+            )
+        except (KeyError, ValueError) as exc:
+            self._send(
+                {"status": "invalid_request", "error_type": type(exc).__name__, "error": str(exc)},
+                HTTPStatus.BAD_REQUEST,
+            )
         except Exception as exc:
             self._send({"status": "error", "error_type": type(exc).__name__, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def _read_json(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        if length <= 0:
+        raw_length = str(self.headers.get("Content-Length", "0") or "0").strip()
+        try:
+            length = int(raw_length)
+        except ValueError as exc:
+            raise ValueError("content_length_invalid") from exc
+        if length < 0:
+            raise ValueError("content_length_invalid")
+        if length > MAX_JSON_REQUEST_BYTES:
+            raise RequestEntityTooLarge("json_request_body_too_large")
+        if length == 0:
             return {}
         raw = self.rfile.read(length)
         if not raw:

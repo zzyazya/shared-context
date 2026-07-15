@@ -71,6 +71,7 @@ class ProjectRecord:
     repo_fingerprints: list[str] = field(default_factory=list)
     visibility: str = "private"
     maintainers: list[ProjectMaintainer] = field(default_factory=list)
+    member_user_ids: list[str] = field(default_factory=list)
     official_resource_ids: list[str] = field(default_factory=list)
     status: str = "active"
     created_by: str = ""
@@ -85,7 +86,6 @@ class LocalPolicies:
     upload_enabled: bool = True
     share_enabled: bool = True
     workspace_index_enabled: bool = True
-    personal_asset_discovery_enabled: bool = True
     artifact_index_enabled: bool = True
     owner_read_through_enabled: bool = True
     team_broker_enabled: bool = True
@@ -173,27 +173,6 @@ class ResourceManifest:
     status: PublishState = "private"
     created_at: str = field(default_factory=now_iso)
     updated_at: str = field(default_factory=now_iso)
-
-    @property
-    def id(self) -> str:
-        return self.resource_id
-
-
-@dataclass
-class GeneratedContentRevision:
-    resource_id: str
-    revision: int
-    content: str
-    content_hash: str
-    parent_revision: int = 0
-    base_content_hash: str = ""
-    content_format: str = "markdown"
-    governance_run_id: str = ""
-    source_hashes: list[str] = field(default_factory=list)
-    artifact_refs: list[str] = field(default_factory=list)
-    coverage: dict[str, Any] = field(default_factory=dict)
-    generated_at: str = field(default_factory=now_iso)
-
 
 @dataclass
 class ContextEvent:

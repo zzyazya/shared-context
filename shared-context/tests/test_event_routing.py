@@ -10,10 +10,10 @@ from shared_context.plugin.event_definitions import (
     EVENT_DEFINITIONS,
     EventDefinitionError,
     hook_event_intervals,
+    is_hook_observation_event,
     prepare_event_payload,
 )
 from shared_context.plugin.events import ContextEventDispatcher
-from shared_context.plugin.hook_adapter import EVENT_MIN_INTERVAL_SECONDS
 from shared_context.plugin.route_registry import RouteRegistry
 from shared_context.plugin.sidecar import LocalSidecar
 
@@ -31,7 +31,10 @@ class FakeRoute:
         identity: Identity,
         workspace: WorkspaceRecord,
         policies: LocalPolicies,
+        *,
+        execution_guard,
     ) -> dict[str, Any]:
+        execution_guard()
         return {
             "status": "ok",
             "route_scope": self.route_scope,
@@ -42,10 +45,18 @@ class FakeRoute:
 
 
 def test_hook_intervals_come_from_event_definition_registry() -> None:
-    assert EVENT_MIN_INTERVAL_SECONDS == hook_event_intervals()
-    assert len(EVENT_MIN_INTERVAL_SECONDS) == 32
+    intervals = hook_event_intervals()
+    assert len(intervals) == 32
+    assert intervals["agent_user_input_observed"] == 1800
     assert EVENT_DEFINITIONS.get("agent_user_input_observed") is not None
     assert EVENT_DEFINITIONS.get("workspace_enabled") is not None
+
+
+def test_hook_observation_policy_classification_excludes_window_runtime_events() -> None:
+    assert is_hook_observation_event("agent_user_input_observed") is True
+    assert is_hook_observation_event("agent_document_candidate_changed") is True
+    assert is_hook_observation_event("agent_window_long_silence_observed") is False
+    assert is_hook_observation_event("service_reconcile") is False
 
 
 def test_event_registry_rejects_unknown_events_and_route_fields() -> None:
@@ -53,6 +64,27 @@ def test_event_registry_rejects_unknown_events_and_route_fields() -> None:
         prepare_event_payload("route_specific_unknown", {})
     with pytest.raises(EventDefinitionError, match="route_fields_forbidden"):
         prepare_event_payload("workspace_opened", {"route_scope": "fake_route"})
+
+
+def test_long_silence_v3_requires_repeat_interval_before_dispatch() -> None:
+    payload = {
+        "workspace_id": "workspace-test",
+        "window_id_hash": "window-test",
+        "silence_seconds": 600,
+        "threshold_seconds": 600,
+        "silence_period_id_hash": "period-test",
+        "repeat_index": 0,
+        "active_operation_count": 0,
+        "activity_generation": 1,
+    }
+    with pytest.raises(
+        EventDefinitionError,
+        match="event_payload_fields_missing:agent_window_long_silence_observed:repeat_interval_seconds",
+    ):
+        prepare_event_payload(
+            "agent_window_long_silence_observed",
+            payload,
+        )
 
 
 def test_dispatcher_accepts_registered_route_without_concrete_route_import() -> None:
@@ -77,6 +109,55 @@ def test_dispatcher_accepts_registered_route_without_concrete_route_import() -> 
     assert result["route_results"][0]["source_event"] == "workspace_opened"
 
 
+def test_dispatcher_isolates_route_failure_and_continues_following_route() -> None:
+    calls: list[str] = []
+
+    class FailingRoute(FakeRoute):
+        route_scope = "failing_route"
+
+        def run_event(self, *args, execution_guard, **kwargs):
+            del args, kwargs
+            execution_guard()
+            calls.append(self.route_scope)
+            raise RuntimeError("injected_route_failure")
+
+    class FollowingRoute(FakeRoute):
+        route_scope = "following_route"
+
+        def run_event(self, *args, execution_guard, **kwargs):
+            calls.append(self.route_scope)
+            return super().run_event(
+                *args,
+                execution_guard=execution_guard,
+                **kwargs,
+            )
+
+    dispatcher = ContextEventDispatcher(
+        RouteRegistry([FailingRoute(), FollowingRoute()])
+    )
+    result = dispatcher.dispatch(
+        ContextEvent(
+            actor_user_id="gz1270",
+            action="workspace_opened",
+            source="test",
+            workspace_path="D:/project",
+        ),
+        Identity(user_id="gz1270", local_device_id="device-test"),
+        WorkspaceRecord(
+            workspace_id="workspace-test",
+            root_path="D:/project",
+            display_name="project",
+        ),
+        LocalPolicies(),
+    )
+
+    assert calls == ["failing_route", "following_route"]
+    assert result["status"] == "partial"
+    assert result["routes_failed"] == 1
+    assert result["routes_executed"] == 1
+    assert result["route_results"][0]["retry_required"] is True
+
+
 def test_route_registry_rejects_unknown_event_subscription() -> None:
     route = FakeRoute()
     route.subscriptions = frozenset({"unknown_route_event"})  # type: ignore[assignment]
@@ -96,22 +177,21 @@ def test_sidecar_rejects_unregistered_dispatch_event(tmp_path) -> None:
     assert result["reason"] == "unknown_context_event:unknown_route_event"
 
 
-def test_workspace_enabled_fact_is_emitted_when_initial_route_processing_is_disabled(tmp_path) -> None:
+def test_workspace_enabled_fact_reaches_all_subscribed_routes(tmp_path) -> None:
     project = make_project(tmp_path)
     sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
 
     result = sidecar.setup_workspace(
         str(project),
         user_id="gz1270",
-        index_project_context=False,
     )
 
     assert result["status"] == "ready"
     assert result["index"]["event"]["action"] == "workspace_enabled"
-    assert result["index"]["event"]["payload"]["initial_route_processing_requested"] is False
-    assert result["index"]["routes_executed"] == 1
+    assert result["index"]["routes_executed"] == 2
     by_scope = {item["route_scope"]: item for item in result["index"]["route_results"]}
-    assert by_scope["project_context_assets"]["status"] == "skipped"
-    assert by_scope["project_context_assets"]["reason"] == "initial_route_processing_not_requested"
+    assert by_scope["project_context_assets"]["status"] == "ok"
     assert by_scope["design_thinking"]["status"] == "ok"
-    assert by_scope["design_thinking"]["queued_task_ids"]
+    assert by_scope["design_thinking"]["adoption"]["status"] in {"created", "current"}
+    assert by_scope["design_thinking"]["marker"]["status"] == "recorded"
+    assert by_scope["design_thinking"]["conversation_control_owned_by_shared_runtime"] is True

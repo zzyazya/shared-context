@@ -5,7 +5,6 @@ import json
 import os
 import sys
 import threading
-import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -43,7 +42,6 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
     background_maintenance: dict[str, Any] = {
         "status": "pending",
         "interval_seconds": background_maintenance_interval_seconds(),
-        "wake_poll_seconds": background_wake_poll_seconds(),
         "runs_in_sidecar_worker": True,
     }
 
@@ -58,10 +56,8 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
     def run_background_worker() -> None:
         run_startup_triggers()
         interval = background_maintenance_interval_seconds()
-        wake_poll = background_wake_poll_seconds()
         while True:
-            wake = wait_for_background_maintenance(sidecar, server.maintenance_stop_event, interval, wake_poll)
-            if wake.get("status") == "stopped":
+            if server.maintenance_stop_event.wait(interval):
                 break
             try:
                 result = sidecar.run_background_maintenance_once()
@@ -72,8 +68,6 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
                 {
                     **result,
                     "interval_seconds": interval,
-                    "wake_poll_seconds": wake_poll,
-                    "wake": wake,
                     "runs_in_sidecar_worker": True,
                 }
             )
@@ -95,12 +89,52 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
         if path == "/recommend":
             return sidecar.recommend_context_resources(**payload)
         if path == "/triggers/run":
+            invalid_boolean = first_invalid_json_boolean(
+                payload,
+                ("force", "all_workspaces"),
+            )
+            if invalid_boolean:
+                return {
+                    "status": "invalid_request",
+                    "reason": f"json_boolean_required:{invalid_boolean}",
+                }
             return sidecar.run_context_triggers(
                 workspace_path=payload.get("workspace_path", "."),
                 trigger_name=payload.get("trigger_name") or payload.get("event") or "explicit_refresh",
                 min_interval_seconds=payload.get("min_interval_seconds"),
-                force=bool(payload.get("force", False)),
-                all_workspaces=bool(payload.get("all_workspaces", False)),
+                force=(payload.get("force", False) is True),
+                all_workspaces=(
+                    payload.get("all_workspaces", False) is True
+                ),
+            )
+        if path == "/background-recovery/inspect":
+            return sidecar.inspect_background_recovery(
+                payload.get("workspace_path", ".")
+            )
+        if path == "/background-recovery/confirm":
+            invalid_boolean = first_invalid_json_boolean(
+                payload,
+                ("confirmed_by_user",),
+            )
+            if invalid_boolean:
+                return {
+                    "status": "invalid_request",
+                    "reason": f"json_boolean_required:{invalid_boolean}",
+                }
+            return sidecar.confirm_background_recovery(
+                payload.get("workspace_path", "."),
+                reason=str(payload.get("reason", "")),
+                window_id_hash=str(payload.get("window_id_hash", "")),
+                agent_name=str(payload.get("agent_name", "")),
+                guard_kind=str(payload.get("guard_kind", "")),
+                expected_generation=int(payload.get("expected_generation", 0) or 0),
+                confirmed_by_user=(
+                    payload.get("confirmed_by_user", False) is True
+                ),
+            )
+        if path == "/background-recovery/status":
+            return sidecar.get_background_recovery_status(
+                str(payload.get("recovery_id", ""))
             )
         if path == "/inspect":
             return sidecar.inspect_context_resource(payload["resource_id"], payload.get("workspace_path", "."))
@@ -120,25 +154,15 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
             return sidecar.request_context_access(**payload)
         if path == "/owner/read":
             result = OwnerLocalSidecar(sidecar.paths.root, sidecar.paths.team_root).read_resource_content(
-                resource_id=payload["resource_id"],
-                requester_user_id=payload.get("requester_user_id", ""),
-                load_mode=payload.get("load_mode", "full_text"),
-                nonce=payload.get("nonce", ""),
+                capability=payload.get("capability", {}),
+                request=payload.get("request", {}),
             )
             return to_plain(result)
         if path == "/owner/read-slice":
             return OwnerLocalSidecar(sidecar.paths.root, sidecar.paths.team_root).read_resource_slice(
-                resource_id=payload["resource_id"],
-                requester_user_id=payload.get("requester_user_id", ""),
-                operation=payload.get("operation", "summary"),
-                query=payload.get("query", ""),
-                start_line=int(payload.get("start_line", 1) or 1),
-                line_count=int(payload.get("line_count", 80) or 80),
-                max_results=int(payload.get("max_results", 20) or 20),
-                nonce=payload.get("nonce", ""),
+                capability=payload.get("capability", {}),
+                request=payload.get("request", {}),
             )
-        if path == "/owner/hash":
-            return OwnerLocalSidecar(sidecar.paths.root, sidecar.paths.team_root).get_resource_hash(payload["resource_id"])
         return {"status": "not_found", "path": path}
 
     server = SidecarHTTPServer((host, port), JsonHandler)
@@ -157,32 +181,14 @@ def background_maintenance_interval_seconds() -> int:
         return 300
 
 
-def background_wake_poll_seconds() -> int:
-    raw = os.environ.get("SHARED_CONTEXT_BACKGROUND_WAKE_POLL_SECONDS", "1")
-    try:
-        return max(1, min(30, int(raw)))
-    except ValueError:
-        return 1
-
-
-def wait_for_background_maintenance(
-    sidecar: LocalSidecar,
-    stop_event: threading.Event,
-    interval_seconds: int,
-    wake_poll_seconds: int,
-) -> dict[str, Any]:
-    deadline = time.monotonic() + max(1, int(interval_seconds))
-    poll = max(1, int(wake_poll_seconds))
-    while True:
-        wake = sidecar.consume_background_maintenance_request()
-        if wake.get("status") == "consumed":
-            return {**wake, "wake_source": "durable_signal"}
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return {"status": "interval_elapsed", "wake_source": "periodic_fallback"}
-        if stop_event.wait(min(float(poll), remaining)):
-            return {"status": "stopped"}
-
+def first_invalid_json_boolean(
+    payload: dict[str, Any],
+    field_names: tuple[str, ...],
+) -> str:
+    for field_name in field_names:
+        if field_name in payload and not isinstance(payload[field_name], bool):
+            return field_name
+    return ""
 
 
 def main(argv: list[str] | None = None) -> int:

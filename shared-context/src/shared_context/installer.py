@@ -49,7 +49,6 @@ CLAUDE_CODE_HOOK_EVENTS = [
     "TaskCreated",
     "TaskCompleted",
     "Stop",
-    "StopFailure",
     "TeammateIdle",
     "ConfigChange",
     "PreCompact",

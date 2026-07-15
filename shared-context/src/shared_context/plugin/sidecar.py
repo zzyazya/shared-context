@@ -1,20 +1,26 @@
 from __future__ import annotations
 
-import shutil
 import time
 import re
-from datetime import datetime
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError
 
 from ..contracts.audit import AuditLog
 from ..contracts.auth import AuthManager
-from ..contracts.config import broker_token, broker_url, load_runtime_config, owner_endpoint_token, owner_endpoint_url, public_config
+from ..contracts.config import (
+    broker_token,
+    broker_url,
+    load_runtime_config,
+    owner_endpoint_enrollment_credential,
+    owner_endpoint_token,
+    owner_endpoint_url,
+    public_config,
+)
 from ..contracts.models import (
     ContentStrategy,
     ContextEvent,
-    GeneratedContentRevision,
     Identity,
     LocalPolicies,
     ProjectMaintainer,
@@ -22,29 +28,65 @@ from ..contracts.models import (
     ReadResult,
     ResourceManifest,
 )
+from ..contracts.resource_planes import (
+    ARTIFACT_REGISTRY_REQUIRED_REASON,
+    GENERATED_ASSET_OWNER_CONTROL_REQUIRED_REASON,
+    GENERATED_ASSET_PROPOSAL_REQUIRED_REASON,
+    is_artifact_registry_projection,
+    is_artifact_registry_resource_id,
+    is_forbidden_generic_file_projection,
+    is_generated_asset_projection,
+)
 from .pack import build_context_pack
 from ..contracts.policy import PolicyError, PolicyGate
 from ..contracts.risk import blocks_full_read_for_risks, blocks_snapshot_for_risks, central_risk_flags, requires_confirmation_for_risks, risk_reason
 from .recommendation import RecommendationEngine
 from .search_cache import CentralSearchResultCache
-from .source_reader import LocalSourceReader, discover_context_files
+from .source_reader import discover_context_inventory
 from .state import LocalState, find_vcs_root, infer_workspace_id, repo_fingerprint_for_path
 from .central_client import DisabledTeamClient, HttpTeamBrokerClient
 from .artifact_inbox import ArtifactInbox
 from .conversation_inbox import ConversationInbox
 from .default_routes import build_default_route_registry
 from .event_definitions import EventDefinitionError, event_default_interval, prepare_event_payload
+from .event_admission import DurableEventAdmissionLedger
+from .event_authority import ProducerExecutionAuthority
 from .events import ContextEventDispatcher, summarize_route_results
 from .hook_adapter import infer_workspace_path, normalize_agent_hook
 from .plugin_llm import plugin_llm_doctor
 from .route_registry import RouteRuntimeServices
+from .artifact_registry import LocalArtifactRegistry
+from .conversation_runtime import (
+    ConversationGovernanceRuntime,
+    DESIGN_OWNER_DIALOGUE_PROFILE,
+    USER_WORK_ANCHOR_PROFILE,
+)
+from .generated_assets import GeneratedProposalOutbox, LocalGeneratedAssetRepository
+from .governance_sync import GovernanceSyncService
+from .user_distillation import (
+    UserArtifactBindingReconciler,
+    UserDistillationStore,
+    UserGeneratedReceiptProjector,
+    UserKnowledgeCommandService,
+)
+from .user_distillation.adapters import UserArtifactRegistryAdapter
+from .lease_heartbeat import LeaseLostError, lease_heartbeat
+from .llm_budget import (
+    LocalLLMBudgetLedger,
+    active_llm_deadline_monotonic,
+    assert_llm_time_remaining,
+    event_llm_time_budget_seconds,
+    llm_budget_scope,
+    pop_active_llm_budget_exhaustion,
+)
+from .window_activity import WindowActivityTracker
+from ..contracts.governance import AuthenticatedPrincipal, GovernedScopeDirectory
 from ..central.steward_llm import llm_doctor
 from ..contracts.utils import make_id, now_iso, sha256_file, stable_id, to_plain
 from ..version import __version__
 
 CONTEXT_TRIGGER_SCHEMA_VERSION = "context_triggers.v1"
 CONTEXT_EVENT_SCHEMA_VERSION = "context_events.v1"
-BACKGROUND_MAINTENANCE_WAKE_SCHEMA_VERSION = "background_maintenance_wake.v1"
 CONTEXT_TRIGGER_CONFIGS: dict[str, dict[str, Any]] = {
     "explicit_refresh": {
         "default_min_interval_seconds": event_default_interval("explicit_refresh"),
@@ -68,19 +110,105 @@ class LocalSidecar:
         self.team = HttpTeamBrokerClient(central_url, central_token) if central_url else DisabledTeamClient()
         self.owner_endpoint_url = owner_endpoint_url(self.runtime_config, central_url)
         self.owner_endpoint_token = owner_endpoint_token(self.runtime_config)
-        if central_url and self.owner_endpoint_url and not self.owner_endpoint_token:
+        self.owner_endpoint_enrollment_credential = (
+            owner_endpoint_enrollment_credential(self.runtime_config)
+        )
+        if central_url and not self.owner_endpoint_token:
             self.owner_endpoint_token = AuthManager(self.paths).get_or_create_token()
+        identity = self.state.get_identity()
+        if central_url and identity is not None:
+            self.team.bind_endpoint_principal(
+                identity.local_device_id,
+                self.owner_endpoint_token,
+                identity.user_id,
+                identity.team_id,
+            )
         self.recommender = RecommendationEngine()
         self.conversation_inbox = ConversationInbox(self.state)
         self.artifact_inbox = ArtifactInbox(self.state)
+        self.window_activity = WindowActivityTracker(self.state)
+        self.llm_budget = LocalLLMBudgetLedger(self.paths.root)
+        self.event_admission = DurableEventAdmissionLedger(self.paths.root)
+        self.local_artifact_registry = LocalArtifactRegistry(self.paths.root)
+        self.local_generated_assets = LocalGeneratedAssetRepository(
+            self.paths,
+            store=self.state.store,
+        )
+        self.generated_outboxes = {
+            route_scope: GeneratedProposalOutbox(
+                self.paths,
+                route_scope,
+                store=self.state.store,
+                repository=self.local_generated_assets,
+            )
+            for route_scope in ("design_thinking", "user_distillation")
+        }
+        self.scope_directory = GovernedScopeDirectory(self.paths)
+        self.user_distillation_store = UserDistillationStore(self.paths)
+        self.user_knowledge_commands = UserKnowledgeCommandService(
+            self.paths,
+            repository=self.local_generated_assets,
+            proposal_outbox=self.generated_outboxes["user_distillation"],
+            artifact_registry=self.local_artifact_registry,
+            scope_directory=self.scope_directory,
+            policy_provider=self.state.get_policies,
+            central_port=self.team if isinstance(self.team, HttpTeamBrokerClient) else None,
+            store=self.user_distillation_store,
+        )
+        user_artifacts = UserArtifactRegistryAdapter(
+            self.local_artifact_registry,
+            self.state,
+            self.scope_directory,
+        )
+        self.conversation_runtime = ConversationGovernanceRuntime(
+            self.state,
+            projection_profiles={
+                "design_thinking": DESIGN_OWNER_DIALOGUE_PROFILE,
+                "user_distillation": USER_WORK_ANCHOR_PROFILE,
+            },
+            artifact_observers={
+                "user_distillation": user_artifacts.observe_referenced_components
+            },
+        )
+        self.governance_sync = GovernanceSyncService(
+            central=self.team,
+            generated_outboxes=self.generated_outboxes,
+            artifact_registry=self.local_artifact_registry,
+            scope_directory=self.scope_directory,
+            policy_provider=self.state.get_policies,
+            generated_receipt_projectors={
+                "user_distillation": UserGeneratedReceiptProjector(
+                    self.user_distillation_store,
+                    self.local_generated_assets,
+                )
+            },
+            artifact_binding_reconcilers={
+                "user_distillation": UserArtifactBindingReconciler(
+                    store=self.user_distillation_store,
+                    repository=self.local_generated_assets,
+                    proposal_outbox=self.generated_outboxes[
+                        "user_distillation"
+                    ],
+                    artifacts=user_artifacts,
+                    scope_directory=self.scope_directory,
+                )
+            },
+        )
         route_services = RouteRuntimeServices(
-            publish_manifest_ids=self._auto_publish_route_manifests,
-            publish_generated_revision_ids=self._auto_publish_generated_revisions,
-            recover_generated_resources=self._recover_generated_resources,
-            revoke_manifest_ids=self._auto_revoke_route_manifests,
+            conversation_runtime=self.conversation_runtime,
+            generated_repository=self.local_generated_assets,
+            generated_outboxes=self.generated_outboxes,
+            artifact_registry=self.local_artifact_registry,
+            scope_directory=self.scope_directory,
         )
         self.route_registry = build_default_route_registry(self.state, route_services)
-        self.event_dispatcher = ContextEventDispatcher(self.route_registry)
+        self.event_dispatcher = ContextEventDispatcher(
+            self.route_registry,
+            producer_authority_verifier=(
+                self.window_activity.assert_event_execution_authority
+            ),
+            llm_budget=self.llm_budget,
+        )
 
     def health(self) -> dict[str, Any]:
         return {
@@ -89,11 +217,149 @@ class LocalSidecar:
             "version": __version__,
             "ctx_home": str(self.paths.root),
             "team_home": str(self.paths.team_root),
+            "local_llm_budget": {
+                "endpoint_daily_calls": self.llm_budget.endpoint_daily_calls,
+                "workspace_daily_calls": self.llm_budget.workspace_daily_calls,
+                "endpoint_explicit_reserved_calls": (
+                    self.llm_budget.endpoint_explicit_reserved_calls
+                ),
+                "workspace_explicit_reserved_calls": (
+                    self.llm_budget.workspace_explicit_reserved_calls
+                ),
+            },
             "central": {
                 "configured": bool(central_url := broker_url(self.runtime_config)),
                 "url": central_url,
                 "transport": "http_broker" if central_url else "not_configured",
             },
+        }
+
+    def inspect_background_recovery(
+        self,
+        workspace_path: str = ".",
+    ) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required"}
+        workspace = self.state.find_workspace(
+            workspace_path=Path(workspace_path),
+            exact=True,
+        )
+        if workspace is None or not workspace.enabled:
+            return {
+                "status": "workspace_not_enabled",
+                "workspace_path": workspace_path,
+            }
+        targets = self.window_activity.list_background_recovery_targets(
+            workspace.workspace_id
+        )
+        target_count = len(targets["reliable_unknown_windows"]) + len(
+            targets["permanent_anonymous_unknown_guards"]
+        )
+        return {
+            "status": "ok",
+            "workspace_id": workspace.workspace_id,
+            "workspace_path": workspace.root_path,
+            "target_count": target_count,
+            "targets": targets,
+            "background_admission": self.window_activity.background_admission(
+                workspace.workspace_id
+            ),
+            "requires_explicit_confirmation": target_count > 0,
+            "raw_text_included": False,
+        }
+
+    def confirm_background_recovery(
+        self,
+        workspace_path: str = ".",
+        *,
+        reason: str,
+        window_id_hash: str = "",
+        agent_name: str = "",
+        guard_kind: str = "",
+        expected_generation: int = 0,
+        confirmed_by_user: bool = False,
+    ) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required"}
+        workspace = self.state.find_workspace(
+            workspace_path=Path(workspace_path),
+            exact=True,
+        )
+        if workspace is None or not workspace.enabled:
+            return {
+                "status": "workspace_not_enabled",
+                "workspace_path": workspace_path,
+            }
+        if not confirmed_by_user:
+            return {
+                "status": "confirmation_required",
+                "workspace_id": workspace.workspace_id,
+                "reason": "explicit_user_confirmation_required",
+                "targets": self.window_activity.list_background_recovery_targets(
+                    workspace.workspace_id
+                ),
+            }
+        result = self.window_activity.confirm_background_recovery(
+            workspace.workspace_id,
+            confirmed_by=identity.user_id,
+            reason=reason,
+            window_id_hash=window_id_hash,
+            agent_name=agent_name,
+            guard_kind=guard_kind,
+            expected_generation=expected_generation,
+        )
+        allowed = result.get("status") == "recovered"
+        self.audit.record(
+            "window_background_recovery",
+            identity.user_id,
+            "confirm_background_recovery",
+            "allow" if allowed else "deny",
+            str(result.get("recovery_kind") or result.get("reason") or ""),
+            payload={
+                "workspace_id": workspace.workspace_id,
+                "window_id_hash": window_id_hash,
+                "agent_name": agent_name,
+                "guard_kind": guard_kind,
+                "expected_generation": int(expected_generation or 0),
+                "recovery_id": str(result.get("recovery_id", "")),
+                "confirmation_reason": str(reason)[:500],
+                "cancelled_claim_count": int(
+                    result.get("cancelled_claim_count", 0) or 0
+                ),
+            },
+        )
+        return {
+            **result,
+            "background_admission": self.window_activity.background_admission(
+                workspace.workspace_id
+            ),
+            "remaining_targets": self.window_activity.list_background_recovery_targets(
+                workspace.workspace_id
+            ),
+        }
+
+    def get_background_recovery_status(
+        self,
+        recovery_id: str,
+    ) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required"}
+        receipt = self.window_activity.get_background_recovery_receipt(
+            recovery_id
+        )
+        if receipt is None or receipt.get("confirmed_by") != identity.user_id:
+            return {
+                "status": "not_found",
+                "recovery_id": recovery_id,
+            }
+        return {
+            "status": "recovered",
+            "recovery_id": recovery_id,
+            "receipt": receipt,
+            "raw_text_included": False,
         }
 
     def set_personal_permissions(
@@ -104,7 +370,6 @@ class LocalSidecar:
         upload_enabled: bool | None = None,
         share_enabled: bool | None = None,
         workspace_index_enabled: bool | None = None,
-        personal_asset_discovery_enabled: bool | None = None,
         artifact_index_enabled: bool | None = None,
         owner_read_through_enabled: bool | None = None,
         team_broker_enabled: bool | None = None,
@@ -144,7 +409,6 @@ class LocalSidecar:
             "upload_enabled": upload_enabled,
             "share_enabled": share_enabled,
             "workspace_index_enabled": workspace_index_enabled,
-            "personal_asset_discovery_enabled": personal_asset_discovery_enabled,
             "artifact_index_enabled": artifact_index_enabled,
             "owner_read_through_enabled": owner_read_through_enabled,
             "team_broker_enabled": team_broker_enabled,
@@ -323,19 +587,35 @@ class LocalSidecar:
         self,
         user_id: str,
         display_name: str = "",
-        team_id: str = "default-team",
+        team_id: str = "",
     ) -> dict[str, Any]:
         try:
             identity = self.state.register_identity(user_id, display_name=display_name, team_id=team_id)
         except ValueError as exc:
+            reason = str(exc)
+            immutable_binding = reason.startswith("local_identity_")
             return {
-                "status": "invalid_request",
-                "reason": str(exc),
+                "status": "conflict" if immutable_binding else "invalid_request",
+                "reason": reason,
                 "user_id": user_id,
-                "expected_format": "gz####",
-                "allowed_next_actions": ["ask_user_id"],
+                "expected_format": "" if immutable_binding else "gz####",
+                "allowed_next_actions": (
+                    ["use_separate_local_state"]
+                    if immutable_binding
+                    else ["ask_user_id"]
+                ),
             }
-        self._register_owner_endpoint(identity)
+        registration = self._register_owner_endpoint(identity)
+        central_ready = registration.get("status") == "ok"
+        scope_sync = None
+        if central_ready and not isinstance(self.team, DisabledTeamClient):
+            try:
+                scope_sync = self.governance_sync.sync_scopes(identity)
+            except Exception as exc:
+                scope_sync = {
+                    "status": "central_unavailable",
+                    "reason": f"{type(exc).__name__}:{exc}",
+                }
         self.audit.record(
             "setup_identity",
             identity.user_id,
@@ -349,7 +629,14 @@ class LocalSidecar:
             "requires_user_confirmation": False,
             "identity": identity_payload(identity),
             "workspace": {"enabled": False, "required_for_central_usage": False},
-            "ai_message": "shared-context 身份已就绪。可以直接搜索、检查和读取中央服可见资源；只有要治理/上传当前项目资产时才需要启用项目。",
+            "capability_mode": "team" if central_ready else "local_only",
+            "central_registration": registration,
+            "scope_sync": scope_sync,
+            "ai_message": (
+                "shared-context 身份和中央 endpoint 已就绪。可以直接搜索、检查和读取中央服可见资源；只有要治理/上传当前项目资产时才需要启用项目。"
+                if central_ready
+                else "shared-context 本机身份已就绪，但中央 endpoint 尚未登记；本机 workspace、索引和推荐能力可继续使用，团队搜索、上传与跨设备治理会保持关闭，直到管理员签发并配置匹配的一次性 enrollment credential。"
+            ),
             "allowed_next_actions": [
                 "recommend_context_resources",
                 "list_context_resources",
@@ -364,11 +651,10 @@ class LocalSidecar:
         workspace_path: str = ".",
         user_id: str = "",
         display_name: str = "",
-        team_id: str = "default-team",
+        team_id: str = "",
         workspace_id: str = "",
         opened_by_agent: str = "unknown",
         confirmed_by_user: bool = False,
-        index_project_context: bool = True,
         force: bool = False,
     ) -> dict[str, Any]:
         probe = self.probe_workspace(workspace_path)
@@ -377,6 +663,21 @@ class LocalSidecar:
         identity = self.state.get_identity()
         existing = self.state.find_workspace(workspace_path=Path(probe["workspace_root"]), exact=True)
         if existing and existing.enabled and identity and not force:
+            if user_id and user_id != identity.user_id:
+                return {
+                    "status": "conflict",
+                    "reason": "local_identity_owner_is_immutable",
+                    "workspace": probe,
+                    "allowed_next_actions": ["use_separate_local_state"],
+                }
+            if team_id and team_id != identity.team_id:
+                return {
+                    "status": "conflict",
+                    "reason": "local_identity_team_is_immutable",
+                    "workspace": probe,
+                    "allowed_next_actions": ["use_separate_local_state"],
+                }
+            registration = self._register_owner_endpoint(identity)
             return {
                 "status": "ready",
                 "already_enabled": True,
@@ -384,6 +685,10 @@ class LocalSidecar:
                 "requires_user_confirmation": False,
                 "identity": identity_payload(identity),
                 "workspace": to_plain(existing),
+                "capability_mode": (
+                    "team" if registration.get("status") == "ok" else "local_only"
+                ),
+                "central_registration": registration,
                 "allowed_next_actions": ["recommend_context_resources", "get_context_pack"],
             }
         event = ContextEvent(
@@ -404,20 +709,38 @@ class LocalSidecar:
                 "allowed_next_actions": ["setup_workspace"],
                 "agent_setup_flow": agent_setup_flow(probe, identity, user_id_hint=user_id),
             }
-        if identity is None:
-            if not user_id:
-                return {
-                    "status": "identity_required",
-                    "requires_user_confirmation": False,
-                    "workspace": probe,
-                    "ai_message": "需要先提供 user_id。user_id 必须为 gz 加 4 位数字，例如 gz1270。",
-                    "allowed_next_actions": ["ask_user_id"],
-                    "agent_setup_flow": agent_setup_flow(probe, identity, user_id_hint=user_id),
-                }
-            identity = self.state.register_identity(user_id, display_name=display_name, team_id=team_id)
-        else:
-            if user_id or display_name or team_id:
-                identity = self.state.register_identity(user_id or identity.user_id, display_name=display_name or identity.display_name, team_id=team_id or identity.team_id)
+        try:
+            if identity is None:
+                if not user_id:
+                    return {
+                        "status": "identity_required",
+                        "requires_user_confirmation": False,
+                        "workspace": probe,
+                        "ai_message": "需要先提供 user_id。user_id 必须为 gz 加 4 位数字，例如 gz1270。",
+                        "allowed_next_actions": ["ask_user_id"],
+                        "agent_setup_flow": agent_setup_flow(probe, identity, user_id_hint=user_id),
+                    }
+                identity = self.state.register_identity(user_id, display_name=display_name, team_id=team_id)
+            elif user_id or display_name or team_id:
+                identity = self.state.register_identity(
+                    user_id or identity.user_id,
+                    display_name=display_name or identity.display_name,
+                    team_id=team_id or identity.team_id,
+                )
+        except ValueError as exc:
+            reason = str(exc)
+            immutable_binding = reason.startswith("local_identity_")
+            return {
+                "status": "conflict" if immutable_binding else "invalid_request",
+                "reason": reason,
+                "requires_user_confirmation": False,
+                "workspace": probe,
+                "allowed_next_actions": (
+                    ["use_separate_local_state"]
+                    if immutable_binding
+                    else ["ask_user_id"]
+                ),
+            }
         workspace = self.state.enable_workspace(
             Path(probe["workspace_root"]),
             workspace_id=workspace_id or probe["suggested_workspace_id"],
@@ -428,15 +751,18 @@ class LocalSidecar:
             workspace.root_path,
             event_name="workspace_enabled",
             source="workspace_setup",
-            payload={"initial_route_processing_requested": bool(index_project_context)},
         )
-        self._register_owner_endpoint(identity)
+        registration = self._register_owner_endpoint(identity)
         self.audit.record("setup_workspace", identity.user_id, "setup_workspace", "allow", "workspace_enabled", payload={"workspace_id": workspace.workspace_id})
         return {
             "status": "ready",
             "requires_user_confirmation": False,
             "identity": identity_payload(identity),
             "workspace": to_plain(workspace),
+            "capability_mode": (
+                "team" if registration.get("status") == "ok" else "local_only"
+            ),
+            "central_registration": registration,
             "index": index_result,
             "allowed_next_actions": ["recommend_context_resources", "get_context_pack", "doctor_context"],
         }
@@ -479,6 +805,7 @@ class LocalSidecar:
         source: str = "local_sidecar",
         payload: dict[str, Any] | None = None,
         activation: str = "explicit_context",
+        execution_guard: Any | None = None,
     ) -> dict[str, Any]:
         identity = self.state.require_identity()
         workspace = self.state.find_workspace(workspace_path=Path(workspace_path), exact=True)
@@ -500,7 +827,13 @@ class LocalSidecar:
             activation=activation,
             payload=event_payload,
         )
-        result = self.event_dispatcher.dispatch(event, identity, workspace, self.state.get_policies())
+        result = self.event_dispatcher.dispatch(
+            event,
+            identity,
+            workspace,
+            self.state.get_policies(),
+            execution_guard=execution_guard,
+        )
         self.audit.record(
             "context_event_dispatch",
             identity.user_id,
@@ -514,12 +847,6 @@ class LocalSidecar:
                 "routes_considered": result.get("routes_considered", []),
             },
         )
-        pending_tasks = pending_background_task_count(result)
-        if pending_tasks:
-            result["background_wake"] = self.request_background_maintenance(
-                reason=event_name,
-                pending_task_count=pending_tasks,
-            )
         return result
 
     def emit_agent_hook_events(
@@ -528,6 +855,8 @@ class LocalSidecar:
         native_hook_event: str,
         raw_input: dict[str, Any] | None = None,
         workspace_path: str = "",
+        window_activity_pre_recorded: bool = False,
+        observed_order: int | None = None,
     ) -> dict[str, Any]:
         payload = raw_input or {}
         identity = self.state.get_identity()
@@ -541,26 +870,6 @@ class LocalSidecar:
                 "early_skipped": True,
             }
         policies = self.state.get_policies()
-        if not policies.hook_observation_enabled:
-            return {
-                "status": "skipped",
-                "reason": "hook_observation_disabled",
-                "agent_name": agent_name,
-                "native_hook_event": native_hook_event,
-                "normalized_event_count": 0,
-                "early_skipped": True,
-                "does_not_cache_raw_text": True,
-            }
-        if not policies.route_enabled:
-            return {
-                "status": "skipped",
-                "reason": "route_disabled",
-                "agent_name": agent_name,
-                "native_hook_event": native_hook_event,
-                "normalized_event_count": 0,
-                "early_skipped": True,
-                "does_not_cache_raw_text": True,
-            }
         inferred_workspace_path = infer_workspace_path(payload, workspace_path)
         hook_workspace = self.state.find_workspace(workspace_path=Path(inferred_workspace_path), exact=False)
         if hook_workspace is None or not hook_workspace.enabled:
@@ -574,7 +883,13 @@ class LocalSidecar:
                 "early_skipped": True,
                 "does_not_cache_raw_text": True,
             }
-        normalized_events = normalize_agent_hook(agent_name, native_hook_event, payload, hook_workspace.root_path)
+        normalized_events = normalize_agent_hook(
+            agent_name,
+            native_hook_event,
+            payload,
+            hook_workspace.root_path,
+            observed_order=observed_order,
+        )
         if not normalized_events:
             return {
                 "status": "ok",
@@ -582,6 +897,33 @@ class LocalSidecar:
                 "agent_name": agent_name,
                 "native_hook_event": native_hook_event,
                 "results": [],
+            }
+        # Activity generation is the first durable effect after normalization.
+        # Capture/transcript IO may block; it must never leave a prompt start
+        # invisible to the silence claimer during that interval.
+        if not window_activity_pre_recorded:
+            self._record_window_activity(hook_workspace, normalized_events[0].payload)
+        if not policies.hook_observation_enabled:
+            return {
+                "status": "skipped",
+                "reason": "hook_observation_disabled",
+                "agent_name": agent_name,
+                "native_hook_event": native_hook_event,
+                "normalized_event_count": len(normalized_events),
+                "activity_recorded": True,
+                "early_skipped": True,
+                "does_not_cache_raw_text": True,
+            }
+        if not policies.route_enabled:
+            return {
+                "status": "skipped",
+                "reason": "route_disabled",
+                "agent_name": agent_name,
+                "native_hook_event": native_hook_event,
+                "normalized_event_count": len(normalized_events),
+                "activity_recorded": True,
+                "early_skipped": True,
+                "does_not_cache_raw_text": True,
             }
         direct_artifact_capture: dict[str, Any] = {"status": "not_enabled", "captured_count": 0, "results": []}
         if policies.artifact_index_enabled:
@@ -612,6 +954,7 @@ class LocalSidecar:
             raw_input=payload,
             workspace=hook_workspace,
             safe_refs=normalized_events[0].payload,
+            identity=identity,
         )
         transcript_capture = self.conversation_inbox.capture_transcript_delta(
             agent_name=agent_name,
@@ -619,6 +962,7 @@ class LocalSidecar:
             raw_input=payload,
             workspace=hook_workspace,
             safe_refs=normalized_events[0].payload,
+            identity=identity,
         )
         transcript_artifact_capture: dict[str, Any] = {"status": "not_enabled", "captured_count": 0, "results": []}
         if policies.artifact_index_enabled:
@@ -655,43 +999,86 @@ class LocalSidecar:
         }
         for item in normalized_events:
             item.payload.update(inbox_event_fields)
-        self._record_window_activity(hook_workspace, normalized_events[0].payload)
-        runtime = self._context_event_runtime()
         results: list[dict[str, Any]] = []
         for item in normalized_events:
             workspace = hook_workspace
-            entry = context_event_entry(runtime, workspace.workspace_id, item.event_name)
-            now_epoch = int(time.time())
-            last_epoch = int(entry.get("last_emitted_epoch", 0) or 0)
-            age_seconds = now_epoch - last_epoch if last_epoch else None
-            if item.min_interval_seconds > 0 and last_epoch and age_seconds is not None and age_seconds < item.min_interval_seconds:
+            event_key = context_event_key(item.event_name)
+            admission = self.event_admission.claim(
+                admission_kind="hook_event",
+                workspace_id=workspace.workspace_id,
+                event_key=event_key,
+                min_interval_seconds=item.min_interval_seconds,
+                force=False,
+            )
+            if admission.get("status") != "claimed":
                 results.append(
                     {
                         "status": "skipped",
-                        "reason": "min_interval_not_elapsed",
+                        "reason": str(admission.get("status")),
                         "event_name": item.event_name,
                         "workspace_id": workspace.workspace_id,
                         "workspace_path": workspace.root_path,
-                        "age_seconds": age_seconds,
+                        "age_seconds": admission.get("age_seconds"),
                         "min_interval_seconds": item.min_interval_seconds,
+                        "event_admission": admission,
                     }
                 )
                 continue
-            dispatch_result = self._dispatch_context_event(
-                identity=identity,
-                workspace=workspace,
-                event_name=item.event_name,
-                source=item.payload.get("event_source", f"{agent_name}_hook"),
-                payload={
-                    **item.payload,
-                    "workspace_id": workspace.workspace_id,
-                    "min_interval_seconds": item.min_interval_seconds,
-                    "throttle_scope": "workspace_event",
-                },
-                activation=item.activation,
+            lease_token = str(admission["lease_token"])
+            renew_admission = lambda: self.event_admission.renew(
+                admission_kind="hook_event",
+                workspace_id=workspace.workspace_id,
+                event_key=event_key,
+                lease_token=lease_token,
             )
+            try:
+                with lease_heartbeat(
+                    renew_admission,
+                    interval_seconds=30.0,
+                ) as admission_guard:
+                    def assert_admission() -> None:
+                        admission_guard.assert_owned()
+                        if not renew_admission():
+                            admission_guard.mark_lost()
+                            raise LeaseLostError("hook_event_admission_lease_lost")
+
+                    dispatch_result = self._dispatch_context_event(
+                        identity=identity,
+                        workspace=workspace,
+                        event_name=item.event_name,
+                        source=item.payload.get(
+                            "event_source", f"{agent_name}_hook"
+                        ),
+                        payload={
+                            **item.payload,
+                            "workspace_id": workspace.workspace_id,
+                            "min_interval_seconds": item.min_interval_seconds,
+                            "throttle_scope": "workspace_event",
+                        },
+                        activation=item.activation,
+                        execution_guard=assert_admission,
+                    )
+                    assert_admission()
+                completion = self.event_admission.complete(
+                    admission_kind="hook_event",
+                    workspace_id=workspace.workspace_id,
+                    event_key=event_key,
+                    lease_token=lease_token,
+                    success=True,
+                )
+                if completion.get("status") != "completed":
+                    raise LeaseLostError("hook_event_admission_completion_lost")
+            except Exception as exc:
+                self.event_admission.complete(
+                    admission_kind="hook_event",
+                    workspace_id=workspace.workspace_id,
+                    event_key=event_key,
+                    lease_token=lease_token,
+                    success=False,
+                    error=f"{type(exc).__name__}:{exc}",
+                )
+                raise
             self._record_context_event_run(
-                runtime,
                 workspace=workspace,
                 event_name=item.event_name,
                 dispatch_result=dispatch_result,
@@ -705,18 +1092,14 @@ class LocalSidecar:
                     "workspace_id": workspace.workspace_id,
                     "workspace_path": workspace.root_path,
                     "dispatch_result": dispatch_result,
+                    "event_admission": {
+                        **admission,
+                        "completion": completion,
+                    },
                 }
             )
         artifact_captured_count = int(direct_artifact_capture.get("captured_count", 0) or 0) + int(
             transcript_artifact_capture.get("captured_count", 0) or 0
-        )
-        artifact_background_wake = (
-            self.request_background_maintenance(
-                reason="agent_artifact_observed",
-                pending_task_count=self.artifact_inbox.pending_count(hook_workspace.workspace_id),
-            )
-            if artifact_captured_count
-            else {"status": "not_requested"}
         )
         return {
             "status": "ok",
@@ -741,127 +1124,628 @@ class LocalSidecar:
                 "capture_precedes_event_throttle": True,
                 "stores_file_content": False,
                 "stores_patch_content": False,
-                "background_wake": artifact_background_wake,
             },
         }
 
     def _record_window_activity(self, workspace: Any, payload: dict[str, Any]) -> None:
-        path = self.paths.runtime / "window_activity.json"
-        data = self.state.store.read_json(path, {"windows": {}})
-        windows = dict(data.get("windows", {}))
-        window_id = str(payload.get("window_id_hash") or stable_id("window", f"{workspace.workspace_id}:{payload.get('agent_name', 'unknown')}"))
-        current = dict(windows.get(window_id, {}))
-        current.update(
-            {
-                "window_id_hash": window_id,
-                "session_id_hash": str(payload.get("session_id_hash", "")),
-                "workspace_id": workspace.workspace_id,
-                "agent_name": str(payload.get("agent_name", "unknown")),
-                "last_activity_at": str(payload.get("observed_at") or now_iso()),
-                "active_operation_count": 0,
-                "raw_text_included": False,
-            }
-        )
-        windows[window_id] = current
-        self.state.store.write_json(path, {"updated_at": now_iso(), "windows": windows})
+        self.window_activity.record(workspace, payload)
 
-    def run_background_maintenance_once(self, force_reconcile: bool = True) -> dict[str, Any]:
+    def manage_user_knowledge(
+        self,
+        command_id: str,
+        operation: str,
+        *,
+        target_identity_kind: str = "",
+        local_resource_id: str = "",
+        canonical_resource_id: str = "",
+        requested_resource_type: str = "",
+        expected_revision: int = 0,
+        expected_content_hash: str = "",
+        expected_head_generation: int = 0,
+        expected_lifecycle_epoch: int = 0,
+        scope_ref: str = "",
+        expected_acl_version: int = 0,
+        expected_scope_lifecycle_epoch: int = 0,
+        expected_grant_id: str = "",
+        structured_patch_or_owner_text: str = "",
+        draft_card: dict[str, Any] | None = None,
+        evidence_claim_ids: list[str] | None = None,
+        expected_ledger_revisions: list[int] | None = None,
+        affected_card_controls: list[dict[str, Any]] | None = None,
+        component_control: dict[str, Any] | None = None,
+        card_evidence_mode: str = "detach_only",
+    ) -> dict[str, Any]:
+        """Apply one explicit Owner Knowledge command as the local owner.
+
+        Owner identity is derived only from the authenticated local Identity and
+        endpoint.  Owner-authored text is intentionally not written to AuditLog.
+        """
+
         identity = self.state.get_identity()
         if identity is None:
-            return {"status": "skipped", "reason": "identity_required"}
-        silence = self._emit_long_silence_events(identity)
-        reconcile = self.run_context_triggers(
-            trigger_name="service_reconcile",
-            all_workspaces=True,
-            force=force_reconcile,
-        )
-        return {"status": "ok", "silence_events": silence, "reconcile": reconcile, "completed_at": now_iso()}
+            return {
+                "status": "identity_required",
+                "reason": "shared_context_identity_required",
+            }
+        target_ref: dict[str, str] = {}
+        if target_identity_kind:
+            if target_identity_kind == "local_generated_asset" and local_resource_id and not canonical_resource_id:
+                target_ref = {
+                    "identity_kind": target_identity_kind,
+                    "local_resource_id": local_resource_id,
+                }
+            elif target_identity_kind == "canonical_generated_asset" and canonical_resource_id and not local_resource_id:
+                target_ref = {
+                    "identity_kind": target_identity_kind,
+                    "canonical_resource_id": canonical_resource_id,
+                }
+            else:
+                return {
+                    "status": "invalid_request",
+                    "reason": "owner_knowledge_target_identity_invalid",
+                }
+        elif local_resource_id or canonical_resource_id:
+            return {
+                "status": "invalid_request",
+                "reason": "owner_knowledge_target_kind_required",
+            }
+        intent: dict[str, Any] = {
+            "command_id": command_id,
+            "operation": operation,
+            "target_resource_ref": target_ref,
+            "requested_resource_type": requested_resource_type,
+            "expected_revision": expected_revision,
+            "expected_content_hash": expected_content_hash,
+            "expected_head_generation": expected_head_generation,
+            "expected_lifecycle_epoch": expected_lifecycle_epoch,
+            "scope_ref": scope_ref,
+            "expected_acl_version": expected_acl_version,
+            "expected_scope_lifecycle_epoch": expected_scope_lifecycle_epoch,
+            "expected_grant_id": expected_grant_id,
+            "structured_patch_or_owner_text": structured_patch_or_owner_text,
+            "evidence_claim_ids": list(evidence_claim_ids or []),
+            "expected_ledger_revisions": list(expected_ledger_revisions or []),
+            "affected_card_controls": list(affected_card_controls or []),
+            "component_control": dict(component_control or {}),
+            "card_evidence_mode": card_evidence_mode,
+        }
+        if draft_card is not None:
+            intent["draft_card"] = dict(draft_card)
+        principal = AuthenticatedPrincipal.from_identity(identity)
+        try:
+            return self.user_knowledge_commands.submit(principal, intent)
+        except PermissionError as exc:
+            return {"status": "forbidden", "reason": str(exc), "command_id": command_id}
+        except (TypeError, ValueError) as exc:
+            return {"status": "invalid_request", "reason": str(exc), "command_id": command_id}
 
-    def request_background_maintenance(self, reason: str, pending_task_count: int = 0) -> dict[str, Any]:
-        path = self.paths.runtime / "background-maintenance-wake.json"
-        with self.state.store.lock():
-            current = self.state.store.read_json(path, {})
-            request_count = int(current.get("request_count", 0) or 0) + 1
-            self.state.store.write_json(
-                path,
+    def retry_user_knowledge_command(self, command_id: str) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required", "reason": "shared_context_identity_required"}
+        try:
+            return self.user_knowledge_commands.retry(
+                AuthenticatedPrincipal.from_identity(identity),
+                command_id,
+            )
+        except FileNotFoundError as exc:
+            return {"status": "not_found", "reason": str(exc), "command_id": command_id}
+        except PermissionError as exc:
+            return {"status": "forbidden", "reason": str(exc), "command_id": command_id}
+        except ValueError as exc:
+            return {"status": "invalid_request", "reason": str(exc), "command_id": command_id}
+
+    def get_user_knowledge_command_status(self, command_id: str) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required", "reason": "shared_context_identity_required"}
+        current = self.user_distillation_store.get_owner_command(command_id)
+        if current is None or current.get("owner_user_id") != identity.user_id:
+            return {"status": "not_found", "command_id": command_id}
+        result = {
+            "status": "ok",
+            "command_id": command_id,
+            "operation": current.get("operation", ""),
+            "phase": current.get("phase", ""),
+            "status_cursor": int(current.get("status_cursor", 0) or 0),
+            "reason": current.get("reason", ""),
+            "updated_at": current.get("updated_at", ""),
+            "receipt": current.get("receipt"),
+        }
+        deletion = self.user_distillation_store.deletion_status(command_id)
+        if deletion is not None:
+            result["deletion_status"] = deletion
+        return result
+
+    def run_background_maintenance_once(self) -> dict[str, Any]:
+        try:
+            conversation_retention = self._run_conversation_retention_once()
+            retention_failure: dict[str, str] | None = None
+        except Exception as exc:
+            retention_failure = {
+                "status": "error",
+                "stage": "conversation_retention",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "retry_required": True,
+            }
+            conversation_retention = retention_failure
+        identity = self.state.get_identity()
+        if identity is None:
+            return {
+                "status": "partial" if retention_failure else "skipped",
+                "reason": "identity_required",
+                "conversation_retention": conversation_retention,
+                "stage_failures": [retention_failure] if retention_failure else [],
+            }
+        stage_failures: list[dict[str, str]] = (
+            [retention_failure] if retention_failure else []
+        )
+
+        def run_stage(name: str, operation) -> Any:
+            try:
+                return operation()
+            except Exception as exc:
+                failure = {
+                    "status": "error",
+                    "stage": name,
+                    "reason": f"{type(exc).__name__}:{exc}",
+                    "retry_required": True,
+                }
+                stage_failures.append(failure)
+                return failure
+
+        if isinstance(self.team, DisabledTeamClient):
+            sync = {"status": "central_not_configured"}
+            owner_purge = {"status": "central_not_configured"}
+            owner_controls = {"status": "central_not_configured"}
+        else:
+            registration = run_stage(
+                "endpoint_registration",
+                lambda: self._register_owner_endpoint(identity),
+            )
+            if registration.get("status") == "ok":
+                owner_purge = run_stage(
+                    "owner_purge",
+                    lambda: self._process_owner_purge_directives(identity),
+                )
+                sync = run_stage(
+                    "governance_sync",
+                    lambda: self.governance_sync.sync_once(identity),
+                )
+                owner_controls = run_stage(
+                    "owner_controls",
+                    lambda: self.user_knowledge_commands.reconcile_pending(
+                        AuthenticatedPrincipal.from_identity(identity)
+                    ),
+                )
+            else:
+                owner_purge = {
+                    "status": "authenticated_endpoint_required",
+                    "registration": registration,
+                }
+                sync = dict(owner_purge)
+                owner_controls = dict(owner_purge)
+        # Owner deletion takes priority over low-frequency route maintenance.
+        # A throttled (or slow) reconcile must never defer a pending purge ack.
+        maintenance_deadline = (
+            time.monotonic()
+            + event_llm_time_budget_seconds("service_reconcile")
+        )
+        with llm_budget_scope(
+            self.llm_budget,
+            owner_user_id=identity.user_id,
+            workspace_id="",
+            event_action="service_reconcile",
+            deadline_monotonic=maintenance_deadline,
+        ):
+            silence = run_stage(
+                "window_long_silence",
+                lambda: self._emit_long_silence_events(identity),
+            )
+            silence_maintenance_coverage = (
+                self._cover_service_reconcile_with_silence(silence)
+                if isinstance(silence, list)
+                else []
+            )
+            reconcile = run_stage(
+                "service_reconcile",
+                lambda: self.run_context_triggers(
+                    trigger_name="service_reconcile",
+                    all_workspaces=True,
+                ),
+            )
+        if isinstance(reconcile, dict) and reconcile.get("status") == "partial":
+            stage_failures.append(
                 {
-                    "schema_version": BACKGROUND_MAINTENANCE_WAKE_SCHEMA_VERSION,
-                    "requested_at": now_iso(),
-                    "reason": str(reason)[:120],
-                    "pending_task_count": max(0, int(pending_task_count or 0)),
-                    "request_count": request_count,
-                    "raw_text_included": False,
-                },
+                    "status": "error",
+                    "stage": "service_reconcile",
+                    "reason": "workspace_or_route_partial_failure",
+                    "retry_required": True,
+                }
             )
         return {
-            "status": "queued",
-            "reason": str(reason)[:120],
-            "pending_task_count": max(0, int(pending_task_count or 0)),
-            "durable_cross_process_signal": True,
+            "status": "partial" if stage_failures else "ok",
+            "silence_events": silence,
+            "silence_maintenance_coverage": silence_maintenance_coverage,
+            "reconcile": reconcile,
+            "owner_purge": owner_purge,
+            "owner_controls": owner_controls,
+            "governance_sync": sync,
+            "conversation_retention": conversation_retention,
+            "stage_failures": stage_failures,
+            "completed_at": now_iso(),
         }
 
-    def consume_background_maintenance_request(self) -> dict[str, Any]:
-        path = self.paths.runtime / "background-maintenance-wake.json"
-        if not path.exists():
-            return {"status": "idle"}
-        with self.state.store.lock():
-            if not path.exists():
-                return {"status": "idle"}
-            current = self.state.store.read_json(path, {})
-            path.unlink(missing_ok=True)
+    def _run_conversation_retention_once(self) -> dict[str, Any]:
         return {
-            "status": "consumed",
-            "requested_at": str(current.get("requested_at", "")),
-            "reason": str(current.get("reason", "")),
-            "pending_task_count": int(current.get("pending_task_count", 0) or 0),
-            "request_count": int(current.get("request_count", 0) or 0),
+            "status": "ok",
+            "inbox": self.conversation_inbox.prune_expired(),
+            "queued_projections": (
+                self.conversation_runtime.prune_expired_projection_payloads()
+            ),
+            "user_distillation_replay": (
+                self.user_distillation_store.prune_replay_payloads()
+            ),
+        }
+
+    def _cover_service_reconcile_with_silence(
+        self,
+        silence_results: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        covered: list[dict[str, Any]] = []
+        service_key = context_trigger_key("service_reconcile")
+        interval = int(
+            CONTEXT_TRIGGER_CONFIGS["service_reconcile"][
+                "default_min_interval_seconds"
+            ]
+        )
+        workspace_ids = sorted(
+            {
+                str(item.get("workspace_id", ""))
+                for item in silence_results
+                if item.get("dispatch_result", {}).get("status") == "ok"
+                and item.get("claim_status", {}).get("status") == "completed"
+                and item.get("workspace_id")
+            }
+        )
+        for workspace_id in workspace_ids:
+            admission = self.event_admission.claim(
+                admission_kind="context_trigger",
+                workspace_id=workspace_id,
+                event_key=service_key,
+                min_interval_seconds=interval,
+                force=False,
+            )
+            if admission.get("status") != "claimed":
+                covered.append(
+                    {
+                        "workspace_id": workspace_id,
+                        "status": str(admission.get("status")),
+                    }
+                )
+                continue
+            completion = self.event_admission.complete(
+                admission_kind="context_trigger",
+                workspace_id=workspace_id,
+                event_key=service_key,
+                lease_token=str(admission["lease_token"]),
+                success=True,
+            )
+            covered.append(
+                {
+                    "workspace_id": workspace_id,
+                    "status": "covered_by_window_long_silence",
+                    "completion": completion,
+                }
+            )
+        return covered
+
+    def _process_owner_purge_directives(self, identity: Identity) -> dict[str, Any]:
+        principal = AuthenticatedPrincipal.from_identity(identity)
+        try:
+            response = self.team.pending_owner_purge_directives()
+        except HTTPError as exc:
+            status = "authorization_failed" if exc.code in {401, 403} else "central_unavailable"
+            return {
+                "status": status,
+                "reason": f"HTTPError:{exc.code}:{exc.reason}",
+                "items": [],
+            }
+        except PermissionError as exc:
+            return {
+                "status": "authorization_failed",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "items": [],
+            }
+        except Exception as exc:
+            return {
+                "status": "central_unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "items": [],
+            }
+        if not isinstance(response, dict) or not isinstance(response.get("items"), list):
+            response_status = str(response.get("status", "")) if isinstance(response, dict) else ""
+            return {
+                "status": (
+                    "authorization_failed"
+                    if response_status in {"forbidden", "unauthorized"}
+                    else "central_unavailable"
+                    if response_status in {"broker_unavailable", "central_unavailable"}
+                    else "invalid_central_response"
+                ),
+                "reason": "owner_purge_directives_array_required",
+                "items": [],
+            }
+        results: list[dict[str, Any]] = []
+        for directive in response["items"]:
+            command_id = str(directive.get("command_id", "")) if isinstance(directive, dict) else ""
+            try:
+                if not isinstance(directive, dict):
+                    raise ValueError("owner_purge_directive_object_required")
+                acknowledgement = self.user_knowledge_commands.execute_purge_directive(
+                    principal,
+                    directive,
+                )
+            except Exception as exc:
+                results.append(
+                    {
+                        "command_id": command_id,
+                        "status": "retryable",
+                        "stage": "local_purge",
+                        "reason": f"{type(exc).__name__}:{exc}",
+                    }
+                )
+                continue
+            try:
+                acknowledgement_proof = {
+                    key: str(acknowledgement[key])
+                    for key in (
+                        "command_id",
+                        "endpoint_id",
+                        "endpoint_subject_hash",
+                        "directive_digest",
+                        "effect_digest",
+                        "acknowledgement_digest",
+                    )
+                }
+                central_ack = self.team.acknowledge_owner_purge(acknowledgement_proof)
+                if not isinstance(central_ack, dict):
+                    raise ConnectionError("owner_purge_ack_response_invalid")
+                if central_ack.get("command_id") != command_id:
+                    raise ConnectionError("owner_purge_ack_command_mismatch")
+                if central_ack.get("status") in {
+                    "broker_unavailable",
+                    "central_not_configured",
+                    "error",
+                    "invalid_request",
+                    "unauthorized",
+                }:
+                    raise ConnectionError(
+                        str(central_ack.get("reason") or central_ack.get("error") or central_ack["status"])
+                    )
+            except Exception as exc:
+                authorization_failure = isinstance(exc, PermissionError) or (
+                    isinstance(exc, HTTPError) and exc.code in {401, 403}
+                )
+                results.append(
+                    {
+                        "command_id": command_id,
+                        "status": "authorization_failed" if authorization_failure else "retryable",
+                        "stage": "central_ack",
+                        "reason": f"{type(exc).__name__}:{exc}",
+                    }
+                )
+                continue
+            local_completion: dict[str, Any] | None = None
+            current = self.user_distillation_store.get_owner_command(command_id)
+            if (
+                current
+                and current.get("owner_user_id") == principal.user_id
+                and current.get("payload", {}).get("endpoint_id")
+                == principal.endpoint_id
+                and not current.get("receipt")
+            ):
+                try:
+                    local_completion = self.user_knowledge_commands.retry(
+                        principal,
+                        command_id,
+                    )
+                except Exception as exc:
+                    results.append(
+                        {
+                            "command_id": command_id,
+                            "status": "retryable",
+                            "stage": "local_command_completion",
+                            "reason": f"{type(exc).__name__}:{exc}",
+                            "acknowledgement_digest": acknowledgement[
+                                "acknowledgement_digest"
+                            ],
+                            "central_receipt": central_ack,
+                        }
+                    )
+                    continue
+                if not local_completion.get("outcome"):
+                    results.append(
+                        {
+                            "command_id": command_id,
+                            "status": "retryable",
+                            "stage": "local_command_completion",
+                            "reason": str(
+                                local_completion.get("reason")
+                                or "local_owner_command_still_nonterminal"
+                            ),
+                            "acknowledgement_digest": acknowledgement[
+                                "acknowledgement_digest"
+                            ],
+                            "central_receipt": central_ack,
+                            "local_command": local_completion,
+                        }
+                    )
+                    continue
+            results.append(
+                {
+                    "command_id": command_id,
+                    "status": "completed",
+                    "acknowledgement_digest": acknowledgement["acknowledgement_digest"],
+                    "central_receipt": central_ack,
+                    "local_command": local_completion,
+                }
+            )
+        completed_count = len([item for item in results if item["status"] == "completed"])
+        retryable_count = len(results) - completed_count
+        return {
+            "status": "ok" if retryable_count == 0 else "partial",
+            "directive_count": len(response["items"]),
+            "completed_count": completed_count,
+            "retryable_count": retryable_count,
+            "items": results,
         }
 
     def _emit_long_silence_events(self, identity: Identity) -> list[dict[str, Any]]:
         threshold = background_silence_threshold_seconds()
-        path = self.paths.runtime / "window_activity.json"
-        data = self.state.store.read_json(path, {"windows": {}})
-        now_epoch = int(time.time())
+        repeat_interval = background_silence_repeat_interval_seconds(threshold)
         results: list[dict[str, Any]] = []
-        changed = False
-        for window_id, item in data.get("windows", {}).items():
-            last_epoch = iso_epoch(str(item.get("last_activity_at", "")))
-            if not last_epoch:
-                continue
-            silence_seconds = max(0, now_epoch - last_epoch)
-            if silence_seconds < threshold or int(item.get("active_operation_count", 0) or 0) > 0:
-                continue
-            period_index = silence_seconds // threshold
-            period_id = stable_id("silence", f"{window_id}:{last_epoch}:{period_index}")
-            if item.get("last_silence_period_id_hash") == period_id:
-                continue
-            workspace = self.state.find_workspace(workspace_id=str(item.get("workspace_id", "")))
-            if workspace is None or not workspace.enabled:
-                continue
-            result = self._dispatch_context_event(
-                identity,
-                workspace,
-                "agent_window_long_silence_observed",
-                source="sidecar_window_activity_tracker",
-                payload={
-                    "window_id_hash": window_id,
-                    "session_id_hash": str(item.get("session_id_hash", "")),
-                    "agent_name": str(item.get("agent_name", "unknown")),
-                    "silence_seconds": silence_seconds,
-                    "threshold_seconds": threshold,
-                    "silence_period_id_hash": period_id,
-                    "repeat_index": int(period_index),
-                    "active_operation_count": 0,
-                    "raw_text_included": False,
-                },
-                activation="observed_context",
+        lease_owner = make_id("silence_worker")
+        # Claim immediately before dispatch so a slow Route never leaves a
+        # batch of later windows waiting behind it on aging leases.
+        for _ in range(100):
+            assert_llm_time_remaining()
+            claims = self.window_activity.claim_due_silences(
+                threshold_seconds=threshold,
+                repeat_interval_seconds=repeat_interval,
+                now_epoch=int(time.time()),
+                lease_owner=lease_owner,
+                limit=1,
             )
-            item["last_silence_period_id_hash"] = period_id
-            item["last_silence_emitted_at"] = now_iso()
-            changed = True
-            results.append({"window_id_hash": window_id, "workspace_id": workspace.workspace_id, "dispatch_result": result})
-        if changed:
-            self.state.store.write_json(path, {"updated_at": now_iso(), "windows": data.get("windows", {})})
+            if not claims:
+                break
+            claim = claims[0]
+            admission = self.window_activity.begin_workspace_silence_dispatch(
+                str(claim["claim_id"]),
+                str(claim["lease_token"]),
+                lease_owner=lease_owner,
+                now_epoch=int(time.time()),
+            )
+            if admission.get("status") == "cancelled":
+                continue
+            workspace = self.state.find_workspace(
+                workspace_id=str(claim["workspace_id"])
+            )
+            if workspace is None or not workspace.enabled:
+                if admission.get("status") == "claimed":
+                    self.window_activity.finish_workspace_silence_dispatch(
+                        admission["authority"],
+                        success=True,
+                        now_epoch=int(time.time()),
+                    )
+                continue
+            if admission.get("status") in {
+                "coalesced_running",
+                "covered_by_success",
+            }:
+                coalesced_success = (
+                    admission.get("status") == "covered_by_success"
+                )
+                coalesced_result = {
+                    "status": (
+                        "skipped" if coalesced_success else "retryable"
+                    ),
+                    "reason": "workspace_silence_dispatch_coalesced",
+                    "covered_by_authority_id": admission.get(
+                        "covered_by_authority_id",
+                        "",
+                    ),
+                    "workspace_route_consumption_coalesced": True,
+                    "durable_cross_process_coalescing": True,
+                }
+                claim_status = self.window_activity.get_claim(
+                    str(claim["claim_id"])
+                ) or {"status": "missing"}
+                results.append(
+                    {
+                        "window_id_hash": str(claim["window_id_hash"]),
+                        "workspace_id": workspace.workspace_id,
+                        "claim_status": claim_status,
+                        "dispatch_result": coalesced_result,
+                    }
+                )
+                continue
+            if admission.get("status") != "claimed":
+                continue
+            producer_authority: ProducerExecutionAuthority = admission[
+                "authority"
+            ]
+            renew_silence = lambda: (
+                self.window_activity.renew_workspace_silence_dispatch(
+                    producer_authority,
+                    now_epoch=int(time.time()),
+                    lease_seconds=1800,
+                )
+            )
+            try:
+                with lease_heartbeat(
+                    renew_silence,
+                    interval_seconds=30.0,
+                ) as silence_guard:
+                    def assert_silence() -> None:
+                        silence_guard.assert_owned()
+                        if not renew_silence():
+                            silence_guard.mark_lost()
+                            raise LeaseLostError("window_silence_dispatch_lease_lost")
+
+                    result = self._dispatch_context_event(
+                        identity,
+                        workspace,
+                        "agent_window_long_silence_observed",
+                        source="sidecar_window_activity_tracker",
+                        payload={
+                            "workspace_id": workspace.workspace_id,
+                            "window_id_hash": str(claim["window_id_hash"]),
+                            "session_id_hash": str(claim["session_id_hash"]),
+                            "agent_name": str(claim["agent_name"]),
+                            "silence_seconds": int(claim["silence_seconds"]),
+                            "threshold_seconds": int(claim["threshold_seconds"]),
+                            "repeat_interval_seconds": int(
+                                claim["repeat_interval_seconds"]
+                            ),
+                            "silence_period_id_hash": str(
+                                claim["silence_period_id_hash"]
+                            ),
+                            "repeat_index": int(claim["repeat_index"]),
+                            "activity_generation": int(
+                                claim["activity_generation"]
+                            ),
+                            "active_operation_count": 0,
+                            "raw_text_included": False,
+                        },
+                        activation="observed_context",
+                        execution_guard=assert_silence,
+                        producer_execution_authority=producer_authority,
+                    )
+                    assert_silence()
+                success = result.get("status") == "ok"
+                error = "" if success else str(result.get("reason") or result)
+            except Exception as exc:
+                result = {
+                    "status": "retryable",
+                    "reason": f"{type(exc).__name__}:{exc}",
+                }
+                success = False
+                error = str(result["reason"])
+            claim_status = self.window_activity.finish_workspace_silence_dispatch(
+                producer_authority,
+                success=success,
+                now_epoch=int(time.time()),
+                error=error,
+            )
+            results.append(
+                {
+                    "window_id_hash": str(claim["window_id_hash"]),
+                    "workspace_id": workspace.workspace_id,
+                    "claim_status": claim_status,
+                    "dispatch_result": result,
+                }
+            )
         return results
 
     def _dispatch_context_event(
@@ -872,6 +1756,8 @@ class LocalSidecar:
         source: str,
         payload: dict[str, Any] | None = None,
         activation: str = "explicit_context",
+        execution_guard: Any | None = None,
+        producer_execution_authority: ProducerExecutionAuthority | None = None,
     ) -> dict[str, Any]:
         try:
             event_payload = prepare_event_payload(event_name, payload)
@@ -889,7 +1775,14 @@ class LocalSidecar:
             activation=activation,
             payload=event_payload,
         )
-        result = self.event_dispatcher.dispatch(event, identity, workspace, self.state.get_policies())
+        result = self.event_dispatcher.dispatch(
+            event,
+            identity,
+            workspace,
+            self.state.get_policies(),
+            execution_guard=execution_guard,
+            producer_execution_authority=producer_execution_authority,
+        )
         self.audit.record(
             "context_event_dispatch",
             identity.user_id,
@@ -903,12 +1796,6 @@ class LocalSidecar:
                 "routes_considered": result.get("routes_considered", []),
             },
         )
-        pending_tasks = pending_background_task_count(result)
-        if pending_tasks:
-            result["background_wake"] = self.request_background_maintenance(
-                reason=event_name,
-                pending_task_count=pending_tasks,
-            )
         return result
 
     def run_context_triggers(
@@ -928,10 +1815,25 @@ class LocalSidecar:
                 "trigger_name": trigger_name,
                 "allowed_triggers": sorted(CONTEXT_TRIGGER_CONFIGS),
             }
+        if all_workspaces and trigger != "service_reconcile":
+            return {
+                "status": "invalid_request",
+                "reason": "all_workspaces_only_supports_service_reconcile",
+                "trigger_name": trigger,
+            }
         identity = self.state.get_identity()
         if identity is None:
             return {"status": "identity_required", "trigger_name": trigger}
-        self._register_owner_endpoint(identity)
+        registration = self._register_owner_endpoint(identity)
+        scope_sync = None
+        if registration.get("status") == "ok" and not isinstance(self.team, DisabledTeamClient):
+            try:
+                scope_sync = self.governance_sync.sync_scopes(identity)
+            except Exception as exc:
+                scope_sync = {
+                    "status": "central_unavailable",
+                    "reason": f"{type(exc).__name__}:{exc}",
+                }
         workspaces = self._trigger_target_workspaces(workspace_path, all_workspaces=all_workspaces)
         if not workspaces:
             return {
@@ -944,25 +1846,108 @@ class LocalSidecar:
             }
         parsed_min_interval = parse_optional_nonnegative_int(min_interval_seconds)
         min_interval = parsed_min_interval if parsed_min_interval is not None else int(config["default_min_interval_seconds"])
-        results = [
-            self._run_context_trigger_for_workspace(
-                workspace,
-                trigger_name=trigger,
-                min_interval_seconds=min_interval,
-                force=force,
+        if trigger == "service_reconcile":
+            min_interval = max(
+                int(config["default_min_interval_seconds"]),
+                min_interval,
             )
-            for workspace in workspaces
-        ]
+            force = False
+        if all_workspaces and trigger == "service_reconcile":
+            by_workspace_id = {
+                workspace.workspace_id: workspace for workspace in workspaces
+            }
+            ordered_ids = self.llm_budget.rotate_workspaces(
+                "service_reconcile",
+                list(by_workspace_id),
+            )
+            workspaces = [by_workspace_id[item] for item in ordered_ids]
+        results: list[dict[str, Any]] = []
+        deferred_workspace_ids: list[str] = []
+        llm_budget_exhausted_reason = ""
+        candidate_deadline = (
+            time.monotonic() + event_llm_time_budget_seconds(trigger)
+            if all_workspaces and trigger == "service_reconcile"
+            else None
+        )
+        inherited_deadline = active_llm_deadline_monotonic()
+        maintenance_deadline = (
+            min(candidate_deadline, inherited_deadline)
+            if candidate_deadline is not None
+            and inherited_deadline is not None
+            else candidate_deadline or inherited_deadline
+        )
+        with llm_budget_scope(
+            self.llm_budget,
+            owner_user_id=identity.user_id,
+            workspace_id="",
+            event_action=trigger,
+            deadline_monotonic=maintenance_deadline,
+        ):
+            for index, workspace in enumerate(workspaces):
+                if (
+                    maintenance_deadline is not None
+                    and time.monotonic() >= maintenance_deadline
+                ):
+                    deferred_workspace_ids = [
+                        item.workspace_id for item in workspaces[index:]
+                    ]
+                    break
+                try:
+                    results.append(
+                        self._run_context_trigger_for_workspace(
+                            workspace,
+                            trigger_name=trigger,
+                            min_interval_seconds=min_interval,
+                            force=force,
+                            execution_guard=assert_llm_time_remaining,
+                        )
+                    )
+                except Exception as exc:
+                    results.append(
+                        {
+                            "status": "error",
+                            "reason": f"{type(exc).__name__}:{exc}",
+                            "retry_required": True,
+                            "trigger_name": trigger,
+                            "workspace_id": workspace.workspace_id,
+                            "workspace_path": workspace.root_path,
+                        }
+                    )
+                finally:
+                    if all_workspaces and trigger == "service_reconcile":
+                        self.llm_budget.advance_workspace_cursor(
+                            "service_reconcile",
+                            workspace.workspace_id,
+                        )
+                exhaustion = pop_active_llm_budget_exhaustion()
+                if exhaustion.startswith(("endpoint_", "maintenance_")):
+                    llm_budget_exhausted_reason = exhaustion
+                    deferred_workspace_ids = [
+                        item.workspace_id for item in workspaces[index + 1 :]
+                    ]
+                    break
         executed_count = sum(int(item.get("dispatch_result", {}).get("routes_executed", 0) or 0) for item in results if item.get("status") == "ok")
         skipped = [item for item in results if item.get("status") == "skipped"]
+        failed = [
+            item
+            for item in results
+            if item.get("status") == "error"
+            or item.get("dispatch_result", {}).get("status") == "partial"
+        ]
         return {
-            "status": "ok",
+            "status": "partial" if failed else "ok",
             "trigger_name": trigger,
             "description": config["description"],
             "all_workspaces": all_workspaces,
             "workspace_count": len(workspaces),
+            "workspaces_attempted": len(results),
+            "workspaces_budget_deferred": len(deferred_workspace_ids),
+            "budget_deferred_workspace_ids": deferred_workspace_ids,
+            "llm_budget_exhausted_reason": llm_budget_exhausted_reason,
             "routes_executed": executed_count,
             "routes_skipped": len(skipped),
+            "workspaces_failed": len(failed),
+            "scope_sync": scope_sync,
             "results": results,
             "does_not_watch_files": True,
             "does_not_poll": True,
@@ -982,35 +1967,148 @@ class LocalSidecar:
         trigger_name: str,
         min_interval_seconds: int,
         force: bool,
+        execution_guard: Any | None = None,
     ) -> dict[str, Any]:
-        runtime = self._context_trigger_runtime()
-        entry = context_trigger_entry(runtime, workspace.workspace_id, trigger_name)
-        now_epoch = int(time.time())
-        last_epoch = int(entry.get("last_run_epoch", 0) or 0)
-        age_seconds = now_epoch - last_epoch if last_epoch else None
-        if not force and min_interval_seconds > 0 and last_epoch and age_seconds is not None and age_seconds < min_interval_seconds:
+        outer_guard = execution_guard or (lambda: None)
+        outer_guard()
+        if trigger_name == "service_reconcile":
+            background = self.window_activity.background_admission(
+                workspace.workspace_id
+            )
+            if not background["allowed"]:
+                return {
+                    "status": "skipped",
+                    "reason": background["reason"],
+                    "trigger_name": trigger_name,
+                    "workspace_id": workspace.workspace_id,
+                    "workspace_path": workspace.root_path,
+                    "background_admission": background,
+                }
+        if trigger_name == "explicit_refresh":
+            dispatch_result = self.emit_context_event(
+                workspace.root_path,
+                event_name=trigger_name,
+                source="context_trigger",
+                payload={
+                    "trigger_name": trigger_name,
+                    "min_interval_seconds": min_interval_seconds,
+                    "forced": True,
+                },
+                activation="explicit_context",
+                execution_guard=outer_guard,
+            )
+            self._record_context_trigger_run(
+                workspace=workspace,
+                trigger_name=trigger_name,
+                dispatch_result=dispatch_result,
+                min_interval_seconds=min_interval_seconds,
+                forced=True,
+            )
             return {
-                "status": "skipped",
-                "reason": "min_interval_not_elapsed",
+                "status": (
+                    "ok"
+                    if dispatch_result.get("status") == "ok"
+                    else "error"
+                ),
                 "trigger_name": trigger_name,
                 "workspace_id": workspace.workspace_id,
                 "workspace_path": workspace.root_path,
-                "age_seconds": age_seconds,
-                "min_interval_seconds": min_interval_seconds,
+                "event_name": trigger_name,
+                "dispatch_result": dispatch_result,
+                "event_admission": {"status": "explicit_route_admission"},
+                "retry_required": dispatch_result.get("status") != "ok",
             }
-        dispatch_result = self.emit_context_event(
-            workspace.root_path,
-            event_name=trigger_name,
-            source="context_trigger",
-            payload={
-                "trigger_name": trigger_name,
-                "min_interval_seconds": min_interval_seconds,
-                "forced": force,
-            },
-            activation="scheduled" if trigger_name != "explicit_refresh" else "explicit_context",
+        trigger_key = context_trigger_key(trigger_name)
+        admission = self.event_admission.claim(
+            admission_kind="context_trigger",
+            workspace_id=workspace.workspace_id,
+            event_key=trigger_key,
+            min_interval_seconds=min_interval_seconds,
+            force=force,
         )
+        if admission.get("status") != "claimed":
+            return {
+                "status": "skipped",
+                "reason": str(admission.get("status")),
+                "trigger_name": trigger_name,
+                "workspace_id": workspace.workspace_id,
+                "workspace_path": workspace.root_path,
+                "age_seconds": admission.get("age_seconds"),
+                "min_interval_seconds": min_interval_seconds,
+                "event_admission": admission,
+            }
+        lease_token = str(admission["lease_token"])
+        renew_admission = lambda: self.event_admission.renew(
+            admission_kind="context_trigger",
+            workspace_id=workspace.workspace_id,
+            event_key=trigger_key,
+            lease_token=lease_token,
+        )
+        try:
+            with lease_heartbeat(
+                renew_admission,
+                interval_seconds=30.0,
+            ) as admission_guard:
+                def assert_admission() -> None:
+                    outer_guard()
+                    admission_guard.assert_owned()
+                    if not renew_admission():
+                        admission_guard.mark_lost()
+                        raise LeaseLostError("context_trigger_admission_lease_lost")
+                    if trigger_name == "service_reconcile":
+                        background = self.window_activity.background_admission(
+                            workspace.workspace_id
+                        )
+                        if not background["allowed"]:
+                            raise LeaseLostError(str(background["reason"]))
+
+                dispatch_result = self.emit_context_event(
+                    workspace.root_path,
+                    event_name=trigger_name,
+                    source="context_trigger",
+                    payload={
+                        "trigger_name": trigger_name,
+                        "min_interval_seconds": min_interval_seconds,
+                        "forced": force,
+                    },
+                    activation=(
+                        "scheduled"
+                        if trigger_name != "explicit_refresh"
+                        else "explicit_context"
+                    ),
+                    execution_guard=assert_admission,
+                )
+                assert_admission()
+            dispatch_success = dispatch_result.get("status") == "ok"
+            delivery_completed = dispatch_result.get("status") in {
+                "ok",
+                "partial",
+            }
+            completion = self.event_admission.complete(
+                admission_kind="context_trigger",
+                workspace_id=workspace.workspace_id,
+                event_key=trigger_key,
+                lease_token=lease_token,
+                success=delivery_completed,
+                error=(
+                    ""
+                    if delivery_completed
+                    else "context_route_dispatch_partial"
+                ),
+            )
+            if completion.get("status") not in {"completed", "failed"}:
+                raise LeaseLostError("context_trigger_admission_completion_lost")
+        except Exception as exc:
+            self.event_admission.complete(
+                admission_kind="context_trigger",
+                workspace_id=workspace.workspace_id,
+                event_key=trigger_key,
+                lease_token=lease_token,
+                success=False,
+                error=f"{type(exc).__name__}:{exc}",
+            )
+            raise
         self._record_context_trigger_run(
-            runtime,
             workspace=workspace,
             trigger_name=trigger_name,
             dispatch_result=dispatch_result,
@@ -1018,12 +2116,14 @@ class LocalSidecar:
             forced=force,
         )
         return {
-            "status": "ok",
+            "status": "ok" if dispatch_success else "error",
             "trigger_name": trigger_name,
             "workspace_id": workspace.workspace_id,
             "workspace_path": workspace.root_path,
             "event_name": trigger_name,
             "dispatch_result": dispatch_result,
+            "event_admission": {**admission, "completion": completion},
+            "retry_required": not dispatch_success,
         }
 
     def _context_trigger_runtime(self) -> dict[str, Any]:
@@ -1040,130 +2140,100 @@ class LocalSidecar:
 
     def _record_context_event_run(
         self,
-        runtime: dict[str, Any],
         workspace: Any,
         event_name: str,
         dispatch_result: dict[str, Any],
         source: str,
         min_interval_seconds: int,
     ) -> None:
-        workspaces = dict(runtime.get("workspaces", {}))
-        workspace_entry = dict(workspaces.get(workspace.workspace_id, {}))
-        events = dict(workspace_entry.get("events", {}))
-        key = context_event_key(event_name)
-        route_summaries = summarize_route_results(dispatch_result.get("route_results", []))
-        events[key] = {
-            "event_name": event_name,
-            "last_emitted_epoch": int(time.time()),
-            "last_emitted_at": now_iso(),
-            "source": source,
-            "min_interval_seconds": min_interval_seconds,
-            "dispatch_status": dispatch_result.get("status", ""),
-            "routes_executed": dispatch_result.get("routes_executed", 0),
-            "route_summaries": route_summaries,
-        }
-        workspace_entry.update(
-            {
-                "workspace_id": workspace.workspace_id,
-                "workspace_path": workspace.root_path,
-                "updated_at": now_iso(),
-                "events": events,
+        with self.state.store.lock():
+            runtime = self._context_event_runtime()
+            if runtime.get("schema_version") != CONTEXT_EVENT_SCHEMA_VERSION:
+                raise RuntimeError("context_event_runtime_schema_reset_required")
+            workspaces = dict(runtime.get("workspaces", {}))
+            workspace_entry = dict(workspaces.get(workspace.workspace_id, {}))
+            events = dict(workspace_entry.get("events", {}))
+            key = context_event_key(event_name)
+            route_summaries = summarize_route_results(
+                dispatch_result.get("route_results", [])
+            )
+            events[key] = {
+                "event_name": event_name,
+                "last_emitted_epoch": int(time.time()),
+                "last_emitted_at": now_iso(),
+                "source": source,
+                "min_interval_seconds": min_interval_seconds,
+                "dispatch_status": dispatch_result.get("status", ""),
+                "routes_executed": dispatch_result.get("routes_executed", 0),
+                "route_summaries": route_summaries,
             }
-        )
-        workspaces[workspace.workspace_id] = workspace_entry
-        payload = {
-            "schema_version": CONTEXT_EVENT_SCHEMA_VERSION,
-            "updated_at": now_iso(),
-            "workspaces": workspaces,
-            "does_not_cache_raw_text": True,
-        }
-        runtime.clear()
-        runtime.update(payload)
-        self.state.store.write_json(self.paths.runtime / "context_events.json", payload)
+            workspace_entry.update(
+                {
+                    "workspace_id": workspace.workspace_id,
+                    "workspace_path": workspace.root_path,
+                    "updated_at": now_iso(),
+                    "events": events,
+                }
+            )
+            workspaces[workspace.workspace_id] = workspace_entry
+            self.state.store.write_json(
+                self.paths.runtime / "context_events.json",
+                {
+                    "schema_version": CONTEXT_EVENT_SCHEMA_VERSION,
+                    "updated_at": now_iso(),
+                    "workspaces": workspaces,
+                    "does_not_cache_raw_text": True,
+                },
+            )
 
     def _record_context_trigger_run(
         self,
-        runtime: dict[str, Any],
         workspace: Any,
         trigger_name: str,
         dispatch_result: dict[str, Any],
         min_interval_seconds: int,
         forced: bool,
     ) -> None:
-        workspaces = dict(runtime.get("workspaces", {}))
-        workspace_entry = dict(workspaces.get(workspace.workspace_id, {}))
-        triggers = dict(workspace_entry.get("triggers", {}))
-        key = context_trigger_key(trigger_name)
-        route_summaries = summarize_route_results(dispatch_result.get("route_results", []))
-        triggers[key] = {
-            "trigger_name": trigger_name,
-            "event_name": trigger_name,
-            "last_run_epoch": int(time.time()),
-            "last_run_at": now_iso(),
-            "min_interval_seconds": min_interval_seconds,
-            "forced": forced,
-            "dispatch_status": dispatch_result.get("status", ""),
-            "routes_executed": dispatch_result.get("routes_executed", 0),
-            "route_summaries": route_summaries,
-        }
-        workspace_entry.update(
-            {
-                "workspace_id": workspace.workspace_id,
-                "workspace_path": workspace.root_path,
-                "updated_at": now_iso(),
-                "triggers": triggers,
-            }
-        )
-        workspaces[workspace.workspace_id] = workspace_entry
-        payload = {
-            "schema_version": CONTEXT_TRIGGER_SCHEMA_VERSION,
-            "updated_at": now_iso(),
-            "workspaces": workspaces,
-            "does_not_cache_raw_text": True,
-        }
-        self.state.store.write_json(self.paths.runtime / "context_triggers.json", payload)
-
-    def discover_personal_assets(self, roots: list[str] | None = None) -> dict[str, Any]:
-        identity = self.state.require_identity()
-        policies = self.state.get_policies()
-        try:
-            PolicyGate(policies).require(
-                ContextEvent(identity.user_id, "discover_personal_assets", "local_sidecar"),
-                identity=identity,
+        with self.state.store.lock():
+            runtime = self._context_trigger_runtime()
+            if runtime.get("schema_version") != CONTEXT_TRIGGER_SCHEMA_VERSION:
+                raise RuntimeError("context_trigger_runtime_schema_reset_required")
+            workspaces = dict(runtime.get("workspaces", {}))
+            workspace_entry = dict(workspaces.get(workspace.workspace_id, {}))
+            triggers = dict(workspace_entry.get("triggers", {}))
+            key = context_trigger_key(trigger_name)
+            route_summaries = summarize_route_results(
+                dispatch_result.get("route_results", [])
             )
-        except PolicyError as exc:
-            return {"status": "forbidden", "reason": str(exc), "indexed_resources": 0}
-        raw_roots = roots or policies.allowed_personal_asset_roots
-        if not raw_roots:
-            return {"status": "no_authorized_roots", "indexed_resources": 0}
-        reader = LocalSourceReader(policies)
-        resources = reader.discover_personal_assets([Path(item) for item in raw_roots], identity)
-        self.state.upsert_resources(resources)
-        for resource in resources:
-            self.state.allow_owner_read_through(resource.resource_id)
-        self.audit.record("discover_personal_assets", identity.user_id, "discover", "allow", "personal_assets_indexed", payload={"count": len(resources)})
-        return {"status": "ok", "indexed_resources": len(resources), "resource_ids": [item.resource_id for item in resources]}
-
-    def index_artifact(self, artifact_path: str, workspace_path: str = ".", title: str = "") -> dict[str, Any]:
-        identity = self.state.require_identity()
-        path = Path(artifact_path).expanduser().resolve()
-        workspace = self.state.find_workspace(workspace_path=Path(workspace_path), exact=True)
-        if not path.exists():
-            return {"status": "missing", "artifact_path": artifact_path}
-        event = ContextEvent(identity.user_id, "index_artifact", "local_sidecar", workspace_path=str(Path(workspace_path).resolve()))
-        try:
-            PolicyGate(self.state.get_policies()).require(event, identity=identity, workspace=workspace)
-        except PolicyError as exc:
-            return {"status": "forbidden", "reason": str(exc)}
-        reader = LocalSourceReader(self.state.get_policies())
-        root = Path(workspace.root_path).resolve() if workspace else path.parent
-        resource = reader.manifest_for_file(path, root, identity, workspace, space="workspace" if workspace else "personal", explicit_artifact=True)
-        if title:
-            resource.title = title
-        self.state.upsert_resource(resource)
-        self.state.allow_owner_read_through(resource.resource_id)
-        self.audit.record("index_artifact", identity.user_id, "index_artifact", "allow", "artifact_manifest_created", resource.resource_id)
-        return {"status": "ok", "resource_id": resource.resource_id, "does_not_cache_raw_text": True}
+            triggers[key] = {
+                "trigger_name": trigger_name,
+                "event_name": trigger_name,
+                "last_run_epoch": int(time.time()),
+                "last_run_at": now_iso(),
+                "min_interval_seconds": min_interval_seconds,
+                "forced": forced,
+                "dispatch_status": dispatch_result.get("status", ""),
+                "routes_executed": dispatch_result.get("routes_executed", 0),
+                "route_summaries": route_summaries,
+            }
+            workspace_entry.update(
+                {
+                    "workspace_id": workspace.workspace_id,
+                    "workspace_path": workspace.root_path,
+                    "updated_at": now_iso(),
+                    "triggers": triggers,
+                }
+            )
+            workspaces[workspace.workspace_id] = workspace_entry
+            self.state.store.write_json(
+                self.paths.runtime / "context_triggers.json",
+                {
+                    "schema_version": CONTEXT_TRIGGER_SCHEMA_VERSION,
+                    "updated_at": now_iso(),
+                    "workspaces": workspaces,
+                    "does_not_cache_raw_text": True,
+                },
+            )
 
     def submit_context_resource(
         self,
@@ -1173,9 +2243,33 @@ class LocalSidecar:
         confirmed_by_user: bool = False,
     ) -> dict[str, Any]:
         identity = self.state.require_identity()
+        if is_artifact_registry_resource_id(resource_id):
+            return {
+                "status": "rejected",
+                "resource_id": resource_id,
+                "reason": ARTIFACT_REGISTRY_REQUIRED_REASON,
+            }
         resource = self.state.find_resource(resource_id)
         if resource is None:
             return {"status": "not_found", "resource_id": resource_id}
+        if is_artifact_registry_projection(resource):
+            return {
+                "status": "rejected",
+                "resource_id": resource_id,
+                "reason": ARTIFACT_REGISTRY_REQUIRED_REASON,
+            }
+        if is_forbidden_generic_file_projection(resource):
+            return {
+                "status": "rejected",
+                "resource_id": resource_id,
+                "reason": ARTIFACT_REGISTRY_REQUIRED_REASON,
+            }
+        if is_generated_asset_projection(resource):
+            return {
+                "status": "rejected",
+                "resource_id": resource_id,
+                "reason": GENERATED_ASSET_PROPOSAL_REQUIRED_REASON,
+            }
         try:
             PolicyGate(self.state.get_policies()).require(
                 ContextEvent(
@@ -1203,72 +2297,6 @@ class LocalSidecar:
             publish_reason="explicit_submit_context_resource",
         )
 
-    def _auto_publish_route_manifests(self, resource_ids: list[str], identity: Identity) -> dict[str, Any]:
-        unique_ids = [item for item in dict.fromkeys(str(resource_id) for resource_id in resource_ids if resource_id)]
-        if not unique_ids:
-            return {"status": "skipped", "reason": "no_publishable_route_manifests", "published": [], "skipped": []}
-        policies = self.state.get_policies()
-        if not (policies.upload_enabled and policies.share_enabled and policies.team_broker_enabled and policies.owner_read_through_enabled):
-            return {
-                "status": "skipped",
-                "reason": "local_policy_disallows_auto_publish",
-                "published": [],
-                "skipped": [{"resource_id": resource_id, "reason": "policy_disabled"} for resource_id in unique_ids],
-            }
-        broker_health = self.team.health()
-        if broker_health.get("status") != "ok":
-            return {
-                "status": "skipped",
-                "reason": "central_broker_unavailable",
-                "central_status": broker_health,
-                "published": [],
-                "skipped": [
-                    {
-                        "resource_id": resource_id,
-                        "status": broker_health.get("status", "broker_unavailable"),
-                        "reason": broker_health.get("reason", "central_broker_unavailable"),
-                    }
-                    for resource_id in unique_ids
-                ],
-                "fast_failed": True,
-            }
-        self._register_owner_endpoint(identity)
-        published: list[dict[str, Any]] = []
-        skipped: list[dict[str, Any]] = []
-        for resource_id in unique_ids:
-            resource = self.state.find_resource(resource_id)
-            if resource is None:
-                skipped.append({"resource_id": resource_id, "reason": "local_manifest_missing"})
-                continue
-            if (
-                resource.source.metadata.get("route_auto_published_hash") == resource.source.last_known_hash
-                and resource.source.metadata.get("route_auto_publish_status") == "ok"
-            ):
-                skipped.append({"resource_id": resource_id, "reason": "already_auto_published_for_hash"})
-                continue
-            route_scope = str(resource.source.metadata.get("route_scope") or "context_route")
-            result = self._publish_manifest_only_resource(
-                resource,
-                identity,
-                visibility="team",
-                read_principals=None,
-                publish_reason=f"{route_scope}_auto_publish",
-                register_owner_endpoint=False,
-            )
-            resource.source.metadata["route_auto_publish_status"] = str(result.get("status", ""))
-            if result.get("status") == "ok":
-                resource.source.metadata["route_auto_published_hash"] = resource.source.last_known_hash
-                resource.source.metadata["route_auto_published_at"] = now_iso()
-                resource.source.metadata.pop("route_auto_publish_error", None)
-                published.append({"resource_id": resource_id, "status": "ok"})
-            else:
-                resource.source.metadata.pop("route_auto_published_hash", None)
-                resource.source.metadata["route_auto_publish_error"] = str(result.get("reason", ""))
-                skipped.append({"resource_id": resource_id, "status": result.get("status", ""), "reason": result.get("reason", "")})
-            self.state.upsert_resource(resource)
-        status = "ok" if published and not skipped else ("partial" if published else "skipped")
-        return {"status": status, "published": published, "skipped": skipped}
-
     def _publish_manifest_only_resource(
         self,
         resource: ResourceManifest,
@@ -1278,8 +2306,27 @@ class LocalSidecar:
         publish_reason: str = "",
         register_owner_endpoint: bool = True,
     ) -> dict[str, Any]:
+        if is_artifact_registry_projection(resource):
+            return {
+                "status": "rejected",
+                "resource_id": resource.resource_id,
+                "reason": ARTIFACT_REGISTRY_REQUIRED_REASON,
+            }
+        if is_forbidden_generic_file_projection(resource):
+            return {
+                "status": "rejected",
+                "resource_id": resource.resource_id,
+                "reason": ARTIFACT_REGISTRY_REQUIRED_REASON,
+            }
+        if is_generated_asset_projection(resource):
+            return {
+                "status": "rejected",
+                "resource_id": resource.resource_id,
+                "reason": GENERATED_ASSET_PROPOSAL_REQUIRED_REASON,
+            }
         resource.status = "shared"
         resource.access.publish_state = "shared"
+        resource.source.owner_endpoint_id = identity.local_device_id
         resource.source.metadata["last_publish_reason"] = publish_reason
         self.state.upsert_resource(resource)
         published = deepcopy(resource)
@@ -1289,12 +2336,11 @@ class LocalSidecar:
         published.access.publish_state = "shared"
         published.access.discover = read_principals[:] if read_principals else [f"team:{identity.team_id}"]
         published.access.read = read_principals[:] if read_principals else [f"team:{identity.team_id}"]
-        published.content_strategy = ContentStrategy(
-            mode="owner_read_through",
-            snapshot_policy="summary_only",
-            max_bytes=resource.content_strategy.max_bytes,
-            allowed_load_modes=["summary", "full_text"],
-        )
+        # Generic publication is manifest-only.  External source content and
+        # owner read-through belong to the Artifact Registry; publishing a
+        # legal reference-only resource must not silently turn it back into a
+        # forbidden generic file projection.
+        published.content_strategy = deepcopy(resource.content_strategy)
         published.source.locator = ""
         published.source.path_display = published.source.relative_path or published.source.path_display
         published.source.owner_endpoint_id = identity.local_device_id
@@ -1302,214 +2348,45 @@ class LocalSidecar:
         published.source.metadata["manifest_only_publish"] = True
         published.source.metadata["does_not_upload_raw_text"] = True
         published.updated_at = now_iso()
-        self.state.allow_owner_read_through(resource.resource_id)
         if register_owner_endpoint:
             self._register_owner_endpoint(identity)
         result = self.team.publish_resource(published, identity)
         return result
 
-    def _auto_revoke_route_manifests(self, resource_ids: list[str], identity: Identity) -> dict[str, Any]:
-        unique_ids = [item for item in dict.fromkeys(str(value) for value in resource_ids if value)]
-        if not unique_ids:
-            return {"status": "skipped", "reason": "no_resources", "revoked": [], "skipped": []}
-        policies = self.state.get_policies()
-        if not (policies.upload_enabled and policies.team_broker_enabled):
-            return {
-                "status": "skipped",
-                "reason": "local_policy_disallows_revoke",
-                "revoked": [],
-                "skipped": [{"resource_id": value, "reason": "policy_disabled"} for value in unique_ids],
-            }
-        revoked: list[dict[str, Any]] = []
-        skipped: list[dict[str, Any]] = []
-        for resource_id in unique_ids:
-            result = self.team.revoke_resource(resource_id, identity)
-            if result.get("status") == "ok":
-                revoked.append({"resource_id": resource_id, "status": "ok"})
-            else:
-                skipped.append({"resource_id": resource_id, "status": result.get("status", ""), "reason": result.get("reason", "")})
-        return {
-            "status": "ok" if revoked and not skipped else "partial" if revoked else "skipped",
-            "revoked": revoked,
-            "skipped": skipped,
-        }
-
-    def _auto_publish_generated_revisions(self, resource_ids: list[str], identity: Identity) -> dict[str, Any]:
-        unique_ids = [item for item in dict.fromkeys(str(value) for value in resource_ids if value)]
-        if not unique_ids:
-            return {"status": "skipped", "reason": "no_generated_revisions", "published": [], "skipped": []}
-        policies = self.state.get_policies()
-        if not (policies.upload_enabled and policies.team_broker_enabled):
-            for resource_id in unique_ids:
-                resource = self.state.find_resource(resource_id)
-                if resource:
-                    resource.source.metadata["persistence_status"] = "local_only"
-                    self.state.upsert_resource(resource)
-            return {
-                "status": "skipped",
-                "reason": "generated_content_upload_disabled",
-                "published": [],
-                "skipped": [{"resource_id": value, "reason": "policy_disabled"} for value in unique_ids],
-            }
-        if self.team.health().get("status") != "ok":
-            for resource_id in unique_ids:
-                resource = self.state.find_resource(resource_id)
-                if resource:
-                    resource.source.metadata["persistence_status"] = "pending_backup"
-                    self.state.upsert_resource(resource)
-            return {
-                "status": "skipped",
-                "reason": "central_broker_unavailable",
-                "published": [],
-                "skipped": [{"resource_id": value, "reason": "central_broker_unavailable"} for value in unique_ids],
-                "fast_failed": True,
-            }
-        published_items: list[dict[str, Any]] = []
-        skipped: list[dict[str, Any]] = []
-        for resource_id in unique_ids:
-            resource = self.state.find_resource(resource_id)
-            revision = self.state.read_generated_revision(resource_id)
-            if resource is None or revision is None:
-                skipped.append({"resource_id": resource_id, "reason": "local_generated_revision_missing"})
-                continue
-            if resource.source.metadata.get("submission_mode") != "design_change_proposal":
-                skipped.append({"resource_id": resource_id, "reason": "design_change_proposal_mode_required"})
-                continue
-            central_resource = deepcopy(resource)
-            central_resource.source.locator = ""
-            central_resource.source.path_display = "generated design evolution note"
-            central_resource.source.relative_path = ""
-            central_resource.source.owner_endpoint_id = ""
-            central_resource.source.source_type = "generated_route_asset"
-            central_resource.source.last_known_hash = revision.content_hash
-            central_resource.content_strategy = ContentStrategy(
-                mode="snapshot_authorized",
-                snapshot_policy="full_snapshot",
-                max_bytes=max(resource.content_strategy.max_bytes, len(revision.content.encode("utf-8")) + 1024),
-                allowed_load_modes=["summary", "search", "line_range", "full_text"],
-            )
-            if policies.share_enabled:
-                central_resource.status = resource.status
-                central_resource.access.publish_state = resource.access.publish_state
-            else:
-                central_resource.space = "personal"
-                central_resource.visibility = "private"
-                central_resource.status = "private"
-                central_resource.access.publish_state = "private"
-                central_resource.access.discover = [f"user:{identity.user_id}"]
-                central_resource.access.read = [f"user:{identity.user_id}"]
-            result = self.team.publish_generated_resource(central_resource, revision, identity)
-            if result.get("status") == "ok":
-                resource.source.metadata["persistence_status"] = str(
-                    result.get("persistence_status") or "proposal_submitted"
-                )
-                resource.source.metadata["central_revision"] = revision.revision
-                resource.source.metadata["central_content_hash"] = revision.content_hash
-                resource.source.metadata["central_persisted_at"] = now_iso()
-                if result.get("proposal_id"):
-                    resource.source.metadata["central_proposal_id"] = result["proposal_id"]
-                if result.get("canonical_resource_id"):
-                    resource.source.metadata["canonical_resource_id"] = result["canonical_resource_id"]
-                published_items.append(
-                    {
-                        "resource_id": resource_id,
-                        "revision": revision.revision,
-                        "status": "ok",
-                        "submission": "proposal",
-                        "proposal_id": result.get("proposal_id", ""),
-                        "canonical_resource_id": result.get("canonical_resource_id", ""),
-                    }
-                )
-            else:
-                resource.source.metadata["persistence_status"] = "pending_backup"
-                resource.source.metadata["central_publish_error"] = str(result.get("reason", result.get("status", "")))
-                skipped.append({"resource_id": resource_id, "status": result.get("status", ""), "reason": result.get("reason", "")})
-            self.state.upsert_resource(resource)
-        status = "ok" if published_items and not skipped else ("partial" if published_items else "skipped")
-        return {"status": status, "published": published_items, "skipped": skipped}
-
-    def _recover_generated_resources(self, identity: Identity, workspace: Any) -> dict[str, Any]:
-        """Restore owner-private generated assets on a new device before generating a child revision."""
-        if not self.state.get_policies().team_broker_enabled:
-            return {"status": "skipped", "reason": "team_broker_disabled", "restored": []}
-        search = self.team.search_resources(
-            identity,
-            workspace,
-            query="方案 设计 design evolution",
-            scope="all",
-            limit=100,
-            rerank="off",
-        )
-        if search.get("status") != "ok":
-            return {"status": "skipped", "reason": search.get("reason", search.get("status", "central_unavailable")), "restored": []}
-        restored: list[dict[str, Any]] = []
-        for item in search.get("resources", []):
-            resource_id = str(item.get("resource_id", ""))
-            if not resource_id:
-                continue
-            resource = self.team.get_resource(resource_id, identity, workspace)
-            if (
-                resource is None
-                or resource.resource_type != "design_evolution"
-                or resource.owner_user_id != identity.user_id
-                or resource.source.metadata.get("binding_status") != "bound"
-                or resource.source.metadata.get("submission_mode") != "central_canonical_revision"
-                or resource.source.metadata.get("canonical_state") is not True
-            ):
-                continue
-            central_revision = int(resource.source.metadata.get("revision", 0) or 0)
-            local_revision = self.state.read_generated_revision(resource_id)
-            if local_revision and local_revision.revision >= central_revision:
-                continue
-            result = self.team.read_generated_content(
-                resource_id,
-                identity,
-                load_mode="full_text",
-                revision=0,
-                workspace=workspace,
-            )
-            if result.status != "readable_now" or not result.content:
-                continue
-            metadata = resource.source.metadata
-            restored_latest = GeneratedContentRevision(
-                resource_id=resource_id,
-                revision=central_revision,
-                parent_revision=int(metadata.get("parent_revision", 0) or 0),
-                base_content_hash=str(metadata.get("base_content_hash", "")),
-                content=result.content,
-                content_hash=result.content_hash,
-                governance_run_id="central_snapshot_restore",
-                source_hashes=[],
-                artifact_refs=[
-                    str(item.get("relative_path", ""))
-                    for item in metadata.get("artifact_members", [])
-                    if isinstance(item, dict) and item.get("relative_path")
-                ],
-                coverage={"restored_from_central": True, "restore_mode": "latest_snapshot"},
-                generated_at=str(metadata.get("updated_at", now_iso())),
-            )
-            try:
-                self.state.restore_generated_snapshot(restored_latest)
-            except ValueError:
-                continue
-            resource.source.metadata["persistence_status"] = "centrally_persisted"
-            self.state.upsert_resource(resource)
-            restored.append({"resource_id": resource_id, "revision": central_revision, "content_hash": restored_latest.content_hash})
-        return {"status": "ok", "restored": restored}
-
-    def _register_owner_endpoint(self, identity: Identity) -> None:
-        self.team.register_owner_endpoint(
+    def _register_owner_endpoint(self, identity: Identity) -> dict[str, Any]:
+        return self.team.register_owner_endpoint(
             identity.local_device_id,
             identity.user_id,
-            self.paths.root,
+            team_id=identity.team_id,
             status="online",
             url=self.owner_endpoint_url,
             token=self.owner_endpoint_token,
+            enrollment_credential=self.owner_endpoint_enrollment_credential,
         )
 
     def revoke_context_resource(self, resource_id: str) -> dict[str, Any]:
         identity = self.state.require_identity()
         local = self.state.find_resource(resource_id)
+        if is_artifact_registry_resource_id(resource_id) or (
+            local is not None and is_artifact_registry_projection(local)
+        ):
+            return {
+                "status": "rejected",
+                "resource_id": resource_id,
+                "reason": ARTIFACT_REGISTRY_REQUIRED_REASON,
+            }
+        if local is not None and is_generated_asset_projection(local):
+            return {
+                "status": "rejected",
+                "resource_id": resource_id,
+                "reason": GENERATED_ASSET_OWNER_CONTROL_REQUIRED_REASON,
+            }
+        if local is not None and is_forbidden_generic_file_projection(local):
+            return {
+                "status": "rejected",
+                "resource_id": resource_id,
+                "reason": ARTIFACT_REGISTRY_REQUIRED_REASON,
+            }
         try:
             PolicyGate(self.state.get_policies()).require(
                 ContextEvent(identity.user_id, "revoke", "local_sidecar", resource_id=resource_id),
@@ -1543,10 +2420,20 @@ class LocalSidecar:
             )
         except PolicyError as exc:
             return {"status": "forbidden", "reason": str(exc), "resources": []}
-        local = self.state.list_resources()
+        local = self.state.list_resources_for_access(identity, workspace)
         local_candidates = self.recommender.recommend(local, identity, workspace, query=query, scope=scope, limit=limit)
         central_result, cache_status = self._central_search_resources(identity, workspace, query=query, scope=scope, limit=max(limit * 2, limit))
         candidates = merge_candidate_payloads(local_candidates, central_result.get("resources", []), limit)
+        central_search = {
+            "status": central_result.get("status", ""),
+            "catalog_version": central_result.get("catalog_version", ""),
+            "permission_version": central_result.get("permission_version", ""),
+        }
+        if central_result.get("status") == "ok":
+            central_search["source_statistics"] = central_result[
+                "source_statistics"
+            ]
+            central_search["truncated"] = central_result["truncated"]
         self.audit.record("recommend", identity.user_id, "recommend", "allow", "returned_candidates", payload={"count": len(candidates), "query": query})
         return {
             "status": "ok",
@@ -1556,13 +2443,7 @@ class LocalSidecar:
             "query_plan": central_result.get("query_plan", {}),
             "does_not_return_raw_text": True,
             "central_search_cache": cache_status,
-            "central_search": {
-                "status": central_result.get("status", ""),
-                "candidate_pool_size": central_result.get("candidate_pool_size", 0),
-                "rerank": central_result.get("rerank", {}),
-                "catalog_version": central_result.get("catalog_version", ""),
-                "permission_version": central_result.get("permission_version", ""),
-            },
+            "central_search": central_search,
             "requires_user_confirmation": False,
             "next_step_hint": "按任务需要选择候选资源并调用 get_context_pack；不需要走人工审核。",
         }
@@ -1589,6 +2470,243 @@ class LocalSidecar:
                 "target_user_id": target_user_id,
                 "visible_projects": result.get("counts", {}).get("visible_projects", 0),
                 "visible_resources": result.get("counts", {}).get("visible_resources", 0),
+            },
+        )
+        return result
+
+    def search_user_handbook(
+        self,
+        owner_user_id: str,
+        *,
+        question_type: str = "",
+        text: str = "",
+        resource_types: list[str] | None = None,
+        work_domains: list[str] | None = None,
+        terms: list[str] | None = None,
+        problem_types: list[str] | None = None,
+        question_types: list[str] | None = None,
+        component_roles: list[str] | None = None,
+        governed_scope_ref: str = "",
+        include_inferred: bool = True,
+        maintenance_states: list[str] | None = None,
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        if not isinstance(include_inferred, bool):
+            raise ValueError("handbook_include_inferred_boolean_required")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("handbook_limit_positive_integer_required")
+        identity = self.state.get_identity()
+        if identity is None:
+            return identity_required_for_central_usage(
+                query=text or " ".join(terms or []),
+            )
+        if not self.state.get_policies().team_broker_enabled:
+            return {
+                "status": "disabled",
+                "reason": "team_broker_disabled",
+                "owner_user_id": owner_user_id,
+                "results": [],
+            }
+        query_payload = {
+            "owner_user_id": owner_user_id,
+            "question_type": question_type,
+            "text": text,
+            "resource_types": handbook_string_list(resource_types, "resource_types"),
+            "work_domains": handbook_string_list(work_domains, "work_domains"),
+            "terms": handbook_string_list(terms, "terms"),
+            "problem_types": handbook_string_list(problem_types, "problem_types"),
+            "question_types": handbook_string_list(question_types, "question_types"),
+            "component_roles": handbook_string_list(component_roles, "component_roles"),
+            "governed_scope_ref": governed_scope_ref,
+            "include_inferred": include_inferred,
+            "maintenance_states": handbook_string_list(
+                maintenance_states,
+                "maintenance_states",
+                default=["clean"],
+            ),
+        }
+        result = self.team.search_user_handbook(query_payload, limit=limit)
+        self.audit.record(
+            "search_user_handbook",
+            identity.user_id,
+            "search_user_handbook",
+            "allow" if result.get("status") in {"ok", "unknown"} else "deny",
+            str(result.get("status", "")),
+            payload={
+                "owner_user_id": owner_user_id,
+                "result_count": int(result.get("count", 0) or 0),
+                "governed_scope_ref": governed_scope_ref,
+            },
+        )
+        return result
+
+    def read_user_handbook_card(
+        self,
+        canonical_resource_id: str,
+        *,
+        exact_revision: int,
+        expected_content_hash: str,
+        operation: str = "full_text",
+        scope_ref: str = "",
+        grant_id: str = "",
+        start_line: int = 1,
+        line_count: int = 80,
+        query: str = "",
+    ) -> dict[str, Any]:
+        if isinstance(exact_revision, bool) or not isinstance(exact_revision, int) or exact_revision < 1:
+            raise ValueError("handbook_exact_revision_positive_integer_required")
+        if re.fullmatch(r"sha256:[0-9a-f]{64}", expected_content_hash or "") is None:
+            raise ValueError("handbook_expected_content_hash_required")
+        if operation not in {"summary", "search", "line_range", "full_text"}:
+            raise ValueError("handbook_read_operation_invalid")
+        if bool(scope_ref) != bool(grant_id):
+            raise ValueError("handbook_scope_and_grant_pair_required")
+        for field, value in (("start_line", start_line), ("line_count", line_count)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"handbook_{field}_positive_integer_required")
+        identity = self.state.get_identity()
+        if identity is None:
+            return identity_required_for_central_usage(query=query)
+        if not self.state.get_policies().team_broker_enabled:
+            return {
+                "status": "disabled",
+                "reason": "team_broker_disabled",
+                "canonical_resource_id": canonical_resource_id,
+            }
+        request = {
+            "canonical_resource_id": canonical_resource_id,
+            "exact_revision": int(exact_revision),
+            "expected_content_hash": expected_content_hash,
+            "operation": operation,
+            "scope_ref": scope_ref,
+            "grant_id": grant_id,
+            "start_line": int(start_line),
+            "line_count": int(line_count),
+            "query": query,
+        }
+        result = dict(self.team.read_user_handbook_card(request))
+        if result.get("status") == "readable_now" and (
+            str(result.get("canonical_resource_id", ""))
+            != canonical_resource_id
+            or int(result.get("exact_revision", 0) or 0) != int(exact_revision)
+            or int(result.get("resolved_revision", 0) or 0)
+            != int(exact_revision)
+            or str(result.get("content_hash", "")) != expected_content_hash
+            or str(result.get("scope_ref", "")) != scope_ref
+            or str(result.get("grant_id", "")) != grant_id
+            or str(result.get("operation", "")) != operation
+        ):
+            result = {
+                "status": "needs_permission",
+                "reason": "handbook_exact_selector_mismatch",
+                "canonical_resource_id": canonical_resource_id,
+                "exact_revision": int(exact_revision),
+                "scope_ref": scope_ref,
+                "grant_id": grant_id,
+            }
+        self.audit.record(
+            "read_user_handbook_card",
+            identity.user_id,
+            operation,
+            "allow" if result.get("status") == "readable_now" else "deny",
+            str(result.get("status", "")),
+            payload={
+                "canonical_resource_id": canonical_resource_id,
+                "exact_revision": int(exact_revision),
+                "scope_ref": scope_ref,
+            },
+        )
+        return result
+
+    def resolve_user_handbook_step_components(
+        self,
+        canonical_resource_id: str,
+        *,
+        exact_revision: int,
+        expected_content_hash: str,
+        step_key: str,
+        operation: str,
+        scope_ref: str = "",
+        grant_id: str = "",
+        query: str = "",
+        start_line: int = 1,
+        line_count: int = 80,
+        max_results: int = 20,
+    ) -> dict[str, Any]:
+        if isinstance(exact_revision, bool) or not isinstance(exact_revision, int) or exact_revision < 1:
+            raise ValueError("handbook_exact_revision_positive_integer_required")
+        if re.fullmatch(r"sha256:[0-9a-f]{64}", expected_content_hash or "") is None:
+            raise ValueError("handbook_expected_content_hash_required")
+        if not step_key.strip():
+            raise ValueError("handbook_component_step_key_required")
+        if operation not in {
+            "availability",
+            "summary",
+            "search",
+            "line_range",
+            "full_text",
+        }:
+            raise ValueError("handbook_component_operation_invalid")
+        if operation == "search" and not query.strip():
+            raise ValueError("handbook_component_query_required")
+        if operation == "line_range" and (
+            isinstance(start_line, bool)
+            or not isinstance(start_line, int)
+            or start_line < 1
+            or isinstance(line_count, bool)
+            or not isinstance(line_count, int)
+            or not 1 <= line_count <= 500
+        ):
+            raise ValueError("handbook_component_line_range_invalid")
+        if (
+            isinstance(max_results, bool)
+            or not isinstance(max_results, int)
+            or not 1 <= max_results <= 50
+        ):
+            raise ValueError("handbook_component_max_results_invalid")
+        identity = self.state.get_identity()
+        if identity is None:
+            return identity_required_for_central_usage(query=step_key)
+        if not self.state.get_policies().team_broker_enabled:
+            return {
+                "status": "disabled",
+                "reason": "team_broker_disabled",
+                "canonical_resource_id": canonical_resource_id,
+                "components": [],
+            }
+        result = self.team.resolve_user_handbook_step_components(
+            {
+                "canonical_resource_id": canonical_resource_id,
+                "exact_revision": int(exact_revision),
+                "expected_content_hash": expected_content_hash,
+                "step_key": step_key,
+                "operation": operation,
+                "scope_ref": scope_ref,
+                "grant_id": grant_id,
+                **(
+                    {"query": query, "max_results": max_results}
+                    if operation == "search"
+                    else {}
+                ),
+                **(
+                    {"start_line": start_line, "line_count": line_count}
+                    if operation == "line_range"
+                    else {}
+                ),
+            }
+        )
+        self.audit.record(
+            "resolve_user_handbook_step_components",
+            identity.user_id,
+            "resolve_user_handbook_step_components",
+            "allow" if result.get("status") == "ok" else "deny",
+            str(result.get("status", "")),
+            payload={
+                "canonical_resource_id": canonical_resource_id,
+                "exact_revision": int(exact_revision),
+                "step_key": step_key,
+                "component_count": int(result.get("component_count", 0) or 0),
+                "operation": operation,
             },
         )
         return result
@@ -1913,10 +3031,12 @@ class LocalSidecar:
             repo_fingerprints=[repo_fingerprint_for_path(Path(workspace.root_path))],
             visibility="public",
             maintainers=[ProjectMaintainer(user_id=identity.user_id, role="maintainer", added_by=identity.user_id)],
+            member_user_ids=[identity.user_id],
             created_by=identity.user_id,
         )
         result = self.team.upsert_project(project, identity)
         if result.get("status") == "ok":
+            result["scope_sync"] = self.governance_sync.sync_scopes(identity)
             self.audit.record(
                 "create_public_project_view",
                 identity.user_id,
@@ -1937,13 +3057,33 @@ class LocalSidecar:
         identity = self.state.get_identity()
         if identity is None:
             return {"status": "identity_required", "project_id": project_id}
-        return self.team.set_project_maintainers(
+        result = self.team.set_project_maintainers(
             project_id,
             maintainer_user_ids,
             identity,
             display_name=display_name,
             create_if_missing=create_if_missing,
         )
+        if result.get("status") == "ok":
+            result["scope_sync"] = self.governance_sync.sync_scopes(identity)
+        return result
+
+    def set_project_members(
+        self,
+        project_id: str,
+        member_user_ids: list[str],
+    ) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required", "project_id": project_id}
+        result = self.team.set_project_members(
+            project_id,
+            member_user_ids,
+            identity,
+        )
+        if result.get("status") == "ok":
+            result["scope_sync"] = self.governance_sync.sync_scopes(identity)
+        return result
 
     def run_central_maintenance(self, limit: int = 20) -> dict[str, Any]:
         return self.team.run_maintenance_jobs(limit=limit, actor_user_id="central_steward")
@@ -1977,13 +3117,6 @@ class LocalSidecar:
         ]
         status = "ok" if all(item["status"] == "ok" for item in checks) else "warning"
         return {"status": status, "checks": checks}
-
-    def reset_local_state(self) -> dict[str, Any]:
-        root = self.paths.root
-        if root.exists():
-            shutil.rmtree(root)
-        self.state = LocalState(root, self.paths.team_root)
-        return {"status": "ok", "ctx_home": str(root)}
 
     def _central_search_resources(self, identity: Identity, workspace, query: str, scope: str = "all", limit: int = 10) -> tuple[dict[str, Any], dict[str, Any]]:
         policies = self.state.get_policies()
@@ -2024,6 +3157,39 @@ class LocalSidecar:
         return None
 
     def _read_resource(self, resource: ResourceManifest, identity: Identity, workspace, load_mode: str) -> ReadResult:
+        if is_generated_asset_projection(resource):
+            result = self._read_generated_resource_slice(
+                resource,
+                operation=load_mode,
+                query="",
+                start_line=1,
+                line_count=80,
+            )
+            result_status = str(result.get("status", "needs_permission"))
+            if result_status not in {
+                "readable_now",
+                "summary_only",
+                "missing",
+                "owner_offline",
+                "needs_permission",
+                "forbidden",
+                "revoked",
+            }:
+                result_status = "owner_offline"
+            return ReadResult(
+                result_status,  # type: ignore[arg-type]
+                resource.resource_id,
+                content=str(result.get("content", "")),
+                content_hash=str(result.get("content_hash", "")),
+                loaded_mode=str(result.get("loaded_mode", load_mode)),
+                reason=str(result.get("reason", "")),
+                source_boundary=str(
+                    result.get(
+                        "source_boundary",
+                        "canonical_generated_revision",
+                    )
+                ),
+            )
         if load_mode == "summary":
             return ReadResult(
                 "readable_now",
@@ -2033,34 +3199,43 @@ class LocalSidecar:
                 loaded_mode="summary",
                 source_boundary="manifest_summary",
             )
-        if resource.source.source_type == "generated_route_asset" and resource.content_strategy.mode == "snapshot_authorized":
-            if resource.owner_user_id == identity.user_id:
-                local_revision = self.state.read_generated_revision(resource.resource_id)
-                if local_revision is not None:
-                    return ReadResult(
-                        "readable_now",
-                        resource.resource_id,
-                        content=local_revision.content,
-                        content_hash=local_revision.content_hash,
-                        loaded_mode="full_text",
-                        source_boundary="local_durable_generated_content",
-                    )
-            return self.team.read_generated_content(
+        if is_forbidden_generic_file_projection(resource):
+            return ReadResult(
+                "needs_permission",
                 resource.resource_id,
-                identity,
-                load_mode=load_mode,
-                workspace=workspace,
+                reason=ARTIFACT_REGISTRY_REQUIRED_REASON,
+                loaded_mode=load_mode,
             )
         if resource.content_strategy.mode == "owner_read_through" and resource.owner_user_id != identity.user_id:
             if not hasattr(self.team, "read_through"):
                 return ReadResult("owner_offline", resource.resource_id, reason="central_broker_unavailable", loaded_mode=load_mode)
-            return self.team.read_through(resource.resource_id, identity, load_mode=load_mode, workspace=workspace, nonce=make_id("nonce"))
-        if resource.content_strategy.mode == "owner_read_through" and resource.owner_user_id == identity.user_id:
-            local_resource = self.state.find_resource(resource.resource_id) or resource
-            return LocalSourceReader(self.state.get_policies()).read_source_resource(local_resource, workspace, load_mode=load_mode)
+            exact_version: dict[str, Any] = {}
+            if is_artifact_registry_projection(resource):
+                try:
+                    exact_version = artifact_exact_read_version(resource)
+                except ValueError as exc:
+                    return ReadResult(
+                        "needs_permission",
+                        resource.resource_id,
+                        reason=str(exc),
+                        loaded_mode=load_mode,
+                    )
+            return self.team.read_through(
+                resource.resource_id,
+                identity,
+                load_mode=load_mode,
+                workspace=workspace,
+                nonce=make_id("nonce"),
+                **exact_version,
+            )
         if resource.content_strategy.mode == "reference_only":
             return ReadResult("summary_only", resource.resource_id, content=resource.content_index.summary, loaded_mode="summary", reason="reference_only")
-        return LocalSourceReader(self.state.get_policies()).read_source_resource(resource, workspace, load_mode=load_mode)
+        return ReadResult(
+            "needs_permission",
+            resource.resource_id,
+            reason="generic_source_reader_removed",
+            loaded_mode=load_mode,
+        )
 
     def _read_resource_slice(
         self,
@@ -2073,6 +3248,14 @@ class LocalSidecar:
         line_count: int,
         max_results: int,
     ) -> dict[str, Any]:
+        if is_generated_asset_projection(resource):
+            return self._read_generated_resource_slice(
+                resource,
+                operation=operation,
+                query=query,
+                start_line=start_line,
+                line_count=line_count,
+            )
         if operation == "summary":
             return {
                 "status": "summary_only" if resource.content_strategy.mode == "reference_only" else "readable_now",
@@ -2083,28 +3266,13 @@ class LocalSidecar:
                 "loaded_mode": "summary",
                 "source_boundary": "manifest_summary",
             }
-        if resource.source.source_type == "generated_route_asset" and resource.content_strategy.mode == "snapshot_authorized":
-            if resource.owner_user_id == identity.user_id:
-                local_revision = self.state.read_generated_revision(resource.resource_id)
-                if local_revision is not None:
-                    return local_generated_content_slice(
-                        local_revision,
-                        operation=operation,
-                        query=query,
-                        start_line=start_line,
-                        line_count=line_count,
-                        max_results=max_results,
-                    )
-            return self.team.read_generated_content_slice(
-                resource.resource_id,
-                identity,
-                operation=operation,
-                query=query,
-                start_line=start_line,
-                line_count=line_count,
-                max_results=max_results,
-                workspace=workspace,
-            )
+        if is_forbidden_generic_file_projection(resource):
+            return {
+                "status": "needs_permission",
+                "resource_id": resource.resource_id,
+                "operation": operation,
+                "reason": ARTIFACT_REGISTRY_REQUIRED_REASON,
+            }
         if resource.content_strategy.mode == "owner_read_through" and resource.owner_user_id != identity.user_id:
             if not hasattr(self.team, "read_through_slice"):
                 return {
@@ -2113,6 +3281,17 @@ class LocalSidecar:
                     "operation": operation,
                     "reason": "central_broker_unavailable",
                 }
+            exact_version: dict[str, Any] = {}
+            if is_artifact_registry_projection(resource):
+                try:
+                    exact_version = artifact_exact_read_version(resource)
+                except ValueError as exc:
+                    return {
+                        "status": "needs_permission",
+                        "resource_id": resource.resource_id,
+                        "operation": operation,
+                        "reason": str(exc),
+                    }
             return self.team.read_through_slice(
                 resource.resource_id,
                 identity,
@@ -2123,17 +3302,7 @@ class LocalSidecar:
                 max_results=max_results,
                 workspace=workspace,
                 nonce=make_id("nonce"),
-            )
-        if resource.content_strategy.mode == "owner_read_through" and resource.owner_user_id == identity.user_id:
-            local_resource = self.state.find_resource(resource.resource_id) or resource
-            return LocalSourceReader(self.state.get_policies()).read_source_resource_slice(
-                local_resource,
-                workspace,
-                operation=operation,
-                query=query,
-                start_line=start_line,
-                line_count=line_count,
-                max_results=max_results,
+                **exact_version,
             )
         if resource.content_strategy.mode == "reference_only":
             return {
@@ -2145,15 +3314,86 @@ class LocalSidecar:
                 "reason": "reference_only",
                 "source_boundary": "manifest_summary",
             }
-        return LocalSourceReader(self.state.get_policies()).read_source_resource_slice(
-            resource,
-            workspace,
-            operation=operation,
-            query=query,
-            start_line=start_line,
-            line_count=line_count,
-            max_results=max_results,
-        )
+        return {
+            "status": "needs_permission",
+            "resource_id": resource.resource_id,
+            "operation": operation,
+            "reason": "generic_source_reader_removed",
+        }
+
+    def _read_generated_resource_slice(
+        self,
+        resource: ResourceManifest,
+        *,
+        operation: str,
+        query: str,
+        start_line: int,
+        line_count: int,
+    ) -> dict[str, Any]:
+        if not hasattr(self.team, "read_generated_asset"):
+            return {
+                "status": "owner_offline",
+                "resource_id": resource.resource_id,
+                "operation": operation,
+                "reason": "central_generated_reader_unavailable",
+            }
+        try:
+            request = generated_exact_read_request(
+                resource,
+                operation=operation,
+                query=query,
+                start_line=start_line,
+                line_count=line_count,
+            )
+        except ValueError as exc:
+            return {
+                "status": "needs_permission",
+                "resource_id": resource.resource_id,
+                "operation": operation,
+                "reason": str(exc),
+            }
+        try:
+            result = dict(self.team.read_generated_asset(request))
+        except Exception as exc:
+            return {
+                "status": "owner_offline",
+                "resource_id": resource.resource_id,
+                "operation": operation,
+                "reason": f"{type(exc).__name__}:{exc}",
+            }
+        if result.get("status") != "readable_now":
+            return {
+                **result,
+                "resource_id": resource.resource_id,
+                "operation": operation,
+            }
+        if (
+            str(result.get("canonical_resource_id", ""))
+            != str(request["canonical_resource_id"])
+            or int(result.get("resolved_revision", 0) or 0)
+            != int(request["exact_revision"])
+            or str(result.get("content_hash", ""))
+            != str(resource.source.last_known_hash)
+            or str(result.get("scope_ref", ""))
+            != str(request.get("scope_ref", ""))
+            or str(result.get("grant_id", ""))
+            != str(request.get("grant_id", ""))
+            or str(result.get("operation", ""))
+            != str(request["operation"])
+        ):
+            return {
+                "status": "needs_permission",
+                "resource_id": resource.resource_id,
+                "operation": operation,
+                "reason": "canonical_generated_exact_selector_mismatch",
+            }
+        return {
+            **result,
+            "resource_id": resource.resource_id,
+            "operation": operation,
+            "loaded_mode": operation,
+            "source_boundary": "canonical_generated_revision",
+        }
 
     def _upsert_resource_read_fingerprint(
         self,
@@ -2163,8 +3403,6 @@ class LocalSidecar:
         operation: str,
     ) -> dict[str, Any]:
         path = self.paths.cache / "hashes" / "source_fingerprints.json"
-        data = self.state.store.read_json(path, {"items": {}})
-        items = dict(data.get("items", {}))
         source_key = stable_id("src", f"read:{identity.user_id}:{resource.resource_id}")
         payload = {
             "source_key": source_key,
@@ -2190,8 +3428,14 @@ class LocalSidecar:
                 payload["size_bytes"] = stat.st_size
             except OSError:
                 pass
-        items[source_key] = payload
-        self.state.store.write_json(path, {"updated_at": now_iso(), "items": items})
+        with self.state.store.lock():
+            data = self.state.store.read_json(path, {"items": {}})
+            items = dict(data.get("items", {}))
+            items[source_key] = payload
+            self.state.store.write_json(
+                path,
+                {"updated_at": now_iso(), "items": items},
+            )
         return {
             "status": "updated",
             "cache_key": source_key,
@@ -2200,6 +3444,8 @@ class LocalSidecar:
         }
 
     def _local_file_reference_for(self, resource: ResourceManifest, identity: Identity, workspace) -> dict[str, Any] | None:
+        if not is_artifact_registry_projection(resource):
+            return None
         if workspace is None:
             return None
         same_workspace = (
@@ -2251,7 +3497,6 @@ PERSONAL_PERMISSION_PRESETS: dict[str, dict[str, bool]] = {
         "upload_enabled": False,
         "share_enabled": False,
         "workspace_index_enabled": True,
-        "personal_asset_discovery_enabled": True,
         "artifact_index_enabled": True,
         "owner_read_through_enabled": False,
         "team_broker_enabled": False,
@@ -2263,7 +3508,6 @@ PERSONAL_PERMISSION_PRESETS: dict[str, dict[str, bool]] = {
         "upload_enabled": False,
         "share_enabled": False,
         "workspace_index_enabled": True,
-        "personal_asset_discovery_enabled": False,
         "artifact_index_enabled": True,
         "owner_read_through_enabled": False,
         "team_broker_enabled": False,
@@ -2287,14 +3531,6 @@ PERSONAL_PERMISSION_PRESETS: dict[str, dict[str, bool]] = {
 }
 
 PROTECTED_BLOCKED_PATTERNS = [".env", "*.local.*", ".ctx/**", ".share-context/**", ".shared-context/**", ".git/**", ".svn/**"]
-
-
-def pending_background_task_count(dispatch_result: dict[str, Any]) -> int:
-    return sum(
-        max(0, int(item.get("runnable_tasks", item.get("pending_tasks", 0)) or 0))
-        for item in dispatch_result.get("route_results", [])
-        if isinstance(item, dict)
-    )
 
 
 def policy_diff(before: LocalPolicies, after: LocalPolicies) -> dict[str, dict[str, Any]]:
@@ -2343,13 +3579,9 @@ def personal_permission_logic(policies: LocalPolicies) -> dict[str, Any]:
             "value": policies.workspace_index_enabled,
             "controls": "是否允许当前启用工作区建立本机索引和 route hints。",
         },
-        "personal_asset_discovery_enabled": {
-            "value": policies.personal_asset_discovery_enabled,
-            "controls": "是否允许扫描用户显式配置的 allowed_personal_asset_roots。",
-        },
         "artifact_index_enabled": {
             "value": policies.artifact_index_enabled,
-            "controls": "是否允许用户把单个方案 / artifact 登记成本机资源。",
+            "controls": "是否允许专用 Artifact Registry 解析、登记和读取外部事实资产。",
         },
         "snapshot_fallback_enabled": {
             "value": policies.snapshot_fallback_enabled,
@@ -2357,7 +3589,7 @@ def personal_permission_logic(policies: LocalPolicies) -> dict[str, Any]:
         },
         "distill_enabled": {
             "value": policies.distill_enabled,
-            "controls": "预留的本机蒸馏能力开关；当前默认关闭。",
+            "controls": "是否允许用户蒸馏 Route 从授权工作对话形成 owner-specific 工作知识卡；原始聊天只留本机。默认关闭，需用户显式开启。",
         },
         "permission_boundary": "这些都是本机个人策略，只限制本机参与和本机授权范围；不授予团队角色、不设置项目负责人、不修改中央服 ACL。",
     }
@@ -2415,6 +3647,19 @@ def identity_payload(identity: Identity | None) -> dict[str, Any]:
     }
 
 
+def handbook_string_list(
+    value: list[str] | None,
+    field: str,
+    *,
+    default: list[str] | None = None,
+) -> list[str]:
+    if value is None:
+        return list(default or [])
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise ValueError(f"handbook_{field}_string_array_required")
+    return list(value)
+
+
 def identity_required_for_central_usage(query: str = "", workspace_path: str = ".") -> dict[str, Any]:
     arguments: dict[str, Any] = {
         "user_id": "$USER_ID_FROM_CHAT",
@@ -2468,7 +3713,6 @@ def agent_setup_flow(
     next_arguments: dict[str, Any] = {
         "workspace_path": workspace_root,
         "opened_by_agent": "mcp",
-        "index_project_context": True,
     }
     if suggested_user_id:
         next_arguments["user_id"] = suggested_user_id
@@ -2495,7 +3739,8 @@ def agent_setup_flow(
 def discover_probe_markers(root: Path, limit: int = 30) -> list[str]:
     try:
         policies = LocalPolicies()
-        return [path.relative_to(root).as_posix() for path in discover_context_files(root, policies, limit=limit)]
+        inventory = discover_context_inventory(root, policies, limit=limit)
+        return [path.relative_to(root).as_posix() for path in inventory.paths]
     except Exception:
         return []
 
@@ -2519,7 +3764,6 @@ def merge_candidate_payloads(local: list[dict[str, Any]], central: list[dict[str
 def sanitize_manifest(resource: ResourceManifest) -> dict[str, Any]:
     return {
         "resource_id": resource.resource_id,
-        "id": resource.resource_id,
         "title": resource.title,
         "resource_type": resource.resource_type,
         "owner_user_id": resource.owner_user_id,
@@ -2648,10 +3892,6 @@ def personal_permission_intent(query: str) -> dict[str, Any] | None:
         return {"preset": "team_sharing_on"}
     if any(marker in normalized for marker in ["关闭团队共享", "关闭团队分享", "不要团队共享", "不要团队分享", "不分享给团队", "禁止团队分享", "禁止发布", "关闭上传", "team sharing off"]):
         return {"preset": "team_sharing_off"}
-    if "个人资产" in normalized and any(marker in normalized for marker in ["关闭", "禁用", "不要"]):
-        return {"personal_asset_discovery_enabled": False}
-    if "个人资产" in normalized and any(marker in normalized for marker in ["打开", "开启", "允许"]):
-        return {"personal_asset_discovery_enabled": True}
     if any(marker in normalized for marker in ["权限", "permission", "隐私", "privacy"]) and any(marker in normalized for marker in ["查看", "看一下", "当前", "现在"]):
         return {"preset": "unchanged"}
     return None
@@ -2753,104 +3993,107 @@ def wants_context_refresh(query: str) -> bool:
     return any(phrase in normalized for phrase in phrases)
 
 
-def local_generated_content_slice(
-    revision: GeneratedContentRevision,
+def background_silence_threshold_seconds() -> int:
+    import os
+
+    raw = os.environ.get("SHARED_CONTEXT_LONG_SILENCE_SECONDS", "1800")
+    try:
+        return max(60, min(86400, int(raw)))
+    except ValueError:
+        return 1800
+
+
+def background_silence_repeat_interval_seconds(threshold_seconds: int | None = None) -> int:
+    import os
+
+    threshold = threshold_seconds or background_silence_threshold_seconds()
+    raw = os.environ.get("SHARED_CONTEXT_LONG_SILENCE_REPEAT_SECONDS", "21600")
+    try:
+        configured = int(raw)
+    except ValueError:
+        configured = 21600
+    return max(threshold, min(86400, configured))
+
+
+def normalize_context_trigger(value: str) -> str:
+    return (value or "explicit_refresh").strip()
+
+
+def artifact_exact_read_version(
+    resource: ResourceManifest,
+) -> dict[str, Any]:
+    """Extract the immutable version tuple required for one exact cview read."""
+
+    metadata = dict(resource.source.metadata)
+    canonical_resource_id = str(
+        metadata.get("canonical_resource_id", "")
+    )
+    canonical_view_id = str(metadata.get("canonical_view_id", ""))
+    canonical_record_revision = int(
+        metadata.get("canonical_record_revision", 0) or 0
+    )
+    canonical_view_revision = int(
+        metadata.get("canonical_view_revision", 0) or 0
+    )
+    full_content_digest = str(metadata.get("full_content_digest", ""))
+    if (
+        not resource.resource_id.startswith("cview_")
+        or canonical_view_id != resource.resource_id
+        or not canonical_resource_id.startswith("cart_")
+        or canonical_record_revision < 1
+        or canonical_view_revision < 1
+        or not full_content_digest.startswith("sha256:")
+    ):
+        raise ValueError("artifact_exact_read_version_required")
+    return {
+        "expected_canonical_record_revision": canonical_record_revision,
+        "expected_full_content_digest": full_content_digest,
+        "expected_canonical_view_revision": canonical_view_revision,
+    }
+
+
+def generated_exact_read_request(
+    resource: ResourceManifest,
+    *,
     operation: str,
     query: str,
     start_line: int,
     line_count: int,
-    max_results: int,
 ) -> dict[str, Any]:
-    operation = (operation or "summary").strip().lower()
-    base: dict[str, Any] = {
-        "status": "readable_now",
-        "resource_id": revision.resource_id,
-        "operation": operation,
-        "content_hash": revision.content_hash,
-        "revision": revision.revision,
-        "source_boundary": "local_durable_generated_content",
-        "does_not_expose_path": True,
-    }
-    if operation == "full_text":
-        return {**base, "loaded_mode": "full_text", "content": revision.content}
-    lines = revision.content.splitlines()
-    if operation == "line_range":
-        start = max(1, int(start_line or 1))
-        count = min(500, max(1, int(line_count or 80)))
-        end = min(len(lines), start + count - 1)
-        selected = [{"line_number": number, "text": lines[number - 1]} for number in range(start, end + 1)]
-        return {
-            **base,
-            "loaded_mode": "line_range",
-            "start_line": start,
-            "end_line": end,
-            "line_count": len(selected),
-            "lines": selected,
-            "content": "\n".join(f"{item['line_number']}: {item['text']}" for item in selected),
-        }
-    if operation != "search":
-        return {**base, "status": "forbidden", "reason": "unsupported_operation"}
-    needle = query.strip()
-    if not needle:
-        return {**base, "status": "forbidden", "reason": "query_required"}
-    lowered = needle.casefold()
-    limit = min(50, max(1, int(max_results or 20)))
-    matches: list[dict[str, Any]] = []
-    for index, line in enumerate(lines, start=1):
-        if lowered in line.casefold():
-            matches.append(
-                {
-                    "line_number": index,
-                    "text": line,
-                    "before": lines[index - 2] if index > 1 else "",
-                    "after": lines[index] if index < len(lines) else "",
-                }
-            )
-            if len(matches) >= limit:
-                break
+    """Build the sole exact-revision read request for a Generated result."""
+
+    if operation not in {"summary", "search", "line_range", "full_text"}:
+        raise ValueError("canonical_generated_read_operation_invalid")
+    metadata = dict(resource.source.metadata)
+    canonical_id = str(metadata.get("canonical_resource_id", ""))
+    exact_revision = int(
+        metadata.get("exact_canonical_revision", 0) or 0
+    )
+    exact_hash = str(
+        metadata.get("exact_canonical_content_hash", "")
+    )
+    scope_ref = str(metadata.get("governed_scope_ref", ""))
+    grant_id = str(metadata.get("grant_id", ""))
+    if (
+        metadata.get("identity_kind") != "canonical_generated_asset"
+        or metadata.get("manifest_kind") != "generated_route_asset"
+        or canonical_id != resource.resource_id
+        or exact_revision < 1
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", exact_hash)
+        or resource.source.last_known_hash != exact_hash
+        or bool(scope_ref) != bool(grant_id)
+    ):
+        raise ValueError("canonical_generated_exact_read_version_required")
     return {
-        **base,
-        "loaded_mode": "search",
-        "query": needle,
-        "matches": matches,
-        "match_count": len(matches),
-        "content": "\n".join(f"{item['line_number']}: {item['text']}" for item in matches),
+        "canonical_resource_id": canonical_id,
+        "exact_revision": exact_revision,
+        "operation": operation,
+        "scope_ref": scope_ref,
+        "grant_id": grant_id,
+        "query": str(query),
+        "start_line": max(1, int(start_line)),
+        "line_count": max(1, min(500, int(line_count))),
     }
-
-
-def background_silence_threshold_seconds() -> int:
-    import os
-
-    raw = os.environ.get("SHARED_CONTEXT_LONG_SILENCE_SECONDS", "600")
-    try:
-        return max(60, min(86400, int(raw)))
-    except ValueError:
-        return 600
-
-
-def iso_epoch(value: str) -> int:
-    if not value:
-        return 0
-    try:
-        return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
-    except ValueError:
-        return 0
-
-
-def normalize_context_trigger(value: str) -> str:
-    normalized = (value or "explicit_refresh").strip().lower().replace("-", "_")
-    aliases = {
-        "refresh": "explicit_refresh",
-        "explicit": "explicit_refresh",
-        "manual": "explicit_refresh",
-        "manual_refresh": "explicit_refresh",
-        "startup": "service_reconcile",
-        "service_start": "service_reconcile",
-        "service_started": "service_reconcile",
-        "resume": "service_reconcile",
-        "reconcile": "service_reconcile",
-    }
-    return aliases.get(normalized, normalized)
 
 
 def parse_optional_nonnegative_int(value: Any) -> int | None:
@@ -2931,7 +4174,6 @@ def local_file_reference(
     hash_status, local_hash = local_hash_status(local_path, resource.source.last_known_hash)
     payload = {
         "resource_id": resource.resource_id,
-        "id": resource.resource_id,
         "title": resource.title,
         "resource_type": resource.resource_type,
         "local_relative_path": local_relative_path,

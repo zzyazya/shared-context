@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 from shared_context.cli import main as cli_main
@@ -321,7 +322,7 @@ def test_uninstall_all_agent_mcp_removes_only_shared_context_entries(tmp_path: P
     assert codex_hooks_after["hooks"]["UserPromptSubmit"] == [{"hooks": [{"type": "command", "command": "python keep-me.py"}]}]
 
 
-def test_uninstall_codex_removes_legacy_quoted_shared_context_block(tmp_path: Path) -> None:
+def test_uninstall_codex_removes_quoted_shared_context_block(tmp_path: Path) -> None:
     path = tmp_path / ".codex" / "config.toml"
     path.parent.mkdir(parents=True)
     path.write_text(
@@ -368,7 +369,7 @@ def test_uninstall_cursor_mcp_accepts_utf8_bom_json(tmp_path: Path, monkeypatch)
     assert cursor_after["mcpServers"]["other"]["command"] == "other-server"
 
 
-def test_dev_reset_all_removes_local_central_and_mcp_state(tmp_path: Path, monkeypatch) -> None:
+def test_dev_reset_all_removes_only_local_derived_state_plus_explicit_central_and_mcp(tmp_path: Path, monkeypatch) -> None:
     os_home = tmp_path / "os-home"
     ctx_home = tmp_path / "ctx-home"
     team_home = tmp_path / "team-home"
@@ -378,8 +379,44 @@ def test_dev_reset_all_removes_local_central_and_mcp_state(tmp_path: Path, monke
     install_all_agent_mcp(workspace)
     ctx_home.mkdir()
     team_home.mkdir()
+    preserved = {
+        "identity.json": {"user_id": "owner", "local_device_id": "endpoint"},
+        "device.json": {
+            "local_device_id": "endpoint",
+            "owner_user_id": "owner",
+            "endpoint_id": "endpoint",
+        },
+        "workspaces.json": {
+            "workspaces": [
+                {
+                    "workspace_id": "project",
+                    "root_path": str(workspace),
+                    "display_name": "project",
+                }
+            ]
+        },
+        "policies.local.json": {"distill_enabled": True},
+        "config.json": {"central": {"enabled": True}},
+        "auth.json": {"token": "keep-me"},
+        "owner-note.txt": "not-plugin-derived",
+    }
+    for name, value in preserved.items():
+        path = ctx_home / name
+        if isinstance(value, str):
+            path.write_text(value, encoding="utf-8")
+        else:
+            path.write_text(json.dumps(value), encoding="utf-8")
     (ctx_home / "cache").mkdir()
     (ctx_home / "cache" / "marker.txt").write_text("cached", encoding="utf-8")
+    (ctx_home / "runtime").mkdir()
+    (ctx_home / "runtime" / "marker.txt").write_text("runtime", encoding="utf-8")
+    (ctx_home / "queue").mkdir()
+    (ctx_home / "queue" / "marker.txt").write_text("queued", encoding="utf-8")
+    (ctx_home / "resources").mkdir()
+    (ctx_home / "resources" / "marker.txt").write_text("generated", encoding="utf-8")
+    (ctx_home / "registry").mkdir()
+    (ctx_home / "registry" / "marker.txt").write_text("artifact", encoding="utf-8")
+    (ctx_home / "resources.local.json").write_text('{"resources":[{"resource_id":"derived"}]}', encoding="utf-8")
     (team_home / "resources").mkdir()
     (team_home / "resources" / "marker.txt").write_text("central", encoding="utf-8")
 
@@ -404,7 +441,14 @@ def test_dev_reset_all_removes_local_central_and_mcp_state(tmp_path: Path, monke
     claude_after = json.loads((workspace / ".mcp.json").read_text(encoding="utf-8"))
     codex_after = (os_home / ".codex" / "config.toml").read_text(encoding="utf-8")
     assert code == 0
-    assert not ctx_home.exists()
+    assert ctx_home.exists()
+    for name, value in preserved.items():
+        path = ctx_home / name
+        assert path.exists()
+        if isinstance(value, str):
+            assert path.read_text(encoding="utf-8") == value
+    for name in ["cache", "runtime", "queue", "resources", "registry", "resources.local.json"]:
+        assert not (ctx_home / name).exists()
     assert not team_home.exists()
     assert "shared-context" not in cursor_after["mcpServers"]
     assert "shared-context" not in claude_after["mcpServers"]
@@ -439,14 +483,22 @@ def test_dev_reset_all_requires_explicit_central_reset_permission(tmp_path: Path
     assert (team_home / "marker.txt").exists()
 
 
-def test_dev_reset_local_preserves_central_state(tmp_path: Path, monkeypatch) -> None:
+def test_dev_reset_local_preserves_identity_policies_workspaces_unknown_files_and_central(tmp_path: Path, monkeypatch) -> None:
     os_home = tmp_path / "os-home"
     ctx_home = tmp_path / "ctx-home"
     team_home = tmp_path / "team-home"
     monkeypatch.setattr(Path, "home", lambda: os_home)
     ctx_home.mkdir()
     team_home.mkdir()
-    (ctx_home / "marker.txt").write_text("local", encoding="utf-8")
+    (ctx_home / "marker.txt").write_text("local-user-owned", encoding="utf-8")
+    (ctx_home / "identity.json").write_text(
+        '{"user_id":"owner","local_device_id":"endpoint"}',
+        encoding="utf-8",
+    )
+    (ctx_home / "policies.local.json").write_text('{"distill_enabled":true}', encoding="utf-8")
+    (ctx_home / "workspaces.json").write_text('{"workspaces":[]}', encoding="utf-8")
+    (ctx_home / "runtime").mkdir()
+    (ctx_home / "runtime" / "derived.txt").write_text("derived", encoding="utf-8")
     (team_home / "marker.txt").write_text("central", encoding="utf-8")
 
     code = cli_main(
@@ -462,7 +514,12 @@ def test_dev_reset_local_preserves_central_state(tmp_path: Path, monkeypatch) ->
     )
 
     assert code == 0
-    assert not ctx_home.exists()
+    assert ctx_home.exists()
+    assert (ctx_home / "marker.txt").read_text(encoding="utf-8") == "local-user-owned"
+    assert (ctx_home / "identity.json").exists()
+    assert (ctx_home / "policies.local.json").exists()
+    assert (ctx_home / "workspaces.json").exists()
+    assert not (ctx_home / "runtime").exists()
     assert (team_home / "marker.txt").exists()
 
 
@@ -475,6 +532,33 @@ def test_dev_reset_refuses_user_home_before_creating_state(tmp_path: Path, monke
     assert code == 1
     assert not (os_home / "workspaces.json").exists()
     assert not (os_home / "runtime").exists()
+
+
+def test_dev_reset_runs_before_sidecar_schema_initialization(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    os_home = tmp_path / "os-home"
+    ctx_home = tmp_path / "ctx-home"
+    runtime = ctx_home / "runtime"
+    runtime.mkdir(parents=True)
+    db = sqlite3.connect(runtime / "event_admission.db")
+    try:
+        db.execute(
+            "CREATE TABLE admission_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        db.execute(
+            "INSERT INTO admission_meta(key, value) VALUES('schema_version', 'event_admission.v0')"
+        )
+        db.commit()
+    finally:
+        db.close()
+    monkeypatch.setattr(Path, "home", lambda: os_home)
+
+    code = cli_main(["--home", str(ctx_home), "dev", "reset", "--yes"])
+
+    assert code == 0
+    assert not runtime.exists()
 
 
 def test_install_shared_context_config_copies_team_defaults(tmp_path: Path) -> None:

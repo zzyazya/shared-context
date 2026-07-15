@@ -4,9 +4,9 @@
 
 > 所属框架：`确定性上下文加载MVP技术方案.md` 第 13 章
 >
-> 当前状态：已落地；本文按 2026-07-10 当前代码实现校准，`workspace_enabled` 只是直接事件之一
+> 当前状态：Route 1 已使用公共 Local / Central Artifact Registry 最终契约：完整 inventory、持久 source cursor、稳定全文件 digest、`lart + aview` / `cart + cview`、exact-version grant、durable Artifact Command、terminal receipt 与 change feed 均已落地
 >
-> 当前实现位置：`shared-context/src/shared_context/plugin/events.py`、`plugin/hook_adapter.py`、`plugin/extraction/`、`plugin/sidecar.py`
+> 当前实现位置：`shared-context/src/shared_context/plugin/extraction/`、`plugin/artifact_registry/`、`central/artifact_registry.py`；事件事实层仍位于 `plugin/events.py` 与 `plugin/hook_adapter.py`
 
 ## 1. 路由目标
 
@@ -21,7 +21,7 @@ Route 1 不按 `workspace_enabled` 这类触发事件定义，而按产品目的
 ```text
 当前项目有哪些项目规则、项目 skill、项目 workflow、Agent 资产或项目定制工具。
 这些资产如何服务当前项目、当前用户或跨项目能力沉淀。
-哪些资产可以自动提交 manifest-only 到中央服。
+哪些资产可以在全部策略通过后生成 metadata-only、显式指向 `aview` 的 `ArtifactRegistryCommand`。
 哪些候选不确定，需要进入 pending / review，而不是被路径规则硬判。
 ```
 
@@ -97,7 +97,7 @@ Route 1 输出必须给每个候选标注 `project_context_role`，避免把所�
 | tooling | `project_tooling` |
 | 无法确定 | `uncertain_project_context` |
 
-当前 route hint 映射是：`project_rule / project_tooling / project_identity_hint -> project_view`；`project_skill / project_workflow / project_agent_asset / project_specific_adaptation -> capability_view`；其它角色进入 `user_view`。所有已确认资产都会额外写一条 `user_view` hint，用于保留 owner 贡献视角。
+当前 route hint 映射是：`project_rule / project_tooling / project_identity_hint -> project_view`；`project_skill / project_workflow / project_agent_asset / project_specific_adaptation -> capability_view`；其它角色进入 `user_view`。所有已确认资产都会额外写一条 `user_view` hint，用于保留 owner 贡献视角。这里的 `project_view / user_view / capability_view` 是 Central Steward 的目录投影建议，不是 Artifact Registry 的权限视图；Artifact 的 Route / Scope 语义与 ACL 由 `aview / cview` 承载。
 
 ## 5. 当前事件订阅与适配
 
@@ -128,16 +128,16 @@ Route 1 只按 `ContextEvent.action + payload` 判断是否接受和如何处理
 
 机会事件只说明“现在可以做一次低频补偿”，不等于项目上下文资产已经变化。当前代码把它们统一适配为内部 route action `refresh_project_context_assets`：
 
-| source event | 事件事实 | 当前门槛 | Route 1 当前行为 |
+| source event | 事件事实 | 调度契约 | Route 1 当前行为 |
 |---|---|---|---|
-| `explicit_refresh` | 用户或 Agent 明确请求刷新上下文。 | 默认不节流 | 重新收集 Route 1 候选并执行完整管线。 |
-| `service_reconcile` | 本机服务启动、恢复或收到补偿请求。 | 3600 秒 / workspace | 对已启用 workspace 做低频补偿。 |
-| `agent_window_long_silence_observed` | 某个 Agent 窗口已持续长时静默。 | 首次 600 秒；持续静默最多 3600 秒重复一次 / window | 作为低干扰补偿机会；Route 1 只监听通用事实，不参与窗口静默判断。 |
-| `agent_user_input_observed` | 当前 workspace 出现一次新的用户交互。 | 1800 秒 / workspace / event | 作为补偿机会；事件不保存用户输入原文。 |
-| `agent_document_candidate_changed` | 外部组件观察到一个 `.md` / `.mdc` 文档候选发生变化。 | 300 秒 / workspace / event | 当前仍重新收集整个 Route 1 候选集，并未只刷新该文件。 |
-| `workspace_opened` | 一个已启用 workspace 被打开。 | 1800 秒 / workspace / event | 作为低频补偿，不替代 workspace setup。 |
+| `explicit_refresh` | 用户或 Agent 明确请求刷新上下文。 | 事件生产、payload 与节流只引用 07。 | 重新收集 Route 1 候选并执行完整管线。 |
+| `service_reconcile` | 本机服务启动、恢复或收到补偿请求。 | 事件生产、payload 与节流只引用 07。 | 对已启用 workspace 做低频补偿。 |
+| `agent_window_long_silence_observed` | 某个 Agent 窗口已持续长时静默。 | 事件生产、payload 与节流只引用 07。 | 作为低干扰补偿机会；Route 1 只监听通用事实，不参与窗口静默判断。 |
+| `workspace_opened` | 一个已启用 workspace 被打开。 | 事件生产、payload 与节流只引用 07。 | 作为低频补偿，不替代 workspace setup。 |
 
 `refresh_project_context_assets` 是 Route 1 内部 action，不是当前 `ContextEventDispatcher` 直接接受的外部 source event。派发源应先形成事实事件，Route 1 再决定是否映射到该 action。
+
+Route 1 对所有会执行 workspace 扫描的 action 使用 `(route_scope, workspace_id, refresh_action)` durable SQLite lease。运行中的新机会只推进 dirty generation；当前 pass 完成后至少再补一轮。后台机会在一次维护周期内合并，避免多个静默窗口和紧随其后的 `service_reconcile` 重复扫描；`workspace_enabled`、`index_workspace` 和显式 forced refresh 不会被近期后台结果吞掉。
 
 当前通用事件目录还包含 `agent_session_started`、`agent_file_edit_observed`、`agent_turn_completed`、tool / shell / MCP / file-read 等事件。它们是否已经能被某个适配器派发，与 Route 1 是否应该订阅是两个独立问题；不能根据派发能力反推 Route 订阅。
 
@@ -147,34 +147,18 @@ Route 1 监听 `workspace_enabled` 的主要原因，就是 workspace 在启用�
 
 Route 1 的历史来源仍然是 workspace 内的项目上下文资产文件，不因为接管而读取聊天历史。聊天历史属于用户蒸馏、设计演进或进度等其它治理对象。
 
-当前实现已经做到：
+当前扫描把“能否可靠判断文件消失”与“本轮治理多少文件”严格分开：
 
 ```text
-workspace_enabled 时遍历固定候选路径，发现启用前已有文件。
-按 source hash / mtime / size 写 source fingerprint，重复刷新可幂等收敛。
-后续 document changed、workspace opened 和 service reconcile 可以重新发现变化。
+每次机会先完整枚举固定候选路径和根 README，得到排序后的 inventory 与 digest。
+单次只从持久 source cursor 之后选择最多 300 项进入读取、分类和 Effect。
+本轮成功后以 generation + previous cursor 做 CAS，再提交 next cursor。
+后续 workspace opened、窗口长时静默、service reconcile 或显式刷新继续下一批；游标循环后开始新一轮，最终覆盖全部候选。
 ```
 
-当前实现还没有完整做到：
+只有完整 inventory 才具有删除判定权。workspace root 不存在、root/stat/walk/README 枚举异常等会把本轮标为 `inventory_incomplete`；此时不判 missing、不提交 `unregister_binding`，也不推进 source cursor。对 Registry 中某个既有 binding 单独复核时，如果该文件只是暂时无法 stat，则记录 `uncertain`，不能把“不可确认”当成“已经删除”。
 
-```text
-扫描开始前固定 source inventory revision 和 adoption boundary。
-区分 baseline backfill、扫描期间 catch-up 和稳态 incremental。
-用专门的可恢复任务记录部分扫描、失败来源和 coverage。
-```
-
-目标处理顺序是：
-
-```text
-workspace_enabled
-  -> 记录 adoption_id / boundary 和候选来源快照
-  -> 后台扫描启用前已经存在的候选资产
-  -> 文件事件继续更新 live_high_watermark
-  -> baseline 完成后追平边界之后的 hash 变化
-  -> 进入按文件增量刷新，并由 service_reconcile 低频对账
-```
-
-在正式 catch-up 队列落地前，当前依靠全量候选重扫和后续 reconcile 最终收敛；文档和测试不能把这一降级描述成已经具备严格快照语义。
+`workspace_enabled` 的第一轮会发现启用前已有资产；扫描期间或两轮之间发生的变化由后续完整 inventory 与 full digest 对账收敛。一次稳定读取同时计算全文件 SHA-256 与有界 LLM excerpt；Registry 保存 `bytes_hashed=file_size` 的版本证明，source fingerprint 只是可重建投影。
 
 事件示例：
 
@@ -202,7 +186,7 @@ Route 1 可以从常见路径收集候选，但路径只是候选来源，不是
 | `project_tooling_candidate` | 数据模型已支持；当前 collector 不会扫描任意 debug / deploy 文档来生成它 | 现阶段通常由已有 rule / skill / workflow 候选经本机预处理判为 `project_tooling` role。 |
 | `project_identity_material` | 根 README、repo fingerprint、workspace metadata | 项目身份 hint，不默认变成资源。 |
 
-当前 `WorkspaceSourceCollector` 会在 workspace 内遍历目录，但只接收固定资产模式，最多 300 个候选：
+当前 `WorkspaceSourceCollector` 会完整遍历 workspace 的固定资产模式；完整 inventory 可以超过 300 项，每个治理批次最多处理 300 项：
 
 ```text
 AGENTS.md / CLAUDE.md
@@ -213,7 +197,15 @@ AGENTS.md / CLAUDE.md
 .github/copilot-instructions.md
 ```
 
-根 README 会被额外收集为 `project_identity_material`；普通 `docs/` 不会因为是 Markdown 就进入 Route 1。当前所有已接受事件共用同一个 collector，`agent_document_candidate_changed.relative_path` 暂未用于单文件增量收集。
+根 README 会被额外收集为 `project_identity_material`；普通 `docs/` 不会因为是 Markdown 就进入 Route 1。候选按稳定顺序分页，source cursor 只在完整 inventory 和本批处理成功后 CAS 提交；后续机会从下一项继续，走完整个 inventory 后再循环。当前所有已订阅事件共用同一个 collector；Route 1 不订阅 `agent_document_candidate_changed`，也没有由该事件驱动的单文件增量分支。
+
+inventory 完整性规则固定为：
+
+```text
+root / walk / 目录读取 / 根 README stat 中任何影响枚举可靠性的异常 -> inventory_incomplete
+inventory_incomplete -> 不做 missing / unregister，不提交 source cursor
+完整 inventory 中复核某个既有 binding 时单文件 stat 失败 -> uncertain，不注销该 binding
+```
 
 材料读取边界：
 
@@ -226,9 +218,102 @@ AGENTS.md / CLAUDE.md
 不保存源文件正文到中央服。
 ```
 
+### 6.1 公共 Local Artifact Registry
+
+Route 1 的 collector / MaterialBuilder 决定“哪些固定项目资产值得读取和分类”，但不生成 Artifact identity。材料通过 PolicyGate 后形成 typed observation，调用公共 Registry：
+
+```text
+resolve_or_register(observation, full_source_version, route_claim)
+  -> 在同一事务中解析或创建 lart base、source binding、完整版本与 Route claim
+  -> ArtifactHandle(local_artifact_id, record_revision, binding_id, full_content_digest)
+upsert_route_view(handle, ArtifactRouteView(route_scope, scope_ref, projection))
+  -> 创建或更新独立 aview
+rebuild_artifact_projection(local_artifact_id)
+  -> 只重建无语义的 base 投影
+```
+
+`lart_*` 是 owner-private、无 Route 语义的本机 Artifact base：保存唯一随机 local artifact ID、source bindings、完整版本 digest 和生命周期。Local Artifact Registry 唯一 schema 为 `local_artifact_registry.v11`；每个 `ArtifactVersion` 必须包含由稳定文件身份生成的 `file_identity_key`。`aview_*` 以 `(local_artifact_id, route_scope, scope_ref)` 隔离 Route 的类型、摘要、索引字段、语义与 ACL；Route claim 只证明某 Route 正在治理该 base，不能代替 view 授权。`source_reader` 只做安全读取和完整 hash；WorkspaceSourceCollector、Artifact Inbox、Detector 和 LLM 都不能按 path / type 创建 ID。
+
+base 身份不包含 `space / repo path / resource_type / Route / visibility / hash`。因此同一文件先被 Route 1 识别为 `project_workflow`、后来被 User Distillation 作为 `method_component_ref` 时，复用同一个 `lart` base 和 source binding，但分别创建 Route 1 与 User 的 `aview`；任何一个 view 都不能继承或扩大 sibling view 的 ACL。
+
+版本读取必须得到 full digest、`bytes_hashed / file_size / mtime / stable_read_proof / file_identity_key`。现有最多 32768 bytes 仍可用于 LLM material 和摘要，但不能作为中央 mirror / noop / conflict 的完整版本证明；文件在 hash 期间变化时重试，不能提交混合版本。同一 binding 即使 full digest 未变，只要稳定文件身份或稳定读取元数据变化，也必须推进 `local_record_revision`，不能把文件替换误判为 no-op。
+
+rename / copy 规则：
+
+```text
+唯一稳定 file-id 命中，且旧 locator 已真实消失 -> 原 lart / binding，record revision + 1，Route 1 只发 move_binding。
+case-only rename 且新旧 spelling 经目录项与 same-file 复核 -> 原 lart / binding，record revision + 1。
+旧 locator 仍真实存在 -> copy / hardlink，创建新 lart，即使 file-id 与 full hash 相同。
+同一 locator、同 digest，但 file_identity_key 或稳定读取元数据变化 -> 原 lart 的新 record revision。
+同一确认项目、不同 checkout、同 logical path、same full hash -> 中央 mirror 候选。
+跨 repo move -> 默认新 Artifact + derived_from；无 portable scope 时换机只 missing + explicit rebind。
+大小写敏感 repo 的两个真实路径不得因 lower-case 碰撞。
+```
+
+rename 不重新派生 canonical identity。首个 `publish_manifest` 尚无 completed receipt 时，后续 move / republish 必须复用该 `lart` 最早一条 durable publish command 的 `canonical_key`；存在 completed receipt 后则只使用已接受的 key。Route 1 的闭环固定为 `publish_manifest -> move_binding -> publish_manifest`：move 只更新 source binding，随后 republish 才用新 locator display 刷新 exact cview / grant / search。禁止按新路径制造第二个 `cart`。
+
+Artifact Inbox 不是 Registry。它作为 Design `.md/.mdc` 观察队列；Route 1 collector 只扫描本节固定候选。Registry 不扫描文件、不决定候选后缀，只接收已经授权的 observation。运行时只有 `lart + aview` 这一套本机模型，不存在按 path/type 建 ID、单 Manifest 承载多个 Route 语义或 ACL 的旁路。
+
+旧 `ctx artifact`、`discover-personal`、`LocalSourceReader.manifest_for_file` 与 `index_artifact` 已删除，不保留 alias / shim。`allowed_personal_asset_roots` 只授权 Registry Resolver 回读一个已经被真实引用的外部文件，不构成扫描入口；generic `submit_context_resource` 也拒绝任何 Artifact identity / projection。
+
+旧 `source_type=local_file / owner_local_file` 不会被转换或正向适配成 Artifact；generic ingress 明确拒绝这两种投影，Sidecar 也没有 generic file 正文读取分支。真实文件读取只能从 Registry locator vault、exact Artifact view 与有效 grant 出发。
+
+### 6.2 Artifact Registry Command、Receipt 与恢复
+
+外部 Artifact 不能借用 Generated Proposal，也不能在一次 HTTP 返回后直接把本机记录标为 canonical bound。唯一中央写入入口是公共 `ArtifactRegistryCommand`：
+
+```text
+command_id / command_payload_hash
+operation: publish_manifest | observe_version | move_binding | unregister_binding | revoke_canonical
+local_artifact_id / local_binding_id / local_record_revision
+artifact_view_id / route_scope / view_scope_ref
+full_content_digest / file_size / stable_read_proof
+base_canonical_resource_id? / base_canonical_record_revision? / base_full_content_digest?
+base_canonical_view_id? / base_canonical_view_revision?
+view manifest / portable scope / requested grant intent
+authenticated principal / endpoint（transport 注入，不接受 body 自报）
+```
+
+Command 固定引用一个 `lart` base、一个由 `(route_scope, view_scope_ref)` 重算校验的 `aview` selector 和 exact source version。入队事务校验 local record revision / full digest / principal，并把不可变 payload hash 与 durable outbox 原子提交。中央接收后只暴露非终态 status：
+
+中央 ingress 先按 `operation` 选择 closed command schema，再按 `route_scope` 选择 closed Manifest schema；嵌套 `content_index`、`route_claims` 与 initiating endpoint installation proof 也分别使用固定字段、类型和有界数组。未知字段、正文、raw chat、reasoning、locator、绝对路径或伪造 installation proof 在持久化前拒绝；校验失败不落 `artifact_commands` row、status 或 outbox receipt。
+
+```text
+queued | leased | retryable | review_required
+```
+
+这些状态只说明中央已接管任务，不能建立 canonical binding、推进本机 base/view 或授权 read-through。中央以一个 `cart_*` canonical base 保存无语义身份和 source bindings，并为每个 `(route_scope, governed_scope_ref)` 建立独立 `cview_*`。base、view、grant、search generation、change feed 和 receipt 原子提交后，才生成不可变 terminal receipt：
+
+```text
+command_id / command_payload_hash
+terminal_status: completed | rejected | conflict | cancelled
+action: create | touch | update | mirror | move | unregister_binding | revoke_canonical | no_commit
+change_cursor / completed_at
+completed base fields:
+  canonical_resource_id / accepted_canonical_record_revision / accepted_full_content_digest
+  source_binding_id / binding_revision / local_artifact_id / local_binding_id
+  accepted_local_record_revision / binding_action
+completed publish / observe fields:
+  canonical_view_id / accepted_canonical_view_revision
+  artifact_view_id / accepted_artifact_view_revision / route_scope / view_scope_ref
+  read_grant_id / read_grant_revision / read_grant_scope_ref
+non-completed fields:
+  action=no_commit / reason / principal_subject / decided_by?
+```
+
+Receipt 是按 operation 闭合的中央不可变 JSON：`terminal_status` 是唯一终态字段，不接受 `status` alias；completed receipt 必须显式携带该 operation 的 `binding_action`，本机不能补默认值。中央 JSON 不写本机应用结论；Local Artifact Registry 在独立列保存 `local_projection_status / local_projection_reason`，读取时才把它们装饰到本地投影视图。
+
+同 `command_id + payload hash` 必须返回同一 status / receipt；同 ID 不同 hash 直接冲突。只有 selector 仍指向当前 local revision 的 completed receipt 才推进 `cart/cview` binding、accepted base/view 和 sync 状态，不推进本机内容 `local_record_revision`；该 revision 只由本机 Artifact 内容、binding 或 lifecycle 变化推进。若 rev1 的 publish receipt 到达时本机已进入 rev2，该中央 receipt 仍以 terminal 事实完整落盘、command 闭合为 completed，但本机记录 `skipped_superseded / newer_local_record_revision_preserved`，绝不覆盖 rev2；之后的 move、republish 或 unregister 继续按 command sequence 收敛。status、terminal receipt 和 principal-scoped binding change feed 都必须分页持久化。`service_reconcile` 统一执行：重试本机 outbox、查询未终态 status、按 receipt / change feed 同步、在 Registry transaction 中 CAS 应用 canonical base binding、canonical view binding、accepted base/view、receipt-applied marker 和 sync cursor。
+
+中央 Registry 唯一 schema 为 `central_artifact_registry.v9`。`move_binding` 命中已 `unregistered` 的 source binding 时必须把它复活为 `active` 并推进 binding revision；此前 exact binding revision 上的 cview/grant/search 投影自动失效，后续 `publish_manifest` 以新 revision 刷新，不允许 move 偷带旧授权继续可见。
+
+恢复规则固定为：本机提交后未发送则重发同一 command；中央已提交但客户端未收到则按 command ID 取回同一 receipt；receipt 已应用但本机尚未清 outbox 时幂等收尾；worker lease 过期后只重放同一 command，不创建新 ID。中央 command processor 自身使用 WAL / commit journal，任何崩溃点都不得留下“cart 已变但 cview、binding、search、feed 或 receipt 未提交”的半状态。`revoke_canonical` 不是删除文件的默认动作，只允许 sole-owner private 或通过 maintainer 权限、无其它有效 binding 且 canonical record CAS 成功的显式请求。
+
+完整 inventory 发现既有 source 已真实消失时，`ensure_missing_with_unregister` 在 Local Artifact Registry 的同一个 SQLite 事务中提交 base/binding 的 `missing` 状态和 `unregister_binding` outbox。事务提交前失败则两者都不变；事务提交后即使 `resources.local.json`、route hint 或 source fingerprint 投影更新时崩溃，下一次 reconcile 也会从 SQLite 真相幂等重放投影并复用同一 command，不产生第二条注销命令。
+
 ## 7. Detector
 
-Detector 只识别信号，不直接建 manifest、不直接发布、不写中央服。
+Detector 只识别信号，不直接建 manifest、不生成 Command、不写中央服。
 
 | Detector | 输入材料 | 输出信号 | 说明 |
 |---|---|---|---|
@@ -249,7 +334,8 @@ Detector 只识别信号，不直接建 manifest、不直接发布、不写中�
   "material_id": "mat_001",
   "evidence": {
     "detector_key": "ProjectContextAssetDetector",
-    "content_hash": "sha256:...",
+    "material_excerpt_hash": "sha256:...",
+    "artifact_version_digest": "sha256-full:...",
     "material_type": "project_skill_candidate",
     "source_display": ".cursor/skills/debug-panel/SKILL.md",
     "project_context_role": "project_tooling",
@@ -263,16 +349,18 @@ Detector 只识别信号，不直接建 manifest、不直接发布、不写中�
 
 | Rule | 匹配 | 输出计划 |
 |---|---|---|
-| `project_context_asset_to_local_manifest` | 任意 `project_context_asset_found` | 写本机 manifest、owner allowlist、source fingerprint 和审计事件。 |
+| `project_context_asset_to_local_manifest` | 任意 `project_context_asset_found` | Registry 原子 resolve/register base、binding、full source version 与 Route 1 claim，再 upsert Route 1 `aview` 和审计；发现资产本身不授予 read-through。 |
 | `project_context_to_user_view_hint` | 任意 `project_context_asset_found` | 总是额外写 `user_view` hint，保留 owner 贡献视角。 |
-| `project_context_asset_to_central_manifest` | confidence >= 0.75、role 可发布且本机四个团队开关均允许 | 生成 `QueueCentralManifestPublish`，随后由 Sidecar 尝试 manifest-only 发布。 |
+| `project_context_asset_to_artifact_command` | confidence >= 0.75、role 可治理且 command 权限门槛全部通过 | 生成公共 `ArtifactRegistryCommand(operation=publish_manifest)`；随后只通过 status / terminal receipt 建立 canonical binding。 |
 | `project_context_to_project_view_hint` | role 映射为 `project_view` | 额外写 project hint。 |
 | `project_context_to_capability_hint` | role 映射为 `capability_view` | 额外写 capability hint。 |
 | `project_identity_to_match_hint` | 项目身份材料 | `write_workspace_match_hint` |
-| `uncertain_context_to_review_queue` | `project_context_uncertain` | 只写 pending review hint，不建 manifest、不发布。 |
+| `uncertain_context_to_review_queue` | `project_context_uncertain` | 只写 pending review hint，不建正式 `aview`、不生成中央 command。 |
 | `risk_to_negative_cache` | 风险或不可读材料 | `write_negative_cache` |
 
-发布计划必须通过权限策略：
+read-through 授权不是 RouteRule。Broker 先固定 `cart + canonical record revision + cview/revision + route_scope + governed_scope_ref + grant_scope_ref + aview/revision + source binding/revision + full digest + operation`，再为已认证 requester 签发短时一次性 capability。Owner Sidecar 验签、防重放并核对同一套 exact 本机 / 中央选择器后，才执行最小读取。`governed_scope_ref` 是 view 自身范围，`grant_scope_ref` 是本次授权范围，二者不能合并。发现、索引和发布阶段均不写 grant。
+
+中央 command 必须通过权限策略：
 
 ```text
 upload_enabled = true
@@ -283,14 +371,15 @@ signal.confidence >= 0.75
 project_context_role 不是空值、project_identity_hint 或 uncertain_project_context
 ```
 
-资源 owner 和路径边界在 SourceRef / MaterialBuilder 阶段已绑定当前 identity 和当前 workspace；`blocked_patterns` 在材料读取前由 PolicyGate 校验。
+资源 owner / endpoint 必须由 transport `AuthenticatedPrincipal` 注入，workspace scope 与 ACL version 由 Governed Scope Directory 校验；SourceRef / MaterialBuilder 的 observation 不能自报 owner。`blocked_patterns` 在材料读取前由 PolicyGate 校验。
 
 ## 9. Ability 与 Effect
 
 | Ability | 输出 Effect |
 |---|---|
-| `UpsertLocalResourceManifestAbility` | `UpsertLocalResourceManifest`、`AllowOwnerReadThrough`、`UpdateDetectorRuntime`、`UpdateAbilityRuntime`、`AppendEventLog`、`UpsertSourceFingerprintCache`。 |
-| `PublishProjectContextManifestAbility` | `QueueCentralManifestPublish`、`UpdateAbilityRuntime`；effect 不含正文。 |
+| `UpsertLocalResourceManifestAbility` | `ResolveProjectContextArtifact`：原子 `resolve_or_register(observation, version, claim)`，随后 `upsert_route_view` 写 Route 1 `aview`，并重建 base projection、runtime / audit / derived fingerprint。 |
+| `SubmitProjectContextArtifactCommandAbility` | `EnqueueArtifactRegistryCommand`、`UpdateAbilityRuntime`；固定 artifact record revision / full digest，effect 不含正文。 |
+| `ApplyArtifactCommandReceiptAbility` | 原子应用 cart base binding、cview binding、accepted base/view 和 sync cursor；只消费公共 Artifact Registry 终态 receipt。 |
 | `WriteRouteHintAbility` | `AppendRouteHint`、`UpdatePolicyRuntime`、`UpdateAbilityRuntime`；写 user / project / capability hint。 |
 | `WriteWorkspaceMatchHintAbility` | `WriteWorkspaceMatchHint` 和 runtime / source fingerprint 更新。 |
 | `WriteProjectContextReviewHintAbility` | `AppendReviewHint(status=pending_review)` 和 runtime 更新。 |
@@ -300,17 +389,22 @@ project_context_role 不是空值、project_identity_hint 或 uncertain_project_
 
 | 路径 | 内容 |
 |---|---|
-| `resources.local.json` | 本机项目上下文资产 manifest。 |
-| `owner-allowlist.json` | 允许按 `resource_id` owner-side read-through 的资源。 |
-| `cache/hashes/source_fingerprints.json` | hash、mtime、size、access_status、操作边界。 |
+| `registry/artifacts.db`：`artifact_records` / `artifact_bindings` / `artifact_route_claims` | schema `local_artifact_registry.v11`；保存 `lart` base、locator vault、必填 `file_identity_key`、full source version、lifecycle 与 Route 治理声明；SQLite WAL 是唯一 base 身份事实源。base 始终 owner-private，不承载 Route 摘要、类型或共享 ACL。 |
+| `registry/artifacts.db`：`artifact_route_views` / `artifact_canonical_views` | `aview(route_scope, scope_ref)` 的语义、摘要、类型、ACL、view revision，以及它与 `cview` 的终态绑定；sibling views 相互隔离。 |
+| `registry/artifacts.db`：`artifact_scope_grants` | exact base/view/version 的本机 read-through grant；只在 Owner 验证中央签发的一次性 capability 后写入，键含真实 requester principal、单次 operation、exact binding / version、scope 和 ACL version。开关关闭、缺失或 stale 均默认 deny。 |
+| `resources.local.json` | 从 Registry 重建的无语义 `lart` base 投影；`resource_id=local_artifact_id` 且要求调用方显式选择 `aview`。Route 1 摘要、类型、索引和 ACL 不存于该投影。 |
+| `cache/hashes/source_fingerprints.json` | 从 Registry version / binding 派生的可重建 hash、mtime、size、access_status 和操作边界。 |
+| `cache/route1-extraction-cache.db` | 以 source identity + full digest + resource type/path + schema/prompt/model contract 为键保存完整 `LocalExtractionHints`、失败次数和 retry_at；SQLite WAL。未变化材料在 LLM 前 exact-hit。 |
 | `cache/indexes/workspace-match-hints.json` | workspace / repo identity hint。 |
 | `cache/negative_cache.json` | 不可读或疑似敏感材料的安全 evidence，不包含正文。 |
 | `queue/route-hints/project_context_assets.jsonl` | user / project / capability route hint，不包含正文。 |
 | `queue/review-hints/project_context_assets.jsonl` | uncertain candidate review hint，不包含正文。 |
-| `queue/central-publish/project_context_assets.jsonl` | manifest-only 发布计划和去重记录，不包含正文。 |
+| `registry/artifacts.db`：`artifact_commands` | 公共 Artifact Registry Command durable outbox；以单调 `command_sequence` 保证 publish / unregister 因果顺序，固定 record revision / full digest / canonical base 和 aview selector，不含正文。 |
+| `registry/artifacts.db`：`artifact_command_receipts` / `registry_meta.sync_cursor` | `receipt_json` 原样保存中央不可变 terminal receipt；`local_projection_status / local_projection_reason` 分列保存 applied、skipped_superseded 或 not_applicable，本机装饰字段不写回中央 JSON。幂等重放返回同一 cursor，不是 cache。 |
 | `runtime/detectors.json` / `runtime/policies.json` / `runtime/abilities.json` | 路由运行态。 |
 | `runtime/context_events.json` | Hook 归一事件的 workspace/event 节流与执行摘要，不保存原文。 |
 | `runtime/context_triggers.json` | explicit refresh / service reconcile 的节流与执行摘要。 |
+| `runtime/route_opportunities.db` | 通用 Route opportunity lease、generation、dirty bit 和最近完成时间；Route 1 用它合并同 workspace 的后台扫描。 |
 | `runtime/hook-adapter-events.jsonl` | Hook adapter 诊断，只记录 payload keys、长度和执行摘要。 |
 | `logs/extraction-events.jsonl` | 抽取审计事件。 |
 
@@ -318,7 +412,12 @@ project_context_role 不是空值、project_identity_hint 或 uncertain_project_
 
 | 路径 | 内容 |
 |---|---|
-| `team-broker/resources/{resource_id}.json` | manifest-only，不保存源文件正文。 |
+| `team-broker/artifact-registry.db`：`canonical_artifacts` / `canonical_artifact_bindings` | `cart` base、完整版本和多个 endpoint source bindings；不保存源文件正文，也不直接进入普通搜索目录。 |
+| `team-broker/artifact-registry.db`：`canonical_artifact_views` / grants | `cview(route_scope, governed_scope_ref)` 的语义 Manifest、view revision 与 ACL；grant 另存授权范围，并固定 source endpoint 的 aview/revision。搜索、推荐和读取均以 exact view 为 selector。 |
+| `team-broker/artifact-commands/status/{command_id}.json` | 非终态 queued / leased / retryable / review_required status。 |
+| `team-broker/artifact-commands/receipts/{shard}/{command_id}.json` | 按 operation 闭合的中央不可变终态 JSON；保存 `terminal_status`、action、canonical record revision / digest、source binding 与 `change_cursor`，不含本机 projection status。 |
+| `team-broker/artifact-commands/transactions/{commit_id}.json` | cart、cview、binding、grant、search、feed 和 receipt 的 WAL / commit journal；启动恢复完成前不开放 command ingress。 |
+| `team-broker/feeds/artifact-bindings/{principal_subject_hash}/*` | endpoint binding、grant、missing / unregister 和 canonical record change feed。 |
 | `team-broker/users/{user_id}.json` 或用户索引 | owner 贡献和用户视图。 |
 | `team-broker/projects/{project_id}.json` | Central Steward 可创建 / 更新 private project view。 |
 | `team-broker/capabilities/` | Central Steward 判断为团队能力后写入。 |
@@ -334,24 +433,27 @@ Route 1 的中央服目标是“提交可治理目录”，不是上传内容仓
 
 | 场景 | 行为 |
 |---|---|
-| 高置信项目上下文资产 | 自动提交 manifest-only 到 Team Broker。 |
+| 高置信项目上下文资产 | 权限与准入通过后提交 metadata-only Artifact Command；只有 terminal receipt 建立 `cart` base binding 与 Route 1 `cview` binding。 |
 | 当前用户关闭团队共享 | 只留本机，不提交中央服，并写明 skipped reason。 |
 | 不确定项目上下文 | 可留本机和 review hint，不自动成为团队资源。 |
-| 项目 identity hint | 当前只写本机 `workspace-match-hints.json`；已发布资产的 manifest 会携带 workspace / repo fingerprint 元数据，但 identity hint 本身不单独发布。 |
-| Central Steward 判定 `projects` | 可创建 / 更新 private project view，写 `indexes/by_project`。 |
-| Central Steward 判定 `capabilities` | 写团队能力视图或维护候选。 |
+| 项目 identity hint | 当前只写本机 `workspace-match-hints.json`；已有中央 cview 可携带 workspace / repo fingerprint 元数据，但 identity hint 本身不单独生成中央 Command。 |
+| Central Steward 判定 `projects` | 可把已授权 `cview` 投影到 private `project_view`，写 `indexes/by_project`。 |
+| Central Steward 判定 `capabilities` | 可把已授权 `cview` 投影到团队 `capability_view` 或维护候选。 |
 | Central Steward 判定风险高 | 降权、阻断非摘要读取、进入维护任务。 |
 | 项目负责人确认 | 才能提升 public project 或 official resource。 |
 
-自动发布的当前实现还包含两层保护：Broker health 非 `ok` 时快速失败并保留本机结果；同一资源 hash 已成功自动发布时跳过重复发布。Central Steward 默认在中央服维护队列中异步治理，不阻塞本机 Route 1。
+最终 Command 通道在 Broker health 非 `ok` 时保留本机 durable outbox，不丢任务；幂等键使用 `command_id + command_payload_hash`，payload 固定 full source digest、artifact record revision 和 canonical base，不能继续使用有界 material hash。Central Steward 默认在中央服维护队列中异步治理，不阻塞本机 Route 1。
 
-中央服 Manifest 必须脱敏：
+中央服 `cview` Manifest 必须脱敏：
 
 ```text
-source.locator 不对非 owner 暴露。
-中央服可以保存 relative_path、path_display、repo_fingerprint、hash、owner_endpoint_id。
-读取正文必须通过 resource_id -> Broker -> owner Sidecar。
+source.locator、个人 root、盘符和用户名不进入中央。
+cart base 保存 full content hash 和多个安全 source bindings；cview 保存策略允许的 logical relative path、repo/project scope、Route 语义和 ACL。
+每个 source binding 独立记录 owner、endpoint、hash、binding revision 和 last_seen；每个 cview 独立记录 governed scope、ACL/grant 和 view revision。
+读取正文必须通过 canonical_view_id -> Broker view ACL/version filter -> cart -> 在线 source binding -> owner Sidecar local Registry resolve；primary 离线时可在其它合法 mirror 间 failover，不暴露 locator。
 ```
+
+一个 mirror owner 的 unshare / unregister 只撤销自己的 binding，不能撤销其他 owner 的 binding、sibling cview 或整个 cart。最后一个 binding 后是否全局 revoke 由项目 maintainer / 中央治理决定。任何 local / canonical 引用都不能绕过 exact view/version grant。
 
 ## 11. 治理端与中央服落地口径
 
@@ -367,21 +469,19 @@ Route 1 的治理端输入不是“所有文件变化”，而是项目上下文
 | `index_workspace` | `index_workspace` | workspace_path 由显式入口提供。 |
 | `explicit_refresh` | `refresh_project_context_assets` | `workspace_id`、`activation=explicit_context`。 |
 | `service_reconcile` | `refresh_project_context_assets` | `workspace_id`、`min_interval_seconds`、`forced`。 |
-| `agent_window_long_silence_observed` | `refresh_project_context_assets` | `workspace_id`、`agent_name`、`window_id_hash`、`silence_seconds`、`threshold_seconds`、`silence_period_id_hash`、`repeat_index`、`active_operation_count=0`、`raw_text_included=false`。 |
-| `agent_user_input_observed` | `refresh_project_context_assets` | `workspace_id`、`agent_name`、`input_length_bucket`、`attachment_count`、`raw_text_included=false`。 |
-| `agent_document_candidate_changed` | `refresh_project_context_assets` | `workspace_id`、`relative_path`、`file_suffix`、`candidate_kind`、`raw_text_included=false`。 |
+| `agent_window_long_silence_observed` | `refresh_project_context_assets` | payload、producer authority、fencing、静默阈值、重复间隔与生产 horizon 只引用 07；Route 1 不自行解释或构造窗口事实。 |
 | `workspace_opened` | `refresh_project_context_assets` | `workspace_id`、`agent_name`、`workspace_root_count`、`raw_text_included=false`。 |
 
-注意：`agent_document_candidate_changed` 当前也映射为 `refresh_project_context_assets`，尚未实现文档旧版所写的 `refresh_changed_context_candidates` 单文件增量 action。
+Route 1 明确不订阅 `agent_user_input_observed` 或 `agent_document_candidate_changed`：这些通用事件仍可被其它 Route 使用，但不能让 Route 1 在每次输入或文件编辑后重扫 workspace。新增或复制进来的候选文件由窗口长时静默、workspace opened、service reconcile 或显式刷新低频发现。
 
 派发源契约：
 
 ```text
 MCP / CLI / HTTP 可以派发显式请求事件。
 服务生命周期任务可以派发 reconcile 等机会事件。
-独立窗口活动追踪器可以派发窗口长时静默事件。
+只有 07 规定的通用窗口活动追踪器持有 durable producer authority，可以派发窗口长时静默事件。
 Agent / IDE adapter 可以把原生 Hook 或其它回调归一化成 ContextEvent。
-测试、迁移或未来消息总线也可以派发同名事件。
+其它派发源不能通过拼接 payload 伪造窗口长时静默事实。
 ```
 
 Route 1 不读取派发源的原始输入，只消费归一化后的安全 payload。派发源必须负责剥离 raw prompt、响应正文、编辑正文和不必要的设备标识；Route 1 仍要经过 PolicyGate 做最终边界判断。
@@ -391,9 +491,9 @@ Route 1 不读取派发源的原始输入，只消费归一化后的安全 paylo
 ```text
 workspace_id / workspace_path
 repo_fingerprint
-actor_user_id / owner_user_id
+actor_principal_ref / authenticated owner endpoint ref
 source_relative_path / source_display
-source_hash / mtime / size_bucket
+full_source_digest / material_excerpt_hash / mtime / size_bucket
 candidate_kind / material_type
 project_context_role
 project_binding_evidence
@@ -402,18 +502,17 @@ route_intent
 raw_text_included=false
 ```
 
-接管状态目标最小集：
+扫描状态最小集：
 
 ```text
-adoption_id / adoption_boundary_at
-source_inventory_revision
-baseline_status / baseline_completed_at
-live_high_watermark
-catch_up_status
-coverage: discovered / processed / unavailable / failed
+workspace_id / root_id
+inventory_digest / candidate_count / inventory_complete / inventory_error_codes
+generation / cycle / last_source_display
+last_batch_count / has_more_in_cycle / cursor_committed
+coverage: discovered / processed / uncertain / unavailable / failed
 ```
 
-这些字段属于通用 Route runtime，不进入中央 Manifest，也不改变 Route 1 的资产内容模型。
+这些字段属于 Route 1 本机运行态，不进入中央 `cview` Manifest，也不改变 Artifact base/view 身份。
 
 执行顺序固定为：
 
@@ -425,10 +524,11 @@ ContextEvent
   -> WorkspaceSourceCollector 收集固定 Route 1 候选路径
   -> MaterialBuilder 读取授权文本并生成 hash / 摘要输入
   -> Detector 输出 asset / uncertain / workspace_material_risk / identity signals
-  -> RouteRule 生成 local manifest、central manifest、route hint 或 review hint
+  -> RouteRule 生成 local aview、ArtifactRegistryCommand、route hint 或 review hint
   -> Ability 只产出 Effect
-  -> EffectApplier 写本机状态并产出待发布 resource_id
-  -> LocalSidecar 尝试 manifest-only HTTP 发布到 Team Broker
+  -> EffectApplier 原子解析 lart/binding/version/claim，写 Route 1 aview，并产出固定 ArtifactRegistryCommand
+  -> LocalSidecar 提交 command，轮询 ArtifactCommandStatus / terminal receipt 并消费 binding change feed
+  -> terminal receipt 后原子应用 cart binding / cview binding / accepted base+view / receipt marker / sync cursor
 ```
 
 ### 11.2 中央服契约
@@ -436,7 +536,10 @@ ContextEvent
 Route 1 不需要一套独立中央目录。它复用中央服通用结构：
 
 ```text
-resources/{resource_id}.json
+artifact-registry.db（cart base / source bindings / cview / grants）
+artifact-commands/status/*
+artifact-commands/receipts/*
+feeds/artifact-bindings/*
 projects/{project_id}.json
 users/{user_id}.json
 capabilities/{capability_id}.json
@@ -451,7 +554,18 @@ timeline/steward_actions/*
 timeline/maintenance_jobs/*
 ```
 
-Central Steward LLM 需要治理，但只治理 manifest / route hint：
+公共 Artifact Registry 在中央控制面维护 cart base、endpoint source bindings、cview、identity conflicts 和 by-artifact-key 索引，不建立 Route 1 专用中央仓库。中央 identity/update 动作由工程 closed enum 决定：
+
+```text
+create | bind | touch | update | mirror | move | conflict
+unregister_binding | revoke_canonical
+```
+
+same cart + same full hash 是 touch / mirror；same artifact + base record revision/hash 匹配 + new hash 是 update；stale base、locator collision 或不同 owner 不兼容版本进入 conflict，不能交给 LLM 静默覆盖。项目 cart identity 不含 owner，owner-private identity 必含 owner；portable scope 不确定时不自动跨设备归并。
+
+Artifact Registry 的 `aview/cview` 与 Central Steward 的 `project_view/user_view/capability_view` 是两层不同概念：前者是强制选择的 Route/Scope 语义与授权边界，后者只是对已经授权 cview 的目录投影。Steward 分流不能改变 cart 身份、合并 sibling cview 或扩大 ACL。
+
+Central Steward LLM 需要治理，但只治理已授权 cview Manifest / route hint：
 
 | 治理项 | LLM 可以做 | 工程必须做 |
 |---|---|---|
@@ -463,18 +577,19 @@ Central Steward LLM 需要治理，但只治理 manifest / route hint：
 中央服结构化字段必须能支持快速搜索：
 
 ```text
-resource_id
-resource_type
+canonical_resource_id / canonical_view_id
+route_scope / governed_scope_ref / view_revision
+resource_type（来自选定 cview）
 project_context_role
 owner_user_id
 workspace_id / project_id
 repo_fingerprint
-relative_path
+safe binding display
 summary
 tags / intents / examples
 project_binding_evidence
 quality.confidence / review_state / last_verified_at
-central_view_route
+steward_projection_route
 risk_flags
 ```
 
@@ -492,7 +607,7 @@ risk_flags
 ```text
 结构化存储：满足，Route 1 不写自由文本大仓库。
 快速搜索定位：满足，通过 compact search docs 和倒排索引定位。
-中央服不保存源正文：满足，只保存 manifest、摘要和索引。
+中央服不保存源正文：满足，只保存 cview Manifest、摘要和索引。
 LLM 不越权：满足，Central Steward 只处理已提交的轻量字段。
 ```
 
@@ -513,9 +628,9 @@ Route 1 结果：
 
 | 文件 | Route 1 判定 |
 |---|---|
-| `AGENTS.md` | `project_rule`，本机 manifest + 中央服 manifest-only。 |
-| `.cursor/rules/backend.mdc` | `project_rule`，本机 manifest + 中央服 manifest-only。 |
-| `.cursor/skills/deploy-checklist/SKILL.md` | `project_skill` 或 `project_tooling`，本机 manifest + 中央服 manifest-only。 |
+| `AGENTS.md` | `project_rule`，本机 Route 1 aview + 中央 cview metadata。 |
+| `.cursor/rules/backend.mdc` | `project_rule`，本机 Route 1 aview + 中央 cview metadata。 |
+| `.cursor/skills/deploy-checklist/SKILL.md` | `project_skill` 或 `project_tooling`，本机 Route 1 aview + 中央 cview metadata。 |
 | `docs/release-note.md` | 默认不是 Route 1；如果用于进度恢复，可由进度统计 Route 显式处理。 |
 | `docs/feature-opinion.md` | 默认不是 Route 1；如果包含设计推理，可由产品 / 技术设计理念 Route 显式处理。 |
 
@@ -538,14 +653,27 @@ uncertain / risk 理由草稿。
 ```text
 如果材料已有 description，直接复用，不调用 LLM。
 如果没有 description 且插件侧 LLM 可用，生成 summary / tags / intents / examples / project_context_role / evidence。
-如果插件侧 LLM 不可用或失败，降级到确定性摘要，不阻塞本机索引。
-中央服收到的是预处理后的 manifest；Central Steward LLM 负责治理级校正、视图分流、去重、风险和维护任务。
+稳定读取拿到 full digest 后、调用 LLM 前先查 exact extraction cache；内容或 extraction contract 未变化时直接复用完整 hints。
+如果插件侧 LLM 不可用或失败，降级到确定性摘要，不阻塞本机索引；失败持久化 attempt_count / error / retry_at 并指数退避，本批首个 provider 故障立即熔断后续文件。显式 refresh 每次最多受控探测一次 provider，不会让 300 个候选逐个超时。
+中央服收到的是预处理后的 cview Manifest；Central Steward LLM 负责治理级校正、目录投影分流、去重、风险和维护任务。
 ```
+
+LLM 预算是两层同时生效：
+
+```text
+Route 1 内层：每个 pass 默认最多 8 次插件 LLM 调用、累计最多 20 秒。
+共享外层：所有本机 Route 共用 endpoint 每日 128 次、workspace 每日 48 次硬上限。
+显式刷新预留：endpoint 16 次、workspace 8 次；后台任务不能消耗这部分预留。
+事件时间：后台维护事件总 LLM 时间默认最多 300 秒，并按 workspace 持久化公平轮转；显式刷新总预算默认 900 秒。
+workspace_enabled / workspace_opened：只做确定性扫描与缓存命中，不运行 LLM。
+```
+
+内层额度不能绕过共享日账本；单个 workspace 或 Route 也不能因为持续 dirty 而独占后台事件总预算。达到任一上限时保留 durable pending/cursor，等待下一次合法机会继续。
 
 插件侧 LLM 不能：
 
 ```text
-决定是否发布到中央服。
+决定是否生成或提交 Artifact Registry Command。
 修改 discover / read 权限。
 创建 public project 或 official resource。
 读取未授权路径、同事机器内容或聊天全量。
@@ -553,7 +681,7 @@ uncertain / risk 理由草稿。
 替代 Central Steward LLM。
 ```
 
-Central Steward LLM 只在中央服处理已经提交的 manifest / route hint / view slice。它负责：
+Central Steward LLM 只在中央服处理已经提交且授权通过的 cview Manifest / route hint / view slice。它负责：
 
 ```text
 归一 summary、tags、intents。
@@ -566,17 +694,34 @@ Central Steward LLM 只在中央服处理已经提交的 manifest / route hint /
 
 | 验收点 | 状态口径 |
 |---|---|
-| Route 1 不再按触发时机命名 | 已落地，代码以本文为准，旧触发型语义不保留兼容。 |
-| `workspace_enabled` 只是触发事件之一 | 实现和文档引用不得再指向旧路由文件。 |
+| Route 1 按治理对象命名 | Route 只治理项目上下文资产，触发时机不改变其产品边界。 |
+| `workspace_enabled` 只是触发事件之一 | 事件契约与订阅只引用 07 权威矩阵。 |
 | 非空 workspace 接管 | 启用前已经存在的候选资产会被 baseline discovery 发现，不能只等待后续文件事件。 |
-| 接管期间不丢变化 | baseline 扫描期间发生的文件变化最终由 catch-up 或 reconcile 处理；失败不能把来源误标为已完成。 |
+| 完整 inventory 与批次分离 | 每次完整枚举固定候选，单次仅治理 cursor 后最多 300 项；后续机会继续分页并循环，最终覆盖全部候选。 |
+| inventory 失败保守处理 | root/stat/walk/README 异常使本轮 incomplete；不判 missing、不发 unregister、不提交 cursor。单文件 stat 不确定只记 uncertain。 |
+| 接管期间不丢变化 | 扫描期间发生的文件变化最终由后续完整 inventory 与 full digest 对账处理；失败不能把来源误标为已完成。 |
 | 不扫描所有 md | SourceCollector 必须只收候选，Detector 决定角色。 |
-| 不上传正文 | 中央服只保存 manifest-only、summary、hash、relative path、owner endpoint。 |
-| 高置信项目上下文资产自动提交中央服 | 已通过 `PublishProjectContextManifestAbility` + `QueueCentralManifestPublish` + Sidecar manifest-only publish 实现。 |
-| 不确定候选不自动发布为团队资源 | 必须进入 pending/review hint。 |
+| 不上传正文 | 中央服 cart/cview 只保存 view Manifest、summary、安全 logical path、full hash 和 ACL-filtered source bindings；绝对 locator / 项目正文不上中央。 |
+| 高置信项目上下文资产中央写入 | 只走 `SubmitProjectContextArtifactCommandAbility` + `ArtifactRegistryCommand` + terminal receipt；queued / leased 不能标为 canonical bound。 |
+| 不确定候选不上中央 | 必须进入 pending/review hint，不生成 Artifact Command。 |
 | public project 和 official resource 仍需负责人确认 | 不能由 Route 1 自动完成。 |
 | 事件 payload 不保存用户原文 | 各派发源只保留长度桶、字段名和安全标量；event runtime 不保存 prompt、响应或编辑正文。 |
-| 事件按 workspace + event 节流 | 用户输入 1800 秒、候选文档变化 300 秒、workspace open 1800 秒。 |
+| 事件节流单一事实源 | 事件的阈值、去重 scope 和生产器全部由 07 验收；Route 1 文档和代码不维护私有数值。 |
 | 本地缓存不保存正文 | source fingerprint、route hint、review hint、negative cache 和中央搜索结果缓存都只存安全字段。 |
 | 团队搜索事实源唯一 | 使用端召回走 Team Broker `/resources/search`，不再依赖 visible catalog 或本地全量 manifest 遍历。 |
-| 变化事件仍是候选集刷新 | `agent_document_candidate_changed` 当前尚未做到按 relative_path 单文件增量。 |
+| 低打扰补偿 | Route 1 不监听每次用户输入或文档编辑；复制或新增候选由窗口长时静默、workspace opened、service reconcile 或显式刷新发现。 |
+| 跨 Route 共用 base、隔离 views | Route 1、Design、User 无论先后或并发观察同一 source，最终复用一个 lart/cart base 与 source binding；每个 `(route_scope, scope_ref)` 拥有独立 aview/cview，语义与 ACL 不串线。 |
+| identity 不随分类变化 | project role、primary type、visibility、space、内容版本变化均不改变 local / canonical identity。 |
+| full digest | 前 32768 bytes 相同、尾部不同的大文件不能被判为 same version / mirror；hash 期间文件变化会重试。 |
+| rename / copy | 唯一稳定 file-id 且旧 locator 消失、或严格复核的 case-only rename 保持 lart/binding 并升 revision；旧 locator 仍存在的 copy/hardlink 一律新建 lart；同 digest 但 file identity / 稳定读取元数据变化也升 revision。 |
+| 多端读取 | 调用方先选择 exact cview/revision；grant 再解析到获授权 source binding 的 exact aview/revision。Broker 只在 view ACL、grant scope、版本和 digest 全部匹配的在线 binding 中 failover；多 view cart 未指定 selector 时 fail-closed。 |
+| rename 中央收敛 | 首次 publish 未 receipt 时，move / republish 复用最早 durable publish 的 canonical key；已有 completed receipt 时使用 accepted key。顺序固定 publish → move → republish，不按新路径创建第二 cart；中央 move 可复活 unregistered binding，republish 刷新失效的 exact cview/grant/search。 |
+| Artifact command 状态与终态 | queued / leased / retryable / review_required 只有 status；闭合 terminal receipt 后才可能绑定 cart/cview。中央 receipt 使用 `terminal_status`，拒绝 status alias 和缺失的 completed `binding_action`；command id + 同 payload hash 幂等，不同 payload hash 冲突。 |
+| Artifact receipt 同步 | 中央 immutable `receipt_json` 与本机 projection status/reason 分存。rev1 receipt 被当前 rev2 超越时仍 terminal 落盘并将 command 闭合，但本机记 `skipped_superseded` 且不覆盖 rev2；后续 unregister 仍按 command sequence 收敛。receipt 与 binding change feed 分页持久化，不能靠进程内返回值。 |
+| Artifact command 崩溃恢复 | 在本机 transaction 后未发送、中央 commit 后未返回、receipt 应用后未清 outbox、lease 过期等点注入故障；只重放同一 command，最终无重复 binding / version、无错误 base、无永久 running。 |
+| missing / unregister 原子恢复 | 只有完整 inventory 能触发；missing 与 unregister outbox 在一个 SQLite 事务提交。事务前失败零变化，事务后 JSON projection/hint/fingerprint 可从 Registry 真相重放且不重复 command。 |
+| read-through fail-closed | 发现与发布后 grant 表仍为空；只有三个本机开关仍开启，短时 capability 的签名、TTL、nonce、AuthenticatedPrincipal、operation、cart/cview/aview revision、source binding、view scope、grant scope、ACL version 与 digest 全部匹配时，Owner 才读取。读取前后完整文件 digest 任一不一致都丢弃正文并 deny。 |
+| principal 不可伪造 | submit / observe / unregister / grant 的 owner 与 endpoint 只取 AuthenticatedPrincipal；body 自报、全局 token 或 stale scope ACL 均 fail-closed。 |
+| 单一 writer | 所有 Route 只调用 Registry；base、view、command、receipt 和 grant 均没有第二套 writer。 |
+| 共享 LLM 硬预算 | Route 1 的 8 次/20 秒内层限制与共享 128/48 日上限、显式 16/8 预留和后台 300 秒公平预算同时生效；workspace_enabled/opened 不运行 LLM。 |
+| workspace 事件无 Route 参数 | `workspace_enabled` payload 不含 Route 开关；Route 1 是否执行只读 `LocalPolicies.workspace_index_enabled`。 |

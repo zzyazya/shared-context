@@ -43,11 +43,7 @@ class PolicyGate:
             return denied(action, actor, event.resource_id, "upload_disabled")
         if action == "publish" and not self.policies.share_enabled:
             return denied(action, actor, event.resource_id, "share_disabled")
-        if action == "persist_generated_content" and not self.policies.upload_enabled:
-            return denied(action, actor, event.resource_id, "upload_disabled")
         if action in {"publish", "read_through", "request_access"} and not self.policies.team_broker_enabled:
-            return denied(action, actor, event.resource_id, "team_broker_disabled")
-        if action == "persist_generated_content" and not self.policies.team_broker_enabled:
             return denied(action, actor, event.resource_id, "team_broker_disabled")
         if action == "read_through" and not self.policies.owner_read_through_enabled:
             return denied(action, actor, event.resource_id, "owner_read_through_disabled")
@@ -59,25 +55,15 @@ class PolicyGate:
             if resource and not can_discover(identity, resource, workspace):
                 return denied(action, actor, resource.resource_id, "forbidden")
             return allowed(action, actor, event.resource_id, "manifest_visible")
-        if action == "discover_personal_assets":
-            if identity is None:
-                return denied(action, actor, event.resource_id, "identity_required")
-            if not self.policies.personal_asset_discovery_enabled:
-                return denied(action, actor, event.resource_id, "personal_asset_discovery_disabled")
-            return allowed(action, actor, event.resource_id, "personal_asset_discovery_allowed")
         project_context_index_actions = {"workspace_enabled", "index_workspace", "refresh_project_context_assets"}
         if action in project_context_index_actions and workspace is None:
             return denied(action, actor, event.resource_id, "workspace_not_enabled")
-        if action in {*project_context_index_actions, "index_artifact"}:
+        if action in project_context_index_actions:
             if identity is None:
                 return denied(action, actor, event.resource_id, "identity_required")
-            if action == "index_artifact" and workspace is None:
-                return denied(action, actor, event.resource_id, "workspace_not_enabled")
         if action in project_context_index_actions and not self.policies.workspace_index_enabled:
             return denied(action, actor, event.resource_id, "workspace_index_disabled")
-        if action == "index_artifact" and not self.policies.artifact_index_enabled:
-            return denied(action, actor, event.resource_id, "artifact_index_disabled")
-        if action in {*project_context_index_actions, "index_artifact"}:
+        if action in project_context_index_actions:
             return allowed(action, actor, event.resource_id, "index_allowed")
         if action in {"read_pack", "read_through"}:
             if identity is None:
@@ -91,7 +77,7 @@ class PolicyGate:
             if action == "read_through" and resource.content_strategy.mode != "owner_read_through":
                 return denied(action, actor, resource.resource_id, "not_owner_read_through_resource")
             return allowed(action, actor, resource.resource_id, "read_allowed")
-        if action in {"publish", "persist_generated_content", "revoke"}:
+        if action in {"publish", "revoke"}:
             if identity is None:
                 return denied(action, actor, event.resource_id, "identity_required")
             if resource and resource.owner_user_id != identity.user_id:
@@ -110,14 +96,18 @@ class PolicyGate:
             if not is_project_maintainer(identity, project):
                 return denied(action, actor, event.resource_id, "project_maintainer_required")
             return allowed(action, actor, event.resource_id, "project_maintainer_allowed")
-        if action == "manage_project_maintainers":
+        if action in {"manage_project_maintainers", "manage_project_members"}:
             if identity is None:
                 return denied(action, actor, event.resource_id, "identity_required")
             if is_team_admin(identity, event.payload.get("team_admin_user_ids", [])):
                 return allowed(action, actor, event.resource_id, "team_admin_allowed")
             if project and is_project_maintainer(identity, project):
                 return allowed(action, actor, event.resource_id, "project_maintainer_allowed")
-            if project is None and event.payload.get("allow_bootstrap_without_admins") is True:
+            if (
+                action == "manage_project_maintainers"
+                and project is None
+                and event.payload.get("allow_bootstrap_without_admins") is True
+            ):
                 return allowed(action, actor, event.resource_id, "project_maintainer_bootstrap_allowed")
             return denied(action, actor, event.resource_id, "team_admin_or_project_maintainer_required")
         if action == "manage_official_resource":

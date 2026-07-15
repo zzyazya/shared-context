@@ -1,13 +1,44 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from ...contracts.models import Identity, LocalPolicies, ResourceManifest, WorkspaceRecord
+from ...contracts.models import (
+    AccessPolicy,
+    ContentIndex,
+    ContentStrategy,
+    Identity,
+    LocalPolicies,
+    ResourceManifest,
+    ResourceQuality,
+    ResourceSource,
+    WorkspaceRecord,
+)
+from ...contracts.governance import (
+    AuthenticatedPrincipal,
+    GovernedScopeDirectory,
+    GovernanceAuthorizationError,
+    GovernanceConflictError,
+)
 from ...contracts.utils import now_iso, stable_id
+from ..artifact_registry import (
+    ArtifactCommandHandle,
+    ArtifactHandle,
+    ArtifactObservation,
+    ArtifactPrincipal,
+    ArtifactRouteClaim,
+    ArtifactVersion,
+    LocalArtifactRegistry,
+    artifact_route_view_id,
+    stable_full_file_snapshot,
+    workspace_file_observation,
+    workspace_file_canonical_key,
+)
 from ..artifact_inbox import ArtifactInbox
 from ..plugin_llm import LocalExtractionHints
-from ..source_reader import LocalSourceReader, contains_secret, read_text_limited, title_for_path
+from ..lease_heartbeat import LeaseLostError
+from ..source_reader import contains_secret, read_text_limited, title_for_path
+from ..state import repo_fingerprint_for_path
 from ..state import LocalState
 from .llm import (
     DESIGN_DOMAIN_OBJECT_KINDS,
@@ -30,44 +61,92 @@ class DesignArtifactIndexer:
     def __init__(
         self,
         state: LocalState,
+        *,
+        artifact_registry: LocalArtifactRegistry,
+        scope_directory: GovernedScopeDirectory,
         inbox: ArtifactInbox | None = None,
         batch_size: int = 8,
     ):
         self.state = state
         self.inbox = inbox or ArtifactInbox(state)
+        self.artifacts = artifact_registry
+        self.scope_directory = scope_directory
         self.batch_size = max(1, min(50, int(batch_size or 8)))
         self.negative_cache_path = state.paths.cache / "design-thinking" / "artifact-negative-cache.json"
+
+    def _scope_attestation(
+        self,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+    ) -> dict[str, Any]:
+        principal = AuthenticatedPrincipal.from_identity(identity)
+        try:
+            scope = self.scope_directory.resolve_workspace_project_scope(
+                principal,
+                workspace.workspace_id,
+            )
+            self.scope_directory.authorize_governed_scope(
+                principal,
+                scope.scope_ref,
+                "propose",
+                scope.acl_version,
+                scope.lifecycle_epoch,
+            )
+            project_scope = True
+        except (GovernanceAuthorizationError, GovernanceConflictError):
+            scope = self.scope_directory.resolve_owner_private_scope(principal)
+            project_scope = False
+        return {
+            "scope_type": scope.scope_type,
+            "scope_id": scope.subject_id,
+            "scope_ref": scope.scope_ref,
+            "acl_version": scope.acl_version,
+            "lifecycle_epoch": scope.lifecycle_epoch,
+            "project_scope": project_scope,
+        }
 
     def process_pending(
         self,
         identity: Identity,
         workspace: WorkspaceRecord,
         policies: LocalPolicies,
+        *,
+        execution_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
+        guard = execution_guard or (lambda: None)
+        guard()
         if not policies.artifact_index_enabled:
             return {
                 "status": "skipped",
                 "reason": "artifact_index_disabled",
                 "processed": [],
-                "resource_ids": [],
-                "publish_resource_ids": [],
-                "revoke_resource_ids": [],
+                "local_artifact_ids": [],
+                "artifact_command_ids": [],
             }
         processed: list[dict[str, Any]] = []
-        publish_ids: list[str] = []
-        revoke_ids: list[str] = []
+        artifact_ids: list[str] = []
+        command_ids: list[str] = []
         observations = self.inbox.claim(workspace.workspace_id, self.batch_size)
+        guard()
         precomputed: dict[str, dict[str, Any]] = {}
         classification_errors: dict[str, str] = {}
         batch_error = ""
         if observations:
             try:
-                precomputed, classification_errors = self._batch_classifications(observations, workspace, policies)
+                precomputed, classification_errors = self._batch_classifications(
+                    observations,
+                    workspace,
+                    policies,
+                    execution_guard=guard,
+                )
+            except LeaseLostError:
+                raise
             except DesignThinkingLLMError as exc:
                 batch_error = str(exc)
             except Exception as exc:
                 batch_error = f"{type(exc).__name__}:{exc}"
         for observation in observations:
+            guard()
             observation_id = str(observation.get("observation_id", ""))
             needs_classification = bool(observation.get("file_exists")) and observation.get("change_kind") != "deleted"
             item_error = classification_errors.get(observation_id, "")
@@ -86,13 +165,17 @@ class DesignArtifactIndexer:
                     workspace,
                     policies,
                     classification_override=precomputed.get(observation_id),
+                    execution_guard=guard,
                 )
+                guard()
                 self.inbox.complete(observation, result)
                 processed.append({"observation_id": observation["observation_id"], **result})
-                if result.get("publish") and result.get("resource_id"):
-                    publish_ids.append(str(result["resource_id"]))
-                if result.get("revoked") and result.get("resource_id"):
-                    revoke_ids.append(str(result["resource_id"]))
+                if result.get("local_artifact_id"):
+                    artifact_ids.append(str(result["local_artifact_id"]))
+                if result.get("artifact_command_id"):
+                    command_ids.append(str(result["artifact_command_id"]))
+            except LeaseLostError:
+                raise
             except DesignThinkingLLMError as exc:
                 self.inbox.retry(observation, str(exc))
                 processed.append(
@@ -115,9 +198,8 @@ class DesignArtifactIndexer:
         return {
             "status": "ok",
             "processed": processed,
-            "resource_ids": sorted({str(item.get("resource_id")) for item in processed if item.get("resource_id")}),
-            "publish_resource_ids": sorted(set(publish_ids)),
-            "revoke_resource_ids": sorted(set(revoke_ids)),
+            "local_artifact_ids": sorted(set(artifact_ids)),
+            "artifact_command_ids": sorted(set(command_ids)),
             "pending_count": self.inbox.pending_count(workspace.workspace_id),
             "classification_mode": "batched_parent_grouping",
         }
@@ -127,12 +209,17 @@ class DesignArtifactIndexer:
         observations: list[dict[str, Any]],
         workspace: WorkspaceRecord,
         policies: LocalPolicies,
+        *,
+        execution_guard: Callable[[], None] | None = None,
     ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+        guard = execution_guard or (lambda: None)
+        guard()
         prepared: list[dict[str, Any]] = []
         precomputed: dict[str, dict[str, Any]] = {}
         classification_errors: dict[str, str] = {}
         root = Path(workspace.root_path).resolve()
         for observation in observations:
+            guard()
             observation_id = str(observation.get("observation_id", ""))
             if not observation.get("file_exists") or observation.get("change_kind") == "deleted":
                 continue
@@ -161,12 +248,15 @@ class DesignArtifactIndexer:
         if not prepared:
             return precomputed, classification_errors
         known_parents = []
-        for resource in self.state.list_resources():
+        for resource in self.state.list_artifact_views(
+            route_scope="design_thinking"
+        ):
+            guard()
             metadata = resource.source.metadata
             if (
                 resource.status == "revoked"
                 or metadata.get("route_scope") != "design_thinking"
-                or metadata.get("governed_scope_id") != workspace.workspace_id
+                or resource.workspace_id != workspace.workspace_id
                 or metadata.get("binding_status") != "bound"
             ):
                 continue
@@ -181,6 +271,7 @@ class DesignArtifactIndexer:
                     "aliases": metadata.get("object_aliases", []),
                 }
             )
+        guard()
         raw = design_artifact_batch_json(
             {
                 "workspace": {"workspace_id": workspace.workspace_id, "display_name": workspace.display_name},
@@ -190,6 +281,7 @@ class DesignArtifactIndexer:
                 "allowed_suffixes": [".md", ".mdc"],
             }
         )
+        guard()
         results = raw.get("results", [])
         if not isinstance(results, list):
             raise DesignThinkingLLMError("design_artifact_batch_results_required")
@@ -197,6 +289,7 @@ class DesignArtifactIndexer:
         prepared_by_id = {item["observation_id"]: item for item in prepared}
         seen: set[str] = set()
         for item in results:
+            guard()
             if not isinstance(item, dict):
                 continue
             observation_id = str(item.get("observation_id", ""))
@@ -221,7 +314,9 @@ class DesignArtifactIndexer:
                     "allowed_suffixes": [".md", ".mdc"],
                 }
                 try:
+                    guard()
                     repaired = repair_design_artifact_json(repair_payload)
+                    guard()
                     precomputed[observation_id] = validate_artifact_classification(repaired)
                 except DesignThinkingLLMError as repair_exc:
                     classification_errors[observation_id] = str(repair_exc)
@@ -238,90 +333,104 @@ class DesignArtifactIndexer:
         workspace: WorkspaceRecord,
         policies: LocalPolicies,
         classification_override: dict[str, Any] | None = None,
+        execution_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
+        guard = execution_guard or (lambda: None)
+        guard()
         relative = str(observation.get("relative_path", ""))
         path = (Path(workspace.root_path).resolve() / Path(relative)).resolve()
+        artifact_observation = self._artifact_observation(identity, workspace, path, relative)
+        existing_handle = self.artifacts.find_by_observation(artifact_observation)
         if not path.is_file() or observation.get("change_kind") == "deleted":
-            deactivate_artifact_member(self.state, workspace.workspace_id, relative)
-            existing = find_design_artifact(self.state, workspace.workspace_id, relative)
-            if existing is None:
-                return {"status": "ok", "reason": "deleted_artifact_not_indexed", "revoked": False}
-            existing.status = "revoked"
-            existing.access.publish_state = "revoked"
-            existing.source.locator = ""
-            existing.source.metadata["tombstone"] = True
-            existing.source.metadata["lifecycle_state"] = "superseded"
-            existing.source.metadata["deleted_at"] = str(observation.get("observed_at") or now_iso())
-            existing.source.metadata["central_revoke_status"] = (
-                "pending" if policies.upload_enabled and policies.team_broker_enabled else "local_only"
+            if existing_handle is None:
+                return {"status": "ok", "reason": "deleted_artifact_not_indexed", "missing": False}
+            guard()
+            missing_handle, command = self.artifacts.ensure_missing_with_unregister(
+                existing_handle,
+                ArtifactPrincipal(identity.user_id, identity.local_device_id),
+                {
+                    "operation": "unregister_binding",
+                    "binding_display": relative,
+                    "reason": "artifact_file_deleted",
+                    "does_not_include_raw_text": True,
+                },
             )
-            existing.updated_at = now_iso()
-            self.state.upsert_resource(existing)
+            guard()
+            deactivate_artifact_member(
+                self.state,
+                missing_handle.local_artifact_id,
+            )
+            self._deprecate_projection(missing_handle.local_artifact_id, "artifact_file_deleted")
             return {
                 "status": "ok",
-                "resource_id": existing.resource_id,
-                "resource_type": existing.resource_type,
-                "content_hash": existing.source.last_known_hash,
-                "revoked": True,
+                "local_artifact_id": missing_handle.local_artifact_id,
+                **artifact_command_reference(command),
+                "content_hash": missing_handle.full_content_digest,
+                "missing": True,
+                "canonical_revoke_requested": False,
             }
 
-        text = read_text_limited(path, min(max(32768, policies.max_read_bytes), 262144))
+        source_version, excerpt = stable_full_file_snapshot(
+            path,
+            min(max(32768, policies.max_read_bytes), 262144),
+            cancel_check=guard,
+        )
+        guard()
+        text = excerpt.decode("utf-8", errors="replace")
         if classification_override is None:
             raise DesignThinkingLLMError("design_artifact_batch_classification_missing")
         classification = classification_override
+        guard()
         if classification.get("artifact_disposition") == "parent_member":
-            self._record_member(relative, classification, observation, workspace)
+            handle = self._register_artifact(
+                artifact_observation,
+                source_version,
+                workspace,
+                classification,
+                claim_type="artifact_member",
+            )
+            self._record_member(handle, source_version, relative, classification, observation, workspace)
             self._record_negative(relative, classification, observation)
-            existing = find_design_artifact(self.state, workspace.workspace_id, relative)
-            revoked = False
-            resource_id = ""
-            if existing is not None:
-                existing.status = "revoked"
-                existing.access.publish_state = "revoked"
-                existing.source.metadata["tombstone"] = True
-                existing.source.metadata["lifecycle_state"] = "superseded"
-                existing.source.metadata["central_revoke_status"] = (
-                    "pending" if policies.upload_enabled and policies.team_broker_enabled else "local_only"
-                )
-                self.state.upsert_resource(existing)
-                revoked = True
-                resource_id = existing.resource_id
+            self._deprecate_projection(handle.local_artifact_id, "reclassified_as_artifact_member")
             return {
                 "status": "ok",
                 "reason": "child_artifact_attached_to_parent",
-                "resource_id": resource_id,
-                "revoked": revoked,
-                "publish": False,
+                "local_artifact_id": handle.local_artifact_id,
+                **artifact_command_reference(None),
                 "artifact_member": True,
                 "parent_object_key": classification.get("parent_object_key", ""),
                 "classification": compact_classification(classification),
             }
         if not classification.get("is_design_artifact"):
             self._record_negative(relative, classification, observation)
-            existing = find_design_artifact(self.state, workspace.workspace_id, relative)
-            if existing is not None:
-                existing.status = "revoked"
-                existing.access.publish_state = "revoked"
-                existing.source.metadata["tombstone"] = True
-                existing.source.metadata["lifecycle_state"] = "superseded"
-                existing.source.metadata["rejected_at"] = now_iso()
-                existing.source.metadata["central_revoke_status"] = (
-                    "pending" if policies.upload_enabled and policies.team_broker_enabled else "local_only"
+            if existing_handle is not None:
+                guard()
+                detached = self.artifacts.detach_route_claim(
+                    existing_handle,
+                    "design_thinking",
                 )
-                self.state.upsert_resource(existing)
+                guard()
+                deactivate_artifact_member(
+                    self.state,
+                    detached.local_artifact_id,
+                )
+                self._deprecate_projection(
+                    detached.local_artifact_id,
+                    "artifact_reclassified_as_non_design",
+                )
                 return {
                     "status": "ok",
                     "reason": "not_persistent_design_artifact",
-                    "resource_id": existing.resource_id,
-                    "resource_type": existing.resource_type,
-                    "content_hash": existing.source.last_known_hash,
-                    "revoked": True,
+                    "local_artifact_id": detached.local_artifact_id,
+                    "content_hash": detached.full_content_digest,
+                    "missing": False,
+                    "canonical_revoke_requested": False,
                     "classification": compact_classification(classification),
                 }
             return {
                 "status": "ok",
                 "reason": "not_persistent_design_artifact",
-                "revoked": False,
+                "missing": False,
                 "classification": compact_classification(classification),
             }
 
@@ -339,18 +448,31 @@ class DesignArtifactIndexer:
             source="design_artifact_classifier",
             reason=str(classification.get("reason", ""))[:500],
         )
-        reader = LocalSourceReader(policies)
-        resource = reader.manifest_for_file(
-            path,
-            Path(workspace.root_path),
+        handle = self._register_artifact(
+            artifact_observation,
+            source_version,
+            workspace,
+            classification,
+            claim_type="design_artifact",
+        )
+        scope = self._scope_attestation(identity, workspace)
+        existing = self.state.find_artifact_view(
+            handle.local_artifact_id,
+            "design_thinking",
+            str(scope["scope_ref"]),
+        )
+        resource = self._project_design_manifest(
+            handle,
+            source_version,
             identity,
             workspace,
-            space="workspace",
-            explicit_artifact=True,
-            resource_type_override="design_artifact",
-            local_hints=hints,
+            policies,
+            relative,
+            path,
+            hints,
+            classification,
+            existing,
         )
-        existing = self.state.find_resource(resource.resource_id)
         metadata = resource.source.metadata
         artifact_members = self._members_for_parent(workspace.workspace_id, classification["design_object_key"])
         metadata.update(
@@ -370,8 +492,11 @@ class DesignArtifactIndexer:
                 "module_terms": classification.get("module_terms", []),
                 "document_role": classification.get("document_role", "unknown"),
                 "lifecycle_state": classification.get("lifecycle_state", "unknown"),
-                "governed_scope_type": "project",
-                "governed_scope_id": workspace.workspace_id,
+                "governed_scope_type": scope["scope_type"],
+                "governed_scope_id": scope["scope_id"],
+                "governed_scope_ref": scope["scope_ref"],
+                "scope_acl_version": scope["acl_version"],
+                "scope_lifecycle_epoch": scope["lifecycle_epoch"],
                 "scope_relation": "current_scope",
                 "binding_status": "bound",
                 "binding_basis": ["governed_artifact"],
@@ -385,7 +510,6 @@ class DesignArtifactIndexer:
                 "classification_reason": str(classification.get("reason", ""))[:500],
                 "tombstone": False,
                 "does_not_upload_raw_text": True,
-                "manifest_only_publish": True,
             }
         )
         resource.content_index.summary = summary
@@ -402,54 +526,310 @@ class DesignArtifactIndexer:
         resource.quality.review_state = "auto"
         resource.created_at = existing.created_at if existing else resource.created_at
         resource.updated_at = now_iso()
-        self.state.upsert_resource(resource)
+        self.state.upsert_artifact_view(
+            handle,
+            route_scope="design_thinking",
+            scope_ref=str(scope["scope_ref"]),
+            resource=resource,
+        )
+        command = self._enqueue_publish(
+            handle,
+            identity,
+            workspace,
+            policies,
+            relative,
+            classification,
+            source_version,
+            artifact_role="design_artifact",
+        )
         return {
             "status": "ok",
-            "resource_id": resource.resource_id,
+            "local_artifact_id": handle.local_artifact_id,
+            **artifact_command_reference(command),
             "resource_type": resource.resource_type,
             "content_hash": resource.source.last_known_hash,
-            "publish": True,
-            "revoked": False,
             "classification": compact_classification(classification),
         }
 
+    def _artifact_observation(
+        self,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        path: Path,
+        relative: str,
+    ) -> ArtifactObservation:
+        root = Path(workspace.root_path).resolve()
+        return workspace_file_observation(
+            principal=ArtifactPrincipal(
+                identity.user_id,
+                identity.local_device_id,
+            ),
+            workspace_root=root,
+            path=path,
+            binding_display=relative,
+        )
+
+    def _register_artifact(
+        self,
+        observation: ArtifactObservation,
+        source_version: ArtifactVersion,
+        workspace: WorkspaceRecord,
+        classification: dict[str, Any],
+        *,
+        claim_type: str,
+    ) -> ArtifactHandle:
+        identity = self.state.require_identity()
+        if (
+            identity.user_id != observation.principal.user_id
+            or identity.local_device_id != observation.principal.endpoint_id
+        ):
+            raise GovernanceAuthorizationError("artifact_observation_principal_mismatch")
+        scope = self._scope_attestation(identity, workspace)
+        return self.artifacts.resolve_or_register(
+            observation,
+            source_version,
+            ArtifactRouteClaim(
+                route_scope="design_thinking",
+                claim_type=claim_type,
+                metadata={
+                    "governed_scope_type": scope["scope_type"],
+                    "governed_scope_id": scope["scope_id"],
+                    "governed_scope_ref": scope["scope_ref"],
+                    "scope_acl_version": scope["acl_version"],
+                    "scope_lifecycle_epoch": scope["lifecycle_epoch"],
+                    "design_domain": classification.get("design_domain", ""),
+                    "object_kind": classification.get("object_kind", ""),
+                    "object_level": classification.get("object_level", ""),
+                    "design_object_key": classification.get("design_object_key", ""),
+                    "parent_object_key": classification.get("parent_object_key", ""),
+                    "document_role": classification.get("document_role", "unknown"),
+                    "lifecycle_state": classification.get("lifecycle_state", "unknown"),
+                    "module_terms": classification.get("module_terms", []),
+                },
+            ),
+        )
+
+    def _enqueue_publish(
+        self,
+        handle: ArtifactHandle,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        policies: LocalPolicies,
+        relative: str,
+        classification: dict[str, Any],
+        source_version: ArtifactVersion,
+        *,
+        artifact_role: str,
+    ) -> ArtifactCommandHandle | None:
+        if not (policies.upload_enabled and policies.team_broker_enabled):
+            return None
+        scope = self._scope_attestation(identity, workspace)
+        visibility = "project" if policies.share_enabled and scope["project_scope"] else "private"
+        scope_ref = str(scope["scope_ref"]) if visibility == "project" else ""
+        root = Path(workspace.root_path).resolve()
+        repo_fingerprint = repo_fingerprint_for_path(root)
+        compact_manifest = {
+            "schema_version": "artifact_manifest.v1",
+            "resource_type": "design_artifact",
+            "route_scope": "design_thinking",
+            "title": str(
+                classification.get("canonical_name")
+                or Path(relative).stem
+            )[:120],
+            "description": str(classification.get("summary", ""))[:12000],
+            "artifact_role": artifact_role,
+            "binding_display": relative,
+            "repo_fingerprint": repo_fingerprint,
+            "governed_scope_type": scope["scope_type"],
+            "governed_scope_id": scope["scope_id"],
+            "governed_scope_ref": scope["scope_ref"],
+            "scope_acl_version": scope["acl_version"],
+            "scope_lifecycle_epoch": scope["lifecycle_epoch"],
+            "design_domain": classification.get("design_domain", ""),
+            "object_kind": classification.get("object_kind", ""),
+            "object_level": classification.get("object_level", ""),
+            "design_object_key": classification.get("design_object_key", ""),
+            "parent_object_key": classification.get("parent_object_key", ""),
+            "canonical_name": classification.get("canonical_name", ""),
+            "summary": str(classification.get("summary", ""))[:12000],
+            "module_terms": classification.get("module_terms", []),
+            "document_role": classification.get("document_role", "unknown"),
+            "lifecycle_state": classification.get("lifecycle_state", "unknown"),
+            "full_version_digest": source_version.full_content_digest,
+            "does_not_include_raw_text": True,
+        }
+        payload = {
+            "operation": "publish_manifest",
+            "bytes_hashed": source_version.bytes_hashed,
+            "file_size": source_version.file_size,
+            "visibility": visibility,
+            "scope_ref": scope_ref,
+            "canonical_key": workspace_file_canonical_key(
+                repo_fingerprint,
+                relative,
+            ),
+            "manifest": compact_manifest,
+            "read_operations": ["summary", "search", "line_range", "full_text"],
+            "read_principals": [identity.user_id],
+            # Canonical private partitioning keeps record.scope_ref empty, but
+            # read-through still requires the independently governed owner
+            # scope carried by the exact source binding grant.
+            "read_scopes": [str(scope["scope_ref"])],
+            "acl_version": int(scope["acl_version"]),
+            "scope_lifecycle_epoch": int(scope["lifecycle_epoch"]),
+            "does_not_include_raw_text": True,
+            "artifact_view_id": artifact_route_view_id(
+                handle.local_artifact_id,
+                "design_thinking",
+                str(scope["scope_ref"]),
+            ),
+            "route_scope": "design_thinking",
+            "view_scope_ref": str(scope["scope_ref"]),
+        }
+        return self.artifacts.enqueue_command(
+            handle,
+            "publish_manifest",
+            ArtifactPrincipal(identity.user_id, identity.local_device_id),
+            payload,
+        )
+
+    def _project_design_manifest(
+        self,
+        handle: ArtifactHandle,
+        source_version: ArtifactVersion,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        policies: LocalPolicies,
+        relative: str,
+        path: Path,
+        hints: LocalExtractionHints,
+        classification: dict[str, Any],
+        existing: ResourceManifest | None,
+    ) -> ResourceManifest:
+        scope = self._scope_attestation(identity, workspace)
+        shared = bool(policies.share_enabled and scope["project_scope"])
+        publish_state = "shared" if shared else "private"
+        principals = [f"user:{identity.user_id}"]
+        if shared:
+            principals.append(f"scope:{scope['scope_ref']}")
+        resource = ResourceManifest(
+            resource_id=handle.local_artifact_id,
+            resource_type="design_artifact",
+            title=str(classification.get("canonical_name") or path.stem),
+            description=hints.summary,
+            owner_user_id=identity.user_id,
+            space="workspace" if shared else "personal",
+            workspace_id=workspace.workspace_id,
+            visibility="workspace" if shared else "private",
+            source=ResourceSource(
+                source_type="local_artifact",
+                locator="",
+                path_display=relative,
+                repo_fingerprint=repo_fingerprint_for_path(Path(workspace.root_path)),
+                relative_path=relative,
+                owner_endpoint_id=identity.local_device_id,
+                last_known_hash=source_version.full_content_digest,
+                metadata={
+                    "identity_kind": "local_artifact",
+                    "local_artifact_id": handle.local_artifact_id,
+                    "artifact_record_revision": handle.record_revision,
+                    "binding_id": handle.binding_id,
+                    "full_version_digest": source_version.full_content_digest,
+                    "bytes_hashed": source_version.bytes_hashed,
+                    "file_size": source_version.file_size,
+                    "stable_read_proof": source_version.stable_read_proof,
+                    "local_preprocess": hints.metadata(),
+                    "grant_scope_ref": scope["scope_ref"],
+                    "grant_acl_version": int(scope["acl_version"]),
+                    "grant_scope_lifecycle_epoch": int(scope["lifecycle_epoch"]),
+                },
+            ),
+            content_strategy=ContentStrategy(
+                mode="source_read",
+                max_bytes=policies.max_read_bytes,
+                allowed_load_modes=["summary", "search", "line_range", "full_text"],
+            ),
+            access=AccessPolicy(
+                discover=principals[:],
+                read=principals[:],
+                publish_state=publish_state,
+                permission_hint="artifact_registry_grant_required",
+            ),
+            content_index=ContentIndex(
+                summary=hints.summary,
+                tags=hints.tags,
+                intents=hints.intents,
+                examples=dedupe_strings(
+                    [*classification.get("examples", []), f"当前 {classification['canonical_name']} 的实际方案是什么？"],
+                    4,
+                ),
+            ),
+            quality=ResourceQuality(
+                confidence=float(classification.get("confidence", 0.0)),
+                review_state="auto",
+            ),
+            status=publish_state,
+            created_at=existing.created_at if existing else now_iso(),
+            updated_at=now_iso(),
+        )
+        return resource
+
+    def _deprecate_projection(self, local_artifact_id: str, reason: str) -> None:
+        del reason
+        self.state.remove_artifact_route_views(
+            local_artifact_id,
+            "design_thinking",
+        )
+
     def _record_member(
         self,
+        handle: ArtifactHandle,
+        source_version: ArtifactVersion,
         relative: str,
         classification: dict[str, Any],
         observation: dict[str, Any],
         workspace: WorkspaceRecord,
     ) -> None:
         path = self.state.paths.runtime_design_thinking / "artifact-members.json"
-        data = self.state.store.read_json(path, {"schema_version": "design_artifact_members.v1", "members": {}})
-        members = dict(data.get("members", {}))
-        member_id = stable_member_id(workspace.workspace_id, relative)
-        members[member_id] = {
-            "member_id": member_id,
-            "workspace_id": workspace.workspace_id,
-            "relative_path": relative,
-            "content_hash": str(observation.get("observed_content_hash", "")),
-            "title": classification.get("canonical_name", ""),
-            "summary": classification.get("summary", ""),
-            "design_domain": classification.get("design_domain", ""),
-            "object_kind": classification.get("object_kind", ""),
-            "design_object_key": classification.get("design_object_key", ""),
-            "canonical_name": classification.get("canonical_name", ""),
-            "parent_object_key": classification.get("parent_object_key", ""),
-            "parent_canonical_name": classification.get("parent_canonical_name", ""),
-            "module_terms": classification.get("module_terms", []),
-            "document_role": classification.get("document_role", "unknown"),
-            "lifecycle_state": classification.get("lifecycle_state", "unknown"),
-            "status": "active",
-            "updated_at": now_iso(),
-            "raw_file_content_stored": False,
-            "absolute_path_stored": False,
-        }
-        self.state.store.write_json(
-            path,
-            {"schema_version": "design_artifact_members.v1", "updated_at": now_iso(), "members": members},
-        )
-        for resource in self.state.list_resources():
+        member_id = stable_member_id(handle.local_artifact_id)
+        with self.state.store.lock():
+            data = self.state.store.read_json(
+                path,
+                {"schema_version": "design_artifact_members.v1", "members": {}},
+            )
+            members = dict(data.get("members", {}))
+            members[member_id] = {
+                "member_id": member_id,
+                "workspace_id": workspace.workspace_id,
+                "artifact_ref": {
+                    "identity_kind": "local_artifact",
+                    "artifact_id": handle.local_artifact_id,
+                },
+                "full_version_digest": source_version.full_content_digest,
+                "binding_display": relative,
+                "title": classification.get("canonical_name", ""),
+                "summary": classification.get("summary", ""),
+                "design_domain": classification.get("design_domain", ""),
+                "object_kind": classification.get("object_kind", ""),
+                "design_object_key": classification.get("design_object_key", ""),
+                "canonical_name": classification.get("canonical_name", ""),
+                "parent_object_key": classification.get("parent_object_key", ""),
+                "parent_canonical_name": classification.get("parent_canonical_name", ""),
+                "module_terms": classification.get("module_terms", []),
+                "document_role": classification.get("document_role", "unknown"),
+                "lifecycle_state": classification.get("lifecycle_state", "unknown"),
+                "status": "active",
+                "updated_at": now_iso(),
+                "raw_file_content_stored": False,
+                "absolute_path_stored": False,
+            }
+            self.state.store.write_json(
+                path,
+                {"schema_version": "design_artifact_members.v1", "updated_at": now_iso(), "members": members},
+            )
+        for resource in self.state.list_artifact_views(
+            route_scope="design_thinking"
+        ):
             if (
                 resource.resource_type != "design_artifact"
                 or resource.workspace_id != workspace.workspace_id
@@ -461,9 +841,40 @@ class DesignArtifactIndexer:
                 workspace.workspace_id,
                 str(classification.get("parent_object_key", "")),
             )
-            resource.source.metadata["route_auto_publish_status"] = "pending"
             resource.updated_at = now_iso()
-            self.state.upsert_resource(resource)
+            self._persist_design_view(resource)
+
+    def _persist_design_view(self, resource: ResourceManifest) -> None:
+        record = self.artifacts.get_record(resource.resource_id)
+        if record is None:
+            raise KeyError("design_artifact_registry_record_missing")
+        binding_id = str(resource.source.metadata.get("binding_id", ""))
+        binding = next(
+            (
+                item
+                for item in record.get("bindings", [])
+                if str(item.get("binding_id", "")) == binding_id
+            ),
+            None,
+        )
+        if binding is None:
+            raise KeyError("design_artifact_binding_missing")
+        scope_ref = str(
+            resource.source.metadata.get("governed_view_scope_ref", "")
+        )
+        if not scope_ref:
+            raise KeyError("design_artifact_governed_view_scope_ref_missing")
+        self.state.upsert_artifact_view(
+            ArtifactHandle(
+                resource.resource_id,
+                int(record["record_revision"]),
+                binding_id,
+                str(record["source_version"]["full_content_digest"]),
+            ),
+            route_scope="design_thinking",
+            scope_ref=scope_ref,
+            resource=resource,
+        )
 
     def _members_for_parent(self, workspace_id: str, parent_object_key: str) -> list[dict[str, Any]]:
         data = self.state.store.read_json(
@@ -480,14 +891,18 @@ class DesignArtifactIndexer:
                 continue
             result.append(
                 {
-                    "relative_path": member.get("relative_path", ""),
-                    "content_hash": member.get("content_hash", ""),
+                    "artifact_ref": member.get("artifact_ref", {}),
+                    "full_version_digest": member.get("full_version_digest", ""),
+                    "binding_display": member.get("binding_display", ""),
                     "title": member.get("title", ""),
                     "document_role": member.get("document_role", "unknown"),
                     "module_terms": member.get("module_terms", []),
                 }
             )
-        return sorted(result, key=lambda item: str(item.get("relative_path", "")))[:100]
+        return sorted(
+            result,
+            key=lambda item: str(dict(item.get("artifact_ref", {})).get("artifact_id", "")),
+        )[:100]
 
     def _record_negative(
         self,
@@ -495,18 +910,19 @@ class DesignArtifactIndexer:
         classification: dict[str, Any],
         observation: dict[str, Any],
     ) -> None:
-        data = self.state.store.read_json(self.negative_cache_path, {"items": {}})
-        items = dict(data.get("items", {}))
         key = str(observation.get("observation_id", relative))
-        items[key] = {
-            "relative_path": relative,
-            "source_fingerprint": str(observation.get("source_fingerprint", "")),
-            "reason": str(classification.get("reason", "not_design_artifact"))[:500],
-            "confidence": float(classification.get("confidence", 0.0)),
-            "updated_at": now_iso(),
-            "raw_file_content_stored": False,
-        }
-        self.state.store.write_json(self.negative_cache_path, {"updated_at": now_iso(), "items": items})
+        with self.state.store.lock():
+            data = self.state.store.read_json(self.negative_cache_path, {"items": {}})
+            items = dict(data.get("items", {}))
+            items[key] = {
+                "relative_path": relative,
+                "source_fingerprint": str(observation.get("source_fingerprint", "")),
+                "reason": str(classification.get("reason", "not_design_artifact"))[:500],
+                "confidence": float(classification.get("confidence", 0.0)),
+                "updated_at": now_iso(),
+                "raw_file_content_stored": False,
+            }
+            self.state.store.write_json(self.negative_cache_path, {"updated_at": now_iso(), "items": items})
 
 
 def validate_artifact_classification(raw: dict[str, Any]) -> dict[str, Any]:
@@ -590,34 +1006,39 @@ def validate_artifact_classification(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def find_design_artifact(state: LocalState, workspace_id: str, relative_path: str) -> ResourceManifest | None:
-    normalized = relative_path.replace("\\", "/").casefold()
-    for resource in state.list_resources():
-        if (
-            resource.resource_type == "design_artifact"
-            and resource.workspace_id == workspace_id
-            and resource.source.relative_path.replace("\\", "/").casefold() == normalized
-        ):
-            return resource
-    return None
+def stable_member_id(local_artifact_id: str) -> str:
+    return stable_id("artifact_member", local_artifact_id)
 
 
-def stable_member_id(workspace_id: str, relative_path: str) -> str:
-    return stable_id("artifact_member", f"{workspace_id}:{relative_path.replace('\\', '/').casefold()}")
+def artifact_command_reference(command: ArtifactCommandHandle | None) -> dict[str, str]:
+    if command is None:
+        return {"artifact_command_id": ""}
+    return {
+        "artifact_command_id": command.command_id,
+        "artifact_command_payload_hash": command.command_payload_hash,
+        "artifact_command_status": command.status,
+    }
 
 
-def deactivate_artifact_member(state: LocalState, workspace_id: str, relative_path: str) -> None:
+def deactivate_artifact_member(state: LocalState, local_artifact_id: str) -> None:
     path = state.paths.runtime_design_thinking / "artifact-members.json"
-    data = state.store.read_json(path, {"schema_version": "design_artifact_members.v1", "members": {}})
-    members = dict(data.get("members", {}))
-    member_id = stable_member_id(workspace_id, relative_path)
-    member = dict(members.get(member_id, {}))
-    if not member:
-        return
-    member["status"] = "deleted"
-    member["updated_at"] = now_iso()
-    members[member_id] = member
-    state.store.write_json(path, {"schema_version": "design_artifact_members.v1", "updated_at": now_iso(), "members": members})
+    member_id = stable_member_id(local_artifact_id)
+    with state.store.lock():
+        data = state.store.read_json(
+            path,
+            {"schema_version": "design_artifact_members.v1", "members": {}},
+        )
+        members = dict(data.get("members", {}))
+        member = dict(members.get(member_id, {}))
+        if not member:
+            return
+        member["status"] = "deleted"
+        member["updated_at"] = now_iso()
+        members[member_id] = member
+        state.store.write_json(
+            path,
+            {"schema_version": "design_artifact_members.v1", "updated_at": now_iso(), "members": members},
+        )
 
 
 def compact_classification(value: dict[str, Any]) -> dict[str, Any]:

@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ..contracts.utils import now_iso, stable_id
-from .event_definitions import event_default_interval, hook_event_intervals, prepare_event_payload
+from .event_definitions import event_default_interval, prepare_event_payload
 
 HOOK_ADAPTER_VERSION = "agent_hooks.v1"
+_OBSERVED_ORDER_LOCK = threading.Lock()
+_LAST_OBSERVED_ORDER = 0
 
 
 @dataclass(frozen=True)
@@ -19,9 +23,6 @@ class NormalizedAgentHookEvent:
     min_interval_seconds: int
     payload: dict[str, Any]
 
-
-# Backward-compatible public view; the source of truth is EventDefinitionRegistry.
-EVENT_MIN_INTERVAL_SECONDS = hook_event_intervals()
 
 TEXT_KEYS = {
     "prompt",
@@ -50,12 +51,19 @@ def normalize_agent_hook(
     native_hook_event: str,
     raw_input: dict[str, Any] | None = None,
     workspace_path: str = "",
+    observed_order: int | None = None,
 ) -> list[NormalizedAgentHookEvent]:
     agent = normalize_agent_name(agent_name)
     native_event = (native_hook_event or "").strip()
     payload = raw_input or {}
     workspace = infer_workspace_path(payload, workspace_path)
-    common = common_payload(agent, native_event, payload, workspace)
+    common = common_payload(
+        agent,
+        native_event,
+        payload,
+        workspace,
+        observed_order=observed_order,
+    )
     key = canonical_event_key(native_event)
     events: list[NormalizedAgentHookEvent] = []
 
@@ -229,8 +237,6 @@ def normalize_agent_hook(
                 provenance="workspace_change_hint_unverified",
             )
 
-    if not events and native_event:
-        add("agent_tool_use_observed", {"unmapped_native_hook": native_event})
     return events
 
 
@@ -249,13 +255,25 @@ def infer_workspace_path(payload: dict[str, Any], explicit_workspace_path: str =
     return "."
 
 
-def common_payload(agent_name: str, native_hook_event: str, payload: dict[str, Any], workspace_path: str) -> dict[str, Any]:
+def common_payload(
+    agent_name: str,
+    native_hook_event: str,
+    payload: dict[str, Any],
+    workspace_path: str,
+    *,
+    observed_order: int | None = None,
+) -> dict[str, Any]:
     return {
         "adapter_version": HOOK_ADAPTER_VERSION,
         "agent_name": agent_name,
         "native_hook_event": native_hook_event,
         "event_source": f"{agent_name}_hook",
         "observed_at": now_iso(),
+        "observed_order": (
+            int(observed_order)
+            if observed_order is not None and int(observed_order) > 0
+            else next_observed_order()
+        ),
         "workspace_path_hint": workspace_path,
         "native_payload_keys": sorted(str(key) for key in payload.keys()),
         "raw_text_included": False,
@@ -269,14 +287,34 @@ def opaque_conversation_refs(agent_name: str, workspace_path: str, payload: dict
     window_value = first_scalar(payload, ["window_id", "windowId", "conversation_id", "conversationId", "session_id", "sessionId"])
     transcript_value = first_scalar(payload, ["transcript_path", "agent_transcript_path", "transcriptPath"])
     cursor_value = first_scalar(payload, ["last_message_cursor", "message_cursor", "generation_id", "generationId"])
-    seed = f"{agent_name}:{workspace_path}"
+    # A native conversation keeps the same identity when it changes cwd or
+    # touches another enabled workspace.  Workspace membership is tracked by
+    # WindowActivityTracker and must never participate in the identity hash.
+    seed = agent_name
     return {
         "session_id_hash": stable_id("session", f"{seed}:{session_value or window_value or 'unknown'}"),
         "window_id_hash": stable_id("window", f"{seed}:{window_value or session_value or 'default'}"),
         "transcript_ref_id": stable_id("transcript", f"{agent_name}:{transcript_value}") if transcript_value else "",
         "conversation_cursor_hash": stable_id("cursor", f"{agent_name}:{cursor_value}") if cursor_value else "",
+        "session_identity_reliable": bool(session_value),
+        "window_identity_reliable": bool(window_value or session_value),
         "raw_identifiers_included": False,
     }
+
+
+def next_observed_order() -> int:
+    """Return a high-resolution order with process-local monotonicity.
+
+    SQLite applies it as a stale-write fence.  Wall-clock nanoseconds make
+    independently spawned hook processes comparable in normal operation, but
+    this is not advertised as a distributed total-order clock.
+    """
+
+    global _LAST_OBSERVED_ORDER
+    candidate = time.time_ns()
+    with _OBSERVED_ORDER_LOCK:
+        _LAST_OBSERVED_ORDER = max(candidate, _LAST_OBSERVED_ORDER + 1)
+        return _LAST_OBSERVED_ORDER
 
 
 def first_scalar(payload: dict[str, Any], keys: list[str]) -> str:

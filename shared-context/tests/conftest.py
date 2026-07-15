@@ -8,9 +8,6 @@ def isolate_llm_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SHARED_CONTEXT_AUTOLOAD_ENV_FILES", "0")
     monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH", "1")
     for key in [
-        "CHAT_API_KEY",
-        "CHAT_ENDPOINT",
-        "CHAT_MODEL",
         "SHARED_CONTEXT_TEAM_ENV_FILE",
         "SHARED_CONTEXT_ENV_FILE",
         "SHARED_CONTEXT_CENTRAL_LLM_API_KEY",

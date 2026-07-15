@@ -19,12 +19,12 @@ class AuthManager:
         env_token = os.environ.get("SHARED_CONTEXT_HTTP_TOKEN", "").strip()
         if env_token:
             return env_token
-        data = self.store.read_json(self.auth_file, {})
-        token = str(data.get("token", "")).strip()
-        if token:
-            return token
-        token = secrets.token_urlsafe(32)
         with self.store.lock():
+            data = self.store.read_json(self.auth_file, {})
+            token = str(data.get("token", "")).strip()
+            if token:
+                return token
+            token = secrets.token_urlsafe(32)
             self.store.write_json(self.auth_file, {"token": token})
         return token
 
@@ -40,4 +40,3 @@ def bearer_header(token: str) -> dict[str, str]:
 
 def token_from_path(root: Path) -> str:
     return AuthManager(ContextPaths(root)).get_or_create_token()
-

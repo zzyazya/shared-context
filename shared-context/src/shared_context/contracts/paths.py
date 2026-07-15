@@ -56,10 +56,6 @@ class ContextPaths:
         return self.root / "resources.local.json"
 
     @property
-    def owner_allowlist(self) -> Path:
-        return self.root / "owner-allowlist.json"
-
-    @property
     def runtime(self) -> Path:
         return self.root / "runtime"
 
@@ -112,24 +108,12 @@ class ContextPaths:
         return self.queue / "access-requests"
 
     @property
-    def local_generated_resources(self) -> Path:
+    def local_resources_root(self) -> Path:
         return self.root / "resources"
-
-    @property
-    def local_design_resources(self) -> Path:
-        return self.local_generated_resources / "design-thinking"
 
     @property
     def runtime_design_thinking(self) -> Path:
         return self.runtime / "design-thinking"
-
-    @property
-    def queue_design_thinking(self) -> Path:
-        return self.queue / "routes" / "design_thinking"
-
-    @property
-    def queue_design_publish(self) -> Path:
-        return self.queue / "central-publish" / "design_thinking.jsonl"
 
     @property
     def conversation_inbox(self) -> Path:
@@ -192,14 +176,6 @@ class ContextPaths:
         return self.team_resources / "authorized_summaries"
 
     @property
-    def team_generated_resources(self) -> Path:
-        return self.team_resources / "generated"
-
-    @property
-    def team_design_proposals(self) -> Path:
-        return self.team_root / "proposals" / "design-thinking"
-
-    @property
     def team_indexes_root(self) -> Path:
         return self.team_root / "indexes"
 
@@ -222,14 +198,6 @@ class ContextPaths:
     @property
     def team_search_by_question_type(self) -> Path:
         return self.team_search_index / "by_question_type"
-
-    @property
-    def team_search_by_design_object(self) -> Path:
-        return self.team_search_index / "by_design_object"
-
-    @property
-    def team_search_by_artifact_member(self) -> Path:
-        return self.team_search_index / "by_artifact_member"
 
     @property
     def team_search_lexical(self) -> Path:
@@ -294,10 +262,8 @@ class ContextPaths:
             self.central_search_candidates_cache,
             self.local_search_cache,
             self.requests_outbox,
-            self.local_generated_resources,
-            self.local_design_resources,
+            self.local_resources_root,
             self.runtime_design_thinking,
-            self.queue_design_thinking,
             self.conversation_inbox,
             self.conversation_inbox_index.parent,
             self.artifact_inbox,
@@ -311,8 +277,6 @@ class ContextPaths:
             self.team_steward_actions,
             self.team_maintenance_jobs,
             self.team_authorized_summaries,
-            self.team_generated_resources,
-            self.team_design_proposals,
             self.team_indexes_root,
             self.team_search_index,
             self.team_search_generations,
@@ -323,8 +287,6 @@ class ContextPaths:
             self.team_index_by_intent,
             self.team_index_by_type,
             self.team_search_by_question_type,
-            self.team_search_by_design_object,
-            self.team_search_by_artifact_member,
             self.team_search_lexical,
             self.team_search_terms,
             self.team_search_entities,

@@ -7,16 +7,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ..contracts.models import WorkspaceRecord
+from ..contracts.models import Identity, WorkspaceRecord
 from ..contracts.utils import now_iso, sha256_text, stable_id
 from .artifact_provenance import transcript_artifact_observations
+from .conversation_attribution import is_quoted_or_forwarded_text
 from .state import LocalState
 
 
-INBOX_SCHEMA_VERSION = "conversation_inbox.v1"
+INBOX_SCHEMA_VERSION = "conversation_inbox.v2"
 INBOX_RETENTION_DAYS = 14
-INBOX_PRUNE_INTERVAL_SECONDS = 24 * 60 * 60
 INBOX_TEXT_LIMIT = 12000
+INBOX_RETENTION_SECONDS = INBOX_RETENTION_DAYS * 24 * 60 * 60
 
 
 class ConversationInbox:
@@ -28,6 +29,22 @@ class ConversationInbox:
         self.root = state.paths.conversation_inbox
         self.index_path = state.paths.conversation_inbox_index
 
+    @staticmethod
+    def _empty_index() -> dict[str, Any]:
+        return {
+            "schema_version": INBOX_SCHEMA_VERSION,
+            "windows": {},
+            "next_retention_due_epoch": 0,
+        }
+
+    def _read_index(self) -> dict[str, Any]:
+        data = self.store.read_json(self.index_path, self._empty_index())
+        if data.get("schema_version") != INBOX_SCHEMA_VERSION:
+            raise RuntimeError("conversation_inbox_schema_reset_required")
+        if not isinstance(data.get("windows"), dict):
+            raise RuntimeError("conversation_inbox_index_invalid")
+        return data
+
     def capture(
         self,
         agent_name: str,
@@ -35,7 +52,10 @@ class ConversationInbox:
         raw_input: dict[str, Any],
         workspace: WorkspaceRecord,
         safe_refs: dict[str, Any],
+        identity: Identity,
     ) -> dict[str, Any]:
+        if not identity.user_id or not identity.local_device_id or not identity.team_id:
+            raise ValueError("authenticated_conversation_attribution_required")
         window_id_hash = str(safe_refs.get("window_id_hash", ""))
         session_id_hash = str(safe_refs.get("session_id_hash", ""))
         inbox_ref_id = self.ref_id(workspace.workspace_id, agent_name, window_id_hash, session_id_hash)
@@ -67,9 +87,13 @@ class ConversationInbox:
         dedupe_key = sha256_text(f"{role}:{content_hash}:{turn_ref}") if turn_ref else ""
 
         with self.store.lock():
-            data = self.store.read_json(self.index_path, {"schema_version": INBOX_SCHEMA_VERSION, "windows": {}})
+            data = self._read_index()
             windows = dict(data.get("windows", {}))
             current = dict(windows.get(inbox_ref_id, {}))
+            capture_epoch = max(
+                now_epoch,
+                int(current.get("last_capture_epoch", 0) or 0),
+            )
             recent_keys = list(current.get("recent_dedupe_keys", []))
             duplicate = bool(dedupe_key and dedupe_key in recent_keys)
             if not turn_ref:
@@ -96,11 +120,18 @@ class ConversationInbox:
                 "session_id_hash": session_id_hash,
                 "cursor": cursor,
                 "role": role,
+                "speaker_role": role,
+                "actor_user_id": identity.user_id if role == "user" else "",
+                "authenticated_user_id": identity.user_id,
+                "authenticated_endpoint_id": identity.local_device_id,
+                "authenticated_team_id": identity.team_id,
+                "attribution_status": "authenticated_owner" if role == "user" else "authenticated_non_owner",
+                "quoted_or_forwarded": is_quoted_or_forwarded_text(cleaned),
                 "text": cleaned,
                 "content_hash": content_hash,
                 "turn_ref_hash": stable_id("turn", turn_ref) if turn_ref else "",
                 "observed_at": observed_at,
-                "captured_at_epoch": now_epoch,
+                "captured_at_epoch": capture_epoch,
                 "native_hook_event": str(native_hook_event),
                 "retention_days": INBOX_RETENTION_DAYS,
                 "central_publish_forbidden": True,
@@ -113,6 +144,9 @@ class ConversationInbox:
                     "schema_version": INBOX_SCHEMA_VERSION,
                     "inbox_ref_id": inbox_ref_id,
                     "workspace_id": workspace.workspace_id,
+                    "authenticated_user_id": identity.user_id,
+                    "authenticated_endpoint_id": identity.local_device_id,
+                    "authenticated_team_id": identity.team_id,
                     "agent_name": normalize_agent(agent_name),
                     "window_id_hash": window_id_hash,
                     "session_id_hash": session_id_hash,
@@ -127,14 +161,19 @@ class ConversationInbox:
                         or now_epoch - INBOX_RETENTION_DAYS * 24 * 60 * 60
                     ),
                     "last_role_hash": f"{role}:{content_hash}",
-                    "last_capture_epoch": now_epoch,
+                    "last_capture_epoch": capture_epoch,
                     "recent_dedupe_keys": recent_keys[-128:],
                     "raw_text_stored_in_local_queue": True,
                     "retention_days": INBOX_RETENTION_DAYS,
+                    "next_retention_due_epoch": minimum_positive(
+                        int(current.get("next_retention_due_epoch", 0) or 0),
+                        capture_epoch + INBOX_RETENTION_SECONDS,
+                    ),
                     "updated_at": now_iso(),
                 }
             )
             windows[inbox_ref_id] = current
+            next_retention_due_epoch = earliest_retention_due(windows)
             self.store.write_json(
                 self.index_path,
                 {
@@ -142,6 +181,7 @@ class ConversationInbox:
                     "schema_version": INBOX_SCHEMA_VERSION,
                     "updated_at": now_iso(),
                     "windows": windows,
+                    "next_retention_due_epoch": next_retention_due_epoch,
                     "raw_text_in_index": False,
                 },
             )
@@ -155,7 +195,7 @@ class ConversationInbox:
         }
 
     def high_watermark(self, inbox_ref_id: str) -> int:
-        data = self.store.read_json(self.index_path, {"windows": {}})
+        data = self._read_index()
         return int(data.get("windows", {}).get(inbox_ref_id, {}).get("high_watermark", 0) or 0)
 
     def path_for(self, inbox_ref_id: str) -> Path:
@@ -171,11 +211,20 @@ class ConversationInbox:
         """Apply the local retention cutoff without changing monotonic inbox cursors."""
 
         current_epoch = int(time.time()) if now_epoch is None else int(now_epoch)
-        cutoff_epoch = current_epoch - INBOX_RETENTION_DAYS * 24 * 60 * 60
+        cutoff_epoch = current_epoch - INBOX_RETENTION_SECONDS
         checked = 0
         pruned_records = 0
         with self.store.lock():
-            data = self.store.read_json(self.index_path, {"schema_version": INBOX_SCHEMA_VERSION, "windows": {}})
+            data = self._read_index()
+            global_due = int(data.get("next_retention_due_epoch", 0) or 0)
+            if not force and (global_due <= 0 or global_due > current_epoch):
+                return {
+                    "status": "ok",
+                    "checked_windows": 0,
+                    "pruned_records": 0,
+                    "retention_days": INBOX_RETENTION_DAYS,
+                    "next_retention_due_epoch": global_due,
+                }
             windows = dict(data.get("windows", {}))
             for ref_id, item in list(windows.items()):
                 if inbox_ref_id and ref_id != inbox_ref_id:
@@ -183,8 +232,8 @@ class ConversationInbox:
                 current = dict(item)
                 if workspace_id and str(current.get("workspace_id", "")) != workspace_id:
                     continue
-                last_pruned_epoch = int(current.get("last_pruned_epoch", 0) or 0)
-                if not force and current_epoch - last_pruned_epoch < INBOX_PRUNE_INTERVAL_SECONDS:
+                next_due = int(current.get("next_retention_due_epoch", 0) or 0)
+                if not force and (next_due <= 0 or next_due > current_epoch):
                     continue
                 checked += 1
                 try:
@@ -197,7 +246,8 @@ class ConversationInbox:
                 pruned_records += removed
                 current.pop("last_prune_error", None)
                 windows[ref_id] = current
-            if checked:
+            next_retention_due_epoch = earliest_retention_due(windows)
+            if checked or next_retention_due_epoch != global_due:
                 self.store.write_json(
                     self.index_path,
                     {
@@ -205,6 +255,7 @@ class ConversationInbox:
                         "schema_version": INBOX_SCHEMA_VERSION,
                         "updated_at": now_iso(),
                         "windows": windows,
+                        "next_retention_due_epoch": next_retention_due_epoch,
                         "raw_text_in_index": False,
                         "retention_days": INBOX_RETENTION_DAYS,
                         "last_retention_run_epoch": current_epoch,
@@ -215,6 +266,7 @@ class ConversationInbox:
             "checked_windows": checked,
             "pruned_records": pruned_records,
             "retention_days": INBOX_RETENTION_DAYS,
+            "next_retention_due_epoch": earliest_retention_due(windows),
         }
 
     def _prune_window_locked(
@@ -240,7 +292,7 @@ class ConversationInbox:
                         removed += 1
                         continue
                     record_epoch = record_capture_epoch(record)
-                    if record_epoch is None or record_epoch < cutoff_epoch:
+                    if record_epoch is None or record_epoch <= cutoff_epoch:
                         removed += 1
                         pruned_through_cursor = max(pruned_through_cursor, int(record.get("cursor", 0) or 0))
                         continue
@@ -257,6 +309,11 @@ class ConversationInbox:
             if retained
             else int(current.get("high_watermark", 0) or 0) + 1
         )
+        next_retention_due_epoch = (
+            int(record_capture_epoch(retained[0]) or 0) + INBOX_RETENTION_SECONDS
+            if retained
+            else 0
+        )
         current.update(
             {
                 "last_pruned_epoch": now_epoch,
@@ -265,6 +322,11 @@ class ConversationInbox:
                 "pruned_through_cursor": pruned_through_cursor,
                 "retained_from_cursor": retained_from_cursor,
                 "retained_record_count": len(retained),
+                "retention_compaction_generation": int(
+                    current.get("retention_compaction_generation", 0) or 0
+                )
+                + int(removed > 0),
+                "next_retention_due_epoch": next_retention_due_epoch,
                 "first_observed_at": str(retained[0].get("observed_at", "")) if retained else "",
                 "retained_last_observed_at": str(retained[-1].get("observed_at", "")) if retained else "",
                 "updated_at": now_iso(),
@@ -288,6 +350,7 @@ class ConversationInbox:
         raw_input: dict[str, Any],
         workspace: WorkspaceRecord,
         safe_refs: dict[str, Any],
+        identity: Identity,
     ) -> dict[str, Any]:
         agent = normalize_agent(agent_name)
         if agent not in {"codex", "claude-code"}:
@@ -373,6 +436,7 @@ class ConversationInbox:
             },
             workspace=workspace,
             safe_refs=safe_refs,
+            identity=identity,
         )
         return {
             **captured,
@@ -403,7 +467,7 @@ class ConversationInbox:
         offset: int,
     ) -> None:
         with self.store.lock():
-            data = self.store.read_json(self.index_path, {"schema_version": INBOX_SCHEMA_VERSION, "windows": {}})
+            data = self._read_index()
             windows = dict(data.get("windows", {}))
             current = dict(windows.get(inbox_ref_id, {}))
             current.update(
@@ -419,10 +483,14 @@ class ConversationInbox:
                     "native_transcript_offset": int(offset),
                     "native_transcript_size": int(offset),
                     "retention_days": INBOX_RETENTION_DAYS,
+                    "next_retention_due_epoch": int(
+                        current.get("next_retention_due_epoch", 0) or 0
+                    ),
                     "updated_at": now_iso(),
                 }
             )
             windows[inbox_ref_id] = current
+            next_retention_due_epoch = earliest_retention_due(windows)
             self.store.write_json(
                 self.index_path,
                 {
@@ -430,6 +498,7 @@ class ConversationInbox:
                     "schema_version": INBOX_SCHEMA_VERSION,
                     "updated_at": now_iso(),
                     "windows": windows,
+                    "next_retention_due_epoch": next_retention_due_epoch,
                     "raw_text_in_index": False,
                 },
             )
@@ -495,6 +564,21 @@ def record_capture_epoch(record: dict[str, Any]) -> int | None:
         return int(datetime.fromisoformat(observed_at.replace("Z", "+00:00")).timestamp())
     except ValueError:
         return None
+
+
+def earliest_retention_due(windows: dict[str, Any]) -> int:
+    values = [
+        int(item.get("next_retention_due_epoch", 0) or 0)
+        for item in windows.values()
+        if isinstance(item, dict)
+        and int(item.get("next_retention_due_epoch", 0) or 0) > 0
+    ]
+    return min(values) if values else 0
+
+
+def minimum_positive(*values: int) -> int:
+    positive = [int(value) for value in values if int(value) > 0]
+    return min(positive) if positive else 0
 
 
 def first_scalar(payload: dict[str, Any], keys: list[str]) -> str:

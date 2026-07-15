@@ -1,25 +1,83 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
-from shared_context.central.broker import TeamBroker
-from shared_context.contracts.models import (
-    AccessPolicy,
-    ContentIndex,
-    ContentStrategy,
-    Identity,
-    ResourceManifest,
-    ResourceSource,
-    WorkspaceRecord,
-)
+import pytest
+
+from shared_context.contracts.governance import GovernedScopeDirectory
 from shared_context.contracts.utils import now_iso
-from shared_context.plugin.artifact_inbox import ArtifactInbox
+from shared_context.plugin.artifact_inbox import ArtifactInbox, safe_result
+from shared_context.plugin.artifact_registry import LocalArtifactRegistry
 from shared_context.plugin.artifact_provenance import transcript_artifact_observations
-from shared_context.plugin.design_thinking.artifacts import DesignArtifactIndexer
+from shared_context.plugin.design_thinking.artifacts import (
+    DesignArtifactIndexer,
+    deactivate_artifact_member,
+    stable_member_id,
+)
 from shared_context.plugin.design_thinking.llm import DesignThinkingLLMError
 from shared_context.plugin.sidecar import LocalSidecar
 from shared_context.plugin.state import LocalState
+
+
+def test_artifact_member_rmw_is_serialized_across_state_instances(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    team = tmp_path / "team"
+    first_state = LocalState(home, team)
+    second_state = LocalState(home, team)
+    target = first_state.paths.runtime_design_thinking / "artifact-members.json"
+    member_a = stable_member_id("lart-a")
+    member_b = stable_member_id("lart-b")
+    first_state.store.write_json(
+        target,
+        {
+            "schema_version": "design_artifact_members.v1",
+            "members": {
+                member_a: {"member_id": member_a, "status": "active"},
+                member_b: {"member_id": member_b, "status": "active"},
+            },
+        },
+    )
+    first_write_reached = threading.Event()
+    release_first_write = threading.Event()
+    original_write = first_state.store.write_json
+
+    def stalled_first_write(path: Path, value) -> None:
+        if path == target and not first_write_reached.is_set():
+            first_write_reached.set()
+            if not release_first_write.wait(5):
+                raise TimeoutError("artifact_member_test_write_release_timeout")
+        original_write(path, value)
+
+    monkeypatch.setattr(first_state.store, "write_json", stalled_first_write)
+    failures: list[BaseException] = []
+
+    def deactivate(state: LocalState, local_artifact_id: str) -> None:
+        try:
+            deactivate_artifact_member(state, local_artifact_id)
+        except BaseException as exc:  # pragma: no cover - asserted below
+            failures.append(exc)
+
+    first = threading.Thread(target=deactivate, args=(first_state, "lart-a"))
+    second = threading.Thread(target=deactivate, args=(second_state, "lart-b"))
+    first.start()
+    assert first_write_reached.wait(5)
+    second.start()
+    second.join(0.2)
+    release_first_write.set()
+    first.join(5)
+    second.join(5)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert failures == []
+    stored = first_state.store.read_json(target, {"members": {}})["members"]
+    assert stored[member_a]["status"] == "deleted"
+    assert stored[member_b]["status"] == "deleted"
 
 
 def test_artifact_inbox_captures_each_markdown_before_event_throttle(tmp_path: Path) -> None:
@@ -45,6 +103,35 @@ def test_artifact_inbox_captures_each_markdown_before_event_throttle(tmp_path: P
     assert paths == {"docs/first-design.md", "docs/second-design.mdc"}
     assert "长期技术框架方案" not in json.dumps(index, ensure_ascii=False)
     assert index["absolute_paths_stored"] is False
+
+
+def test_artifact_inbox_result_keeps_exact_artifact_command_reference_only() -> None:
+    result = safe_result(
+        {
+            "status": "ok",
+            "local_artifact_id": "lart-current",
+            "artifact_command_id": "acmd-current",
+            "artifact_command_payload_hash": "sha256:" + "a" * 64,
+            "artifact_command_status": "queued",
+            "resource_type": "design_artifact",
+            "content_hash": "sha256:" + "b" * 64,
+            "classification": {"design_object_key": "combat"},
+            "resource_id": "res-generic",
+            "published": True,
+            "revoked": False,
+        }
+    )
+
+    assert result == {
+        "status": "ok",
+        "local_artifact_id": "lart-current",
+        "artifact_command_id": "acmd-current",
+        "artifact_command_payload_hash": "sha256:" + "a" * 64,
+        "artifact_command_status": "queued",
+        "resource_type": "design_artifact",
+        "content_hash": "sha256:" + "b" * 64,
+        "classification": {"design_object_key": "combat"},
+    }
 
 
 def test_unverified_workspace_file_change_does_not_enter_artifact_inbox(tmp_path: Path) -> None:
@@ -144,14 +231,26 @@ def test_design_artifact_indexer_creates_manifest_without_copying_source(monkeyp
         return {"results": [result]}
 
     monkeypatch.setattr("shared_context.plugin.design_thinking.artifacts.design_artifact_batch_json", batch)
-    result = DesignArtifactIndexer(state, inbox).process_pending(identity, workspace, state.get_policies())
-    manifest = state.find_resource(result["resource_ids"][0])
+    result = DesignArtifactIndexer(
+        state,
+        artifact_registry=LocalArtifactRegistry(state.paths.root),
+        scope_directory=GovernedScopeDirectory(state.paths),
+        inbox=inbox,
+    ).process_pending(identity, workspace, state.get_policies())
+    manifest = next(
+        item
+        for item in state.list_artifact_views(
+            route_scope="design_thinking"
+        )
+        if item.resource_id == result["local_artifact_ids"][0]
+    )
 
     assert manifest is not None
     assert manifest.resource_type == "design_artifact"
     assert manifest.source.relative_path == "docs/AIMC2-card-stall.md"
     assert manifest.source.metadata["design_object_key"] == "aimc2-card-stall-intervention"
     assert manifest.source.metadata["document_role"] == "subsystem_spec"
+    assert "manifest_only_publish" not in manifest.source.metadata
     assert manifest.content_index.summary == "AIMC2 根据节奏和线索状态路由卡滞介入能力。"
     local_manifest_text = (tmp_path / "home" / "resources.local.json").read_text(encoding="utf-8")
     assert "SECRET_SOURCE_BODY" not in local_manifest_text
@@ -179,10 +278,15 @@ def test_design_artifact_llm_failure_keeps_retryable_inbox_without_engineering_a
         raise DesignThinkingLLMError("plugin_llm_unavailable")
 
     monkeypatch.setattr("shared_context.plugin.design_thinking.artifacts.design_artifact_batch_json", unavailable)
-    result = DesignArtifactIndexer(state, inbox).process_pending(identity, workspace, state.get_policies())
+    result = DesignArtifactIndexer(
+        state,
+        artifact_registry=LocalArtifactRegistry(state.paths.root),
+        scope_directory=GovernedScopeDirectory(state.paths),
+        inbox=inbox,
+    ).process_pending(identity, workspace, state.get_policies())
 
     assert result["processed"][0]["status"] == "retryable"
-    assert result["resource_ids"] == []
+    assert result["local_artifact_ids"] == []
     assert inbox.pending_count(workspace.workspace_id) == 1
     assert not any(resource.resource_type == "design_artifact" for resource in state.list_resources())
 
@@ -222,18 +326,25 @@ def test_child_artifact_is_attached_to_parent_without_creating_resource(monkeypa
         return {"results": [result]}
 
     monkeypatch.setattr("shared_context.plugin.design_thinking.artifacts.design_artifact_batch_json", batch)
-    result = DesignArtifactIndexer(state, inbox).process_pending(identity, workspace, state.get_policies())
+    result = DesignArtifactIndexer(
+        state,
+        artifact_registry=LocalArtifactRegistry(state.paths.root),
+        scope_directory=GovernedScopeDirectory(state.paths),
+        inbox=inbox,
+    ).process_pending(identity, workspace, state.get_policies())
     members = state.store.read_json(
         state.paths.runtime_design_thinking / "artifact-members.json",
         {"members": {}},
     )["members"]
 
-    assert result["resource_ids"] == []
+    assert len(result["local_artifact_ids"]) == 1
     assert result["processed"][0]["artifact_member"] is True
     assert not any(resource.resource_type == "design_artifact" for resource in state.list_resources())
     member = next(iter(members.values()))
     assert member["parent_object_key"] == "ainpc-round-item-experience"
-    assert member["relative_path"] == "docs/道具获得动画方案.md"
+    assert member["binding_display"] == "docs/道具获得动画方案.md"
+    assert member["artifact_ref"]["artifact_id"] == result["local_artifact_ids"][0]
+    assert member["full_version_digest"].startswith("sha256:")
     assert member["raw_file_content_stored"] is False
 
 
@@ -282,16 +393,28 @@ def test_production_artifact_classifier_batches_and_groups_documents(monkeypatch
         return {"results": results}
 
     monkeypatch.setattr("shared_context.plugin.design_thinking.artifacts.design_artifact_batch_json", batch)
-    result = DesignArtifactIndexer(state, inbox).process_pending(identity, workspace, state.get_policies())
+    result = DesignArtifactIndexer(
+        state,
+        artifact_registry=LocalArtifactRegistry(state.paths.root),
+        scope_directory=GovernedScopeDirectory(state.paths),
+        inbox=inbox,
+    ).process_pending(identity, workspace, state.get_policies())
 
     assert len(calls) == 1
     assert len(calls[0]["documents"]) == 2
     assert result["classification_mode"] == "batched_parent_grouping"
-    assert len(result["resource_ids"]) == 1
+    assert len(result["local_artifact_ids"]) == 2
     members = state.store.read_json(state.paths.runtime_design_thinking / "artifact-members.json", {"members": {}})["members"]
     assert next(iter(members.values()))["parent_object_key"] == "aimc2-framework"
-    parent = state.find_resource(result["resource_ids"][0])
-    assert parent.source.metadata["artifact_members"][0]["relative_path"] == "docs/AIMC2路由11方案.md"
+    parent = next(
+        resource
+        for resource in state.list_artifact_views(
+            route_scope="design_thinking"
+        )
+        if resource.resource_type == "design_artifact"
+    )
+    assert parent.source.metadata["artifact_members"][0]["binding_display"] == "docs/AIMC2路由11方案.md"
+    assert parent.source.metadata["artifact_members"][0]["artifact_ref"]["artifact_id"] in result["local_artifact_ids"]
 
 
 def test_invalid_artifact_item_does_not_retry_valid_batch_sibling(monkeypatch, tmp_path: Path) -> None:
@@ -340,91 +463,21 @@ def test_invalid_artifact_item_does_not_retry_valid_batch_sibling(monkeypatch, t
         lambda _payload: {"artifact_disposition": "still_invalid"},
     )
 
-    result = DesignArtifactIndexer(state, inbox).process_pending(identity, workspace, state.get_policies())
+    result = DesignArtifactIndexer(
+        state,
+        artifact_registry=LocalArtifactRegistry(state.paths.root),
+        scope_directory=GovernedScopeDirectory(state.paths),
+        inbox=inbox,
+    ).process_pending(identity, workspace, state.get_policies())
 
-    assert len(result["resource_ids"]) == 1
-    assert state.find_resource(result["resource_ids"][0]).source.metadata["canonical_name"] == "AIMC2 框架"
+    assert len(result["local_artifact_ids"]) == 1
+    view = next(
+        item
+        for item in state.list_artifact_views(
+            route_scope="design_thinking"
+        )
+        if item.resource_id == result["local_artifact_ids"][0]
+    )
+    assert view.source.metadata["canonical_name"] == "AIMC2 框架"
     assert sum(item["status"] == "retryable" for item in result["processed"]) == 1
     assert inbox.pending_count(workspace.workspace_id) == 1
-
-
-def test_central_current_solution_prefers_artifact_and_builds_object_index(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH", "0")
-    broker = TeamBroker(tmp_path / "team")
-    actor = Identity(user_id="gz1270", local_device_id="device-a", team_id="weiguang")
-    workspace = WorkspaceRecord(workspace_id="weiguang", root_path=str(tmp_path / "checkout"), display_name="微光", enabled=True)
-    common_metadata = {
-        "design_domain": "technology",
-        "object_kind": "framework",
-        "design_object_key": "aimc2-card-stall-intervention",
-        "canonical_name": "AIMC2 卡滞介入",
-        "object_aliases": ["卡滞介入", "AIMC2"],
-        "governed_scope_type": "project",
-        "governed_scope_id": "weiguang",
-        "binding_status": "bound",
-        "module_terms": ["AIMC2", "卡滞路由"],
-    }
-    artifact = ResourceManifest(
-        resource_id="res_aimc2_artifact",
-        resource_type="design_artifact",
-        title="AIMC2 卡滞介入落地方案",
-        owner_user_id=actor.user_id,
-        workspace_id="weiguang",
-        space="team",
-        visibility="team",
-        source=ResourceSource(
-            source_type="local_file",
-            relative_path="docs/AIMC2-card-stall.md",
-            path_display="docs/AIMC2-card-stall.md",
-            last_known_hash="sha256:artifact",
-            metadata={**common_metadata, "document_role": "current_spec", "lifecycle_state": "current"},
-        ),
-        content_strategy=ContentStrategy(mode="owner_read_through", snapshot_policy="summary_only"),
-        access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
-        content_index=ContentIndex(summary="当前通过 AIMC2 卡滞路由按节奏和线索状态选择介入能力。", tags=["AIMC2", "卡滞介入"], intents=["当前方案"]),
-        status="shared",
-    )
-    note = ResourceManifest(
-        resource_id="res_aimc2_note",
-        resource_type="design_evolution",
-        title="AIMC2 卡滞介入",
-        owner_user_id=actor.user_id,
-        workspace_id="weiguang",
-        space="personal",
-        visibility="private",
-        source=ResourceSource(
-            source_type="generated_route_asset",
-            last_known_hash="sha256:note",
-            metadata={**common_metadata, "revision": 2, "evolution_excerpt": "最初同步判断，后改为节奏路由。"},
-        ),
-        content_strategy=ContentStrategy(mode="snapshot_authorized", snapshot_policy="full_snapshot"),
-        access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
-        content_index=ContentIndex(summary="AIMC2 卡滞介入的形成原因和演进。", tags=["AIMC2"], intents=["设计原因"]),
-        status="shared",
-    )
-    broker.registry.store.write_json(tmp_path / "team" / "resources" / "res_aimc2_artifact.json", artifact)
-    broker.registry.store.write_json(tmp_path / "team" / "resources" / "res_aimc2_note.json", note)
-    broker.registry.rebuild_indexes()
-
-    def fail_full_catalog_read(*_args, **_kwargs):
-        raise AssertionError("search_must_not_read_full_resource_catalog")
-
-    monkeypatch.setattr(broker.registry, "list_resources", fail_full_catalog_read)
-
-    result = broker.registry.search_resources(
-        actor,
-        workspace=workspace,
-        query="当前卡滞介入的实际方案是什么？",
-        rerank="off",
-        limit=5,
-    )
-
-    assert result["resources"][0]["resource_id"] == "res_aimc2_artifact"
-    assert result["resources"][0]["resource_type"] == "design_artifact"
-    assert result["resources"][0]["relative_path_display"] == "docs/AIMC2-card-stall.md"
-    assert result["candidate_first_hydration"] is True
-    assert result["manifest_hydrated_count"] <= result["compact_candidate_pool_size"]
-    assert list((tmp_path / "team" / "indexes" / "search" / "by_design_object").glob("*.json"))
-    current = json.loads((tmp_path / "team" / "indexes" / "search" / "current.json").read_text(encoding="utf-8"))
-    assert current["build_complete"] is True
-    assert (tmp_path / "team" / "indexes" / "search" / "generations" / current["generation_dir"] / "version.json").is_file()

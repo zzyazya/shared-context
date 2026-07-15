@@ -2,7 +2,7 @@
 
 本目录从拆分前的 `../确定性上下文加载MVP技术方案.md` 按开发职责拆出详细内容，并按每个模块的阅读路径重新编排标题、导语和交叉引用。原文件保留框架、模块索引和开发导航；需要进入某个功能面时，只加载对应模块，避免一次性加载整份大文档。
 
-当前正式口径：团队资源使用端召回必须走中央服 `/resources/search`，版本探针走 `/resources/search-meta`；不保留 `/resources/list`、visible catalog 或本地全量 manifest 遍历作为搜索路径。
+当前正式口径：通用 Context Resource 与 Design Generated 的使用端召回走中央服 `/resources/search`，版本探针走 `/resources/search-meta`；不保留 `/resources/list`、visible catalog 或本地全量 manifest 遍历作为搜索路径。User Knowledge Card 不进入该通用入口，只能走 `/user-handbook/search`、`/user-handbook/read-exact` 和 `/user-handbook/resolve-step-components`。
 
 | 模块 | 内容 |
 |---|---|
@@ -14,8 +14,7 @@
 | `05-缓存与本地状态.md` | 本地目录、central search result cache、local search cache、runtime cache、source fingerprint cache 和缓存边界。 |
 | `06-去重增量与一致性.md` | 本地缓存与中央服不一致时的工程幂等、自然键、增量、冲突和跨设备去重策略。 |
 | `07-通用触发时机与路由调度.md` | 唯一权威事件目录：当前代码事件、Native Hook 映射、payload、状态、节流、Route 订阅矩阵与解耦审计。 |
-| `08-中央搜索与使用端召回闭环.md` | 中央服搜索索引、`/resources/search`、使用端召回、本地缓存和 Central Steward LLM rerank 的正式闭环。 |
-| `09-事件目录与路由监听.md` | 兼容旧链接；事件目录已并入 07，不再维护第二份事件表。 |
+| `08-中央搜索与使用端召回闭环.md` | 通用 Context Resource 与 Design Generated 的中央搜索索引、`/resources/search`、使用端召回、本地缓存和 Central Steward LLM rerank；同时声明 User Handbook 的专用入口边界。 |
 | `10-路由订阅方案对齐.md` | 当前 4 条产品 Route 的治理对象、产物和边界；订阅矩阵以 07 为准。 |
 | `../routes/README.md` | 每条 Route 的独立方案索引。 |
 | `../routes/路由设计原则与落地清单.md` | 新增/修改 Route 必读：Hook、事件、Route、权限、LLM、中央服、使用端和测试原则。 |
@@ -30,5 +29,4 @@
 5. 调整本机状态、搜索结果缓存、TTL、hash 和缓存失效时，优先加载 `05-缓存与本地状态.md`。
 6. 调整资源 ID、跨设备归一、中央服 upsert、重复上传、hash 增量或冲突处理时，优先加载 `06-去重增量与一致性.md`。
 7. 新增或调整事件、payload、Agent Hook、窗口长时静默、服务恢复、节流和 Route 订阅时，只加载并更新 `07-通用触发时机与路由调度.md`。
-8. `09-事件目录与路由监听.md` 仅用于兼容旧链接，不作为开发依据。
-9. 对齐 Route 的治理对象、产物和非事件边界时加载 `10-路由订阅方案对齐.md`；精确订阅仍以 07 为准。
+8. 对齐 Route 的治理对象、产物和非事件边界时加载 `10-路由订阅方案对齐.md`；精确订阅仍以 07 为准。

@@ -2,26 +2,19 @@ from __future__ import annotations
 
 import os
 import re
+import stat
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Iterable
+from typing import Callable
 
 from ..contracts.models import (
-    AccessPolicy,
-    ContentIndex,
-    ContentStrategy,
-    Identity,
     LocalPolicies,
     ReadResult,
     ResourceManifest,
-    ResourceSource,
     WorkspaceRecord,
 )
 from ..contracts.policy import PolicyError, PolicyGate
-from ..contracts.utils import sha256_file, stable_id, text_summary
-from .plugin_llm import LocalExtractionHints, build_local_extraction_hints
-from .state import repo_fingerprint_for_path
-
-SOURCE_IDENTITY_SCHEMA_VERSION = "source_identity.v1"
+from ..contracts.utils import sha256_file, text_summary
 
 DISCOVERY_EXCLUDE_DIRS = {
     ".git",
@@ -77,127 +70,18 @@ SECRET_PATTERNS = [
 ]
 
 
+@dataclass(frozen=True)
+class ContextFileInventory:
+    paths: tuple[Path, ...]
+    complete: bool
+    error_codes: tuple[str, ...]
+    error_count: int
+
+
 class LocalSourceReader:
     def __init__(self, policies: LocalPolicies):
         self.policies = policies
         self.gate = PolicyGate(policies)
-
-    def discover_workspace_assets(
-        self,
-        workspace: WorkspaceRecord,
-        identity: Identity,
-        limit: int = 300,
-    ) -> list[ResourceManifest]:
-        root = Path(workspace.root_path).resolve()
-        manifests: list[ResourceManifest] = []
-        for path in discover_context_files(root, self.policies, limit=limit):
-            manifests.append(self.manifest_for_file(path, root, identity, workspace, space="workspace"))
-        return manifests
-
-    def discover_personal_assets(
-        self,
-        roots: Iterable[Path],
-        identity: Identity,
-        limit: int = 300,
-    ) -> list[ResourceManifest]:
-        manifests: list[ResourceManifest] = []
-        for raw_root in roots:
-            root = raw_root.expanduser().resolve()
-            if not root.exists() or not root.is_dir():
-                continue
-            for path in discover_context_files(root, self.policies, limit=limit):
-                manifests.append(self.manifest_for_file(path, root, identity, None, space="personal"))
-                if len(manifests) >= limit:
-                    return manifests
-        return manifests
-
-    def manifest_for_file(
-        self,
-        path: Path,
-        root: Path,
-        identity: Identity,
-        workspace: WorkspaceRecord | None,
-        space: str,
-        explicit_artifact: bool = False,
-        resource_type_override: str = "",
-        local_hints: LocalExtractionHints | None = None,
-    ) -> ResourceManifest:
-        self.gate.validate_local_path(
-            path,
-            roots=[root, *[Path(item).expanduser() for item in self.policies.allowed_personal_asset_roots]],
-            workspace=workspace,
-        )
-        text = read_text_limited(path, self.policies.max_read_bytes)
-        rel = display_path(path, root)
-        asset_kind = str(resource_type_override or resource_type_for_path(path, rel, explicit_artifact))
-        source_hash = sha256_file(path, self.policies.max_read_bytes)
-        repo_fingerprint = repo_fingerprint_for_path(root)
-        source_identity = source_identity_for_resource(
-            owner_user_id=identity.user_id,
-            space=space,
-            repo_fingerprint=repo_fingerprint,
-            relative_path=rel,
-            resource_type=asset_kind,
-        )
-        resource_id = stable_id("res", source_identity["owner_asset_key"])
-        visibility = "private" if space == "personal" else "workspace"
-        principals = [f"user:{identity.user_id}"]
-        if workspace:
-            principals.append(f"workspace:{workspace.workspace_id}")
-        title = title_for_path(path, text)
-        deterministic_tags = tags_for_resource(asset_kind, rel)
-        deterministic_intents = intents_for_resource(asset_kind)
-        local_hints = local_hints or build_local_extraction_hints(
-            title=title,
-            text=text,
-            resource_type=asset_kind,
-            source_display=rel,
-            deterministic_tags=deterministic_tags,
-            deterministic_intents=deterministic_intents,
-        )
-        return ResourceManifest(
-            resource_id=resource_id,
-            resource_type=asset_kind,
-            title=title,
-            description=local_hints.summary,
-            owner_user_id=identity.user_id,
-            space=space,  # type: ignore[arg-type]
-            workspace_id=workspace.workspace_id if workspace else "",
-            visibility=visibility,
-            source=ResourceSource(
-                source_type="local_file",
-                locator=str(path.resolve()),
-                path_display=rel,
-                repo_fingerprint=repo_fingerprint,
-                relative_path=rel,
-                last_known_hash=source_hash,
-                metadata={
-                    "asset_kind": asset_kind,
-                    "explicit_artifact": explicit_artifact,
-                    "source_identity_schema": SOURCE_IDENTITY_SCHEMA_VERSION,
-                    "source_identity": source_identity,
-                    "owner_asset_key": source_identity["owner_asset_key"],
-                    "project_asset_key": source_identity["project_asset_key"],
-                    "local_preprocess": local_hints.metadata(),
-                    "project_context_role": local_hints.project_context_role,
-                    "project_binding_evidence": local_hints.project_binding_evidence,
-                },
-            ),
-            content_strategy=ContentStrategy(mode="source_read", max_bytes=self.policies.max_read_bytes),
-            access=AccessPolicy(
-                discover=principals[:],
-                read=principals[:],
-                publish_state="private" if space == "personal" else "shared",
-                permission_hint="当前用户或当前工作区可读取",
-            ),
-            content_index=ContentIndex(
-                summary=local_hints.summary or text_summary(text),
-                tags=local_hints.tags,
-                intents=local_hints.intents,
-                examples=local_hints.examples,
-            ),
-            status="private" if space == "personal" else "shared",
-        )
 
     def read_source_resource(
         self,
@@ -254,7 +138,16 @@ class LocalSourceReader:
         line_count: int = 80,
         max_results: int = 20,
     ) -> dict:
-        operation = normalize_read_operation(operation)
+        try:
+            operation = normalize_read_operation(operation)
+        except ValueError:
+            return {
+                "status": "forbidden",
+                "resource_id": resource.resource_id,
+                "operation": str(operation or ""),
+                "reason": "unsupported_read_operation",
+                "does_not_expose_path": True,
+            }
         if operation == "summary":
             return {
                 "status": "readable_now",
@@ -343,22 +236,83 @@ class LocalSourceReader:
         }
 
 
-def discover_context_files(root: Path, policies: LocalPolicies, limit: int = 300) -> list[Path]:
+def discover_context_inventory(
+    root: Path,
+    policies: LocalPolicies,
+    limit: int = 300,
+    cancel_check: Callable[[], None] | None = None,
+) -> ContextFileInventory:
+    check = cancel_check or (lambda: None)
+    check()
+    errors: list[str] = []
+    try:
+        root_stat = root.stat()
+    except OSError as exc:
+        return ContextFileInventory(
+            paths=(),
+            complete=False,
+            error_codes=(f"root_stat:{type(exc).__name__}",),
+            error_count=1,
+        )
+    if not stat.S_ISDIR(root_stat.st_mode):
+        return ContextFileInventory(
+            paths=(),
+            complete=False,
+            error_codes=("root_not_directory",),
+            error_count=1,
+        )
     patterns = [pattern.replace("\\", "/") for pattern in DEFAULT_CONTEXT_PATTERNS]
     candidates: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [dirname for dirname in dirnames if not should_prune_dir(dirname)]
-        for filename in filenames:
-            path = Path(dirpath) / filename
-            if path.suffix.lower() not in policies.allowed_text_extensions:
-                continue
-            rel = display_path(path, root)
-            if not is_context_asset(rel, patterns):
-                continue
-            candidates.append(path)
-            if len(candidates) >= limit:
-                return dedupe_paths(candidates)
-    return dedupe_paths(candidates)
+
+    def record_walk_error(exc: OSError) -> None:
+        check()
+        errors.append(f"walk:{type(exc).__name__}")
+
+    try:
+        walker = os.walk(root, onerror=record_walk_error)
+        for dirpath, dirnames, filenames in walker:
+            check()
+            dirnames[:] = sorted(
+                dirname
+                for dirname in dirnames
+                if not should_prune_dir(dirname)
+            )
+            for filename in sorted(filenames):
+                check()
+                path = Path(dirpath) / filename
+                if (
+                    path.suffix.lower()
+                    not in policies.allowed_text_extensions
+                ):
+                    continue
+                rel = display_path(path, root)
+                if not is_context_asset(rel, patterns):
+                    continue
+                candidates.append(path)
+    except OSError as exc:
+        errors.append(f"walk_iteration:{type(exc).__name__}")
+
+    seen: set[Path] = set()
+    keyed: list[tuple[str, str, Path]] = []
+    for path in candidates:
+        check()
+        resolved = path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        display = display_path(path, root)
+        keyed.append((display.casefold(), display, path))
+    check()
+    keyed.sort(key=lambda item: (item[0], item[1]))
+    check()
+    ordered = [item[2] for item in keyed]
+    selected = ordered[:limit] if int(limit) > 0 else ordered
+    return ContextFileInventory(
+        paths=tuple(selected),
+        complete=not errors,
+        error_codes=tuple(sorted(set(errors))),
+        error_count=len(errors),
+    )
 
 
 def should_prune_dir(dirname: str) -> bool:
@@ -389,9 +343,7 @@ def is_context_asset(rel: str, patterns: list[str]) -> bool:
     return any(rel_path.match(pattern) for pattern in patterns)
 
 
-def resource_type_for_path(path: Path, rel: str, explicit_artifact: bool = False) -> str:
-    if explicit_artifact:
-        return "artifact"
+def resource_type_for_path(path: Path, rel: str) -> str:
     parts = [part.lower() for part in PurePosixPath(rel).parts]
     name = path.name.lower()
     if name == "agents.md" or name == "claude.md" or rel.lower().endswith(".github/copilot-instructions.md"):
@@ -413,41 +365,6 @@ def resource_type_for_path(path: Path, rel: str, explicit_artifact: bool = False
     return "context_asset"
 
 
-def source_identity_for_resource(
-    *,
-    owner_user_id: str,
-    space: str,
-    repo_fingerprint: str,
-    relative_path: str,
-    resource_type: str,
-) -> dict[str, str]:
-    normalized_rel = normalize_identity_part(relative_path)
-    normalized_type = normalize_identity_part(resource_type)
-    normalized_repo = normalize_identity_part(repo_fingerprint)
-    normalized_space = normalize_identity_part(space or "workspace")
-    project_asset_key = ""
-    if normalized_space in {"workspace", "project", "team"} and normalized_repo and normalized_rel:
-        project_asset_key = stable_id("asset", f"project:{normalized_repo}:{normalized_rel}:{normalized_type}")
-    owner_asset_key = stable_id(
-        "asset",
-        f"owner:{owner_user_id}:{normalized_space}:{normalized_repo}:{normalized_rel}:{normalized_type}",
-    )
-    return {
-        "schema_version": SOURCE_IDENTITY_SCHEMA_VERSION,
-        "owner_user_id": owner_user_id,
-        "space": normalized_space,
-        "repo_fingerprint": normalized_repo,
-        "relative_path": normalized_rel,
-        "resource_type": normalized_type,
-        "owner_asset_key": owner_asset_key,
-        "project_asset_key": project_asset_key,
-    }
-
-
-def normalize_identity_part(value: str) -> str:
-    return str(value or "").replace("\\", "/").strip().strip("/").lower()
-
-
 def tags_for_resource(resource_type: str, rel: str) -> list[str]:
     tags = [resource_type.replace("_", "-")]
     lowered = rel.lower()
@@ -464,8 +381,6 @@ def intents_for_resource(resource_type: str) -> list[str]:
         return ["能力复用", "专门流程", "任务执行"]
     if "workflow" in resource_type:
         return ["流程编排", "方案整理", "任务拆解"]
-    if resource_type == "artifact":
-        return ["方案回看", "产物续接", "设计依据"]
     return ["上下文参考"]
 
 
@@ -493,29 +408,9 @@ def display_path(path: Path, root: Path) -> str:
         return path.name
 
 
-def dedupe_paths(paths: list[Path]) -> list[Path]:
-    seen: set[Path] = set()
-    result: list[Path] = []
-    for path in paths:
-        resolved = path.resolve()
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        result.append(path)
-    return result
-
-
 def normalize_read_operation(operation: str) -> str:
-    value = (operation or "summary").strip().lower()
-    aliases = {
-        "lines": "line_range",
-        "range": "line_range",
-        "grep": "search",
-        "find": "search",
-        "full": "full_text",
-    }
-    value = aliases.get(value, value)
+    value = str(operation or "")
     if value not in {"summary", "line_range", "search", "full_text"}:
-        return "summary"
+        raise ValueError("unsupported_read_operation")
     return value
 

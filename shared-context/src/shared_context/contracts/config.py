@@ -24,6 +24,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_register": True,
         "url": "",
         "token": "",
+        "enrollment_credential": "",
         "host": "0.0.0.0",
         "port": 8765,
         "advertise_host": "auto",
@@ -58,6 +59,9 @@ def load_runtime_config(paths: ContextPaths) -> dict[str, Any]:
     central_token = os.environ.get("SHARED_CONTEXT_BROKER_TOKEN", "").strip()
     owner_url = os.environ.get("SHARED_CONTEXT_OWNER_URL", "").strip()
     owner_token = os.environ.get("SHARED_CONTEXT_OWNER_TOKEN", "").strip()
+    owner_enrollment_credential = os.environ.get(
+        "SHARED_CONTEXT_OWNER_ENROLLMENT_CREDENTIAL", ""
+    ).strip()
     if central_url:
         config["central"]["enabled"] = True
         config["central"]["url"] = central_url
@@ -67,6 +71,10 @@ def load_runtime_config(paths: ContextPaths) -> dict[str, Any]:
         config["owner_endpoint"]["url"] = owner_url
     if owner_token:
         config["owner_endpoint"]["token"] = owner_token
+    if owner_enrollment_credential:
+        config["owner_endpoint"]["enrollment_credential"] = (
+            owner_enrollment_credential
+        )
     return config
 
 
@@ -118,6 +126,12 @@ def owner_endpoint_token(config: dict[str, Any]) -> str:
     return str(config.get("owner_endpoint", {}).get("token", "")).strip()
 
 
+def owner_endpoint_enrollment_credential(config: dict[str, Any]) -> str:
+    return str(
+        config.get("owner_endpoint", {}).get("enrollment_credential", "")
+    ).strip()
+
+
 def owner_advertise_host(config: dict[str, Any], central_url: str = "") -> str:
     owner = config.get("owner_endpoint", {})
     configured = str(owner.get("advertise_host", "auto")).strip()
@@ -155,13 +169,37 @@ def routed_local_ip_for(url: str) -> str:
     return address
 
 
-def merge_config(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+def merge_config(
+    base: dict[str, Any],
+    override: dict[str, Any],
+    *,
+    _path: str = "config",
+) -> dict[str, Any]:
+    if not isinstance(override, dict):
+        raise ValueError(f"{_path}_object_required")
+    unknown = sorted(set(override) - set(base))
+    if unknown:
+        raise ValueError(
+            f"{_path}_unknown_fields:{','.join(unknown)}"
+        )
     merged = deepcopy(base)
     for key, value in override.items():
-        if isinstance(value, dict) and isinstance(merged.get(key), dict):
-            merged[key] = merge_config(merged[key], value)
+        expected = merged[key]
+        field_path = f"{_path}.{key}"
+        if isinstance(expected, dict):
+            if not isinstance(value, dict):
+                raise ValueError(f"{field_path}_object_required")
+            merged[key] = merge_config(
+                expected,
+                value,
+                _path=field_path,
+            )
         else:
+            if type(value) is not type(expected):
+                raise ValueError(f"{field_path}_type_invalid")
             merged[key] = value
+    if _path == "config" and merged.get("version") != 1:
+        raise ValueError("config_version_invalid")
     return merged
 
 
@@ -175,4 +213,6 @@ def public_config(config: dict[str, Any]) -> dict[str, Any]:
         copied["central"]["token"] = "***"
     if copied.get("owner_endpoint", {}).get("token"):
         copied["owner_endpoint"]["token"] = "***"
+    if copied.get("owner_endpoint", {}).get("enrollment_credential"):
+        copied["owner_endpoint"]["enrollment_credential"] = "***"
     return copied

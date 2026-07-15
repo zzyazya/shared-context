@@ -3,7 +3,13 @@ from __future__ import annotations
 from pathlib import Path
 
 from ...contracts.utils import stable_id, text_summary, to_plain
-from ..source_reader import LocalSourceReader
+from ..artifact_registry import (
+    ArtifactPrincipal,
+    workspace_file_observation_payload,
+    workspace_file_canonical_key,
+)
+from ..source_reader import intents_for_resource, tags_for_resource, title_for_path
+from ..state import repo_fingerprint_for_path
 from .models import ContextEffect, ContextSignal, ExtractionContext, ExtractionPlan
 
 
@@ -11,7 +17,7 @@ class ProjectContextAbilityRegistry:
     def __init__(self):
         self._abilities = {
             "UpsertLocalResourceManifestAbility": UpsertLocalResourceManifestAbility(),
-            "PublishProjectContextManifestAbility": PublishProjectContextManifestAbility(),
+            "SubmitProjectContextArtifactCommandAbility": SubmitProjectContextArtifactCommandAbility(),
             "WriteRouteHintAbility": WriteRouteHintAbility(),
             "WriteProjectContextReviewHintAbility": WriteProjectContextReviewHintAbility(),
             "WriteWorkspaceMatchHintAbility": WriteWorkspaceMatchHintAbility(),
@@ -27,96 +33,154 @@ class ProjectContextAbilityRegistry:
 
 class UpsertLocalResourceManifestAbility:
     def run(self, plan: ExtractionPlan, signal: ContextSignal, context: ExtractionContext) -> list[ContextEffect]:
-        if signal.source_ref is None:
+        payload = artifact_effect_payload(plan, signal, context)
+        if payload is None:
             return []
-        path = Path(signal.source_ref.uri)
-        material = next((item for item in context.materials.materials if item.material_id == signal.material_id), None)
-        manifest = LocalSourceReader(context.policies).manifest_for_file(
-            path,
-            Path(context.workspace.root_path),
-            context.identity,
-            context.workspace,
-            space="workspace",
-            local_hints=material.metadata.get("local_extraction_hints") if material else None,
-        )
-        manifest.source.metadata.update(
-            {
-                "extraction_event": context.event.action,
-                "detector_key": signal.detector_key,
-                "material_type": signal.evidence.get("material_type", ""),
-                "route_rule": plan.rule_key,
-                "route_hint": signal.metadata.get("route_hint", ""),
-                "route_scope": "project_context_assets",
-                "project_context_role": signal.evidence.get("project_context_role", ""),
-                "project_binding_evidence": signal.evidence.get("project_binding_evidence", []),
-            }
-        )
         return [
             ContextEffect(
-                "UpsertLocalResourceManifest",
+                "ResolveProjectContextArtifact",
                 plan.plan_key,
                 signal.signal_key,
-                {"resource": manifest},
-            ),
-            ContextEffect(
-                "AllowOwnerReadThrough",
-                plan.plan_key,
-                signal.signal_key,
-                {"resource_id": manifest.resource_id},
+                payload,
             ),
             runtime_effect("UpdateDetectorRuntime", plan, signal, signal.detector_key),
             runtime_effect("UpdateAbilityRuntime", plan, signal, plan.ability_key),
-            ContextEffect(
-                "AppendEventLog",
-                plan.plan_key,
-                signal.signal_key,
-                {
-                    "event_type": context.event.action,
-                    "route_scope": "project_context_assets",
-                    "detector_key": signal.detector_key,
-                    "route_rule": plan.rule_key,
-                    "ability_key": plan.ability_key,
-                    "resource_id": manifest.resource_id,
-                    "content_hash": signal.evidence.get("content_hash", ""),
-                    "source_display": signal.evidence.get("source_display", ""),
-                },
-            ),
-            source_fingerprint_effect(plan, signal, context, resource_id=manifest.resource_id, last_operation="upsert_local_resource_manifest"),
         ]
 
 
-class PublishProjectContextManifestAbility:
+class SubmitProjectContextArtifactCommandAbility:
     def run(self, plan: ExtractionPlan, signal: ContextSignal, context: ExtractionContext) -> list[ContextEffect]:
-        if signal.source_ref is None:
+        scope = context.governed_project_scope
+        if scope is None:
             return []
-        path = Path(signal.source_ref.uri)
-        material = next((item for item in context.materials.materials if item.material_id == signal.material_id), None)
-        manifest = LocalSourceReader(context.policies).manifest_for_file(
-            path,
-            Path(context.workspace.root_path),
-            context.identity,
-            context.workspace,
-            space="workspace",
-            local_hints=material.metadata.get("local_extraction_hints") if material else None,
-        )
-        return [
-            ContextEffect(
-                "QueueCentralManifestPublish",
-                plan.plan_key,
-                signal.signal_key,
-                {
-                    "resource_id": manifest.resource_id,
-                    "visibility": plan.payload.get("visibility", "team"),
-                    "route_scope": "project_context_assets",
-                    "project_context_role": signal.evidence.get("project_context_role", ""),
-                    "source_display": signal.evidence.get("source_display", ""),
-                    "content_hash": signal.evidence.get("content_hash", ""),
-                    "reason": "high_confidence_project_context_asset",
-                    "does_not_include_raw_text": True,
-                },
+        payload = artifact_effect_payload(plan, signal, context)
+        if payload is None:
+            return []
+        manifest = dict(payload["manifest"])
+        central_manifest = {
+            "schema_version": "artifact_manifest.v1",
+            "resource_type": manifest["resource_type"],
+            "title": manifest["title"],
+            "description": manifest["description"],
+            "workspace_id": manifest["workspace_id"],
+            "visibility": "project",
+            "binding_display": manifest["relative_path"],
+            "repo_fingerprint": manifest["repo_fingerprint"],
+            "content_index": manifest["content_index"],
+            "project_context_role": manifest["project_context_role"],
+            "route_scope": "project_context_assets",
+        }
+        scope_ref = scope.scope_ref
+        payload["command"] = {
+            "operation": "publish_manifest",
+            "bytes_hashed": payload["source_version"]["bytes_hashed"],
+            "file_size": payload["source_version"]["file_size"],
+            "visibility": str(plan.payload.get("visibility", "project")),
+            "scope_ref": scope_ref,
+            "canonical_key": workspace_file_canonical_key(
+                str(manifest["repo_fingerprint"]),
+                str(manifest["relative_path"]),
             ),
+            "manifest": central_manifest,
+            "read_operations": ["summary", "search", "line_range", "full_text"],
+            "read_principals": [context.identity.user_id],
+            "read_scopes": [scope_ref],
+            "acl_version": int(scope.acl_version),
+            "scope_lifecycle_epoch": int(scope.lifecycle_epoch),
+            "reason": "high_confidence_project_context_asset",
+            "does_not_include_raw_text": True,
+        }
+        return [
+            ContextEffect("EnqueueArtifactRegistryCommand", plan.plan_key, signal.signal_key, payload),
             runtime_effect("UpdateAbilityRuntime", plan, signal, plan.ability_key),
         ]
+
+
+def artifact_effect_payload(
+    plan: ExtractionPlan,
+    signal: ContextSignal,
+    context: ExtractionContext,
+) -> dict | None:
+    if signal.source_ref is None:
+        return None
+    material = next((item for item in context.materials.materials if item.material_id == signal.material_id), None)
+    if material is None or material.source_version is None:
+        return None
+    path = Path(signal.source_ref.uri).resolve()
+    root = Path(context.workspace.root_path).resolve()
+    resource_type = str(material.metadata.get("resource_type") or "context_asset")
+    local_hints = material.metadata.get("local_extraction_hints")
+    title = title_for_path(path, material.text)
+    summary = local_hints.summary if local_hints else text_summary(material.text)
+    relative_path = signal.source_ref.source_display
+    repo_fingerprint = repo_fingerprint_for_path(root)
+    project_context_role = str(signal.evidence.get("project_context_role", ""))
+    grant_scope = context.governed_project_scope or context.governed_owner_scope
+    return {
+        "observation": workspace_file_observation_payload(
+            principal=ArtifactPrincipal(
+                context.identity.user_id,
+                context.identity.local_device_id,
+            ),
+            workspace_root=root,
+            path=path,
+            binding_display=relative_path,
+        ),
+        "source_version": to_plain(material.source_version),
+        "route_claim": {
+            "route_scope": "project_context_assets",
+            "claim_type": project_context_role,
+            "metadata": {
+                "resource_type": resource_type,
+                "material_type": signal.evidence.get("material_type", ""),
+                "route_hint": signal.metadata.get("route_hint", ""),
+                "workspace_id": context.workspace.workspace_id,
+                "project_binding_evidence": signal.evidence.get("project_binding_evidence", []),
+            },
+        },
+        "manifest": {
+            "resource_type": resource_type,
+            "title": title,
+            "description": summary,
+            "workspace_id": context.workspace.workspace_id,
+            "grant_scope_ref": grant_scope.scope_ref if grant_scope is not None else "",
+            "grant_acl_version": (
+                int(grant_scope.acl_version)
+                if grant_scope is not None
+                else 0
+            ),
+            "grant_scope_lifecycle_epoch": (
+                int(grant_scope.lifecycle_epoch)
+                if grant_scope is not None
+                else 0
+            ),
+            "relative_path": relative_path,
+            "repo_fingerprint": repo_fingerprint,
+            "project_context_role": project_context_role,
+            "project_binding_evidence": signal.evidence.get("project_binding_evidence", []),
+            "route_hint": signal.metadata.get("route_hint", ""),
+            "content_index": {
+                "summary": summary,
+                "tags": local_hints.tags if local_hints else tags_for_resource(resource_type, relative_path),
+                "intents": local_hints.intents if local_hints else intents_for_resource(resource_type),
+                "examples": local_hints.examples if local_hints else [],
+            },
+            "local_preprocess": local_hints.metadata() if local_hints else {},
+            "extraction_event": context.event.action,
+            "detector_key": signal.detector_key,
+            "route_rule": plan.rule_key,
+            "content_max_bytes": context.policies.max_read_bytes,
+        },
+        "audit": {
+            "event_type": context.event.action,
+            "route_scope": "project_context_assets",
+            "detector_key": signal.detector_key,
+            "route_rule": plan.rule_key,
+            "ability_key": plan.ability_key,
+            "content_hash": material.source_version.full_content_digest,
+            "source_display": relative_path,
+        },
+    }
 
 
 class WriteRouteHintAbility:

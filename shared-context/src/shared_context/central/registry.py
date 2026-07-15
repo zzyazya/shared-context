@@ -13,7 +13,6 @@ from ..contracts.models import (
     AccessPolicy,
     ContentIndex,
     ContentStrategy,
-    GeneratedContentRevision,
     Identity,
     MaintenanceJob,
     ProjectMaintainer,
@@ -23,15 +22,8 @@ from ..contracts.models import (
     ResourceSource,
     WorkspaceRecord,
 )
-from ..contracts.generated_storage import (
-    list_bounded_generated_revisions,
-    persist_bounded_generated_revision,
-    read_bounded_generated_revision,
-)
 from .steward_llm import (
     CentralStewardLLMError,
-    central_design_proposal_json,
-    central_design_search_json,
     central_search_rerank_json,
     central_steward_json,
 )
@@ -52,14 +44,11 @@ CENTRAL_STEWARD_MERGE_PROPOSAL_JOB_TYPE = "central_steward_merge_proposal"
 CENTRAL_STEWARD_OFFICIAL_CANDIDATE_JOB_TYPE = "central_steward_official_resource_candidate"
 CENTRAL_ASSET_IDENTITY_CONFLICT_JOB_TYPE = "central_asset_identity_conflict"
 CENTRAL_ASSET_IDENTITY_SCHEMA_VERSION = "central_asset_identity.v1"
-CENTRAL_DESIGN_PROPOSAL_JOB_TYPE = "central_design_change_proposal"
-CENTRAL_DESIGN_PROPOSAL_SCHEMA_VERSION = "design_change_proposal.v1"
-CENTRAL_DESIGN_PROPOSAL_RECEIPT_LIMIT = 5000
 CENTRAL_SEARCH_SCHEMA_VERSION = "central_search.v4"
 CENTRAL_SEARCH_RERANK_CANDIDATE_LIMIT = 30
 CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT = 240
+CENTRAL_SEARCH_INDEX_KIND = CENTRAL_SEARCH_SCHEMA_VERSION
 CENTRAL_SEARCH_LEXICAL_SHARDS = 16
-DESIGN_SEARCH_QUESTION_TYPES = frozenset({"current_solution", "design_rationale", "module_change_reason"})
 
 
 def sync_steward_on_publish() -> bool:
@@ -229,6 +218,25 @@ class CentralRegistry:
         self.rebuild_indexes()
         return project
 
+    def set_project_members(
+        self,
+        project_id: str,
+        member_user_ids: list[str],
+    ) -> ProjectRecord:
+        project = self.find_project(project_id)
+        if project is None:
+            raise KeyError("project_not_found")
+        maintainer_ids = {item.user_id for item in project.maintainers}
+        if project.created_by:
+            maintainer_ids.add(project.created_by)
+        project.member_user_ids = sorted(
+            maintainer_ids | {str(item).strip() for item in member_user_ids if str(item).strip()}
+        )
+        project.updated_at = now_iso()
+        self.store.write_json(project_path(self.paths.team_projects, project.project_id), project)
+        self.rebuild_indexes()
+        return project
+
     def upsert_resource(self, resource: ResourceManifest, actor: Identity) -> dict[str, Any]:
         with self.store.lock():
             self.upsert_user(actor)
@@ -262,203 +270,6 @@ class CentralRegistry:
             "requires_steward": decision["requires_steward"],
             "asset_identity": asset_identity(saved),
         }
-
-    def upsert_generated_resource(
-        self,
-        resource: ResourceManifest,
-        revision: GeneratedContentRevision,
-        actor: Identity,
-    ) -> dict[str, Any]:
-        validate_generated_resource_request(resource, revision, actor)
-        actual_hash = sha256_text(revision.content)
-        if revision.content_hash != actual_hash or resource.source.last_known_hash != actual_hash:
-            raise ValueError("generated_content_hash_mismatch")
-        root = generated_resource_root(self.paths.team_generated_resources, resource.resource_id)
-
-        with self.store.lock():
-            existing_manifest = self.find_resource(resource.resource_id)
-            persisted = persist_bounded_generated_revision(self.store, root, revision)
-            publish_action = {
-                "noop": "noop",
-                "repaired": "generated_revision_repaired",
-            }.get(str(persisted.get("status", "")), "generated_revision_upsert")
-            if existing_manifest is not None:
-                resource.created_at = existing_manifest.created_at
-            resource.updated_at = now_iso()
-            resource.source.metadata.update(
-                {
-                    "revision": revision.revision,
-                    "parent_revision": revision.parent_revision,
-                    "base_content_hash": revision.base_content_hash,
-                    "latest_content_ref": generated_content_ref(resource.resource_id, "latest.md"),
-                    "persistence_status": "centrally_persisted",
-                    "central_publish_action": "generated_revision_upsert",
-                }
-            )
-            if sync_steward_on_publish():
-                self._apply_resource_steward_effects(resource)
-            else:
-                self._mark_steward_pending(
-                    resource,
-                    action_type="llm_deferred_to_maintenance",
-                    reason="生成内容 revision 已持久化；中央语义治理进入维护队列。",
-                    before=resource_state(existing_manifest) if existing_manifest else {},
-                    raw_decision=None,
-                )
-            self.store.write_json(resource_path(self.paths.team_resources, resource.resource_id), resource)
-            self._sync_capability_record(resource)
-            self._write_authorized_summary_snapshot(resource)
-            self.rebuild_indexes()
-        return generated_publish_result(resource, revision, publish_action)
-
-    def submit_design_change_proposal(
-        self,
-        resource: ResourceManifest,
-        revision: GeneratedContentRevision,
-        actor: Identity,
-    ) -> dict[str, Any]:
-        validate_generated_resource_request(resource, revision, actor)
-        metadata = resource.source.metadata
-        if metadata.get("submission_mode") != "design_change_proposal":
-            raise ValueError("design_change_proposal_mode_required")
-        if metadata.get("proposal_schema_version") != CENTRAL_DESIGN_PROPOSAL_SCHEMA_VERSION:
-            raise ValueError("design_change_proposal_schema_invalid")
-        if metadata.get("standalone_value") != "high" or metadata.get("object_level") not in {
-            "product",
-            "capability",
-            "system",
-            "framework",
-            "cross_cutting_contract",
-            "visual_system",
-        }:
-            raise ValueError("design_change_proposal_not_standalone")
-        actual_hash = sha256_text(revision.content)
-        if revision.content_hash != actual_hash or resource.source.last_known_hash != actual_hash:
-            raise ValueError("generated_content_hash_mismatch")
-        proposal_id = str(metadata.get("proposal_id") or stable_id(
-            "design_proposal",
-            f"{actor.user_id}:{resource.resource_id}:{revision.revision}:{revision.content_hash}",
-        ))
-        path = self.paths.team_design_proposals / f"{safe_name(proposal_id, 'proposal')}.json"
-        receipt = self._design_proposal_receipt(proposal_id)
-        if receipt:
-            if receipt.get("content_hash") != revision.content_hash:
-                raise ValueError("design_change_proposal_receipt_conflict")
-            return {
-                "status": "ok",
-                "resource_id": resource.resource_id,
-                "proposal_id": proposal_id,
-                "publish_action": "proposal_noop",
-                "persistence_status": "proposal_submitted",
-                "canonical_resource_id": receipt.get("canonical_resource_id", ""),
-            }
-        existing = self.store.read_json(path, {})
-        if existing and existing.get("content_hash") == revision.content_hash and existing.get("status") in {
-            "queued",
-            "running",
-            "completed",
-            "member_only",
-            "reject",
-            "rejected",
-            "noop",
-            "conflict",
-        }:
-            return {
-                "status": "ok",
-                "resource_id": resource.resource_id,
-                "proposal_id": proposal_id,
-                "publish_action": "proposal_noop",
-                "persistence_status": "proposal_submitted",
-                "canonical_resource_id": existing.get("canonical_resource_id", ""),
-            }
-        proposal = {
-            "schema_version": CENTRAL_DESIGN_PROPOSAL_SCHEMA_VERSION,
-            "proposal_id": proposal_id,
-            "status": "queued",
-            "actor": {"user_id": actor.user_id, "display_name": actor.display_name, "team_id": actor.team_id},
-            "resource": proposal_manifest_payload(resource),
-            "content": revision.content,
-            "content_hash": revision.content_hash,
-            "local_revision": revision.revision,
-            "source_hashes": revision.source_hashes,
-            "artifact_refs": revision.artifact_refs,
-            "coverage": revision.coverage,
-            "created_at": existing.get("created_at") or now_iso(),
-            "updated_at": now_iso(),
-            "raw_transcript_included": False,
-            "project_file_content_included": False,
-        }
-        job = MaintenanceJob(
-            job_id=stable_id("job", f"{CENTRAL_DESIGN_PROPOSAL_JOB_TYPE}:{proposal_id}"),
-            job_type=CENTRAL_DESIGN_PROPOSAL_JOB_TYPE,
-            reason="本地 Design Change Proposal 等待中央按上层对象归并为 canonical revision。",
-            payload={
-                "proposal_id": proposal_id,
-                "resource_id": resource.resource_id,
-                "priority": "normal",
-                "source": "design_change_proposal",
-            },
-            created_by=actor.user_id,
-        )
-        with self.store.lock():
-            self.store.write_json(path, proposal)
-            self._write_maintenance_job(job)
-        return {
-            "status": "ok",
-            "resource_id": resource.resource_id,
-            "proposal_id": proposal_id,
-            "publish_action": "proposal_queued",
-            "persistence_status": "proposal_submitted",
-            "canonical_resource_id": "",
-        }
-
-    def _design_proposal_receipt(self, proposal_id: str) -> dict[str, Any]:
-        data = self.store.read_json(self.paths.team_design_proposals / "receipts.json", {"receipts": {}})
-        receipt = dict(data.get("receipts", {}).get(proposal_id, {}))
-        return receipt
-
-    def _finalize_design_proposal(self, path: Path, proposal: dict[str, Any]) -> None:
-        receipts_path = self.paths.team_design_proposals / "receipts.json"
-        data = self.store.read_json(receipts_path, {"receipts": {}})
-        receipts = dict(data.get("receipts", {}))
-        proposal_id = str(proposal.get("proposal_id", ""))
-        receipts[proposal_id] = {
-            "proposal_id": proposal_id,
-            "content_hash": str(proposal.get("content_hash", "")),
-            "status": str(proposal.get("status", "")),
-            "decision": str(dict(proposal.get("central_decision", {})).get("decision", proposal.get("status", ""))),
-            "canonical_resource_id": str(proposal.get("canonical_resource_id", "")),
-            "canonical_revision": int(proposal.get("canonical_revision", 0) or 0),
-            "canonical_content_hash": str(proposal.get("canonical_content_hash", "")),
-            "updated_at": str(proposal.get("updated_at", now_iso())),
-        }
-        ordered = sorted(
-            receipts.values(),
-            key=lambda item: (str(item.get("updated_at", "")), str(item.get("proposal_id", ""))),
-            reverse=True,
-        )[:CENTRAL_DESIGN_PROPOSAL_RECEIPT_LIMIT]
-        self.store.write_json(
-            receipts_path,
-            {
-                "schema_version": "design_proposal_receipts.v1",
-                "receipt_limit": CENTRAL_DESIGN_PROPOSAL_RECEIPT_LIMIT,
-                "receipts": {str(item["proposal_id"]): item for item in ordered},
-                "updated_at": now_iso(),
-                "terminal_proposal_content_stored": False,
-            },
-        )
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
-
-    def read_generated_revision(self, resource_id: str, revision: int = 0) -> GeneratedContentRevision | None:
-        root = generated_resource_root(self.paths.team_generated_resources, resource_id)
-        return read_bounded_generated_revision(self.store, root, revision)
-
-    def list_generated_revisions(self, resource_id: str) -> list[dict[str, Any]]:
-        root = generated_resource_root(self.paths.team_generated_resources, resource_id)
-        return list_bounded_generated_revisions(self.store, root)
 
     def revoke_resource(self, resource_id: str) -> ResourceManifest | None:
         resource = self.find_resource(resource_id)
@@ -827,55 +638,6 @@ class CentralRegistry:
             "remaining_queued": remaining_queued,
         }
 
-    def run_design_proposal_jobs(self, limit: int = 3) -> dict[str, Any]:
-        """Run only canonical design proposal jobs from the broker background worker."""
-
-        max_items = max(0, min(20, int(limit)))
-        with self.store.lock():
-            jobs = [
-                job
-                for job in self.list_maintenance_jobs()
-                if job.job_type == CENTRAL_DESIGN_PROPOSAL_JOB_TYPE and job.status in {"queued", "retryable"}
-            ]
-            jobs.sort(key=maintenance_job_sort_key)
-            jobs = jobs[:max_items]
-            for job in jobs:
-                job.status = "running"
-                job.payload = {**job.payload, "maintenance_started_at": now_iso()}
-                job.updated_at = now_iso()
-                self._write_maintenance_job(job)
-        processed: list[dict[str, Any]] = []
-        for job in jobs:
-            try:
-                processed.append(self._process_maintenance_job(job))
-            except Exception as exc:
-                job.status = "retryable"
-                job.payload = {
-                    **job.payload,
-                    "maintenance_error": f"{type(exc).__name__}:{exc}",
-                    "executed_at": now_iso(),
-                    "retryable": True,
-                }
-                job.updated_at = now_iso()
-                self._write_maintenance_job(job)
-                processed.append(
-                    {
-                        "job_id": job.job_id,
-                        "job_type": job.job_type,
-                        "resource_id": str(job.payload.get("resource_id") or ""),
-                        "status": "retryable",
-                        "reason": "maintenance_exception",
-                    }
-                )
-        remaining = len(
-            [
-                job
-                for job in self.list_maintenance_jobs()
-                if job.job_type == CENTRAL_DESIGN_PROPOSAL_JOB_TYPE and job.status in {"queued", "retryable"}
-            ]
-        )
-        return {"status": "ok", "processed": processed, "limit": max_items, "remaining_queued": remaining}
-
     def _dedupe_retry_maintenance_jobs(self) -> None:
         jobs_by_resource: dict[str, list[MaintenanceJob]] = {}
         for job in self.list_maintenance_jobs():
@@ -1020,9 +782,6 @@ class CentralRegistry:
             "job_type": job.job_type,
             "resource_id": resource_id,
         }
-        if job.job_type == CENTRAL_DESIGN_PROPOSAL_JOB_TYPE:
-            return self._process_design_change_proposal(job, result)
-
         resource = self.find_resource(resource_id) if resource_id else None
         if resource is None:
             job.status = "failed"
@@ -1102,327 +861,6 @@ class CentralRegistry:
         self._write_maintenance_job(job)
         return {**result, "status": job.status, "action_type": action_type}
 
-    def _process_design_change_proposal(self, job: MaintenanceJob, result: dict[str, Any]) -> dict[str, Any]:
-        proposal_id = str(job.payload.get("proposal_id") or "")
-        path = self.paths.team_design_proposals / f"{safe_name(proposal_id, 'proposal')}.json"
-        proposal = self.store.read_json(path, {})
-        if not proposal:
-            receipt = self._design_proposal_receipt(proposal_id)
-            if receipt:
-                job.status = "completed"
-                job.payload = {
-                    **job.payload,
-                    "result": "proposal_already_terminal",
-                    "canonical_resource_id": receipt.get("canonical_resource_id", ""),
-                    "executed_at": now_iso(),
-                }
-                job.updated_at = now_iso()
-                self._write_maintenance_job(job)
-                return {
-                    **result,
-                    "proposal_id": proposal_id,
-                    "canonical_resource_id": receipt.get("canonical_resource_id", ""),
-                    "status": "completed",
-                    "decision": receipt.get("decision", receipt.get("status", "")),
-                    "idempotent": True,
-                }
-            job.status = "failed"
-            job.payload = {**job.payload, "result": "proposal_not_found", "executed_at": now_iso()}
-            job.updated_at = now_iso()
-            self._write_maintenance_job(job)
-            return {**result, "status": job.status, "reason": "proposal_not_found", "proposal_id": proposal_id}
-        if proposal.get("status") in {"completed", "member_only", "reject", "rejected", "noop", "conflict"}:
-            job.status = "proposed" if proposal.get("status") == "conflict" else "completed"
-            job.payload = {
-                **job.payload,
-                "result": "proposal_already_terminal",
-                "canonical_resource_id": proposal.get("canonical_resource_id", ""),
-                "executed_at": now_iso(),
-            }
-            job.updated_at = now_iso()
-            self._write_maintenance_job(job)
-            return {
-                **result,
-                "proposal_id": proposal_id,
-                "canonical_resource_id": proposal.get("canonical_resource_id", ""),
-                "status": job.status,
-                "decision": proposal.get("status", ""),
-                "idempotent": True,
-            }
-        resource_payload = dict(proposal.get("resource", {}))
-        metadata = dict(resource_payload.get("source_metadata", {}))
-        actor_data = dict(proposal.get("actor", {}))
-        actor = Identity(
-            user_id=str(actor_data.get("user_id", "")),
-            display_name=str(actor_data.get("display_name", "")),
-            team_id=str(actor_data.get("team_id", "")),
-            local_device_id="central-design-governance",
-        )
-        canonical_id = stable_canonical_design_resource_id(
-            owner_user_id=actor.user_id,
-            governed_scope_type=str(metadata.get("governed_scope_type", "")),
-            governed_scope_id=str(metadata.get("governed_scope_id", "")),
-            design_domain=str(metadata.get("design_domain", "")),
-            object_key=str(metadata.get("design_object_key", "")),
-            shared=bool(resource_payload.get("workspace_shared")),
-        )
-        current = self.find_resource(canonical_id)
-        current_revision = self.read_generated_revision(canonical_id) if current else None
-        related_canonicals = self._related_canonical_design_resources(
-            metadata,
-            owner_user_id=actor.user_id,
-            shared=bool(resource_payload.get("workspace_shared")),
-            exclude_resource_id=canonical_id,
-        )
-        allowed_members = normalized_artifact_members(metadata.get("artifact_members", []))
-        payload = {
-            "proposal": {
-                "proposal_id": proposal_id,
-                "owner_user_id": actor.user_id,
-                "governed_scope_type": metadata.get("governed_scope_type", ""),
-                "governed_scope_id": metadata.get("governed_scope_id", ""),
-                "design_domain": metadata.get("design_domain", ""),
-                "object_kind": metadata.get("object_kind", ""),
-                "object_level": metadata.get("object_level", ""),
-                "standalone_value": metadata.get("standalone_value", ""),
-                "object_key": metadata.get("design_object_key", ""),
-                "canonical_name": metadata.get("canonical_name", resource_payload.get("title", "")),
-                "aliases": metadata.get("object_aliases", []),
-                "summary": resource_payload.get("summary", ""),
-                "content": proposal.get("content", ""),
-                "source_workspace_ids": metadata.get("source_workspace_ids", []),
-                "source_hashes": proposal.get("source_hashes", []),
-                "coverage": proposal.get("coverage", {}),
-            },
-            "current_canonical": canonical_design_payload(current, current_revision),
-            "related_canonical_candidates": [
-                compact_related_canonical_payload(
-                    canonical_design_payload(item, self.read_generated_revision(item.resource_id))
-                )
-                for item in related_canonicals
-            ],
-            "allowed_artifact_members": allowed_members,
-            "raw_transcript_available": False,
-            "project_file_content_available": False,
-        }
-        decision = validate_canonical_design_decision(
-            central_design_proposal_json(payload),
-            proposal=payload["proposal"],
-            current=current,
-            related_canonicals=related_canonicals,
-            allowed_members=allowed_members,
-        )
-        if decision.get("matched_canonical_resource_id"):
-            canonical_id = str(decision["matched_canonical_resource_id"])
-            current = self.find_resource(canonical_id)
-            current_revision = self.read_generated_revision(canonical_id) if current else None
-        proposal["updated_at"] = now_iso()
-        proposal["canonical_resource_id"] = canonical_id if current or decision["decision"] in {"create", "merge"} else ""
-        proposal["central_decision"] = {
-            key: value
-            for key, value in decision.items()
-            if key not in {"summary", "evolution_text"}
-        }
-        if decision["decision"] in {"reject", "member_only", "noop", "conflict"}:
-            proposal["status"] = decision["decision"]
-            if decision["decision"] == "member_only" and current is not None:
-                current.source.metadata["artifact_members"] = merge_artifact_members(
-                    current.source.metadata.get("artifact_members", []),
-                    decision.get("artifact_members", []),
-                )
-                current.updated_at = now_iso()
-                self.store.write_json(resource_path(self.paths.team_resources, current.resource_id), current)
-            job.status = "proposed" if decision["decision"] == "conflict" else "completed"
-            job.payload = {
-                **job.payload,
-                "result": decision["decision"],
-                "reason": decision.get("reason", ""),
-                "canonical_resource_id": proposal.get("canonical_resource_id", ""),
-                "executed_at": now_iso(),
-            }
-            job.updated_at = now_iso()
-            with self.store.lock():
-                if decision["decision"] == "conflict":
-                    self.store.write_json(path, proposal)
-                else:
-                    self._finalize_design_proposal(path, proposal)
-                self._write_maintenance_job(job)
-                if decision["decision"] == "member_only":
-                    self.rebuild_indexes()
-            return {
-                **result,
-                "proposal_id": proposal_id,
-                "canonical_resource_id": proposal.get("canonical_resource_id", ""),
-                "status": job.status,
-                "decision": decision["decision"],
-            }
-
-        canonical = build_canonical_design_resource(
-            proposal_resource=resource_payload,
-            current=current,
-            actor=actor,
-            canonical_id=canonical_id,
-            decision=decision,
-        )
-        content = render_canonical_design_content(
-            decision["canonical_name"],
-            decision["summary"],
-            decision["evolution_text"],
-        )
-        content_hash = sha256_text(content)
-        canonical.source.last_known_hash = content_hash
-        canonical.source.metadata.update(
-            {
-                "canonical_state": True,
-                "submission_mode": "central_canonical_revision",
-                "last_proposal_id": proposal_id,
-                "artifact_members": merge_artifact_members(
-                    current.source.metadata.get("artifact_members", []) if current else [],
-                    decision.get("artifact_members", []),
-                ),
-            }
-        )
-        if current_revision is not None and content_hash == current_revision.content_hash:
-            canonical.source.metadata.update(
-                {
-                    "revision": current_revision.revision,
-                    "parent_revision": current_revision.parent_revision,
-                    "base_content_hash": current_revision.base_content_hash,
-                    "latest_content_ref": generated_content_ref(canonical_id, "latest.md"),
-                    "persistence_status": "centrally_persisted",
-                    "central_publish_action": "noop",
-                }
-            )
-            proposal["status"] = "noop"
-            proposal["central_decision"]["decision"] = "noop"
-            proposal["canonical_resource_id"] = canonical_id
-            proposal["canonical_revision"] = current_revision.revision
-            proposal["canonical_content_hash"] = current_revision.content_hash
-            job.status = "completed"
-            job.payload = {
-                **job.payload,
-                "result": "noop",
-                "canonical_resource_id": canonical_id,
-                "canonical_revision": current_revision.revision,
-                "executed_at": now_iso(),
-            }
-            job.updated_at = now_iso()
-            with self.store.lock():
-                self.store.write_json(resource_path(self.paths.team_resources, canonical.resource_id), canonical)
-                self._sync_capability_record(canonical)
-                self._write_authorized_summary_snapshot(canonical)
-                self.rebuild_indexes()
-                self._finalize_design_proposal(path, proposal)
-                self._write_maintenance_job(job)
-            return {
-                **result,
-                "proposal_id": proposal_id,
-                "canonical_resource_id": canonical_id,
-                "canonical_revision": current_revision.revision,
-                "status": "completed",
-                "decision": "noop",
-                "publish_action": "noop",
-            }
-        revision = GeneratedContentRevision(
-            resource_id=canonical_id,
-            revision=(current_revision.revision + 1) if current_revision else 1,
-            parent_revision=current_revision.revision if current_revision else 0,
-            base_content_hash=current_revision.content_hash if current_revision else "",
-            content=content,
-            content_hash=content_hash,
-            governance_run_id=stable_id("governance", f"canonical:{proposal_id}:{content_hash}"),
-            source_hashes=list(proposal.get("source_hashes", [])),
-            artifact_refs=[item["relative_path"] for item in decision.get("artifact_members", [])],
-            coverage={**dict(proposal.get("coverage", {})), "proposal_id": proposal_id, "central_canonicalized": True},
-        )
-        internal_actor = Identity(user_id=canonical.owner_user_id, local_device_id="central-design-governance")
-        publish_result = self.upsert_generated_resource(canonical, revision, internal_actor)
-        proposal["status"] = "completed"
-        proposal["canonical_resource_id"] = canonical_id
-        proposal["canonical_revision"] = revision.revision
-        proposal["canonical_content_hash"] = content_hash
-        job.status = "completed"
-        job.payload = {
-            **job.payload,
-            "result": decision["decision"],
-            "canonical_resource_id": canonical_id,
-            "canonical_revision": revision.revision,
-            "executed_at": now_iso(),
-        }
-        job.updated_at = now_iso()
-        with self.store.lock():
-            self._finalize_design_proposal(path, proposal)
-            self._write_maintenance_job(job)
-        return {
-            **result,
-            "proposal_id": proposal_id,
-            "canonical_resource_id": canonical_id,
-            "canonical_revision": revision.revision,
-            "status": "completed",
-            "decision": decision["decision"],
-            "publish_action": publish_result.get("publish_action", ""),
-        }
-
-    def _related_canonical_design_resources(
-        self,
-        proposal_metadata: dict[str, Any],
-        *,
-        owner_user_id: str,
-        shared: bool,
-        exclude_resource_id: str = "",
-    ) -> list[ResourceManifest]:
-        scope_type = str(proposal_metadata.get("governed_scope_type", ""))
-        scope_id = str(proposal_metadata.get("governed_scope_id", ""))
-        domain = str(proposal_metadata.get("design_domain", ""))
-        proposal_uses_shared_scope = bool(shared and scope_type == "project")
-        proposal_terms = search_terms(
-            " ".join(
-                [
-                    str(proposal_metadata.get("canonical_name", "")),
-                    " ".join(string_list(proposal_metadata.get("object_aliases"))),
-                    " ".join(string_list(proposal_metadata.get("module_terms"))),
-                    str(proposal_metadata.get("design_object_key", "")),
-                ]
-            )
-        )
-        scored: list[tuple[int, ResourceManifest]] = []
-        for resource in self.list_resources(include_revoked=False):
-            metadata = resource.source.metadata
-            candidate_principals = set(resource.access.discover + resource.access.read)
-            candidate_uses_shared_scope = bool(
-                scope_type == "project"
-                and resource.workspace_id
-                and f"workspace:{resource.workspace_id}" in candidate_principals
-            )
-            if (
-                resource.resource_id == exclude_resource_id
-                or resource.resource_type != "design_evolution"
-                or metadata.get("canonical_state") is not True
-                or metadata.get("governed_scope_type") != scope_type
-                or metadata.get("governed_scope_id") != scope_id
-                or metadata.get("design_domain") != domain
-                or candidate_uses_shared_scope != proposal_uses_shared_scope
-                or (not proposal_uses_shared_scope and resource.owner_user_id != owner_user_id)
-            ):
-                continue
-            candidate_terms = search_terms(
-                " ".join(
-                    [
-                        resource.title,
-                        str(metadata.get("canonical_name", "")),
-                        " ".join(string_list(metadata.get("object_aliases"))),
-                        " ".join(string_list(metadata.get("module_terms"))),
-                        str(metadata.get("design_object_key", "")),
-                        " ".join(string_list(metadata.get("proposal_object_keys"))),
-                    ]
-                )
-            )
-            overlap = len(proposal_terms.intersection(candidate_terms))
-            if overlap:
-                scored.append((overlap, resource))
-        scored.sort(key=lambda item: (item[0], item[1].updated_at), reverse=True)
-        return [item[1] for item in scored[:8]]
-
     def rebuild_indexes(self) -> None:
         resources = self.list_resources(include_revoked=False)
         projects = self.list_projects()
@@ -1440,8 +878,6 @@ class CentralRegistry:
             self.paths.team_index_by_intent,
             self.paths.team_index_by_type,
             self.paths.team_search_by_question_type,
-            self.paths.team_search_by_design_object,
-            self.paths.team_search_by_artifact_member,
             self.paths.team_search_terms,
             self.paths.team_search_entities,
         ]:
@@ -1456,17 +892,10 @@ class CentralRegistry:
         by_intent: dict[str, list[dict[str, Any]]] = {}
         by_type: dict[str, list[dict[str, Any]]] = {}
         by_question_type: dict[str, list[dict[str, Any]]] = {}
-        by_design_object: dict[str, list[dict[str, Any]]] = {}
-        by_artifact_member: dict[str, list[dict[str, Any]]] = {}
         entity_index: dict[str, list[dict[str, Any]]] = {}
         term_index: dict[str, list[dict[str, Any]]] = {}
 
         for resource in resources:
-            if (
-                resource.resource_type == "design_evolution"
-                and resource.source.metadata.get("binding_status") != "bound"
-            ):
-                continue
             project = project_for_resource_from_projects(resource, projects)
             project_id = project.project_id if project else ""
             project_id = project_id or official_resource_to_project_id.get(resource.resource_id, "")
@@ -1485,18 +914,6 @@ class CentralRegistry:
             by_type.setdefault(doc["resource_type"], []).append(doc)
             for question_type in doc["question_types"]:
                 by_question_type.setdefault(question_type, []).append(doc)
-            for object_key in design_object_index_keys(doc):
-                by_design_object.setdefault(object_key, []).append(doc)
-            for member in doc.get("artifact_members", []):
-                if not isinstance(member, dict):
-                    continue
-                member_values = [
-                    member.get("relative_path", ""),
-                    member.get("title", ""),
-                    *member.get("module_terms", []),
-                ]
-                for member_term in search_terms(" ".join(str(value) for value in member_values if value)):
-                    by_artifact_member.setdefault(member_term, []).append(doc)
             for entity in doc["entities"]:
                 entity_index.setdefault(entity, []).append(doc)
             for term in doc["terms"]:
@@ -1509,18 +926,6 @@ class CentralRegistry:
         write_thin_index_group(self.store, self.paths.team_index_by_intent, by_intent)
         write_thin_index_group(self.store, self.paths.team_index_by_type, by_type)
         write_thin_index_group(self.store, self.paths.team_search_by_question_type, by_question_type)
-        design_object_shards = write_compact_inverted_index(
-            self.store,
-            self.paths.team_search_by_design_object,
-            by_design_object,
-            "design_objects",
-        )
-        artifact_member_shards = write_compact_inverted_index(
-            self.store,
-            self.paths.team_search_by_artifact_member,
-            by_artifact_member,
-            "artifact_members",
-        )
         term_shards = write_compact_inverted_index(self.store, self.paths.team_search_terms, term_index, "terms")
         entity_shards = write_compact_inverted_index(self.store, self.paths.team_search_entities, entity_index, "entities")
         self.store.write_json(
@@ -1554,13 +959,9 @@ class CentralRegistry:
                     "by_tag",
                     "by_intent",
                     "by_question_type",
-                    "by_design_object",
-                    "by_artifact_member",
                     "lexical_terms",
                     "lexical_entities",
                 ],
-                "design_object_shards": design_object_shards,
-                "artifact_member_shards": artifact_member_shards,
             },
         )
         self._publish_search_generation(generation_id)
@@ -1584,8 +985,6 @@ class CentralRegistry:
             "by_tag",
             "by_intent",
             "by_question_type",
-            "by_design_object",
-            "by_artifact_member",
             "lexical",
         ]:
             source = self.paths.team_search_index / name
@@ -1687,9 +1086,6 @@ class CentralRegistry:
         if not candidate_ids and not query.strip():
             candidate_ids = set(project_default_candidate_ids_for_root(self._active_search_root(), query_plan))
             hit_counts["project_defaults"] = len(candidate_ids)
-        candidate_ids, object_expansion_count = self._expand_design_object_candidates(candidate_ids, docs, query_plan, workspace)
-        if object_expansion_count:
-            hit_counts["design_object"] = object_expansion_count
         doc_scores: list[tuple[float, dict[str, Any]]] = []
         for resource_id in candidate_ids:
             doc = docs.get(resource_id)
@@ -1701,11 +1097,9 @@ class CentralRegistry:
             doc_scores.append((score, doc))
         doc_scores.sort(key=lambda item: (item[0], str(item[1].get("updated_at", ""))), reverse=True)
         scored: list[tuple[float, dict[str, Any], ResourceManifest]] = []
-        hydrate_limit = min(
-            CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT,
-            max(40, max(1, int(limit or 10)) * 12),
-        )
-        for score, doc in doc_scores[:hydrate_limit]:
+        candidate_scanned = 0
+        for score, doc in doc_scores[:CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT]:
+            candidate_scanned += 1
             resource = self.find_resource(str(doc.get("resource_id", "")))
             if resource is None or resource.status == "revoked":
                 continue
@@ -1716,25 +1110,11 @@ class CentralRegistry:
             scored.append((score, doc, resource))
         scored.sort(key=lambda item: (item[0], item[2].updated_at), reverse=True)
         rerank_status: dict[str, Any] = {"status": "not_used", "reason": "not_needed"}
-        design_query = bool(set(query_plan.get("question_types", [])).intersection(DESIGN_SEARCH_QUESTION_TYPES))
-        if design_query:
-            rerank_status = {"status": "skipped", "reason": "design_query_uses_specialized_judgment"}
-        elif should_use_search_rerank(scored, rerank):
+        if should_use_search_rerank(scored, rerank):
             reranked, rerank_status = rerank_search_results(query, query_plan, scored[:CENTRAL_SEARCH_RERANK_CANDIDATE_LIMIT])
             if reranked:
                 order = {resource_id: index for index, resource_id in enumerate(reranked)}
                 scored.sort(key=lambda item: (-(order.get(item[2].resource_id, len(order) + 1)), item[0], item[2].updated_at), reverse=True)
-        design_judgment = self._design_search_judgment(query, query_plan, scored, rerank, identity, workspace)
-        if design_judgment.get("status") == "used":
-            design_order = {resource_id: index for index, resource_id in enumerate(design_judgment.get("resource_ids", []))}
-            scored.sort(
-                key=lambda item: (
-                    -(design_order.get(item[2].resource_id, len(design_order) + 1)),
-                    item[0],
-                    item[2].updated_at,
-                ),
-                reverse=True,
-            )
         candidates = [
             central_candidate_payload(resource, doc, score, identity, workspace, query_plan)
             for score, doc, resource in scored[: max(0, limit)]
@@ -1751,173 +1131,15 @@ class CentralRegistry:
             "permission_version": str(version.get("permission_version", "")),
             "candidate_pool_size": len(scored),
             "compact_candidate_pool_size": len(doc_scores),
-            "manifest_hydrated_count": min(len(doc_scores), hydrate_limit),
+            "manifest_hydrated_count": candidate_scanned,
             "candidate_first_hydration": True,
             "index_hit_counts": hit_counts,
+            "candidate_scan_budget": CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT,
+            "candidate_scanned": candidate_scanned,
+            "truncated": len(doc_scores) > CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT,
+            "index_kind": CENTRAL_SEARCH_INDEX_KIND,
             "rerank": rerank_status,
-            "design_evolution_judgment": design_judgment,
         }
-
-    def _expand_design_object_candidates(
-        self,
-        candidate_ids: set[str],
-        docs: dict[str, dict[str, Any]],
-        query_plan: dict[str, Any],
-        workspace: WorkspaceRecord | None,
-    ) -> tuple[set[str], int]:
-        question_types = set(query_plan.get("question_types", []))
-        if not question_types.intersection(DESIGN_SEARCH_QUESTION_TYPES) or not candidate_ids:
-            return candidate_ids, 0
-        preliminary = [
-            (score_search_doc(doc, query_plan, workspace), doc)
-            for resource_id in candidate_ids
-            if (doc := docs.get(resource_id)) is not None
-            and doc.get("resource_type") in {"design_artifact", "design_evolution"}
-        ]
-        preliminary.sort(key=lambda item: (item[0], str(item[1].get("updated_at", ""))), reverse=True)
-        expanded = set(candidate_ids)
-        root = self._active_search_root() / "by_design_object"
-        for _score, doc in preliminary[:12]:
-            for key in design_object_index_keys(doc):
-                expanded.update(read_compact_index_resource_ids(root, key))
-        return expanded, max(0, len(expanded) - len(candidate_ids))
-
-    def _design_search_judgment(
-        self,
-        query: str,
-        query_plan: dict[str, Any],
-        scored: list[tuple[float, dict[str, Any], ResourceManifest]],
-        rerank: str,
-        identity: Identity,
-        workspace: WorkspaceRecord | None,
-    ) -> dict[str, Any]:
-        question_types = set(query_plan.get("question_types", []))
-        if not question_types.intersection(DESIGN_SEARCH_QUESTION_TYPES):
-            return {"status": "not_used", "reason": "not_design_query"}
-        fast_reason = design_engineering_fast_path_reason(query_plan, scored, rerank)
-        if fast_reason:
-            return {
-                "status": "skipped",
-                "reason": fast_reason,
-                "fallback": "engineering_exact_candidates",
-                "semantic_judgment_completed": False,
-                "engineering_exact_match": True,
-                "candidate_count": min(8, len(scored)),
-            }
-        preferred_types = (
-            ["design_artifact", "design_evolution"]
-            if "current_solution" in question_types
-            else ["design_evolution", "design_artifact"]
-        )
-        selected: list[tuple[float, dict[str, Any], ResourceManifest]] = []
-        for resource_type in preferred_types:
-            selected.extend(item for item in scored if item[2].resource_type == resource_type)
-        selected = selected[:8]
-        if not selected:
-            return {"status": "not_used", "reason": "no_design_candidates"}
-        candidates: list[dict[str, Any]] = []
-        query_terms = [str(item) for item in query_plan.get("terms", []) if str(item).strip()][:12]
-        for score, doc, resource in selected:
-            content_readable = (
-                resource.resource_type == "design_evolution"
-                and can_read(identity, resource, workspace)
-                and not blocks_full_read_for_risks(central_risk_flags(resource))
-            )
-            saved = self.read_generated_revision(resource.resource_id) if content_readable else None
-            snippets = bounded_evolution_snippets(saved.content if saved else "", query_terms, limit=4)
-            candidates.append(
-                {
-                    "resource_id": resource.resource_id,
-                    "resource_type": resource.resource_type,
-                    "subject": doc.get("subject", resource.title),
-                    "summary": doc.get("summary_short", ""),
-                    "evolution_excerpt": doc.get("evolution_excerpt", ""),
-                    "module_terms": doc.get("module_terms", []),
-                    "design_domain": doc.get("design_domain", ""),
-                    "object_kind": doc.get("object_kind", ""),
-                    "design_object_key": doc.get("design_object_key", ""),
-                    "canonical_name": doc.get("canonical_name", ""),
-                    "object_aliases": doc.get("object_aliases", []),
-                    "governed_scope_type": doc.get("governed_scope_type", ""),
-                    "governed_scope_id": doc.get("governed_scope_id", ""),
-                    "revision": doc.get("revision", 0),
-                    "updated_at": doc.get("updated_at", ""),
-                    "document_role": doc.get("document_role", ""),
-                    "lifecycle_state": doc.get("lifecycle_state", ""),
-                    "relative_path_display": doc.get("relative_path_display", ""),
-                    "artifact_members": doc.get("artifact_members", [])[:20],
-                    "score": score,
-                    "evolution_snippets": snippets,
-                    "content_readable": content_readable,
-                }
-            )
-        if rerank in {"off", "false", "disabled"}:
-            return {
-                "status": "skipped",
-                "reason": "llm_rerank_disabled",
-                "fallback": "engineering_candidates",
-                "candidate_count": len(candidates),
-            }
-        semantic_cache_path = design_semantic_cache_path(
-            self.paths.team_search_index / "semantic-cache",
-            identity,
-            workspace,
-            query_plan,
-            candidates,
-        )
-        cached_judgment = self.store.read_json(semantic_cache_path, {})
-        if (
-            cached_judgment
-            and float(cached_judgment.get("expires_at_epoch", 0) or 0) > time.time()
-            and isinstance(cached_judgment.get("result"), dict)
-        ):
-            return {
-                **dict(cached_judgment["result"]),
-                "semantic_cache": "hit",
-                "candidate_count": len(candidates),
-            }
-        try:
-            result = central_design_search_json(query, query_plan, candidates)
-        except CentralStewardLLMError as exc:
-            return {
-                "status": "skipped",
-                "reason": str(exc),
-                "fallback": "engineering_candidates",
-                "semantic_judgment_completed": False,
-                "candidate_count": len(candidates),
-            }
-        allowed_ids = {item["resource_id"] for item in candidates}
-        ids = [item for item in string_list(result.get("resource_ids")) if item in allowed_ids]
-        if not ids:
-            return {"status": "skipped", "reason": "llm_returned_no_valid_resource_ids", "fallback": "engineering_candidates"}
-        ids = enforce_design_fact_source_order(ids, candidates, question_types)
-        raw_reasons = result.get("candidate_reasons", {})
-        candidate_reasons = {
-            key: compact_search_text(str(value), 240)
-            for key, value in raw_reasons.items()
-            if isinstance(raw_reasons, dict) and key in allowed_ids
-        } if isinstance(raw_reasons, dict) else {}
-        judgment = {
-            "status": "used",
-            "resource_ids": ids,
-            "reason": compact_search_text(str(result.get("reason", "")), 360),
-            "candidate_reasons": candidate_reasons,
-            "semantic_judgment_completed": True,
-            "candidate_count": len(candidates),
-            "snippets_bounded": True,
-            "semantic_cache": "miss",
-        }
-        self.store.write_json(
-            semantic_cache_path,
-            {
-                "schema_version": "design_semantic_search_cache.v1",
-                "created_at": now_iso(),
-                "expires_at_epoch": time.time() + 86400,
-                "result": judgment,
-                "does_not_store_raw_text": True,
-            },
-        )
-        return judgment
 
     def search_meta(self, identity: Identity, workspace: WorkspaceRecord | None = None) -> dict[str, Any]:
         docs = self._search_docs_snapshot()
@@ -2086,7 +1308,6 @@ class CentralRegistry:
             add_from_index(root / "by_intent", term, "intent")
             add_from_compact_index(root / "lexical" / "entities", term, "entity")
             add_from_compact_index(root / "lexical" / "terms", term, "term")
-            add_from_compact_index(root / "by_artifact_member", term, "artifact_member")
         if scope in {"project", "workspace"} and workspace:
             add_from_index(root / "by_project", workspace.workspace_id, "scope_project")
         return candidate_ids, hit_counts
@@ -2795,161 +2016,6 @@ def resource_path(directory: Path, resource_id: str) -> Path:
     return directory / f"{safe_name(resource_id, 'resource')}.json"
 
 
-def proposal_manifest_payload(resource: ResourceManifest) -> dict[str, Any]:
-    metadata = dict(resource.source.metadata)
-    return {
-        "resource_id": resource.resource_id,
-        "resource_type": resource.resource_type,
-        "title": resource.title,
-        "owner_user_id": resource.owner_user_id,
-        "workspace_id": resource.workspace_id,
-        "space": resource.space,
-        "visibility": resource.visibility,
-        "status": resource.status,
-        "summary": resource.content_index.summary,
-        "tags": resource.content_index.tags,
-        "intents": resource.content_index.intents,
-        "examples": resource.content_index.examples,
-        "quality_confidence": resource.quality.confidence,
-        "access": {
-            "discover": resource.access.discover,
-            "read": resource.access.read,
-            "publish_state": resource.access.publish_state,
-            "permission_hint": resource.access.permission_hint,
-        },
-        "workspace_shared": bool(
-            resource.workspace_id
-            and f"workspace:{resource.workspace_id}" in set(resource.access.read + resource.access.discover)
-        ),
-        "source_metadata": metadata,
-        "raw_source_text_included": False,
-        "absolute_path_included": False,
-    }
-
-
-def stable_canonical_design_resource_id(
-    *,
-    owner_user_id: str,
-    governed_scope_type: str,
-    governed_scope_id: str,
-    design_domain: str,
-    object_key: str,
-    shared: bool,
-) -> str:
-    normalized = re.sub(r"[^\w\u4e00-\u9fff]+", "-", str(object_key).casefold()).strip("-_")
-    owner_dimension = "shared-scope" if shared and governed_scope_type == "project" else f"owner:{owner_user_id}"
-    return stable_id(
-        "res",
-        f"design_evolution:canonical:{owner_dimension}:{governed_scope_type}:{governed_scope_id}:{design_domain}:{normalized}",
-    )
-
-
-def canonical_design_payload(
-    resource: ResourceManifest | None,
-    revision: GeneratedContentRevision | None,
-) -> dict[str, Any] | None:
-    if resource is None:
-        return None
-    summary, evolution = split_canonical_design_content(revision.content if revision else "")
-    metadata = resource.source.metadata
-    return {
-        "resource_id": resource.resource_id,
-        "revision": revision.revision if revision else int(metadata.get("revision", 0) or 0),
-        "content_hash": revision.content_hash if revision else resource.source.last_known_hash,
-        "canonical_name": metadata.get("canonical_name", resource.title),
-        "object_key": metadata.get("design_object_key", ""),
-        "object_level": metadata.get("object_level", ""),
-        "summary": summary or resource.content_index.summary,
-        "evolution_text": evolution,
-        "artifact_members": metadata.get("artifact_members", []),
-        "updated_at": resource.updated_at,
-    }
-
-
-def compact_related_canonical_payload(value: dict[str, Any] | None) -> dict[str, Any] | None:
-    if value is None:
-        return None
-    return {
-        **value,
-        "summary": str(value.get("summary", ""))[:1500],
-        "evolution_text": str(value.get("evolution_text", ""))[:6000],
-        "artifact_members": list(value.get("artifact_members", []))[:20],
-    }
-
-
-def validate_canonical_design_decision(
-    raw: dict[str, Any],
-    *,
-    proposal: dict[str, Any],
-    current: ResourceManifest | None,
-    related_canonicals: list[ResourceManifest],
-    allowed_members: list[dict[str, Any]],
-) -> dict[str, Any]:
-    decision = str(raw.get("decision", "")).strip()
-    if decision not in {"create", "merge", "member_only", "reject", "noop", "conflict"}:
-        raise ValueError("canonical_design_decision_invalid")
-    related_by_id = {item.resource_id: item for item in related_canonicals}
-    matched_canonical_resource_id = str(raw.get("matched_canonical_resource_id", "")).strip()
-    if matched_canonical_resource_id and matched_canonical_resource_id not in related_by_id:
-        raise ValueError("canonical_design_match_not_allowed")
-    if current is not None and matched_canonical_resource_id:
-        raise ValueError("canonical_design_exact_identity_must_be_used")
-    effective_current = current or related_by_id.get(matched_canonical_resource_id)
-    if effective_current is None and decision == "merge":
-        raise ValueError("canonical_design_merge_requires_current")
-    if effective_current is None and decision == "noop":
-        raise ValueError("canonical_design_noop_requires_current")
-    if effective_current is not None and decision == "create":
-        raise ValueError("canonical_design_create_conflicts_with_current")
-    expected_key = str(
-        effective_current.source.metadata.get("design_object_key", "")
-        if effective_current
-        else proposal.get("object_key", "")
-    )
-    object_key = str(raw.get("object_key", expected_key)).strip()
-    if object_key != expected_key:
-        raise ValueError("canonical_design_object_identity_changed")
-    object_level = str(raw.get("object_level", proposal.get("object_level", ""))).strip()
-    if decision in {"create", "merge"} and object_level not in {
-        "product",
-        "capability",
-        "system",
-        "framework",
-        "cross_cutting_contract",
-        "visual_system",
-    }:
-        raise ValueError("canonical_design_object_level_invalid")
-    canonical_name = " ".join(str(raw.get("canonical_name", proposal.get("canonical_name", ""))).split())[:300]
-    summary = str(raw.get("summary", "")).strip()[:12000]
-    evolution = str(raw.get("evolution_text", "")).strip()[:30000]
-    if decision in {"create", "merge"} and (not canonical_name or not summary or not evolution):
-        raise ValueError("canonical_design_content_required")
-    allowed_by_path = {item["relative_path"]: item for item in allowed_members}
-    members: list[dict[str, Any]] = []
-    for item in raw.get("artifact_members", []) if isinstance(raw.get("artifact_members"), list) else []:
-        if not isinstance(item, dict):
-            continue
-        relative = str(item.get("relative_path", "")).replace("\\", "/")
-        if relative not in allowed_by_path:
-            raise ValueError("canonical_design_artifact_member_not_allowed")
-        base = dict(allowed_by_path[relative])
-        base["module_terms"] = merge_unique(base.get("module_terms", []), string_list(item.get("module_terms")))[:30]
-        members.append(base)
-    return {
-        "decision": decision,
-        "matched_canonical_resource_id": matched_canonical_resource_id,
-        "reason": " ".join(str(raw.get("reason", "")).split())[:500],
-        "confidence": max(0.0, min(1.0, float(raw.get("confidence", 0.0) or 0.0))),
-        "canonical_name": canonical_name,
-        "object_key": object_key,
-        "object_level": object_level,
-        "summary": summary,
-        "evolution_text": evolution,
-        "artifact_members": merge_artifact_members([], members),
-        "conflict_summary": str(raw.get("conflict_summary", "")).strip()[:2000],
-    }
-
-
 def normalized_artifact_members(values: Any) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     source = values if isinstance(values, list) else []
@@ -2985,206 +2051,6 @@ def merge_artifact_members(existing: Any, incoming: Any) -> list[dict[str, Any]]
             "module_terms": merge_unique(current.get("module_terms", []), item.get("module_terms", []))[:30],
         }
     return [merged[key] for key in sorted(merged)][:100]
-
-
-def build_canonical_design_resource(
-    *,
-    proposal_resource: dict[str, Any],
-    current: ResourceManifest | None,
-    actor: Identity,
-    canonical_id: str,
-    decision: dict[str, Any],
-) -> ResourceManifest:
-    metadata = dict(proposal_resource.get("source_metadata", {}))
-    canonical_metadata = current.source.metadata if current else metadata
-    access_payload = dict(proposal_resource.get("access", {}))
-    access = current.access if current else AccessPolicy(
-        discover=list(access_payload.get("discover", [])),
-        read=list(access_payload.get("read", [])),
-        publish_state=str(access_payload.get("publish_state", "private")),
-        permission_hint=str(access_payload.get("permission_hint", "")),
-    )
-    owner_user_id = current.owner_user_id if current else actor.user_id
-    tags = merge_unique(
-        current.content_index.tags if current else [],
-        [*proposal_resource.get("tags", []), "design-evolution"],
-    )[:20]
-    intents = merge_unique(
-        current.content_index.intents if current else [],
-        [*proposal_resource.get("intents", []), "当前方案", "设计原因", "模块改动原因"],
-    )[:12]
-    object_aliases = merge_unique(
-        current.source.metadata.get("object_aliases", []) if current else [],
-        metadata.get("object_aliases", []),
-    )[:20]
-    source_workspace_ids = merge_unique(
-        current.source.metadata.get("source_workspace_ids", []) if current else [],
-        metadata.get("source_workspace_ids", []),
-    )[:50]
-    proposal_ids = merge_unique(
-        current.source.metadata.get("proposal_ids", []) if current else [],
-        [metadata.get("proposal_id", "")],
-    )[:100]
-    proposal_object_keys = merge_unique(
-        current.source.metadata.get("proposal_object_keys", []) if current else [],
-        [str(metadata.get("design_object_key", ""))],
-    )[:30]
-    return ResourceManifest(
-        resource_id=canonical_id,
-        resource_type="design_evolution",
-        title=decision["canonical_name"],
-        description=decision["summary"][:280],
-        owner_user_id=owner_user_id,
-        space=current.space if current else str(proposal_resource.get("space", "personal")),
-        workspace_id=current.workspace_id if current else str(proposal_resource.get("workspace_id", "")),
-        visibility=current.visibility if current else str(proposal_resource.get("visibility", "private")),
-        source=ResourceSource(
-            source_type="generated_route_asset",
-            locator="",
-            path_display="Canonical Design Evolution Note",
-            repo_fingerprint="",
-            relative_path="",
-            last_known_hash="",
-            metadata={
-                **({key: value for key, value in current.source.metadata.items() if key.startswith("central_")} if current else {}),
-                "route_scope": "design_thinking",
-                "canonical_state": True,
-                "design_domain": canonical_metadata.get("design_domain", ""),
-                "object_kind": canonical_metadata.get("object_kind", ""),
-                "object_level": decision["object_level"],
-                "standalone_value": "high",
-                "design_object_key": decision["object_key"],
-                "canonical_name": decision["canonical_name"],
-                "object_aliases": object_aliases,
-                "governed_scope_type": canonical_metadata.get("governed_scope_type", ""),
-                "governed_scope_id": canonical_metadata.get("governed_scope_id", ""),
-                "scope_relation": canonical_metadata.get("scope_relation", "current_scope"),
-                "binding_basis": merge_unique(canonical_metadata.get("binding_basis", []), metadata.get("binding_basis", []))[:8],
-                "binding_status": "bound",
-                "binding_evidence_hashes": merge_unique(
-                    canonical_metadata.get("binding_evidence_hashes", []),
-                    metadata.get("binding_evidence_hashes", []),
-                )[:50],
-                "source_workspace_ids": source_workspace_ids,
-                "proposal_ids": proposal_ids,
-                "proposal_object_keys": proposal_object_keys,
-                "module_terms": merge_unique(
-                    current.source.metadata.get("module_terms", []) if current else [],
-                    [
-                        *string_list(metadata.get("module_terms")),
-                        *[
-                            term
-                            for item in decision.get("artifact_members", [])
-                            for term in string_list(item.get("module_terms"))
-                        ],
-                    ],
-                )[:30],
-                "evolution_excerpt": decision["evolution_text"][:480],
-                "raw_transcript_included": False,
-                "reasoning_included": False,
-            },
-        ),
-        content_strategy=ContentStrategy(
-            mode="snapshot_authorized",
-            snapshot_policy="full_snapshot",
-            max_bytes=262144,
-            allowed_load_modes=["summary", "search", "line_range", "full_text"],
-        ),
-        access=access,
-        content_index=ContentIndex(
-            summary=decision["summary"],
-            tags=tags,
-            intents=intents,
-            examples=list(proposal_resource.get("examples", []))[:4],
-        ),
-        quality=ResourceQuality(
-            confidence=float(decision.get("confidence", proposal_resource.get("quality_confidence", 0.0)) or 0.0),
-            review_state="auto",
-        ),
-        status=current.status if current else str(proposal_resource.get("status", "private")),
-        created_at=current.created_at if current else now_iso(),
-        updated_at=now_iso(),
-    )
-
-
-def render_canonical_design_content(subject: str, summary: str, evolution_text: str) -> str:
-    return f"# {subject.strip()}\n\n## 当前摘要\n\n{summary.strip()}\n\n## 演进过程\n\n{evolution_text.strip()}\n"
-
-
-def split_canonical_design_content(content: str) -> tuple[str, str]:
-    summary_match = re.search(r"##\s*当前摘要\s*\n+(.*?)(?=\n##\s*演进过程|\Z)", content, re.S)
-    evolution_match = re.search(r"##\s*演进过程\s*\n+(.*)\Z", content, re.S)
-    return (
-        summary_match.group(1).strip() if summary_match else "",
-        evolution_match.group(1).strip() if evolution_match else "",
-    )
-
-
-def generated_resource_root(directory: Path, resource_id: str) -> Path:
-    return directory / safe_name(resource_id, "resource")
-
-
-def generated_content_ref(resource_id: str, name: str) -> str:
-    return f"generated/{safe_name(resource_id, 'resource')}/{safe_name(name, 'content')}"
-
-
-def validate_generated_resource_request(
-    resource: ResourceManifest,
-    revision: GeneratedContentRevision,
-    actor: Identity,
-) -> None:
-    if resource.owner_user_id != actor.user_id:
-        raise PermissionError("generated_resource_owner_required")
-    if resource.resource_id != revision.resource_id:
-        raise ValueError("generated_resource_id_mismatch")
-    if resource.resource_type != "design_evolution":
-        raise ValueError("generated_resource_type_not_supported")
-    if resource.source.source_type != "generated_route_asset" or resource.source.relative_path:
-        raise ValueError("generated_resource_source_invalid")
-    metadata = resource.source.metadata
-    if metadata.get("route_scope") != "design_thinking" or metadata.get("binding_status") != "bound":
-        raise ValueError("generated_design_object_must_be_bound")
-    if metadata.get("design_domain") not in {"product", "technology", "art"}:
-        raise ValueError("generated_design_domain_invalid")
-    if not str(metadata.get("design_object_key", "")).strip() or not str(metadata.get("canonical_name", "")).strip():
-        raise ValueError("generated_design_object_identity_required")
-    governed_scope_type = str(metadata.get("governed_scope_type", ""))
-    governed_scope_id = str(metadata.get("governed_scope_id", ""))
-    if governed_scope_type not in {"project", "product"} or not governed_scope_id:
-        raise ValueError("generated_governed_scope_required")
-    if governed_scope_type == "project" and resource.workspace_id != governed_scope_id:
-        raise ValueError("generated_project_scope_mismatch")
-    if governed_scope_type == "product" and resource.workspace_id:
-        raise ValueError("generated_product_scope_must_not_claim_workspace")
-    if not string_list(metadata.get("binding_evidence_hashes")):
-        raise ValueError("generated_binding_evidence_required")
-    if not string_list(metadata.get("source_workspace_ids")):
-        raise ValueError("generated_source_workspace_required")
-    if resource.content_strategy.mode != "snapshot_authorized" or resource.content_strategy.snapshot_policy != "full_snapshot":
-        raise ValueError("generated_resource_content_strategy_invalid")
-    if revision.revision < 1:
-        raise ValueError("generated_revision_must_be_positive")
-    if not revision.content.strip():
-        raise ValueError("generated_content_required")
-    max_bytes = max(1024, min(1024 * 1024, int(resource.content_strategy.max_bytes or 262144)))
-    if len(revision.content.encode("utf-8")) > max_bytes:
-        raise ValueError("generated_content_too_large")
-
-
-def generated_publish_result(
-    resource: ResourceManifest,
-    revision: GeneratedContentRevision,
-    action: str,
-) -> dict[str, Any]:
-    return {
-        "status": "ok",
-        "resource": resource,
-        "resource_id": resource.resource_id,
-        "revision": revision.revision,
-        "content_hash": revision.content_hash,
-        "publish_action": action,
-        "persistence_status": "centrally_persisted",
-    }
 
 
 def project_path(directory: Path, project_id: str) -> Path:
@@ -3502,36 +2368,6 @@ def compact_search_text(value: str, limit: int) -> str:
     if len(normalized) <= limit:
         return normalized
     return normalized[: max(0, limit - 1)].rstrip() + "…"
-
-
-def bounded_evolution_snippets(content: str, query_terms: list[str], limit: int = 4) -> list[dict[str, Any]]:
-    if not content:
-        return []
-    lines = content.splitlines()
-    terms = [item.casefold() for item in query_terms if len(item.strip()) >= 2]
-    matches: list[dict[str, Any]] = []
-    for index, line in enumerate(lines, start=1):
-        if line.lstrip().startswith("#"):
-            continue
-        if terms and not any(term in line.casefold() for term in terms):
-            continue
-        matches.append(
-            {
-                "line_number": index,
-                "text": compact_search_text(line, 360),
-                "before": compact_search_text(lines[index - 2], 180) if index > 1 else "",
-                "after": compact_search_text(lines[index], 180) if index < len(lines) else "",
-            }
-        )
-        if len(matches) >= max(1, min(8, limit)):
-            break
-    if not matches and not terms:
-        for index, line in enumerate(lines, start=1):
-            if line.strip() and not line.lstrip().startswith("#"):
-                matches.append({"line_number": index, "text": compact_search_text(line, 360)})
-                if len(matches) >= max(1, min(8, limit)):
-                    break
-    return matches
 
 
 def search_terms(value: str) -> set[str]:
@@ -3930,24 +2766,6 @@ def project_default_candidate_ids_for_root(root: Path, query_plan: dict[str, Any
     return ids
 
 
-def design_object_index_keys(doc: dict[str, Any]) -> list[str]:
-    scope_type = str(doc.get("governed_scope_type") or "project").strip().casefold()
-    scope_id = str(doc.get("governed_scope_id") or "").strip().casefold()
-    if not scope_id:
-        project_ids = string_list(doc.get("project_ids"))
-        scope_id = project_ids[0].strip().casefold() if project_ids else ""
-    domain = str(doc.get("design_domain") or "").strip().casefold()
-    object_keys = [str(doc.get("design_object_key") or ""), *string_list(doc.get("covered_object_keys"))]
-    result: list[str] = []
-    for object_key in object_keys:
-        normalized = " ".join(object_key.strip().casefold().split())
-        if scope_id and domain and normalized:
-            value = f"{scope_type}:{scope_id}:{domain}:{normalized}"[:700]
-            if value not in result:
-                result.append(value)
-    return result
-
-
 def compact_doc_discoverable(doc: dict[str, Any], identity: Identity, workspace: WorkspaceRecord | None) -> bool:
     if str(doc.get("owner_user_id", "")) == identity.user_id:
         return True
@@ -3984,27 +2802,6 @@ def score_search_doc(doc: dict[str, Any], query_plan: dict[str, Any], workspace:
         score += 0.3
     if doc_question_types.intersection(question_types):
         score += 0.25
-    resource_type = str(doc.get("resource_type", ""))
-    lifecycle_state = str(doc.get("lifecycle_state", ""))
-    document_role = str(doc.get("document_role", ""))
-    if "current_solution" in question_types:
-        if resource_type == "design_artifact":
-            score += 0.65
-            if document_role in {"current_spec", "subsystem_spec"}:
-                score += 0.15
-        elif resource_type == "design_evolution":
-            score += 0.18
-    if question_types.intersection({"design_rationale", "module_change_reason"}):
-        if resource_type == "design_evolution":
-            score += 0.55
-        elif resource_type == "design_artifact":
-            score += 0.08
-    if lifecycle_state == "current":
-        score += 0.12
-    elif lifecycle_state == "candidate":
-        score -= 0.1
-    elif lifecycle_state == "superseded":
-        score -= 0.8
     if "demo_workflow" in question_types:
         if "demo_workflow" in doc_question_types:
             score += 0.35
@@ -4045,97 +2842,6 @@ def resource_matches_search_scope(
     return resource.space == scope or resource.visibility == scope
 
 
-def design_engineering_fast_path_reason(
-    query_plan: dict[str, Any],
-    scored: list[tuple[float, dict[str, Any], ResourceManifest]],
-    rerank: str,
-) -> str:
-    question_types = set(query_plan.get("question_types", []))
-    if rerank in {"force", "on", "true", "enabled"}:
-        return ""
-    if "current_solution" not in question_types or question_types.intersection({"design_rationale", "module_change_reason"}):
-        return ""
-    if not scored:
-        return ""
-    meaningful_terms = {
-        str(item).strip().casefold()
-        for item in query_plan.get("terms", [])
-        if len(str(item).strip()) >= 2
-        and str(item).strip() not in QUERY_STOP_TERMS
-        and str(item).strip() not in {"plan", "方案", "设计", "当前", "现在", "实际", "规划", "计划"}
-    }
-    if not meaningful_terms:
-        return ""
-
-    def hit_terms(doc: dict[str, Any]) -> set[str]:
-        members = doc.get("artifact_members", []) if isinstance(doc.get("artifact_members"), list) else []
-        searchable = " ".join(
-            [
-                str(doc.get("title", "")),
-                str(doc.get("canonical_name", "")),
-                " ".join(doc.get("object_aliases", [])),
-                " ".join(doc.get("module_terms", [])),
-                *[
-                    " ".join(
-                        [
-                            str(item.get("relative_path", "")),
-                            str(item.get("title", "")),
-                            " ".join(item.get("module_terms", [])),
-                        ]
-                    )
-                    for item in members
-                    if isinstance(item, dict)
-                ],
-            ]
-        ).casefold()
-        return {term for term in meaningful_terms if term in searchable}
-
-    top_score, top_doc, top_resource = scored[0]
-    if top_resource.resource_type not in {"design_artifact", "design_evolution"}:
-        return ""
-    top_hits = hit_terms(top_doc)
-    if not top_hits:
-        return ""
-    if len(scored) == 1:
-        return "engineering_exact_design_object_match"
-    second_score, second_doc, _ = scored[1]
-    second_hits = hit_terms(second_doc)
-    unique_hits = top_hits - second_hits
-    if unique_hits or len(top_hits) > len(second_hits) or top_score - second_score >= 1.25:
-        return "engineering_exact_design_object_or_member_match"
-    return ""
-
-
-def design_semantic_cache_path(
-    directory: Path,
-    identity: Identity,
-    workspace: WorkspaceRecord | None,
-    query_plan: dict[str, Any],
-    candidates: list[dict[str, Any]],
-) -> Path:
-    normalized = {
-        "user_id": identity.user_id,
-        "team_id": identity.team_id,
-        "workspace_id": workspace.workspace_id if workspace else "",
-        "question_types": sorted(query_plan.get("question_types", [])),
-        "terms": sorted(str(item).strip().casefold() for item in query_plan.get("terms", []) if str(item).strip()),
-        "candidates": [
-            {
-                "resource_id": item.get("resource_id", ""),
-                "resource_type": item.get("resource_type", ""),
-                "revision": item.get("revision", 0),
-                "updated_at": item.get("updated_at", ""),
-                "summary_hash": sha256_text(str(item.get("summary", ""))),
-                "member_hash": sha256_text(json.dumps(item.get("artifact_members", []), ensure_ascii=False, sort_keys=True)),
-                "content_readable": item.get("content_readable", False),
-            }
-            for item in candidates
-        ],
-    }
-    digest = sha256_text(json.dumps(normalized, ensure_ascii=False, sort_keys=True))[:40]
-    return directory / f"{safe_name(digest, 'design_search')}.json"
-
-
 def should_use_search_rerank(scored: list[tuple[float, dict[str, Any], ResourceManifest]], rerank: str) -> bool:
     if rerank in {"off", "false", "disabled"}:
         return False
@@ -4146,43 +2852,6 @@ def should_use_search_rerank(scored: list[tuple[float, dict[str, Any], ResourceM
     top = scored[0][0]
     fourth = scored[min(3, len(scored) - 1)][0]
     return top - fourth < 0.25
-
-
-def enforce_design_fact_source_order(
-    selected_ids: list[str],
-    candidates: list[dict[str, Any]],
-    question_types: set[str],
-) -> list[str]:
-    by_id = {str(item.get("resource_id", "")): item for item in candidates}
-    by_object: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-    for item in candidates:
-        key = (
-            str(item.get("governed_scope_id", "")),
-            str(item.get("design_domain", "")),
-            str(item.get("design_object_key", "")),
-        )
-        if all(key):
-            by_object.setdefault(key, []).append(item)
-    preferred_type = "design_artifact" if "current_solution" in question_types else "design_evolution"
-    result: list[str] = []
-    for resource_id in selected_ids:
-        item = by_id.get(resource_id, {})
-        key = (
-            str(item.get("governed_scope_id", "")),
-            str(item.get("design_domain", "")),
-            str(item.get("design_object_key", "")),
-        )
-        related = by_object.get(key, []) if all(key) else []
-        preferred = [
-            str(candidate.get("resource_id", ""))
-            for candidate in related
-            if candidate.get("resource_type") == preferred_type
-            and candidate.get("lifecycle_state") != "superseded"
-        ]
-        for value in [*preferred, resource_id]:
-            if value and value not in result:
-                result.append(value)
-    return result
 
 
 def rerank_search_results(
@@ -4233,7 +2902,6 @@ def central_candidate_payload(
     risks = central_risk_flags(resource)
     return {
         "resource_id": resource.resource_id,
-        "id": resource.resource_id,
         "title": resource.title,
         "resource_type": resource.resource_type,
         "owner_user_id": resource.owner_user_id,
@@ -4992,16 +3660,31 @@ def public_project_for_resource(resource: ResourceManifest, projects: list[Proje
 
 def project_from_dict(data: dict[str, Any]) -> ProjectRecord:
     allowed = {field.name for field in fields(ProjectRecord)}
-    copied = {key: value for key, value in data.items() if key in allowed}
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise ValueError(
+            f"ProjectRecord_unknown_fields:{','.join(unknown)}"
+        )
+    copied = dict(data)
     copied["maintainers"] = [maintainer_from_dict(item) for item in copied.get("maintainers", [])]
     return ProjectRecord(**copied)
 
 
 def maintainer_from_dict(data: dict[str, Any]) -> ProjectMaintainer:
     allowed = {field.name for field in fields(ProjectMaintainer)}
-    return ProjectMaintainer(**{key: value for key, value in data.items() if key in allowed})
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise ValueError(
+            f"ProjectMaintainer_unknown_fields:{','.join(unknown)}"
+        )
+    return ProjectMaintainer(**data)
 
 
 def maintenance_job_from_dict(data: dict[str, Any]) -> MaintenanceJob:
     allowed = {field.name for field in fields(MaintenanceJob)}
-    return MaintenanceJob(**{key: value for key, value in data.items() if key in allowed})
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise ValueError(
+            f"MaintenanceJob_unknown_fields:{','.join(unknown)}"
+        )
+    return MaintenanceJob(**data)

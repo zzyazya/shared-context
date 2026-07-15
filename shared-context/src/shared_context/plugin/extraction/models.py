@@ -3,8 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from ...contracts.governance import GovernedScopeRecord
 from ...contracts.models import ContextEvent, Identity, LocalPolicies, WorkspaceRecord
 from ...contracts.utils import now_iso
+from ..artifact_registry import ArtifactVersion
 
 
 @dataclass
@@ -25,6 +27,7 @@ class Material:
     source_ref: SourceRef
     content_hash: str
     text: str = ""
+    source_version: ArtifactVersion | None = None
     access_status: str = "readable_now"
     created_at: str = field(default_factory=now_iso)
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -34,6 +37,10 @@ class Material:
 class MaterialBundle:
     event_type: str
     materials: list[Material]
+    extraction_cache_hits: int = 0
+    extraction_llm_attempts: int = 0
+    extraction_provider_circuit_skips: int = 0
+    extraction_budget_deferrals: int = 0
     created_at: str = field(default_factory=now_iso)
 
 
@@ -44,6 +51,8 @@ class ExtractionContext:
     workspace: WorkspaceRecord
     policies: LocalPolicies
     materials: MaterialBundle
+    governed_project_scope: GovernedScopeRecord | None = None
+    governed_owner_scope: GovernedScopeRecord | None = None
     known_resource_ids: list[str] = field(default_factory=list)
     runtime_state: dict[str, Any] = field(default_factory=dict)
 
@@ -81,8 +90,8 @@ class ContextEffect:
 
 @dataclass
 class AppliedEffects:
-    resource_ids: list[str] = field(default_factory=list)
-    central_publish_resource_ids: list[str] = field(default_factory=list)
+    local_artifact_ids: list[str] = field(default_factory=list)
+    artifact_command_ids: list[str] = field(default_factory=list)
     route_hint_count: int = 0
     review_hint_count: int = 0
     negative_cache_count: int = 0

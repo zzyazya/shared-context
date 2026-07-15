@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .contracts.config import ensure_local_config, load_local_config, public_config
+from .contracts.governance import EndpointCredentialRegistry
 from .contracts.paths import ContextPaths
 from .installer import (
     install_all_agent_mcp,
@@ -34,6 +35,10 @@ def main(argv: list[str] | None = None) -> int:
     if safety_error:
         print(json.dumps(to_plain(safety_error), ensure_ascii=False, indent=2))
         return 1
+    if is_dev_reset_command(args):
+        result = run_dev_reset(args)
+        print(json.dumps(to_plain(result), ensure_ascii=False, indent=2))
+        return 0 if is_success_status(str(result.get("status", "ok"))) else 1
     sidecar = LocalSidecar(Path(args.home) if args.home else None, Path(args.team_home) if args.team_home else None)
     try:
         result = dispatch(args, sidecar)
@@ -57,6 +62,31 @@ def is_success_status(status: str) -> bool:
     }
 
 
+def is_dev_reset_command(args: argparse.Namespace) -> bool:
+    return (
+        getattr(args, "command", "") == "dev"
+        and getattr(args, "dev_command", "") == "reset"
+    )
+
+
+def run_dev_reset(args: argparse.Namespace) -> dict[str, Any]:
+    if not args.yes:
+        return {
+            "status": "confirmation_required",
+            "reason": "pass --yes to reset shared-context local state",
+        }
+    paths = ContextPaths(
+        Path(args.home) if args.home else None,
+        Path(args.team_home) if args.team_home else None,
+    )
+    return reset_dev_state(
+        paths,
+        remove_central=args.all,
+        remove_mcp=args.remove_mcp,
+        workspace_path=Path(args.workspace_path),
+    )
+
+
 def reset_preflight_safety_error(args: argparse.Namespace) -> dict[str, Any] | None:
     if getattr(args, "command", "") != "dev" or getattr(args, "dev_command", "") != "reset":
         return None
@@ -71,6 +101,15 @@ def reset_preflight_safety_error(args: argparse.Namespace) -> dict[str, Any] | N
                 "hint": "Use the Windows reset_all script on the central server machine, or pass --allow-central-reset only for an intentional central reset.",
             }
         targets.append(paths.team_root)
+        local_root = paths.root.expanduser().resolve()
+        central_root = paths.team_root.expanduser().resolve()
+        if central_root == local_root or local_root.is_relative_to(central_root):
+            return {
+                "status": "safety_error",
+                "reason": "central_reset_must_not_contain_local_state_root",
+                "target": str(central_root),
+                "hint": "Configure the disposable central state as a separate directory or a child of the local shared-context root.",
+            }
     for target in targets:
         reason = unsafe_reset_target_reason(target)
         if reason:
@@ -121,7 +160,20 @@ def build_parser() -> argparse.ArgumentParser:
     register = sub.add_parser("register")
     register.add_argument("user_id")
     register.add_argument("--display-name", default="")
-    register.add_argument("--team-id", default="default-team")
+    register.add_argument("--team-id", default="")
+
+    enrollment = sub.add_parser(
+        "enrollment",
+        help="Central-machine administrator endpoint enrollment commands",
+    )
+    enrollment_sub = enrollment.add_subparsers(
+        dest="enrollment_command", required=True
+    )
+    enrollment_issue = enrollment_sub.add_parser("issue")
+    enrollment_issue.add_argument("--user-id", required=True)
+    enrollment_issue.add_argument("--team-id", required=True)
+    enrollment_issue.add_argument("--endpoint-id", required=True)
+    enrollment_issue.add_argument("--ttl-seconds", type=int, default=900)
 
     ready = sub.add_parser("ready")
     ready.add_argument("--workspace-path", default=".")
@@ -131,12 +183,11 @@ def build_parser() -> argparse.ArgumentParser:
     setup.add_argument("--workspace-path", default=".")
     setup.add_argument("--user-id", default="")
     setup.add_argument("--display-name", default="")
-    setup.add_argument("--team-id", default="default-team")
+    setup.add_argument("--team-id", default="")
     setup.add_argument("--workspace-id", default="")
     setup.add_argument("--opened-by-agent", default="cli")
     setup.add_argument("--confirmed-by-user", action="store_true")
     setup.add_argument("--prompt-user-id", action="store_true")
-    setup.add_argument("--no-index", action="store_true")
     setup.add_argument("--force", action="store_true")
 
     enable = sub.add_parser("enable")
@@ -157,13 +208,23 @@ def build_parser() -> argparse.ArgumentParser:
     trigger_run.add_argument("--min-interval-seconds", type=int, default=-1)
     trigger_run.add_argument("--force", action="store_true")
 
-    artifact = sub.add_parser("artifact")
-    artifact.add_argument("path")
-    artifact.add_argument("--workspace-path", default=".")
-    artifact.add_argument("--title", default="")
-
-    personal = sub.add_parser("discover-personal")
-    personal.add_argument("roots", nargs="*")
+    recovery = sub.add_parser("background-recovery")
+    recovery_sub = recovery.add_subparsers(
+        dest="background_recovery_command",
+        required=True,
+    )
+    recovery_inspect = recovery_sub.add_parser("inspect")
+    recovery_inspect.add_argument("--workspace-path", default=".")
+    recovery_confirm = recovery_sub.add_parser("confirm")
+    recovery_confirm.add_argument("--workspace-path", default=".")
+    recovery_confirm.add_argument("--reason", required=True)
+    recovery_confirm.add_argument("--window-id-hash", default="")
+    recovery_confirm.add_argument("--agent-name", default="")
+    recovery_confirm.add_argument("--guard-kind", default="")
+    recovery_confirm.add_argument("--expected-generation", type=int, required=True)
+    recovery_confirm.add_argument("--confirmed-by-user", action="store_true")
+    recovery_status = recovery_sub.add_parser("status")
+    recovery_status.add_argument("--recovery-id", required=True)
 
     route = sub.add_parser("shared-context")
     route.add_argument("text", nargs="*", default=[])
@@ -187,7 +248,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     read = sub.add_parser("read-resource")
     read.add_argument("resource_id")
-    read.add_argument("--operation", default="summary", choices=["summary", "search", "line_range", "full_text", "grep", "lines", "full"])
+    read.add_argument(
+        "--operation",
+        default="summary",
+        choices=["summary", "search", "line_range", "full_text"],
+    )
     read.add_argument("--query", default="")
     read.add_argument("--start-line", type=int, default=1)
     read.add_argument("--line-count", type=int, default=80)
@@ -290,7 +355,23 @@ def build_parser() -> argparse.ArgumentParser:
 def dispatch(args: argparse.Namespace, sidecar: LocalSidecar) -> dict[str, Any]:
     command = args.command
     if command == "register":
-        return {"status": "ok", "identity": sidecar.state.register_identity(args.user_id, args.display_name, args.team_id)}
+        return sidecar.setup_identity(args.user_id, args.display_name, args.team_id)
+    if command == "enrollment":
+        if args.enrollment_command == "issue":
+            try:
+                return EndpointCredentialRegistry(
+                    sidecar.paths
+                ).issue_enrollment_credential(
+                    endpoint_id=args.endpoint_id,
+                    user_id=args.user_id,
+                    team_id=args.team_id,
+                    ttl_seconds=args.ttl_seconds,
+                )
+            except (ValueError, PermissionError) as exc:
+                return {
+                    "status": "invalid_request",
+                    "reason": str(exc),
+                }
     if command == "ready":
         return sidecar.ensure_workspace_ready(args.workspace_path, args.user_id_hint)
     if command in {"setup", "enable"}:
@@ -301,11 +382,10 @@ def dispatch(args: argparse.Namespace, sidecar: LocalSidecar) -> dict[str, Any]:
             workspace_path=args.workspace_path,
             user_id=user_id,
             display_name=getattr(args, "display_name", ""),
-            team_id=getattr(args, "team_id", "default-team"),
+            team_id=getattr(args, "team_id", ""),
             workspace_id=getattr(args, "workspace_id", ""),
             opened_by_agent=getattr(args, "opened_by_agent", "cli"),
             confirmed_by_user=args.confirmed_by_user,
-            index_project_context=not getattr(args, "no_index", False),
             force=getattr(args, "force", False),
         )
     if command == "index":
@@ -320,10 +400,21 @@ def dispatch(args: argparse.Namespace, sidecar: LocalSidecar) -> dict[str, Any]:
                 force=args.force,
                 all_workspaces=args.all_workspaces,
             )
-    if command == "artifact":
-        return sidecar.index_artifact(args.path, args.workspace_path, args.title)
-    if command == "discover-personal":
-        return sidecar.discover_personal_assets(args.roots)
+    if command == "background-recovery":
+        if args.background_recovery_command == "inspect":
+            return sidecar.inspect_background_recovery(args.workspace_path)
+        if args.background_recovery_command == "confirm":
+            return sidecar.confirm_background_recovery(
+                args.workspace_path,
+                reason=args.reason,
+                window_id_hash=args.window_id_hash,
+                agent_name=args.agent_name,
+                guard_kind=args.guard_kind,
+                expected_generation=args.expected_generation,
+                confirmed_by_user=args.confirmed_by_user,
+            )
+        if args.background_recovery_command == "status":
+            return sidecar.get_background_recovery_status(args.recovery_id)
     if command == "shared-context":
         return sidecar.route_shared_context_command("@shared-context " + " ".join(args.text), args.workspace_path, args.user_id_hint, args.limit)
     if command == "recommend":
@@ -445,38 +536,34 @@ def dispatch(args: argparse.Namespace, sidecar: LocalSidecar) -> dict[str, Any]:
         if args.mcp_command == "uninstall":
             return uninstall_all_agent_mcp(Path(args.workspace_path))
         return {"status": "ok", "server": "shared-context", "command": "shared-context-mcp"}
-    if command == "dev" and args.dev_command == "reset":
-        if not args.yes:
-            return {"status": "confirmation_required", "reason": "pass --yes to reset shared-context local state"}
-        return reset_dev_state(sidecar, remove_central=args.all, remove_mcp=args.remove_mcp, workspace_path=Path(args.workspace_path))
     return {"status": "unknown_command", "command": command}
 
 
-def reset_dev_state(sidecar: LocalSidecar, remove_central: bool, remove_mcp: bool, workspace_path: Path) -> dict[str, Any]:
-    for target in [sidecar.paths.root, sidecar.paths.team_root] if remove_central else [sidecar.paths.root]:
+def reset_dev_state(paths: ContextPaths, remove_central: bool, remove_mcp: bool, workspace_path: Path) -> dict[str, Any]:
+    for target in [paths.root, paths.team_root] if remove_central else [paths.root]:
         reason = unsafe_reset_target_reason(target)
         if reason:
             return {"status": "safety_error", "reason": reason, "target": str(target)}
     if remove_central:
-        stop_result = stop_all(home=sidecar.paths.root, team_home=sidecar.paths.team_root)
+        stop_result = stop_all(home=paths.root, team_home=paths.team_root)
     else:
         stop_result = {
             "status": "ok",
-            "services": [stop_service("sidecar", home=sidecar.paths.root, team_home=sidecar.paths.team_root)],
+            "services": [stop_service("sidecar", home=paths.root, team_home=paths.team_root)],
         }
-    removed_paths: list[str] = []
-    seen: set[Path] = set()
-    targets = [sidecar.paths.root]
+    removed_paths = remove_local_derived_state(paths)
     if remove_central:
-        targets.append(sidecar.paths.team_root)
-    for target in targets:
-        resolved = target.expanduser().resolve()
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        if resolved.exists():
-            shutil.rmtree(resolved)
-            removed_paths.append(str(resolved))
+        central_root = paths.team_root.expanduser().resolve()
+        local_root = paths.root.expanduser().resolve()
+        if central_root == local_root or local_root.is_relative_to(central_root):
+            return {
+                "status": "safety_error",
+                "reason": "central_reset_must_not_contain_local_state_root",
+                "target": str(central_root),
+            }
+        if central_root.exists():
+            shutil.rmtree(central_root)
+            removed_paths.append(str(central_root))
     result: dict[str, Any] = {
         "status": "ok",
         "stopped_services": stop_result,
@@ -486,6 +573,38 @@ def reset_dev_state(sidecar: LocalSidecar, remove_central: bool, remove_mcp: boo
     if remove_mcp:
         result["mcp"] = uninstall_all_agent_mcp(workspace_path)
     return result
+
+
+def remove_local_derived_state(paths: ContextPaths) -> list[str]:
+    """Remove only rebuildable plugin state.
+
+    Identity, device credentials, workspace registrations, LocalPolicies,
+    runtime configuration, auth credentials, and any unknown user-owned file
+    are deliberately outside this allowlist.
+    """
+
+    local_root = paths.root.expanduser().resolve()
+    targets = (
+        paths.resources,
+        paths.runtime,
+        paths.queue,
+        paths.logs,
+        paths.cache,
+        paths.local_resources_root,
+        local_root / "registry",
+    )
+    removed: list[str] = []
+    for target in targets:
+        resolved = target.expanduser().resolve()
+        if resolved == local_root or not resolved.is_relative_to(local_root):
+            raise RuntimeError(f"unsafe_local_derived_reset_target:{resolved}")
+        if resolved.is_symlink() or resolved.is_file():
+            resolved.unlink()
+            removed.append(str(resolved))
+        elif resolved.is_dir():
+            shutil.rmtree(resolved)
+            removed.append(str(resolved))
+    return removed
 
 
 if __name__ == "__main__":  # pragma: no cover

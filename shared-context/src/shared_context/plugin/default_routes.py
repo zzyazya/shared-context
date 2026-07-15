@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from .extraction import ProjectContextAssetExtractionEngine
 from .design_thinking import DesignThinkingRouteEngine
+from .user_distillation import UserDistillationRouteEngine
+from .user_distillation.adapters import UserArtifactRegistryAdapter, UserGeneratedAssetAdapter
 from .route_registry import RouteRegistry, RouteRuntimeServices, build_route_registry
 from .state import LocalState
 
@@ -9,15 +11,46 @@ from .state import LocalState
 def project_context_assets_route(state: LocalState, services: RouteRuntimeServices) -> ProjectContextAssetExtractionEngine:
     return ProjectContextAssetExtractionEngine(
         state,
-        publish_manifest_ids=services.publish_manifest_ids,
+        scope_directory=services.scope_directory,
     )
 
 
 def design_thinking_route(state: LocalState, services: RouteRuntimeServices) -> DesignThinkingRouteEngine:
-    return DesignThinkingRouteEngine(state, services=services)
+    return DesignThinkingRouteEngine(
+        state,
+        conversation_runtime=services.conversation_runtime,
+        generated_assets=services.generated_repository,
+        generated_proposals=services.generated_outboxes["design_thinking"],
+        artifact_registry=services.artifact_registry,
+        scope_directory=services.scope_directory,
+    )
 
 
-DEFAULT_ROUTE_FACTORIES = (project_context_assets_route, design_thinking_route)
+def user_distillation_route(
+    state: LocalState,
+    services: RouteRuntimeServices,
+) -> UserDistillationRouteEngine:
+    return UserDistillationRouteEngine(
+        state,
+        conversation_runtime=services.conversation_runtime,
+        generated_assets=UserGeneratedAssetAdapter(
+            services.generated_repository,
+            services.generated_outboxes["user_distillation"],
+        ),
+        scope_directory=services.scope_directory,
+        artifact_registry=UserArtifactRegistryAdapter(
+            services.artifact_registry,
+            state,
+            services.scope_directory,
+        ),
+    )
+
+
+DEFAULT_ROUTE_FACTORIES = (
+    project_context_assets_route,
+    design_thinking_route,
+    user_distillation_route,
+)
 
 
 def build_default_route_registry(state: LocalState, services: RouteRuntimeServices) -> RouteRegistry:

@@ -2,15 +2,29 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from shared_context.contracts.models import ContextEvent
+import pytest
+
+from shared_context.contracts.governance import AuthenticatedPrincipal, GovernedScopeDirectory, GovernedScopeProjector
+from shared_context.contracts.models import ContextEvent, LocalPolicies, ProjectMaintainer, ProjectRecord
+from shared_context.contracts.paths import ContextPaths
+from shared_context.contracts.utils import to_plain
+from shared_context.central.control_plane import CentralGovernanceControlPlane
 from shared_context.plugin.design_thinking import AgentHistoryResolverRegistry, DesignThinkingLLM, DesignThinkingLLMError, DesignThinkingRouteEngine
+from shared_context.plugin.design_thinking.engine import DesignEffectApplier
+from shared_context.plugin.artifact_registry import LocalArtifactRegistry
 from shared_context.plugin.conversation_inbox import ConversationInbox
+from shared_context.plugin.conversation_runtime import (
+    ConversationGovernanceRuntime,
+    DESIGN_OWNER_DIALOGUE_PROFILE,
+)
 from shared_context.plugin.design_thinking.llm import design_llm_timeout_seconds
-from shared_context.plugin.design_thinking.resolvers import HookInboxResolver
-from shared_context.plugin.route_registry import RouteRuntimeServices
+from shared_context.plugin.conversation_sources import HookInboxResolver
+from shared_context.plugin.generated_assets import GeneratedProposalOutbox, LocalGeneratedAssetRepository
+from shared_context.plugin.lease_heartbeat import LeaseLostError
 from shared_context.plugin.sidecar import LocalSidecar
 from shared_context.plugin.state import LocalState
 from shared_context.contracts.utils import now_iso
@@ -135,6 +149,7 @@ def append_hook_inbox_messages(state, workspace, messages: list[tuple[str, str]]
             {key: message, "turn_id": f"turn-{(index + 1) // 2}"},
             workspace,
             refs,
+            state.require_identity(),
         )
         assert result["status"] == "captured"
 
@@ -149,15 +164,60 @@ def route_fixture(tmp_path: Path, analyzer, include_claude: bool = False):
     claude_root = tmp_path / "claude-projects"
     cursor_root = tmp_path / "cursor-storage-missing"
     resolvers = AgentHistoryResolverRegistry(codex_root=codex_root, claude_root=claude_root, cursor_root=cursor_root)
-    route = DesignThinkingRouteEngine(
+    route = build_design_route(
         state,
-        services=RouteRuntimeServices(),
         resolvers=resolvers,
         llm=DesignThinkingLLM(analyzer=analyzer),
         task_batch_size=8,
-        source_chunk_messages=20,
     )
     return state, identity, workspace, route, codex_root, claude_root
+
+
+def build_design_route(
+    state: LocalState,
+    *,
+    resolvers=None,
+    llm: DesignThinkingLLM | None = None,
+    task_batch_size: int = 8,
+    project_scopes: bool = True,
+) -> DesignThinkingRouteEngine:
+    repository = LocalGeneratedAssetRepository(state.paths, store=state.store)
+    outbox = GeneratedProposalOutbox(
+        state.paths,
+        "design_thinking",
+        store=state.store,
+        repository=repository,
+    )
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=resolvers,
+        projection_profiles={"design_thinking": DESIGN_OWNER_DIALOGUE_PROFILE},
+        chunk_messages=20,
+    )
+    scope_directory = GovernedScopeDirectory(state.paths)
+    if project_scopes:
+        identity = state.require_identity()
+        projector = GovernedScopeProjector(scope_directory)
+        for workspace in state.list_workspaces():
+            projector.project_project_record(
+                ProjectRecord(
+                    project_id=workspace.workspace_id,
+                    display_name=workspace.display_name,
+                    workspace_ids=[workspace.workspace_id],
+                    created_by=identity.user_id,
+                    maintainers=[ProjectMaintainer(user_id=identity.user_id)],
+                )
+            )
+    return DesignThinkingRouteEngine(
+        state,
+        conversation_runtime=runtime,
+        generated_assets=repository,
+        generated_proposals=outbox,
+        artifact_registry=LocalArtifactRegistry(state.paths.root),
+        scope_directory=scope_directory,
+        llm=llm,
+        task_batch_size=task_batch_size,
+    )
 
 
 def workspace_event(identity, workspace) -> ContextEvent:
@@ -170,6 +230,103 @@ def service_event(identity, workspace) -> ContextEvent:
 
 def run_reconcile(route, identity, workspace, count: int = 1):
     return [route.run_event(service_event(identity, workspace), identity, workspace, route.state.get_policies()) for _ in range(count)]
+
+
+def test_hook_policy_does_not_disable_window_runtime_silence_event(
+    tmp_path: Path,
+) -> None:
+    def analyzer(_payload):
+        raise AssertionError("empty maintenance cycle must not call the LLM")
+
+    state, identity, workspace, route, _codex_root, _claude_root = route_fixture(
+        tmp_path,
+        analyzer,
+    )
+    policies = LocalPolicies(hook_observation_enabled=False)
+    state.save_policies(policies)
+
+    hook_result = route.run_event(
+        ContextEvent(
+            identity.user_id,
+            "agent_user_input_observed",
+            "test",
+            workspace_path=workspace.root_path,
+        ),
+        identity,
+        workspace,
+        policies,
+    )
+    silence_result = route.run_event(
+        ContextEvent(
+            identity.user_id,
+            "agent_window_long_silence_observed",
+            "sidecar_window_activity_tracker",
+            workspace_path=workspace.root_path,
+        ),
+        identity,
+        workspace,
+        policies,
+    )
+
+    assert hook_result["reason"] == "hook_observation_disabled"
+    assert silence_result["status"] == "ok"
+    assert silence_result["route_action"] == "mark_design_governance_candidate"
+
+
+def test_candidate_pool_rmw_is_serialized_across_route_instances(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    team = tmp_path / "team"
+    first_state = LocalState(home, team)
+    second_state = LocalState(home, team)
+    first_applier = object.__new__(DesignEffectApplier)
+    second_applier = object.__new__(DesignEffectApplier)
+    first_applier.state = first_state
+    second_applier.state = second_state
+    target = first_state.paths.runtime_design_thinking / "candidates.json"
+    first_write_reached = threading.Event()
+    release_first_write = threading.Event()
+    original_write = first_state.store.write_json
+
+    def stalled_first_write(path: Path, value) -> None:
+        if path == target and not first_write_reached.is_set():
+            first_write_reached.set()
+            if not release_first_write.wait(5):
+                raise TimeoutError("candidate_test_write_release_timeout")
+        original_write(path, value)
+
+    monkeypatch.setattr(first_state.store, "write_json", stalled_first_write)
+    failures: list[BaseException] = []
+
+    def retain(applier: DesignEffectApplier, candidate_id: str) -> None:
+        try:
+            applier._retain_candidate(
+                {
+                    "candidate_id": candidate_id,
+                    "object_key": candidate_id,
+                    "input_hash": f"hash-{candidate_id}",
+                }
+            )
+        except BaseException as exc:  # pragma: no cover - asserted below
+            failures.append(exc)
+
+    first = threading.Thread(target=retain, args=(first_applier, "candidate-a"))
+    second = threading.Thread(target=retain, args=(second_applier, "candidate-b"))
+    first.start()
+    assert first_write_reached.wait(5)
+    second.start()
+    second.join(0.2)
+    release_first_write.set()
+    first.join(5)
+    second.join(5)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert failures == []
+    stored = first_state.store.read_json(target, {"candidates": {}})["candidates"]
+    assert set(stored) == {"candidate-a", "candidate-b"}
 
 
 def note_output(payload, subject: str = "AAA 方案", matched: str = "", module: str = "BBB"):
@@ -383,8 +540,80 @@ def test_two_pass_bound_product_design_creates_note_with_object_identity(tmp_pat
     assert metadata["object_kind"] == "feature"
     assert metadata["design_object_key"] == "team-skill-distillation"
     assert metadata["governed_scope_id"] == workspace.workspace_id
+    assert metadata["governed_scope_ref"]
+    assert metadata["scope_acl_version"] > 0
+    assert metadata["scope_lifecycle_epoch"] > 0
     assert metadata["source_workspace_ids"] == [workspace.workspace_id]
     assert metadata["binding_evidence_hashes"]
+    proposal = route.generated_proposals.list_pending()[0]
+    assert proposal.governed_scope_ref == metadata["governed_scope_ref"]
+    assert proposal.expected_acl_version == metadata["scope_acl_version"]
+    assert proposal.observed_scope_lifecycle_epoch == metadata["scope_lifecycle_epoch"]
+    central = CentralGovernanceControlPlane(
+        ContextPaths(tmp_path / "central-local", tmp_path / "central-team"),
+        project_records=[
+            ProjectRecord(
+                project_id=workspace.workspace_id,
+                display_name=workspace.display_name,
+                workspace_ids=[workspace.workspace_id],
+                created_by=identity.user_id,
+                maintainers=[ProjectMaintainer(user_id=identity.user_id)],
+            )
+        ],
+    )
+    assert central.proposal_engine.submit(
+        AuthenticatedPrincipal.from_identity(identity),
+        to_plain(proposal),
+    )["status"] == "proposal_submitted"
+
+
+def test_unprojected_workspace_design_proposal_is_owner_private(tmp_path: Path) -> None:
+    workspace_path = tmp_path / "project"
+    workspace_path.mkdir()
+    state = LocalState(tmp_path / "home", tmp_path / "team")
+    identity = state.register_identity("gz1270", team_id="team-a")
+    workspace = state.enable_workspace(workspace_path, workspace_id="workspace-a")
+    codex_root = tmp_path / "codex-sessions"
+    route = build_design_route(
+        state,
+        resolvers=AgentHistoryResolverRegistry(
+            codex_root=codex_root,
+            claude_root=tmp_path / "missing-claude",
+            cursor_root=tmp_path / "missing-cursor",
+        ),
+        llm=DesignThinkingLLM(analyzer=note_output),
+        project_scopes=False,
+    )
+    write_codex_transcript(
+        codex_root / "owner-private.jsonl",
+        workspace_path,
+        [("user", "先在个人范围设计 AAA"), ("assistant", "BBB 改为异步")],
+    )
+    route.run_event(workspace_event(identity, workspace), identity, workspace, state.get_policies())
+    run_reconcile(route, identity, workspace, 2)
+
+    resource = next(item for item in state.list_resources() if item.resource_type == "design_evolution")
+    metadata = resource.source.metadata
+    proposal = route.generated_proposals.list_pending()[0]
+    assert metadata["governed_scope_type"] == "owner_private_professional"
+    assert metadata["governed_scope_ref"]
+    assert metadata["scope_acl_version"] > 0
+    assert metadata["scope_lifecycle_epoch"] > 0
+    assert resource.space == "personal"
+    assert resource.visibility == "private"
+    assert resource.access.discover == [f"user:{identity.user_id}"]
+    assert proposal.governed_scope_ref == metadata["governed_scope_ref"]
+    assert proposal.expected_acl_version == metadata["scope_acl_version"]
+    assert proposal.observed_scope_lifecycle_epoch == metadata["scope_lifecycle_epoch"]
+    assert proposal.route_payload["manifest"]["discover_principals"] == [f"user:{identity.user_id}"]
+    assert "project:workspace" not in proposal.governed_scope_ref
+    central = CentralGovernanceControlPlane(
+        ContextPaths(tmp_path / "central-local", tmp_path / "central-team"),
+    )
+    assert central.proposal_engine.submit(
+        AuthenticatedPrincipal.from_identity(identity),
+        to_plain(proposal),
+    )["status"] == "proposal_submitted"
 
 
 def test_adoption_consumes_first_backfill_in_same_background_pass(tmp_path: Path) -> None:
@@ -406,9 +635,20 @@ def test_adoption_consumes_first_backfill_in_same_background_pass(tmp_path: Path
 
     result = route.run_event(service_event(identity, workspace), identity, workspace, state.get_policies())
 
-    assert [item["phase"] for item in result["processed_tasks"]] == ["adoption", "backfill"]
+    assert len(result["processed_projections"]) == 1
+    assert result["processed_projections"][0]["status"] == "ok"
     assert calls == ["admit_persistent_design_objects", "maintain_bound_design_notes"]
     assert len([item for item in state.list_resources() if item.resource_type == "design_evolution"]) == 1
+    for retired_name in (
+        "windows.json",
+        "adoptions.json",
+        "pending-tasks.json",
+        "pending-tasks.jsonl",
+        "checkpoints.jsonl",
+        "processed-hashes.json",
+    ):
+        assert not (state.paths.runtime_design_thinking / retired_name).exists()
+    assert not (state.paths.queue / "routes" / "design_thinking").exists()
 
 
 def test_source_workspace_and_repo_only_bound_output_is_downgraded_to_unbound(tmp_path: Path) -> None:
@@ -489,7 +729,7 @@ def test_unbound_cross_project_design_stays_local_and_never_runs_note_maintenanc
     assert candidate["central_publish_allowed"] is False
     assert "summary" not in candidate and "evolution_text" not in candidate
     assert not [item for item in state.list_resources() if item.resource_type == "design_evolution"]
-    assert not state.paths.queue_design_publish.exists()
+    assert route.generated_proposals.list_pending() == []
 
 
 def test_unbound_candidate_is_promoted_only_after_later_binding_evidence(tmp_path: Path) -> None:
@@ -557,7 +797,7 @@ def test_unbound_candidate_is_promoted_only_after_later_binding_evidence(tmp_pat
 
 def test_unbound_and_low_confidence_candidates_expire_without_touching_formal_notes(tmp_path: Path) -> None:
     state = LocalState(tmp_path / "home", tmp_path / "team")
-    route = DesignThinkingRouteEngine(state)
+    route = build_design_route(state, project_scopes=False)
     old = {
         "candidate_id": "old",
         "owner_user_id": "gz1270",
@@ -574,7 +814,7 @@ def test_unbound_and_low_confidence_candidates_expire_without_touching_formal_no
         {"candidates": {"old": old}},
     )
 
-    result = route.storage.prune_candidates(retention_days=30)
+    result = route._prune_candidates(retention_days=30)
 
     assert result["removed"] == 2
     assert state.store.read_json(
@@ -582,6 +822,41 @@ def test_unbound_and_low_confidence_candidates_expire_without_touching_formal_no
         {"candidates": {}},
     )["candidates"] == {}
     assert not [item for item in state.list_resources() if item.resource_type == "design_evolution"]
+
+
+def test_candidate_prune_guard_loss_before_json_commit_preserves_candidates(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "home", tmp_path / "team")
+    route = build_design_route(state, project_scopes=False)
+    old = {
+        "candidate_id": "old",
+        "last_seen_at": "2000-01-01T00:00:00+00:00",
+    }
+    for name in ("candidates.json", "unbound-candidates.json"):
+        state.store.write_json(
+            state.paths.runtime_design_thinking / name,
+            {"candidates": {"old": old}},
+        )
+    guard_calls = 0
+
+    def lose_before_write() -> None:
+        nonlocal guard_calls
+        guard_calls += 1
+        if guard_calls == 3:
+            raise LeaseLostError("candidate_prune_authority_lost")
+
+    with pytest.raises(LeaseLostError, match="candidate_prune_authority_lost"):
+        route._prune_candidates(
+            retention_days=30,
+            execution_guard=lose_before_write,
+        )
+
+    for name in ("candidates.json", "unbound-candidates.json"):
+        assert state.store.read_json(
+            state.paths.runtime_design_thinking / name,
+            {"candidates": {}},
+        )["candidates"] == {"old": old}
 
 
 def test_chat_in_workspace_a_updates_existing_object_in_workspace_b_without_rebinding(tmp_path: Path) -> None:
@@ -617,13 +892,11 @@ def test_chat_in_workspace_a_updates_existing_object_in_workspace_b_without_rebi
         module = "跨项目边界" if payload["source_workspace_id"] == "workspace-a" else "初始边界"
         return maintenance_output(payload, subject="共享系统", module=module)
 
-    route = DesignThinkingRouteEngine(
+    route = build_design_route(
         state,
-        services=RouteRuntimeServices(),
         resolvers=resolvers,
         llm=DesignThinkingLLM(analyzer=analyzer),
         task_batch_size=8,
-        source_chunk_messages=20,
     )
     write_codex_transcript(
         codex_root / "workspace-b.jsonl",
@@ -646,9 +919,11 @@ def test_chat_in_workspace_a_updates_existing_object_in_workspace_b_without_rebi
     assert resource.workspace_id == "workspace-b"
     assert resource.source.metadata["governed_scope_id"] == "workspace-b"
     assert set(resource.source.metadata["source_workspace_ids"]) == {"workspace-a", "workspace-b"}
-    assert "workspace:workspace-b" in resource.access.read
+    assert f"scope:{resource.source.metadata['governed_scope_ref']}" in resource.access.read
+    assert resource.source.metadata["scope_acl_version"] > 0
+    assert resource.source.metadata["scope_lifecycle_epoch"] > 0
     assert "workspace:workspace-a" not in resource.access.read
-    assert state.read_generated_revision(resource.resource_id).revision == 2
+    assert route.generated_assets.read_local_head("design_thinking", resource.resource_id).revision == 2
 
 
 def test_non_empty_workspace_backfill_creates_durable_note_without_raw_transcript(tmp_path: Path) -> None:
@@ -673,12 +948,17 @@ def test_non_empty_workspace_backfill_creates_durable_note_without_raw_transcrip
     assert adopted["route_action"] == "mark_design_governance_candidate"
     assert [item["task"] for item in calls] == ["admit_persistent_design_objects", "maintain_bound_design_notes"]
     assert len(resources) == 1
-    saved = state.read_generated_revision(resources[0].resource_id)
+    saved = route.generated_assets.read_local_head("design_thinking", resources[0].resource_id)
     assert saved is not None
     assert saved.revision == 1
     assert "后台异步治理" in saved.content
-    generated_root = state.generated_resource_dir(resources[0].resource_id)
-    assert {path.name for path in generated_root.iterdir()} == {"history.json", "latest.json", "latest.md"}
+    generated_root = route.generated_assets.root / "design_thinking" / resources[0].resource_id
+    assert {path.name for path in generated_root.iterdir()} == {
+        "asset.json",
+        "canonical-link.json",
+        "heads.json",
+        "revisions",
+    }
 
     runtime_text = ""
     for path in [state.paths.runtime_design_thinking, state.paths.queue, state.paths.logs, state.paths.cache]:
@@ -697,15 +977,19 @@ def test_llm_failure_is_retryable_and_does_not_advance_cursor(tmp_path: Path) ->
     route.run_event(workspace_event(identity, workspace), identity, workspace, state.get_policies())
     results = run_reconcile(route, identity, workspace, 2)
 
-    adoption = route.storage.adoption(workspace.workspace_id)
-    source = next(iter(adoption["sources"].values()))
-    tasks = state.store.read_json(route.storage.tasks_path, {"tasks": {}})["tasks"].values()
-    assert source["last_processed_cursor"] == 0
-    assert any(item["status"] == "retryable" and "temporary_llm_failure" in item["last_error"] for item in tasks)
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        committed = connection.execute(
+            "SELECT committed_cursor FROM consumer_bindings WHERE route_scope='design_thinking'"
+        ).fetchone()[0]
+        tasks = connection.execute(
+            "SELECT status, last_error FROM projection_tasks WHERE route_scope='design_thinking'"
+        ).fetchall()
+    assert committed == 0
+    assert any(item[0] == "retryable" and "temporary_llm_failure" in item[1] for item in tasks)
     assert any(
-        processed.get("status") == "retryable" and processed["cursor_advanced"] is False
+        "temporary_llm_failure" in item["reason"]
         for result in results
-        for processed in result["processed_tasks"]
+        for item in result["deferred_projections"]
     )
 
 
@@ -736,11 +1020,21 @@ def test_backfill_catches_messages_appended_during_governance_and_updates_same_n
     run_reconcile(route, identity, workspace, 4)
 
     resources = [item for item in state.list_resources() if item.resource_type == "design_evolution"]
-    latest = state.read_generated_revision(resources[0].resource_id)
-    adoption = route.storage.adoption(workspace.workspace_id)
-    sources = list(adoption["sources"].values())
-    history_source = next(item for item in sources if item["metadata"].get("source_kind") != "hook_inbox")
-    inbox_source = next(item for item in sources if item["metadata"].get("source_kind") == "hook_inbox")
+    latest = route.generated_assets.read_local_head("design_thinking", resources[0].resource_id)
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        connection.row_factory = sqlite3.Row
+        sources = connection.execute(
+            """SELECT catalog.metadata_json, catalog.last_high_watermark, binding.committed_cursor
+               FROM consumer_bindings binding
+               JOIN source_catalog catalog ON catalog.source_ref_id=binding.source_ref_id
+               WHERE binding.route_scope='design_thinking'"""
+        ).fetchall()
+    source_states = [
+        {**json.loads(item["metadata_json"]), "high": item["last_high_watermark"], "committed": item["committed_cursor"]}
+        for item in sources
+    ]
+    history_source = next(item for item in source_states if item.get("source_kind") != "hook_inbox")
+    inbox_source = next(item for item in source_states if item.get("source_kind") == "hook_inbox")
     assert [item["task"] for item in calls] == [
         "admit_persistent_design_objects",
         "maintain_bound_design_notes",
@@ -749,11 +1043,8 @@ def test_backfill_catches_messages_appended_during_governance_and_updates_same_n
     ]
     assert len(resources) == 1
     assert latest.revision == 2
-    assert history_source["bootstrap_end_cursor"] == 2
-    assert history_source["last_processed_cursor"] == 2
-    assert inbox_source["bootstrap_end_cursor"] == 0
-    assert inbox_source["last_processed_cursor"] == 2
-    assert inbox_source["processing_phase"] == "incremental"
+    assert history_source["committed"] == history_source["high"] == 2
+    assert inbox_source["committed"] == inbox_source["high"] == 2
 
 
 def test_multiple_topics_create_multiple_notes(tmp_path: Path) -> None:
@@ -783,7 +1074,10 @@ def test_multiple_topics_create_multiple_notes(tmp_path: Path) -> None:
 
     resources = [item for item in state.list_resources() if item.resource_type == "design_evolution"]
     assert {item.title for item in resources} == {"AAA 方案", "CCC 方案"}
-    assert all(state.read_generated_revision(item.resource_id).revision == 1 for item in resources)
+    assert all(
+        route.generated_assets.read_local_head("design_thinking", item.resource_id).revision == 1
+        for item in resources
+    )
 
 
 def test_cross_agent_same_content_is_deduplicated_after_workspace_binding(tmp_path: Path) -> None:
@@ -801,12 +1095,15 @@ def test_cross_agent_same_content_is_deduplicated_after_workspace_binding(tmp_pa
     route.run_event(workspace_event(identity, workspace), identity, workspace, state.get_policies())
     run_reconcile(route, identity, workspace, 2)
 
-    adoption = route.storage.adoption(workspace.workspace_id)
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        source_count = connection.execute(
+            "SELECT COUNT(*) FROM consumer_bindings WHERE route_scope='design_thinking'"
+        ).fetchone()[0]
     resources = [item for item in state.list_resources() if item.resource_type == "design_evolution"]
-    assert len(adoption["sources"]) == 2
+    assert source_count == 2
     assert [item["task"] for item in calls] == ["admit_persistent_design_objects", "maintain_bound_design_notes"]
     assert len(resources) == 1
-    assert state.read_generated_revision(resources[0].resource_id).revision == 1
+    assert route.generated_assets.read_local_head("design_thinking", resources[0].resource_id).revision == 1
 
 
 def test_cursor_bound_but_unsupported_storage_reports_unavailable_coverage(tmp_path: Path) -> None:
@@ -872,7 +1169,7 @@ def test_codex_history_without_native_turn_boundaries_is_not_loaded(tmp_path: Pa
     state = LocalState(tmp_path / "home", tmp_path / "team")
     workspace = state.enable_workspace(workspace_path, workspace_id="workspace-a")
     codex_root = tmp_path / "codex"
-    transcript = codex_root / "legacy.jsonl"
+    transcript = codex_root / "missing-turn-boundaries.jsonl"
     transcript.parent.mkdir(parents=True)
     timestamp = now_iso()
     transcript.write_text(
@@ -1000,11 +1297,18 @@ def test_design_adoption_only_inventories_recent_thirty_day_history(tmp_path: Pa
     route.run_event(workspace_event(identity, workspace), identity, workspace, state.get_policies())
     run_reconcile(route, identity, workspace, 2)
 
-    adoption = route.storage.adoption(workspace.workspace_id)
-    coverage = next(item for item in adoption["coverage"] if item["agent_name"] == "codex")
-    assert adoption["history_lookback_days"] == 30
-    assert adoption["history_window_start_at"]
-    assert len(adoption["sources"]) == 2
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        connection.row_factory = sqlite3.Row
+        adoption = connection.execute(
+            "SELECT lookback_days, history_since_at, coverage_json FROM adoptions WHERE route_scope='design_thinking' AND is_current=1"
+        ).fetchone()
+        source_count = connection.execute(
+            "SELECT COUNT(*) FROM consumer_bindings WHERE route_scope='design_thinking'"
+        ).fetchone()[0]
+    coverage = next(item for item in json.loads(adoption["coverage_json"]) if item["agent_name"] == "codex")
+    assert adoption["lookback_days"] == 30
+    assert adoption["history_since_at"]
+    assert source_count == 2
     assert coverage["details"]["excluded_outside_lookback"] == 1
     assert [item["task"] for item in calls] == [
         "admit_persistent_design_objects",
@@ -1015,37 +1319,6 @@ def test_design_adoption_only_inventories_recent_thirty_day_history(tmp_path: Pa
     serialized = json.dumps(calls, ensure_ascii=False)
     assert "三周前调整 AAA" in serialized
     assert "一个月以前的旧方案" not in serialized
-
-
-def test_retryable_backfill_loses_priority_to_live_reconcile(tmp_path: Path) -> None:
-    state = LocalState(tmp_path / "home", tmp_path / "team")
-    workspace_path = tmp_path / "project"
-    workspace_path.mkdir()
-    workspace = state.enable_workspace(workspace_path, workspace_id="workspace-a")
-    storage = DesignThinkingRouteEngine(state).storage
-    old_task = storage.enqueue(workspace.workspace_id, "backfill", "old", source_id="old", cursor_to=20, priority=45)
-    claimed = storage.claim(workspace.workspace_id, 1)[0]
-    assert claimed.task_id == old_task.task_id
-    storage.retry(claimed, "temporary")
-    live_task = storage.enqueue(workspace.workspace_id, "reconcile", "live", priority=125)
-
-    next_claim = storage.claim(workspace.workspace_id, 1)[0]
-    assert next_claim.task_id == live_task.task_id
-
-
-def test_retryable_task_in_backoff_is_pending_but_not_immediately_runnable(tmp_path: Path) -> None:
-    state = LocalState(tmp_path / "home", tmp_path / "team")
-    workspace_path = tmp_path / "project"
-    workspace_path.mkdir()
-    workspace = state.enable_workspace(workspace_path, workspace_id="workspace-a")
-    storage = DesignThinkingRouteEngine(state).storage
-    storage.enqueue(workspace.workspace_id, "backfill", "old", source_id="old", cursor_to=20, priority=45)
-    claimed = storage.claim(workspace.workspace_id, 1)[0]
-
-    storage.retry(claimed, "temporary")
-
-    assert storage.pending_count(workspace.workspace_id) == 1
-    assert storage.runnable_count(workspace.workspace_id) == 0
 
 
 def test_steady_state_uses_only_new_hook_inbox_delta_without_reopening_history(tmp_path: Path) -> None:
@@ -1067,33 +1340,37 @@ def test_steady_state_uses_only_new_hook_inbox_delta_without_reopening_history(t
             self.inventory_calls += 1
             return self.delegate.inventory(*args, **kwargs)
 
+        def refresh_sources(self, *args, **kwargs):
+            return self.delegate.refresh_sources(*args, **kwargs)
+
         def read_chunk(self, *args, **kwargs):
             return self.delegate.read_chunk(*args, **kwargs)
 
-    counting = CountingResolvers(route.resolvers)
-    route.resolvers = counting
+    counting = CountingResolvers(route.conversation_runtime.resolvers)
+    route.conversation_runtime.resolvers = counting
     append_hook_inbox_messages(state, workspace, [("user", "当前讨论 AAA"), ("assistant", "先采用同步方案")])
     route.run_event(workspace_event(identity, workspace), identity, workspace, state.get_policies())
     run_reconcile(route, identity, workspace, 2)
     append_hook_inbox_messages(state, workspace, [("user", "只调整 BBB"), ("assistant", "BBB 改为异步")])
     run_reconcile(route, identity, workspace, 2)
 
-    adoption = route.storage.adoption(workspace.workspace_id)
     first_messages = [item["text"] for item in calls[0]["input_chunks"][0]["messages"]]
     second_messages = [item["text"] for item in calls[2]["input_chunks"][0]["messages"]]
-    inbox_source = next(item for item in adoption["sources"].values() if item["metadata"].get("source_kind") == "hook_inbox")
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        inbox_cursor = connection.execute(
+            """SELECT binding.committed_cursor FROM consumer_bindings binding
+               JOIN source_catalog catalog ON catalog.source_ref_id=binding.source_ref_id
+               WHERE binding.route_scope='design_thinking' AND catalog.metadata_json LIKE '%hook_inbox%'"""
+        ).fetchone()[0]
     assert counting.inventory_calls == 1
-    assert adoption["history_inventory_status"] == "closed"
-    assert adoption["history_inventory_closed_at"]
     assert first_messages == ["当前讨论 AAA", "先采用同步方案"]
     assert second_messages == ["只调整 BBB", "BBB 改为异步"]
-    assert inbox_source["bootstrap_end_cursor"] == 0
-    assert inbox_source["last_processed_cursor"] == 4
-    assert inbox_source["processing_phase"] == "incremental"
+    assert inbox_cursor == 4
 
 
 def test_hook_inbox_retention_prunes_old_rows_without_reusing_cursor(tmp_path: Path, monkeypatch) -> None:
     state = LocalState(tmp_path / "home", tmp_path / "team")
+    identity = state.register_identity("gz1270", team_id="team-a")
     workspace_path = tmp_path / "project"
     workspace_path.mkdir()
     workspace = state.enable_workspace(workspace_path, workspace_id="workspace-a")
@@ -1108,6 +1385,7 @@ def test_hook_inbox_retention_prunes_old_rows_without_reusing_cursor(tmp_path: P
         {"prompt": "已经过期的当前聊天", "turn_id": "turn-1"},
         workspace,
         refs,
+        identity,
     )
     monkeypatch.setattr(
         "shared_context.plugin.conversation_inbox.time.time",
@@ -1119,6 +1397,7 @@ def test_hook_inbox_retention_prunes_old_rows_without_reusing_cursor(tmp_path: P
         {"prompt": "仍在保留期的新聊天", "turn_id": "turn-2"},
         workspace,
         refs,
+        identity,
     )
 
     path = inbox.path_for(first["inbox_ref_id"])
@@ -1173,8 +1452,6 @@ def test_claude_history_projection_keeps_summary_user_and_final_only(tmp_path: P
 
 
 def test_low_confidence_design_candidate_stays_local_and_is_not_published(tmp_path: Path) -> None:
-    published = []
-
     def analyzer(payload):
         result = note_output(payload)
         if payload["task"] == "admit_persistent_design_objects":
@@ -1182,7 +1459,6 @@ def test_low_confidence_design_candidate_stays_local_and_is_not_published(tmp_pa
         return result
 
     state, identity, workspace, route, codex_root, _ = route_fixture(tmp_path, analyzer)
-    route.services = RouteRuntimeServices(publish_generated_revision_ids=lambda ids, _identity: published.extend(ids) or {"status": "ok"})
     write_codex_transcript(codex_root / "session.jsonl", Path(workspace.root_path), [("user", "也许做 AAA"), ("assistant", "还不确定")])
     route.run_event(workspace_event(identity, workspace), identity, workspace, state.get_policies())
     run_reconcile(route, identity, workspace, 2)
@@ -1190,7 +1466,7 @@ def test_low_confidence_design_candidate_stays_local_and_is_not_published(tmp_pa
     candidates = state.store.read_json(state.paths.runtime_design_thinking / "candidates.json", {"candidates": {}})
     assert candidates["candidates"]
     assert not [item for item in state.list_resources() if item.resource_type == "design_evolution"]
-    assert published == []
+    assert route.generated_proposals.list_pending() == []
 
 
 def test_upload_disabled_keeps_formal_note_local_only_without_central_queue(tmp_path: Path) -> None:
@@ -1206,9 +1482,9 @@ def test_upload_disabled_keeps_formal_note_local_only_without_central_queue(tmp_
     run_reconcile(route, identity, workspace, 2)
 
     resource = next(item for item in state.list_resources() if item.resource_type == "design_evolution")
-    assert resource.source.metadata["persistence_status"] == "local_only"
-    assert state.read_generated_revision(resource.resource_id) is not None
-    assert not state.paths.queue_design_publish.exists()
+    assert resource.source.metadata["proposal_state"] == "local_only"
+    assert route.generated_assets.read_local_head("design_thinking", resource.resource_id) is not None
+    assert route.generated_proposals.list_pending() == []
     assert not (state.paths.queue / "route-hints" / "design_thinking.jsonl").exists()
 
 
@@ -1255,9 +1531,8 @@ def test_sidecar_restart_recovers_pending_adoption_without_duplicate_revision(tm
     route.run_event(workspace_event(identity, workspace), identity, workspace, state.get_policies())
 
     restarted_state = LocalState(state.paths.root, state.paths.team_root)
-    restarted = DesignThinkingRouteEngine(
+    restarted = build_design_route(
         restarted_state,
-        services=RouteRuntimeServices(),
         resolvers=AgentHistoryResolverRegistry(
             codex_root=codex_root,
             claude_root=claude_root,
@@ -1265,15 +1540,14 @@ def test_sidecar_restart_recovers_pending_adoption_without_duplicate_revision(tm
         ),
         llm=DesignThinkingLLM(analyzer=analyzer),
         task_batch_size=8,
-        source_chunk_messages=20,
     )
     run_reconcile(restarted, identity, workspace, 3)
     resource = next(item for item in restarted_state.list_resources() if item.resource_type == "design_evolution")
-    first_revision = restarted_state.read_generated_revision(resource.resource_id)
+    first_revision = restarted.generated_assets.read_local_head("design_thinking", resource.resource_id)
     run_reconcile(restarted, identity, workspace, 2)
 
     assert first_revision.revision == 1
-    assert restarted_state.read_generated_revision(resource.resource_id).revision == 1
+    assert restarted.generated_assets.read_local_head("design_thinking", resource.resource_id).revision == 1
 
 
 def test_generic_window_activity_producer_emits_long_silence_once_per_period(monkeypatch, tmp_path: Path) -> None:
@@ -1283,25 +1557,28 @@ def test_generic_window_activity_producer_emits_long_silence_once_per_period(mon
     workspace_path = tmp_path / "project"
     workspace_path.mkdir()
     workspace = sidecar.state.enable_workspace(workspace_path, workspace_id="workspace-a")
-    sidecar.state.store.write_json(
-        sidecar.paths.runtime / "window_activity.json",
+    base_epoch = 2_000_000_000
+    sidecar._record_window_activity(
+        workspace,
         {
-            "windows": {
-                "window_hash": {
-                    "window_id_hash": "window_hash",
-                    "session_id_hash": "session_hash",
-                    "workspace_id": workspace.workspace_id,
-                    "agent_name": "codex",
-                    "last_activity_at": "2000-01-01T00:00:00+00:00",
-                    "active_operation_count": 0,
-                }
-            }
+            "window_id_hash": "window_hash",
+            "window_identity_reliable": True,
+            "session_id_hash": "session_hash",
+            "agent_name": "codex",
+            "native_hook_event": "Stop",
+            "observed_at": datetime.fromtimestamp(
+                base_epoch, timezone.utc
+            ).isoformat(),
         },
+    )
+    monkeypatch.setattr(
+        "shared_context.plugin.sidecar.time.time",
+        lambda: base_epoch + 60,
     )
     captured = []
 
     class CaptureDispatcher:
-        def dispatch(self, event, *_args):
+        def dispatch(self, event, *_args, **_kwargs):
             captured.append(event)
             return {"status": "ok", "routes_executed": 0, "route_results": [], "event": {"action": event.action}}
 
@@ -1314,3 +1591,69 @@ def test_generic_window_activity_producer_emits_long_silence_once_per_period(mon
     assert captured[0].action == "agent_window_long_silence_observed"
     assert captured[0].payload["raw_text_included"] is False
     assert captured[0].payload["active_operation_count"] == 0
+
+
+def test_long_silence_route_consumption_is_coalesced_per_workspace(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("SHARED_CONTEXT_LONG_SILENCE_SECONDS", "60")
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    identity = sidecar.state.register_identity("gz1270")
+    workspace_path = tmp_path / "project"
+    workspace_path.mkdir()
+    workspace = sidecar.state.enable_workspace(
+        workspace_path,
+        workspace_id="workspace-a",
+    )
+    base_epoch = 2_000_000_000
+    for index in range(2):
+        sidecar._record_window_activity(
+            workspace,
+            {
+                "window_id_hash": f"window-{index}",
+                "window_identity_reliable": True,
+                "session_id_hash": f"session-{index}",
+                "session_identity_reliable": True,
+                "agent_name": "codex",
+                "native_hook_event": "Stop",
+                "observed_at": datetime.fromtimestamp(
+                    base_epoch,
+                    timezone.utc,
+                ).isoformat(),
+                "observed_order": index + 1,
+            },
+        )
+    monkeypatch.setattr(
+        "shared_context.plugin.sidecar.time.time",
+        lambda: base_epoch + 60,
+    )
+    dispatched: list[str] = []
+
+    class CaptureDispatcher:
+        def dispatch(self, event, *_args, **kwargs):
+            dispatched.append(
+                str(kwargs["producer_execution_authority"].authority_id)
+            )
+            return {
+                "status": "ok",
+                "routes_executed": 3,
+                "route_results": [],
+                "event": {"action": event.action},
+            }
+
+    sidecar.event_dispatcher = CaptureDispatcher()
+    results = sidecar._emit_long_silence_events(identity)
+
+    assert len(results) == 2
+    assert len(dispatched) == 1
+    coalesced = next(
+        item
+        for item in results
+        if item["dispatch_result"].get(
+            "workspace_route_consumption_coalesced"
+        )
+    )
+    assert coalesced["dispatch_result"]["status"] == "skipped"
+    assert coalesced["claim_status"]["status"] == "completed"
+    assert coalesced["dispatch_result"]["durable_cross_process_coalescing"] is True

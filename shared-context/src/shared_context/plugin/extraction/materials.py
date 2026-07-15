@@ -1,62 +1,499 @@
 from __future__ import annotations
 
+from contextlib import closing, contextmanager
+import json
+import os
 from pathlib import Path
+import sqlite3
+import time
+from typing import Any, Callable, Iterator
 
-from ...contracts.models import LocalPolicies, WorkspaceRecord
+from ...contracts.models import Identity, LocalPolicies, WorkspaceRecord
 from ...contracts.policy import PolicyError, PolicyGate
-from ...contracts.utils import sha256_file, stable_id
-from ..plugin_llm import build_local_extraction_hints
-from ..source_reader import contains_secret, read_text_limited
+from ...contracts.utils import now_iso, stable_id
+from ..artifact_registry import ArtifactStableReadError, stable_full_file_snapshot
+from ..plugin_llm import (
+    LocalExtractionHints,
+    build_local_extraction_hints,
+    local_extraction_contract_id,
+)
+from ...contracts.sqlite_runtime import (
+    initialize_runtime_sqlite,
+    open_runtime_sqlite,
+    runtime_sqlite_transaction,
+)
+from ..source_reader import contains_secret
 from ..source_reader import intents_for_resource, tags_for_resource, title_for_path
+from ..state import LocalState
 from .models import Material, MaterialBundle, SourceRef
 
 
+ROUTE1_EXTRACTION_CACHE_SCHEMA = "route1_extraction_cache.v1"
+_RETRYABLE_HINT_STATUSES = frozenset(
+    {"plugin_llm_failed_fallback", "plugin_llm_backoff_fallback"}
+)
+
+
 class WorkspaceMaterialBuilder:
-    def __init__(self, policies: LocalPolicies):
+    def __init__(self, policies: LocalPolicies, state: LocalState):
         self.policies = policies
         self.gate = PolicyGate(policies)
+        self.cache = Route1ExtractionCache(state.paths.cache)
 
-    def build(self, event_type: str, refs: list[SourceRef], workspace: WorkspaceRecord) -> MaterialBundle:
+    def build(
+        self,
+        event_type: str,
+        refs: list[SourceRef],
+        workspace: WorkspaceRecord,
+        identity: Identity,
+        *,
+        source_event: str,
+        lease_check: Callable[[], None] | None = None,
+    ) -> MaterialBundle:
+        check = lease_check or (lambda: None)
         materials: list[Material] = []
         root = Path(workspace.root_path).resolve()
+        contract_id = local_extraction_contract_id(
+            excerpt_limit=min(6000, int(self.policies.max_read_bytes)),
+        )
+        now_epoch = int(time.time())
+        force_provider_retry = source_event == "explicit_refresh"
+        llm_attempt_limit = route1_llm_attempt_limit()
+        llm_deadline = time.monotonic() + route1_llm_time_budget_seconds()
+        defer_interactive_llm = source_event not in {
+            "agent_window_long_silence_observed",
+            "service_reconcile",
+            "explicit_refresh",
+            "index_workspace",
+        }
+        provider = self.cache.provider_state(contract_id)
+        provider_blocked = (
+            int(provider.get("retry_at", 0) or 0) > now_epoch
+            and not force_provider_retry
+        )
+        cache_hits = 0
+        llm_attempts = 0
+        circuit_skips = 0
+        budget_deferrals = 0
         for ref in refs:
+            check()
             path = Path(ref.uri)
             try:
                 self.gate.validate_local_path(path, roots=[root], workspace=workspace)
-                text = read_text_limited(path, self.policies.max_read_bytes)
-                content_hash = sha256_file(path, self.policies.max_read_bytes)
+                source_version, excerpt = stable_full_file_snapshot(
+                    path,
+                    self.policies.max_read_bytes,
+                    cancel_check=check,
+                )
+                text = excerpt.decode("utf-8", errors="replace")
+                content_hash = source_version.full_content_digest
                 access_status = "readable_now"
-                risk_flags = ["sensitive_content_detected"] if contains_secret(text) else []
-            except (OSError, UnicodeError, PolicyError) as exc:
+                risk_flags = [
+                    "sensitive_content_detected"
+                ] if contains_secret(text) else []
+            except (OSError, UnicodeError, PolicyError, ArtifactStableReadError) as exc:
                 text = ""
-                content_hash = stable_id("unreadable", f"{ref.uri}:{type(exc).__name__}:{exc}")
+                source_version = None
+                content_hash = stable_id(
+                    "unreadable",
+                    f"{ref.uri}:{type(exc).__name__}:{exc}",
+                )
                 access_status = "forbidden"
                 risk_flags = [str(exc)]
-            resource_type = str(ref.metadata.get("resource_type", "context_asset"))
+            resource_type = str(
+                ref.metadata.get("resource_type", "context_asset")
+            )
             local_hints = None
+            cache_status = "not_applicable"
             if access_status == "readable_now" and not risk_flags:
-                local_hints = build_local_extraction_hints(
-                    title=title_for_path(path, text),
-                    text=text,
+                source_identity = stable_id(
+                    "route1_source",
+                    (
+                        f"{identity.user_id}:{identity.local_device_id}:"
+                        f"{workspace.workspace_id}:{ref.source_type}:"
+                        f"{ref.source_display}"
+                    ),
+                )
+                cached = self.cache.get_exact(
+                    source_identity=source_identity,
+                    content_digest=content_hash,
                     resource_type=resource_type,
                     source_display=ref.source_display,
-                    deterministic_tags=tags_for_resource(resource_type, ref.source_display),
-                    deterministic_intents=intents_for_resource(resource_type),
+                    contract_id=contract_id,
                 )
+                retry_due = bool(
+                    cached
+                    and cached["hints"].status in _RETRYABLE_HINT_STATUSES
+                    and (
+                        force_provider_retry
+                        or int(cached.get("retry_at", 0) or 0) <= now_epoch
+                    )
+                )
+                if cached is not None and not retry_due:
+                    local_hints = cached["hints"]
+                    cache_status = "exact_hit"
+                    cache_hits += 1
+                else:
+                    remaining_llm_seconds = max(
+                        0.0,
+                        llm_deadline - time.monotonic(),
+                    )
+                    cycle_budget_blocked = bool(
+                        defer_interactive_llm
+                        or llm_attempts >= llm_attempt_limit
+                        or remaining_llm_seconds <= 0
+                    )
+                    allow_llm = not provider_blocked and not cycle_budget_blocked
+                    if cycle_budget_blocked:
+                        budget_deferrals += 1
+                    check()
+                    local_hints = build_local_extraction_hints(
+                        title=title_for_path(path, text),
+                        text=text,
+                        resource_type=resource_type,
+                        source_display=ref.source_display,
+                        deterministic_tags=tags_for_resource(
+                            resource_type,
+                            ref.source_display,
+                        ),
+                        deterministic_intents=intents_for_resource(resource_type),
+                        allow_llm=allow_llm,
+                        llm_timeout_seconds=(
+                            remaining_llm_seconds if allow_llm else None
+                        ),
+                        llm_skip_reason=(
+                            "plugin_llm_provider_retry_backoff"
+                            if provider_blocked
+                            else "interactive_event_llm_deferred_to_background"
+                            if defer_interactive_llm
+                            else "route1_llm_cycle_budget_exhausted"
+                            if cycle_budget_blocked
+                            else ""
+                        ),
+                    )
+                    check()
+                    if local_hints.status in {
+                        "plugin_llm_applied",
+                        "plugin_llm_failed_fallback",
+                    }:
+                        llm_attempts += 1
+                    if local_hints.status == "plugin_llm_failed_fallback":
+                        source_attempt = int(
+                            cached.get("attempt_count", 0) if cached else 0
+                        ) + 1
+                        retry_at = now_epoch + extraction_retry_delay(
+                            source_attempt
+                        )
+                        self.cache.put(
+                            source_identity=source_identity,
+                            content_digest=content_hash,
+                            resource_type=resource_type,
+                            source_display=ref.source_display,
+                            contract_id=contract_id,
+                            hints=local_hints,
+                            attempt_count=source_attempt,
+                            last_error_class=local_hints.reason[:240],
+                            retry_at=retry_at,
+                        )
+                        provider = self.cache.record_provider_failure(
+                            contract_id,
+                            local_hints.reason,
+                            now_epoch,
+                        )
+                        provider_blocked = True
+                        cache_status = "failure_backoff_written"
+                    elif local_hints.status == "plugin_llm_backoff_fallback":
+                        circuit_skips += 1
+                        retry_at = max(
+                            now_epoch + 30,
+                            int(provider.get("retry_at", 0) or 0),
+                        )
+                        self.cache.put(
+                            source_identity=source_identity,
+                            content_digest=content_hash,
+                            resource_type=resource_type,
+                            source_display=ref.source_display,
+                            contract_id=contract_id,
+                            hints=local_hints,
+                            attempt_count=int(
+                                cached.get("attempt_count", 0) if cached else 0
+                            ),
+                            last_error_class=str(
+                                provider.get("last_error_class", "provider_backoff")
+                            ),
+                            retry_at=retry_at,
+                        )
+                        cache_status = "provider_circuit_fallback_written"
+                    else:
+                        self.cache.put(
+                            source_identity=source_identity,
+                            content_digest=content_hash,
+                            resource_type=resource_type,
+                            source_display=ref.source_display,
+                            contract_id=contract_id,
+                            hints=local_hints,
+                            attempt_count=0,
+                            last_error_class="",
+                            retry_at=0,
+                        )
+                        if local_hints.status == "plugin_llm_applied":
+                            self.cache.clear_provider_failure(contract_id)
+                            provider = {}
+                        cache_status = "fresh_analysis_written"
             materials.append(
                 Material(
-                    material_id=stable_id("mat", f"{event_type}:{ref.uri}:{content_hash}"),
-                    material_type=str(ref.metadata.get("material_type") or "project_rule_candidate"),
+                    material_id=stable_id(
+                        "mat",
+                        f"{event_type}:{ref.uri}:{content_hash}",
+                    ),
+                    material_type=str(
+                        ref.metadata.get("material_type")
+                        or "project_rule_candidate"
+                    ),
                     source_ref=ref,
                     content_hash=content_hash,
                     text=text,
+                    source_version=source_version,
                     access_status=access_status,
                     metadata={
                         "resource_type": resource_type,
                         "risk_flags": risk_flags,
                         "text_size": len(text),
                         "local_extraction_hints": local_hints,
+                        "extraction_cache_status": cache_status,
+                        "extraction_contract_id": contract_id,
                     },
                 )
             )
-        return MaterialBundle(event_type=event_type, materials=materials)
+        return MaterialBundle(
+            event_type=event_type,
+            materials=materials,
+            extraction_cache_hits=cache_hits,
+            extraction_llm_attempts=llm_attempts,
+            extraction_provider_circuit_skips=circuit_skips,
+            extraction_budget_deferrals=budget_deferrals,
+        )
+
+
+class Route1ExtractionCache:
+    def __init__(self, cache_root: Path):
+        self.db_path = Path(cache_root) / "route1-extraction-cache.db"
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._initialize()
+
+    def _connect(self) -> sqlite3.Connection:
+        return open_runtime_sqlite(self.db_path)
+
+    @contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
+        with runtime_sqlite_transaction(self.db_path) as db:
+            yield db
+
+    def _initialize(self) -> None:
+        initialize_runtime_sqlite(
+            self.db_path,
+            schema_statements=(
+                """CREATE TABLE IF NOT EXISTS cache_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )""",
+                """CREATE TABLE IF NOT EXISTS extraction_cache (
+                    source_identity TEXT PRIMARY KEY,
+                    content_digest TEXT NOT NULL,
+                    resource_type TEXT NOT NULL,
+                    source_display TEXT NOT NULL,
+                    contract_id TEXT NOT NULL,
+                    hints_json TEXT NOT NULL,
+                    attempt_count INTEGER NOT NULL,
+                    last_error_class TEXT NOT NULL,
+                    retry_at INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL
+                )""",
+                """CREATE TABLE IF NOT EXISTS provider_backoff (
+                    contract_id TEXT PRIMARY KEY,
+                    attempt_count INTEGER NOT NULL,
+                    last_error_class TEXT NOT NULL,
+                    retry_at INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL
+                )""",
+            ),
+            meta_table="cache_meta",
+            schema_version=ROUTE1_EXTRACTION_CACHE_SCHEMA,
+            reset_required_error="route1_extraction_cache_schema_reset_required",
+        )
+
+    def get_exact(
+        self,
+        *,
+        source_identity: str,
+        content_digest: str,
+        resource_type: str,
+        source_display: str,
+        contract_id: str,
+    ) -> dict[str, Any] | None:
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT * FROM extraction_cache WHERE source_identity=?",
+                (source_identity,),
+            ).fetchone()
+            if row is None or any(
+                (
+                    str(row["content_digest"]) != content_digest,
+                    str(row["resource_type"]) != resource_type,
+                    str(row["source_display"]) != source_display,
+                    str(row["contract_id"]) != contract_id,
+                )
+            ):
+                return None
+            try:
+                hints = LocalExtractionHints.from_cache_payload(
+                    json.loads(str(row["hints_json"]))
+                )
+            except (TypeError, ValueError, json.JSONDecodeError):
+                return None
+            return {
+                "hints": hints,
+                "attempt_count": int(row["attempt_count"]),
+                "last_error_class": str(row["last_error_class"]),
+                "retry_at": int(row["retry_at"]),
+            }
+
+    def put(
+        self,
+        *,
+        source_identity: str,
+        content_digest: str,
+        resource_type: str,
+        source_display: str,
+        contract_id: str,
+        hints: LocalExtractionHints,
+        attempt_count: int,
+        last_error_class: str,
+        retry_at: int,
+    ) -> None:
+        with self._transaction() as db:
+            db.execute(
+                """
+                INSERT INTO extraction_cache(
+                    source_identity, content_digest, resource_type,
+                    source_display, contract_id, hints_json, attempt_count,
+                    last_error_class, retry_at, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_identity) DO UPDATE SET
+                    content_digest=excluded.content_digest,
+                    resource_type=excluded.resource_type,
+                    source_display=excluded.source_display,
+                    contract_id=excluded.contract_id,
+                    hints_json=excluded.hints_json,
+                    attempt_count=excluded.attempt_count,
+                    last_error_class=excluded.last_error_class,
+                    retry_at=excluded.retry_at,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    source_identity,
+                    content_digest,
+                    resource_type,
+                    source_display,
+                    contract_id,
+                    json.dumps(
+                        hints.cache_payload(),
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ),
+                    max(0, int(attempt_count)),
+                    str(last_error_class)[:240],
+                    max(0, int(retry_at)),
+                    now_iso(),
+                ),
+            )
+
+    def provider_state(self, contract_id: str) -> dict[str, Any]:
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT * FROM provider_backoff WHERE contract_id=?",
+                (contract_id,),
+            ).fetchone()
+            return dict(row) if row is not None else {}
+
+    def record_provider_failure(
+        self,
+        contract_id: str,
+        error: str,
+        now_epoch: int,
+    ) -> dict[str, Any]:
+        with self._transaction() as db:
+            current = db.execute(
+                "SELECT * FROM provider_backoff WHERE contract_id=?",
+                (contract_id,),
+            ).fetchone()
+            attempt_count = int(current["attempt_count"] if current else 0) + 1
+            retry_at = int(now_epoch) + extraction_retry_delay(attempt_count)
+            db.execute(
+                """
+                INSERT INTO provider_backoff(
+                    contract_id, attempt_count, last_error_class, retry_at,
+                    updated_at
+                ) VALUES(?, ?, ?, ?, ?)
+                ON CONFLICT(contract_id) DO UPDATE SET
+                    attempt_count=excluded.attempt_count,
+                    last_error_class=excluded.last_error_class,
+                    retry_at=excluded.retry_at,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    contract_id,
+                    attempt_count,
+                    str(error)[:240],
+                    retry_at,
+                    now_iso(),
+                ),
+            )
+        return {
+            "contract_id": contract_id,
+            "attempt_count": attempt_count,
+            "last_error_class": str(error)[:240],
+            "retry_at": retry_at,
+        }
+
+    def clear_provider_failure(self, contract_id: str) -> None:
+        with self._transaction() as db:
+            db.execute(
+                "DELETE FROM provider_backoff WHERE contract_id=?",
+                (contract_id,),
+            )
+
+
+def extraction_retry_delay(attempt_count: int) -> int:
+    return min(3600, 60 * (2 ** min(max(0, int(attempt_count) - 1), 6)))
+
+
+def route1_llm_attempt_limit() -> int:
+    try:
+        configured = int(
+            os.environ.get("SHARED_CONTEXT_ROUTE1_LLM_ATTEMPTS_PER_PASS", "8")
+        )
+    except ValueError:
+        configured = 8
+    return max(1, min(32, configured))
+
+
+def route1_llm_time_budget_seconds() -> float:
+    try:
+        configured = float(
+            os.environ.get("SHARED_CONTEXT_ROUTE1_LLM_TIME_BUDGET_SECONDS", "20")
+        )
+    except ValueError:
+        configured = 20.0
+    return max(1.0, min(120.0, configured))
+
+
+__all__ = [
+    "ROUTE1_EXTRACTION_CACHE_SCHEMA",
+    "Route1ExtractionCache",
+    "WorkspaceMaterialBuilder",
+    "extraction_retry_delay",
+    "route1_llm_attempt_limit",
+    "route1_llm_time_budget_seconds",
+]

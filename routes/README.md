@@ -12,16 +12,16 @@
 | Route | 文档 | 状态 |
 |---|---|---|
 | Route 设计原则与落地清单 | `路由设计原则与落地清单.md` | 必读规范 |
-| Route 1：项目上下文资产治理 | `route-1-project-context-assets.md` | 已落地 |
-| 用户蒸馏 Route | `route-user-distillation.md` | 方案待实现 |
-| 产品 / 技术 / 美术设计演进 Route | `route-design-thinking.md` | 已落地；30 天历史治理、父子 Artifact、本地 Proposal 与中央 canonical Note |
+| Route 1：项目上下文资产治理 | `route-1-project-context-assets.md` | 使用公共 Artifact Registry 与统一权限链 |
+| 用户蒸馏 Route | `route-user-distillation.md` | 已实现：工作知识准入、四类卡片、Owner 控制、中央治理与 Handbook |
+| 产品 / 技术 / 美术设计演进 Route | `route-design-thinking.md` | 使用公共 Conversation / Generated / Artifact 能力 |
 | 进度统计 Route | `route-progress-statistics.md` | 方案待实现 |
 
 新增或调整 Route 时：
 
 1. 先更新本目录对应 Route 文档。
 2. 到 `../确定性上下文加载MVP技术方案拆分/07-通用触发时机与路由调度.md` 登记事件、payload、实现状态和 Route 订阅。
-3. `09-事件目录与路由监听.md` 只保留兼容跳转；`10-路由订阅方案对齐.md` 只维护 Route 产品边界，不再复制订阅表。
+3. 其它产品边界文档不复制订阅表，避免出现多个事件事实源。
 
 每条 Route 文档不能只写概念，必须至少交代：
 

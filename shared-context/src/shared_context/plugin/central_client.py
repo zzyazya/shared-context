@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
+import json
+from typing import Any, Mapping
+from urllib.error import HTTPError
 
+from ..contracts.governance import AuthenticatedPrincipal
 from ..contracts.http_client import get_json, post_json
-from ..contracts.models import GeneratedContentRevision, Identity, MaintenanceJob, ProjectRecord, ReadResult, ResourceManifest
+from ..contracts.models import Identity, MaintenanceJob, ProjectRecord, ReadResult, ResourceManifest
 from ..contracts.serde import manifest_from_dict, project_from_dict, read_result_from_dict
 from ..contracts.utils import make_id, to_plain
 
@@ -12,6 +14,47 @@ class HttpTeamBrokerClient:
     def __init__(self, base_url: str, token: str = ""):
         self.base_url = base_url.rstrip("/")
         self.token = token
+        self.endpoint_id = ""
+        self.endpoint_secret = ""
+        self.authenticated_user_id = ""
+        self.authenticated_team_id = ""
+
+    def bind_endpoint_principal(
+        self,
+        endpoint_id: str,
+        endpoint_secret: str,
+        user_id: str,
+        team_id: str,
+    ) -> None:
+        if not endpoint_id or not endpoint_secret or not user_id or not team_id:
+            raise ValueError("central_endpoint_principal_incomplete")
+        self.endpoint_id = endpoint_id
+        self.endpoint_secret = endpoint_secret
+        self.authenticated_user_id = user_id
+        self.authenticated_team_id = team_id
+
+    def _principal_headers(self) -> dict[str, str]:
+        if not self.endpoint_id or not self.endpoint_secret:
+            return {}
+        return {
+            "X-Shared-Context-Endpoint": self.endpoint_id,
+            "X-Shared-Context-Endpoint-Token": self.endpoint_secret,
+        }
+
+    def _authenticated_post(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        token: str = "",
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        return post_json(
+            url,
+            payload,
+            token=token or self.token,
+            timeout=timeout,
+            extra_headers=self._principal_headers(),
+        )
 
     def health(self, timeout: float = 1.5) -> dict[str, Any]:
         try:
@@ -23,30 +66,79 @@ class HttpTeamBrokerClient:
         self,
         endpoint_id: str,
         owner_user_id: str,
-        ctx_home: Path,
+        team_id: str,
         status: str = "online",
         url: str = "",
         token: str = "",
-    ) -> None:
+        enrollment_credential: str = "",
+    ) -> dict[str, Any]:
+        self.bind_endpoint_principal(
+            endpoint_id,
+            token,
+            owner_user_id,
+            team_id,
+        )
         try:
-            post_json(
-                self.base_url + "/owner-endpoints/register",
+            return self._authenticated_post(
+                self.base_url + "/owner-endpoints/status",
                 {
-                    "endpoint_id": endpoint_id,
-                    "owner_user_id": owner_user_id,
-                    "ctx_home": str(ctx_home.resolve()),
                     "status": status,
                     "url": url,
                     "token": token,
                 },
                 token=self.token,
             )
-        except Exception:
-            return None
+        except HTTPError as exc:
+            reason = http_error_reason(exc)
+            if reason != "endpoint_not_registered_or_inactive":
+                return {
+                    "status": "endpoint_registration_failed",
+                    "reason": reason,
+                    "endpoint_id": endpoint_id,
+                }
+        except Exception as exc:
+            return {
+                "status": "endpoint_registration_failed",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "endpoint_id": endpoint_id,
+            }
+        if not str(enrollment_credential).strip():
+            return {
+                "status": "endpoint_registration_failed",
+                "reason": "endpoint_enrollment_credential_required",
+                "endpoint_id": endpoint_id,
+            }
+        try:
+            result = self._authenticated_post(
+                self.base_url + "/owner-endpoints/register",
+                {
+                    "endpoint_id": endpoint_id,
+                    "owner_user_id": owner_user_id,
+                    "team_id": team_id,
+                    "status": status,
+                    "url": url,
+                    "token": token,
+                    "enrollment_credential": enrollment_credential,
+                },
+                token=self.token,
+            )
+            return result
+        except HTTPError as exc:
+            return {
+                "status": "endpoint_registration_failed",
+                "reason": http_error_reason(exc),
+                "endpoint_id": endpoint_id,
+            }
+        except Exception as exc:
+            return {
+                "status": "endpoint_registration_failed",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "endpoint_id": endpoint_id,
+            }
 
     def set_owner_endpoint_status(self, endpoint_id: str, status: str) -> None:
         try:
-            post_json(
+            self._authenticated_post(
                 self.base_url + "/owner-endpoints/status",
                 {"endpoint_id": endpoint_id, "status": status},
                 token=self.token,
@@ -56,7 +148,7 @@ class HttpTeamBrokerClient:
 
     def publish_resource(self, resource: ResourceManifest, actor: Identity) -> dict[str, Any]:
         try:
-            return post_json(
+            return self._authenticated_post(
                 self.base_url + "/resources/publish",
                 {"resource": to_plain(resource), "actor": to_plain(actor)},
                 token=self.token,
@@ -64,94 +156,9 @@ class HttpTeamBrokerClient:
         except Exception as exc:
             return {"status": "broker_unavailable", "reason": f"{type(exc).__name__}:{exc}", "resource_id": resource.resource_id}
 
-    def publish_generated_resource(
-        self,
-        resource: ResourceManifest,
-        revision: GeneratedContentRevision,
-        actor: Identity,
-    ) -> dict[str, Any]:
-        try:
-            return post_json(
-                self.base_url + "/generated-resources/publish",
-                {"resource": to_plain(resource), "revision": to_plain(revision), "actor": to_plain(actor)},
-                token=self.token,
-                timeout=max(30.0, maintenance_run_timeout_seconds(1)),
-            )
-        except Exception as exc:
-            return {"status": "broker_unavailable", "reason": f"{type(exc).__name__}:{exc}", "resource_id": resource.resource_id}
-
-    def read_generated_content(
-        self,
-        resource_id: str,
-        requester: Identity,
-        load_mode: str = "full_text",
-        revision: int = 0,
-        workspace=None,
-    ) -> ReadResult:
-        try:
-            payload = post_json(
-                self.base_url + "/generated-resources/read",
-                {
-                    "resource_id": resource_id,
-                    "requester": to_plain(requester),
-                    "workspace": to_plain(workspace) if workspace else None,
-                    "load_mode": load_mode,
-                    "revision": revision,
-                },
-                token=self.token,
-            )
-        except Exception as exc:
-            return ReadResult("owner_offline", resource_id, reason=f"broker_http_unavailable:{type(exc).__name__}", loaded_mode=load_mode)
-        return read_result_from_dict(payload, fallback_resource_id=resource_id)
-
-    def read_generated_content_slice(
-        self,
-        resource_id: str,
-        requester: Identity,
-        operation: str = "summary",
-        query: str = "",
-        start_line: int = 1,
-        line_count: int = 80,
-        max_results: int = 20,
-        revision: int = 0,
-        workspace=None,
-    ) -> dict[str, Any]:
-        try:
-            return post_json(
-                self.base_url + "/generated-resources/read-slice",
-                {
-                    "resource_id": resource_id,
-                    "requester": to_plain(requester),
-                    "workspace": to_plain(workspace) if workspace else None,
-                    "operation": operation,
-                    "query": query,
-                    "start_line": start_line,
-                    "line_count": line_count,
-                    "max_results": max_results,
-                    "revision": revision,
-                },
-                token=self.token,
-            )
-        except Exception as exc:
-            return {"status": "owner_offline", "resource_id": resource_id, "operation": operation, "reason": f"broker_http_unavailable:{type(exc).__name__}"}
-
-    def list_generated_revisions(self, resource_id: str, requester: Identity, workspace=None) -> dict[str, Any]:
-        try:
-            return post_json(
-                self.base_url + "/generated-resources/revisions",
-                {
-                    "resource_id": resource_id,
-                    "requester": to_plain(requester),
-                    "workspace": to_plain(workspace) if workspace else None,
-                },
-                token=self.token,
-            )
-        except Exception as exc:
-            return {"status": "owner_offline", "resource_id": resource_id, "reason": f"broker_http_unavailable:{type(exc).__name__}"}
-
     def revoke_resource(self, resource_id: str, actor: Identity) -> dict[str, Any]:
         try:
-            return post_json(
+            return self._authenticated_post(
                 self.base_url + "/resources/revoke",
                 {"resource_id": resource_id, "actor": to_plain(actor)},
                 token=self.token,
@@ -169,7 +176,7 @@ class HttpTeamBrokerClient:
         rerank: str = "auto",
     ) -> dict[str, Any]:
         try:
-            return post_json(
+            return self._authenticated_post(
                 self.base_url + "/resources/search",
                 {
                     "identity": to_plain(identity),
@@ -186,7 +193,7 @@ class HttpTeamBrokerClient:
 
     def get_resource(self, resource_id: str, identity: Identity, workspace=None) -> ResourceManifest | None:
         try:
-            payload = post_json(
+            payload = self._authenticated_post(
                 self.base_url + "/resources/get",
                 {"resource_id": resource_id, "identity": to_plain(identity), "workspace": to_plain(workspace) if workspace else None},
                 token=self.token,
@@ -199,7 +206,7 @@ class HttpTeamBrokerClient:
 
     def search_meta(self, identity: Identity, workspace=None) -> dict[str, Any]:
         try:
-            return post_json(
+            return self._authenticated_post(
                 self.base_url + "/resources/search-meta",
                 {"identity": to_plain(identity), "workspace": to_plain(workspace) if workspace else None},
                 token=self.token,
@@ -209,7 +216,7 @@ class HttpTeamBrokerClient:
 
     def inspect_user_context(self, target_user_id: str, identity: Identity, workspace=None, limit: int = 20) -> dict[str, Any]:
         try:
-            return post_json(
+            return self._authenticated_post(
                 self.base_url + "/users/inspect",
                 {
                     "target_user_id": target_user_id,
@@ -224,7 +231,7 @@ class HttpTeamBrokerClient:
 
     def upsert_project(self, project: ProjectRecord, actor: Identity) -> dict[str, Any]:
         try:
-            return post_json(
+            return self._authenticated_post(
                 self.base_url + "/projects/upsert",
                 {"project": to_plain(project), "actor": to_plain(actor)},
                 token=self.token,
@@ -234,7 +241,7 @@ class HttpTeamBrokerClient:
 
     def list_projects(self) -> list[ProjectRecord]:
         try:
-            payload = post_json(self.base_url + "/projects/list", {}, token=self.token)
+            payload = self._authenticated_post(self.base_url + "/projects/list", {}, token=self.token)
         except Exception:
             return []
         return [project_from_dict(item) for item in payload.get("projects", [])]
@@ -248,7 +255,7 @@ class HttpTeamBrokerClient:
         create_if_missing: bool = False,
     ) -> dict[str, Any]:
         try:
-            return post_json(
+            return self._authenticated_post(
                 self.base_url + "/projects/maintainers/set",
                 {
                     "project_id": project_id,
@@ -262,9 +269,32 @@ class HttpTeamBrokerClient:
         except Exception as exc:
             return {"status": "broker_unavailable", "reason": f"{type(exc).__name__}:{exc}", "project_id": project_id}
 
+    def set_project_members(
+        self,
+        project_id: str,
+        member_user_ids: list[str],
+        actor: Identity,
+    ) -> dict[str, Any]:
+        try:
+            return self._authenticated_post(
+                self.base_url + "/projects/members/set",
+                {
+                    "project_id": project_id,
+                    "member_user_ids": member_user_ids,
+                    "actor": to_plain(actor),
+                },
+                token=self.token,
+            )
+        except Exception as exc:
+            return {
+                "status": "broker_unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "project_id": project_id,
+            }
+
     def add_project_official_resource(self, project_id: str, resource_id: str, actor: Identity) -> dict[str, Any]:
         try:
-            return post_json(
+            return self._authenticated_post(
                 self.base_url + "/projects/official-resources/add",
                 {"project_id": project_id, "resource_id": resource_id, "actor": to_plain(actor)},
                 token=self.token,
@@ -274,7 +304,7 @@ class HttpTeamBrokerClient:
 
     def enqueue_maintenance_job(self, job: MaintenanceJob, actor_user_id: str = "") -> dict[str, Any]:
         try:
-            return post_json(
+            return self._authenticated_post(
                 self.base_url + "/maintenance/enqueue",
                 {"job": to_plain(job), "actor_user_id": actor_user_id},
                 token=self.token,
@@ -285,7 +315,7 @@ class HttpTeamBrokerClient:
     def run_maintenance_jobs(self, limit: int = 20, actor_user_id: str = "central_steward") -> dict[str, Any]:
         try:
             request_timeout = maintenance_run_timeout_seconds(limit)
-            return post_json(
+            return self._authenticated_post(
                 self.base_url + "/maintenance/run",
                 {"limit": limit, "actor_user_id": actor_user_id},
                 token=self.token,
@@ -301,9 +331,30 @@ class HttpTeamBrokerClient:
         load_mode: str = "full_text",
         workspace=None,
         nonce: str | None = None,
+        *,
+        expected_canonical_record_revision: int = 0,
+        expected_full_content_digest: str = "",
+        expected_canonical_view_revision: int = 0,
     ) -> ReadResult:
+        exact_artifact_version: dict[str, Any] = {}
+        if str(resource_id).startswith("cview_"):
+            if (
+                expected_canonical_record_revision < 1
+                or expected_canonical_view_revision < 1
+                or not expected_full_content_digest.startswith("sha256:")
+            ):
+                raise ValueError("artifact_exact_read_version_required")
+            exact_artifact_version = {
+                "expected_canonical_record_revision": int(
+                    expected_canonical_record_revision
+                ),
+                "expected_full_content_digest": expected_full_content_digest,
+                "expected_canonical_view_revision": int(
+                    expected_canonical_view_revision
+                ),
+            }
         try:
-            payload = post_json(
+            payload = self._authenticated_post(
                 self.base_url + "/read-through",
                 {
                     "resource_id": resource_id,
@@ -311,12 +362,24 @@ class HttpTeamBrokerClient:
                     "workspace": to_plain(workspace) if workspace else None,
                     "load_mode": load_mode,
                     "nonce": nonce or make_id("nonce"),
+                    **exact_artifact_version,
                 },
                 token=self.token,
             )
         except Exception as exc:
             return ReadResult("owner_offline", resource_id, reason=f"broker_http_unavailable:{type(exc).__name__}", loaded_mode=load_mode)
-        return read_result_from_dict(payload, fallback_resource_id=resource_id)
+        try:
+            return read_result_from_dict(
+                payload,
+                expected_resource_id=resource_id,
+            )
+        except ValueError as exc:
+            return ReadResult(
+                "forbidden",
+                resource_id,
+                reason=f"invalid_broker_read_response:{exc}",
+                loaded_mode=load_mode,
+            )
 
     def read_through_slice(
         self,
@@ -329,9 +392,30 @@ class HttpTeamBrokerClient:
         max_results: int = 20,
         workspace=None,
         nonce: str | None = None,
+        *,
+        expected_canonical_record_revision: int = 0,
+        expected_full_content_digest: str = "",
+        expected_canonical_view_revision: int = 0,
     ) -> dict[str, Any]:
+        exact_artifact_version: dict[str, Any] = {}
+        if str(resource_id).startswith("cview_"):
+            if (
+                expected_canonical_record_revision < 1
+                or expected_canonical_view_revision < 1
+                or not expected_full_content_digest.startswith("sha256:")
+            ):
+                raise ValueError("artifact_exact_read_version_required")
+            exact_artifact_version = {
+                "expected_canonical_record_revision": int(
+                    expected_canonical_record_revision
+                ),
+                "expected_full_content_digest": expected_full_content_digest,
+                "expected_canonical_view_revision": int(
+                    expected_canonical_view_revision
+                ),
+            }
         try:
-            return post_json(
+            return self._authenticated_post(
                 self.base_url + "/read-through-slice",
                 {
                     "resource_id": resource_id,
@@ -343,11 +427,258 @@ class HttpTeamBrokerClient:
                     "line_count": line_count,
                     "max_results": max_results,
                     "nonce": nonce or make_id("nonce"),
+                    **exact_artifact_version,
                 },
                 token=self.token,
             )
         except Exception as exc:
             return {"status": "owner_offline", "resource_id": resource_id, "reason": f"broker_http_unavailable:{type(exc).__name__}"}
+
+    def submit_generated_proposal(self, proposal: dict[str, Any]) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/generated/proposals/submit",
+            {"proposal": proposal},
+            timeout=30.0,
+        )
+
+    def generated_proposal_status(
+        self,
+        route_scope: str,
+        proposal_id: str,
+        proposal_payload_hash: str,
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/generated/proposals/status",
+            {
+                "route_scope": route_scope,
+                "proposal_id": proposal_id,
+                "proposal_payload_hash": proposal_payload_hash,
+            },
+        )
+
+    def generated_proposal_receipt(
+        self,
+        proposal_id: str,
+        proposal_payload_hash: str,
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/generated/proposals/receipt",
+            {
+                "proposal_id": proposal_id,
+                "proposal_payload_hash": proposal_payload_hash,
+            },
+        )
+
+    def generated_catalog(self, request_payload: dict[str, Any]) -> dict[str, Any]:
+        return self._authenticated_post(self.base_url + "/generated/catalog", request_payload)
+
+    def governed_scope_catalog(self, request_payload: dict[str, Any]) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/governed-scopes/catalog",
+            request_payload,
+        )
+
+    def generated_changes(self, request_payload: dict[str, Any]) -> dict[str, Any]:
+        return self._authenticated_post(self.base_url + "/generated/changes", request_payload)
+
+    def read_generated_asset(self, request_payload: dict[str, Any]) -> dict[str, Any]:
+        return self._authenticated_post(self.base_url + "/generated/read", request_payload)
+
+    def list_generated_reviews(self, request_payload: dict[str, Any]) -> dict[str, Any]:
+        return self._authenticated_post(self.base_url + "/generated/reviews/list", request_payload)
+
+    def resolve_generated_review(self, command: dict[str, Any]) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/generated/reviews/resolve",
+            {"command": command},
+        )
+
+    def submit_owner_command(
+        self,
+        principal: AuthenticatedPrincipal,
+        intent: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Submit an Owner Knowledge command through the bound endpoint identity.
+
+        The HTTP body deliberately contains no caller-controlled principal.  The
+        broker authenticates the endpoint headers and injects the principal on
+        the server side.
+        """
+
+        if not isinstance(principal, AuthenticatedPrincipal):
+            raise PermissionError("authenticated_principal_required")
+        if not self.endpoint_id or not self.endpoint_secret:
+            raise PermissionError("authenticated_endpoint_binding_required")
+        if (
+            principal.endpoint_id != self.endpoint_id
+            or principal.user_id != self.authenticated_user_id
+            or principal.team_id != self.authenticated_team_id
+        ):
+            raise PermissionError("authenticated_principal_binding_mismatch")
+        command = dict(intent)
+        forbidden_identity_fields = {
+            "_authenticated_principal",
+            "actor",
+            "endpoint_id",
+            "identity",
+            "owner_user_id",
+            "principal",
+            "requester",
+            "team_id",
+        }
+        supplied_identity_fields = sorted(forbidden_identity_fields.intersection(command))
+        if supplied_identity_fields:
+            raise ValueError(
+                "owner_command_body_identity_forbidden:"
+                + ",".join(supplied_identity_fields)
+            )
+        if str(command.get("operation", "")) in {"teach", "correct"}:
+            raise ValueError("owner_draft_operation_is_local_only")
+        return self._authenticated_post(
+            self.base_url + "/owner-commands/submit",
+            {"command": command},
+        )
+
+    def owner_command_status(self, command_id: str) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/owner-commands/status",
+            {"command_id": command_id},
+        )
+
+    def retry_owner_command(
+        self,
+        principal: AuthenticatedPrincipal,
+        command_id: str,
+    ) -> dict[str, Any]:
+        """Retry a stored command using only the bound transport principal."""
+
+        if not isinstance(principal, AuthenticatedPrincipal):
+            raise PermissionError("authenticated_principal_required")
+        if not all(
+            (
+                self.endpoint_id,
+                self.endpoint_secret,
+                self.authenticated_user_id,
+                self.authenticated_team_id,
+            )
+        ):
+            raise PermissionError("authenticated_endpoint_binding_required")
+        if (
+            principal.endpoint_id != self.endpoint_id
+            or principal.user_id != self.authenticated_user_id
+            or principal.team_id != self.authenticated_team_id
+        ):
+            raise PermissionError("authenticated_principal_binding_mismatch")
+        if not isinstance(command_id, str) or not command_id:
+            raise ValueError("owner_command_id_required")
+        return self._authenticated_post(
+            self.base_url + "/owner-commands/retry",
+            {"command_id": command_id},
+        )
+
+    def owner_deletion_status(self, command_id: str) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/owner-commands/deletion",
+            {"command_id": command_id},
+        )
+
+    def pending_owner_purge_directives(self) -> dict[str, Any]:
+        return self._authenticated_post(self.base_url + "/owner-commands/purge-directives", {})
+
+    def acknowledge_owner_purge(
+        self,
+        acknowledgement: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        proof_fields = {
+            "command_id",
+            "endpoint_id",
+            "endpoint_subject_hash",
+            "directive_digest",
+            "effect_digest",
+            "acknowledgement_digest",
+        }
+        if set(acknowledgement) != proof_fields:
+            raise ValueError("owner_purge_ack_proof_fields_invalid")
+        proof = {key: str(acknowledgement[key]) for key in proof_fields}
+        if not self.endpoint_id or not self.endpoint_secret:
+            raise PermissionError("authenticated_endpoint_binding_required")
+        if proof["endpoint_id"] != self.endpoint_id:
+            raise PermissionError("owner_purge_ack_endpoint_binding_mismatch")
+        return self._authenticated_post(
+            self.base_url + "/owner-commands/purge-ack",
+            {"acknowledgement": proof},
+        )
+
+    def submit_artifact_command(self, command: dict[str, Any]) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/artifacts/commands/submit",
+            {"command": command},
+        )
+
+    def artifact_command_status(self, command_id: str) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/artifacts/commands/status",
+            {"command_id": command_id},
+        )
+
+    def artifact_command_receipt(self, command_id: str) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/artifacts/commands/receipt",
+            {"command_id": command_id},
+        )
+
+    def pending_artifact_grant_directives(self) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/artifacts/grants/directives",
+            {},
+        )
+
+    def acknowledge_artifact_grant_directive(
+        self,
+        acknowledgement: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/artifacts/grants/ack",
+            {"acknowledgement": dict(acknowledgement)},
+        )
+
+    def artifact_catalog(self, request_payload: dict[str, Any]) -> dict[str, Any]:
+        return self._authenticated_post(self.base_url + "/artifacts/catalog", request_payload)
+
+    def artifact_changes(self, request_payload: dict[str, Any]) -> dict[str, Any]:
+        return self._authenticated_post(self.base_url + "/artifacts/changes", request_payload)
+
+    def resolve_artifact_read_binding(self, request_payload: dict[str, Any]) -> dict[str, Any]:
+        return self._authenticated_post(self.base_url + "/artifacts/read-binding", request_payload)
+
+    def read_artifact_through(self, request_payload: dict[str, Any]) -> dict[str, Any]:
+        return self._authenticated_post(self.base_url + "/artifacts/read-through", request_payload)
+
+    def search_user_handbook(
+        self,
+        query: dict[str, Any],
+        *,
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/user-handbook/search",
+            {"query": query, "limit": int(limit)},
+        )
+
+    def read_user_handbook_card(self, request_payload: dict[str, Any]) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/user-handbook/read-exact",
+            request_payload,
+        )
+
+    def resolve_user_handbook_step_components(
+        self,
+        request_payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/user-handbook/resolve-step-components",
+            request_payload,
+        )
 
 
 
@@ -357,7 +688,10 @@ class DisabledTeamClient:
     def health(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {"status": "central_not_configured", "reason": "central_broker_url_required"}
 
-    def register_owner_endpoint(self, *_args: Any, **_kwargs: Any) -> None:
+    def register_owner_endpoint(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {"status": "central_not_configured", "reason": "central_broker_url_required"}
+
+    def bind_endpoint_principal(self, *_args: Any, **_kwargs: Any) -> None:
         return None
 
     def set_owner_endpoint_status(self, *_args: Any, **_kwargs: Any) -> None:
@@ -365,18 +699,6 @@ class DisabledTeamClient:
 
     def publish_resource(self, resource: ResourceManifest, _actor: Identity) -> dict[str, Any]:
         return {"status": "central_not_configured", "reason": "central_broker_url_required", "resource_id": resource.resource_id}
-
-    def publish_generated_resource(self, resource: ResourceManifest, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        return {"status": "central_not_configured", "reason": "central_broker_url_required", "resource_id": resource.resource_id}
-
-    def read_generated_content(self, resource_id: str, _requester: Identity, load_mode: str = "full_text", **_kwargs: Any) -> ReadResult:
-        return ReadResult("owner_offline", resource_id, reason="central_broker_url_required", loaded_mode=load_mode)
-
-    def read_generated_content_slice(self, resource_id: str, *_args: Any, operation: str = "summary", **_kwargs: Any) -> dict[str, Any]:
-        return {"status": "owner_offline", "resource_id": resource_id, "operation": operation, "reason": "central_broker_url_required"}
-
-    def list_generated_revisions(self, resource_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        return {"status": "owner_offline", "resource_id": resource_id, "reason": "central_broker_url_required"}
 
     def revoke_resource(self, resource_id: str, _actor: Identity) -> dict[str, Any]:
         return {"status": "central_not_configured", "reason": "central_broker_url_required", "resource_id": resource_id}
@@ -402,6 +724,8 @@ class DisabledTeamClient:
     def set_project_maintainers(self, project_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {"status": "central_not_configured", "reason": "central_broker_url_required", "project_id": project_id}
 
+    set_project_members = set_project_maintainers
+
     def add_project_official_resource(self, project_id: str, resource_id: str, _actor: Identity) -> dict[str, Any]:
         return {"status": "central_not_configured", "reason": "central_broker_url_required", "project_id": project_id, "resource_id": resource_id}
 
@@ -416,6 +740,51 @@ class DisabledTeamClient:
 
     def read_through_slice(self, resource_id: str, *_args: Any, operation: str = "summary", **_kwargs: Any) -> dict[str, Any]:
         return {"status": "owner_offline", "resource_id": resource_id, "operation": operation, "reason": "central_broker_url_required"}
+
+    def _not_configured(self) -> dict[str, Any]:
+        return {"status": "central_not_configured", "reason": "central_broker_url_required"}
+
+    def submit_generated_proposal(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return self._not_configured()
+
+    generated_proposal_status = submit_generated_proposal
+    generated_proposal_receipt = submit_generated_proposal
+    generated_catalog = submit_generated_proposal
+    governed_scope_catalog = submit_generated_proposal
+    generated_changes = submit_generated_proposal
+    read_generated_asset = submit_generated_proposal
+    list_generated_reviews = submit_generated_proposal
+    resolve_generated_review = submit_generated_proposal
+    submit_owner_command = submit_generated_proposal
+    retry_owner_command = submit_generated_proposal
+    owner_command_status = submit_generated_proposal
+    owner_deletion_status = submit_generated_proposal
+    pending_owner_purge_directives = submit_generated_proposal
+    acknowledge_owner_purge = submit_generated_proposal
+    submit_artifact_command = submit_generated_proposal
+    artifact_command_status = submit_generated_proposal
+    artifact_command_receipt = submit_generated_proposal
+    pending_artifact_grant_directives = submit_generated_proposal
+    acknowledge_artifact_grant_directive = submit_generated_proposal
+    artifact_catalog = submit_generated_proposal
+    artifact_changes = submit_generated_proposal
+    resolve_artifact_read_binding = submit_generated_proposal
+    read_artifact_through = submit_generated_proposal
+    search_user_handbook = submit_generated_proposal
+    read_user_handbook_card = submit_generated_proposal
+    resolve_user_handbook_step_components = submit_generated_proposal
+
+
+def http_error_reason(exc: HTTPError) -> str:
+    try:
+        payload = json.loads(exc.read().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return f"HTTPError:{exc.code}"
+    return str(
+        payload.get("error")
+        or payload.get("reason")
+        or f"HTTPError:{exc.code}"
+    )
 
 
 def maintenance_run_timeout_seconds(limit: int) -> float:

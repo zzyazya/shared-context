@@ -4,7 +4,7 @@ import json
 import inspect
 import sys
 import time
-from pathlib import Path
+from functools import lru_cache
 from typing import Any, Callable, Literal
 from uuid import uuid4
 
@@ -18,40 +18,33 @@ def route_shared_context_command(
     workspace_path: str = ".",
     user_id_hint: str = "",
     limit: int = 10,
-    ctx_home: str | None = None,
-    team_home: str | None = None,
 ) -> dict[str, Any]:
-    return sidecar(ctx_home, team_home).route_shared_context_command(command_text, workspace_path, user_id_hint, limit)
+    return sidecar().route_shared_context_command(command_text, workspace_path, user_id_hint, limit)
 
 
-def ensure_workspace_ready(workspace_path: str = ".", user_id_hint: str = "", ctx_home: str | None = None, team_home: str | None = None) -> dict[str, Any]:
-    return sidecar(ctx_home, team_home).ensure_workspace_ready(workspace_path, user_id_hint)
+def ensure_workspace_ready(workspace_path: str = ".", user_id_hint: str = "") -> dict[str, Any]:
+    return sidecar().ensure_workspace_ready(workspace_path, user_id_hint)
 
 
 def setup_identity(
     user_id: str,
     display_name: str = "",
-    team_id: str = "default-team",
-    ctx_home: str | None = None,
-    team_home: str | None = None,
+    team_id: str = "",
 ) -> dict[str, Any]:
-    return sidecar(ctx_home, team_home).setup_identity(user_id=user_id, display_name=display_name, team_id=team_id)
+    return sidecar().setup_identity(user_id=user_id, display_name=display_name, team_id=team_id)
 
 
 def setup_workspace(
     workspace_path: str = ".",
     user_id: str = "",
     display_name: str = "",
-    team_id: str = "default-team",
+    team_id: str = "",
     workspace_id: str = "",
     opened_by_agent: str = "mcp",
     confirmed_by_user: bool = False,
-    index_project_context: bool = True,
     force: bool = False,
-    ctx_home: str | None = None,
-    team_home: str | None = None,
 ) -> dict[str, Any]:
-    return sidecar(ctx_home, team_home).setup_workspace(
+    return sidecar().setup_workspace(
         workspace_path=workspace_path,
         user_id=user_id,
         display_name=display_name,
@@ -59,7 +52,6 @@ def setup_workspace(
         workspace_id=workspace_id,
         opened_by_agent=opened_by_agent,
         confirmed_by_user=confirmed_by_user,
-        index_project_context=index_project_context,
         force=force,
     )
 
@@ -71,6 +63,44 @@ PublishVisibility = Literal["team", "project"]
 PackActivation = Literal["confirmed_by_user", "explicit_context", "task_required"]
 PersonalPermissionPreset = Literal["unchanged", "default", "local_only", "strict_private", "team_sharing_off", "team_sharing_on"]
 ContextTriggerName = Literal["explicit_refresh", "service_reconcile"]
+HandbookQuestionType = Literal[
+    "",
+    "explain_term",
+    "compare_term_senses",
+    "understand_judgment",
+    "apply_method",
+    "collaborate_with",
+    "compare_methods",
+]
+ComponentResolutionOperation = Literal[
+    "availability",
+    "summary",
+    "search",
+    "line_range",
+    "full_text",
+]
+OwnerKnowledgeOperation = Literal[
+    "teach",
+    "correct",
+    "review",
+    "confirm",
+    "share",
+    "unshare",
+    "revoke",
+    "delete",
+    "delete_evidence",
+    "bind_component",
+    "grant_component_access",
+]
+OwnerKnowledgeTargetKind = Literal["", "local_generated_asset", "canonical_generated_asset"]
+OwnerKnowledgeCardType = Literal[
+    "",
+    "user_lexicon_entry",
+    "user_judgment_lens",
+    "user_method_playbook",
+    "user_collaboration_protocol",
+]
+OwnerKnowledgeEvidenceMode = Literal["detach_only", "delete_unreferenced"]
 
 
 def set_personal_permissions(
@@ -80,7 +110,6 @@ def set_personal_permissions(
     upload_enabled: bool | None = None,
     share_enabled: bool | None = None,
     workspace_index_enabled: bool | None = None,
-    personal_asset_discovery_enabled: bool | None = None,
     artifact_index_enabled: bool | None = None,
     owner_read_through_enabled: bool | None = None,
     team_broker_enabled: bool | None = None,
@@ -94,17 +123,14 @@ def set_personal_permissions(
     max_read_bytes: int | None = None,
     dry_run: bool = False,
     confirmed_by_user: bool = False,
-    ctx_home: str | None = None,
-    team_home: str | None = None,
 ) -> dict[str, Any]:
-    return sidecar(ctx_home, team_home).set_personal_permissions(
+    return sidecar().set_personal_permissions(
         preset=preset,
         route_enabled=route_enabled,
         hook_observation_enabled=hook_observation_enabled,
         upload_enabled=upload_enabled,
         share_enabled=share_enabled,
         workspace_index_enabled=workspace_index_enabled,
-        personal_asset_discovery_enabled=personal_asset_discovery_enabled,
         artifact_index_enabled=artifact_index_enabled,
         owner_read_through_enabled=owner_read_through_enabled,
         team_broker_enabled=team_broker_enabled,
@@ -127,10 +153,8 @@ def run_context_trigger(
     all_workspaces: bool = False,
     min_interval_seconds: int | None = None,
     force: bool = False,
-    ctx_home: str | None = None,
-    team_home: str | None = None,
 ) -> dict[str, Any]:
-    return sidecar(ctx_home, team_home).run_context_triggers(
+    return sidecar().run_context_triggers(
         workspace_path=workspace_path,
         trigger_name=event,
         min_interval_seconds=min_interval_seconds,
@@ -139,15 +163,45 @@ def run_context_trigger(
     )
 
 
+def inspect_background_recovery(
+    workspace_path: str = ".",
+) -> dict[str, Any]:
+    return sidecar().inspect_background_recovery(workspace_path)
+
+
+def confirm_background_recovery(
+    workspace_path: str = ".",
+    reason: str = "",
+    window_id_hash: str = "",
+    agent_name: str = "",
+    guard_kind: str = "",
+    expected_generation: int = 0,
+    confirmed_by_user: bool = False,
+) -> dict[str, Any]:
+    return sidecar().confirm_background_recovery(
+        workspace_path,
+        reason=reason,
+        window_id_hash=window_id_hash,
+        agent_name=agent_name,
+        guard_kind=guard_kind,
+        expected_generation=expected_generation,
+        confirmed_by_user=confirmed_by_user,
+    )
+
+
+def get_background_recovery_status(
+    recovery_id: str,
+) -> dict[str, Any]:
+    return sidecar().get_background_recovery_status(recovery_id)
+
+
 def list_context_resources(
     query: str = "",
     scope: ResourceScope = "all",
     workspace_path: str = ".",
     limit: int = 10,
-    ctx_home: str | None = None,
-    team_home: str | None = None,
 ) -> dict[str, Any]:
-    return sidecar(ctx_home, team_home).recommend_context_resources(query, scope, workspace_path, limit)
+    return sidecar().recommend_context_resources(query, scope, workspace_path, limit)
 
 
 def recommend_context_resources(
@@ -155,22 +209,164 @@ def recommend_context_resources(
     scope: ResourceScope = "all",
     workspace_path: str = ".",
     limit: int = 10,
-    ctx_home: str | None = None,
-    team_home: str | None = None,
 ) -> dict[str, Any]:
-    return list_context_resources(query=query, scope=scope, workspace_path=workspace_path, limit=limit, ctx_home=ctx_home, team_home=team_home)
+    return list_context_resources(query=query, scope=scope, workspace_path=workspace_path, limit=limit)
 
 
-def inspect_user_context(target_user_id: str, workspace_path: str = ".", limit: int = 20, ctx_home: str | None = None, team_home: str | None = None) -> dict[str, Any]:
-    return sidecar(ctx_home, team_home).inspect_user_context(target_user_id=target_user_id, workspace_path=workspace_path, limit=limit)
+def inspect_user_context(target_user_id: str, workspace_path: str = ".", limit: int = 20) -> dict[str, Any]:
+    return sidecar().inspect_user_context(target_user_id=target_user_id, workspace_path=workspace_path, limit=limit)
 
 
-def inspect_context_resource(resource_id: str, workspace_path: str = ".", ctx_home: str | None = None, team_home: str | None = None) -> dict[str, Any]:
-    return sidecar(ctx_home, team_home).inspect_context_resource(resource_id, workspace_path)
+def search_user_handbook(
+    owner_user_id: str = "",
+    question_type: HandbookQuestionType = "",
+    text: str = "",
+    resource_types: list[str] | None = None,
+    work_domains: list[str] | None = None,
+    terms: list[str] | None = None,
+    problem_types: list[str] | None = None,
+    question_types: list[str] | None = None,
+    component_roles: list[str] | None = None,
+    governed_scope_ref: str = "",
+    include_inferred: bool = True,
+    maintenance_states: list[str] | None = None,
+    limit: int = 8,
+) -> dict[str, Any]:
+    return sidecar().search_user_handbook(
+        owner_user_id,
+        question_type=question_type,
+        text=text,
+        resource_types=resource_types,
+        work_domains=work_domains,
+        terms=terms,
+        problem_types=problem_types,
+        question_types=question_types,
+        component_roles=component_roles,
+        governed_scope_ref=governed_scope_ref,
+        include_inferred=include_inferred,
+        maintenance_states=maintenance_states,
+        limit=limit,
+    )
 
 
-def check_context_access(resource_id: str, workspace_path: str = ".", ctx_home: str | None = None, team_home: str | None = None) -> dict[str, Any]:
-    return sidecar(ctx_home, team_home).check_context_access(resource_id, workspace_path)
+def read_user_handbook_card(
+    canonical_resource_id: str,
+    exact_revision: int,
+    expected_content_hash: str,
+    operation: ReadOperation = "full_text",
+    scope_ref: str = "",
+    grant_id: str = "",
+    query: str = "",
+    start_line: int = 1,
+    line_count: int = 80,
+) -> dict[str, Any]:
+    return sidecar().read_user_handbook_card(
+        canonical_resource_id,
+        exact_revision=exact_revision,
+        expected_content_hash=expected_content_hash,
+        operation=operation,
+        scope_ref=scope_ref,
+        grant_id=grant_id,
+        query=query,
+        start_line=start_line,
+        line_count=line_count,
+    )
+
+
+def resolve_user_handbook_step_components(
+    canonical_resource_id: str,
+    exact_revision: int,
+    expected_content_hash: str,
+    step_key: str,
+    operation: ComponentResolutionOperation,
+    scope_ref: str = "",
+    grant_id: str = "",
+    query: str = "",
+    start_line: int = 1,
+    line_count: int = 80,
+    max_results: int = 20,
+) -> dict[str, Any]:
+    return sidecar().resolve_user_handbook_step_components(
+        canonical_resource_id,
+        exact_revision=exact_revision,
+        expected_content_hash=expected_content_hash,
+        step_key=step_key,
+        operation=operation,
+        scope_ref=scope_ref,
+        grant_id=grant_id,
+        query=query,
+        start_line=start_line,
+        line_count=line_count,
+        max_results=max_results,
+    )
+
+
+def manage_user_knowledge(
+    command_id: str,
+    operation: OwnerKnowledgeOperation,
+    target_identity_kind: OwnerKnowledgeTargetKind = "",
+    local_resource_id: str = "",
+    canonical_resource_id: str = "",
+    requested_resource_type: OwnerKnowledgeCardType = "",
+    expected_revision: int = 0,
+    expected_content_hash: str = "",
+    expected_head_generation: int = 0,
+    expected_lifecycle_epoch: int = 0,
+    scope_ref: str = "",
+    expected_acl_version: int = 0,
+    expected_scope_lifecycle_epoch: int = 0,
+    expected_grant_id: str = "",
+    structured_patch_or_owner_text: str = "",
+    draft_card: dict[str, Any] | None = None,
+    evidence_claim_ids: list[str] | None = None,
+    expected_ledger_revisions: list[int] | None = None,
+    affected_card_controls: list[dict[str, Any]] | None = None,
+    component_control: dict[str, Any] | None = None,
+    card_evidence_mode: OwnerKnowledgeEvidenceMode = "detach_only",
+) -> dict[str, Any]:
+    return sidecar().manage_user_knowledge(
+        command_id,
+        operation,
+        target_identity_kind=target_identity_kind,
+        local_resource_id=local_resource_id,
+        canonical_resource_id=canonical_resource_id,
+        requested_resource_type=requested_resource_type,
+        expected_revision=expected_revision,
+        expected_content_hash=expected_content_hash,
+        expected_head_generation=expected_head_generation,
+        expected_lifecycle_epoch=expected_lifecycle_epoch,
+        scope_ref=scope_ref,
+        expected_acl_version=expected_acl_version,
+        expected_scope_lifecycle_epoch=expected_scope_lifecycle_epoch,
+        expected_grant_id=expected_grant_id,
+        structured_patch_or_owner_text=structured_patch_or_owner_text,
+        draft_card=draft_card,
+        evidence_claim_ids=evidence_claim_ids,
+        expected_ledger_revisions=expected_ledger_revisions,
+        affected_card_controls=affected_card_controls,
+        component_control=component_control,
+        card_evidence_mode=card_evidence_mode,
+    )
+
+
+def retry_user_knowledge_command(
+    command_id: str,
+) -> dict[str, Any]:
+    return sidecar().retry_user_knowledge_command(command_id)
+
+
+def get_user_knowledge_command_status(
+    command_id: str,
+) -> dict[str, Any]:
+    return sidecar().get_user_knowledge_command_status(command_id)
+
+
+def inspect_context_resource(resource_id: str, workspace_path: str = ".") -> dict[str, Any]:
+    return sidecar().inspect_context_resource(resource_id, workspace_path)
+
+
+def check_context_access(resource_id: str, workspace_path: str = ".") -> dict[str, Any]:
+    return sidecar().check_context_access(resource_id, workspace_path)
 
 
 def read_context_resource(
@@ -181,10 +377,8 @@ def read_context_resource(
     line_count: int = 80,
     max_results: int = 20,
     workspace_path: str = ".",
-    ctx_home: str | None = None,
-    team_home: str | None = None,
 ) -> dict[str, Any]:
-    return sidecar(ctx_home, team_home).read_context_resource(
+    return sidecar().read_context_resource(
         resource_id=resource_id,
         operation=operation,
         query=query,
@@ -203,14 +397,12 @@ def get_context_pack(
     workspace_path: str = ".",
     activation: PackActivation = "confirmed_by_user",
     max_tokens: int = 6000,
-    ctx_home: str | None = None,
-    team_home: str | None = None,
 ) -> dict[str, Any]:
-    return sidecar(ctx_home, team_home).get_context_pack(resource_ids, task, load_mode, scope, workspace_path, activation, max_tokens)
+    return sidecar().get_context_pack(resource_ids, task, load_mode, scope, workspace_path, activation, max_tokens)
 
 
-def request_context_access(resource_id: str, reason: str = "", requested_by: str = "", ctx_home: str | None = None, team_home: str | None = None) -> dict[str, Any]:
-    return sidecar(ctx_home, team_home).request_context_access(resource_id, reason, requested_by)
+def request_context_access(resource_id: str, reason: str = "", requested_by: str = "") -> dict[str, Any]:
+    return sidecar().request_context_access(resource_id, reason, requested_by)
 
 
 def submit_context_resource(
@@ -218,10 +410,8 @@ def submit_context_resource(
     visibility: PublishVisibility = "team",
     read_principals: list[str] | None = None,
     confirmed_by_user: bool = False,
-    ctx_home: str | None = None,
-    team_home: str | None = None,
 ) -> dict[str, Any]:
-    return sidecar(ctx_home, team_home).submit_context_resource(resource_id, visibility, read_principals, confirmed_by_user)
+    return sidecar().submit_context_resource(resource_id, visibility, read_principals, confirmed_by_user)
 
 
 def create_public_project_view(
@@ -229,10 +419,8 @@ def create_public_project_view(
     project_id: str = "",
     display_name: str = "",
     confirmed_by_user: bool = False,
-    ctx_home: str | None = None,
-    team_home: str | None = None,
 ) -> dict[str, Any]:
-    return sidecar(ctx_home, team_home).create_public_project_view(workspace_path, project_id, display_name, confirmed_by_user)
+    return sidecar().create_public_project_view(workspace_path, project_id, display_name, confirmed_by_user)
 
 
 def set_project_maintainers(
@@ -240,31 +428,34 @@ def set_project_maintainers(
     maintainer_user_ids: list[str],
     display_name: str = "",
     create_if_missing: bool = False,
-    ctx_home: str | None = None,
-    team_home: str | None = None,
 ) -> dict[str, Any]:
-    return sidecar(ctx_home, team_home).set_project_maintainers(project_id, maintainer_user_ids, display_name, create_if_missing)
+    return sidecar().set_project_maintainers(project_id, maintainer_user_ids, display_name, create_if_missing)
 
 
-def run_central_maintenance(limit: int = 20, ctx_home: str | None = None, team_home: str | None = None) -> dict[str, Any]:
-    return sidecar(ctx_home, team_home).run_central_maintenance(limit=limit)
+def set_project_members(
+    project_id: str,
+    member_user_ids: list[str],
+) -> dict[str, Any]:
+    return sidecar().set_project_members(project_id, member_user_ids)
 
 
-def revoke_context_resource(resource_id: str, ctx_home: str | None = None, team_home: str | None = None) -> dict[str, Any]:
-    return sidecar(ctx_home, team_home).revoke_context_resource(resource_id)
+def run_central_maintenance(limit: int = 20) -> dict[str, Any]:
+    return sidecar().run_central_maintenance(limit=limit)
+
+
+def revoke_context_resource(resource_id: str) -> dict[str, Any]:
+    return sidecar().revoke_context_resource(resource_id)
 
 
 def doctor_context(
     workspace_path: str = ".",
     check_llm: bool = False,
-    ctx_home: str | None = None,
-    team_home: str | None = None,
 ) -> dict[str, Any]:
-    return sidecar(ctx_home, team_home).doctor_context(workspace_path, check_llm=check_llm)
+    return sidecar().doctor_context(workspace_path, check_llm=check_llm)
 
 
-def sidecar(ctx_home: str | None = None, team_home: str | None = None) -> LocalSidecar:
-    return LocalSidecar(Path(ctx_home) if ctx_home else None, Path(team_home) if team_home else None)
+def sidecar() -> LocalSidecar:
+    return LocalSidecar()
 
 
 def tool_registry() -> dict[str, Callable[..., dict[str, Any]]]:
@@ -275,9 +466,18 @@ def tool_registry() -> dict[str, Callable[..., dict[str, Any]]]:
         "setup_workspace_tool": setup_workspace,
         "set_personal_permissions_tool": set_personal_permissions,
         "run_context_trigger_tool": run_context_trigger,
+        "inspect_background_recovery_tool": inspect_background_recovery,
+        "confirm_background_recovery_tool": confirm_background_recovery,
+        "get_background_recovery_status_tool": get_background_recovery_status,
         "recommend_context_resources_tool": recommend_context_resources,
         "list_context_resources_tool": list_context_resources,
         "inspect_user_context_tool": inspect_user_context,
+        "search_user_handbook_tool": search_user_handbook,
+        "read_user_handbook_card_tool": read_user_handbook_card,
+        "resolve_user_handbook_step_components_tool": resolve_user_handbook_step_components,
+        "manage_user_knowledge_tool": manage_user_knowledge,
+        "retry_user_knowledge_command_tool": retry_user_knowledge_command,
+        "get_user_knowledge_command_status_tool": get_user_knowledge_command_status,
         "inspect_context_resource_tool": inspect_context_resource,
         "check_context_access_tool": check_context_access,
         "read_context_resource_tool": read_context_resource,
@@ -286,6 +486,7 @@ def tool_registry() -> dict[str, Callable[..., dict[str, Any]]]:
         "submit_context_resource_tool": submit_context_resource,
         "create_public_project_view_tool": create_public_project_view,
         "set_project_maintainers_tool": set_project_maintainers,
+        "set_project_members_tool": set_project_members,
         "run_central_maintenance_tool": run_central_maintenance,
         "revoke_context_resource_tool": revoke_context_resource,
         "doctor_context_tool": doctor_context,
@@ -296,27 +497,38 @@ def tool_descriptions() -> dict[str, str]:
     return {
         "route_shared_context_command_tool": "MANDATORY router for every user message that literally starts with @shared-context. Use this tool first for Chinese triggers such as “@shared-context 启用当前项目”“@shared-context 加载当前项目规则”“@shared-context 关闭团队分享”. Do not interpret “启用当前项目” as starting/running a server, npm script, backend service, database, or business app; in shared-context it means enabling/registering the current Agent-opened workspace through MCP setup. Pass command_text as the full user message and workspace_path as the absolute path of the current business project, not the shared-context plugin repository unless that repository is the target. If the result includes agent_setup_flow or next_mcp_call, continue with that exact MCP call after collecting any missing user_id in chat; do not tell normal users to run CLI commands.",
         "ensure_workspace_ready_tool": "Read-only readiness check for the current Agent-opened project. Use only for governance flows that explicitly enable, refresh, index, or publish the current project. Do not call this before normal central search/recommend/read usage; those only require identity. It never writes state. If status is identity_required for a usage-only flow, prefer setup_identity_tool; for an explicit project-enable flow, ask for gz#### user_id and then call setup_workspace_tool.",
-        "setup_identity_tool": "Use to register or update only the local shared-context identity for usage-side central search and reads. Call when the user wants to find or load shared resources from an unenabled/private project and no identity exists. This writes identity/device state and owner endpoint registration only; it does not enable, index, publish, or govern the current project.",
+        "setup_identity_tool": "Use to create the immutable local owner/team identity, or later update only its display name, for usage-side central search and reads. A different owner or team requires a separate local state; this endpoint is never silently rebound. This writes identity/device state and owner endpoint registration only; it does not enable, index, publish, or govern the current project.",
         "setup_workspace_tool": "Enable the current Agent-opened directory as a private local workspace after the user_id is known. This writes identity/workspace/index state and may index project context. It does not promote to a Git/SVN root and does not create a public project. workspace_path must be the business project the user has open; confirmed_by_user should be true only after the user has accepted this workspace path.",
-        "set_personal_permissions_tool": "Use to view, preview, or update the current user's local personal shared-context permissions in Agent chat. This controls only LocalPolicies on this machine, such as local routing, publishing/sharing, Team Broker participation, owner read-through, workspace indexing, personal asset discovery, artifact indexing, snapshot fallback, allowed personal roots, text extensions, and max read size. It never grants team access, never changes project maintainers, and never modifies central resource ACLs. For any real mutation, first explain changed_fields to the user and call again with confirmed_by_user=true; use dry_run=true for a preview.",
+        "set_personal_permissions_tool": "Use to view, preview, or update the current user's local personal shared-context permissions in Agent chat. This controls only LocalPolicies on this machine, such as local routing, publishing/sharing, Team Broker participation, owner read-through, workspace indexing, Artifact Registry access, snapshot fallback, authorized personal roots, text extensions, and max read size. It never grants team access, never changes project maintainers, and never modifies central resource ACLs. For any real mutation, first explain changed_fields to the user and call again with confirmed_by_user=true; use dry_run=true for a preview.",
         "run_context_trigger_tool": "Run one explicit shared-context trigger. Use explicit_refresh when the user or Agent asks to refresh project context, and service_reconcile for low-frequency Sidecar startup/recovery compensation across enabled workspaces. Observed-context events such as agent_window_long_silence_observed enter through the generic event pipeline rather than this manual trigger tool. This does not watch files, does not poll continuously, and does not enable a workspace; call setup_workspace_tool first when the workspace is not ready.",
+        "inspect_background_recovery_tool": "Use to inspect the opaque fail-closed window/guard targets that currently prevent automatic background work in one enabled workspace. It returns no native identifiers or chat text and never changes liveness. Call it before asking the user whether a crashed or stale Agent window has really ended.",
+        "confirm_background_recovery_tool": "Use to resolve exactly one opaque unknown window or permanent anonymous operation guard only after the user explicitly confirms that the old Agent operation ended. Copy the exact target fields from inspect_background_recovery_tool, provide a reason, and set confirmed_by_user=true. It rejects known-active work, is audited, and is not a TTL cleanup or Route-specific control.",
+        "get_background_recovery_status_tool": "Use to read the durable local receipt for one exact background recovery id after a lost response or retry. It is owner-local, returns no chat text, never changes window state, and cannot be used to clear another target.",
         "recommend_context_resources_tool": "Recommend visible Context Resource Manifests for a specific task/query. Use when the user asks whether there is an available workflow, skill, rule, method, teammate resource, example, demo flow, or reusable context, including Chinese requests like “有没有做 demo 的工作流”. Requires shared-context identity but does not require the current project to be enabled; workspace_path is optional relevance context only. Returns metadata, summaries, reasons, and resource_id values only; never returns raw source text. Show candidates for the user/Agent to choose, then use get_context_pack_tool or read_context_resource_tool for authorized loading.",
         "list_context_resources_tool": "List visible Context Resource Manifests with optional query/scope filters. Use for browsing or debugging available resources, not for loading content. It does not reindex and never returns raw source text or private locators. Prefer recommend_context_resources_tool when the user has a concrete task intent.",
         "inspect_user_context_tool": "Inspect one gz#### user's visible shared-context footprint: user profile, owner endpoint status, visible projects inferred from authorized resources, visible resource summaries, and capability summaries. Use when the user asks what projects/resources/capabilities a teammate has, such as “gz1188 这个用户有什么项目”. Requires identity but does not require the current project to be enabled. It returns only resources visible to the requester; permission-hidden resources are not disclosed beyond aggregate counts.",
+        "search_user_handbook_tool": "Search User Collaboration Handbooks for owner-specific work terminology, judgment criteria, reusable methods, or collaboration protocols. Set owner_user_id for questions such as “他所说的心流是什么意思” or “他怎样设计 Unity 架构来减少 Bug”; leave it empty only for a real cross-member question such as “团队里谁公开过这类方法”. This is not a general user profile or personality search. It returns only ACL-filtered exact card revisions and compact component contracts, never raw evidence. If status is unknown, report insufficient evidence and use clarification_questions rather than inventing an answer.",
+        "read_user_handbook_card_tool": "Use this to read one exact User Collaboration Handbook card revision selected by search_user_handbook_tool. Pass canonical_resource_id, resolved_revision as exact_revision, and content_hash as expected_content_hash exactly as returned by search. For a teammate card, also pass that result's scope_ref and grant_id. This reads only the canonical generated card, never the owner's raw chats or evidence; needs_refresh cards require the explicit exact scope/grant binding and return a stale warning.",
+        "resolve_user_handbook_step_components_tool": "Resolve only one step of an exact User Method Playbook revision. Use after search_user_handbook_tool selects a user_method_playbook. Pass the exact resource id, revision, content hash, step_key, and any scope/grant from the search result. Choose operation=availability to inspect independently authorized component operations without loading content, or request exactly one of summary/search/line_range/full_text. The result never upgrades a component grant. Do not treat missing, permission_required, owner_offline, or stale components as read.",
+        "manage_user_knowledge_tool": "Explicit owner control for User Collaboration Handbook knowledge. Use only when the current user asks to teach, correct, review, confirm, share, unshare, revoke, delete a card, or delete its evidence. Identity always comes from the authenticated local endpoint; this tool accepts no owner, endpoint, team, actor, or requester identity fields. For every mutation of an existing card, copy the exact revision, content hash, head generation, lifecycle epoch, scope ACL version, scope lifecycle epoch, grant id, and evidence ledger controls from the latest owner review/status result as applicable. distill_enabled=false disables automatic conversation distillation but does not disable an explicit owner command. Owner-authored text is not written to the shared-context audit log.",
+        "retry_user_knowledge_command_tool": "Retry one previously submitted non-terminal Owner Knowledge command by its exact command_id. The stored immutable command payload is reused; do not submit replacement text or changed CAS values under the same id. Use after a retryable central/network result or an interrupted deletion/purge flow.",
+        "get_user_knowledge_command_status_tool": "Read the owner-visible phase and terminal receipt for one exact Owner Knowledge command_id. This never returns the stored command payload, so owner-authored teach/correction text is not exposed through status. Use the returned exact receipt/control values before a follow-up confirm, share, correction, evidence deletion, or delete command.",
         "inspect_context_resource_tool": "Inspect one visible resource by resource_id before loading it. Returns sanitized manifest metadata, applicability, limitations, usage_guidance, and next actions. It never returns raw source text or an internal owner locator. Use this when you need to decide whether to use local file tools, read_context_resource_tool, get_context_pack_tool, or request access.",
         "check_context_access_tool": "Check policy and content-strategy access for one visible resource_id. Returns statuses such as readable_now, summary_only, needs_permission, or not_found plus allowed operations and risk policy. Call before loading if the resource looks sensitive or if the user asks why something cannot be read.",
         "read_context_resource_tool": "Progressively read exactly one visible resource_id. operation must be summary, search, line_range, or full_text. Requires identity but not an enabled current project for team/teammate resources. For current-workspace local files this returns guidance to use native Agent file tools instead of duplicating file reads; for teammate/team resources it reads only through shared-context authorization. Never treat path_display as a local path for remote resources.",
         "get_context_pack_tool": "Build a Context Pack from selected resource_ids for the current task. Use after recommendations or user confirmation when multiple resources should be loaded together. Requires identity but not an enabled current project for team/teammate resources. Current-workspace local files appear in local_file_references for native Agent file tools; teammate/snapshot resources may appear in loaded_resources; skipped_resources must not be claimed as read. Respect max_tokens and usage_instructions.",
         "request_context_access_tool": "Create a local access request for a resource_id that is not readable now. Use only after inspect/check/read/pack indicates needs_permission, owner_offline, summary_only when full text is needed, or another access blocker. Include a human-readable reason tied to the current task and requested_by if known.",
-        "submit_context_resource_tool": "Publish an already indexed local resource manifest to the Team Broker. Use when the owner/user explicitly confirms sharing a resource. This publishes manifest/summary/tags/permissions for central discovery; it does not upload raw source text by default. Central Steward will classify and route it after publication. Do not use this to create a public project.",
+        "submit_context_resource_tool": "Publish an eligible generic local resource manifest to the Team Broker after explicit owner/user confirmation. This entry never accepts external Artifacts or Route-generated assets: external files must use Artifact Registry Commands, and Design/User generated assets must use Generated Proposals plus owner control. For eligible generic resources it publishes manifest/summary/tags/permissions without raw source text. Do not use this to create a public project.",
         "create_public_project_view_tool": "Create or update the current Agent-opened workspace as a public project view after maintainer/user confirmation. workspace_path must be the absolute path of the business project the user is talking about, such as weiguang, not the shared-context plugin repository unless explicitly requested. This creates project identity, route preset, and official resource view metadata; it does not upload project source files. If unsure, call route_shared_context_command_tool first with the user's @shared-context request.",
         "set_project_maintainers_tool": "Administrative tool to replace or initialize project maintainer user ids in gz#### format. Use only when the user is acting as a team admin or existing project maintainer and explicitly asks to manage maintainers. Maintainers can confirm public project creation and manage official resources. Do not infer maintainers from chat participants without confirmation.",
+        "set_project_members_tool": "Replace the explicit member list of an existing project. Use only when a team admin or project maintainer explicitly grants or removes project membership. Public visibility does not imply whole-team membership, and members do not become maintainers.",
         "run_central_maintenance_tool": "Ask the central broker to process queued Central Steward maintenance jobs, such as pending LLM retries, non-destructive merge proposals, and official-resource candidates. Use for admin/diagnostic maintenance, not for normal user recommendation or loading. It returns processed job summaries and should not be treated as user-facing content.",
-        "revoke_context_resource_tool": "Revoke an owner-published resource by resource_id so it disappears from normal recommendation and read paths. Use only when the owner/user explicitly asks to unpublish or revoke that resource. This affects central visibility; it does not delete the original local file.",
+        "revoke_context_resource_tool": "Revoke an eligible generic owner-published resource by resource_id. Artifact identities require Artifact Registry owner commands; Route-generated assets require their generated-asset owner control and are rejected here. Use only when the owner/user explicitly asks to revoke the generic resource.",
         "doctor_context_tool": "Run local diagnostics for Sidecar, MCP registration health, Team Broker connectivity, identity/workspace state, registry, policy, queue, audit, caches, and optionally Central Steward LLM connectivity. Use when setup/install/status seems broken. check_llm may make a live LLM connectivity probe; keep it false unless the user asks to verify LLM configuration.",
     }
 
 
+@lru_cache(maxsize=1)
 def tool_schemas() -> dict[str, dict[str, Any]]:
     def text(description: str, default: str | None = None, enum: list[str] | None = None, pattern: str | None = None) -> dict[str, Any]:
         value: dict[str, Any] = {"type": "string", "description": description}
@@ -344,8 +556,25 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
             value["maximum"] = maximum
         return value
 
-    def string_array(description: str, default: list[str] | None = None) -> dict[str, Any]:
-        value: dict[str, Any] = {"type": "array", "items": {"type": "string"}, "description": description}
+    def string_array(
+        description: str,
+        default: list[str] | None = None,
+        enum: list[str] | None = None,
+    ) -> dict[str, Any]:
+        items: dict[str, Any] = {"type": "string"}
+        if enum:
+            items["enum"] = enum
+        value: dict[str, Any] = {"type": "array", "items": items, "description": description}
+        if default is not None:
+            value["default"] = default
+        return value
+
+    def integer_array(description: str, default: list[int] | None = None) -> dict[str, Any]:
+        value: dict[str, Any] = {
+            "type": "array",
+            "items": {"type": "integer", "minimum": 1},
+            "description": description,
+        }
         if default is not None:
             value["default"] = default
         return value
@@ -370,16 +599,406 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
     scope = text("Resource scope filter.", default="all", enum=["all", "workspace", "team", "project", "personal", "private"])
     pack_scope = text("Scope label to render into the Context Pack.", default="workspace", enum=["all", "workspace", "team", "project", "personal", "private"])
     limit = integer_prop("Maximum number of resources/results to return.", default=10, minimum=1, maximum=50)
-    ctx_home = text("Advanced test override for SHARED_CONTEXT_HOME. Usually omit.", default="")
-    team_home = text("Advanced test override for SHARED_CONTEXT_TEAM_HOME. Usually omit.", default="")
     user_id = text("shared-context user id in gz#### format, collected from the user in chat.", default="", pattern=r"^gz\d{4}$")
-    team_id = text("Team id for the identity. Usually keep default-team unless the user/team config says otherwise.", default="default-team")
+    handbook_owner_user_id = text("Optional gz#### member whose owner-specific work knowledge should be queried. Leave empty only to search authorized shared cards across members.", default="", pattern=r"^(gz\d{4})?$")
+    handbook_resource_id = text("Exact canonical User Knowledge card id returned by search_user_handbook_tool. Do not substitute a local resource id.")
+    handbook_content_hash = text("Exact sha256 content hash returned with the selected Handbook card revision.", pattern=r"^sha256:[0-9a-f]{64}$")
+    governed_scope_ref = text("Opaque governed scope ref returned by Handbook search. Required with grant_id for teammate exact reads; leave empty for owner-private reads.", default="")
+    handbook_grant_id = text("Exact publication grant id returned by Handbook search. Required with scope_ref for teammate exact reads.", default="")
+    owner_command_id = text(
+        "Client-generated immutable Owner Knowledge command id. Reuse it only to retry the exact same intent.",
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,191}$",
+    )
+    owner_relation_ref = {
+        "type": "object",
+        "description": "One typed relation to an exact card candidate supplied by the current owner-control input.",
+        "properties": {
+            "relation_type": text(
+                "Typed User Knowledge relation.",
+                enum=[
+                    "lexicon_explains_lens",
+                    "lens_guides_method",
+                    "method_uses_term",
+                    "method_uses_component",
+                    "method_variant_of",
+                    "protocol_clarifies_term",
+                    "card_supported_by_artifact",
+                    "card_supersedes_card",
+                ],
+            ),
+            "target_ref": text(
+                "Exact card_ref_id supplied by the current owner-control input."
+            ),
+        },
+        "required": ["relation_type", "target_ref"],
+        "additionalProperties": False,
+    }
+    owner_method_component = {
+        "type": "object",
+        "description": "One closed Method Component contract; Artifact access is controlled separately.",
+        "properties": {
+            "component_ref_id": text(
+                "Stable component slot id; omit only when creating a new slot."
+            ),
+            "step_key": text("Stable Method Playbook step key."),
+            "component_slot_key": text("Stable component slot key within the step."),
+            "component_role": text(
+                "Semantic component role, such as learning_plan_template or execution_workflow."
+            ),
+            "component_kind": text(
+                "Component kind.",
+                enum=[
+                    "markdown",
+                    "agent",
+                    "workflow",
+                    "skill",
+                    "template",
+                    "checklist",
+                    "tool",
+                    "external_service",
+                    "other",
+                ],
+            ),
+            "requiredness": text(
+                "Whether this step must stop, substitute, or may skip when unavailable.",
+                enum=["required", "replaceable", "optional"],
+            ),
+            "purpose": text("Why the method step needs this component."),
+            "input_contract": text("Inputs required by this component."),
+            "output_contract": text("Outputs produced by this component."),
+            "quality_contract": text("Quality checks for the component output."),
+            "substitution_contract": text(
+                "How to replace, request access to, or stop without this component."
+            ),
+            "artifact_candidate_ref": text(
+                "Exact Artifact candidate ref supplied by the current input; leave empty when unresolved.",
+                default="",
+            ),
+            "content_strategy": text(
+                "Explicit component content strategy.",
+                enum=["owner_read_through", "local_only"],
+            ),
+        },
+        "required": [
+            "step_key",
+            "component_slot_key",
+            "component_role",
+            "component_kind",
+            "requiredness",
+            "purpose",
+            "input_contract",
+            "output_contract",
+            "quality_contract",
+            "substitution_contract",
+            "content_strategy",
+        ],
+        "additionalProperties": False,
+    }
+    owner_card_draft = {
+        "type": "object",
+        "description": "Structured owner-authored card draft for teach/correct. Supply only professional knowledge intended for the owner's Handbook.",
+        "properties": {
+            "title": text("Owner-facing card title."),
+            "summary": text("Compact professional summary."),
+            "work_domain": text("Professional work domain.", enum=["product", "technology", "art", "production_collaboration"]),
+            "candidate_anchor": text("Stable term, judgment, method, or collaboration anchor."),
+            "candidate_identity": text("Exact immutable candidate identity when correcting an existing card.", default=""),
+            "normalized_candidate": text("Normalized candidate label when already known.", default=""),
+            "content_body": text("Full owner-authored Markdown card body."),
+            "structured_content": {"type": "object", "description": "Card-type-specific structured sections.", "additionalProperties": True},
+            "scope_applications": {
+                "type": "array",
+                "description": "Governed professional scope applications with exact ACL/lifecycle versions.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "scope_ref": text("Exact governed scope reference."),
+                        "scope_role": text("How this scope applies.", enum=["primary", "applicable"]),
+                        "transfer_basis": text("Evidence basis for transfer.", enum=["current_work_application", "repeated_cross_task", "explicit_owner_transfer"]),
+                        "expected_acl_version": integer_prop("Exact scope ACL version.", minimum=1),
+                        "observed_scope_lifecycle_epoch": integer_prop("Exact scope lifecycle epoch.", minimum=1),
+                        "safety_generalization_hash": text("Optional safety-generalization digest.", default=""),
+                        "basis_evidence_refs": string_array("Evidence claim refs supporting this scope.", default=[]),
+                    },
+                    "required": ["scope_ref", "scope_role", "transfer_basis", "expected_acl_version", "observed_scope_lifecycle_epoch"],
+                    "additionalProperties": False,
+                },
+            },
+            "source_workspace_ids": string_array("Workspace ids where the method applies.", default=[]),
+            "domain_tags": string_array("Professional domain tags.", default=[]),
+            "problem_types": string_array("Reusable problem types addressed by the card.", default=[]),
+            "question_types": string_array("Future question types this card answers.", default=[]),
+            "future_use_questions": string_array("Concrete future questions this card should answer.", default=[]),
+            "relation_refs": {
+                "type": "array",
+                "items": owner_relation_ref,
+                "maxItems": 20,
+                "description": "Typed relations to other exact card refs.",
+            },
+            "method_components": {
+                "type": "array",
+                "items": owner_method_component,
+                "maxItems": 20,
+                "description": "Closed Method Component contracts and exact Artifact candidate refs.",
+            },
+            "extraction_confidence": {"type": "number", "minimum": 0, "maximum": 1, "description": "Owner-supplied confidence when applicable."},
+            "change_kind": text("Correction/change classification.", default=""),
+        },
+        "additionalProperties": False,
+    }
+    affected_card_controls = {
+        "type": "array",
+        "description": "Complete affected-card CAS set returned by owner review for delete_evidence.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "local_resource_id": text("Exact affected local card id."),
+                "exact_local_revision": integer_prop("Exact local card revision.", minimum=1),
+                "exact_local_content_hash": text("Exact local card content hash.", pattern=r"^sha256:[0-9a-f]{64}$"),
+                "expected_local_control_revision": integer_prop("Exact local card-control revision.", minimum=1),
+                "expected_local_head_generation": integer_prop("Exact local generated head generation.", minimum=1),
+                "expected_local_lifecycle_epoch": integer_prop("Exact local card lifecycle epoch.", minimum=1),
+                "canonical_control": {
+                    "type": "object",
+                    "properties": {
+                        "canonical_resource_id": text("Exact affected canonical card id."),
+                        "exact_canonical_revision": integer_prop("Exact canonical owner revision.", minimum=1),
+                        "exact_canonical_content_hash": text("Exact canonical content hash.", pattern=r"^sha256:[0-9a-f]{64}$"),
+                        "expected_canonical_head_generation": integer_prop("Exact canonical head generation.", minimum=1),
+                        "expected_canonical_lifecycle_epoch": integer_prop("Exact canonical lifecycle epoch.", minimum=1),
+                        "revoked_attestation_refs": {
+                            **string_array("Complete non-empty set of exact central evidence attestation refs to revoke."),
+                            "minItems": 1,
+                            "uniqueItems": True,
+                        },
+                    },
+                    "required": [
+                        "canonical_resource_id",
+                        "exact_canonical_revision",
+                        "exact_canonical_content_hash",
+                        "expected_canonical_head_generation",
+                        "expected_canonical_lifecycle_epoch",
+                        "revoked_attestation_refs",
+                    ],
+                    "additionalProperties": False,
+                },
+            },
+            "required": [
+                "local_resource_id",
+                "exact_local_revision",
+                "exact_local_content_hash",
+                "expected_local_control_revision",
+                "expected_local_head_generation",
+                "expected_local_lifecycle_epoch",
+            ],
+            "additionalProperties": False,
+        },
+    }
+    component_exact_properties = {
+        "component_ref_id": text("Exact stable component slot id."),
+        "canonical_artifact_resource_id": text("Exact canonical Artifact id."),
+        "canonical_artifact_view_id": text("Exact owner-private user_distillation canonical Artifact view id."),
+        "canonical_artifact_view_revision": integer_prop("Exact canonical Artifact view revision.", minimum=1),
+        "route_scope": text("Exact Artifact view Route scope.", enum=["user_distillation"]),
+        "governed_scope_ref": text("Exact governed scope bound to the canonical Artifact view."),
+        "expected_canonical_artifact_record_revision": integer_prop("Exact canonical Artifact record revision.", minimum=1),
+        "expected_full_content_digest": text("Exact full Artifact digest.", pattern=r"^sha256:[0-9a-f]{64}$"),
+    }
+    component_local_properties = {
+        "local_artifact_id": text("Exact local Artifact id on this endpoint."),
+        "local_binding_id": text("Exact active local binding id."),
+        "expected_local_artifact_record_revision": integer_prop("Exact local Artifact record revision.", minimum=1),
+    }
+    component_exact_required = list(component_exact_properties)
+    component_local_required = list(component_local_properties)
+    component_control = {
+        "description": "One explicit, operation-specific Method Component control. Bind, grant and withdraw fields cannot be mixed; no permission defaults are inferred.",
+        "oneOf": [
+            {
+                "type": "object",
+                "description": "bind_component: bind an exact local or canonical Artifact using owner_read_through.",
+                "properties": {
+                    **component_exact_properties,
+                    **component_local_properties,
+                    "expected_component_contract_hash": text("Exact current component contract hash.", pattern=r"^sha256:[0-9a-f]{64}$"),
+                    "content_strategy": {"type": "string", "const": "owner_read_through"},
+                },
+                "required": [
+                    "component_ref_id",
+                    "expected_component_contract_hash",
+                    "expected_full_content_digest",
+                    "content_strategy",
+                ],
+                "anyOf": [
+                    {"required": component_local_required},
+                    {"required": component_exact_required},
+                ],
+                "additionalProperties": False,
+            },
+            {
+                "type": "object",
+                "description": "grant_component_access: explicitly grant only the listed progressive read operations.",
+                "properties": {
+                    **component_exact_properties,
+                    **component_local_properties,
+                    "access_action": {"type": "string", "const": "grant"},
+                    "read_operations": string_array("Explicit allowed progressive read operations.", enum=["summary", "search", "line_range", "full_text"]),
+                    "expected_grant_id": text("Empty only for the first grant; otherwise the exact current grant id."),
+                    "expected_grant_revision": integer_prop("Zero only for the first grant; otherwise the exact current revision.", minimum=0),
+                    "basis_playbook_grant_id": text("Optional exact Playbook publication grant for this scope."),
+                },
+                "required": [
+                    *component_exact_required,
+                    *component_local_required,
+                    "access_action",
+                    "read_operations",
+                    "expected_grant_id",
+                    "expected_grant_revision",
+                ],
+                "additionalProperties": False,
+            },
+            {
+                "type": "object",
+                "description": "grant_component_access with access_action=withdraw: contract an exact existing grant; grant-only fields are forbidden.",
+                "properties": {
+                    **component_exact_properties,
+                    **component_local_properties,
+                    "access_action": {"type": "string", "const": "withdraw"},
+                    "expected_grant_id": text("Exact current component Artifact grant id."),
+                    "expected_grant_revision": integer_prop("Exact current grant revision.", minimum=1),
+                },
+                "required": [
+                    *component_exact_required,
+                    "access_action",
+                    "expected_grant_id",
+                    "expected_grant_revision",
+                ],
+                "additionalProperties": False,
+            },
+        ],
+    }
+    component_resolution_common = {
+        "canonical_resource_id": handbook_resource_id,
+        "exact_revision": integer_prop(
+            "Exact Method Playbook canonical revision returned by Handbook search.",
+            minimum=1,
+        ),
+        "expected_content_hash": handbook_content_hash,
+        "step_key": text(
+            "Exact step_key from the selected Method Playbook's component contract."
+        ),
+        "scope_ref": governed_scope_ref,
+        "grant_id": handbook_grant_id,
+    }
+    component_resolution_required = [
+        "canonical_resource_id",
+        "exact_revision",
+        "expected_content_hash",
+        "step_key",
+        "operation",
+    ]
+    component_resolution_schema = {
+        "type": "object",
+        "description": "Resolve one exact Playbook step using one explicit component operation; fields from different operations cannot be mixed.",
+        "properties": {
+            **component_resolution_common,
+            "operation": text(
+                "Explicit availability probe or exact progressive component read.",
+                enum=[
+                    "availability",
+                    "summary",
+                    "search",
+                    "line_range",
+                    "full_text",
+                ],
+            ),
+            "query": text("Required search term for a search component read."),
+            "max_results": integer_prop(
+                "Maximum matching component lines for search.",
+                minimum=1,
+                maximum=50,
+            ),
+            "start_line": integer_prop(
+                "1-based first component line for line_range.", minimum=1
+            ),
+            "line_count": integer_prop(
+                "Exact requested component line count for line_range.",
+                minimum=1,
+                maximum=500,
+            ),
+        },
+        "required": component_resolution_required,
+        "additionalProperties": False,
+        "oneOf": [
+            {
+                "type": "object",
+                "properties": {
+                    **component_resolution_common,
+                    "operation": {"type": "string", "const": "availability"},
+                },
+                "required": component_resolution_required,
+                "additionalProperties": False,
+            },
+            *[
+                {
+                    "type": "object",
+                    "properties": {
+                        **component_resolution_common,
+                        "operation": {"type": "string", "const": read_operation},
+                    },
+                    "required": component_resolution_required,
+                    "additionalProperties": False,
+                }
+                for read_operation in ("summary", "full_text")
+            ],
+            {
+                "type": "object",
+                "properties": {
+                    **component_resolution_common,
+                    "operation": {"type": "string", "const": "search"},
+                    "query": text("Required search term for this component read."),
+                    "max_results": integer_prop(
+                        "Maximum matching component lines.", minimum=1, maximum=50
+                    ),
+                },
+                "required": [
+                    *component_resolution_required,
+                    "query",
+                    "max_results",
+                ],
+                "additionalProperties": False,
+            },
+            {
+                "type": "object",
+                "properties": {
+                    **component_resolution_common,
+                    "operation": {"type": "string", "const": "line_range"},
+                    "start_line": integer_prop(
+                        "1-based first component line.", minimum=1
+                    ),
+                    "line_count": integer_prop(
+                        "Exact requested component line count.",
+                        minimum=1,
+                        maximum=500,
+                    ),
+                },
+                "required": [
+                    *component_resolution_required,
+                    "start_line",
+                    "line_count",
+                ],
+                "additionalProperties": False,
+            },
+        ],
+    }
+    identity_team_id = text("Team id for a new identity. Leave empty for default-team or to inherit an existing immutable binding.", default="")
+    workspace_team_id = text("Team id only when creating the local identity during workspace setup. Leave empty to inherit an existing identity; the owner/team binding is immutable after creation.", default="")
     workspace_id = text("Optional stable workspace id. Leave empty to derive from the workspace path.", default="")
     opened_by_agent = text("Agent/client identifier writing this setup state.", default="mcp")
     confirmed_by_user = boolean_prop("True only after the user has confirmed the action/path in chat.", default=False)
     check_llm = boolean_prop("When true, also probe Central Steward LLM connectivity. This may call the configured LLM endpoint.", default=False)
     personal_permission_preset = text(
-        "Quick local personal permission preset. unchanged only reads or applies explicit fields; default resets LocalPolicies defaults; local_only keeps local route/indexing but disables team broker/sharing/read-through; strict_private also disables personal asset discovery; team_sharing_off allows consuming Team Broker but disables publishing and owner read-through; team_sharing_on restores team sharing participation.",
+        "Quick local personal permission preset. unchanged only reads or applies explicit fields; default resets LocalPolicies defaults; local_only keeps local route/indexing but disables team broker/sharing/read-through; strict_private also disables distillation; team_sharing_off allows consuming Team Broker but disables publishing and owner read-through; team_sharing_on restores team sharing participation.",
         default="unchanged",
         enum=["unchanged", "default", "local_only", "strict_private", "team_sharing_off", "team_sharing_on"],
     )
@@ -390,13 +1009,9 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
     )
 
     def schema(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
-        home = {
-            "ctx_home": ctx_home,
-            "team_home": team_home,
-        }
         return {
             "type": "object",
-            "properties": {**properties, **home},
+            "properties": properties,
             "required": required or [],
             "additionalProperties": False,
         }
@@ -421,7 +1036,7 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
             {
                 "user_id": user_id,
                 "display_name": text("Optional human-readable user display name. Leave empty unless the user provided one.", default=""),
-                "team_id": team_id,
+                "team_id": identity_team_id,
             },
             ["user_id"],
         ),
@@ -430,11 +1045,10 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 "workspace_path": workspace_path,
                 "user_id": user_id,
                 "display_name": display_name,
-                "team_id": team_id,
+                "team_id": workspace_team_id,
                 "workspace_id": workspace_id,
                 "opened_by_agent": opened_by_agent,
                 "confirmed_by_user": confirmed_by_user,
-                "index_project_context": boolean_prop("Backward-compatible setup option: whether subscribed routes should perform initial processing after workspace_enabled. The workspace_enabled fact is always emitted after a real enable; false makes Route 1 skip its initial indexing without suppressing the event.", default=True),
                 "force": boolean_prop("Force re-enable/re-index when state already exists. Use only when user asks to refresh.", default=False),
             },
             ["workspace_path", "user_id"],
@@ -447,13 +1061,12 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 "upload_enabled": boolean_prop("Local personal switch: allow publishing local manifests to Team Broker. Omit to leave unchanged."),
                 "share_enabled": boolean_prop("Local personal switch: allow this machine to participate in team sharing. Omit to leave unchanged."),
                 "workspace_index_enabled": boolean_prop("Local personal switch: allow enabled workspaces to be indexed locally. Omit to leave unchanged."),
-                "personal_asset_discovery_enabled": boolean_prop("Local personal switch: allow discovery under explicitly authorized personal roots. Omit to leave unchanged."),
-                "artifact_index_enabled": boolean_prop("Local personal switch: allow indexing a selected artifact file. Omit to leave unchanged."),
+                "artifact_index_enabled": boolean_prop("Local switch for dedicated Artifact Registry discovery, registration, and exact-view reads. Omit to leave unchanged."),
                 "owner_read_through_enabled": boolean_prop("Local personal switch: allow other authorized users to read owner-side resources through this machine by resource_id. Omit to leave unchanged."),
                 "team_broker_enabled": boolean_prop("Local personal switch: allow Team Broker connectivity for team catalog, publish, read-through, and access requests. Omit to leave unchanged."),
                 "snapshot_fallback_enabled": boolean_prop("Local personal switch: allow authorized summary snapshot fallback when an owner is offline. Omit to leave unchanged."),
-                "distill_enabled": boolean_prop("Reserved local personal switch for future local distillation. Omit to leave unchanged."),
-                "allowed_personal_asset_roots": string_array("Replace the complete list of local directories that personal asset discovery may scan. Use absolute paths; empty list clears the authorization. Omit to leave unchanged."),
+                "distill_enabled": boolean_prop("Local privacy switch for the User Distillation route. When true, authorized work conversations may be distilled into owner-specific work-knowledge cards; raw chats remain local. Omit to leave unchanged."),
+                "allowed_personal_asset_roots": string_array("Replace the complete list of local directories that Artifact Registry resolvers may access when an authorized Route or owner action references an external file. This does not start a directory scan. Use absolute paths; empty list clears the authorization. Omit to leave unchanged."),
                 "append_personal_asset_roots": string_array("Append local directories to allowed_personal_asset_roots without replacing the existing list. Omit to leave unchanged."),
                 "remove_personal_asset_roots": string_array("Remove local directories from allowed_personal_asset_roots. Omit to leave unchanged."),
                 "blocked_patterns": string_array("Advanced: replace local blocked path patterns. Required safety patterns such as .env, .git/**, and .shared-context/** are always kept."),
@@ -472,6 +1085,27 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 "force": boolean_prop("Bypass trigger throttling. Use for explicit user refreshes or diagnostics, not for normal service reconciliation.", default=False),
             }
         ),
+        "inspect_background_recovery_tool": schema(
+            {"workspace_path": workspace_path}
+        ),
+        "confirm_background_recovery_tool": schema(
+            {
+                "workspace_path": workspace_path,
+                "reason": text("Why the user knows this exact stale operation has ended."),
+                "window_id_hash": text("Exact opaque reliable unknown window id returned by inspect; leave empty when resolving an anonymous guard.", default=""),
+                "agent_name": text("Exact agent name returned for an anonymous permanent guard; leave empty when resolving a reliable window.", default=""),
+                "guard_kind": text("Exact anonymous guard kind. Only operation_liveness_unknown is recoverable.", default="", enum=["", "operation_liveness_unknown"]),
+                "expected_generation": integer_prop("Exact generation returned by inspect for this target. A stale generation is rejected.", minimum=1),
+                "confirmed_by_user": boolean_prop("Must be true only after the user explicitly confirms this exact old operation ended.", default=False),
+            },
+            ["workspace_path", "reason", "expected_generation"],
+        ),
+        "get_background_recovery_status_tool": schema(
+            {
+                "recovery_id": text("Exact recovery_id returned by a completed confirmation."),
+            },
+            ["recovery_id"],
+        ),
         "recommend_context_resources_tool": schema({"query": query, "scope": scope, "workspace_path": workspace_path, "limit": limit}),
         "list_context_resources_tool": schema({"query": query, "scope": scope, "workspace_path": workspace_path, "limit": limit}),
         "inspect_user_context_tool": schema(
@@ -481,6 +1115,100 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 "limit": integer_prop("Maximum projects/resources/capabilities to return.", default=20, minimum=1, maximum=50),
             },
             ["target_user_id"],
+        ),
+        "search_user_handbook_tool": schema(
+            {
+                "owner_user_id": handbook_owner_user_id,
+                "question_type": text(
+                    "The user's question intent; leave empty when the structured filters already express it.",
+                    default="",
+                    enum=["", "explain_term", "compare_term_senses", "understand_judgment", "apply_method", "collaborate_with", "compare_methods"],
+                ),
+                "text": text("Natural-language question about this member's work terminology, judgment, method, or collaboration protocol.", default=""),
+                "resource_types": string_array(
+                    "Optional card type filter.",
+                    default=[],
+                    enum=["user_lexicon_entry", "user_judgment_lens", "user_method_playbook", "user_collaboration_protocol"],
+                ),
+                "work_domains": string_array(
+                    "Optional professional work-domain filter.",
+                    default=[],
+                    enum=["product", "technology", "art", "production_collaboration"],
+                ),
+                "terms": string_array("Owner-specific terms or lexical anchors to match, such as 心流 or 舒适的美术调性.", default=[]),
+                "problem_types": string_array("Reusable work problem types to match, such as learn_new_framework.", default=[]),
+                "question_types": string_array("Question-type tags stored on the card, such as apply_method.", default=[]),
+                "component_roles": string_array("Method component roles required by the current task, such as learning_plan_template.", default=[]),
+                "governed_scope_ref": governed_scope_ref,
+                "include_inferred": boolean_prop("For the owner only, include owner-private inferred cards. Non-owners still see only owner-confirmed active grants.", default=True),
+                "maintenance_states": string_array(
+                    "Maintenance states to include. Normal discovery should keep only clean; owner diagnostics may explicitly request needs_refresh or conflict.",
+                    default=["clean"],
+                    enum=["clean", "needs_refresh", "conflict"],
+                ),
+                "limit": integer_prop("Maximum ACL-filtered exact card revisions to return.", default=8, minimum=1, maximum=20),
+            },
+            [],
+        ),
+        "read_user_handbook_card_tool": schema(
+            {
+                "canonical_resource_id": handbook_resource_id,
+                "exact_revision": integer_prop("Exact canonical revision returned by Handbook search.", minimum=1),
+                "expected_content_hash": handbook_content_hash,
+                "operation": text("Progressive canonical-card read operation.", default="full_text", enum=["summary", "search", "line_range", "full_text"]),
+                "scope_ref": governed_scope_ref,
+                "grant_id": handbook_grant_id,
+                "query": text("Search term when operation is search.", default=""),
+                "start_line": integer_prop("1-based starting line when operation is line_range.", default=1, minimum=1),
+                "line_count": integer_prop("Number of lines when operation is line_range.", default=80, minimum=1, maximum=500),
+            },
+            ["canonical_resource_id", "exact_revision", "expected_content_hash"],
+        ),
+        "resolve_user_handbook_step_components_tool": component_resolution_schema,
+        "manage_user_knowledge_tool": schema(
+            {
+                "command_id": owner_command_id,
+                "operation": text(
+                    "Explicit owner operation. Automatic distillation never calls this tool.",
+                    enum=["teach", "correct", "review", "confirm", "share", "unshare", "revoke", "delete", "delete_evidence", "bind_component", "grant_component_access"],
+                ),
+                "target_identity_kind": text(
+                    "Target namespace. Leave empty only for teach or delete_evidence; otherwise select the exact namespace returned by owner review/search.",
+                    default="",
+                    enum=["", "local_generated_asset", "canonical_generated_asset"],
+                ),
+                "local_resource_id": text("Exact local generated card id; valid only with local_generated_asset.", default=""),
+                "canonical_resource_id": text("Exact central canonical card id; valid only with canonical_generated_asset.", default=""),
+                "requested_resource_type": text(
+                    "Required only for teach.",
+                    default="",
+                    enum=["", "user_lexicon_entry", "user_judgment_lens", "user_method_playbook", "user_collaboration_protocol"],
+                ),
+                "expected_revision": integer_prop("Exact revision from the latest owner review/status. Required for correct, confirm, share, and delete.", default=0, minimum=0),
+                "expected_content_hash": text("Exact sha256 content hash paired with expected_revision.", default=""),
+                "expected_head_generation": integer_prop("Exact generated head generation from the latest owner review/status.", default=0, minimum=0),
+                "expected_lifecycle_epoch": integer_prop("Exact card lifecycle epoch from the latest owner review/status.", default=0, minimum=0),
+                "scope_ref": text("Exact governed scope to share into.", default=""),
+                "expected_acl_version": integer_prop("Exact governed-scope ACL version for share.", default=0, minimum=0),
+                "expected_scope_lifecycle_epoch": integer_prop("Exact governed-scope lifecycle epoch for share.", default=0, minimum=0),
+                "expected_grant_id": text("Exact active publication grant id for unshare.", default=""),
+                "structured_patch_or_owner_text": text("Owner-authored teaching/correction text or a JSON object string. It is stored only in the command/evidence repositories and is never written to AuditLog.", default=""),
+                "draft_card": owner_card_draft,
+                "evidence_claim_ids": string_array("Exact evidence claim ids to delete.", default=[]),
+                "expected_ledger_revisions": integer_array("One exact ledger revision per evidence_claim_id, in the same order.", default=[]),
+                "affected_card_controls": affected_card_controls,
+                "component_control": component_control,
+                "card_evidence_mode": text("When deleting a card, detach its evidence or also delete evidence no longer referenced by another live card.", default="detach_only", enum=["detach_only", "delete_unreferenced"]),
+            },
+            ["command_id", "operation"],
+        ),
+        "retry_user_knowledge_command_tool": schema(
+            {"command_id": owner_command_id},
+            ["command_id"],
+        ),
+        "get_user_knowledge_command_status_tool": schema(
+            {"command_id": owner_command_id},
+            ["command_id"],
         ),
         "inspect_context_resource_tool": schema({"resource_id": resource_id, "workspace_path": workspace_path}, ["resource_id"]),
         "check_context_access_tool": schema({"resource_id": resource_id, "workspace_path": workspace_path}, ["resource_id"]),
@@ -538,10 +1266,58 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
             },
             ["project_id", "maintainer_user_ids"],
         ),
+        "set_project_members_tool": schema(
+            {
+                "project_id": text("Existing project id whose explicit member list should be replaced."),
+                "member_user_ids": string_array("Complete project member user id list in gz#### format. Maintainers are retained automatically."),
+            },
+            ["project_id", "member_user_ids"],
+        ),
         "run_central_maintenance_tool": schema({"limit": integer_prop("Maximum queued maintenance jobs to process.", default=20, minimum=1, maximum=100)}),
         "revoke_context_resource_tool": schema({"resource_id": resource_id}, ["resource_id"]),
         "doctor_context_tool": schema({"workspace_path": workspace_path, "check_llm": check_llm}),
     }
+
+
+@lru_cache(maxsize=None)
+def _tool_argument_validator(tool_name: str) -> Any:
+    """Compile the one authoritative MCP input schema for runtime use."""
+
+    from jsonschema.validators import validator_for
+
+    schema = tool_schemas().get(tool_name)
+    if schema is None:
+        raise KeyError(f"mcp_tool_schema_missing:{tool_name}")
+    validator_type = validator_for(schema)
+    validator_type.check_schema(schema)
+    return validator_type(schema)
+
+
+def validate_mcp_tool_arguments(
+    tool_name: str,
+    arguments: Any,
+) -> None:
+    """Validate raw MCP arguments without echoing owner-authored values."""
+
+    if not isinstance(arguments, dict):
+        raise ValueError(
+            f"mcp_tool_arguments_schema_invalid:{tool_name}:root:type"
+        )
+    errors = sorted(
+        _tool_argument_validator(tool_name).iter_errors(arguments),
+        key=lambda item: (
+            tuple(str(part) for part in item.absolute_path),
+            tuple(str(part) for part in item.absolute_schema_path),
+        ),
+    )
+    if not errors:
+        return
+    error = errors[0]
+    path = ".".join(str(part) for part in error.absolute_path) or "root"
+    validator = str(error.validator or "schema")
+    raise ValueError(
+        f"mcp_tool_arguments_schema_invalid:{tool_name}:{path}:{validator}"
+    )
 
 
 def make_fastmcp_tool(name: str, callback: Callable[..., dict[str, Any]], description: str) -> Callable[..., dict[str, Any]]:
@@ -572,17 +1348,57 @@ def logged_tool_call(name: str, callback: Callable[..., dict[str, Any]], kwargs:
     return result
 
 
-def serve_fastmcp() -> bool:
-    try:
-        from mcp.server.fastmcp import FastMCP
-    except Exception:
-        return False
-    mcp = FastMCP("shared-context")
+def build_fastmcp_server() -> Any:
+    """Build FastMCP with the same schemas used by fallback JSON-RPC.
+
+    FastMCP normally derives a second, weaker schema from Python annotations.
+    These Tool instances advertise and validate ``tool_schemas()`` directly so
+    oneOf branches, bounds, patterns and nested closed objects cannot drift.
+    """
+
+    from mcp.server.fastmcp import FastMCP
+    from mcp.server.fastmcp.tools import Tool
+
+    class AuthoritativeSchemaTool(Tool):
+        async def run(
+            self,
+            arguments: dict[str, Any],
+            context: Any = None,
+            convert_result: bool = False,
+        ) -> Any:
+            validate_mcp_tool_arguments(self.name, arguments)
+            return await super().run(
+                arguments,
+                context=context,
+                convert_result=convert_result,
+            )
+
     registry = tool_registry()
     descriptions = tool_descriptions()
-
+    schemas = tool_schemas()
+    if set(registry) != set(descriptions) or set(registry) != set(schemas):
+        raise ValueError("mcp_tool_catalog_authority_mismatch")
+    tools: list[Tool] = []
     for tool_name, callback in registry.items():
-        mcp.tool(name=tool_name, description=descriptions[tool_name])(make_fastmcp_tool(tool_name, callback, descriptions[tool_name]))
+        tool = AuthoritativeSchemaTool.from_function(
+            make_fastmcp_tool(
+                tool_name,
+                callback,
+                descriptions[tool_name],
+            ),
+            name=tool_name,
+            description=descriptions[tool_name],
+        )
+        tool.parameters = schemas[tool_name]
+        tools.append(tool)
+    return FastMCP("shared-context", tools=tools)
+
+
+def serve_fastmcp() -> bool:
+    try:
+        mcp = build_fastmcp_server()
+    except ImportError:
+        return False
     mcp.run()
     return True
 
@@ -638,10 +1454,27 @@ def handle_json_rpc(request: dict[str, Any], registry: dict[str, Callable[..., d
         }
     if method == "tools/call":
         params = request.get("params", {})
+        if not isinstance(params, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {
+                    "code": -32602,
+                    "message": "tool_params_object_required",
+                },
+            }
         name = params.get("name")
         arguments = params.get("arguments", {})
         if name not in registry:
             return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32602, "message": f"unknown tool: {name}"}}
+        try:
+            validate_mcp_tool_arguments(str(name), arguments)
+        except ValueError as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": -32602, "message": str(exc)},
+            }
         result = registry[name](**arguments)
         text = json.dumps(to_plain(result), ensure_ascii=False, indent=2)
         return {

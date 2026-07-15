@@ -1,13 +1,28 @@
 from __future__ import annotations
 
+import asyncio
+import inspect
 from pathlib import Path
 
 import pytest
 
 from helpers import make_project
-from shared_context.mcp.server import handle_json_rpc, make_fastmcp_tool, tool_descriptions, tool_registry
+from shared_context.mcp.server import (
+    build_fastmcp_server,
+    handle_json_rpc,
+    make_fastmcp_tool,
+    tool_descriptions,
+    tool_registry,
+    tool_schemas,
+)
 from shared_context.plugin.sidecar import LocalSidecar
 from shared_context.version import __version__
+
+
+@pytest.fixture(autouse=True)
+def install_mcp_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHARED_CONTEXT_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("SHARED_CONTEXT_TEAM_HOME", str(tmp_path / "team"))
 
 
 def test_mcp_tool_descriptions_use_single_formal_trigger() -> None:
@@ -33,7 +48,7 @@ def test_mcp_json_rpc_lists_and_calls_tools(tmp_path: Path) -> None:
             "method": "tools/call",
             "params": {
                 "name": "ensure_workspace_ready_tool",
-                "arguments": {"workspace_path": str(project), "ctx_home": str(tmp_path / "home"), "team_home": str(tmp_path / "team")},
+                "arguments": {"workspace_path": str(project)},
             },
         },
         registry,
@@ -95,6 +110,132 @@ def test_mcp_json_rpc_uses_package_version_and_explicit_tool_schemas() -> None:
     ]
     assert schemas["create_public_project_view_tool"]["properties"]["workspace_path"]["description"]
     assert "kwargs" not in schemas["create_public_project_view_tool"]["properties"]
+    for name, callback in registry.items():
+        parameters = inspect.signature(callback).parameters
+        assert "ctx_home" not in parameters, name
+        assert "team_home" not in parameters, name
+    for name, schema in schemas.items():
+        assert "ctx_home" not in schema["properties"], name
+        assert "team_home" not in schema["properties"], name
+
+
+def test_fastmcp_uses_the_authoritative_closed_input_schemas_and_validates_raw_arguments() -> None:
+    async def inspect_runtime() -> None:
+        server = build_fastmcp_server()
+        runtime_schemas = {
+            tool.name: tool.inputSchema for tool in await server.list_tools()
+        }
+        assert runtime_schemas == tool_schemas()
+
+        component_schema = runtime_schemas[
+            "resolve_user_handbook_step_components_tool"
+        ]
+        assert len(component_schema["oneOf"]) == 5
+        assert all(
+            branch["additionalProperties"] is False
+            for branch in component_schema["oneOf"]
+        )
+        line_branch = next(
+            branch
+            for branch in component_schema["oneOf"]
+            if branch["properties"]["operation"]["const"] == "line_range"
+        )
+        assert line_branch["properties"]["line_count"]["maximum"] == 500
+
+        manage_schema = runtime_schemas["manage_user_knowledge_tool"]
+        draft_schema = manage_schema["properties"]["draft_card"]
+        assert draft_schema["additionalProperties"] is False
+        assert draft_schema["properties"]["method_components"]["items"][
+            "additionalProperties"
+        ] is False
+        assert all(
+            branch["additionalProperties"] is False
+            for branch in manage_schema["properties"]["component_control"][
+                "oneOf"
+            ]
+        )
+
+        resolver = server._tool_manager.get_tool(  # noqa: SLF001
+            "resolve_user_handbook_step_components_tool"
+        )
+        assert resolver is not None
+        common = {
+            "canonical_resource_id": "generated_user_card",
+            "exact_revision": 1,
+            "expected_content_hash": "sha256:" + "0" * 64,
+            "step_key": "learn",
+        }
+        invalid_resolver_arguments = [
+            {**common, "operation": "summary", "query": "cross-field"},
+            {
+                **common,
+                "operation": "line_range",
+                "start_line": 1,
+                "line_count": 501,
+            },
+        ]
+        for arguments in invalid_resolver_arguments:
+            with pytest.raises(
+                ValueError,
+                match="mcp_tool_arguments_schema_invalid",
+            ):
+                await resolver.run(arguments)
+
+        owner_control = server._tool_manager.get_tool(  # noqa: SLF001
+            "manage_user_knowledge_tool"
+        )
+        assert owner_control is not None
+        invalid_owner_arguments = [
+            {
+                "command_id": "closed-draft",
+                "operation": "teach",
+                "draft_card": {"unexpected": "must-not-pass"},
+            },
+            {
+                "command_id": "closed-method-component",
+                "operation": "teach",
+                "draft_card": {
+                    "method_components": [
+                        {
+                            "step_key": "learn",
+                            "component_slot_key": "workflow",
+                            "component_role": "execution_workflow",
+                            "component_kind": "workflow",
+                            "requiredness": "required",
+                            "purpose": "execute",
+                            "input_contract": "plan",
+                            "output_contract": "notes",
+                            "quality_contract": "verified",
+                            "substitution_contract": "stop",
+                            "content_strategy": "local_only",
+                            "unexpected": "must-not-pass",
+                        }
+                    ]
+                },
+            },
+            {
+                "command_id": "closed-component-control",
+                "operation": "bind_component",
+                "component_control": {
+                    "component_ref_id": "component-a",
+                    "local_artifact_id": "local-a",
+                    "local_binding_id": "binding-a",
+                    "expected_local_artifact_record_revision": 1,
+                    "expected_component_contract_hash": "sha256:" + "1" * 64,
+                    "expected_full_content_digest": "sha256:" + "2" * 64,
+                    "content_strategy": "owner_read_through",
+                    "unexpected": "must-not-pass",
+                },
+            },
+        ]
+        for arguments in invalid_owner_arguments:
+            with pytest.raises(
+                ValueError,
+                match="mcp_tool_arguments_schema_invalid",
+            ):
+                await owner_control.run(arguments)
+
+    asyncio.run(inspect_runtime())
 
 
 def test_all_mcp_tools_have_actionable_descriptions_and_parameter_guidance() -> None:
@@ -103,7 +244,7 @@ def test_all_mcp_tools_have_actionable_descriptions_and_parameter_guidance() -> 
     listed = handle_json_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, registry, descriptions)
     schemas = {item["name"]: item["inputSchema"] for item in listed["result"]["tools"]}
 
-    assert len(registry) == 20
+    assert len(registry) == 30
     assert set(descriptions) == set(registry)
     assert set(schemas) == set(registry)
     for name, description in descriptions.items():
@@ -119,6 +260,33 @@ def test_all_mcp_tools_have_actionable_descriptions_and_parameter_guidance() -> 
     assert schemas["submit_context_resource_tool"]["properties"]["visibility"]["enum"] == ["team", "project"]
     assert schemas["set_personal_permissions_tool"]["properties"]["preset"]["enum"]
     assert schemas["run_context_trigger_tool"]["properties"]["event"]["enum"]
+    assert schemas["confirm_background_recovery_tool"]["required"] == [
+        "workspace_path",
+        "reason",
+        "expected_generation",
+    ]
+    assert schemas["confirm_background_recovery_tool"]["properties"][
+        "guard_kind"
+    ]["enum"] == ["", "operation_liveness_unknown"]
+    assert schemas["get_background_recovery_status_tool"]["required"] == [
+        "recovery_id"
+    ]
+    assert schemas["search_user_handbook_tool"]["required"] == []
+    assert schemas["read_user_handbook_card_tool"]["required"] == [
+        "canonical_resource_id",
+        "exact_revision",
+        "expected_content_hash",
+    ]
+    assert "requester" not in schemas["search_user_handbook_tool"]["properties"]
+    assert "requester" not in schemas["read_user_handbook_card_tool"]["properties"]
+    component_schema = schemas["resolve_user_handbook_step_components_tool"]
+    assert len(component_schema["oneOf"]) == 5
+    assert {
+        branch["properties"]["operation"]["const"]
+        for branch in component_schema["oneOf"]
+    } == {"availability", "summary", "search", "line_range", "full_text"}
+    assert all("operation" in branch["required"] for branch in component_schema["oneOf"])
+    assert all("load_content" not in branch["properties"] for branch in component_schema["oneOf"])
     assert "not" in descriptions["set_personal_permissions_tool"] or "never" in descriptions["set_personal_permissions_tool"]
     assert "does not watch files" in descriptions["run_context_trigger_tool"]
     assert "business project" in schemas["route_shared_context_command_tool"]["properties"]["workspace_path"]["description"]
@@ -174,6 +342,8 @@ def test_fastmcp_wrapper_preserves_explicit_function_signatures_for_cursor() -> 
 
     for name, tool in tools.items():
         assert "kwargs" not in tool.parameters["properties"], name
+        assert "ctx_home" not in tool.parameters["properties"], name
+        assert "team_home" not in tool.parameters["properties"], name
         assert tool.description == descriptions[name]
     tool = tools["create_public_project_view_tool"]
     assert "workspace_path" in tool.parameters["properties"]
@@ -204,8 +374,6 @@ def test_run_context_trigger_tool_refreshes_enabled_workspace(tmp_path: Path) ->
                 "arguments": {
                     "event": "explicit_refresh",
                     "workspace_path": str(project),
-                    "ctx_home": str(home),
-                    "team_home": str(team),
                 },
             },
         },
@@ -235,7 +403,7 @@ def test_personal_permissions_tool_previews_and_updates_only_local_policy(tmp_pa
             "method": "tools/call",
             "params": {
                 "name": "set_personal_permissions_tool",
-                "arguments": {"preset": "local_only", "ctx_home": str(home), "team_home": str(team)},
+                "arguments": {"preset": "local_only"},
             },
         },
         registry,
@@ -254,8 +422,6 @@ def test_personal_permissions_tool_previews_and_updates_only_local_policy(tmp_pa
                     "preset": "local_only",
                     "append_personal_asset_roots": [str(tmp_path / "notes")],
                     "confirmed_by_user": True,
-                    "ctx_home": str(home),
-                    "team_home": str(team),
                 },
             },
         },
@@ -292,7 +458,7 @@ def test_personal_permissions_tool_dry_run_does_not_write(tmp_path: Path) -> Non
             "method": "tools/call",
             "params": {
                 "name": "set_personal_permissions_tool",
-                "arguments": {"route_enabled": False, "dry_run": True, "ctx_home": str(home), "team_home": str(team)},
+                "arguments": {"route_enabled": False, "dry_run": True},
             },
         },
         registry,
@@ -350,14 +516,14 @@ def test_agent_chat_setup_flow_can_complete_workspace_setup(tmp_path: Path) -> N
             "method": "tools/call",
             "params": {
                 "name": "route_shared_context_command_tool",
-                "arguments": {"command_text": "@shared-context 当前项目规则", "workspace_path": str(project), "ctx_home": str(tmp_path / "home"), "team_home": str(tmp_path / "team")},
+                "arguments": {"command_text": "@shared-context 当前项目规则", "workspace_path": str(project)},
             },
         },
         registry,
         descriptions,
     )["result"]["structuredContent"]
     setup_args = dict(ready["agent_setup_flow"]["next_mcp_call"]["arguments"])
-    setup_args.update({"user_id": "gz1270", "ctx_home": str(tmp_path / "home"), "team_home": str(tmp_path / "team")})
+    setup_args.update({"user_id": "gz1270"})
 
     setup = handle_json_rpc(
         {

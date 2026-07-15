@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from shared_context.contracts.config import owner_advertise_host
+from shared_context.contracts.config import owner_advertise_host, public_config
 
 
 def test_owner_advertise_host_uses_loopback_for_loopback_central() -> None:
@@ -35,3 +35,21 @@ def test_owner_advertise_host_allows_explicit_host() -> None:
         owner_advertise_host({"owner_endpoint": {"advertise_host": "10.1.2.3"}}, "http://10.3.151.53:8766")
         == "10.1.2.3"
     )
+
+
+def test_public_config_redacts_endpoint_secret_and_enrollment_credential() -> None:
+    assert public_config(
+        {
+            "central": {"token": "broker-secret"},
+            "owner_endpoint": {
+                "token": "endpoint-secret",
+                "enrollment_credential": "one-time-secret",
+            },
+        }
+    ) == {
+        "central": {"token": "***"},
+        "owner_endpoint": {
+            "token": "***",
+            "enrollment_credential": "***",
+        },
+    }

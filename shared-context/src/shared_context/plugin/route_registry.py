@@ -8,18 +8,13 @@ from .event_definitions import EVENT_DEFINITIONS
 from .state import LocalState
 
 
-PublishManifestIds = Callable[[list[str], Identity], dict[str, Any]]
-PublishGeneratedRevisionIds = Callable[[list[str], Identity], dict[str, Any]]
-RecoverGeneratedResources = Callable[[Identity, WorkspaceRecord], dict[str, Any]]
-RevokeManifestIds = Callable[[list[str], Identity], dict[str, Any]]
-
-
 @dataclass(frozen=True)
 class RouteRuntimeServices:
-    publish_manifest_ids: PublishManifestIds | None = None
-    publish_generated_revision_ids: PublishGeneratedRevisionIds | None = None
-    recover_generated_resources: RecoverGeneratedResources | None = None
-    revoke_manifest_ids: RevokeManifestIds | None = None
+    conversation_runtime: Any
+    generated_repository: Any
+    generated_outboxes: dict[str, Any]
+    artifact_registry: Any
+    scope_directory: Any
 
 
 class ContextRoute(Protocol):
@@ -34,6 +29,8 @@ class ContextRoute(Protocol):
         identity: Identity,
         workspace: WorkspaceRecord,
         policies: LocalPolicies,
+        *,
+        execution_guard: Callable[[], None],
     ) -> dict[str, Any]: ...
 
 

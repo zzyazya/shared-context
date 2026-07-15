@@ -17,10 +17,22 @@ class EventDefinition:
     schema_version: str = ""
     required_payload_fields: frozenset[str] = field(default_factory=frozenset)
     raw_text_allowed: bool = False
+    execution_authority_owner: str = ""
+    execution_authority_kind: str = ""
 
     def __post_init__(self) -> None:
         if not self.schema_version:
             object.__setattr__(self, "schema_version", f"{self.name}.v1")
+        if bool(self.execution_authority_owner) != bool(
+            self.execution_authority_kind
+        ):
+            raise EventDefinitionError(
+                f"execution_authority_owner_and_kind_required_together:{self.name}"
+            )
+
+    @property
+    def producer_execution_authority_required(self) -> bool:
+        return bool(self.execution_authority_owner)
 
 
 class EventDefinitionRegistry:
@@ -100,13 +112,19 @@ def event_definition(
     producer: str,
     interval: int = 0,
     required: Iterable[str] = (),
+    schema_version: str = "",
+    execution_authority_owner: str = "",
+    execution_authority_kind: str = "",
 ) -> EventDefinition:
     return EventDefinition(
         name=name,
         category=category,
         producer=producer,
         default_min_interval_seconds=interval,
+        schema_version=schema_version,
         required_payload_fields=frozenset(required),
+        execution_authority_owner=execution_authority_owner,
+        execution_authority_kind=execution_authority_kind,
     )
 
 
@@ -118,14 +136,20 @@ DEFAULT_EVENT_DEFINITIONS = [
     event_definition(
         "agent_window_long_silence_observed",
         "observation",
-        "window_activity_tracker_pending",
+        "sidecar_window_activity_tracker",
+        schema_version="agent_window_long_silence_observed.v3",
+        execution_authority_owner="sidecar_window_activity_tracker",
+        execution_authority_kind="durable_producer_lease",
         required=(
+            "workspace_id",
             "window_id_hash",
             "silence_seconds",
             "threshold_seconds",
+            "repeat_interval_seconds",
             "silence_period_id_hash",
             "repeat_index",
             "active_operation_count",
+            "activity_generation",
         ),
     ),
     event_definition("agent_setup_observed", "agent_lifecycle", "agent_hook", 1800),
@@ -181,3 +205,10 @@ def hook_event_intervals() -> dict[str, int]:
         if definition.producer.startswith("agent_hook")
     }
 
+
+def is_hook_observation_event(event_name: str) -> bool:
+    definition = EVENT_DEFINITIONS.get(event_name)
+    return bool(
+        definition is not None
+        and definition.producer.startswith("agent_hook")
+    )

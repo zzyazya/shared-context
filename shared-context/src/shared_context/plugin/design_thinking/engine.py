@@ -1,15 +1,16 @@
 from __future__ import annotations
 
+import json
 import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, ContextManager, Protocol
 
 from ...contracts.models import (
     AccessPolicy,
     ContentIndex,
     ContentStrategy,
     ContextEvent,
-    GeneratedContentRevision,
     Identity,
     LocalPolicies,
     ResourceManifest,
@@ -17,10 +18,23 @@ from ...contracts.models import (
     ResourceSource,
     WorkspaceRecord,
 )
+from ...contracts.governance import (
+    AuthenticatedPrincipal,
+    GovernedScopeDirectory,
+    GovernanceAuthorizationError,
+    GovernanceConflictError,
+)
 from ...contracts.utils import now_iso, sha256_text, stable_id, to_plain
-from ..conversation_inbox import ConversationInbox
-from ..artifact_inbox import ArtifactInbox
-from ..route_registry import RouteRuntimeServices
+from ..conversation_models import TranscriptChunk, TranscriptMessage, TranscriptSource
+from ..conversation_runtime import DESIGN_OWNER_DIALOGUE_PROFILE
+from ..execution_fence import ExecutionFence
+from ..event_definitions import is_hook_observation_event
+from ..generated_assets import (
+    GeneratedChangeProposal,
+    GeneratedProposalOutbox,
+    LocalGeneratedAssetRepository,
+)
+from ..lease_heartbeat import LeaseLostError
 from ..state import LocalState, repo_fingerprint_for_path
 from .llm import DesignThinkingLLM, DesignThinkingLLMError
 from .models import (
@@ -30,11 +44,7 @@ from .models import (
     DesignNoteCandidate,
     DesignObjectCandidate,
     DesignPlan,
-    GovernanceTask,
-    SourceInventory,
 )
-from .resolvers import AgentHistoryResolverRegistry, HookInboxResolver
-from .storage import DesignThinkingStorage
 from .artifacts import DesignArtifactIndexer
 
 
@@ -57,58 +67,96 @@ DESIGN_SUBSCRIPTIONS = frozenset(
 )
 
 
-def combine_inventories(*inventories: SourceInventory) -> SourceInventory:
-    sources = {
-        source.source_id: source
-        for inventory in inventories
-        for source in inventory.sources
-    }
-    coverage = {
-        item.agent_name: item
-        for inventory in inventories
-        for item in inventory.coverage
-    }
-    ordered = sorted(
-        sources.values(),
-        key=lambda item: (-int(item.modified_at_ns or 0), item.agent_name, item.source_id),
-    )
-    inventory_hash = sha256_text(
-        "\n".join(
-            f"{item.source_id}:{item.end_cursor}:{item.modified_at_ns}:{item.size_bytes}"
-            for item in ordered
-        )
-    )
-    return SourceInventory(ordered, list(coverage.values()), inventory_hash)
+class ConversationGovernancePort(Protocol):
+    def ensure_adoption(
+        self,
+        *,
+        route_scope: str,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        lookback_days: int,
+        policy_epoch: str,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]: ...
+
+    def capture_event_marker(
+        self,
+        *,
+        route_scope: str,
+        event: ContextEvent,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+    ) -> dict[str, Any]: ...
+
+    def reconcile(
+        self,
+        *,
+        route_scope: str,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]: ...
+
+    def claim_projection_batch(
+        self,
+        *,
+        route_scope: str,
+        owner_user_id: str,
+        workspace_id: str,
+        limit: int,
+    ) -> list[dict[str, Any]]: ...
+
+    def projection_batch_lease(
+        self,
+        projections: list[dict[str, Any]],
+        *,
+        execution_guard: Callable[[], None] | None = None,
+        heartbeat_interval_seconds: float | None = None,
+    ) -> ContextManager[Callable[[], None]]: ...
+
+    def commit_processing_unit(
+        self,
+        *,
+        route_scope: str,
+        processing_unit_id: str,
+        lease_token: str,
+        target_receipts: list[dict[str, Any]],
+        execution_guard: Callable[[], None] | None = None,
+    ) -> None: ...
+
+    def defer_processing_unit(
+        self,
+        *,
+        route_scope: str,
+        processing_unit_id: str,
+        lease_token: str,
+        reason: str,
+        retry_at: str,
+    ) -> None: ...
+
+    def pending_count(self, route_scope: str, owner_user_id: str, workspace_id: str) -> int: ...
 
 
 def merge_artifact_processing(*results: dict[str, Any]) -> dict[str, Any]:
     processed = [item for result in results for item in result.get("processed", [])]
-    resource_ids = sorted(
+    local_artifact_ids = sorted(
         {
-            str(resource_id)
+            str(artifact_id)
             for result in results
-            for resource_id in result.get("resource_ids", [])
-            if resource_id
+            for artifact_id in result.get("local_artifact_ids", [])
+            if artifact_id
         }
     )
     return {
         "status": "ok" if any(result.get("status") == "ok" for result in results) else "skipped",
         "processed": processed,
-        "resource_ids": resource_ids,
-        "publish_resource_ids": sorted(
+        "local_artifact_ids": local_artifact_ids,
+        "artifact_command_ids": sorted(
             {
-                str(resource_id)
+                str(command_id)
                 for result in results
-                for resource_id in result.get("publish_resource_ids", [])
-                if resource_id
-            }
-        ),
-        "revoke_resource_ids": sorted(
-            {
-                str(resource_id)
-                for result in results
-                for resource_id in result.get("revoke_resource_ids", [])
-                if resource_id
+                for command_id in result.get("artifact_command_ids", [])
+                if command_id
             }
         ),
         "pending_count": int(results[-1].get("pending_count", 0) or 0) if results else 0,
@@ -123,29 +171,29 @@ class DesignThinkingRouteEngine:
     def __init__(
         self,
         state: LocalState,
-        services: RouteRuntimeServices | None = None,
-        resolvers: AgentHistoryResolverRegistry | None = None,
+        *,
+        conversation_runtime: ConversationGovernancePort,
+        generated_assets: LocalGeneratedAssetRepository,
+        generated_proposals: GeneratedProposalOutbox,
+        artifact_registry: Any,
+        scope_directory: GovernedScopeDirectory,
         llm: DesignThinkingLLM | None = None,
         task_batch_size: int = 8,
-        source_chunk_messages: int = 80,
         history_lookback_days: int = 30,
-        hook_inbox_resolver: HookInboxResolver | None = None,
         artifact_indexer: DesignArtifactIndexer | None = None,
     ):
         self.state = state
-        self.services = services or RouteRuntimeServices()
-        self.storage = DesignThinkingStorage(state)
-        self.resolvers = resolvers or AgentHistoryResolverRegistry()
+        self.conversation_runtime = conversation_runtime
+        self.generated_assets = generated_assets
+        self.generated_proposals = generated_proposals
+        self.scope_directory = scope_directory
         self.llm = llm or DesignThinkingLLM()
         self.task_batch_size = max(1, min(20, task_batch_size))
-        self.source_chunk_messages = max(4, min(100, source_chunk_messages))
         self.history_lookback_days = max(1, min(365, int(history_lookback_days or 30)))
-        self.conversation_inbox = ConversationInbox(state)
-        self.artifact_inbox = ArtifactInbox(state)
-        self.artifact_indexer = artifact_indexer or DesignArtifactIndexer(state, self.artifact_inbox)
-        self.hook_inbox_resolver = hook_inbox_resolver or HookInboxResolver(
-            state.paths.conversation_inbox,
-            state.paths.conversation_inbox_index,
+        self.artifact_indexer = artifact_indexer or DesignArtifactIndexer(
+            state,
+            artifact_registry=artifact_registry,
+            scope_directory=scope_directory,
         )
 
     def accepts(self, event: ContextEvent) -> bool:
@@ -157,116 +205,177 @@ class DesignThinkingRouteEngine:
         identity: Identity,
         workspace: WorkspaceRecord,
         policies: LocalPolicies,
+        *,
+        execution_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
+        outer_guard = execution_guard or (lambda: None)
+        policy_baseline = to_plain(policies)
+
+        def guard() -> None:
+            outer_guard()
+            latest_workspace = self.state.find_workspace(
+                workspace_id=workspace.workspace_id
+            )
+            if latest_workspace is None or not latest_workspace.enabled:
+                raise LeaseLostError("workspace_disabled_during_route")
+            if to_plain(self.state.get_policies()) != policy_baseline:
+                raise LeaseLostError("route_policy_changed_during_route")
+
+        guard()
         if not policies.route_enabled:
             return self._skipped(event, "route_disabled", status="forbidden")
-        if event.action not in {"explicit_refresh", "service_reconcile", "workspace_enabled"} and not policies.hook_observation_enabled:
+        if (
+            is_hook_observation_event(event.action)
+            and not policies.hook_observation_enabled
+        ):
             return self._skipped(event, "hook_observation_disabled")
         if not policies.workspace_index_enabled:
             return self._skipped(event, "workspace_index_disabled", status="forbidden")
 
-        retention = {"status": "not_run"}
-        candidate_retention = {"status": "not_run"}
-        if event.action in {"service_reconcile", "agent_window_long_silence_observed"}:
-            retention = self.conversation_inbox.prune_expired(workspace_id=workspace.workspace_id)
-            candidate_retention = self.storage.prune_candidates(retention_days=30)
-
-        window = self.storage.observe_event(event, workspace)
-        queued: list[str] = []
+        maintenance_event = event.action in {
+            "service_reconcile",
+            "explicit_refresh",
+            "agent_window_long_silence_observed",
+        }
+        candidate_retention = (
+            self._prune_candidates(
+                retention_days=30,
+                execution_guard=guard,
+            )
+            if event.action in {"service_reconcile", "agent_window_long_silence_observed"}
+            else {"status": "not_run"}
+        )
+        guard()
+        adoption = self.conversation_runtime.ensure_adoption(
+            route_scope=self.route_scope,
+            identity=identity,
+            workspace=workspace,
+            lookback_days=self.history_lookback_days,
+            policy_epoch=design_policy_epoch(policies, workspace, self.history_lookback_days),
+            execution_guard=guard,
+        )
+        guard()
+        marker = self.conversation_runtime.capture_event_marker(
+            route_scope=self.route_scope,
+            event=event,
+            identity=identity,
+            workspace=workspace,
+        )
+        guard()
         processed: list[dict[str, Any]] = []
-        recovery: dict[str, Any] = {"status": "not_run"}
-        publish_retry: dict[str, Any] = {"status": "not_run"}
-        artifact_processing: dict[str, Any] = {"status": "not_run", "processed": []}
-
+        deferred: list[dict[str, Any]] = []
+        reconciliation: list[dict[str, Any]] = []
         if event.action == "workspace_enabled":
-            self.storage.initialize_adoption(workspace, event.created_at, self.history_lookback_days)
-            task = self.storage.enqueue(
-                workspace.workspace_id,
-                "adoption",
-                "workspace_enabled",
-                window_id_hash=window.window_id_hash,
-                priority=100,
+            guard()
+            reconciliation.append(
+                self.conversation_runtime.reconcile(
+                    route_scope=self.route_scope,
+                    identity=identity,
+                    workspace=workspace,
+                    execution_guard=guard,
+                )
             )
-            queued.append(task.task_id)
-        elif event.action in {
-            "workspace_opened",
-            "agent_session_started",
-            "agent_user_input_observed",
-            "agent_response_observed",
-            "agent_turn_completed",
-            "agent_document_candidate_changed",
-            "agent_conversation_compacting",
-            "agent_conversation_compacted",
-            "agent_session_ended",
-        }:
-            adoption = self.storage.adoption(workspace.workspace_id) or {}
-            inventory_ready = bool(adoption.get("source_inventory_revision"))
-            task = self.storage.enqueue(
-                workspace.workspace_id,
-                "reconcile",
-                event.action,
-                window_id_hash=window.window_id_hash,
-                priority=(135 if event.action in {"agent_session_ended", "agent_conversation_compacting"} else 125) if inventory_ready else 50,
-            )
-            queued.append(task.task_id)
-        elif event.action == "explicit_refresh":
-            task = self.storage.enqueue(
-                workspace.workspace_id,
-                "reconcile",
-                "explicit_refresh",
-                window_id_hash=window.window_id_hash,
-                priority=145,
-            )
-            queued.append(task.task_id)
-        elif event.action in {"service_reconcile", "agent_window_long_silence_observed"}:
-            if self.services.recover_generated_resources is not None:
-                recovery = self.services.recover_generated_resources(identity, workspace)
-            if self.services.publish_generated_revision_ids is not None:
-                pending_publish_ids = [
-                    resource.resource_id
-                    for resource in self.state.list_resources()
-                    if resource.resource_type == "design_evolution"
-                    and (
-                        resource.workspace_id == workspace.workspace_id
-                        or workspace.workspace_id in resource.source.metadata.get("source_workspace_ids", [])
-                    )
-                    and resource.source.metadata.get("binding_status") == "bound"
-                    and resource.source.metadata.get("persistence_status") in {"pending_backup", "pending"}
-                ]
-                publish_retry = self.services.publish_generated_revision_ids(pending_publish_ids, identity)
-            existing_adoption = self.storage.adoption(workspace.workspace_id) or {}
-            adoption = self.storage.initialize_adoption(
+            guard()
+            adoption = {**adoption, "reconcile": reconciliation[-1]}
+        proposal_reconcile: dict[str, Any] = {"status": "not_run"}
+        artifact_processing: dict[str, Any] = {"status": "not_run", "processed": []}
+        if maintenance_event:
+            guard()
+            proposal_reconcile = self._reconcile_generated_proposals(
                 workspace,
-                str(existing_adoption.get("adoption_boundary_at") or now_iso()),
-                self.history_lookback_days,
+                execution_guard=guard,
             )
-            inventory_ready = bool(
-                adoption.get("source_inventory_revision")
-                and adoption.get("history_inventory_status") == "closed"
+            guard()
+            artifact_before_history = self._process_artifacts(
+                identity,
+                workspace,
+                policies,
+                execution_guard=guard,
             )
-            task = self.storage.enqueue(
-                workspace.workspace_id,
-                "reconcile" if inventory_ready else "adoption",
-                event.action,
-                window_id_hash=window.window_id_hash,
-                priority=(135 if event.action == "agent_window_long_silence_observed" else 125) if inventory_ready else 50,
+            guard()
+            reconciliation.append(
+                self.conversation_runtime.reconcile(
+                    route_scope=self.route_scope,
+                    identity=identity,
+                    workspace=workspace,
+                    execution_guard=guard,
+                )
             )
-            queued.append(task.task_id)
-            artifact_before_history = self._process_artifacts(identity, workspace, policies)
-            processed = self._process_pending(identity, workspace, policies)
-            artifact_after_history = self._process_artifacts(identity, workspace, policies)
+            guard()
+            while len(processed) + len(deferred) < self.task_batch_size:
+                guard()
+                remaining = self.task_batch_size - len(processed) - len(deferred)
+                batch = self.conversation_runtime.claim_projection_batch(
+                    route_scope=self.route_scope,
+                    owner_user_id=identity.user_id,
+                    workspace_id=workspace.workspace_id,
+                    limit=remaining,
+                )
+                if not batch:
+                    break
+                for index, projection in enumerate(batch):
+                    guard()
+                    try:
+                        remaining_batch = batch[index:]
+                        with self.conversation_runtime.projection_batch_lease(
+                            remaining_batch,
+                            execution_guard=guard,
+                        ) as projection_guard:
+                            processed.append(
+                                self.process_projection(
+                                    projection,
+                                    identity=identity,
+                                    workspace=workspace,
+                                    policies=policies,
+                                    execution_guard=projection_guard,
+                                )
+                            )
+                    except LeaseLostError:
+                        raise
+                    except Exception as exc:
+                        reason = f"{type(exc).__name__}:{exc}"
+                        retry_at = (
+                            datetime.now(timezone.utc) + timedelta(minutes=15)
+                        ).astimezone().isoformat(timespec="seconds")
+                        self.conversation_runtime.defer_processing_unit(
+                            route_scope=self.route_scope,
+                            processing_unit_id=str(projection.get("processing_unit_id", "")),
+                            lease_token=str(projection.get("lease_token", "")),
+                            reason=reason,
+                            retry_at=retry_at,
+                        )
+                        deferred.append(
+                            {
+                                "processing_unit_id": projection.get("processing_unit_id", ""),
+                                "reason": reason,
+                            }
+                        )
+                if len(processed) + len(deferred) >= self.task_batch_size:
+                    break
+                reconciliation.append(
+                    self.conversation_runtime.reconcile(
+                        route_scope=self.route_scope,
+                        identity=identity,
+                        workspace=workspace,
+                        execution_guard=guard,
+                    )
+                )
+                guard()
+            artifact_after_history = self._process_artifacts(
+                identity,
+                workspace,
+                policies,
+                execution_guard=guard,
+            )
+            guard()
             artifact_processing = merge_artifact_processing(artifact_before_history, artifact_after_history)
 
-        pending = self.storage.pending_count(workspace.workspace_id)
-        artifact_pending = self.artifact_inbox.pending_count(workspace.workspace_id)
-        artifact_runnable = self.artifact_inbox.runnable_count(workspace.workspace_id)
-        runnable = self.storage.runnable_count(workspace.workspace_id) + artifact_runnable
-        any_pending = bool(pending or artifact_pending)
-        self.storage.mark_windows(
+        pending = self.conversation_runtime.pending_count(
+            self.route_scope,
+            identity.user_id,
             workspace.workspace_id,
-            "pending" if any_pending else "idle",
-            checkpoint=not any_pending and bool(processed or artifact_processing.get("processed")),
         )
+        artifact_pending = int(artifact_processing.get("pending_count", 0) or 0)
         return {
             "status": "ok",
             "route_scope": self.route_scope,
@@ -286,28 +395,27 @@ class DesignThinkingRouteEngine:
                 "ContextEffect",
                 "EffectApplier",
             ],
-            "queued_task_ids": queued,
-            "processed_tasks": processed,
-            "pending_tasks": pending,
-            "runnable_tasks": runnable,
+            "adoption": adoption,
+            "marker": marker,
+            "reconciliation": reconciliation,
+            "processed_projections": processed,
+            "deferred_projections": deferred,
+            "pending_projections": pending,
             "artifact_processing": artifact_processing,
             "artifact_pending_tasks": artifact_pending,
-            "artifact_runnable_tasks": artifact_runnable,
-            "recovery": recovery,
-            "publish_retry": publish_retry,
+            "proposal_reconcile": proposal_reconcile,
             "does_not_persist_raw_transcript": True,
-            "does_not_persist_raw_transcript_in_route_runtime": True,
-            "hook_inbox_raw_text_is_local_and_bounded": True,
-            "hook_inbox_retention": retention,
+            "conversation_control_owned_by_shared_runtime": True,
             "design_candidate_retention": candidate_retention,
             "does_not_persist_reasoning": True,
             "runtime_summary": {
-                "tasks_queued": len(queued),
-                "tasks_processed": len(processed),
+                "projections_scheduled": sum(int(item.get("scheduled", 0) or 0) for item in reconciliation),
+                "projections_processed": len(processed),
+                "projections_deferred": len(deferred),
                 "resources_changed": sum(len(item.get("resource_ids", [])) for item in processed),
-                "pending_tasks": pending,
-                "runnable_tasks": runnable,
-                "artifact_resources_changed": len(artifact_processing.get("resource_ids", [])),
+                "pending_projections": pending,
+                "artifact_resources_changed": len(artifact_processing.get("local_artifact_ids", [])),
+                "artifact_commands_queued": len(artifact_processing.get("artifact_command_ids", [])),
                 "artifact_pending_tasks": artifact_pending,
             },
         }
@@ -317,350 +425,209 @@ class DesignThinkingRouteEngine:
         identity: Identity,
         workspace: WorkspaceRecord,
         policies: LocalPolicies,
+        *,
+        execution_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
-        result = self.artifact_indexer.process_pending(identity, workspace, policies)
-        publish = {"status": "not_requested"}
-        revoke = {"status": "not_requested"}
-        retry_publish_ids = [
-            resource.resource_id
-            for resource in self.state.list_resources()
-            if resource.resource_type == "design_artifact"
-            and resource.workspace_id == workspace.workspace_id
-            and resource.status != "revoked"
-            and resource.source.metadata.get("route_auto_publish_status") != "ok"
-        ]
-        retry_revoke_ids = [
-            resource.resource_id
-            for resource in self.state.list_resources()
-            if resource.resource_type == "design_artifact"
-            and resource.workspace_id == workspace.workspace_id
-            and resource.status == "revoked"
-            and resource.source.metadata.get("central_revoke_status") in {"pending", "failed"}
-        ]
-        publish_ids = sorted(set([*result.get("publish_resource_ids", []), *retry_publish_ids]))
-        revoke_ids = sorted(set([*result.get("revoke_resource_ids", []), *retry_revoke_ids]))
-        if publish_ids and self.services.publish_manifest_ids is not None:
-            publish = self.services.publish_manifest_ids(publish_ids, identity)
-        if revoke_ids and self.services.revoke_manifest_ids is not None:
-            revoke = self.services.revoke_manifest_ids(revoke_ids, identity)
-            revoked_ids = {
-                str(item.get("resource_id", ""))
-                for item in revoke.get("revoked", [])
-                if isinstance(item, dict)
-            }
-            for resource_id in revoke_ids:
-                resource = self.state.find_resource(resource_id)
-                if resource is None:
-                    continue
-                resource.source.metadata["central_revoke_status"] = "confirmed" if resource_id in revoked_ids else "failed"
-                resource.source.metadata["central_revoke_checked_at"] = now_iso()
-                self.state.upsert_resource(resource)
-        return {**result, "publish": publish, "revoke": revoke}
-
-    def _process_pending(
-        self,
-        identity: Identity,
-        workspace: WorkspaceRecord,
-        policies: LocalPolicies,
-    ) -> list[dict[str, Any]]:
-        results: list[dict[str, Any]] = []
-        # Claim one task at a time so an adoption task can schedule source ranges and have the
-        # first ranges consumed in this same background pass. A fixed claim snapshot forced every
-        # new workspace to wait for another maintenance interval before any useful extraction.
-        while len(results) < self.task_batch_size:
-            claimed = self.storage.claim(workspace.workspace_id, 1)
-            if not claimed:
-                break
-            task = claimed[0]
-            try:
-                result = self._process_task(task, identity, workspace, policies)
-                if result.get("status") == "source_unavailable":
-                    self.storage.mark_source_unavailable(task, str(result.get("reason", "source_unavailable")))
-                else:
-                    self.storage.complete(task, result)
-                results.append({"task_id": task.task_id, "phase": task.phase, **result})
-            except DesignThinkingLLMError as exc:
-                self.storage.retry(task, str(exc))
-                results.append({"task_id": task.task_id, "phase": task.phase, "status": "retryable", "reason": str(exc), "cursor_advanced": False})
-            except Exception as exc:
-                self.storage.retry(task, f"{type(exc).__name__}:{exc}")
-                results.append({"task_id": task.task_id, "phase": task.phase, "status": "retryable", "reason": f"{type(exc).__name__}:{exc}", "cursor_advanced": False})
-        return results
-
-    def _process_task(
-        self,
-        task: GovernanceTask,
-        identity: Identity,
-        workspace: WorkspaceRecord,
-        policies: LocalPolicies,
-    ) -> dict[str, Any]:
-        if task.phase == "adoption":
-            adoption_state = self.storage.adoption(workspace.workspace_id) or self.storage.initialize_adoption(
-                workspace,
-                now_iso(),
-                self.history_lookback_days,
-            )
-            history_inventory = self.resolvers.inventory(
-                workspace,
-                history_since_at=str(adoption_state.get("history_window_start_at", "")),
-            )
-            inbox_sources, inbox_coverage = self.hook_inbox_resolver.inventory(workspace)
-            inventory = combine_inventories(
-                history_inventory,
-                SourceInventory(inbox_sources, [inbox_coverage], ""),
-            )
-            artifact_capture = self._capture_inventory_artifacts(inventory, workspace)
-            adoption = self.storage.save_inventory(workspace, inventory)
-            self.storage.close_history_inventory(workspace.workspace_id)
-            scheduled = self._schedule_ranges(workspace, adoption)
-            self.storage.append_checkpoint(
-                {
-                    "checkpoint_id": stable_id("checkpoint", task.task_id),
-                    "workspace_id": workspace.workspace_id,
-                    "trigger_reason": task.reason,
-                    "processing_phase": "adoption",
-                    "source_inventory_revision": inventory.inventory_hash,
-                    "coverage": [to_plain(item) for item in inventory.coverage],
-                    "scheduled_task_count": scheduled,
-                }
-            )
-            return {
-                "status": "ok",
-                "phase": "adoption",
-                "sources": len(inventory.sources),
-                "scheduled_tasks": scheduled,
-                "artifact_capture": artifact_capture,
-                "resource_ids": [],
-            }
-        if task.phase == "reconcile":
-            adoption_state = self.storage.adoption(workspace.workspace_id)
-            if self.storage.adoption(workspace.workspace_id) is None:
-                adoption_state = self.storage.initialize_adoption(
-                    workspace,
-                    now_iso(),
-                    self.history_lookback_days,
-                )
-            inbox_sources, inbox_coverage = self.hook_inbox_resolver.inventory(workspace)
-            inventory = SourceInventory(
-                sources=inbox_sources,
-                coverage=[inbox_coverage],
-                inventory_hash=sha256_text(
-                    "\n".join(f"{item.source_id}:{item.end_cursor}:{item.modified_at_ns}" for item in inbox_sources)
-                ),
-            )
-            adoption = self.storage.save_inventory(workspace, inventory, mark_unseen_missing=False)
-            scheduled = self._schedule_ranges(workspace, adoption)
-            return {
-                "status": "ok",
-                "phase": "reconcile",
-                "sources": len(inventory.sources),
-                "scheduled_tasks": scheduled,
-                "history_inventory_reopened": False,
-                "source_mode": "steady_state_hook_inbox",
-                "resource_ids": [],
-            }
-        return self._govern_source_range(task, identity, workspace, policies)
-
-    def _capture_inventory_artifacts(self, inventory: SourceInventory, workspace: WorkspaceRecord) -> dict[str, Any]:
-        captured = 0
-        duplicates = 0
-        rejected = 0
-        source_count = 0
-        for source in inventory.sources:
-            observations = list(source.metadata.pop("artifact_observations", []))
-            if not observations:
-                continue
-            source_count += 1
-            result = self.artifact_inbox.capture_observations(
-                workspace,
-                observations,
-                default_agent_name=source.agent_name,
-                default_provenance=f"{source.agent_name}_history",
-                coverage="history_backfill_tool_headers_only",
-            )
-            captured += int(result.get("captured_count", 0) or 0)
-            duplicates += int(result.get("duplicate_count", 0) or 0)
-            rejected += int(result.get("rejected_count", 0) or 0)
-        return {
-            "status": "ok",
-            "source_count": source_count,
-            "captured_count": captured,
-            "duplicate_count": duplicates,
-            "rejected_count": rejected,
-            "does_not_store_patch_content": True,
-        }
-
-    def _schedule_ranges(self, workspace: WorkspaceRecord, adoption: dict[str, Any]) -> int:
-        scheduled = 0
-        for source_id, source in adoption.get("sources", {}).items():
-            if source.get("access_status", "readable_now") != "readable_now":
-                continue
-            last = int(source.get("last_processed_cursor", 0) or 0)
-            bootstrap = int(source.get("bootstrap_end_cursor", 0) or 0)
-            high = int(source.get("live_high_watermark", bootstrap) or bootstrap)
-            if last < bootstrap:
-                phase = "backfill"
-                target = min(bootstrap, last + self.source_chunk_messages)
-            elif last < high:
-                phase = "incremental" if source.get("metadata", {}).get("source_kind") == "hook_inbox" else "catch_up"
-                target = min(high, last + self.source_chunk_messages)
-            else:
-                continue
-            self.storage.enqueue(
-                workspace.workspace_id,
-                phase,
-                f"{phase}_source_range",
-                source_id=source_id,
-                cursor_from=last,
-                cursor_to=target,
-                priority=45 if phase == "backfill" else 130 if phase == "incremental" else 120,
-            )
-            scheduled += 1
-        return scheduled
-
-    def _govern_source_range(
-        self,
-        task: GovernanceTask,
-        identity: Identity,
-        workspace: WorkspaceRecord,
-        policies: LocalPolicies,
-    ) -> dict[str, Any]:
-        source = self.storage.source(workspace.workspace_id, task.source_id)
-        if source is None:
-            raise RuntimeError("history_source_missing")
-        if source.access_status != "readable_now":
-            self.storage.append_checkpoint(
-                {
-                    "checkpoint_id": stable_id("checkpoint", f"{task.task_id}:unavailable"),
-                    "workspace_id": workspace.workspace_id,
-                    "trigger_reason": task.reason,
-                    "processing_phase": task.phase,
-                    "input_cursor_from": task.cursor_from,
-                    "input_cursor_to": task.cursor_to,
-                    "affected_resource_ids": [],
-                    "status": "source_unavailable",
-                    "coverage": {"access_status": source.access_status, "unavailable_reason": source.unavailable_reason},
-                }
-            )
-            return {
-                "status": "source_unavailable",
-                "phase": task.phase,
-                "resource_ids": [],
-                "reason": source.unavailable_reason or source.access_status,
-                "cursor_advanced": False,
-            }
-        source_reader = self.hook_inbox_resolver if source.metadata.get("source_kind") == "hook_inbox" else self.resolvers
-        chunk = source_reader.read_chunk(
-            source,
-            task.cursor_from,
-            task.cursor_to,
-            max_messages=self.source_chunk_messages,
-            max_chars=max(8000, min(64000, policies.max_read_bytes * 2)),
+        return self.artifact_indexer.process_pending(
+            identity,
+            workspace,
+            policies,
+            execution_guard=execution_guard,
         )
-        if not chunk.messages:
-            self.storage.advance_source(workspace.workspace_id, source.source_id, task.cursor_to, chunk.content_hash, task.phase)
-            return {"status": "ok", "phase": task.phase, "resource_ids": [], "reason": "empty_range", "cursor_advanced": True}
-        if self.storage.was_content_processed(chunk.content_hash):
-            self.storage.advance_source(workspace.workspace_id, source.source_id, chunk.cursor_to, chunk.content_hash, task.phase)
-            self.storage.append_checkpoint(
-                {
-                    "checkpoint_id": stable_id("checkpoint", f"{task.task_id}:{chunk.content_hash}"),
-                    "workspace_id": workspace.workspace_id,
-                    "trigger_reason": "cross_agent_content_hash_deduplicated",
-                    "input_cursor_from": task.cursor_from,
-                    "input_cursor_to": chunk.cursor_to,
-                    "input_hash": chunk.content_hash,
-                    "affected_resource_ids": [],
-                    "status": "deduplicated",
-                }
-            )
-            self._schedule_remainder(task, chunk.cursor_to)
-            return {"status": "ok", "phase": task.phase, "resource_ids": [], "reason": "content_hash_deduplicated", "cursor_advanced": True}
 
-        collector = DesignSourceCollector(self.state, self.storage)
+    def process_projection(
+        self,
+        projection: dict[str, Any],
+        *,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        policies: LocalPolicies,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        guard = execution_guard or (lambda: None)
+        guard()
+        self._validate_projection(projection, identity, workspace)
+        chunk = projection_as_chunk(projection, workspace.workspace_id)
+        scope_candidates = self._governed_scope_candidates(identity, workspace)
+        collector = DesignSourceCollector(self.state, self.generated_assets, scope_candidates)
         source_material = collector.collect(workspace, chunk, identity)
+        guard()
         materials = DesignMaterialBuilder().build(workspace, chunk, source_material)
+        guard()
         detection = DesignActivityDetector(self.llm).detect(materials)
+        guard()
         plans = DesignRouteRule().plan(detection, materials, identity, workspace)
+        guard()
         effects = DesignEvolutionAbility().effects(plans, detection, materials, identity, workspace, policies)
-        applied = DesignEffectApplier(self.state, self.storage).apply(effects, identity, workspace, policies)
-        self.storage.record_processed_hash(chunk.content_hash, source.source_id, task.cursor_from, chunk.cursor_to)
-        self.storage.advance_source(workspace.workspace_id, source.source_id, chunk.cursor_to, chunk.content_hash, task.phase)
-        self._schedule_remainder(task, chunk.cursor_to)
-        publish = {"status": "not_requested"}
-        if applied["publish_resource_ids"] and self.services.publish_generated_revision_ids is not None:
-            publish = self.services.publish_generated_revision_ids(applied["publish_resource_ids"], identity)
-        self.storage.append_checkpoint(
-            {
-                "checkpoint_id": stable_id("checkpoint", f"{task.task_id}:{chunk.content_hash}"),
-                "window_id_hash": task.window_id_hash,
-                "workspace_id": workspace.workspace_id,
-                "trigger_reason": task.reason,
-                "processing_phase": task.phase,
-                "input_cursor_from": task.cursor_from,
-                "input_cursor_to": chunk.cursor_to,
-                "input_hash": chunk.content_hash,
-                "affected_resource_ids": applied["resource_ids"],
-                "unbound_candidate_ids": applied["unbound_candidate_ids"],
-                "admission_states": sorted({item.binding_status for item in detection.admissions}),
-                "artifact_ref_hashes": [sha256_text(value) for value in applied["artifact_refs"]],
-                "status": "completed",
-                "coverage": chunk.coverage,
-            }
+        guard()
+        applied = DesignEffectApplier(
+            self.state,
+            self.generated_assets,
+            self.generated_proposals,
+            scope_candidates,
+            self.scope_directory,
+        ).apply(
+            effects,
+            identity,
+            workspace,
+            policies,
+            execution_guard=guard,
         )
-        return {
-            "status": "ok",
-            "phase": task.phase,
+        guard()
+        processing_unit_id = str(projection["processing_unit_id"])
+        receipt = {
+            "store": "design_thinking",
+            "effect": "projection_governed",
+            "processing_unit_id": processing_unit_id,
+            "projection_digest": str(projection["projection_digest"]),
             "resource_ids": applied["resource_ids"],
             "unbound_candidate_ids": applied["unbound_candidate_ids"],
-            "publish": publish,
+            "generated_proposal_ids": applied["generated_proposal_ids"],
+            "effect_counts": applied["effect_counts"],
+        }
+        guard()
+        self.conversation_runtime.commit_processing_unit(
+            route_scope=self.route_scope,
+            processing_unit_id=processing_unit_id,
+            lease_token=str(projection["lease_token"]),
+            target_receipts=[receipt],
+            execution_guard=guard,
+        )
+        return {
+            "status": "ok",
+            "processing_unit_id": processing_unit_id,
+            "resource_ids": applied["resource_ids"],
+            "unbound_candidate_ids": applied["unbound_candidate_ids"],
+            "generated_proposal_ids": applied["generated_proposal_ids"],
             "design_activity": detection.is_design_activity,
             "plans": [item.action for item in plans],
             "effects": applied["effect_counts"],
-            "cursor_advanced": True,
+            "receipt": receipt,
         }
 
-    def _schedule_remainder(self, task: GovernanceTask, actual_cursor_to: int) -> None:
-        if actual_cursor_to < task.cursor_to:
-            self.storage.enqueue(
-                task.workspace_id,
-                task.phase,
-                "truncated_range_remainder",
-                source_id=task.source_id,
-                cursor_from=actual_cursor_to,
-                cursor_to=task.cursor_to,
-                priority=task.priority,
-            )
-            return
-        adoption = self.storage.adoption(task.workspace_id) or {}
-        self._schedule_ranges_for_source(task.workspace_id, task.source_id, adoption)
+    def _validate_projection(
+        self,
+        projection: dict[str, Any],
+        identity: Identity,
+        workspace: WorkspaceRecord,
+    ) -> None:
+        required = {"processing_unit_id", "lease_token", "projection_digest", "source_ref_id", "text"}
+        if any(not str(projection.get(key, "")) for key in required):
+            raise ValueError("design_projection_contract_incomplete")
+        if str(projection.get("actor_user_id", "")) != identity.user_id:
+            raise ValueError("design_projection_owner_mismatch")
+        coverage = dict(projection.get("coverage", {}))
+        if str(coverage.get("workspace_id", "")) != workspace.workspace_id:
+            raise ValueError("design_projection_workspace_mismatch")
+        if not coverage.get("opaque_source_only") or not coverage.get("source_ref_is_opaque"):
+            raise ValueError("design_projection_must_use_opaque_source")
 
-    def _schedule_ranges_for_source(self, workspace_id: str, source_id: str, adoption: dict[str, Any]) -> None:
-        source = adoption.get("sources", {}).get(source_id, {})
-        if source.get("access_status", "readable_now") != "readable_now":
-            return
-        last = int(source.get("last_processed_cursor", 0) or 0)
-        bootstrap = int(source.get("bootstrap_end_cursor", 0) or 0)
-        high = int(source.get("live_high_watermark", bootstrap) or bootstrap)
-        if last >= high:
-            return
-        phase = (
-            "backfill"
-            if last < bootstrap
-            else "incremental"
-            if source.get("metadata", {}).get("source_kind") == "hook_inbox"
-            else "catch_up"
+    def _governed_scope_candidates(
+        self,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+    ) -> list[dict[str, Any]]:
+        principal = AuthenticatedPrincipal.from_identity(identity)
+        records: dict[str, dict[str, Any]] = {}
+        try:
+            project = self.scope_directory.resolve_workspace_project_scope(
+                principal,
+                workspace.workspace_id,
+            )
+            records[project.scope_ref] = to_plain(project)
+        except (GovernanceAuthorizationError, GovernanceConflictError):
+            pass
+        owner = self.scope_directory.resolve_owner_private_scope(principal)
+        records[owner.scope_ref] = to_plain(owner)
+        page = self.scope_directory.list_authorized_governed_scopes(
+            principal,
+            "propose",
+            limit=100,
         )
-        target = min(bootstrap if phase == "backfill" else high, last + self.source_chunk_messages)
-        self.storage.enqueue(
-            workspace_id,
-            phase,
-            f"continue_{phase}",
-            source_id=source_id,
-            cursor_from=last,
-            cursor_to=target,
-            priority=45 if phase == "backfill" else 130 if phase == "incremental" else 120,
+        for raw in page.get("items", []):
+            if raw.get("scope_type") in {"project", "product", "owner_private_professional"}:
+                records[str(raw["scope_ref"])] = dict(raw)
+        result: list[dict[str, Any]] = []
+        current_workspace_ref = f"workspace:{workspace.workspace_id}"
+        for raw in records.values():
+            identity_refs = [str(item) for item in raw.get("identity_fact_refs", [])]
+            current_workspace = current_workspace_ref in identity_refs
+            result.append(
+                {
+                    "scope_type": str(raw.get("scope_type", "")),
+                    "scope_id": str(raw.get("subject_id", "")),
+                    "scope_ref": str(raw.get("scope_ref", "")),
+                    "display_name": str(raw.get("subject_id", "")),
+                    "aliases": [],
+                    "source_workspace_id": workspace.workspace_id if current_workspace else "",
+                    "source_workspace_ids": [
+                        item.removeprefix("workspace:")
+                        for item in identity_refs
+                        if item.startswith("workspace:")
+                    ],
+                    "binding_evidence_refs": [],
+                    "acl_version": int(raw.get("acl_version", 0) or 0),
+                    "lifecycle_epoch": int(raw.get("lifecycle_epoch", 0) or 0),
+                    "lifecycle_status": str(raw.get("lifecycle_status", "")),
+                    "current_workspace": current_workspace,
+                    "owner_private": raw.get("scope_type") == "owner_private_professional",
+                }
+            )
+        result.sort(
+            key=lambda item: (
+                not bool(item["current_workspace"]),
+                bool(item["owner_private"]),
+                item["scope_ref"],
+            )
         )
+        return result
+
+    def _prune_candidates(
+        self,
+        retention_days: int,
+        *,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        fence = ExecutionFence.coerce(execution_guard)
+        fence.force()
+        guard = fence.checkpoint
+        days = max(1, int(retention_days))
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        removed = 0
+        for name in ("candidates.json", "unbound-candidates.json"):
+            guard()
+            path = self.state.paths.runtime_design_thinking / name
+            with self.state.store.lock():
+                fence.force()
+                data = self.state.store.read_json(path, {"candidates": {}})
+                before = dict(data.get("candidates", {}))
+                kept: dict[str, Any] = {}
+                for key, item in before.items():
+                    guard()
+                    stamp = str(
+                        item.get("last_seen_at")
+                        or item.get("updated_at")
+                        or item.get("first_seen_at")
+                        or ""
+                    )
+                    try:
+                        observed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                        if observed.tzinfo is None:
+                            observed = observed.replace(tzinfo=timezone.utc)
+                    except ValueError:
+                        kept[key] = item
+                        continue
+                    if observed >= cutoff:
+                        kept[key] = item
+                removed += len(before) - len(kept)
+                if len(kept) != len(before):
+                    fence.force()
+                    self.state.store.write_json(path, {"updated_at": now_iso(), "candidates": kept})
+                    fence.force()
+            if len(kept) != len(before):
+                fence.force()
+        fence.force()
+        return {"status": "ok", "retention_days": days, "removed": removed}
 
     def _skipped(self, event: ContextEvent, reason: str, status: str = "skipped") -> dict[str, Any]:
         return {
@@ -671,28 +638,94 @@ class DesignThinkingRouteEngine:
             "runtime_summary": {"reason": reason},
         }
 
+    def _reconcile_generated_proposals(
+        self,
+        workspace: WorkspaceRecord,
+        *,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        fence = ExecutionFence.coerce(execution_guard)
+        fence.force()
+        guard = fence.checkpoint
+        applied_bindings = 0
+        resources = self.state.list_resources()
+        fence.force()
+        for resource in resources:
+            guard()
+            metadata = resource.source.metadata
+            if (
+                resource.resource_type != "design_evolution"
+                or metadata.get("manifest_kind") != "generated_route_asset"
+                or metadata.get("identity_kind") != "local_generated_asset"
+                or (
+                    resource.workspace_id != workspace.workspace_id
+                    and workspace.workspace_id not in metadata.get("source_workspace_ids", [])
+                )
+            ):
+                continue
+            binding = self.generated_assets.get_canonical_binding(self.route_scope, resource.resource_id)
+            guard()
+            expected = {
+                "canonical_binding_status": binding.binding_status,
+                "canonical_resource_id": binding.canonical_resource_id,
+                "accepted_canonical_revision": binding.accepted_canonical_revision,
+                "accepted_canonical_content_hash": binding.accepted_canonical_content_hash,
+                "generated_receipt_cursor": binding.receipt_cursor,
+            }
+            if any(metadata.get(key) != value for key, value in expected.items()):
+                metadata.update(expected)
+                resource.updated_at = now_iso()
+                fence.force()
+                self.state.upsert_resource(resource)
+                fence.force()
+                applied_bindings += 1
+        fence.force()
+        pending = self.generated_proposals.list_pending()
+        fence.force()
+        return {
+            "status": "ok",
+            "pending_proposal_count": len(pending),
+            "applied_binding_count": applied_bindings,
+        }
+
 
 class DesignSourceCollector:
-    def __init__(self, state: LocalState, storage: DesignThinkingStorage):
+    def __init__(
+        self,
+        state: LocalState,
+        generated_assets: LocalGeneratedAssetRepository,
+        scope_candidates: list[dict[str, Any]],
+    ):
         self.state = state
-        self.storage = storage
+        self.generated_assets = generated_assets
+        self.scope_candidates = [dict(item) for item in scope_candidates]
 
     def collect(self, workspace: WorkspaceRecord, chunk, identity: Identity) -> dict[str, Any]:
         notes: list[dict[str, Any]] = []
+        allowed_scope_refs = {
+            str(item.get("scope_ref", ""))
+            for item in self.scope_candidates
+            if item.get("scope_ref")
+        }
         for resource in self.state.list_resources():
+            metadata = resource.source.metadata
             if (
                 resource.resource_type != "design_evolution"
                 or resource.owner_user_id != identity.user_id
-                or resource.source.metadata.get("binding_status") != "bound"
-                or resource.source.metadata.get("submission_mode")
-                not in {"design_change_proposal", "central_canonical_revision"}
+                or metadata.get("binding_status") != "bound"
+                or metadata.get("manifest_kind") != "generated_route_asset"
+                or metadata.get("identity_kind") != "local_generated_asset"
+                or metadata.get("governed_scope_ref") not in allowed_scope_refs
             ):
                 continue
-            revision = self.state.read_generated_revision(resource.resource_id)
+            revision = self.generated_assets.read_local_head(
+                "design_thinking",
+                resource.resource_id,
+                "latest_local",
+            )
             if revision is None:
                 continue
             summary, evolution = split_design_content(revision.content)
-            metadata = resource.source.metadata
             notes.append(
                 {
                     "resource_id": resource.resource_id,
@@ -710,19 +743,20 @@ class DesignSourceCollector:
                     "aliases": list(metadata.get("object_aliases", [])),
                     "governed_scope_type": str(metadata.get("governed_scope_type", "")),
                     "governed_scope_id": str(metadata.get("governed_scope_id", resource.workspace_id)),
+                    "governed_scope_ref": str(metadata.get("governed_scope_ref", "")),
+                    "scope_acl_version": int(metadata.get("scope_acl_version", 0) or 0),
+                    "scope_lifecycle_epoch": int(metadata.get("scope_lifecycle_epoch", 0) or 0),
                     "scope_relation": str(metadata.get("scope_relation", "existing_scope")),
                     "binding_basis": list(metadata.get("binding_basis", ["existing_note"])),
                     "binding_status": "bound",
                     "source_workspace_ids": list(metadata.get("source_workspace_ids", [])),
-                    "proposal_only": metadata.get("submission_mode") == "design_change_proposal",
+                    "proposal_only": metadata.get("canonical_binding_status") != "bound",
                 }
             )
-        artifact_hints = [
-            hint
-            for window in self.storage.windows_for_workspace(workspace.workspace_id)
-            for hint in window.related_artifact_hints
-        ]
-        for resource in self.state.list_resources():
+        artifact_hints: list[dict[str, Any]] = []
+        for resource in self.state.list_artifact_views(
+            route_scope="design_thinking"
+        ):
             if (
                 resource.resource_type != "design_artifact"
                 or resource.workspace_id != workspace.workspace_id
@@ -755,8 +789,9 @@ class DesignSourceCollector:
                 continue
             artifact_hints.append(
                 {
-                    "relative_path": member.get("relative_path", ""),
-                    "content_hash": member.get("content_hash", ""),
+                    "relative_path": member.get("binding_display", ""),
+                    "resource_id": dict(member.get("artifact_ref", {})).get("artifact_id", ""),
+                    "content_hash": member.get("full_version_digest", ""),
                     "design_domain": member.get("design_domain", ""),
                     "object_kind": member.get("object_kind", ""),
                     "object_level": "child_detail",
@@ -795,37 +830,14 @@ class DesignSourceCollector:
             {"candidates": {}},
         )
         repo_fingerprint = repo_fingerprint_for_path(Path(workspace.root_path))
-        scope_candidates: list[dict[str, Any]] = [
-            {
-                "scope_type": "project",
-                "scope_id": workspace.workspace_id,
-                "display_name": workspace.display_name,
-                "aliases": [workspace.display_name, Path(workspace.root_path).name],
-                "source_workspace_id": workspace.workspace_id,
-                "binding_evidence_refs": [
-                    f"artifact:{item['relative_path']}"
-                    for item in artifact_hints
-                    if item.get("governed_artifact")
-                ][:50],
-                "workspace_identity_is_provenance_only": True,
-            }
-        ]
-        seen_scopes = {("project", workspace.workspace_id)}
-        for note in notes:
-            key = (str(note.get("governed_scope_type", "")), str(note.get("governed_scope_id", "")))
-            if not all(key) or key in seen_scopes:
-                continue
-            seen_scopes.add(key)
-            scope_candidates.append(
-                {
-                    "scope_type": key[0],
-                    "scope_id": key[1],
-                    "display_name": str(note.get("canonical_name", "")),
-                    "aliases": list(note.get("aliases", [])),
-                    "source_workspace_id": "",
-                    "binding_evidence_refs": [f"existing_note:{note['resource_id']}"],
-                }
-            )
+        scope_candidates = [dict(item) for item in self.scope_candidates]
+        for candidate in scope_candidates:
+            candidate["binding_evidence_refs"] = [
+                f"artifact:{item['relative_path']}"
+                for item in artifact_hints
+                if item.get("governed_artifact")
+            ][:50]
+            candidate["workspace_identity_is_provenance_only"] = True
         return {
             "source_ref": {
                 "source_type": "chat_window_delta",
@@ -944,12 +956,9 @@ class DesignRouteRule:
                     )
                 )
                 continue
-            resource_id = candidate.matched_resource_id or stable_design_resource_id(
-                identity.user_id,
-                candidate.governed_scope_type,
-                candidate.governed_scope_id,
-                candidate.design_domain,
-                candidate.object_key,
+            resource_id = (
+                candidate.matched_resource_id
+                or LocalGeneratedAssetRepository.allocate_local_resource_id()
             )
             plans.append(
                 DesignPlan(
@@ -1035,9 +1044,19 @@ class DesignEvolutionAbility:
 
 
 class DesignEffectApplier:
-    def __init__(self, state: LocalState, storage: DesignThinkingStorage):
+    def __init__(
+        self,
+        state: LocalState,
+        generated_assets: LocalGeneratedAssetRepository,
+        generated_proposals: GeneratedProposalOutbox,
+        scope_candidates: list[dict[str, Any]],
+        scope_directory: GovernedScopeDirectory,
+    ):
         self.state = state
-        self.storage = storage
+        self.generated_assets = generated_assets
+        self.generated_proposals = generated_proposals
+        self.scope_candidates = [dict(item) for item in scope_candidates]
+        self.scope_directory = scope_directory
 
     def apply(
         self,
@@ -1045,13 +1064,17 @@ class DesignEffectApplier:
         identity: Identity,
         workspace: WorkspaceRecord,
         policies: LocalPolicies,
+        *,
+        execution_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
+        guard = execution_guard or (lambda: None)
         resource_ids: list[str] = []
-        publish_ids: list[str] = []
+        proposal_ids: list[str] = []
         artifact_refs: list[str] = []
         unbound_candidate_ids: list[str] = []
         counts: dict[str, int] = {}
         for effect in effects:
+            guard()
             counts[effect.effect_type] = counts.get(effect.effect_type, 0) + 1
             if effect.effect_type == "WriteDesignNegativeCache":
                 self._negative_cache(effect.payload)
@@ -1060,15 +1083,22 @@ class DesignEffectApplier:
             elif effect.effect_type == "RetainUnboundDesignCandidate":
                 unbound_candidate_ids.append(self._retain_unbound_candidate(effect.payload))
             elif effect.effect_type == "UpsertDesignEvolutionNote":
-                result = self._upsert_note(effect.payload, identity, workspace, policies)
+                result = self._upsert_note(
+                    effect.payload,
+                    identity,
+                    workspace,
+                    policies,
+                    execution_guard=guard,
+                )
                 if result.get("changed"):
                     resource_ids.append(result["resource_id"])
                     artifact_refs.extend(result.get("artifact_refs", []))
-                    if result.get("queue_publish"):
-                        publish_ids.append(result["resource_id"])
+                    if result.get("proposal_id"):
+                        proposal_ids.append(result["proposal_id"])
+            guard()
         return {
             "resource_ids": sorted(set(resource_ids)),
-            "publish_resource_ids": sorted(set(publish_ids)),
+            "generated_proposal_ids": sorted(set(proposal_ids)),
             "artifact_refs": sorted(set(artifact_refs)),
             "unbound_candidate_ids": sorted(set(unbound_candidate_ids)),
             "effect_counts": counts,
@@ -1080,56 +1110,125 @@ class DesignEffectApplier:
         identity: Identity,
         workspace: WorkspaceRecord,
         policies: LocalPolicies,
+        *,
+        execution_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
+        guard = execution_guard or (lambda: None)
+        guard()
         resource_id = str(payload["resource_id"])
         candidate = payload["candidate"]
+        processing_unit_id = stable_id(
+            "design_effect",
+            json.dumps(
+                {
+                    "object_key": candidate.get("object_key", ""),
+                    "source_hashes": sorted(payload.get("source_hashes", [])),
+                    "source_workspace_ids": sorted(payload.get("source_workspace_ids", [])),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+        )
+        replay_resource_id = self.generated_assets.resource_id_for_processing_unit(
+            "design_thinking",
+            processing_unit_id,
+        )
+        if replay_resource_id:
+            resource_id = replay_resource_id
         if (
             candidate.get("binding_status") != "bound"
             or candidate.get("design_domain") not in {"product", "technology", "art"}
             or not candidate.get("object_key")
-            or candidate.get("governed_scope_type") not in {"project", "product"}
+            or candidate.get("governed_scope_type") not in {
+                "project",
+                "product",
+                "owner_private_professional",
+            }
             or not candidate.get("governed_scope_id")
             or candidate.get("scope_relation") not in {"current_scope", "existing_scope"}
             or not candidate.get("binding_basis")
             or not candidate.get("binding_evidence_refs")
         ):
             raise ValueError("formal_design_note_requires_bound_persistent_object")
+        governed_scope_type = str(candidate["governed_scope_type"])
+        governed_scope_id = str(candidate["governed_scope_id"])
+        governed_scope_ref = str(candidate.get("governed_scope_ref", ""))
+        scope_acl_version = int(candidate.get("scope_acl_version", 0) or 0)
+        scope_lifecycle_epoch = int(candidate.get("scope_lifecycle_epoch", 0) or 0)
+        scope_attestation = next(
+            (
+                item
+                for item in self.scope_candidates
+                if item.get("scope_ref") == governed_scope_ref
+                and item.get("scope_type") == governed_scope_type
+                and item.get("scope_id") == governed_scope_id
+                and int(item.get("acl_version", 0) or 0) == scope_acl_version
+                and int(item.get("lifecycle_epoch", 0) or 0) == scope_lifecycle_epoch
+                and item.get("lifecycle_status") == "active"
+            ),
+            None,
+        )
+        if scope_attestation is None:
+            raise ValueError("formal_design_note_scope_attestation_stale")
+        self.scope_directory.authorize_governed_scope(
+            AuthenticatedPrincipal.from_identity(identity),
+            governed_scope_ref,
+            "propose",
+            scope_acl_version,
+            scope_lifecycle_epoch,
+        )
+        guard()
         content = render_design_content(candidate["subject"], candidate["summary"], candidate["evolution_text"])
         content_hash = sha256_text(content)
-        latest = self.state.read_generated_revision(resource_id)
         existing = self.state.find_resource(resource_id)
+        asset = self.generated_assets.get_asset("design_thinking", resource_id)
+        if asset is None:
+            if existing is not None:
+                raise ValueError("generated_asset_projection_without_durable_asset")
+            guard()
+            asset = self.generated_assets.create_asset(
+                "design_thinking",
+                "design_evolution",
+                identity.user_id,
+                local_resource_id=resource_id,
+            )
+        latest = self.generated_assets.read_local_head("design_thinking", resource_id, "latest_local")
         content_changed = latest is None or latest.content_hash != content_hash
         if content_changed:
             revision_number = (latest.revision + 1) if latest else 1
-            revision = GeneratedContentRevision(
-                resource_id=resource_id,
-                revision=revision_number,
-                parent_revision=latest.revision if latest else 0,
-                base_content_hash=latest.content_hash if latest else "",
-                content=content,
-                content_hash=content_hash,
+            guard()
+            revision = self.generated_assets.append_local_revision(
+                "design_thinking",
+                resource_id,
+                content,
+                processing_unit_id=processing_unit_id,
+                expected_parent_revision=latest.revision if latest else 0,
+                expected_parent_content_hash=latest.content_hash if latest else "",
                 governance_run_id=stable_id("governance", f"{resource_id}:{revision_number}:{content_hash}"),
                 source_hashes=list(payload.get("source_hashes", [])),
                 artifact_refs=list(candidate.get("artifact_refs", [])),
-                coverage=dict(payload.get("coverage", {})),
+                route_payload={"coverage": dict(payload.get("coverage", {}))},
             )
-            self.state.persist_generated_revision(revision)
+            revision_number = revision.revision
         else:
             assert latest is not None
             revision_number = latest.revision
             revision = latest
-        governed_scope_type = str(candidate["governed_scope_type"])
-        governed_scope_id = str(candidate["governed_scope_id"])
         principals = [f"user:{identity.user_id}"]
-        shared = bool(policies.share_enabled and governed_scope_type == "project")
+        shared = bool(
+            policies.share_enabled
+            and governed_scope_type in {"project", "product"}
+            and not scope_attestation.get("owner_private")
+        )
         if shared:
-            principals.append(f"workspace:{governed_scope_id}")
-        previous_persistence = str(existing.source.metadata.get("persistence_status", "")) if existing else ""
-        persistence = (
-            "pending_backup"
-            if policies.upload_enabled and policies.team_broker_enabled and (content_changed or previous_persistence != "centrally_persisted")
-            else "centrally_persisted"
-            if policies.upload_enabled and policies.team_broker_enabled
+            principals.append(f"scope:{governed_scope_ref}")
+        canonical_binding = self.generated_assets.get_canonical_binding("design_thinking", resource_id)
+        proposal_state = (
+            "queued"
+            if policies.upload_enabled and policies.team_broker_enabled and content_changed
+            else canonical_binding.binding_status
+            if canonical_binding.binding_status != "local_only"
             else "local_only"
         )
         tags = dedupe_strings([*candidate.get("tags", []), "design-evolution", *candidate.get("module_terms", [])], 20)
@@ -1176,11 +1275,6 @@ class DesignEffectApplier:
         coverage = dict(payload.get("coverage", {}))
         evidence_window_start = str(coverage.get("evidence_window_start", ""))
         evidence_window_end = str(coverage.get("evidence_window_end", ""))
-        preserved_central_metadata = {
-            key: value
-            for key, value in (existing.source.metadata.items() if existing and not content_changed else [])
-            if key.startswith("central_")
-        }
         resource = ResourceManifest(
             resource_id=resource_id,
             resource_type="design_evolution",
@@ -1192,14 +1286,12 @@ class DesignEffectApplier:
             visibility="workspace" if shared else "private",
             source=ResourceSource(
                 source_type="generated_route_asset",
-                locator="",
-                path_display="Design Evolution Note",
-                repo_fingerprint="",
-                relative_path="",
                 last_known_hash=content_hash,
                 metadata={
-                    **preserved_central_metadata,
+                    "manifest_kind": "generated_route_asset",
+                    "identity_kind": "local_generated_asset",
                     "route_scope": "design_thinking",
+                    "resource_ref": resource_id,
                     "design_domain": candidate["design_domain"],
                     "object_kind": candidate["object_kind"],
                     "design_object_key": candidate["object_key"],
@@ -1207,6 +1299,9 @@ class DesignEffectApplier:
                     "object_aliases": object_aliases,
                     "governed_scope_type": governed_scope_type,
                     "governed_scope_id": governed_scope_id,
+                    "governed_scope_ref": governed_scope_ref,
+                    "scope_acl_version": scope_acl_version,
+                    "scope_lifecycle_epoch": scope_lifecycle_epoch,
                     "scope_relation": candidate.get("scope_relation", ""),
                     "binding_basis": dedupe_strings(candidate.get("binding_basis", []), 8),
                     "binding_status": "bound",
@@ -1217,17 +1312,22 @@ class DesignEffectApplier:
                     "object_level": candidate.get("object_level", ""),
                     "standalone_value": candidate.get("standalone_value", ""),
                     "parent_object_key": candidate.get("parent_object_key", ""),
-                    "submission_mode": "design_change_proposal",
-                    "proposal_schema_version": "design_change_proposal.v1",
-                    "proposal_id": stable_id(
-                        "design_proposal",
-                        f"{resource_id}:{revision_number}:{content_hash}:{':'.join(payload.get('source_hashes', []))}",
+                    "proposal_kind": "generated_change_proposal",
+                    "proposal_state": proposal_state,
+                    "revision_ref": {
+                        "local_revision": revision_number,
+                        "local_content_hash": content_hash,
+                    },
+                    "parent_local_revision": revision.parent_revision,
+                    "base_local_content_hash": revision.base_content_hash,
+                    "exact_content_ref": (
+                        f"generated:design_thinking:{resource_id}:{revision_number}:{content_hash}"
                     ),
-                    "revision": revision_number,
-                    "parent_revision": revision.parent_revision,
-                    "base_content_hash": revision.base_content_hash,
-                    "latest_content_ref": f"generated:{resource_id}:latest",
-                    "persistence_status": persistence,
+                    "canonical_binding_status": canonical_binding.binding_status,
+                    "canonical_resource_id": canonical_binding.canonical_resource_id,
+                    "accepted_canonical_revision": canonical_binding.accepted_canonical_revision,
+                    "accepted_canonical_content_hash": canonical_binding.accepted_canonical_content_hash,
+                    "generated_receipt_cursor": canonical_binding.receipt_cursor,
                     "source_window_hashes": source_window_hashes,
                     "artifact_refs": artifact_list,
                     "artifact_members": artifact_members,
@@ -1243,8 +1343,8 @@ class DesignEffectApplier:
                 },
             ),
             content_strategy=ContentStrategy(
-                mode="snapshot_authorized",
-                snapshot_policy="full_snapshot",
+                mode="reference_only",
+                snapshot_policy="none",
                 max_bytes=max(262144, len(content.encode("utf-8")) + 1024),
                 allowed_load_modes=["summary", "search", "line_range", "full_text"],
             ),
@@ -1284,24 +1384,94 @@ class DesignEffectApplier:
             or existing.source.metadata.get("object_aliases", []) != object_aliases
             or existing.source.metadata.get("governed_scope_type", "") != governed_scope_type
             or existing.source.metadata.get("governed_scope_id", "") != governed_scope_id
+            or existing.source.metadata.get("governed_scope_ref", "") != governed_scope_ref
+            or int(existing.source.metadata.get("scope_acl_version", 0) or 0) != scope_acl_version
+            or int(existing.source.metadata.get("scope_lifecycle_epoch", 0) or 0) != scope_lifecycle_epoch
             or existing.source.metadata.get("artifact_refs", []) != artifact_list
             or existing.source.metadata.get("artifact_members", []) != artifact_members
-            or existing.source.metadata.get("persistence_status", "") != persistence
             or existing.source.metadata.get("last_evidence_at", "") != evidence_window_end
             or existing.source.metadata.get("history_since_at", "") != str(coverage.get("history_since_at", ""))
         )
+        should_propose = bool(
+            policies.upload_enabled
+            and policies.team_broker_enabled
+            and (
+                content_changed
+                or manifest_changed
+                or canonical_binding.binding_status != "bound"
+                or canonical_binding.accepted_canonical_content_hash != content_hash
+            )
+        )
+        resource.source.metadata["proposal_state"] = "queued" if should_propose else proposal_state
+        proposal_projection_changed = (
+            existing is None
+            or existing.source.metadata.get("proposal_state") != resource.source.metadata["proposal_state"]
+        )
+        if manifest_changed or proposal_projection_changed:
+            guard()
+            asset = self.generated_assets.update_manifest(
+                "design_thinking",
+                resource_id,
+                generated_manifest_payload(resource),
+                expected_control_revision=asset.control_revision,
+            )
+        guard()
         self.state.upsert_resource(resource)
-        should_publish = bool(policies.upload_enabled and policies.team_broker_enabled and (content_changed or manifest_changed))
-        if should_publish:
-            self.storage.queue_publish(resource_id, revision_number, content_hash)
-            self.storage.queue_route_hint(resource)
-        self.storage.update_local_index(resource)
+        proposal_id = ""
+        if should_propose:
+            guard()
+            route_payload = {
+                "manifest": generated_manifest_payload(resource),
+                "change_kind": "create" if revision_number == 1 else "extend",
+                "design_object": {
+                    "design_domain": candidate["design_domain"],
+                    "object_kind": candidate["object_kind"],
+                    "design_object_key": candidate["object_key"],
+                    "canonical_name": candidate["canonical_name"],
+                    "governed_scope_type": governed_scope_type,
+                    "governed_scope_id": governed_scope_id,
+                    "governed_scope_ref": governed_scope_ref,
+                    "scope_acl_version": scope_acl_version,
+                    "scope_lifecycle_epoch": scope_lifecycle_epoch,
+                    "binding_evidence_hashes": binding_evidence_hashes,
+                },
+            }
+            route_payload_digest = sha256_text(
+                json.dumps(route_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            )
+            proposal_id = stable_id(
+                "generated_proposal",
+                f"design_thinking:{resource_id}:{revision_number}:{content_hash}:{route_payload_digest}",
+            )
+            proposal = self.generated_proposals.enqueue(
+                GeneratedChangeProposal(
+                    proposal_id=proposal_id,
+                    route_scope="design_thinking",
+                    local_resource_id=resource_id,
+                    local_revision=revision_number,
+                    local_content_hash=content_hash,
+                    proposed_content_body=revision.content,
+                    resource_type="design_evolution",
+                    owner_user_id=identity.user_id,
+                    origin_endpoint_id=identity.local_device_id,
+                    canonical_resource_id=canonical_binding.canonical_resource_id,
+                    base_canonical_revision=canonical_binding.accepted_canonical_revision,
+                    base_canonical_content_hash=canonical_binding.accepted_canonical_content_hash,
+                    governed_scope_ref=governed_scope_ref,
+                    expected_acl_version=scope_acl_version,
+                    observed_scope_lifecycle_epoch=scope_lifecycle_epoch,
+                    route_payload=route_payload,
+                    source_fingerprints=list(payload.get("source_hashes", [])),
+                )
+            )
+            proposal_id = proposal.proposal_id
+        guard()
         self._remove_candidates_for_object(candidate["object_key"], candidate.get("matched_candidate_id", ""))
         return {
-            "changed": content_changed or manifest_changed,
+            "changed": content_changed or manifest_changed or proposal_projection_changed,
             "resource_id": resource_id,
             "artifact_refs": artifact_list,
-            "queue_publish": should_publish,
+            "proposal_id": proposal_id,
         }
 
     def _artifact_members_for_refs(self, refs: list[str], workspace_id: str) -> list[dict[str, Any]]:
@@ -1311,18 +1481,20 @@ class DesignEffectApplier:
             {"members": {}},
         )
         for member in data.get("members", {}).values():
-            relative = str(member.get("relative_path", ""))
+            relative = str(member.get("binding_display", ""))
             if member.get("workspace_id") != workspace_id or member.get("status") != "active" or relative not in refs:
                 continue
             by_path[relative] = {
                 "relative_path": relative,
-                "content_hash": member.get("content_hash", ""),
+                "content_hash": member.get("full_version_digest", ""),
                 "title": member.get("title", ""),
                 "document_role": member.get("document_role", "unknown"),
                 "module_terms": member.get("module_terms", []),
                 "parent_object_key": member.get("parent_object_key", ""),
             }
-        for resource in self.state.list_resources():
+        for resource in self.state.list_artifact_views(
+            route_scope="design_thinking"
+        ):
             relative = resource.source.relative_path
             if (
                 resource.resource_type != "design_artifact"
@@ -1343,92 +1515,196 @@ class DesignEffectApplier:
 
     def _negative_cache(self, payload: dict[str, Any]) -> None:
         path = self.state.paths.cache / "design-thinking" / "negative-cache.json"
-        data = self.state.store.read_json(path, {"items": {}})
-        items = dict(data.get("items", {}))
         cache_key = (
             stable_id("negative", f"{payload['input_hash']}:{payload.get('object_key', '')}")
             if payload.get("object_key")
             else str(payload["input_hash"])
         )
-        items[cache_key] = {
-            "input_hash": payload["input_hash"],
-            "reason": payload.get("reason", "not_design_activity"),
-            "object_key": payload.get("object_key", ""),
-            "canonical_name": payload.get("canonical_name", ""),
-            "admission_state": payload.get("admission_state", "rejected"),
-            "route_scope": "design_thinking",
-            "updated_at": now_iso(),
-            "raw_text_persisted": False,
-        }
-        self.state.store.write_json(path, {"updated_at": now_iso(), "items": items})
+        with self.state.store.lock():
+            data = self.state.store.read_json(path, {"items": {}})
+            items = dict(data.get("items", {}))
+            items[cache_key] = {
+                "input_hash": payload["input_hash"],
+                "reason": payload.get("reason", "not_design_activity"),
+                "object_key": payload.get("object_key", ""),
+                "canonical_name": payload.get("canonical_name", ""),
+                "admission_state": payload.get("admission_state", "rejected"),
+                "route_scope": "design_thinking",
+                "updated_at": now_iso(),
+                "raw_text_persisted": False,
+            }
+            self.state.store.write_json(path, {"updated_at": now_iso(), "items": items})
 
     def _retain_candidate(self, payload: dict[str, Any]) -> None:
         path = self.state.paths.runtime_design_thinking / "candidates.json"
-        data = self.state.store.read_json(path, {"candidates": {}})
-        candidates = dict(data.get("candidates", {}))
-        candidates[str(payload["candidate_id"])] = {**payload, "updated_at": now_iso(), "raw_transcript_persisted": False}
-        self.state.store.write_json(path, {"updated_at": now_iso(), "candidates": candidates})
+        with self.state.store.lock():
+            data = self.state.store.read_json(path, {"candidates": {}})
+            candidates = dict(data.get("candidates", {}))
+            candidates[str(payload["candidate_id"])] = {
+                **payload,
+                "updated_at": now_iso(),
+                "raw_transcript_persisted": False,
+            }
+            self.state.store.write_json(path, {"updated_at": now_iso(), "candidates": candidates})
 
     def _retain_unbound_candidate(self, payload: dict[str, Any]) -> str:
         path = self.state.paths.runtime_design_thinking / "unbound-candidates.json"
-        data = self.state.store.read_json(path, {"candidates": {}})
-        candidates = dict(data.get("candidates", {}))
         candidate_id = str(payload["candidate_id"])
-        existing = dict(candidates.get(candidate_id, {}))
-        candidates[candidate_id] = {
-            "candidate_id": candidate_id,
-            "owner_user_id": payload.get("owner_user_id", ""),
-            "binding_status": "unbound",
-            "scope_relation": payload.get("scope_relation", "unspecified"),
-            "binding_basis": [],
-            "design_domain": payload.get("design_domain", ""),
-            "object_kind": payload.get("object_kind", ""),
-            "object_level": payload.get("object_level", ""),
-            "standalone_value": payload.get("standalone_value", ""),
-            "parent_object_key": payload.get("parent_object_key", ""),
-            "object_key": payload.get("object_key", ""),
-            "canonical_name": payload.get("canonical_name", ""),
-            "aliases": dedupe_strings([*existing.get("aliases", []), *payload.get("aliases", [])], 12),
-            "persistence_reason": payload.get("persistence_reason", ""),
-            "design_value_summary": payload.get("design_value_summary", ""),
-            "missing_binding_evidence": payload.get("missing_binding_evidence", ""),
-            "matched_candidate_id": payload.get("matched_candidate_id", ""),
-            "confidence": payload.get("confidence", 0.0),
-            "binding_evidence_refs": [],
-            "artifact_refs": dedupe_strings([*existing.get("artifact_refs", []), *payload.get("artifact_refs", [])], 50),
-            "source_hashes": dedupe_strings([*existing.get("source_hashes", []), *payload.get("source_hashes", [])], 100),
-            "source_window_hashes": dedupe_strings(
-                [*existing.get("source_window_hashes", []), *payload.get("source_window_hashes", [])],
-                100,
-            ),
-            "source_workspace_ids": dedupe_strings(
-                [*existing.get("source_workspace_ids", []), *payload.get("source_workspace_ids", [])],
-                50,
-            ),
-            "input_hash": payload.get("input_hash", ""),
-            "first_seen_at": existing.get("first_seen_at") or now_iso(),
-            "last_seen_at": now_iso(),
-            "times_seen": int(existing.get("times_seen", 0) or 0) + 1,
-            "raw_transcript_persisted": False,
-            "central_publish_allowed": False,
-        }
-        self.state.store.write_json(path, {"updated_at": now_iso(), "candidates": candidates})
+        with self.state.store.lock():
+            data = self.state.store.read_json(path, {"candidates": {}})
+            candidates = dict(data.get("candidates", {}))
+            existing = dict(candidates.get(candidate_id, {}))
+            candidates[candidate_id] = {
+                "candidate_id": candidate_id,
+                "owner_user_id": payload.get("owner_user_id", ""),
+                "binding_status": "unbound",
+                "scope_relation": payload.get("scope_relation", "unspecified"),
+                "binding_basis": [],
+                "design_domain": payload.get("design_domain", ""),
+                "object_kind": payload.get("object_kind", ""),
+                "object_level": payload.get("object_level", ""),
+                "standalone_value": payload.get("standalone_value", ""),
+                "parent_object_key": payload.get("parent_object_key", ""),
+                "object_key": payload.get("object_key", ""),
+                "canonical_name": payload.get("canonical_name", ""),
+                "aliases": dedupe_strings([*existing.get("aliases", []), *payload.get("aliases", [])], 12),
+                "persistence_reason": payload.get("persistence_reason", ""),
+                "design_value_summary": payload.get("design_value_summary", ""),
+                "missing_binding_evidence": payload.get("missing_binding_evidence", ""),
+                "matched_candidate_id": payload.get("matched_candidate_id", ""),
+                "confidence": payload.get("confidence", 0.0),
+                "binding_evidence_refs": [],
+                "artifact_refs": dedupe_strings([*existing.get("artifact_refs", []), *payload.get("artifact_refs", [])], 50),
+                "source_hashes": dedupe_strings([*existing.get("source_hashes", []), *payload.get("source_hashes", [])], 100),
+                "source_window_hashes": dedupe_strings(
+                    [*existing.get("source_window_hashes", []), *payload.get("source_window_hashes", [])],
+                    100,
+                ),
+                "source_workspace_ids": dedupe_strings(
+                    [*existing.get("source_workspace_ids", []), *payload.get("source_workspace_ids", [])],
+                    50,
+                ),
+                "input_hash": payload.get("input_hash", ""),
+                "first_seen_at": existing.get("first_seen_at") or now_iso(),
+                "last_seen_at": now_iso(),
+                "times_seen": int(existing.get("times_seen", 0) or 0) + 1,
+                "raw_transcript_persisted": False,
+                "central_publish_allowed": False,
+            }
+            self.state.store.write_json(path, {"updated_at": now_iso(), "candidates": candidates})
         return candidate_id
 
     def _remove_candidates_for_object(self, object_key: str, matched_candidate_id: str = "") -> None:
         normalized = " ".join(str(object_key).casefold().split())
         for name in ("candidates.json", "unbound-candidates.json"):
             path = self.state.paths.runtime_design_thinking / name
-            data = self.state.store.read_json(path, {"candidates": {}})
-            before = dict(data.get("candidates", {}))
-            candidates = {
-                key: value
-                for key, value in before.items()
-                if key != matched_candidate_id
-                and " ".join(str(value.get("object_key", "")).casefold().split()) != normalized
-            }
-            if len(candidates) != len(before):
-                self.state.store.write_json(path, {"updated_at": now_iso(), "candidates": candidates})
+            with self.state.store.lock():
+                data = self.state.store.read_json(path, {"candidates": {}})
+                before = dict(data.get("candidates", {}))
+                candidates = {
+                    key: value
+                    for key, value in before.items()
+                    if key != matched_candidate_id
+                    and " ".join(str(value.get("object_key", "")).casefold().split()) != normalized
+                }
+                if len(candidates) != len(before):
+                    self.state.store.write_json(path, {"updated_at": now_iso(), "candidates": candidates})
+
+
+def projection_as_chunk(projection: dict[str, Any], workspace_id: str) -> TranscriptChunk:
+    cursor_from, cursor_to = projection_cursor_bounds(str(projection.get("cursor_range", "")))
+    text = str(projection["text"])
+    source_ref_id = str(projection["source_ref_id"])
+    occurred_at = str(projection.get("occurred_at", ""))
+    content_hash = str(projection.get("content_digest", "")) or sha256_text(text)
+    source = TranscriptSource(
+        source_id=source_ref_id,
+        agent_name="governed_conversation",
+        locator="",
+        workspace_id=workspace_id,
+        end_cursor=cursor_to,
+        binding_evidence=[],
+        metadata={
+            "source_kind": "governed_projection",
+            "projection_version": str(projection.get("projection_version", "")),
+            "source_ref_is_opaque": True,
+        },
+    )
+    messages = [
+        TranscriptMessage(
+            cursor=int(item.get("cursor", cursor_to) or cursor_to),
+            role=str(item.get("role", "conversation")),
+            text=str(item.get("text", "")),
+            content_hash=str(item.get("content_hash", "")) or sha256_text(str(item.get("text", ""))),
+            timestamp=str(item.get("timestamp", occurred_at)),
+            actor_user_id=str(projection.get("actor_user_id", "")),
+            authenticated_endpoint_id=str(projection.get("authenticated_endpoint_id", "")),
+            attribution_status=str(projection.get("attribution_status", "")),
+            quoted_or_forwarded=bool(projection.get("quoted_or_forwarded", False)),
+        )
+        for item in projection.get("projected_messages", [])
+        if isinstance(item, dict) and str(item.get("text", "")).strip()
+    ]
+    if not messages:
+        messages = [
+            TranscriptMessage(
+                cursor=cursor_to,
+                role="conversation",
+                text=text,
+                content_hash=content_hash,
+                timestamp=occurred_at,
+                actor_user_id=str(projection.get("actor_user_id", "")),
+                authenticated_endpoint_id=str(projection.get("authenticated_endpoint_id", "")),
+                attribution_status=str(projection.get("attribution_status", "")),
+                quoted_or_forwarded=bool(projection.get("quoted_or_forwarded", False)),
+            )
+        ]
+    return TranscriptChunk(
+        source=source,
+        cursor_from=cursor_from,
+        cursor_to=cursor_to,
+        messages=messages,
+        content_hash=content_hash,
+        coverage={
+            **dict(projection.get("coverage", {})),
+            "projection_digest": str(projection["projection_digest"]),
+            "projection_version": str(projection.get("projection_version", "")),
+        },
+    )
+
+
+def projection_cursor_bounds(value: str) -> tuple[int, int]:
+    match = re.fullmatch(r"(\d+):(\d+)", value.strip())
+    if match is None:
+        return (0, 1)
+    first = int(match.group(1))
+    last = int(match.group(2))
+    if first < 1 or last < first:
+        raise ValueError("design_projection_cursor_range_invalid")
+    return (first - 1, last)
+
+
+def design_policy_epoch(
+    policies: LocalPolicies,
+    workspace: WorkspaceRecord,
+    history_lookback_days: int,
+) -> str:
+    return sha256_text(
+        json.dumps(
+            {
+                "route_scope": "design_thinking",
+                "projection_profile": DESIGN_OWNER_DIALOGUE_PROFILE.profile_id,
+                "route_enabled": bool(policies.route_enabled),
+                "workspace_index_enabled": bool(policies.workspace_index_enabled),
+                "workspace_id": workspace.workspace_id,
+                "workspace_updated_at": workspace.updated_at,
+                "history_lookback_days": int(history_lookback_days),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    )
 
 
 def render_design_content(subject: str, summary: str, evolution_text: str) -> str:
@@ -1444,18 +1720,42 @@ def split_design_content(content: str) -> tuple[str, str]:
     )
 
 
-def stable_design_resource_id(
-    owner_user_id: str,
-    governed_scope_type: str,
-    governed_scope_id: str,
-    design_domain: str,
-    object_key: str,
-) -> str:
-    normalized = re.sub(r"[^\w\u4e00-\u9fff]+", "-", object_key.casefold()).strip("-_")
-    return stable_id(
-        "res",
-        f"design_evolution:{owner_user_id}:{governed_scope_type}:{governed_scope_id}:{design_domain}:{normalized}",
-    )
+def generated_manifest_payload(resource: ResourceManifest) -> dict[str, Any]:
+    metadata = resource.source.metadata
+    return {
+        "manifest_kind": "generated_route_asset",
+        "identity_kind": "local_generated_asset",
+        "route_scope": "design_thinking",
+        "resource_type": "design_evolution",
+        "resource_ref": resource.resource_id,
+        "owner_user_id": resource.owner_user_id,
+        "title": resource.title,
+        "description": resource.description,
+        "summary": resource.content_index.summary,
+        "tags": list(resource.content_index.tags),
+        "intents": list(resource.content_index.intents),
+        "governed_scope_type": metadata.get("governed_scope_type", ""),
+        "governed_scope_id": metadata.get("governed_scope_id", ""),
+        "governed_scope_ref": metadata.get("governed_scope_ref", ""),
+        "scope_acl_version": int(metadata.get("scope_acl_version", 0) or 0),
+        "scope_lifecycle_epoch": int(metadata.get("scope_lifecycle_epoch", 0) or 0),
+        "design_domain": metadata.get("design_domain", ""),
+        "object_kind": metadata.get("object_kind", ""),
+        "design_object_key": metadata.get("design_object_key", ""),
+        "canonical_name": metadata.get("canonical_name", resource.title),
+        "object_aliases": list(metadata.get("object_aliases", [])),
+        "binding_evidence_hashes": list(metadata.get("binding_evidence_hashes", [])),
+        "source_workspace_ids": list(metadata.get("source_workspace_ids", [])),
+        "source_window_hashes": list(metadata.get("source_window_hashes", [])),
+        "artifact_refs": list(metadata.get("artifact_refs", [])),
+        "artifact_members": list(metadata.get("artifact_members", [])),
+        "module_terms": list(metadata.get("module_terms", [])),
+        "evolution_excerpt": metadata.get("evolution_excerpt", ""),
+        "revision_ref": dict(metadata.get("revision_ref", {})),
+        "allowed_load_modes": ["summary", "search", "line_range", "full_text"],
+        "discover_principals": list(resource.access.discover),
+        "read_principals": list(resource.access.read),
+    }
 
 
 def stable_unbound_candidate_id(owner_user_id: str, design_domain: str, object_key: str) -> str:

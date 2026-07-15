@@ -8,6 +8,7 @@ from urllib import request
 from urllib.error import HTTPError, URLError
 
 from ..plugin_llm import chat_completions_url, load_plugin_llm_config, parse_json_content
+from ..llm_budget import LLMBudgetExceeded, active_llm_timeout, charge_active_llm_call
 from .models import (
     DesignAdmission,
     DesignDetection,
@@ -58,7 +59,7 @@ DESIGN_ADMISSION_DECISIONS = {
     "rejected",
     "mixed",
 }
-DESIGN_SCOPE_TYPES = {"project", "product"}
+DESIGN_SCOPE_TYPES = {"project", "product", "owner_private_professional"}
 DESIGN_SCOPE_RELATIONS = {"current_scope", "existing_scope", "cross_scope", "unspecified"}
 DESIGN_BINDING_BASES = {
     "existing_note",
@@ -141,7 +142,7 @@ def design_admission_json(payload: dict[str, Any]) -> dict[str, Any]:
                     "aliases": ["string"],
                     "persistence_reason": "why it remains useful after this task",
                     "design_value_summary": "current design/tradeoff/change value, not a full Note",
-                    "governed_scope_type": "project|product or empty",
+                    "governed_scope_type": "project|product|owner_private_professional or empty",
                     "governed_scope_id": "one allowed scope id or empty",
                     "scope_relation": "current_scope|existing_scope|cross_scope|unspecified",
                     "binding_basis": ["existing_note|explicit_scope_statement|governed_artifact|stable_module_identity"],
@@ -327,6 +328,13 @@ def request_design_json(
     config = load_plugin_llm_config()
     if not config.should_try:
         raise DesignThinkingLLMError("plugin_llm_disabled_or_missing_api_key")
+    try:
+        charge_active_llm_call(task, str(payload.get("operation_id", "")))
+        request_timeout = active_llm_timeout(
+            design_llm_timeout_seconds(config.timeout_seconds)
+        )
+    except LLMBudgetExceeded as exc:
+        raise DesignThinkingLLMError(str(exc)) from exc
     body = {
         "model": config.model,
         "messages": [
@@ -349,7 +357,7 @@ def request_design_json(
         method="POST",
     )
     try:
-        with request.urlopen(req, timeout=design_llm_timeout_seconds(config.timeout_seconds)) as response:
+        with request.urlopen(req, timeout=request_timeout) as response:
             data = json.loads(response.read().decode("utf-8"))
         content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
     except HTTPError as exc:
@@ -605,6 +613,10 @@ def validate_design_admission(raw: dict[str, Any], materials: DesignMaterialBund
 
         scope_type = clean_string(item.get("governed_scope_type"))
         scope_id = clean_string(item.get("governed_scope_id"))[:300]
+        scope_record = allowed_scopes.get((scope_type, scope_id), {})
+        scope_ref = ""
+        scope_acl_version = 0
+        scope_lifecycle_epoch = 0
         scope_relation = clean_string(item.get("scope_relation"))
         binding_basis = string_list(item.get("binding_basis"), 8, 120)
         if status == "rejected":
@@ -652,6 +664,12 @@ def validate_design_admission(raw: dict[str, Any], materials: DesignMaterialBund
         elif status == "bound":
             if scope_type not in DESIGN_SCOPE_TYPES or (scope_type, scope_id) not in allowed_scopes:
                 raise DesignThinkingLLMError("governed_scope_not_allowed")
+            scope_record = allowed_scopes[(scope_type, scope_id)]
+            scope_ref = str(scope_record.get("scope_ref", ""))
+            scope_acl_version = int(scope_record.get("acl_version", 0) or 0)
+            scope_lifecycle_epoch = int(scope_record.get("lifecycle_epoch", 0) or 0)
+            if not scope_ref or scope_acl_version < 1 or scope_lifecycle_epoch < 1:
+                raise DesignThinkingLLMError("governed_scope_attestation_incomplete")
             if binding_refs and not invalid_binding_refs:
                 if matched_resource_id:
                     existing = known_notes[matched_resource_id]
@@ -667,7 +685,10 @@ def validate_design_admission(raw: dict[str, Any], materials: DesignMaterialBund
                     actual = (domain, kind, object_key, scope_type, scope_id)
                     if actual != expected or f"existing_note:{matched_resource_id}" not in binding_refs:
                         raise DesignThinkingLLMError("matched_resource_identity_mismatch")
-                elif scope_id != materials.workspace_id:
+                elif not (
+                    bool(scope_record.get("current_workspace"))
+                    or bool(scope_record.get("owner_private"))
+                ):
                     raise DesignThinkingLLMError("new_design_object_cannot_bind_to_unobserved_scope")
 
             if invalid_binding_refs or not validate_object_binding_contract(
@@ -680,6 +701,9 @@ def validate_design_admission(raw: dict[str, Any], materials: DesignMaterialBund
                 status, scope_type, scope_id, scope_relation, binding_basis, binding_refs, matched_resource_id, missing_binding = unsafe_binding_downgrade(
                     "材料来源与对象归属没有分离，缺少明确产品、artifact 或模块 identity，已在本机降级。"
                 )
+                scope_ref = ""
+                scope_acl_version = 0
+                scope_lifecycle_epoch = 0
                 safety_downgraded = True
 
         objects.append(
@@ -697,6 +721,9 @@ def validate_design_admission(raw: dict[str, Any], materials: DesignMaterialBund
                 parent_object_key=parent_object_key,
                 governed_scope_type=scope_type,
                 governed_scope_id=scope_id,
+                governed_scope_ref=scope_ref,
+                scope_acl_version=scope_acl_version,
+                scope_lifecycle_epoch=scope_lifecycle_epoch,
                 scope_relation=scope_relation,
                 binding_basis=binding_basis,
                 matched_resource_id=matched_resource_id,
@@ -816,6 +843,9 @@ def validate_note_maintenance(
                 aliases=admission.aliases,
                 governed_scope_type=admission.governed_scope_type,
                 governed_scope_id=admission.governed_scope_id,
+                governed_scope_ref=admission.governed_scope_ref,
+                scope_acl_version=admission.scope_acl_version,
+                scope_lifecycle_epoch=admission.scope_lifecycle_epoch,
                 scope_relation=admission.scope_relation,
                 binding_basis=admission.binding_basis,
                 binding_status="bound",

@@ -8,7 +8,6 @@ from .models import (
     ContentIndex,
     ContentStrategy,
     Device,
-    GeneratedContentRevision,
     Identity,
     MaintenanceJob,
     ProjectMaintainer,
@@ -23,22 +22,22 @@ from .models import (
 
 def dataclass_from_dict(cls, data: dict[str, Any]):
     allowed = {field.name for field in fields(cls)}
-    return cls(**{key: value for key, value in data.items() if key in allowed})
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise ValueError(
+            f"{cls.__name__}_unknown_fields:{','.join(unknown)}"
+        )
+    return cls(**data)
 
 
 def manifest_from_dict(data: dict[str, Any]) -> ResourceManifest:
     copied = dict(data)
-    copied.pop("id", None)
     copied["source"] = ResourceSource(**copied.get("source", {}))
     copied["content_strategy"] = ContentStrategy(**copied.get("content_strategy", {}))
     copied["access"] = AccessPolicy(**copied.get("access", {}))
     copied["content_index"] = ContentIndex(**copied.get("content_index", {}))
     copied["quality"] = ResourceQuality(**copied.get("quality", {}))
     return ResourceManifest(**copied)
-
-
-def generated_content_revision_from_dict(data: dict[str, Any]) -> GeneratedContentRevision:
-    return dataclass_from_dict(GeneratedContentRevision, data)
 
 
 def identity_from_dict(data: dict[str, Any]) -> Identity:
@@ -58,7 +57,13 @@ def maintainer_from_dict(data: dict[str, Any]) -> ProjectMaintainer:
 
 
 def project_from_dict(data: dict[str, Any]) -> ProjectRecord:
-    copied = {field.name: data[field.name] for field in fields(ProjectRecord) if field.name in data}
+    allowed = {field.name for field in fields(ProjectRecord)}
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise ValueError(
+            f"ProjectRecord_unknown_fields:{','.join(unknown)}"
+        )
+    copied = dict(data)
     copied["maintainers"] = [maintainer_from_dict(item) for item in copied.get("maintainers", [])]
     return ProjectRecord(**copied)
 
@@ -67,7 +72,17 @@ def maintenance_job_from_dict(data: dict[str, Any]) -> MaintenanceJob:
     return dataclass_from_dict(MaintenanceJob, data)
 
 
-def read_result_from_dict(data: dict[str, Any], fallback_resource_id: str = "") -> ReadResult:
+def read_result_from_dict(
+    data: dict[str, Any],
+    *,
+    expected_resource_id: str = "",
+) -> ReadResult:
+    allowed_fields = {field.name for field in fields(ReadResult)}
+    unknown = sorted(set(data) - allowed_fields)
+    if unknown:
+        raise ValueError(
+            f"ReadResult_unknown_fields:{','.join(unknown)}"
+        )
     allowed_status = {
         "readable_now",
         "summary_only",
@@ -77,12 +92,19 @@ def read_result_from_dict(data: dict[str, Any], fallback_resource_id: str = "") 
         "forbidden",
         "revoked",
     }
-    status = data.get("status", "missing")
+    if "status" not in data:
+        raise ValueError("read_result_status_required")
+    status = data["status"]
     if status not in allowed_status:
-        status = "missing"
+        raise ValueError("read_result_status_invalid")
+    resource_id = data.get("resource_id")
+    if not isinstance(resource_id, str) or not resource_id:
+        raise ValueError("read_result_resource_id_required")
+    if expected_resource_id and resource_id != expected_resource_id:
+        raise ValueError("read_result_resource_id_mismatch")
     return ReadResult(
         status=status,
-        resource_id=data.get("resource_id") or fallback_resource_id,
+        resource_id=resource_id,
         content=data.get("content", ""),
         content_hash=data.get("content_hash", ""),
         loaded_mode=data.get("loaded_mode", ""),

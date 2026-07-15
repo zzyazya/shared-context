@@ -1,0 +1,4940 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping, Protocol, Sequence
+
+from ..contracts.governance import (
+    AuthenticatedPrincipal,
+    GovernedScopeDirectory,
+    GovernanceAuthorizationError,
+    GovernanceConflictError,
+)
+from ..contracts.paths import ContextPaths
+from ..contracts.storage import JsonStore, atomic_replace
+from ..contracts.utils import now_iso, sha256_text
+from .commit_coordinator import (
+    CentralCommitCoordinator,
+    CommitCasConflictError,
+    CommitConflictError,
+    CommitObject,
+    CommitPlan,
+    compute_generation_digest,
+    sha256_bytes,
+)
+
+
+_SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,191}$")
+_TERMINAL_OUTCOMES = {"completed", "review_required", "rejected"}
+_READ_OPERATIONS = {"summary", "search", "line_range", "full_text"}
+_GENERATED_SEARCH_INDEX_SCHEMA = "generated_route_search.v2"
+_GENERATED_SEARCH_CANDIDATE_BUDGET = 256
+_GENERATED_SEARCH_MAX_QUERY_TERMS = 24
+_GENERATED_SEARCH_MAX_DOCUMENT_TERMS = 768
+_GENERATED_SEARCH_ROUTE_SCOPES = frozenset({"design_thinking"})
+_OWNER_SYNC_RECEIPT_FIELDS = frozenset(
+    {
+        "proposal_id",
+        "proposal_payload_hash",
+        "route_scope",
+        "outcome",
+        "engine_action",
+        "route_decision_code",
+        "binding_action",
+        "canonical_resource_id",
+        "accepted_canonical_revision",
+        "accepted_canonical_content_hash",
+        "input_base_revision",
+        "input_base_content_hash",
+        "actual_committed_parent",
+        "reason",
+        "receipt_cursor",
+        "completed_at",
+    }
+)
+
+
+class GeneratedAssetAuthorizationError(PermissionError):
+    pass
+
+
+class GeneratedAssetConflictError(RuntimeError):
+    pass
+
+
+class GeneratedAssetValidationError(ValueError):
+    pass
+
+
+class GeneratedCatalogGapError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class CanonicalRevisionRef:
+    canonical_revision: int
+    canonical_content_hash: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "canonical_revision": self.canonical_revision,
+            "canonical_content_hash": self.canonical_content_hash,
+        }
+
+
+@dataclass
+class GeneratedRouteDecision:
+    route_decision_code: str
+    engine_action: str = "create_revision"
+    canonical_resource_id: str = ""
+    content: str = ""
+    manifest: dict[str, Any] = field(default_factory=dict)
+    search_projection: dict[str, Any] = field(default_factory=dict)
+    head_name: str = ""
+    grant_id: str = ""
+    stale_base_action: str = "conflict"
+    reason: str = ""
+    actual_candidate_id: str = ""
+    same_content_revision_required: bool = False
+
+
+def generated_route_decision_from_mapping(
+    value: Mapping[str, Any],
+) -> GeneratedRouteDecision:
+    copied = dict(value)
+    allowed = set(GeneratedRouteDecision.__dataclass_fields__)
+    unknown = sorted(set(copied) - allowed)
+    if unknown:
+        raise GeneratedAssetValidationError(
+            "generated_route_decision_unknown_fields:"
+            f"{','.join(unknown)}"
+        )
+    return GeneratedRouteDecision(**copied)
+
+
+class GeneratedRouteStrategy(Protocol):
+    route_scope: str
+    supported_resource_types: frozenset[str]
+
+    def validate_proposal(
+        self,
+        proposal: Mapping[str, Any],
+        principal: AuthenticatedPrincipal,
+    ) -> None: ...
+
+    def partition_key(
+        self,
+        proposal: Mapping[str, Any],
+        principal: AuthenticatedPrincipal,
+    ) -> str: ...
+
+    def candidate_ids(
+        self,
+        repository: "CentralGeneratedAssetRepository",
+        proposal: Mapping[str, Any],
+        principal: AuthenticatedPrincipal,
+    ) -> list[str]: ...
+
+    def decide(
+        self,
+        proposal: Mapping[str, Any],
+        current: Mapping[str, Any] | None,
+        candidates: list[Mapping[str, Any]],
+        principal: AuthenticatedPrincipal,
+    ) -> GeneratedRouteDecision | Mapping[str, Any]: ...
+
+    def finalize_commit(
+        self,
+        proposal: Mapping[str, Any],
+        receipt: Mapping[str, Any],
+        principal: AuthenticatedPrincipal,
+    ) -> None: ...
+
+
+class CentralGeneratedAssetRepository:
+    """Canonical generated-asset repository with committed-reader semantics."""
+
+    def __init__(
+        self,
+        paths: ContextPaths | Path,
+        *,
+        coordinator: CentralCommitCoordinator | None = None,
+        scope_directory: GovernedScopeDirectory | None = None,
+    ) -> None:
+        self.paths = paths if isinstance(paths, ContextPaths) else ContextPaths(Path(paths))
+        self.team_root = self.paths.team_root
+        self.store = JsonStore(self.paths)
+        self.coordinator = coordinator or CentralCommitCoordinator(self.team_root)
+        self.scope_directory = scope_directory
+        self.catalog_snapshot_root = self.team_root / "runtime" / "generated-catalog-snapshots"
+        self.catalog_snapshot_root.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def allocate_canonical_resource_id() -> str:
+        return f"canonical_{uuid.uuid4().hex}"
+
+    def get_manifest(self, canonical_resource_id: str) -> dict[str, Any] | None:
+        self._validate_id(canonical_resource_id, "canonical_resource_id")
+        return self._read_active_json(self._manifest_target(canonical_resource_id), None)
+
+    def get_heads(self, canonical_resource_id: str) -> dict[str, Any]:
+        self._validate_id(canonical_resource_id, "canonical_resource_id")
+        return self._read_active_json(
+            self._heads_target(canonical_resource_id),
+            {
+                "canonical_resource_id": canonical_resource_id,
+                "generation": 0,
+                "latest_owner": None,
+                "latest_owner_confirmed": None,
+                "latest_shared": {},
+            },
+        )
+
+    def get_revision_metadata(
+        self,
+        canonical_resource_id: str,
+        canonical_revision: int,
+    ) -> dict[str, Any] | None:
+        if int(canonical_revision) < 1:
+            raise GeneratedAssetValidationError("exact_canonical_revision_required")
+        return self._read_active_json(
+            self._revision_metadata_target(canonical_resource_id, int(canonical_revision)),
+            None,
+        )
+
+    def get_revision_access(
+        self,
+        canonical_resource_id: str,
+        canonical_revision: int,
+    ) -> dict[str, Any] | None:
+        if int(canonical_revision) < 1:
+            raise GeneratedAssetValidationError("exact_canonical_revision_required")
+        return self._read_active_json(
+            self._revision_access_target(canonical_resource_id, int(canonical_revision)),
+            None,
+        )
+
+    def read(
+        self,
+        principal: AuthenticatedPrincipal,
+        canonical_resource_id: str,
+        *,
+        requested_head: str = "",
+        exact_revision: int | None = None,
+        operation: str = "full_text",
+        scope_ref: str = "",
+        grant_id: str = "",
+        start_line: int = 1,
+        line_count: int = 80,
+        query: str = "",
+    ) -> dict[str, Any]:
+        self._require_principal(principal)
+        if operation not in _READ_OPERATIONS:
+            raise GeneratedAssetValidationError("unsupported_generated_read_operation")
+        if bool(requested_head) == bool(exact_revision is not None):
+            raise GeneratedAssetValidationError("exact_revision_or_requested_head_required")
+        manifest = self.get_manifest(canonical_resource_id)
+        if not manifest or manifest.get("lifecycle_status", "active") != "active":
+            raise FileNotFoundError("canonical_generated_asset_not_found")
+        self._authorize_manifest(
+            principal,
+            manifest,
+            "read",
+            scope_ref=scope_ref,
+            allow_needs_refresh=exact_revision is not None,
+        )
+        resolved_head = ""
+        if requested_head:
+            resolved_head = requested_head
+            ref = self._resolve_head(
+                manifest,
+                self.get_heads(canonical_resource_id),
+                requested_head,
+                scope_ref=scope_ref,
+                grant_id=grant_id,
+            )
+            revision_number = int(ref["canonical_revision"])
+            expected_hash = str(ref["canonical_content_hash"])
+        else:
+            revision_number = int(exact_revision or 0)
+            expected_hash = ""
+        metadata = self.get_revision_metadata(canonical_resource_id, revision_number)
+        if not metadata:
+            raise FileNotFoundError("canonical_generated_revision_not_found")
+        revision_access = self.get_revision_access(canonical_resource_id, revision_number)
+        if not revision_access:
+            raise GeneratedAssetConflictError("canonical_revision_access_record_missing")
+        self._authorize_revision(
+            principal,
+            manifest,
+            metadata,
+            revision_access,
+            scope_ref=scope_ref,
+            grant_id=grant_id,
+        )
+        content_hash = str(metadata.get("canonical_content_hash", ""))
+        if expected_hash and expected_hash != content_hash:
+            raise GeneratedAssetConflictError("canonical_head_revision_hash_mismatch")
+        target = self._revision_body_target(canonical_resource_id, revision_number, content_hash)
+        try:
+            content = self.coordinator.read_committed_bytes(target).decode("utf-8")
+        except FileNotFoundError as exc:
+            raise FileNotFoundError("canonical_generated_revision_body_not_committed") from exc
+        if sha256_text(content) != content_hash:
+            raise GeneratedAssetConflictError("canonical_generated_revision_body_corrupt")
+        selected = content
+        if operation == "summary":
+            selected = str(metadata.get("summary", manifest.get("summary", "")))
+        elif operation == "search":
+            terms = [item.casefold() for item in query.split() if item.strip()]
+            lines = content.splitlines()
+            matched = [line for line in lines if not terms or all(term in line.casefold() for term in terms)]
+            selected = "\n".join(matched[:80])
+        elif operation == "line_range":
+            lines = content.splitlines()
+            start = max(1, int(start_line)) - 1
+            selected = "\n".join(lines[start : start + max(1, min(int(line_count), 500))])
+        return {
+            "status": "readable_now",
+            "canonical_resource_id": canonical_resource_id,
+            "resolved_head": resolved_head,
+            "resolved_revision": revision_number,
+            "content_hash": content_hash,
+            # Echo the complete selector that was authorized for this read.
+            # Callers must compare it with the immutable search result before
+            # accepting content; revision/hash alone do not identify a shared
+            # publication grant.
+            "scope_ref": scope_ref,
+            "grant_id": grant_id,
+            "operation": operation,
+            "content": selected,
+            "stale_warning": (
+                "published_revision_needs_refresh"
+                if grant_id
+                and dict(revision_access.get("publication_grants", {})).get(grant_id, {}).get("state")
+                == "needs_refresh"
+                else ""
+            ),
+        }
+
+    def list_generated_route_assets(
+        self,
+        principal: AuthenticatedPrincipal,
+        *,
+        route_scope: str,
+        resource_type: str = "",
+        governed_scope_ref: str = "",
+        cursor: int = 0,
+        limit: int = 100,
+        catalog_snapshot_id: str = "",
+        shared_only: bool = False,
+        owner_sync_only: bool = False,
+    ) -> dict[str, Any]:
+        self._require_principal(principal)
+        self._validate_id(route_scope, "route_scope")
+        page_limit = max(1, min(int(limit), 500))
+        if int(cursor) < 0:
+            raise GeneratedAssetValidationError("generated_catalog_cursor_invalid")
+        if not catalog_snapshot_id:
+            if int(cursor) != 0:
+                raise GeneratedCatalogGapError("generated_catalog_snapshot_required")
+            catalog = self._catalog(route_scope)
+            items: list[dict[str, Any]] = []
+            for entry in catalog.get("entries", []):
+                if resource_type and entry.get("resource_type") != resource_type:
+                    continue
+                if owner_sync_only:
+                    partition = dict(entry.get("acl_partition", {}))
+                    if (
+                        partition.get("kind") != "owner_private"
+                        or partition.get("owner_user_id") != principal.user_id
+                    ):
+                        continue
+                projections = self._catalog_projections_for_principal(
+                    principal,
+                    entry,
+                    governed_scope_ref=governed_scope_ref,
+                    shared_only=shared_only,
+                )
+                items.extend(
+                    self._owner_sync_catalog_projection(item)
+                    if owner_sync_only
+                    else item
+                    for item in projections
+                )
+            items.sort(key=lambda item: str(item.get("canonical_resource_id", "")))
+            catalog_snapshot_id = f"catalog_{uuid.uuid4().hex}"
+            snapshot = {
+                "catalog_snapshot_id": catalog_snapshot_id,
+                "route_scope": route_scope,
+                "principal_partition": self._principal_partition(principal),
+                "shared_only": bool(shared_only),
+                "owner_sync_only": bool(owner_sync_only),
+                "reconciliation_high_watermark": int(catalog.get("high_watermark", 0) or 0),
+                "items": items,
+                "created_at": now_iso(),
+            }
+            self._write_snapshot(catalog_snapshot_id, snapshot)
+        else:
+            snapshot = self._read_snapshot(catalog_snapshot_id)
+            if not snapshot:
+                raise GeneratedCatalogGapError("generated_catalog_snapshot_expired")
+            if (
+                snapshot.get("route_scope") != route_scope
+                or snapshot.get("principal_partition") != self._principal_partition(principal)
+                or bool(snapshot.get("shared_only", False)) != bool(shared_only)
+                or bool(snapshot.get("owner_sync_only", False))
+                != bool(owner_sync_only)
+            ):
+                raise GeneratedAssetAuthorizationError("generated_catalog_snapshot_partition_mismatch")
+        items = list(snapshot.get("items", []))
+        start = int(cursor)
+        page = items[start : start + page_limit]
+        next_cursor = start + len(page)
+        return {
+            "items": page,
+            "cursor": start,
+            "next_cursor": next_cursor if next_cursor < len(items) else None,
+            "catalog_snapshot_id": catalog_snapshot_id,
+            "reconciliation_high_watermark": int(snapshot.get("reconciliation_high_watermark", 0)),
+            "owner_sync_only": bool(owner_sync_only),
+        }
+
+    def search_resources(
+        self,
+        principal: AuthenticatedPrincipal,
+        *,
+        query: str = "",
+        scope: str = "all",
+        limit: int = 10,
+        route_scopes: Sequence[str] = ("design_thinking",),
+    ) -> dict[str, Any]:
+        """Search committed Generated indexes and return exact read selectors.
+
+        The generic resource registry is not a Generated writer or index.  A
+        result is emitted only when the caller can discover exactly one
+        current head/grant for the canonical id and the immutable search
+        generation describes that same revision.  Ambiguous bare canonical
+        ids and stale index documents fail closed.
+        """
+
+        self._require_principal(principal)
+        page_limit = max(1, min(100, int(limit)))
+        normalized_routes = tuple(
+            dict.fromkeys(str(item).strip() for item in route_scopes)
+        )
+        if not normalized_routes or any(
+            not _SAFE_ID.fullmatch(item) for item in normalized_routes
+        ):
+            raise GeneratedAssetValidationError(
+                "generated_search_route_scope_invalid"
+            )
+        if any(
+            not _generated_route_search_enabled(item)
+            for item in normalized_routes
+        ):
+            raise GeneratedAssetValidationError(
+                "generated_search_route_scope_not_indexed"
+            )
+        lexical_terms = _generated_search_lexical_terms(str(query))
+        posting_terms = _generated_search_terms(
+            str(query),
+            limit=_GENERATED_SEARCH_MAX_QUERY_TERMS,
+        )
+        candidates: list[tuple[int, dict[str, Any]]] = []
+        versions: list[str] = []
+        candidate_ids_seen: set[str] = set()
+        candidate_scanned = 0
+        candidate_total_hint = 0
+        truncated = False
+        for route_scope in normalized_routes:
+            pointer = self._read_active_json(
+                self._search_pointer_target(route_scope),
+                {},
+            )
+            generation_id = str(pointer.get("generation_id", ""))
+            versions.append(
+                f"{route_scope}:{int(pointer.get('catalog_high_watermark', 0) or 0)}:{generation_id}"
+            )
+            if (
+                not generation_id
+                or pointer.get("index_schema_version")
+                != _GENERATED_SEARCH_INDEX_SCHEMA
+            ):
+                continue
+            remaining = max(
+                0,
+                _GENERATED_SEARCH_CANDIDATE_BUDGET
+                - candidate_scanned,
+            )
+            if remaining == 0:
+                if int(pointer.get("document_count", 0) or 0) > 0:
+                    truncated = True
+                continue
+            route_candidates = self._generated_search_candidate_ids(
+                route_scope=route_scope,
+                generation_id=generation_id,
+                principal=principal,
+                posting_terms=posting_terms,
+                limit=remaining,
+            )
+            candidate_total_hint += int(
+                route_candidates.get("candidate_total_hint", 0) or 0
+            )
+            truncated = truncated or bool(
+                route_candidates.get("truncated", False)
+            )
+            for canonical_id in route_candidates["canonical_resource_ids"]:
+                if canonical_id in candidate_ids_seen:
+                    continue
+                candidate_ids_seen.add(canonical_id)
+                candidate_scanned += 1
+                entry = self.get_manifest(canonical_id)
+                if not isinstance(entry, Mapping):
+                    continue
+                if entry.get("route_scope") != route_scope:
+                    continue
+                if entry.get("lifecycle_status", "active") != "active":
+                    continue
+                selectors = self._search_selectors_for_entry(
+                    principal,
+                    entry,
+                )
+                # One resource id cannot carry two different grants/revisions
+                # through the generic resource API.  Specialized catalog APIs
+                # retain the full multi-scope result set.
+                if len(selectors) != 1:
+                    continue
+                selector = selectors[0]
+                if not self._generated_scope_matches(scope, selector):
+                    continue
+                document = self._read_active_json(
+                    self._search_document_target(
+                        route_scope,
+                        generation_id,
+                        canonical_id,
+                    ),
+                    None,
+                )
+                if not isinstance(document, Mapping):
+                    continue
+                if (
+                    document.get("canonical_resource_id") != canonical_id
+                    or document.get("route_scope") != route_scope
+                    or int(document.get("canonical_revision", 0) or 0)
+                    != int(selector["exact_revision"])
+                    or str(document.get("canonical_content_hash", ""))
+                    != str(selector["content_hash"])
+                ):
+                    continue
+                searchable = _canonical_json(
+                    {
+                        "subject": document.get("subject", ""),
+                        "summary": document.get("summary", ""),
+                        "evolution_excerpt": document.get(
+                            "evolution_excerpt", ""
+                        ),
+                        "module_terms": document.get("module_terms", []),
+                        "tags": document.get("tags", []),
+                        "intents": document.get("intents", []),
+                        "question_types": document.get(
+                            "question_types", []
+                        ),
+                        "design_domain": document.get(
+                            "design_domain", ""
+                        ),
+                        "object_kind": document.get("object_kind", ""),
+                        "design_object_key": document.get(
+                            "design_object_key", ""
+                        ),
+                        "canonical_name": document.get(
+                            "canonical_name", ""
+                        ),
+                        "object_aliases": document.get(
+                            "object_aliases", []
+                        ),
+                    }
+                ).casefold()
+                score = sum(
+                    1 for token in lexical_terms if token in searchable
+                )
+                if lexical_terms and score == 0:
+                    continue
+                projection = self._generated_resource_projection(
+                    principal,
+                    entry,
+                    document,
+                    selector,
+                )
+                projection["score"] = float(score or 1)
+                projection["recommend_reason"] = (
+                    "canonical_generated_exact_revision_match"
+                )
+                candidates.append((score, projection))
+        candidates.sort(
+            key=lambda item: (
+                -item[0],
+                str(item[1].get("title", "")),
+                str(item[1].get("resource_id", "")),
+            )
+        )
+        return {
+            "status": "ok",
+            "resources": [item[1] for item in candidates[:page_limit]],
+            "candidate_pool_size": len(candidates),
+            "candidate_scan_budget": _GENERATED_SEARCH_CANDIDATE_BUDGET,
+            "candidate_scanned": candidate_scanned,
+            "candidate_total_hint": candidate_total_hint,
+            "truncated": truncated,
+            "index_kind": _GENERATED_SEARCH_INDEX_SCHEMA,
+            "search_engine": "canonical_generated_route_postings_index",
+            "catalog_version": "generated:" + "|".join(versions),
+            "permission_version": self._principal_partition(principal),
+            "rerank": {
+                "used": False,
+                "reason": "deterministic_generated_index_search",
+            },
+        }
+
+    def search_meta(
+        self,
+        principal: AuthenticatedPrincipal,
+        *,
+        route_scopes: Sequence[str] = ("design_thinking",),
+    ) -> dict[str, Any]:
+        self._require_principal(principal)
+        versions: list[str] = []
+        for raw_scope in dict.fromkeys(str(item).strip() for item in route_scopes):
+            self._validate_id(raw_scope, "route_scope")
+            if not _generated_route_search_enabled(raw_scope):
+                raise GeneratedAssetValidationError(
+                    "generated_search_route_scope_not_indexed"
+                )
+            pointer = self._read_active_json(
+                self._search_pointer_target(raw_scope),
+                {},
+            )
+            versions.append(
+                f"{raw_scope}:{int(pointer.get('catalog_high_watermark', 0) or 0)}:"
+                f"{pointer.get('generation_id', '')}"
+            )
+        return {
+            "status": "ok",
+            "catalog_version": "generated:" + "|".join(versions),
+            "permission_version": self._principal_partition(principal),
+        }
+
+    def get_visible_resource(
+        self,
+        principal: AuthenticatedPrincipal,
+        canonical_resource_id: str,
+    ) -> dict[str, Any] | None:
+        self._require_principal(principal)
+        manifest = self.get_manifest(canonical_resource_id)
+        if (
+            not manifest
+            or manifest.get("lifecycle_status", "active") != "active"
+        ):
+            return None
+        route_scope = str(manifest.get("route_scope", ""))
+        if not _generated_route_search_enabled(route_scope):
+            # User cards have a richer, explicit Handbook selector contract.
+            return None
+        selectors = self._search_selectors_for_entry(principal, manifest)
+        if len(selectors) != 1:
+            return None
+        pointer = self._read_active_json(
+            self._search_pointer_target(route_scope),
+            {},
+        )
+        generation_id = str(pointer.get("generation_id", ""))
+        if (
+            not generation_id
+            or pointer.get("index_schema_version")
+            != _GENERATED_SEARCH_INDEX_SCHEMA
+        ):
+            return None
+        document = self._read_active_json(
+            self._search_document_target(
+                route_scope,
+                generation_id,
+                canonical_resource_id,
+            ),
+            None,
+        )
+        selector = selectors[0]
+        if (
+            not isinstance(document, Mapping)
+            or int(document.get("canonical_revision", 0) or 0)
+            != int(selector["exact_revision"])
+            or str(document.get("canonical_content_hash", ""))
+            != str(selector["content_hash"])
+        ):
+            return None
+        return self._generated_resource_projection(
+            principal,
+            manifest,
+            document,
+            selector,
+        )
+
+    def read_change_feed(
+        self,
+        principal: AuthenticatedPrincipal,
+        *,
+        route_scope: str,
+        cursor: int,
+        limit: int = 200,
+        owner_sync_only: bool = False,
+    ) -> dict[str, Any]:
+        self._require_principal(principal)
+        state = self._feed_state(route_scope)
+        floor = int(state.get("retention_floor", 1) or 1)
+        high = int(state.get("high_watermark", 0) or 0)
+        current = int(cursor)
+        if current < floor - 1:
+            return {
+                "changes": [],
+                "cursor": current,
+                "high_watermark": high,
+                "gap": True,
+                "requires_catalog_reconcile": True,
+                "owner_sync_only": bool(owner_sync_only),
+            }
+        changes: list[dict[str, Any]] = []
+        stop = min(high, current + max(1, min(int(limit), 1000)))
+        for change_cursor in range(current + 1, stop + 1):
+            change = self._read_active_json(self._feed_change_target(route_scope, change_cursor), None)
+            if not change:
+                return {
+                    "changes": changes,
+                    "cursor": current,
+                    "high_watermark": high,
+                    "gap": True,
+                    "requires_catalog_reconcile": True,
+                    "owner_sync_only": bool(owner_sync_only),
+                }
+            manifest = dict(change.get("manifest", {}))
+            if owner_sync_only:
+                partition = dict(manifest.get("acl_partition", {}))
+                if (
+                    partition.get("kind") != "owner_private"
+                    or partition.get("owner_user_id") != principal.user_id
+                ):
+                    continue
+            try:
+                self._authorize_change(principal, manifest)
+            except (GeneratedAssetAuthorizationError, GovernanceAuthorizationError, GovernanceConflictError):
+                continue
+            projected = self._project_change_for_principal(principal, change)
+            changes.append(
+                self._owner_sync_change_projection(projected)
+                if owner_sync_only
+                else projected
+            )
+        next_cursor = stop
+        return {
+            "changes": changes,
+            "cursor": next_cursor,
+            "next_cursor": next_cursor if next_cursor < high else None,
+            "high_watermark": high,
+            "gap": False,
+            "requires_catalog_reconcile": False,
+            "owner_sync_only": bool(owner_sync_only),
+        }
+
+    def list_open_reviews(
+        self,
+        principal: AuthenticatedPrincipal,
+        route_scope: str,
+        *,
+        cursor: str = "",
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        self._require_principal(principal)
+        self._validate_id(route_scope, "route_scope")
+        page_limit = max(1, min(int(limit), 500))
+        root = self.team_root / "proposals" / route_scope / "review"
+        proposal_ids = sorted(path.stem for path in root.glob("*.json")) if root.exists() else []
+        if cursor:
+            proposal_ids = [item for item in proposal_ids if item > cursor]
+        visible: list[dict[str, Any]] = []
+        for proposal_id in proposal_ids:
+            review = self._read_active_json(self._review_target(route_scope, proposal_id), None)
+            if not review or review.get("owner_user_id") != principal.user_id:
+                continue
+            if review.get("status") != "open":
+                continue
+            visible.append(review)
+            if len(visible) > page_limit:
+                break
+        page = visible[:page_limit]
+        return {
+            "items": page,
+            "cursor": cursor,
+            "next_cursor": str(page[-1]["proposal_id"]) if len(visible) > page_limit and page else None,
+        }
+
+    def commit_revision(
+        self,
+        principal: AuthenticatedPrincipal,
+        proposal: Mapping[str, Any],
+        decision: GeneratedRouteDecision | Mapping[str, Any],
+        *,
+        _projection_retry: int = 0,
+        _canonical_resource_id: str = "",
+    ) -> dict[str, Any]:
+        """Commit one strategy decision against the Proposal-declared base."""
+
+        self._require_principal(principal)
+        proposal_value = _json_clone(dict(proposal))
+        decision_value = (
+            decision
+            if isinstance(decision, GeneratedRouteDecision)
+            else generated_route_decision_from_mapping(decision)
+        )
+        self._validate_proposal(principal, proposal_value)
+        proposal_id = str(proposal_value["proposal_id"])
+        payload_hash = str(proposal_value["proposal_payload_hash"])
+        terminal = self.coordinator.read_terminal_receipt(
+            proposal_id,
+            proposal_payload_hash=payload_hash,
+        )
+        if terminal is not None:
+            return dict(terminal["receipt_payload"])
+
+        route_scope = str(proposal_value["route_scope"])
+        canonical_id = (
+            _canonical_resource_id
+            or decision_value.canonical_resource_id
+            or str(proposal_value.get("canonical_resource_id", ""))
+            or self.allocate_canonical_resource_id()
+        )
+        self._validate_id(canonical_id, "canonical_resource_id")
+        manifest_before = self.get_manifest(canonical_id)
+        heads_before = self.get_heads(canonical_id)
+        if manifest_before:
+            self._validate_existing_identity(proposal_value, manifest_before)
+            self._authorize_manifest(
+                principal,
+                manifest_before,
+                "propose",
+                scope_ref=str(manifest_before.get("governed_scope_ref", "")),
+            )
+
+        head_name, grant_id = self._resolve_write_head(
+            proposal_value,
+            decision_value,
+            manifest_before,
+        )
+        current_ref = self._write_head_ref(heads_before, head_name, grant_id)
+        current_revision = int(current_ref.get("canonical_revision", 0) or 0) if current_ref else 0
+        current_hash = str(current_ref.get("canonical_content_hash", "")) if current_ref else ""
+        input_base_revision = int(proposal_value.get("base_canonical_revision", 0) or 0)
+        input_base_hash = str(proposal_value.get("base_canonical_content_hash", ""))
+        base_matches = input_base_revision == current_revision and input_base_hash == current_hash
+
+        if decision_value.engine_action in {"bind_existing", "noop", "no_commit"}:
+            return self._commit_no_revision_receipt(
+                principal,
+                proposal_value,
+                decision_value,
+                canonical_id if decision_value.engine_action != "no_commit" else "",
+                current_ref,
+            )
+
+        if not base_matches:
+            if decision_value.stale_base_action == "review":
+                return self._commit_review_receipt(
+                    principal,
+                    proposal_value,
+                    decision_value,
+                    canonical_id,
+                    current_ref,
+                    reason=decision_value.reason or "canonical_base_conflict",
+                )
+            if decision_value.stale_base_action != "rebase":
+                raise GeneratedAssetConflictError(
+                    f"canonical_base_conflict:{input_base_revision}:{current_revision}"
+                )
+
+        content = decision_value.content or str(proposal_value.get("proposed_content_body", ""))
+        if not content:
+            raise GeneratedAssetValidationError("canonical_generated_content_required")
+        content_hash = sha256_text(content)
+        if (
+            current_ref
+            and content_hash == current_hash
+            and not decision_value.same_content_revision_required
+        ):
+            noop_decision = GeneratedRouteDecision(
+                route_decision_code=decision_value.route_decision_code or "duplicate",
+                engine_action="noop",
+                canonical_resource_id=canonical_id,
+                reason=decision_value.reason or "proposal_already_absorbed",
+                head_name=head_name,
+                grant_id=grant_id,
+            )
+            return self._commit_no_revision_receipt(
+                principal,
+                proposal_value,
+                noop_decision,
+                canonical_id,
+                current_ref,
+            )
+
+        revision_number = int((manifest_before or {}).get("latest_canonical_revision", 0) or 0) + 1
+        if revision_number < 1:
+            revision_number = 1
+        ref = CanonicalRevisionRef(revision_number, content_hash)
+        acl_partition = self._proposal_partition(proposal_value, principal)
+        revision_metadata = {
+            "canonical_resource_id": canonical_id,
+            "canonical_revision": revision_number,
+            "canonical_content_hash": content_hash,
+            "parent_canonical_revision": current_revision,
+            "base_canonical_content_hash": current_hash,
+            "input_base_revision": input_base_revision,
+            "input_base_content_hash": input_base_hash,
+            "proposal_ids": [proposal_id],
+            "proposal_payload_hashes": [payload_hash],
+            "governance_run_id": str(
+                decision_value.manifest.get("governance_run_id", proposal_value.get("governance_run_id", ""))
+            ),
+            "principal_user_id": principal.user_id,
+            "origin_endpoint_id": principal.endpoint_id,
+            "acl_partition": acl_partition,
+            "publish_records": self._revision_publish_records(acl_partition, head_name, grant_id),
+            "summary": str(decision_value.manifest.get("summary", "")),
+            "revision_manifest_snapshot": {
+                **_json_clone(decision_value.manifest),
+                "route_scope": route_scope,
+                "resource_type": proposal_value.get("resource_type", ""),
+                "owner_user_id": proposal_value.get("owner_user_id", principal.user_id),
+                "search_projection": _json_clone(decision_value.search_projection),
+            },
+            "route_decision_code": decision_value.route_decision_code,
+            "generated_at": now_iso(),
+        }
+        revision_access = self._initial_revision_access(
+            principal,
+            acl_partition,
+            head_name,
+            grant_id,
+            revision_number,
+            content_hash,
+        )
+        heads_after = _json_clone(heads_before)
+        heads_after["canonical_resource_id"] = canonical_id
+        heads_after["generation"] = int(heads_before.get("generation", 0) or 0) + 1
+        heads_after["updated_at"] = now_iso()
+        self._set_write_head(heads_after, head_name, grant_id, ref, acl_partition)
+        manifest_after = self._canonical_manifest(
+            proposal_value,
+            decision_value,
+            principal,
+            canonical_id,
+            ref,
+            heads_after,
+            acl_partition,
+            manifest_before,
+        )
+        catalog_before = self._catalog(route_scope)
+        feed_before = self._feed_state(route_scope)
+        change_cursor = max(
+            int(catalog_before.get("high_watermark", 0) or 0),
+            int(feed_before.get("high_watermark", 0) or 0),
+        ) + 1
+        feed_after = {
+            "route_scope": route_scope,
+            "retention_floor": int(feed_before.get("retention_floor", 1) or 1),
+            "high_watermark": change_cursor,
+            "updated_at": now_iso(),
+        }
+        receipt = self._receipt(
+            proposal_value,
+            decision_value,
+            outcome="completed",
+            canonical_resource_id=canonical_id,
+            accepted_ref=ref,
+            actual_committed_parent=current_revision,
+            receipt_cursor=change_cursor,
+            binding_action="created" if manifest_before is None else "bound",
+        )
+        manifest_after["binding_receipts"] = self._append_binding_receipt(
+            manifest_before,
+            proposal_value,
+            receipt,
+        )
+        catalog_after = self._upsert_catalog_entry(catalog_before, manifest_after, change_cursor)
+        change = {
+            "cursor": change_cursor,
+            "change_type": "upsert",
+            "route_scope": route_scope,
+            "canonical_resource_id": canonical_id,
+            "manifest": manifest_after,
+            "heads": heads_after,
+            "terminal_receipt": receipt,
+            "changed_at": now_iso(),
+        }
+        search_metadata: dict[str, Any] = {}
+        search_commit_objects: list[CommitObject] = []
+        if _generated_route_search_enabled(route_scope):
+            search_objects, search_metadata, search_pointer = (
+                self._build_search_generation(
+                    route_scope,
+                    catalog_after,
+                    canonical_id,
+                    decision_value.search_projection,
+                )
+            )
+            search_commit_objects = [
+                *search_objects,
+                self._mutable_json_object(
+                    self._search_pointer_target(route_scope),
+                    search_pointer,
+                ),
+            ]
+        objects = [
+            CommitObject.from_text(
+                self._revision_body_target(canonical_id, revision_number, content_hash),
+                content,
+                role="revision_body",
+                immutable=True,
+            ),
+            CommitObject.from_json(
+                self._revision_metadata_target(canonical_id, revision_number),
+                revision_metadata,
+                role="revision_metadata",
+                immutable=True,
+            ),
+            CommitObject.from_json(
+                self._timeline_target(canonical_id, revision_number),
+                revision_metadata,
+                role="timeline",
+                immutable=True,
+            ),
+            self._mutable_json_object(
+                self._revision_access_target(canonical_id, revision_number),
+                revision_access,
+            ),
+            self._mutable_json_object(self._heads_target(canonical_id), heads_after),
+            self._mutable_json_object(self._manifest_target(canonical_id), manifest_after),
+            self._mutable_json_object(self._catalog_target(route_scope), catalog_after),
+            self._mutable_json_object(self._feed_state_target(route_scope), feed_after),
+            CommitObject.from_json(
+                self._feed_change_target(route_scope, change_cursor),
+                change,
+                role="change_feed",
+                immutable=True,
+            ),
+            CommitObject.from_json(
+                self._receipt_target(route_scope, proposal_id),
+                receipt,
+                role="terminal_receipt",
+                immutable=True,
+            ),
+            *search_commit_objects,
+        ]
+        commit_id = _commit_id(proposal_id, payload_hash, f"projection-{_projection_retry}")
+        plan = CommitPlan(
+            commit_id=commit_id,
+            proposal_id=proposal_id,
+            proposal_payload_hash=payload_hash,
+            objects=tuple(objects),
+            receipt_payload=receipt,
+            canonical_base={
+                "input_revision": input_base_revision,
+                "input_content_hash": input_base_hash,
+                "actual_revision": current_revision,
+                "actual_content_hash": current_hash,
+            },
+            head_update={"head_name": head_name, "grant_id": grant_id, **ref.as_dict()},
+            manifest_update={"canonical_resource_id": canonical_id, "revision": revision_number},
+            search_generation=search_metadata,
+            metadata={"route_scope": route_scope, "change_cursor": change_cursor},
+        )
+        try:
+            journal = self.coordinator.execute(plan)
+        except CommitCasConflictError as exc:
+            retryable_controls = {
+                self._catalog_target(route_scope),
+                self._feed_state_target(route_scope),
+            }
+            if _generated_route_search_enabled(route_scope):
+                retryable_controls.add(
+                    self._search_pointer_target(route_scope)
+                )
+            if decision_value.stale_base_action == "rebase":
+                retryable_controls.update({
+                    self._heads_target(canonical_id),
+                    self._manifest_target(canonical_id),
+                    self._revision_access_target(canonical_id, revision_number),
+                })
+            if exc.target_path in retryable_controls and _projection_retry < 5:
+                return self.commit_revision(
+                    principal,
+                    proposal_value,
+                    decision_value,
+                    _projection_retry=_projection_retry + 1,
+                    _canonical_resource_id=canonical_id,
+                )
+            raise GeneratedAssetConflictError(str(exc)) from exc
+        except CommitConflictError as exc:
+            raise GeneratedAssetConflictError(str(exc)) from exc
+        return dict(journal["receipt_payload"])
+
+    def _commit_no_revision_receipt(
+        self,
+        principal: AuthenticatedPrincipal,
+        proposal: dict[str, Any],
+        decision: GeneratedRouteDecision,
+        canonical_resource_id: str,
+        current_ref: Mapping[str, Any] | None,
+        *,
+        _control_retry: int = 0,
+    ) -> dict[str, Any]:
+        route_scope = str(proposal["route_scope"])
+        manifest = self.get_manifest(canonical_resource_id) if canonical_resource_id else None
+        if canonical_resource_id and not manifest:
+            raise FileNotFoundError("canonical_generated_asset_not_found")
+        if manifest:
+            self._authorize_manifest(
+                principal,
+                manifest,
+                "propose",
+                scope_ref=str(manifest.get("governed_scope_ref", "")),
+            )
+        feed_before = self._feed_state(route_scope)
+        catalog_before = self._catalog(route_scope)
+        cursor = max(
+            int(feed_before.get("high_watermark", 0) or 0),
+            int(catalog_before.get("high_watermark", 0) or 0),
+        ) + 1
+        ref = (
+            CanonicalRevisionRef(
+                int(current_ref.get("canonical_revision", 0)),
+                str(current_ref.get("canonical_content_hash", "")),
+            )
+            if current_ref
+            else None
+        )
+        outcome = "completed" if decision.engine_action in {"bind_existing", "noop"} else "rejected"
+        receipt = self._receipt(
+            proposal,
+            decision,
+            outcome=outcome,
+            canonical_resource_id=canonical_resource_id,
+            accepted_ref=ref,
+            actual_committed_parent=ref.canonical_revision if ref else 0,
+            receipt_cursor=cursor,
+            binding_action="bound" if canonical_resource_id else "unchanged",
+        )
+        visible_manifest = _json_clone(manifest) if manifest else self._receipt_partition_manifest(proposal, principal)
+        catalog_after: dict[str, Any] | None = None
+        if manifest:
+            visible_manifest["binding_receipts"] = self._append_binding_receipt(
+                manifest,
+                proposal,
+                receipt,
+            )
+            visible_manifest["updated_at"] = now_iso()
+            catalog_after = self._upsert_catalog_entry(catalog_before, visible_manifest, cursor)
+        change = {
+            "cursor": cursor,
+            "change_type": "proposal_receipt",
+            "route_scope": route_scope,
+            "canonical_resource_id": canonical_resource_id,
+            "manifest": visible_manifest,
+            "terminal_receipt": receipt,
+            "changed_at": now_iso(),
+        }
+        feed_after = {
+            "route_scope": route_scope,
+            "retention_floor": int(feed_before.get("retention_floor", 1) or 1),
+            "high_watermark": cursor,
+            "updated_at": now_iso(),
+        }
+        objects: list[CommitObject] = [
+            self._mutable_json_object(self._feed_state_target(route_scope), feed_after),
+            CommitObject.from_json(
+                self._feed_change_target(route_scope, cursor),
+                change,
+                role="change_feed",
+                immutable=True,
+            ),
+            CommitObject.from_json(
+                self._receipt_target(route_scope, str(proposal["proposal_id"])),
+                receipt,
+                role="terminal_receipt",
+                immutable=True,
+            ),
+        ]
+        if manifest and catalog_after is not None:
+            objects.extend([
+                self._mutable_json_object(self._manifest_target(canonical_resource_id), visible_manifest),
+                self._mutable_json_object(self._catalog_target(route_scope), catalog_after),
+            ])
+        plan = CommitPlan(
+            commit_id=_commit_id(
+                str(proposal["proposal_id"]),
+                str(proposal["proposal_payload_hash"]),
+                f"receipt-{_control_retry}",
+            ),
+            proposal_id=str(proposal["proposal_id"]),
+            proposal_payload_hash=str(proposal["proposal_payload_hash"]),
+            objects=tuple(objects),
+            receipt_payload=receipt,
+            canonical_base={
+                "input_revision": int(proposal.get("base_canonical_revision", 0) or 0),
+                "actual_revision": ref.canonical_revision if ref else 0,
+            },
+            metadata={"route_scope": route_scope, "change_cursor": cursor},
+        )
+        try:
+            return dict(self.coordinator.execute(plan)["receipt_payload"])
+        except CommitCasConflictError as exc:
+            retryable = {
+                self._feed_state_target(route_scope),
+                self._catalog_target(route_scope),
+            }
+            if canonical_resource_id:
+                retryable.add(self._manifest_target(canonical_resource_id))
+            if exc.target_path in retryable and _control_retry < 5:
+                current_heads = self.get_heads(canonical_resource_id) if canonical_resource_id else {}
+                current_manifest = self.get_manifest(canonical_resource_id) if canonical_resource_id else None
+                retry_head = decision.head_name
+                retry_grant = decision.grant_id
+                if not retry_head and current_manifest:
+                    retry_head = (
+                        "latest_shared"
+                        if dict(current_manifest.get("acl_partition", {})).get("kind") == "project"
+                        else "latest_owner"
+                    )
+                if retry_head == "latest_shared" and not retry_grant:
+                    retry_grant = next(iter(dict(current_heads.get("latest_shared", {}))), "")
+                return self._commit_no_revision_receipt(
+                    principal,
+                    proposal,
+                    decision,
+                    canonical_resource_id,
+                    self._write_head_ref(
+                        current_heads,
+                        retry_head or "latest_owner",
+                        retry_grant,
+                    ) if canonical_resource_id else None,
+                    _control_retry=_control_retry + 1,
+                )
+            raise GeneratedAssetConflictError(str(exc)) from exc
+        except CommitConflictError as exc:
+            raise GeneratedAssetConflictError(str(exc)) from exc
+
+    def _commit_review_receipt(
+        self,
+        principal: AuthenticatedPrincipal,
+        proposal: dict[str, Any],
+        decision: GeneratedRouteDecision,
+        canonical_resource_id: str,
+        current_ref: Mapping[str, Any] | None,
+        *,
+        reason: str,
+        _control_retry: int = 0,
+    ) -> dict[str, Any]:
+        route_scope = str(proposal["route_scope"])
+        feed_before = self._feed_state(route_scope)
+        cursor = int(feed_before.get("high_watermark", 0) or 0) + 1
+        receipt = self._receipt(
+            proposal,
+            decision,
+            outcome="review_required",
+            canonical_resource_id="",
+            accepted_ref=None,
+            actual_committed_parent=int((current_ref or {}).get("canonical_revision", 0) or 0),
+            receipt_cursor=cursor,
+            binding_action="unchanged",
+            reason=reason,
+        )
+        review = {
+            "proposal_id": proposal["proposal_id"],
+            "proposal_payload_hash": proposal["proposal_payload_hash"],
+            "route_scope": route_scope,
+            "candidate_canonical_resource_id": canonical_resource_id,
+            "current_ref": dict(current_ref or {}),
+            "reason": reason,
+            "owner_user_id": principal.user_id,
+            "proposal": _json_clone(proposal),
+            "proposed_decision": _json_clone(decision.__dict__),
+            "receipt_cursor": cursor,
+            "status": "open",
+            "created_at": now_iso(),
+        }
+        review_projection = {
+            key: _json_clone(review[key])
+            for key in (
+                "proposal_id",
+                "proposal_payload_hash",
+                "route_scope",
+                "candidate_canonical_resource_id",
+                "current_ref",
+                "reason",
+                "owner_user_id",
+                "receipt_cursor",
+                "status",
+                "created_at",
+            )
+        }
+        change = {
+            "cursor": cursor,
+            "change_type": "review_required",
+            "route_scope": route_scope,
+            "canonical_resource_id": "",
+            "manifest": self._receipt_partition_manifest(proposal, principal),
+            "terminal_receipt": receipt,
+            # The mutable owner-only review record retains the Proposal until
+            # resolution.  Immutable change history carries selectors only.
+            "review": review_projection,
+            "changed_at": now_iso(),
+        }
+        feed_after = {
+            "route_scope": route_scope,
+            "retention_floor": int(feed_before.get("retention_floor", 1) or 1),
+            "high_watermark": cursor,
+            "updated_at": now_iso(),
+        }
+        proposal_id = str(proposal["proposal_id"])
+        plan = CommitPlan(
+            commit_id=_commit_id(
+                proposal_id,
+                str(proposal["proposal_payload_hash"]),
+                f"review-{_control_retry}",
+            ),
+            proposal_id=proposal_id,
+            proposal_payload_hash=str(proposal["proposal_payload_hash"]),
+            objects=(
+                self._mutable_json_object(self._feed_state_target(route_scope), feed_after),
+                CommitObject.from_json(
+                    self._feed_change_target(route_scope, cursor),
+                    change,
+                    role="change_feed",
+                    immutable=True,
+                ),
+                self._mutable_json_object(self._review_target(route_scope, proposal_id), review),
+                CommitObject.from_json(
+                    self._receipt_target(route_scope, proposal_id),
+                    receipt,
+                    role="terminal_receipt",
+                    immutable=True,
+                ),
+            ),
+            receipt_payload=receipt,
+            canonical_base={
+                "input_revision": int(proposal.get("base_canonical_revision", 0) or 0),
+                "actual_revision": int((current_ref or {}).get("canonical_revision", 0) or 0),
+            },
+            metadata={"route_scope": route_scope, "change_cursor": cursor, "review_required": True},
+        )
+        try:
+            return dict(self.coordinator.execute(plan)["receipt_payload"])
+        except CommitCasConflictError as exc:
+            if exc.target_path == self._feed_state_target(route_scope) and _control_retry < 5:
+                return self._commit_review_receipt(
+                    principal,
+                    proposal,
+                    decision,
+                    canonical_resource_id,
+                    current_ref,
+                    reason=reason,
+                    _control_retry=_control_retry + 1,
+                )
+            raise GeneratedAssetConflictError(str(exc)) from exc
+        except CommitConflictError as exc:
+            raise GeneratedAssetConflictError(str(exc)) from exc
+
+    def resolve_review(
+        self,
+        principal: AuthenticatedPrincipal,
+        command: Mapping[str, Any],
+        *,
+        effect_receipt: Mapping[str, Any] | None = None,
+        _control_retry: int = 0,
+    ) -> dict[str, Any]:
+        """Finalize a review only after its requested effect is durably terminal."""
+
+        self._require_principal(principal)
+        value = _json_clone(dict(command))
+        command_id = str(value.get("review_command_id", ""))
+        proposal_id = str(value.get("proposal_id", ""))
+        route_scope = str(value.get("route_scope", ""))
+        action = str(value.get("action", ""))
+        for item, name in ((command_id, "review_command_id"), (proposal_id, "proposal_id"), (route_scope, "route_scope")):
+            self._validate_id(item, name)
+        if action not in {"bind_existing", "create_new_sense", "submit_revised", "discard"}:
+            raise GeneratedAssetValidationError("generated_review_action_invalid")
+        terminal = self.coordinator.read_terminal_receipt(
+            proposal_id,
+            proposal_payload_hash=str(value.get("proposal_payload_hash", "")),
+        )
+        if not terminal or terminal["receipt_payload"].get("outcome") != "review_required":
+            raise FileNotFoundError("generated_review_not_found")
+        original = terminal["receipt_payload"]
+        if int(value.get("expected_receipt_cursor", 0) or 0) != int(original.get("receipt_cursor", 0) or 0):
+            raise GeneratedAssetConflictError("generated_review_receipt_cursor_conflict")
+        review = self._read_active_json(self._review_target(route_scope, proposal_id), None)
+        if not review or review.get("owner_user_id") != principal.user_id:
+            raise GeneratedAssetAuthorizationError("generated_review_owner_required")
+        command_hash = _payload_hash(value, exclude={"command_payload_hash"})
+        provided_hash = str(value.get("command_payload_hash", ""))
+        if provided_hash and provided_hash != command_hash:
+            raise GeneratedAssetConflictError("generated_review_command_hash_mismatch")
+        existing = self._read_active_json(self._review_receipt_target(route_scope, command_id), None)
+        if existing:
+            if existing.get("command_payload_hash") != command_hash:
+                raise GeneratedAssetConflictError("generated_review_command_id_conflict")
+            return existing
+        effect: dict[str, Any] = {}
+        if action != "discard":
+            if not isinstance(effect_receipt, Mapping):
+                raise GeneratedAssetValidationError("generated_review_effect_receipt_required")
+            effect = _json_clone(dict(effect_receipt))
+            effect_proposal_id = str(effect.get("proposal_id", ""))
+            effect_payload_hash = str(effect.get("proposal_payload_hash", ""))
+            terminal_effect = self.coordinator.read_terminal_receipt(
+                effect_proposal_id,
+                proposal_payload_hash=effect_payload_hash,
+            )
+            if not terminal_effect or terminal_effect.get("receipt_payload") != effect:
+                raise GeneratedAssetConflictError("generated_review_effect_not_committed")
+            if effect.get("route_scope") != route_scope:
+                raise GeneratedAssetConflictError("generated_review_effect_route_mismatch")
+            if effect.get("owner_user_id") != principal.user_id:
+                raise GeneratedAssetAuthorizationError("generated_review_effect_owner_mismatch")
+            if action in {"bind_existing", "create_new_sense"} and effect.get("outcome") != "completed":
+                raise GeneratedAssetConflictError("generated_review_effect_not_completed")
+            if action == "bind_existing":
+                target_id = str(value.get("target_canonical_resource_id", ""))
+                if not target_id or effect.get("canonical_resource_id") != target_id:
+                    raise GeneratedAssetConflictError("generated_review_bind_effect_mismatch")
+        original_proposal = dict(review.get("proposal", {}))
+        feed_before = self._feed_state(route_scope)
+        cursor = int(feed_before.get("high_watermark", 0) or 0) + 1
+        review_receipt = {
+            "review_command_id": command_id,
+            "command_payload_hash": command_hash,
+            "proposal_id": proposal_id,
+            "owner_user_id": principal.user_id,
+            "outcome": "completed",
+            "resolved_action": action,
+            "canonical_resource_id": str(effect.get("canonical_resource_id", "")),
+            "effect_terminal_receipt": {
+                key: effect.get(key)
+                for key in (
+                    "proposal_id",
+                    "proposal_payload_hash",
+                    "outcome",
+                    "engine_action",
+                    "route_decision_code",
+                    "canonical_resource_id",
+                    "accepted_canonical_revision",
+                    "accepted_canonical_content_hash",
+                    "receipt_cursor",
+                )
+                if key in effect
+            },
+            "completed_at": now_iso(),
+            "change_feed_cursor": cursor,
+        }
+        resolved_review = {
+            key: item
+            for key, item in review.items()
+            if key not in {"proposal", "proposed_decision"}
+        }
+        resolved_review.update(
+            {
+                "status": "resolved",
+                "resolved_action": action,
+                "resolution_receipt_ref": command_id,
+                "payload_purged_at": now_iso(),
+                "resolved_at": now_iso(),
+            }
+        )
+        feed_after = {
+            "route_scope": route_scope,
+            "retention_floor": int(feed_before.get("retention_floor", 1) or 1),
+            "high_watermark": cursor,
+            "updated_at": now_iso(),
+        }
+        change = {
+            "cursor": cursor,
+            "change_type": "review_resolved",
+            "route_scope": route_scope,
+            "canonical_resource_id": review_receipt["canonical_resource_id"],
+            "manifest": self._receipt_partition_manifest(original_proposal, principal),
+            "review_receipt": review_receipt,
+            "changed_at": now_iso(),
+        }
+        synthetic_proposal_id = f"review_{command_id}"
+        synthetic_hash = _payload_hash(value)
+        plan = CommitPlan(
+            commit_id=_commit_id(synthetic_proposal_id, synthetic_hash, f"review-control-{_control_retry}"),
+            proposal_id=synthetic_proposal_id,
+            proposal_payload_hash=synthetic_hash,
+            objects=(
+                self._mutable_json_object(self._feed_state_target(route_scope), feed_after),
+                self._mutable_json_object(self._review_target(route_scope, proposal_id), resolved_review),
+                CommitObject.from_json(
+                    self._feed_change_target(route_scope, cursor),
+                    change,
+                    role="change_feed",
+                    immutable=True,
+                ),
+                CommitObject.from_json(
+                    self._review_receipt_target(route_scope, command_id),
+                    review_receipt,
+                    role="review_receipt",
+                    immutable=True,
+                ),
+            ),
+            receipt_payload=review_receipt,
+            metadata={"route_scope": route_scope, "change_cursor": cursor, "review_resolution": True},
+        )
+        try:
+            return dict(self.coordinator.execute(plan)["receipt_payload"])
+        except CommitCasConflictError as exc:
+            if exc.target_path == self._feed_state_target(route_scope) and _control_retry < 5:
+                return self.resolve_review(
+                    principal,
+                    value,
+                    effect_receipt=effect,
+                    _control_retry=_control_retry + 1,
+                )
+            raise GeneratedAssetConflictError(str(exc)) from exc
+        except CommitConflictError as exc:
+            raise GeneratedAssetConflictError(str(exc)) from exc
+
+    def get_review_resolution(
+        self,
+        principal: AuthenticatedPrincipal,
+        *,
+        route_scope: str,
+        review_command_id: str,
+    ) -> dict[str, Any] | None:
+        self._require_principal(principal)
+        self._validate_id(route_scope, "route_scope")
+        self._validate_id(review_command_id, "review_command_id")
+        receipt = self._read_active_json(
+            self._review_receipt_target(route_scope, review_command_id),
+            None,
+        )
+        if receipt and receipt.get("owner_user_id") != principal.user_id:
+            raise GeneratedAssetAuthorizationError("generated_review_owner_required")
+        return receipt
+
+    def apply_control_transition(
+        self,
+        principal: AuthenticatedPrincipal,
+        command: Mapping[str, Any],
+        *,
+        _control_retry: int = 0,
+    ) -> dict[str, Any]:
+        """Apply a route-neutral generated-asset control command atomically.
+
+        Supported operations are ``confirm``, ``share``, ``unshare``,
+        ``mark_needs_refresh``, ``mark_clean``, ``revoke``, ``delete``, and
+        ``purge``.  The command always uses exact revision/hash and control CAS
+        where the operation touches a revision or a named head.
+        """
+
+        self._require_principal(principal)
+        value = _json_clone(dict(command))
+        command_id = str(value.get("command_id", ""))
+        canonical_id = str(value.get("canonical_resource_id", ""))
+        operation = str(value.get("operation", ""))
+        route_scope = str(value.get("route_scope", ""))
+        for item, name in (
+            (command_id, "command_id"),
+            (canonical_id, "canonical_resource_id"),
+            (route_scope, "route_scope"),
+        ):
+            self._validate_id(item, name)
+        if operation not in {
+            "confirm",
+            "share",
+            "unshare",
+            "mark_needs_refresh",
+            "mark_clean",
+            "revoke",
+            "delete",
+            "purge",
+        }:
+            raise GeneratedAssetValidationError("generated_control_operation_invalid")
+        command_hash = _payload_hash(value, exclude={"command_payload_hash"})
+        if str(value.get("command_payload_hash", "")) != command_hash:
+            raise GeneratedAssetConflictError("generated_control_command_hash_mismatch")
+        proposal_id = f"control_{command_id}"
+        existing = self.coordinator.read_terminal_receipt(proposal_id)
+        if existing:
+            if existing["proposal_payload_hash"] != command_hash:
+                raise GeneratedAssetConflictError("generated_control_command_id_conflict")
+            return dict(existing["receipt_payload"])
+
+        manifest_target = self._manifest_target(canonical_id)
+        manifest_before, manifest_before_hash = (
+            self._read_active_json_with_hash(manifest_target, None)
+        )
+        if not manifest_before:
+            raise FileNotFoundError("canonical_generated_asset_not_found")
+        if manifest_before.get("route_scope") != route_scope:
+            raise GeneratedAssetConflictError("generated_control_route_scope_mismatch")
+        partition = dict(manifest_before.get("acl_partition", {}))
+        owner_user_id = str(partition.get("owner_user_id", ""))
+        owner_operation = operation in {"confirm", "share", "unshare", "revoke", "delete", "purge"}
+        if owner_operation and owner_user_id and principal.user_id != owner_user_id:
+            raise GeneratedAssetAuthorizationError("generated_control_owner_required")
+        if not owner_user_id:
+            self._authorize_manifest(
+                principal,
+                manifest_before,
+                "delete" if operation in {"revoke", "delete", "purge"} else "propose",
+                scope_ref=str(partition.get("scope_ref", "")),
+                allow_tombstone=operation == "purge",
+            )
+        lifecycle_before = str(manifest_before.get("lifecycle_status", "active"))
+        if operation == "purge":
+            if lifecycle_before != "deleted_tombstone":
+                raise GeneratedAssetConflictError("generated_purge_requires_deleted_tombstone")
+        elif lifecycle_before != "active":
+            raise GeneratedAssetConflictError("generated_control_requires_active_resource")
+
+        heads_target = self._heads_target(canonical_id)
+        heads_before, heads_before_hash = self._read_active_json_with_hash(
+            heads_target,
+            {
+                "canonical_resource_id": canonical_id,
+                "generation": 0,
+                "latest_owner": None,
+                "latest_owner_confirmed": None,
+                "latest_shared": {},
+            },
+        )
+        expected_generation = int(value.get("expected_head_generation", -1))
+        if expected_generation != int(heads_before.get("generation", 0) or 0):
+            raise GeneratedAssetConflictError("canonical_head_generation_conflict")
+        expected_lifecycle_epoch = int(value.get("expected_lifecycle_epoch", 0) or 0)
+        actual_lifecycle_epoch = int(manifest_before.get("lifecycle_epoch", 1) or 1)
+        if expected_lifecycle_epoch != actual_lifecycle_epoch:
+            raise GeneratedAssetConflictError("canonical_lifecycle_epoch_conflict")
+
+        exact_revision = int(value.get("exact_canonical_revision", 0) or 0)
+        exact_hash = str(value.get("exact_canonical_content_hash", ""))
+        revision_access_before: dict[str, Any] | None = None
+        revision_access_before_hash = ""
+        if operation in {
+            "confirm",
+            "share",
+            "unshare",
+            "mark_needs_refresh",
+            "mark_clean",
+            "revoke",
+            "delete",
+        }:
+            if exact_revision < 1 or not exact_hash:
+                raise GeneratedAssetValidationError("generated_control_exact_revision_required")
+            metadata = self.get_revision_metadata(canonical_id, exact_revision)
+            if not metadata or metadata.get("canonical_content_hash") != exact_hash:
+                raise GeneratedAssetConflictError("generated_control_exact_revision_conflict")
+            revision_access_before, revision_access_before_hash = (
+                self._read_active_json_with_hash(
+                    self._revision_access_target(
+                        canonical_id,
+                        exact_revision,
+                    ),
+                    None,
+                )
+            )
+            if not revision_access_before:
+                raise GeneratedAssetConflictError("generated_revision_access_record_missing")
+
+        heads_after = _json_clone(heads_before)
+        manifest_after = _json_clone(manifest_before)
+        revision_access_after = _json_clone(revision_access_before) if revision_access_before else None
+        additional_revision_access_after: dict[int, dict[str, Any]] = {}
+        additional_revision_access_before_hashes: dict[int, str] = {}
+        grant_id = str(value.get("grant_id", ""))
+        scope_ref = str(value.get("scope_ref", ""))
+        control_action = operation
+
+        if operation == "confirm":
+            if partition.get("kind") != "owner_private":
+                raise GeneratedAssetValidationError("confirm_requires_owner_private_canonical")
+            revision_access_after["confirmation_state"] = "owner_confirmed"
+            current = heads_before.get("latest_owner_confirmed")
+            if not current or exact_revision > int(current.get("canonical_revision", 0) or 0):
+                heads_after["latest_owner_confirmed"] = {
+                    "canonical_revision": exact_revision,
+                    "canonical_content_hash": exact_hash,
+                }
+        elif operation == "share":
+            if partition.get("kind") != "owner_private":
+                raise GeneratedAssetValidationError("share_requires_owner_private_canonical")
+            if revision_access_after.get("confirmation_state") != "owner_confirmed":
+                raise GeneratedAssetConflictError("share_requires_exact_owner_confirmed_revision")
+            if not scope_ref:
+                raise GeneratedAssetValidationError("generated_share_scope_required")
+            expected_acl_version = int(value.get("expected_acl_version", 0) or 0)
+            member_user_ids = list(value.get("member_user_ids", []))
+            if self.scope_directory is not None:
+                scope = self.scope_directory.authorize_governed_scope(
+                    principal,
+                    scope_ref,
+                    "share",
+                    expected_acl_version,
+                    int(value.get("expected_scope_lifecycle_epoch", 0) or 0),
+                )
+                member_user_ids = sorted(set(scope.owner_user_ids + scope.member_user_ids))
+            elif principal.user_id not in set(member_user_ids):
+                raise GeneratedAssetAuthorizationError("generated_share_scope_membership_required")
+            _validate_user_share_scope_contract(
+                manifest_before,
+                metadata,
+                scope_ref=scope_ref,
+                expected_acl_version=expected_acl_version,
+                expected_scope_lifecycle_epoch=int(
+                    value.get("expected_scope_lifecycle_epoch", 0) or 0
+                ),
+            )
+            grants_for_scope = [
+                (key, item)
+                for key, item in dict(heads_before.get("latest_shared", {})).items()
+                if item.get("scope_ref") == scope_ref
+            ]
+            active_for_scope = [
+                (key, item)
+                for key, item in grants_for_scope
+                if item.get("state") != "withdrawn"
+            ]
+            if len(active_for_scope) > 1:
+                raise GeneratedAssetConflictError(
+                    "generated_share_scope_grant_state_inconsistent"
+                )
+            if active_for_scope:
+                existing_grant_id = active_for_scope[0][0]
+                if not grant_id:
+                    raise GeneratedAssetConflictError(
+                        "generated_share_existing_scope_exact_grant_id_required"
+                    )
+                if grant_id != existing_grant_id:
+                    raise GeneratedAssetConflictError(
+                        "generated_share_existing_scope_grant_id_conflict"
+                    )
+                grant_id = existing_grant_id
+            else:
+                withdrawn_ids = {key for key, _item in grants_for_scope}
+                if grant_id and grant_id in withdrawn_ids:
+                    raise GeneratedAssetConflictError(
+                        "generated_share_withdrawn_grant_cannot_reactivate"
+                    )
+                grant_id = grant_id or _grant_id(
+                    f"{canonical_id}:{scope_ref}:{value['command_id']}"
+                )
+                existing_by_id = dict(heads_before.get("latest_shared", {})).get(
+                    grant_id
+                )
+                if existing_by_id:
+                    raise GeneratedAssetConflictError(
+                        "generated_share_grant_id_already_bound"
+                    )
+            self._validate_id(grant_id, "grant_id")
+            previous_grant = dict(
+                dict(heads_before.get("latest_shared", {})).get(grant_id, {})
+            )
+            previous_revision = int(previous_grant.get("canonical_revision", 0) or 0)
+            previous_hash = str(previous_grant.get("canonical_content_hash", ""))
+            if previous_revision and previous_revision != exact_revision:
+                previous_access, previous_access_before_hash = (
+                    self._read_active_json_with_hash(
+                        self._revision_access_target(
+                            canonical_id,
+                            previous_revision,
+                        ),
+                        None,
+                    )
+                )
+                previous_metadata = self.get_revision_metadata(
+                    canonical_id,
+                    previous_revision,
+                )
+                previous_access_grant = dict(
+                    dict((previous_access or {}).get("publication_grants", {})).get(
+                        grant_id,
+                        {},
+                    )
+                )
+                if (
+                    not previous_access
+                    or not previous_metadata
+                    or previous_hash
+                    != str(previous_metadata.get("canonical_content_hash", ""))
+                    or int(previous_access_grant.get("exact_revision", 0) or 0)
+                    != previous_revision
+                    or str(previous_access_grant.get("content_hash", "")) != previous_hash
+                ):
+                    raise GeneratedAssetConflictError(
+                        "generated_previous_publication_grant_inconsistent"
+                    )
+                previous_access_grant["state"] = "withdrawn"
+                previous_access_grant["superseded_by_revision"] = exact_revision
+                previous_access.setdefault("publication_grants", {})[
+                    grant_id
+                ] = previous_access_grant
+                previous_access["control_revision"] = int(
+                    previous_access.get("control_revision", 0) or 0
+                ) + 1
+                previous_access["updated_at"] = now_iso()
+                additional_revision_access_after[previous_revision] = previous_access
+                additional_revision_access_before_hashes[
+                    previous_revision
+                ] = previous_access_before_hash
+            grant = {
+                "grant_id": grant_id,
+                "scope_ref": scope_ref,
+                "canonical_revision": exact_revision,
+                "canonical_content_hash": exact_hash,
+                "acl_version": expected_acl_version,
+                "member_user_ids": sorted(set(member_user_ids)),
+                "state": "active",
+            }
+            shared = dict(heads_after.get("latest_shared", {}))
+            shared[grant_id] = grant
+            heads_after["latest_shared"] = shared
+            revision_access_after.setdefault("publication_grants", {})[grant_id] = {
+                "grant_id": grant_id,
+                "scope_ref": scope_ref,
+                "exact_revision": exact_revision,
+                "content_hash": exact_hash,
+                "acl_version": expected_acl_version,
+                "member_user_ids": sorted(set(member_user_ids)),
+                "state": "active",
+            }
+        elif operation in {"unshare", "mark_needs_refresh", "mark_clean"}:
+            if operation in {"mark_needs_refresh", "mark_clean"} and not grant_id:
+                manifest_after["maintenance_state"] = (
+                    "needs_refresh" if operation == "mark_needs_refresh" else "clean"
+                )
+                revoked_refs = {
+                    str(item)
+                    for item in value.get("revoke_attestation_refs", [])
+                    if str(item)
+                }
+                if revoked_refs:
+                    attestations = []
+                    for attestation in manifest_after.get("evidence_attestations", []):
+                        copied = dict(attestation)
+                        if copied.get("attestation_ref") in revoked_refs:
+                            copied["state"] = "revoked"
+                            copied["revoked_at"] = now_iso()
+                        attestations.append(copied)
+                    manifest_after["evidence_attestations"] = attestations
+            else:
+                self._validate_id(grant_id, "grant_id")
+                shared = dict(heads_after.get("latest_shared", {}))
+                head_grant = dict(shared.get(grant_id, {}))
+                access_grant = dict(revision_access_after.get("publication_grants", {}).get(grant_id, {}))
+                if not head_grant or not access_grant:
+                    raise FileNotFoundError("generated_publication_grant_not_found")
+                if (
+                    int(head_grant.get("canonical_revision", 0) or 0) != exact_revision
+                    or head_grant.get("canonical_content_hash") != exact_hash
+                ):
+                    raise GeneratedAssetConflictError("generated_publication_grant_revision_conflict")
+                if scope_ref and (
+                    head_grant.get("scope_ref") != scope_ref
+                    or access_grant.get("scope_ref") != scope_ref
+                ):
+                    raise GeneratedAssetConflictError("generated_publication_grant_scope_conflict")
+                target_state = {
+                    "unshare": "withdrawn",
+                    "mark_needs_refresh": "needs_refresh",
+                    "mark_clean": "active",
+                }[operation]
+                head_grant["state"] = target_state
+                access_grant["state"] = target_state
+                shared[grant_id] = head_grant
+                heads_after["latest_shared"] = shared
+                revision_access_after.setdefault("publication_grants", {})[grant_id] = access_grant
+        elif operation in {"revoke", "delete"}:
+            new_lifecycle = "revoked" if operation == "revoke" else "deleted_tombstone"
+            manifest_after["lifecycle_status"] = new_lifecycle
+            manifest_after["lifecycle_epoch"] = actual_lifecycle_epoch + 1
+            manifest_after["summary"] = "" if operation == "delete" else manifest_after.get("summary", "")
+            manifest_after["description"] = "" if operation == "delete" else manifest_after.get("description", "")
+            manifest_after["search_projection"] = {}
+            heads_after["latest_owner"] = None
+            heads_after["latest_owner_confirmed"] = None
+            withdrawn = {}
+            for key, item in dict(heads_after.get("latest_shared", {})).items():
+                withdrawn[key] = {**item, "state": "withdrawn"}
+            heads_after["latest_shared"] = withdrawn
+        elif operation == "purge":
+            self._purge_revision_files(canonical_id)
+
+        heads_after["generation"] = int(heads_before.get("generation", 0) or 0) + 1
+        heads_after["updated_at"] = now_iso()
+        if revision_access_after is not None:
+            revision_access_after["control_revision"] = int(
+                revision_access_before.get("control_revision", 0) or 0
+            ) + 1
+            revision_access_after["updated_at"] = now_iso()
+        manifest_after["heads"] = {
+            "latest_owner": heads_after.get("latest_owner"),
+            "latest_owner_confirmed": heads_after.get("latest_owner_confirmed"),
+            "latest_shared": heads_after.get("latest_shared", {}),
+        }
+        manifest_after["updated_at"] = now_iso()
+
+        catalog_before, catalog_before_hash = self._read_active_json_with_hash(
+            self._catalog_target(route_scope),
+            {
+                "route_scope": route_scope,
+                "catalog_revision": 0,
+                "high_watermark": 0,
+                "entries": [],
+            },
+        )
+        feed_before, feed_before_hash = self._read_active_json_with_hash(
+            self._feed_state_target(route_scope),
+            {
+                "route_scope": route_scope,
+                "retention_floor": 1,
+                "high_watermark": 0,
+            },
+        )
+        search_before: dict[str, Any] = {}
+        search_before_hash = ""
+        if _generated_route_search_enabled(route_scope):
+            search_before, search_before_hash = (
+                self._read_active_json_with_hash(
+                    self._search_pointer_target(route_scope),
+                    {},
+                )
+            )
+        cursor = max(
+            int(catalog_before.get("high_watermark", 0) or 0),
+            int(feed_before.get("high_watermark", 0) or 0),
+        ) + 1
+        catalog_after = self._upsert_catalog_entry(catalog_before, manifest_after, cursor)
+        feed_after = {
+            "route_scope": route_scope,
+            "retention_floor": int(feed_before.get("retention_floor", 1) or 1),
+            "high_watermark": cursor,
+            "updated_at": now_iso(),
+        }
+        receipt = {
+            "command_id": command_id,
+            "command_payload_hash": command_hash,
+            "operation": operation,
+            "outcome": "purge_pending" if operation == "delete" else "completed",
+            "canonical_resource_id": canonical_id,
+            "exact_canonical_revision": exact_revision,
+            "exact_canonical_content_hash": exact_hash,
+            "grant_id": grant_id,
+            "scope_ref": scope_ref,
+            "head_generation": heads_after["generation"],
+            "lifecycle_epoch": int(manifest_after.get("lifecycle_epoch", actual_lifecycle_epoch)),
+            "change_feed_cursor": cursor,
+            "completed_at": now_iso(),
+        }
+        change = {
+            "cursor": cursor,
+            "change_type": f"control_{control_action}",
+            "route_scope": route_scope,
+            "canonical_resource_id": canonical_id,
+            "manifest": manifest_after,
+            "heads": heads_after,
+            "control_receipt": receipt,
+            "changed_at": now_iso(),
+        }
+        search_metadata: dict[str, Any] = {}
+        search_commit_objects: list[CommitObject] = []
+        if _generated_route_search_enabled(route_scope):
+            search_objects, search_metadata, search_pointer = (
+                self._build_search_generation(
+                    route_scope,
+                    catalog_after,
+                    canonical_id,
+                    dict(manifest_after.get("search_projection", {})),
+                    current_pointer=search_before,
+                )
+            )
+            search_commit_objects = [
+                *search_objects,
+                self._mutable_json_object_at_hash(
+                    self._search_pointer_target(route_scope),
+                    search_pointer,
+                    search_before_hash,
+                ),
+            ]
+        objects: list[CommitObject] = [
+            self._mutable_json_object_at_hash(
+                heads_target,
+                heads_after,
+                heads_before_hash,
+            ),
+            self._mutable_json_object_at_hash(
+                manifest_target,
+                manifest_after,
+                manifest_before_hash,
+            ),
+            self._mutable_json_object_at_hash(
+                self._catalog_target(route_scope),
+                catalog_after,
+                catalog_before_hash,
+            ),
+            self._mutable_json_object_at_hash(
+                self._feed_state_target(route_scope),
+                feed_after,
+                feed_before_hash,
+            ),
+            CommitObject.from_json(
+                self._feed_change_target(route_scope, cursor),
+                change,
+                role="change_feed",
+                immutable=True,
+            ),
+            CommitObject.from_json(
+                self._command_receipt_target(route_scope, command_id),
+                receipt,
+                role="command_receipt",
+                immutable=True,
+            ),
+            *search_commit_objects,
+        ]
+        if revision_access_after is not None:
+            objects.append(
+                self._mutable_json_object_at_hash(
+                    self._revision_access_target(canonical_id, exact_revision),
+                    revision_access_after,
+                    revision_access_before_hash,
+                )
+            )
+        for revision_number, access_value in sorted(
+            additional_revision_access_after.items()
+        ):
+            objects.append(
+                self._mutable_json_object_at_hash(
+                    self._revision_access_target(canonical_id, revision_number),
+                    access_value,
+                    additional_revision_access_before_hashes[
+                        revision_number
+                    ],
+                )
+            )
+        plan = CommitPlan(
+            commit_id=_commit_id(proposal_id, command_hash, f"control-{_control_retry}"),
+            proposal_id=proposal_id,
+            proposal_payload_hash=command_hash,
+            objects=tuple(objects),
+            receipt_payload=receipt,
+            head_update={
+                "canonical_resource_id": canonical_id,
+                "head_generation": heads_after["generation"],
+                "operation": operation,
+            },
+            manifest_update={
+                "canonical_resource_id": canonical_id,
+                "lifecycle_status": manifest_after.get("lifecycle_status", "active"),
+            },
+            search_generation=search_metadata,
+            metadata={"route_scope": route_scope, "change_cursor": cursor, "control_operation": operation},
+        )
+        try:
+            return dict(self.coordinator.execute(plan)["receipt_payload"])
+        except CommitCasConflictError as exc:
+            retryable_controls = {
+                self._catalog_target(route_scope),
+                self._feed_state_target(route_scope),
+            }
+            if _generated_route_search_enabled(route_scope):
+                retryable_controls.add(
+                    self._search_pointer_target(route_scope)
+                )
+            if exc.target_path in retryable_controls and _control_retry < 5:
+                return self.apply_control_transition(
+                    principal,
+                    value,
+                    _control_retry=_control_retry + 1,
+                )
+            raise GeneratedAssetConflictError(str(exc)) from exc
+        except CommitConflictError as exc:
+            raise GeneratedAssetConflictError(str(exc)) from exc
+
+    def apply_control_transitions(
+        self,
+        principal: AuthenticatedPrincipal,
+        commands: Sequence[Mapping[str, Any]],
+        *,
+        batch_id: str,
+        _control_retry: int = 0,
+    ) -> dict[str, Any]:
+        """Commit evidence-driven controls for several canonicals as one effect.
+
+        Every card CAS, mutable projection, feed row, search generation, and
+        command receipt is staged in one :class:`CommitPlan`.  The coordinator's
+        single WAL control transaction is therefore the only visibility
+        boundary: a conflict on any card leaves every card on its previous
+        committed manifest, head, and revision-access record.
+
+        This batch API intentionally accepts only the two route-neutral
+        maintenance transitions used by evidence deletion.  Owner-facing
+        confirm/share/lifecycle operations keep their single-resource command
+        contract and cannot be smuggled into a multi-card delete effect.
+        """
+
+        self._require_principal(principal)
+        self._validate_id(batch_id, "batch_id")
+        if (
+            not isinstance(commands, Sequence)
+            or isinstance(commands, (str, bytes))
+            or not commands
+            or len(commands) > 256
+        ):
+            raise GeneratedAssetValidationError(
+                "generated_control_batch_commands_invalid"
+            )
+        values = [_json_clone(dict(item)) for item in commands]
+        values.sort(key=lambda item: str(item.get("canonical_resource_id", "")))
+        canonical_ids = [
+            str(item.get("canonical_resource_id", "")) for item in values
+        ]
+        command_ids = [str(item.get("command_id", "")) for item in values]
+        if (
+            len(set(canonical_ids)) != len(canonical_ids)
+            or len(set(command_ids)) != len(command_ids)
+        ):
+            raise GeneratedAssetValidationError(
+                "generated_control_batch_identity_conflict"
+            )
+        for value in values:
+            for item, name in (
+                (str(value.get("command_id", "")), "command_id"),
+                (
+                    str(value.get("canonical_resource_id", "")),
+                    "canonical_resource_id",
+                ),
+                (str(value.get("route_scope", "")), "route_scope"),
+            ):
+                self._validate_id(item, name)
+            if value.get("operation") not in {
+                "mark_needs_refresh",
+                "mark_clean",
+            }:
+                raise GeneratedAssetValidationError(
+                    "generated_control_batch_operation_invalid"
+                )
+            command_hash = _payload_hash(
+                value,
+                exclude={"command_payload_hash"},
+            )
+            if str(value.get("command_payload_hash", "")) != command_hash:
+                raise GeneratedAssetConflictError(
+                    "generated_control_command_hash_mismatch"
+                )
+
+        route_scopes = {str(item["route_scope"]) for item in values}
+        if len(route_scopes) != 1:
+            raise GeneratedAssetValidationError(
+                "generated_control_batch_route_scope_mismatch"
+            )
+        route_scope = next(iter(route_scopes))
+        batch_hash = _payload_hash(
+            {"batch_id": batch_id, "commands": values}
+        )
+        proposal_id = (
+            "controlbatch_"
+            f"{_digest_token(sha256_text(batch_id))[:32]}"
+        )
+        existing = self.coordinator.read_terminal_receipt(proposal_id)
+        if existing:
+            if existing["proposal_payload_hash"] != batch_hash:
+                raise GeneratedAssetConflictError(
+                    "generated_control_batch_id_conflict"
+                )
+            return dict(existing["receipt_payload"])
+
+        catalog_before, catalog_before_hash = self._read_active_json_with_hash(
+            self._catalog_target(route_scope),
+            {
+                "route_scope": route_scope,
+                "catalog_revision": 0,
+                "high_watermark": 0,
+                "entries": [],
+            },
+        )
+        feed_before, feed_before_hash = self._read_active_json_with_hash(
+            self._feed_state_target(route_scope),
+            {
+                "route_scope": route_scope,
+                "retention_floor": 1,
+                "high_watermark": 0,
+            },
+        )
+        search_before: dict[str, Any] = {}
+        search_before_hash = ""
+        if _generated_route_search_enabled(route_scope):
+            search_before, search_before_hash = (
+                self._read_active_json_with_hash(
+                    self._search_pointer_target(route_scope),
+                    {},
+                )
+            )
+        catalog_after = _json_clone(catalog_before)
+        cursor = max(
+            int(catalog_before.get("high_watermark", 0) or 0),
+            int(feed_before.get("high_watermark", 0) or 0),
+        )
+        changed_at = now_iso()
+        objects: list[CommitObject] = []
+        receipts: list[dict[str, Any]] = []
+        head_updates: list[dict[str, Any]] = []
+        manifest_updates: list[dict[str, Any]] = []
+
+        for value in values:
+            command_id = str(value["command_id"])
+            canonical_id = str(value["canonical_resource_id"])
+            operation = str(value["operation"])
+            command_hash = str(value["command_payload_hash"])
+            manifest_target = self._manifest_target(canonical_id)
+            heads_target = self._heads_target(canonical_id)
+            manifest_before, manifest_before_hash = (
+                self._read_active_json_with_hash(manifest_target, None)
+            )
+            if not manifest_before:
+                raise FileNotFoundError("canonical_generated_asset_not_found")
+            if manifest_before.get("route_scope") != route_scope:
+                raise GeneratedAssetConflictError(
+                    "generated_control_route_scope_mismatch"
+                )
+            partition = dict(manifest_before.get("acl_partition", {}))
+            if (
+                partition.get("kind") != "owner_private"
+                or partition.get("owner_user_id") != principal.user_id
+            ):
+                raise GeneratedAssetAuthorizationError(
+                    "generated_control_owner_required"
+                )
+            if manifest_before.get("lifecycle_status", "active") != "active":
+                raise GeneratedAssetConflictError(
+                    "generated_control_requires_active_resource"
+                )
+
+            heads_before, heads_before_hash = self._read_active_json_with_hash(
+                heads_target,
+                {
+                    "canonical_resource_id": canonical_id,
+                    "generation": 0,
+                    "latest_owner": None,
+                    "latest_owner_confirmed": None,
+                    "latest_shared": {},
+                },
+            )
+            expected_generation = int(
+                value.get("expected_head_generation", -1)
+            )
+            if expected_generation != int(
+                heads_before.get("generation", 0) or 0
+            ):
+                raise GeneratedAssetConflictError(
+                    "canonical_head_generation_conflict"
+                )
+            expected_lifecycle_epoch = int(
+                value.get("expected_lifecycle_epoch", 0) or 0
+            )
+            actual_lifecycle_epoch = int(
+                manifest_before.get("lifecycle_epoch", 1) or 1
+            )
+            if expected_lifecycle_epoch != actual_lifecycle_epoch:
+                raise GeneratedAssetConflictError(
+                    "canonical_lifecycle_epoch_conflict"
+                )
+
+            exact_revision = int(
+                value.get("exact_canonical_revision", 0) or 0
+            )
+            exact_hash = str(
+                value.get("exact_canonical_content_hash", "")
+            )
+            if exact_revision < 1 or not exact_hash:
+                raise GeneratedAssetValidationError(
+                    "generated_control_exact_revision_required"
+                )
+            metadata, _metadata_hash = self._read_active_json_with_hash(
+                self._revision_metadata_target(canonical_id, exact_revision),
+                None,
+            )
+            if (
+                not metadata
+                or metadata.get("canonical_content_hash") != exact_hash
+            ):
+                raise GeneratedAssetConflictError(
+                    "generated_control_exact_revision_conflict"
+                )
+            latest_owner = dict(heads_before.get("latest_owner") or {})
+            if (
+                int(latest_owner.get("canonical_revision", 0) or 0)
+                != exact_revision
+                or str(
+                    latest_owner.get("canonical_content_hash", "")
+                )
+                != exact_hash
+            ):
+                raise GeneratedAssetConflictError(
+                    "generated_control_latest_owner_conflict"
+                )
+            access_target = self._revision_access_target(
+                canonical_id,
+                exact_revision,
+            )
+            revision_access_before, revision_access_before_hash = (
+                self._read_active_json_with_hash(access_target, None)
+            )
+            if not revision_access_before:
+                raise GeneratedAssetConflictError(
+                    "generated_revision_access_record_missing"
+                )
+
+            raw_refs = value.get("revoke_attestation_refs")
+            if (
+                not isinstance(raw_refs, list)
+                or not raw_refs
+                or any(not isinstance(item, str) or not item for item in raw_refs)
+                or len(set(raw_refs)) != len(raw_refs)
+            ):
+                raise GeneratedAssetValidationError(
+                    "generated_control_batch_attestation_refs_invalid"
+                )
+            revoked_refs = set(raw_refs)
+            attestations = manifest_before.get("evidence_attestations", [])
+            if not isinstance(attestations, list) or any(
+                not isinstance(item, Mapping) for item in attestations
+            ):
+                raise GeneratedAssetConflictError(
+                    "generated_evidence_attestations_invalid"
+                )
+            active_refs = {
+                str(item.get("attestation_ref", ""))
+                for item in attestations
+                if item.get("state", "active") == "active"
+            }
+            if not revoked_refs.issubset(active_refs):
+                raise GeneratedAssetConflictError(
+                    "generated_control_attestation_ref_conflict"
+                )
+
+            heads_after = _json_clone(heads_before)
+            heads_after["generation"] = expected_generation + 1
+            heads_after["updated_at"] = changed_at
+            manifest_after = _json_clone(manifest_before)
+            manifest_after["maintenance_state"] = (
+                "needs_refresh"
+                if operation == "mark_needs_refresh"
+                else "clean"
+            )
+            updated_attestations: list[dict[str, Any]] = []
+            for attestation in attestations:
+                copied = dict(attestation)
+                if copied.get("attestation_ref") in revoked_refs:
+                    copied["state"] = "revoked"
+                    copied["revoked_at"] = changed_at
+                updated_attestations.append(copied)
+            manifest_after["evidence_attestations"] = updated_attestations
+            manifest_after["heads"] = {
+                "latest_owner": heads_after.get("latest_owner"),
+                "latest_owner_confirmed": heads_after.get(
+                    "latest_owner_confirmed"
+                ),
+                "latest_shared": heads_after.get("latest_shared", {}),
+            }
+            manifest_after["updated_at"] = changed_at
+            revision_access_after = _json_clone(revision_access_before)
+            revision_access_after["control_revision"] = int(
+                revision_access_before.get("control_revision", 0) or 0
+            ) + 1
+            revision_access_after["updated_at"] = changed_at
+
+            cursor += 1
+            catalog_after = self._upsert_catalog_entry(
+                catalog_after,
+                manifest_after,
+                cursor,
+            )
+            receipt = {
+                "command_id": command_id,
+                "command_payload_hash": command_hash,
+                "operation": operation,
+                "outcome": "completed",
+                "canonical_resource_id": canonical_id,
+                "exact_canonical_revision": exact_revision,
+                "exact_canonical_content_hash": exact_hash,
+                "grant_id": "",
+                "scope_ref": "",
+                "head_generation": heads_after["generation"],
+                "lifecycle_epoch": actual_lifecycle_epoch,
+                "change_feed_cursor": cursor,
+                "revoked_attestation_refs": sorted(revoked_refs),
+                "completed_at": changed_at,
+            }
+            change = {
+                "cursor": cursor,
+                "change_type": f"control_{operation}",
+                "route_scope": route_scope,
+                "canonical_resource_id": canonical_id,
+                "manifest": manifest_after,
+                "heads": heads_after,
+                "control_receipt": receipt,
+                "changed_at": changed_at,
+            }
+            objects.extend(
+                (
+                    self._mutable_json_object_at_hash(
+                        heads_target,
+                        heads_after,
+                        heads_before_hash,
+                    ),
+                    self._mutable_json_object_at_hash(
+                        manifest_target,
+                        manifest_after,
+                        manifest_before_hash,
+                    ),
+                    self._mutable_json_object_at_hash(
+                        access_target,
+                        revision_access_after,
+                        revision_access_before_hash,
+                    ),
+                    CommitObject.from_json(
+                        self._feed_change_target(route_scope, cursor),
+                        change,
+                        role="change_feed",
+                        immutable=True,
+                    ),
+                    CommitObject.from_json(
+                        self._command_receipt_target(
+                            route_scope,
+                            command_id,
+                        ),
+                        receipt,
+                        role="command_receipt",
+                        immutable=True,
+                    ),
+                )
+            )
+            receipts.append(receipt)
+            head_updates.append(
+                {
+                    "canonical_resource_id": canonical_id,
+                    "head_generation": heads_after["generation"],
+                    "operation": operation,
+                }
+            )
+            manifest_updates.append(
+                {
+                    "canonical_resource_id": canonical_id,
+                    "lifecycle_status": manifest_after.get(
+                        "lifecycle_status",
+                        "active",
+                    ),
+                    "maintenance_state": manifest_after[
+                        "maintenance_state"
+                    ],
+                }
+            )
+
+        feed_after = {
+            "route_scope": route_scope,
+            "retention_floor": int(
+                feed_before.get("retention_floor", 1) or 1
+            ),
+            "high_watermark": cursor,
+            "updated_at": changed_at,
+        }
+        search_metadata: dict[str, Any] = {}
+        search_commit_objects: list[CommitObject] = []
+        if _generated_route_search_enabled(route_scope):
+            search_objects, search_metadata, search_pointer = (
+                self._build_search_generation(
+                    route_scope,
+                    catalog_after,
+                    "",
+                    {},
+                    current_pointer=search_before,
+                )
+            )
+            search_commit_objects = [
+                *search_objects,
+                self._mutable_json_object_at_hash(
+                    self._search_pointer_target(route_scope),
+                    search_pointer,
+                    search_before_hash,
+                ),
+            ]
+        objects.extend(
+            (
+                self._mutable_json_object_at_hash(
+                    self._catalog_target(route_scope),
+                    catalog_after,
+                    catalog_before_hash,
+                ),
+                self._mutable_json_object_at_hash(
+                    self._feed_state_target(route_scope),
+                    feed_after,
+                    feed_before_hash,
+                ),
+                *search_commit_objects,
+            )
+        )
+        batch_receipt = {
+            "batch_id": batch_id,
+            "batch_payload_hash": batch_hash,
+            "operation": "atomic_control_batch",
+            "outcome": "completed",
+            "route_scope": route_scope,
+            "control_receipts": receipts,
+            "change_feed_cursor": cursor,
+            "completed_at": changed_at,
+        }
+        plan = CommitPlan(
+            commit_id=_commit_id(
+                proposal_id,
+                batch_hash,
+                f"control-batch-{_control_retry}",
+            ),
+            proposal_id=proposal_id,
+            proposal_payload_hash=batch_hash,
+            objects=tuple(objects),
+            receipt_payload=batch_receipt,
+            head_update={"batch_id": batch_id, "updates": head_updates},
+            manifest_update={
+                "batch_id": batch_id,
+                "updates": manifest_updates,
+            },
+            search_generation=search_metadata,
+            metadata={
+                "route_scope": route_scope,
+                "change_cursor": cursor,
+                "control_operation": "atomic_control_batch",
+                "control_count": len(values),
+            },
+        )
+        try:
+            return dict(self.coordinator.execute(plan)["receipt_payload"])
+        except CommitCasConflictError as exc:
+            retryable_controls = {
+                self._catalog_target(route_scope),
+                self._feed_state_target(route_scope),
+            }
+            if _generated_route_search_enabled(route_scope):
+                retryable_controls.add(
+                    self._search_pointer_target(route_scope)
+                )
+            if exc.target_path in retryable_controls and _control_retry < 5:
+                return self.apply_control_transitions(
+                    principal,
+                    values,
+                    batch_id=batch_id,
+                    _control_retry=_control_retry + 1,
+                )
+            raise GeneratedAssetConflictError(str(exc)) from exc
+        except CommitConflictError as exc:
+            raise GeneratedAssetConflictError(str(exc)) from exc
+
+    def compact_change_feed(
+        self,
+        route_scope: str,
+        *,
+        retain_from_cursor: int,
+    ) -> dict[str, Any]:
+        """Advance the retained feed floor; old immutable records become unreachable."""
+
+        state = self._feed_state(route_scope)
+        floor = int(retain_from_cursor)
+        high = int(state.get("high_watermark", 0) or 0)
+        if floor < 1 or floor > high + 1:
+            raise GeneratedAssetValidationError("generated_change_feed_retention_floor_invalid")
+        updated = {**state, "retention_floor": floor, "updated_at": now_iso()}
+        proposal_id = f"compact_{uuid.uuid4().hex}"
+        payload_hash = sha256_text(f"{route_scope}:{floor}:{high}")
+        plan = CommitPlan(
+            commit_id=_commit_id(proposal_id, payload_hash),
+            proposal_id=proposal_id,
+            proposal_payload_hash=payload_hash,
+            objects=(self._mutable_json_object(self._feed_state_target(route_scope), updated),),
+            receipt_payload={
+                "operation": "compact_change_feed",
+                "route_scope": route_scope,
+                "retention_floor": floor,
+                "high_watermark": high,
+                "outcome": "completed",
+            },
+            metadata={"route_scope": route_scope},
+        )
+        try:
+            return dict(self.coordinator.execute(plan)["receipt_payload"])
+        except CommitConflictError as exc:
+            raise GeneratedAssetConflictError(str(exc)) from exc
+
+    def candidate_manifests(
+        self,
+        principal: AuthenticatedPrincipal,
+        proposal: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        route_scope = str(proposal.get("route_scope", ""))
+        resource_type = str(proposal.get("resource_type", ""))
+        desired_partition = self._proposal_partition(proposal, principal)
+        result: list[dict[str, Any]] = []
+        for entry in self._catalog(route_scope).get("entries", []):
+            if entry.get("lifecycle_status", "active") != "active":
+                continue
+            if resource_type and entry.get("resource_type") != resource_type:
+                continue
+            if entry.get("acl_partition") != desired_partition:
+                continue
+            result.append(entry)
+        return result
+
+    def _validate_proposal(
+        self,
+        principal: AuthenticatedPrincipal,
+        proposal: dict[str, Any],
+    ) -> None:
+        for name in ("proposal_id", "route_scope", "local_resource_id", "resource_type"):
+            value = str(proposal.get(name, ""))
+            self._validate_id(value, name)
+        if proposal.get("owner_user_id") != principal.user_id:
+            raise GeneratedAssetAuthorizationError("generated_proposal_owner_principal_mismatch")
+        if proposal.get("origin_endpoint_id") != principal.endpoint_id:
+            raise GeneratedAssetAuthorizationError("generated_proposal_endpoint_principal_mismatch")
+        payload_hash = str(proposal.get("proposal_payload_hash", ""))
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", payload_hash):
+            raise GeneratedAssetValidationError("generated_proposal_payload_hash_invalid")
+        actual_hash = _payload_hash(proposal, exclude={"proposal_payload_hash", "submitted_at"})
+        if actual_hash != payload_hash:
+            raise GeneratedAssetConflictError("generated_proposal_payload_hash_mismatch")
+        content = str(proposal.get("proposed_content_body", ""))
+        local_hash = str(proposal.get("local_content_hash", ""))
+        if not content or sha256_text(content) != local_hash:
+            raise GeneratedAssetConflictError("generated_proposal_local_body_hash_mismatch")
+        if int(proposal.get("local_revision", 0) or 0) < 1:
+            raise GeneratedAssetValidationError("generated_proposal_local_revision_invalid")
+
+    def _validate_existing_identity(
+        self,
+        proposal: Mapping[str, Any],
+        manifest: Mapping[str, Any],
+    ) -> None:
+        if (
+            manifest.get("route_scope") != proposal.get("route_scope")
+            or manifest.get("resource_type") != proposal.get("resource_type")
+        ):
+            raise GeneratedAssetConflictError("canonical_generated_asset_identity_conflict")
+        proposed_partition = self._proposal_partition(
+            proposal,
+            AuthenticatedPrincipal(
+                user_id=str(proposal.get("owner_user_id", "")),
+                endpoint_id=str(proposal.get("origin_endpoint_id", "")),
+                team_id=str(manifest.get("team_id", "unknown")),
+            ),
+        )
+        if manifest.get("acl_partition") != proposed_partition:
+            raise GeneratedAssetAuthorizationError("canonical_generated_asset_partition_mismatch")
+
+    def _proposal_partition(
+        self,
+        proposal: Mapping[str, Any],
+        principal: AuthenticatedPrincipal,
+    ) -> dict[str, Any]:
+        route_payload = dict(proposal.get("route_payload", {}))
+        manifest = dict(route_payload.get("manifest", {}))
+        explicit = proposal.get("acl_partition") or route_payload.get("acl_partition")
+        if isinstance(explicit, dict):
+            partition = _json_clone(explicit)
+        else:
+            scope_ref = str(proposal.get("governed_scope_ref", ""))
+            discover = set(manifest.get("discover_principals", []))
+            shared = any(not str(item).startswith(f"user:{principal.user_id}") for item in discover)
+            if shared:
+                partition = {
+                    "kind": "project",
+                    "scope_ref": scope_ref,
+                    "acl_version": int(proposal.get("expected_acl_version", 0) or 0),
+                    "lifecycle_epoch": int(proposal.get("observed_scope_lifecycle_epoch", 0) or 0),
+                    "member_user_ids": [principal.user_id],
+                }
+            else:
+                partition = {"kind": "owner_private", "owner_user_id": principal.user_id}
+        kind = str(partition.get("kind", ""))
+        if kind == "owner_private":
+            if partition.get("owner_user_id") != principal.user_id:
+                raise GeneratedAssetAuthorizationError("owner_private_partition_mismatch")
+        elif kind == "project":
+            if not partition.get("scope_ref"):
+                raise GeneratedAssetValidationError("project_partition_scope_required")
+        else:
+            raise GeneratedAssetValidationError("generated_acl_partition_invalid")
+        return partition
+
+    def _authorize_manifest(
+        self,
+        principal: AuthenticatedPrincipal,
+        manifest: Mapping[str, Any],
+        operation: str,
+        *,
+        scope_ref: str = "",
+        allow_tombstone: bool = False,
+        allow_needs_refresh: bool = False,
+    ) -> None:
+        if not allow_tombstone and manifest.get("lifecycle_status", "active") != "active":
+            raise GeneratedAssetAuthorizationError("canonical_generated_asset_inactive")
+        partition = dict(manifest.get("acl_partition", {}))
+        kind = partition.get("kind")
+        if kind == "owner_private":
+            if partition.get("owner_user_id") == principal.user_id:
+                return
+            if not scope_ref:
+                raise GeneratedAssetAuthorizationError("canonical_generated_asset_owner_or_grant_required")
+            grants = [
+                item
+                for item in dict(manifest.get("heads", {})).get("latest_shared", {}).values()
+                if item.get("scope_ref") == scope_ref
+                and (
+                    item.get("state") == "active"
+                    or allow_needs_refresh and item.get("state") == "needs_refresh"
+                )
+            ]
+            if not grants:
+                raise GeneratedAssetAuthorizationError("canonical_generated_asset_active_grant_required")
+            if self.scope_directory is not None:
+                grant = grants[0]
+                self.scope_directory.authorize_governed_scope(
+                    principal,
+                    scope_ref,
+                    operation,
+                    int(grant.get("acl_version", 0) or 0),
+                )
+                return
+            if not any(principal.user_id in set(item.get("member_user_ids", [])) for item in grants):
+                raise GeneratedAssetAuthorizationError("canonical_generated_asset_grant_membership_required")
+            return
+        if kind != "project":
+            raise GeneratedAssetAuthorizationError("canonical_generated_asset_partition_invalid")
+        actual_scope = str(partition.get("scope_ref", ""))
+        if scope_ref and scope_ref != actual_scope:
+            raise GeneratedAssetAuthorizationError("canonical_generated_asset_scope_mismatch")
+        if self.scope_directory is not None:
+            self.scope_directory.authorize_governed_scope(
+                principal,
+                actual_scope,
+                operation,
+                int(partition.get("acl_version", 0) or 0),
+                int(partition.get("lifecycle_epoch", 0) or 0),
+            )
+            return
+        members = set(partition.get("member_user_ids", []))
+        if principal.user_id not in members:
+            raise GeneratedAssetAuthorizationError("canonical_generated_asset_scope_membership_required")
+
+    def _authorize_revision(
+        self,
+        principal: AuthenticatedPrincipal,
+        manifest: Mapping[str, Any],
+        metadata: Mapping[str, Any],
+        revision_access: Mapping[str, Any],
+        *,
+        scope_ref: str,
+        grant_id: str,
+    ) -> None:
+        partition = dict(metadata.get("acl_partition", manifest.get("acl_partition", {})))
+        if partition.get("kind") == "owner_private":
+            if partition.get("owner_user_id") == principal.user_id:
+                if revision_access.get("owner_read_state", "active") != "active":
+                    raise GeneratedAssetAuthorizationError("canonical_revision_owner_read_inactive")
+                return
+        if not scope_ref or not grant_id:
+            raise GeneratedAssetAuthorizationError("shared_revision_scope_and_grant_required")
+        grant = dict(revision_access.get("publication_grants", {})).get(grant_id)
+        if not grant or grant.get("scope_ref") != scope_ref:
+            raise GeneratedAssetAuthorizationError("canonical_revision_not_published_to_grant")
+        if grant.get("state") == "withdrawn":
+            raise GeneratedAssetAuthorizationError("canonical_revision_grant_withdrawn")
+        if grant.get("state") == "needs_refresh":
+            # Stale shared revisions are never discoverable by default, but an
+            # explicit exact read remains available to an authorized caller.
+            pass
+        elif grant.get("state") != "active":
+            raise GeneratedAssetAuthorizationError("canonical_revision_grant_inactive")
+        self._authorize_manifest(
+            principal,
+            manifest,
+            "read",
+            scope_ref=scope_ref,
+            allow_needs_refresh=grant.get("state") == "needs_refresh",
+        )
+
+    def _resolve_head(
+        self,
+        manifest: Mapping[str, Any],
+        heads: Mapping[str, Any],
+        requested_head: str,
+        *,
+        scope_ref: str,
+        grant_id: str,
+    ) -> dict[str, Any]:
+        if requested_head in {"latest_owner", "latest_owner_confirmed"}:
+            if dict(manifest.get("acl_partition", {})).get("kind") != "owner_private":
+                raise GeneratedAssetAuthorizationError("owner_head_not_available_for_shared_asset")
+            ref = heads.get(requested_head)
+        elif requested_head == "latest_shared":
+            if not scope_ref or not grant_id:
+                raise GeneratedAssetAuthorizationError("shared_head_scope_and_grant_required")
+            ref = dict(heads.get("latest_shared", {})).get(grant_id)
+            if ref and (
+                ref.get("scope_ref") != scope_ref
+                or ref.get("state") != "active"
+            ):
+                ref = None
+        else:
+            raise GeneratedAssetValidationError("canonical_generated_head_invalid")
+        if not isinstance(ref, dict):
+            raise FileNotFoundError("canonical_generated_head_not_found")
+        return ref
+
+    def _resolve_write_head(
+        self,
+        proposal: Mapping[str, Any],
+        decision: GeneratedRouteDecision,
+        manifest: Mapping[str, Any] | None,
+    ) -> tuple[str, str]:
+        partition = dict((manifest or {}).get("acl_partition") or self._proposal_partition(
+            proposal,
+            AuthenticatedPrincipal(
+                user_id=str(proposal["owner_user_id"]),
+                endpoint_id=str(proposal["origin_endpoint_id"]),
+                team_id=str((manifest or {}).get("team_id", "unknown")),
+            ),
+        ))
+        if partition.get("kind") == "owner_private":
+            head_name = decision.head_name or "latest_owner"
+            if head_name not in {"latest_owner", "latest_owner_confirmed"}:
+                raise GeneratedAssetValidationError("owner_generated_head_invalid")
+            return head_name, ""
+        head_name = decision.head_name or "latest_shared"
+        if head_name != "latest_shared":
+            raise GeneratedAssetValidationError("project_generated_head_invalid")
+        grant_id = decision.grant_id or _grant_id(str(partition.get("scope_ref", "")))
+        return head_name, grant_id
+
+    def _write_head_ref(
+        self,
+        heads: Mapping[str, Any],
+        head_name: str,
+        grant_id: str,
+    ) -> dict[str, Any] | None:
+        if head_name == "latest_shared":
+            value = dict(heads.get("latest_shared", {})).get(grant_id)
+        else:
+            value = heads.get(head_name)
+        return dict(value) if isinstance(value, dict) else None
+
+    def _set_write_head(
+        self,
+        heads: dict[str, Any],
+        head_name: str,
+        grant_id: str,
+        ref: CanonicalRevisionRef,
+        partition: Mapping[str, Any],
+    ) -> None:
+        if head_name == "latest_shared":
+            shared = dict(heads.get("latest_shared", {}))
+            shared[grant_id] = {
+                **ref.as_dict(),
+                "grant_id": grant_id,
+                "scope_ref": partition.get("scope_ref", ""),
+                "acl_version": int(partition.get("acl_version", 0) or 0),
+                "state": "active",
+            }
+            heads["latest_shared"] = shared
+        else:
+            heads[head_name] = ref.as_dict()
+
+    def _revision_publish_records(
+        self,
+        partition: Mapping[str, Any],
+        head_name: str,
+        grant_id: str,
+    ) -> list[dict[str, Any]]:
+        if partition.get("kind") == "owner_private":
+            return [{"kind": "owner_private", "owner_user_id": partition.get("owner_user_id", "")}]
+        return [{
+            "kind": "scope_grant",
+            "grant_id": grant_id,
+            "scope_ref": partition.get("scope_ref", ""),
+            "acl_version": int(partition.get("acl_version", 0) or 0),
+            "state": "active",
+        }]
+
+    def _initial_revision_access(
+        self,
+        principal: AuthenticatedPrincipal,
+        partition: Mapping[str, Any],
+        head_name: str,
+        grant_id: str,
+        revision: int,
+        content_hash: str,
+    ) -> dict[str, Any]:
+        grants: dict[str, Any] = {}
+        if head_name == "latest_shared":
+            grants[grant_id] = {
+                "grant_id": grant_id,
+                "scope_ref": partition.get("scope_ref", ""),
+                "exact_revision": revision,
+                "content_hash": content_hash,
+                "acl_version": int(partition.get("acl_version", 0) or 0),
+                "member_user_ids": list(partition.get("member_user_ids", [])),
+                "state": "active",
+            }
+        return {
+            "canonical_revision": revision,
+            "canonical_content_hash": content_hash,
+            "owner_user_id": (
+                principal.user_id if partition.get("kind") == "owner_private" else ""
+            ),
+            "owner_read_state": "active",
+            "confirmation_state": "inferred",
+            "publication_grants": grants,
+            "control_revision": 1,
+            "updated_at": now_iso(),
+        }
+
+    def _canonical_manifest(
+        self,
+        proposal: Mapping[str, Any],
+        decision: GeneratedRouteDecision,
+        principal: AuthenticatedPrincipal,
+        canonical_resource_id: str,
+        ref: CanonicalRevisionRef,
+        heads: Mapping[str, Any],
+        partition: Mapping[str, Any],
+        previous: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        supplied = _json_clone(decision.manifest)
+        forbidden = {
+            "locator",
+            "path_display",
+            "relative_path",
+            "repo_fingerprint",
+            "snapshot_policy",
+            "source",
+        }
+        if forbidden.intersection(supplied):
+            raise GeneratedAssetValidationError("generated_manifest_contains_artifact_source_fields")
+        route_payload_manifest = dict(dict(proposal.get("route_payload", {})).get("manifest", {}))
+        merged = {**route_payload_manifest, **supplied}
+        governed_scope_ref = str(proposal.get("governed_scope_ref", ""))
+        return {
+            **{
+                key: value
+                for key, value in merged.items()
+                if key not in forbidden
+                and key not in {"resource_ref", "revision_ref", "identity_kind", "manifest_kind"}
+            },
+            "manifest_kind": "generated_route_asset",
+            "identity_kind": "canonical_generated_asset",
+            "route_scope": proposal["route_scope"],
+            "owner_user_id": proposal.get("owner_user_id", ""),
+            "origin_endpoint_id": proposal.get("origin_endpoint_id", ""),
+            "local_resource_id": proposal.get("local_resource_id", ""),
+            "local_revision": int(proposal.get("local_revision", 0) or 0),
+            "local_content_hash": proposal.get("local_content_hash", ""),
+            "resource_type": proposal["resource_type"],
+            "canonical_resource_id": canonical_resource_id,
+            "resource_ref": canonical_resource_id,
+            "owner_user_id": principal.user_id if partition.get("kind") == "owner_private" else "",
+            "team_id": principal.team_id,
+            "governed_scope_ref": governed_scope_ref,
+            "acl_partition": _json_clone(partition),
+            "revision_ref": {
+                "requested_head": "latest_owner" if partition.get("kind") == "owner_private" else "latest_shared",
+                "resolved_canonical_revision": ref.canonical_revision,
+                "canonical_content_hash": ref.canonical_content_hash,
+            },
+            "heads": {
+                "latest_owner": heads.get("latest_owner"),
+                "latest_owner_confirmed": heads.get("latest_owner_confirmed"),
+                "latest_shared": heads.get("latest_shared", {}),
+            },
+            "latest_canonical_revision": ref.canonical_revision,
+            "search_projection": _json_clone(decision.search_projection),
+            "maintenance_state": str(
+                merged.get("maintenance_state")
+                or (previous or {}).get("maintenance_state", "clean")
+            ),
+            "lifecycle_status": "active",
+            "lifecycle_epoch": int((previous or {}).get("lifecycle_epoch", 1) or 1),
+            "created_at": str((previous or {}).get("created_at") or now_iso()),
+            "updated_at": now_iso(),
+        }
+
+    def _receipt(
+        self,
+        proposal: Mapping[str, Any],
+        decision: GeneratedRouteDecision,
+        *,
+        outcome: str,
+        canonical_resource_id: str,
+        accepted_ref: CanonicalRevisionRef | None,
+        actual_committed_parent: int,
+        receipt_cursor: int,
+        binding_action: str,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        if outcome not in _TERMINAL_OUTCOMES:
+            raise GeneratedAssetValidationError("generated_receipt_outcome_invalid")
+        return {
+            "proposal_id": proposal["proposal_id"],
+            "proposal_payload_hash": proposal["proposal_payload_hash"],
+            "route_scope": proposal["route_scope"],
+            "owner_user_id": proposal.get("owner_user_id", ""),
+            "origin_endpoint_id": proposal.get("origin_endpoint_id", ""),
+            "local_resource_id": proposal.get("local_resource_id", ""),
+            "local_revision": int(proposal.get("local_revision", 0) or 0),
+            "local_content_hash": proposal.get("local_content_hash", ""),
+            "outcome": outcome,
+            "engine_action": decision.engine_action,
+            "route_decision_code": decision.route_decision_code,
+            "canonical_resource_id": canonical_resource_id,
+            "accepted_canonical_revision": accepted_ref.canonical_revision if accepted_ref else 0,
+            "accepted_canonical_content_hash": accepted_ref.canonical_content_hash if accepted_ref else "",
+            "binding_action": binding_action,
+            "input_base_revision": int(proposal.get("base_canonical_revision", 0) or 0),
+            "input_base_content_hash": str(proposal.get("base_canonical_content_hash", "")),
+            "actual_committed_parent": actual_committed_parent,
+            "reason": reason or decision.reason,
+            "completed_at": now_iso(),
+            "receipt_cursor": receipt_cursor,
+        }
+
+    def _append_binding_receipt(
+        self,
+        previous_manifest: Mapping[str, Any] | None,
+        proposal: Mapping[str, Any],
+        receipt: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        rows = [
+            _json_clone(item)
+            for item in (previous_manifest or {}).get("binding_receipts", [])
+            if item.get("proposal_id") != proposal.get("proposal_id")
+        ]
+        rows.append({
+            "proposal_id": proposal.get("proposal_id", ""),
+            "proposal_payload_hash": proposal.get("proposal_payload_hash", ""),
+            "origin_endpoint_id": proposal.get("origin_endpoint_id", ""),
+            "local_resource_id": proposal.get("local_resource_id", ""),
+            "local_revision": int(proposal.get("local_revision", 0) or 0),
+            "local_content_hash": proposal.get("local_content_hash", ""),
+            "canonical_resource_id": receipt.get("canonical_resource_id", ""),
+            "accepted_canonical_revision": int(receipt.get("accepted_canonical_revision", 0) or 0),
+            "accepted_canonical_content_hash": receipt.get("accepted_canonical_content_hash", ""),
+            "binding_action": receipt.get("binding_action", ""),
+            "receipt_cursor": int(receipt.get("receipt_cursor", 0) or 0),
+        })
+        rows.sort(key=lambda item: (int(item.get("receipt_cursor", 0)), str(item.get("proposal_id", ""))))
+        return rows
+
+    def _build_search_generation(
+        self,
+        route_scope: str,
+        catalog: Mapping[str, Any],
+        changed_resource_id: str,
+        changed_projection: Mapping[str, Any],
+        *,
+        current_pointer: Mapping[str, Any] | None = None,
+    ) -> tuple[list[CommitObject], dict[str, Any], dict[str, Any]]:
+        if not _generated_route_search_enabled(route_scope):
+            raise GeneratedAssetValidationError(
+                "generated_search_route_scope_not_indexed"
+            )
+        current = (
+            _json_clone(dict(current_pointer))
+            if current_pointer is not None
+            else self._read_active_json(
+                self._search_pointer_target(route_scope),
+                {},
+            )
+        )
+        base_generation_id = str(current.get("generation_id", ""))
+        generation_id = f"generation_{uuid.uuid4().hex}"
+        objects: list[CommitObject] = []
+        search_documents: list[dict[str, Any]] = []
+        for entry in sorted(
+            catalog.get("entries", []),
+            key=lambda item: str(item.get("canonical_resource_id", "")),
+        ):
+            if entry.get("lifecycle_status", "active") != "active":
+                continue
+            resource_id = str(entry.get("canonical_resource_id", ""))
+            projection = (
+                _json_clone(changed_projection)
+                if resource_id == changed_resource_id and changed_projection
+                else _json_clone(entry.get("search_projection", {}))
+            )
+            canonical_revision = int(
+                entry.get("latest_canonical_revision", 0) or 0
+            )
+            document = {
+                "canonical_resource_id": resource_id,
+                "route_scope": entry.get("route_scope", ""),
+                "resource_type": entry.get("resource_type", ""),
+                "governed_scope_ref": entry.get("governed_scope_ref", ""),
+                "subject": projection.get("subject", entry.get("title", "")),
+                "summary": projection.get("summary", entry.get("summary", "")),
+                "evolution_excerpt": projection.get("evolution_excerpt", entry.get("evolution_excerpt", "")),
+                "module_terms": projection.get("module_terms", entry.get("module_terms", [])),
+                "tags": projection.get("tags", entry.get("tags", [])),
+                "intents": projection.get("intents", entry.get("intents", [])),
+                "question_types": projection.get("question_types", []),
+                "design_domain": projection.get(
+                    "design_domain", entry.get("design_domain", "")
+                ),
+                "object_kind": projection.get(
+                    "object_kind", entry.get("object_kind", "")
+                ),
+                "design_object_key": projection.get(
+                    "design_object_key",
+                    entry.get("design_object_key", ""),
+                ),
+                "canonical_name": projection.get(
+                    "canonical_name", entry.get("canonical_name", "")
+                ),
+                "object_aliases": projection.get(
+                    "object_aliases", entry.get("object_aliases", [])
+                ),
+                "governed_scope_type": entry.get(
+                    "governed_scope_type", ""
+                ),
+                "governed_scope_id": entry.get("governed_scope_id", ""),
+                "canonical_revision": canonical_revision,
+                "canonical_content_hash": (
+                    _generated_search_entry_content_hash(
+                        entry,
+                        canonical_revision,
+                    )
+                ),
+                "acl_partition": entry.get("acl_partition", {}),
+                "publication_grants": dict(entry.get("heads", {})).get("latest_shared", {}),
+                "updated_at": entry.get("updated_at", now_iso()),
+            }
+            search_documents.append(document)
+            objects.append(
+                CommitObject.from_json(
+                    self._search_document_target(
+                        route_scope,
+                        generation_id,
+                        resource_id,
+                    ),
+                    document,
+                    role="search_generation",
+                    immutable=True,
+                )
+            )
+        objects.append(
+            CommitObject(
+                target_path=self._search_sqlite_target(
+                    route_scope,
+                    generation_id,
+                ),
+                content=_generated_search_sqlite_bytes(
+                    route_scope=route_scope,
+                    generation_id=generation_id,
+                    documents=search_documents,
+                ),
+                role="search_generation",
+                immutable=True,
+            )
+        )
+        document_count = len(search_documents)
+        objects.append(
+            CommitObject.from_json(
+                self._search_generation_target(route_scope, generation_id),
+                {
+                    "index_schema_version": _GENERATED_SEARCH_INDEX_SCHEMA,
+                    "generation_id": generation_id,
+                    "base_generation_id": base_generation_id,
+                    "route_scope": route_scope,
+                    "document_count": document_count,
+                    "completed_at": now_iso(),
+                },
+                role="search_generation",
+                immutable=True,
+            )
+        )
+        digest = compute_generation_digest(objects)
+        metadata = {
+            "base_generation_id": base_generation_id,
+            "generation_id": generation_id,
+            "digest": digest,
+        }
+        pointer = {
+            **metadata,
+            "index_schema_version": _GENERATED_SEARCH_INDEX_SCHEMA,
+            "route_scope": route_scope,
+            "document_count": document_count,
+            "catalog_high_watermark": int(
+                catalog.get("high_watermark", 0) or 0
+            ),
+            "candidate_scan_budget": (
+                _GENERATED_SEARCH_CANDIDATE_BUDGET
+            ),
+            "published_at": now_iso(),
+        }
+        return objects, metadata, pointer
+
+    def _upsert_catalog_entry(
+        self,
+        catalog: Mapping[str, Any],
+        manifest: Mapping[str, Any],
+        high_watermark: int,
+    ) -> dict[str, Any]:
+        entries = [
+            item
+            for item in catalog.get("entries", [])
+            if item.get("canonical_resource_id") != manifest.get("canonical_resource_id")
+        ]
+        entries.append(_json_clone(manifest))
+        entries.sort(key=lambda item: str(item.get("canonical_resource_id", "")))
+        return {
+            "route_scope": manifest.get("route_scope", catalog.get("route_scope", "")),
+            "catalog_revision": int(catalog.get("catalog_revision", 0) or 0) + 1,
+            "high_watermark": high_watermark,
+            "entries": entries,
+            "updated_at": now_iso(),
+        }
+
+    def _catalog_projections_for_principal(
+        self,
+        principal: AuthenticatedPrincipal,
+        entry: Mapping[str, Any],
+        *,
+        governed_scope_ref: str,
+        shared_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        partition = dict(entry.get("acl_partition", {}))
+        is_owner = (
+            partition.get("kind") == "owner_private"
+            and partition.get("owner_user_id") == principal.user_id
+        )
+        if is_owner and not governed_scope_ref and not shared_only:
+            try:
+                self._authorize_manifest(principal, entry, "discover", allow_tombstone=True)
+            except (GeneratedAssetAuthorizationError, GovernanceAuthorizationError, GovernanceConflictError):
+                return []
+            return [_json_clone(entry)]
+
+        if entry.get("lifecycle_status", "active") != "active" and partition.get("kind") == "project":
+            scope_ref = str(partition.get("scope_ref", ""))
+            if governed_scope_ref and governed_scope_ref != scope_ref:
+                return []
+            try:
+                self._authorize_manifest(
+                    principal,
+                    entry,
+                    "discover",
+                    scope_ref=scope_ref,
+                    allow_tombstone=True,
+                )
+            except (GeneratedAssetAuthorizationError, GovernanceAuthorizationError, GovernanceConflictError):
+                return []
+            projection = _json_clone(entry)
+            projection.pop("binding_receipts", None)
+            return [projection]
+
+        projections: list[dict[str, Any]] = []
+        shared = dict(dict(entry.get("heads", {})).get("latest_shared", {}))
+        for grant_id, grant in sorted(shared.items()):
+            scope_ref = str(grant.get("scope_ref", ""))
+            if grant.get("state") != "active":
+                continue
+            if governed_scope_ref and scope_ref != governed_scope_ref:
+                continue
+            try:
+                self._authorize_manifest(
+                    principal,
+                    entry,
+                    "discover",
+                    scope_ref=scope_ref,
+                    allow_tombstone=True,
+                )
+            except (GeneratedAssetAuthorizationError, GovernanceAuthorizationError, GovernanceConflictError):
+                continue
+            projection = _json_clone(entry)
+            projection["governed_scope_ref"] = scope_ref
+            projection["requested_head"] = "latest_shared"
+            projection["grant_id"] = grant_id
+            projection["resolved_canonical_revision"] = int(grant.get("canonical_revision", 0) or 0)
+            projection["canonical_content_hash"] = str(grant.get("canonical_content_hash", ""))
+            projection["heads"] = {
+                "latest_owner": None,
+                "latest_owner_confirmed": None,
+                "latest_shared": {grant_id: _json_clone(grant)},
+            }
+            if shared_only or not is_owner:
+                projection.pop("binding_receipts", None)
+            projections.append(projection)
+        return projections
+
+    def _search_selectors_for_entry(
+        self,
+        principal: AuthenticatedPrincipal,
+        entry: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        partition = dict(entry.get("acl_partition", {}))
+        is_owner = (
+            partition.get("kind") == "owner_private"
+            and partition.get("owner_user_id") == principal.user_id
+        )
+        raw_selectors: list[dict[str, Any]] = []
+        if is_owner:
+            try:
+                self._authorize_manifest(
+                    principal,
+                    entry,
+                    "discover",
+                )
+            except (
+                GeneratedAssetAuthorizationError,
+                GovernanceAuthorizationError,
+                GovernanceConflictError,
+            ):
+                return []
+            heads = dict(entry.get("heads", {}))
+            ref = heads.get("latest_owner") or heads.get(
+                "latest_owner_confirmed"
+            )
+            if isinstance(ref, Mapping):
+                raw_selectors.append(
+                    {
+                        "requested_head": "latest_owner",
+                        "scope_ref": "",
+                        "grant_id": "",
+                        "exact_revision": int(
+                            ref.get("canonical_revision", 0) or 0
+                        ),
+                        "content_hash": str(
+                            ref.get("canonical_content_hash", "")
+                        ),
+                        "visibility": "private",
+                    }
+                )
+        else:
+            for projection in self._catalog_projections_for_principal(
+                principal,
+                entry,
+                governed_scope_ref="",
+            ):
+                grant_id = str(projection.get("grant_id", ""))
+                scope_ref = str(
+                    projection.get("governed_scope_ref", "")
+                )
+                if not grant_id or not scope_ref:
+                    continue
+                raw_selectors.append(
+                    {
+                        "requested_head": "latest_shared",
+                        "scope_ref": scope_ref,
+                        "grant_id": grant_id,
+                        "exact_revision": int(
+                            projection.get(
+                                "resolved_canonical_revision", 0
+                            )
+                            or 0
+                        ),
+                        "content_hash": str(
+                            projection.get("canonical_content_hash", "")
+                        ),
+                        "visibility": "workspace",
+                    }
+                )
+        result: list[dict[str, Any]] = []
+        canonical_id = str(entry.get("canonical_resource_id", ""))
+        for selector in raw_selectors:
+            revision = int(selector.get("exact_revision", 0) or 0)
+            content_hash = str(selector.get("content_hash", ""))
+            if revision < 1 or not re.fullmatch(
+                r"sha256:[0-9a-f]{64}", content_hash
+            ):
+                continue
+            metadata = self.get_revision_metadata(canonical_id, revision)
+            access = self.get_revision_access(canonical_id, revision)
+            if not metadata or not access:
+                continue
+            if str(metadata.get("canonical_content_hash", "")) != content_hash:
+                continue
+            try:
+                self._authorize_revision(
+                    principal,
+                    entry,
+                    metadata,
+                    access,
+                    scope_ref=str(selector["scope_ref"]),
+                    grant_id=str(selector["grant_id"]),
+                )
+            except (
+                GeneratedAssetAuthorizationError,
+                GovernanceAuthorizationError,
+                GovernanceConflictError,
+            ):
+                continue
+            result.append(selector)
+        result.sort(
+            key=lambda item: (
+                str(item.get("scope_ref", "")),
+                str(item.get("grant_id", "")),
+                int(item.get("exact_revision", 0) or 0),
+            )
+        )
+        return result
+
+    def _generated_search_candidate_ids(
+        self,
+        *,
+        route_scope: str,
+        generation_id: str,
+        principal: AuthenticatedPrincipal,
+        posting_terms: Sequence[str],
+        limit: int,
+    ) -> dict[str, Any]:
+        """Read a fixed-size candidate set from one immutable generation.
+
+        The index carries only coarse owner/shared recall partitions.  Exact
+        scope membership, grant state, revision and content hash are still
+        authorized from canonical records after this method returns.
+        """
+
+        page_limit = max(
+            1,
+            min(int(limit), _GENERATED_SEARCH_CANDIDATE_BUDGET),
+        )
+        target = self._search_sqlite_target(route_scope, generation_id)
+        try:
+            path = self.coordinator.resolve_committed_target(target)
+        except FileNotFoundError:
+            return {
+                "canonical_resource_ids": [],
+                "candidate_total_hint": 0,
+                "truncated": False,
+            }
+        uri = path.as_uri() + "?mode=ro&immutable=1"
+        partitions = [f"owner:{principal.user_id}", "shared"]
+        connection = sqlite3.connect(uri, uri=True)
+        connection.row_factory = sqlite3.Row
+        try:
+            connection.execute("PRAGMA query_only = ON")
+            meta = {
+                str(row["key"]): str(row["value"])
+                for row in connection.execute(
+                    "SELECT key, value FROM search_meta"
+                )
+            }
+            if (
+                meta.get("index_schema_version")
+                != _GENERATED_SEARCH_INDEX_SCHEMA
+                or meta.get("route_scope") != route_scope
+                or meta.get("generation_id") != generation_id
+                or int(meta.get("candidate_budget", "0") or 0)
+                != _GENERATED_SEARCH_CANDIDATE_BUDGET
+            ):
+                raise GeneratedAssetConflictError(
+                    "generated_search_index_metadata_invalid"
+                )
+            partition_marks = ",".join("?" for _ in partitions)
+            if posting_terms:
+                terms = list(
+                    dict.fromkeys(str(item) for item in posting_terms)
+                )[:_GENERATED_SEARCH_MAX_QUERY_TERMS]
+                term_marks = ",".join("?" for _ in terms)
+                parameters = [*partitions, *terms]
+                stats = connection.execute(
+                    "SELECT COALESCE(SUM(total_count), 0) AS total_count, "
+                    "COALESCE(MAX(CASE WHEN total_count > stored_count "
+                    "THEN 1 ELSE 0 END), 0) AS truncated "
+                    "FROM posting_stats "
+                    f"WHERE partition_key IN ({partition_marks}) "
+                    f"AND term IN ({term_marks})",
+                    parameters,
+                ).fetchone()
+                rows = connection.execute(
+                    "SELECT resource_id, COUNT(DISTINCT term) AS hit_count "
+                    "FROM postings "
+                    f"WHERE partition_key IN ({partition_marks}) "
+                    f"AND term IN ({term_marks}) "
+                    "GROUP BY resource_id "
+                    "ORDER BY hit_count DESC, resource_id ASC "
+                    "LIMIT ?",
+                    [*parameters, page_limit + 1],
+                ).fetchall()
+            else:
+                stats = connection.execute(
+                    "SELECT COALESCE(SUM(total_count), 0) AS total_count, "
+                    "COALESCE(MAX(CASE WHEN total_count > stored_count "
+                    "THEN 1 ELSE 0 END), 0) AS truncated "
+                    "FROM partition_stats "
+                    f"WHERE partition_key IN ({partition_marks})",
+                    partitions,
+                ).fetchone()
+                rows = connection.execute(
+                    "SELECT resource_id, MIN(ordinal) AS first_ordinal "
+                    "FROM browse_candidates "
+                    f"WHERE partition_key IN ({partition_marks}) "
+                    "GROUP BY resource_id "
+                    "ORDER BY first_ordinal ASC, resource_id ASC "
+                    "LIMIT ?",
+                    [*partitions, page_limit + 1],
+                ).fetchall()
+            ids = [str(row["resource_id"]) for row in rows[:page_limit]]
+            if any(not _SAFE_ID.fullmatch(item) for item in ids):
+                raise GeneratedAssetConflictError(
+                    "generated_search_index_resource_id_invalid"
+                )
+            return {
+                "canonical_resource_ids": ids,
+                "candidate_total_hint": int(stats["total_count"] or 0),
+                "truncated": bool(stats["truncated"]) or len(rows) > page_limit,
+            }
+        except (sqlite3.DatabaseError, KeyError, TypeError, ValueError) as exc:
+            raise GeneratedAssetConflictError(
+                "generated_search_index_invalid"
+            ) from exc
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _generated_scope_matches(
+        requested_scope: str,
+        selector: Mapping[str, Any],
+    ) -> bool:
+        normalized = str(requested_scope or "all").casefold()
+        shared = bool(selector.get("scope_ref"))
+        if normalized in {"project", "workspace", "team"}:
+            return shared
+        if normalized in {"personal", "private"}:
+            return not shared
+        return True
+
+    def _generated_resource_projection(
+        self,
+        principal: AuthenticatedPrincipal,
+        entry: Mapping[str, Any],
+        document: Mapping[str, Any],
+        selector: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        canonical_id = str(entry.get("canonical_resource_id", ""))
+        route_scope = str(entry.get("route_scope", ""))
+        content_hash = str(selector["content_hash"])
+        exact_revision = int(selector["exact_revision"])
+        shared = bool(selector.get("scope_ref"))
+        summary = str(
+            document.get("summary")
+            or entry.get("summary")
+            or entry.get("description")
+            or ""
+        )
+        title = str(
+            document.get("subject")
+            or entry.get("title")
+            or "Generated context"
+        )
+        caller = f"user:{principal.user_id}"
+        return {
+            "resource_id": canonical_id,
+            "resource_type": str(
+                document.get("resource_type")
+                or entry.get("resource_type")
+                or "generated_context"
+            ),
+            "title": title,
+            "description": summary,
+            "owner_user_id": str(entry.get("owner_user_id", "")),
+            "space": "workspace" if shared else "personal",
+            "workspace_id": "",
+            "visibility": "workspace" if shared else "private",
+            "source": {
+                "source_type": "canonical_generated_asset",
+                "locator": "",
+                "path_display": "",
+                "repo_fingerprint": "",
+                "relative_path": "",
+                "owner_endpoint_id": "",
+                "last_known_hash": content_hash,
+                "metadata": {
+                    "manifest_kind": "generated_route_asset",
+                    "identity_kind": "canonical_generated_asset",
+                    "canonical_resource_id": canonical_id,
+                    "exact_canonical_revision": exact_revision,
+                    "exact_canonical_content_hash": content_hash,
+                    "requested_head": str(
+                        selector.get("requested_head", "")
+                    ),
+                    "route_scope": route_scope,
+                    "design_domain": str(
+                        document.get("design_domain", "")
+                    ),
+                    "object_kind": str(
+                        document.get("object_kind", "")
+                    ),
+                    "design_object_key": str(
+                        document.get("design_object_key", "")
+                    ),
+                    "canonical_name": str(
+                        document.get("canonical_name", title)
+                    ),
+                    "object_aliases": [
+                        str(item)
+                        for item in document.get("object_aliases", [])
+                    ],
+                    "module_terms": [
+                        str(item)
+                        for item in document.get("module_terms", [])
+                    ],
+                    "evolution_excerpt": str(
+                        document.get("evolution_excerpt", "")
+                    ),
+                    "governed_scope_ref": str(
+                        selector.get("scope_ref", "")
+                    ),
+                    "grant_id": str(selector.get("grant_id", "")),
+                    "lifecycle_epoch": int(
+                        entry.get("lifecycle_epoch", 0) or 0
+                    ),
+                    "does_not_expose_locator": True,
+                },
+            },
+            "content_strategy": {
+                "mode": "snapshot_authorized",
+                "snapshot_policy": "exact_canonical_revision",
+                "max_bytes": 262144,
+                "allowed_load_modes": [
+                    "summary",
+                    "search",
+                    "line_range",
+                    "full_text",
+                ],
+            },
+            "access": {
+                "discover": [caller],
+                "read": [caller],
+                "publish_state": "shared" if shared else "private",
+                "permission_hint": (
+                    "canonical_generated_exact_revision_required"
+                ),
+            },
+            "content_index": {
+                "summary": summary,
+                "tags": [str(item) for item in document.get("tags", [])],
+                "intents": [
+                    str(item) for item in document.get("intents", [])
+                ],
+                "examples": [],
+            },
+            "quality": {
+                "confidence": 1.0,
+                "review_state": "canonical",
+            },
+            "status": "shared" if shared else "private",
+            "created_at": str(entry.get("created_at", now_iso())),
+            "updated_at": str(entry.get("updated_at", now_iso())),
+        }
+
+    def _authorize_change(
+        self,
+        principal: AuthenticatedPrincipal,
+        manifest: Mapping[str, Any],
+    ) -> None:
+        partition = dict(manifest.get("acl_partition", {}))
+        if partition.get("kind") == "owner_private":
+            if partition.get("owner_user_id") == principal.user_id:
+                return
+            for grant in dict(dict(manifest.get("heads", {})).get("latest_shared", {})).values():
+                if principal.user_id in set(grant.get("member_user_ids", [])):
+                    return
+                if self.scope_directory is not None and grant.get("scope_ref"):
+                    try:
+                        self.scope_directory.authorize_governed_scope(
+                            principal,
+                            str(grant["scope_ref"]),
+                            "discover",
+                            int(grant.get("acl_version", 0) or 0),
+                        )
+                        return
+                    except (GovernanceAuthorizationError, GovernanceConflictError):
+                        pass
+            raise GeneratedAssetAuthorizationError("generated_change_feed_audience_required")
+        self._authorize_manifest(
+            principal,
+            manifest,
+            "discover",
+            scope_ref=str(partition.get("scope_ref", "")),
+            allow_tombstone=True,
+        )
+
+    @staticmethod
+    def owner_sync_receipt_projection(value: Any) -> dict[str, Any]:
+        if not isinstance(value, Mapping):
+            return {}
+        return {
+            key: _json_clone(item)
+            for key, item in value.items()
+            if key in _OWNER_SYNC_RECEIPT_FIELDS
+        }
+
+    @classmethod
+    def _owner_sync_catalog_projection(
+        cls,
+        value: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        result = {
+            "canonical_resource_id": str(
+                value.get("canonical_resource_id", "")
+            ),
+            "lifecycle_status": str(
+                value.get("lifecycle_status", "active")
+            ),
+            "binding_receipts": [
+                _json_clone(item)
+                for item in value.get("binding_receipts", [])
+                if isinstance(item, Mapping)
+            ],
+        }
+        receipt = cls.owner_sync_receipt_projection(
+            value.get("terminal_receipt")
+        )
+        if receipt:
+            result["terminal_receipt"] = receipt
+        return result
+
+    @classmethod
+    def _owner_sync_change_projection(
+        cls,
+        value: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        result = {
+            key: _json_clone(value[key])
+            for key in (
+                "cursor",
+                "change_type",
+                "route_scope",
+                "canonical_resource_id",
+                "changed_at",
+            )
+            if key in value
+        }
+        receipt = cls.owner_sync_receipt_projection(
+            value.get("terminal_receipt")
+        )
+        if receipt:
+            result["terminal_receipt"] = receipt
+        return result
+
+    def _project_change_for_principal(
+        self,
+        principal: AuthenticatedPrincipal,
+        change: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        projected = _json_clone(change)
+        manifest = dict(projected.get("manifest", {}))
+        partition = dict(manifest.get("acl_partition", {}))
+        is_owner = (
+            (
+                partition.get("kind") == "owner_private"
+                and partition.get("owner_user_id") == principal.user_id
+            )
+            or (
+                bool(manifest.get("origin_endpoint_id"))
+                and manifest.get("origin_endpoint_id") == principal.endpoint_id
+            )
+        )
+        if is_owner:
+            receipt = self.owner_sync_receipt_projection(
+                projected.get("terminal_receipt")
+            )
+            if receipt:
+                projected["terminal_receipt"] = receipt
+            else:
+                projected.pop("terminal_receipt", None)
+            return projected
+        manifest.pop("binding_receipts", None)
+        authorized_shared: dict[str, Any] = {}
+        for grant_id, grant in dict(dict(manifest.get("heads", {})).get("latest_shared", {})).items():
+            allowed = (
+                principal.user_id in set(grant.get("member_user_ids", []))
+                or partition.get("kind") == "project"
+                and principal.user_id in set(partition.get("member_user_ids", []))
+            )
+            if not allowed and self.scope_directory is not None and grant.get("scope_ref"):
+                try:
+                    self.scope_directory.authorize_governed_scope(
+                        principal,
+                        str(grant["scope_ref"]),
+                        "discover",
+                        int(grant.get("acl_version", 0) or 0),
+                    )
+                    allowed = True
+                except (GovernanceAuthorizationError, GovernanceConflictError):
+                    pass
+            if allowed:
+                authorized_shared[grant_id] = grant
+        if "heads" in manifest:
+            manifest["heads"] = {
+                "latest_owner": None,
+                "latest_owner_confirmed": None,
+                "latest_shared": authorized_shared,
+            }
+        projected["manifest"] = manifest
+        if "heads" in projected:
+            projected["heads"] = {
+                "latest_owner": None,
+                "latest_owner_confirmed": None,
+                "latest_shared": authorized_shared,
+            }
+        projected.pop("terminal_receipt", None)
+        return projected
+
+    def _catalog(self, route_scope: str) -> dict[str, Any]:
+        return self._read_active_json(
+            self._catalog_target(route_scope),
+            {
+                "route_scope": route_scope,
+                "catalog_revision": 0,
+                "high_watermark": 0,
+                "entries": [],
+            },
+        )
+
+    def _feed_state(self, route_scope: str) -> dict[str, Any]:
+        return self._read_active_json(
+            self._feed_state_target(route_scope),
+            {
+                "route_scope": route_scope,
+                "retention_floor": 1,
+                "high_watermark": 0,
+            },
+        )
+
+    def _mutable_json_object(self, target: str, value: Any) -> CommitObject:
+        expected_hash = ""
+        try:
+            expected_hash = sha256_bytes(self.coordinator.read_committed_bytes(target))
+        except FileNotFoundError:
+            pass
+        return CommitObject.from_json(
+            target,
+            value,
+            role="control",
+            expected_content_hash=expected_hash,
+        )
+
+    @staticmethod
+    def _mutable_json_object_at_hash(
+        target: str,
+        value: Any,
+        expected_content_hash: str,
+    ) -> CommitObject:
+        return CommitObject.from_json(
+            target,
+            value,
+            role="control",
+            expected_content_hash=expected_content_hash,
+        )
+
+    def _read_active_json_with_hash(
+        self,
+        target: str,
+        default: Any,
+    ) -> tuple[Any, str]:
+        try:
+            raw = self.coordinator.read_committed_bytes(target)
+        except FileNotFoundError:
+            return _json_clone(default), ""
+        return json.loads(raw.decode("utf-8")), sha256_bytes(raw)
+
+    def _read_active_json(self, target: str, default: Any) -> Any:
+        value, _content_hash = self._read_active_json_with_hash(
+            target,
+            default,
+        )
+        return value
+
+    def _write_snapshot(self, snapshot_id: str, value: Mapping[str, Any]) -> None:
+        self._validate_id(snapshot_id, "catalog_snapshot_id")
+        path = self.catalog_snapshot_root / f"{snapshot_id}.json"
+        content = json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8") + b"\n"
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        tmp.write_bytes(content)
+        atomic_replace(tmp, path)
+
+    def _read_snapshot(self, snapshot_id: str) -> dict[str, Any] | None:
+        self._validate_id(snapshot_id, "catalog_snapshot_id")
+        path = self.catalog_snapshot_root / f"{snapshot_id}.json"
+        if not path.is_file():
+            return None
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else None
+
+    def _receipt_partition_manifest(
+        self,
+        proposal: Mapping[str, Any],
+        principal: AuthenticatedPrincipal,
+    ) -> dict[str, Any]:
+        return {
+            "manifest_kind": "generated_route_asset",
+            "identity_kind": "canonical_generated_asset",
+            "route_scope": proposal.get("route_scope", ""),
+            "resource_type": proposal.get("resource_type", "proposal_receipt"),
+            "canonical_resource_id": str(proposal.get("canonical_resource_id", "")),
+            "governed_scope_ref": proposal.get("governed_scope_ref", ""),
+            "acl_partition": self._proposal_partition(proposal, principal),
+            "lifecycle_status": "active",
+        }
+
+    def _principal_partition(self, principal: AuthenticatedPrincipal) -> str:
+        return sha256_text(f"{principal.team_id}:{principal.user_id}:{principal.endpoint_id}")
+
+    def _require_principal(self, principal: AuthenticatedPrincipal) -> None:
+        if not principal.user_id or not principal.endpoint_id or not principal.team_id:
+            raise GeneratedAssetAuthorizationError("authenticated_principal_required")
+
+    def _validate_id(self, value: str, field_name: str) -> None:
+        if not _SAFE_ID.fullmatch(value or ""):
+            raise GeneratedAssetValidationError(f"{field_name}_invalid")
+
+    @staticmethod
+    def _manifest_target(canonical_resource_id: str) -> str:
+        return f"resources/generated/{canonical_resource_id}/manifest.json"
+
+    @staticmethod
+    def _heads_target(canonical_resource_id: str) -> str:
+        return f"resources/generated/{canonical_resource_id}/heads.json"
+
+    @staticmethod
+    def _revision_metadata_target(canonical_resource_id: str, revision: int) -> str:
+        return f"resources/generated/{canonical_resource_id}/revisions/{revision}.json"
+
+    @staticmethod
+    def _revision_access_target(canonical_resource_id: str, revision: int) -> str:
+        return f"resources/generated/{canonical_resource_id}/revision-access/{revision}.json"
+
+    @staticmethod
+    def _revision_body_target(canonical_resource_id: str, revision: int, content_hash: str) -> str:
+        digest = _digest_token(content_hash)
+        return f"resources/generated/{canonical_resource_id}/revisions/{revision}-{digest}.md"
+
+    @staticmethod
+    def _timeline_target(canonical_resource_id: str, revision: int) -> str:
+        return f"timeline/resource_revisions/{canonical_resource_id}/{revision}.json"
+
+    @staticmethod
+    def _catalog_target(route_scope: str) -> str:
+        return f"catalog/generated/{route_scope}.json"
+
+    @staticmethod
+    def _search_pointer_target(route_scope: str) -> str:
+        return f"indexes/generated-route-search/{route_scope}/current.json"
+
+    @staticmethod
+    def _search_document_target(
+        route_scope: str,
+        generation_id: str,
+        canonical_resource_id: str,
+    ) -> str:
+        return (
+            "indexes/generated-route-search/"
+            f"{route_scope}/generations/{generation_id}/docs/"
+            f"{canonical_resource_id}.json"
+        )
+
+    @staticmethod
+    def _search_generation_target(
+        route_scope: str,
+        generation_id: str,
+    ) -> str:
+        return (
+            "indexes/generated-route-search/"
+            f"{route_scope}/generations/{generation_id}/generation.json"
+        )
+
+    @staticmethod
+    def _search_sqlite_target(
+        route_scope: str,
+        generation_id: str,
+    ) -> str:
+        return (
+            "indexes/generated-route-search/"
+            f"{route_scope}/generations/{generation_id}/postings.sqlite3"
+        )
+
+    @staticmethod
+    def _feed_state_target(route_scope: str) -> str:
+        return f"timeline/generated-change-feed/{route_scope}/state.json"
+
+    @staticmethod
+    def _feed_change_target(route_scope: str, cursor: int) -> str:
+        return f"timeline/generated-change-feed/{route_scope}/changes/{cursor}.json"
+
+    @staticmethod
+    def _receipt_target(route_scope: str, proposal_id: str) -> str:
+        shard = _digest_token(sha256_text(proposal_id))[:2]
+        return f"proposals/{route_scope}/receipts/{shard}/{proposal_id}.json"
+
+    @staticmethod
+    def _review_target(route_scope: str, proposal_id: str) -> str:
+        return f"proposals/{route_scope}/review/{proposal_id}.json"
+
+    @staticmethod
+    def _review_receipt_target(route_scope: str, command_id: str) -> str:
+        return f"proposals/{route_scope}/review-receipts/{command_id}.json"
+
+    @staticmethod
+    def _command_receipt_target(route_scope: str, command_id: str) -> str:
+        return f"commands/generated/{route_scope}/receipts/{command_id}.json"
+
+    def _purge_revision_files(self, canonical_resource_id: str) -> None:
+        self._validate_id(canonical_resource_id, "canonical_resource_id")
+        roots = [
+            self.team_root / "resources" / "generated" / canonical_resource_id / "revisions",
+            self.team_root / "resources" / "generated" / canonical_resource_id / "revision-access",
+            self.team_root / "timeline" / "resource_revisions" / canonical_resource_id,
+        ]
+        for root in roots:
+            if not root.exists():
+                continue
+            for path in sorted(root.rglob("*"), reverse=True):
+                if path.is_file():
+                    path.unlink()
+            for path in sorted(root.rglob("*"), reverse=True):
+                if path.is_dir():
+                    try:
+                        path.rmdir()
+                    except OSError:
+                        pass
+            try:
+                root.rmdir()
+            except OSError:
+                pass
+
+
+def _validate_user_share_scope_contract(
+    canonical_manifest: Mapping[str, Any],
+    revision_metadata: Mapping[str, Any],
+    *,
+    scope_ref: str,
+    expected_acl_version: int,
+    expected_scope_lifecycle_epoch: int,
+) -> None:
+    """Keep private/project evidence from being shared outside its revision scope.
+
+    The generated repository is route-neutral for storage, but publication is
+    the last authority boundary.  A User card therefore has to prove that the
+    exact immutable revision was admitted for the requested scope.  Expanding
+    from the primary current-work scope additionally requires a safety-
+    generalization digest on that same attestation.
+    """
+
+    if str(canonical_manifest.get("route_scope", "")) != "user_distillation":
+        return
+    snapshot = revision_metadata.get("revision_manifest_snapshot", {})
+    if not isinstance(snapshot, Mapping):
+        raise GeneratedAssetConflictError("user_share_revision_manifest_missing")
+    attestations = snapshot.get("scope_application_attestations", [])
+    if not isinstance(attestations, list):
+        raise GeneratedAssetConflictError("user_share_scope_attestations_missing")
+    matching = [
+        item
+        for item in attestations
+        if isinstance(item, Mapping) and str(item.get("scope_ref", "")) == scope_ref
+    ]
+    if len(matching) != 1:
+        raise GeneratedAssetAuthorizationError(
+            "user_share_target_scope_not_attested_by_revision"
+        )
+    attestation = matching[0]
+    if (
+        int(attestation.get("expected_acl_version", 0) or 0)
+        != int(expected_acl_version)
+        or int(attestation.get("observed_scope_lifecycle_epoch", 0) or 0)
+        != int(expected_scope_lifecycle_epoch)
+    ):
+        raise GeneratedAssetConflictError("user_share_scope_attestation_stale")
+    is_primary_current = (
+        str(attestation.get("scope_role", "")) == "primary"
+        and str(attestation.get("transfer_basis", ""))
+        == "current_work_application"
+    )
+    safety_hash = str(attestation.get("safety_generalization_hash", ""))
+    if not is_primary_current and not safety_hash.startswith("sha256:"):
+        raise GeneratedAssetAuthorizationError(
+            "user_share_safety_generalization_required"
+        )
+
+
+class GeneratedProposalEngine:
+    """Route-neutral central Proposal ingress, leasing, and strategy dispatch."""
+
+    def __init__(
+        self,
+        repository: CentralGeneratedAssetRepository,
+        strategies: Mapping[str, GeneratedRouteStrategy] | None = None,
+    ) -> None:
+        self.repository = repository
+        self.paths = repository.paths
+        self.store = repository.store
+        self.team_root = repository.team_root
+        self.strategies: dict[str, GeneratedRouteStrategy] = dict(strategies or {})
+
+    def register_strategy(self, strategy: GeneratedRouteStrategy) -> None:
+        route_scope = str(getattr(strategy, "route_scope", ""))
+        if not _SAFE_ID.fullmatch(route_scope):
+            raise GeneratedAssetValidationError("generated_strategy_route_scope_invalid")
+        if route_scope in self.strategies:
+            raise GeneratedAssetConflictError("generated_strategy_already_registered")
+        self.strategies[route_scope] = strategy
+
+    def submit(
+        self,
+        principal: AuthenticatedPrincipal,
+        proposal: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        value = _json_clone(dict(proposal))
+        self.repository._validate_proposal(principal, value)
+        route_scope = str(value["route_scope"])
+        if route_scope not in self.strategies:
+            raise GeneratedAssetValidationError("generated_route_strategy_not_registered")
+        # Route-specific privacy, identity, scope and payload-shape checks are
+        # ingress requirements.  Invalid proposals must never enter pending.
+        self.strategies[route_scope].validate_proposal(value, principal)
+        partition = self.repository._proposal_partition(value, principal)
+        if partition.get("kind") == "project" and self.repository.scope_directory is not None:
+            self.repository.scope_directory.authorize_governed_scope(
+                principal,
+                str(partition["scope_ref"]),
+                "propose",
+                int(partition.get("acl_version", 0) or 0),
+                int(partition.get("lifecycle_epoch", 0) or 0),
+            )
+        proposal_id = str(value["proposal_id"])
+        payload_hash = str(value["proposal_payload_hash"])
+        terminal = self.repository.coordinator.read_terminal_receipt(proposal_id)
+        if terminal:
+            if terminal["proposal_payload_hash"] != payload_hash:
+                raise GeneratedAssetConflictError("generated_proposal_id_conflict")
+            return {
+                "status": "terminal",
+                "terminal_receipt": terminal["receipt_payload"],
+            }
+        path = self._pending_path(route_scope, proposal_id, payload_hash)
+        existing_paths = list(path.parent.glob(f"{proposal_id}-*.json"))
+        for existing in existing_paths:
+            if existing != path:
+                raise GeneratedAssetConflictError("generated_proposal_id_conflict")
+        if path.exists():
+            if json.loads(path.read_text(encoding="utf-8")) != value:
+                raise GeneratedAssetConflictError("immutable_generated_proposal_conflict")
+        else:
+            _atomic_write_json(path, value)
+        status = self._read_status(route_scope, proposal_id) or {
+            "proposal_id": proposal_id,
+            "proposal_payload_hash": payload_hash,
+            "route_scope": route_scope,
+            "phase": "queued",
+            "attempts": 0,
+            "worker_id": "",
+            "lease_token": "",
+            "lease_expires_at_epoch": 0,
+            "retry_after_epoch": 0,
+            "last_error": "",
+            "updated_at": now_iso(),
+        }
+        _atomic_write_json(self._status_path(route_scope, proposal_id), status)
+        return {
+            "status": "proposal_submitted",
+            "proposal_id": proposal_id,
+            "proposal_payload_hash": payload_hash,
+        }
+
+    def get_status(
+        self,
+        principal: AuthenticatedPrincipal,
+        *,
+        route_scope: str,
+        proposal_id: str,
+        proposal_payload_hash: str = "",
+    ) -> dict[str, Any] | None:
+        terminal = self.repository.coordinator.read_terminal_receipt(
+            proposal_id,
+            proposal_payload_hash=proposal_payload_hash,
+        )
+        if terminal:
+            receipt = dict(terminal["receipt_payload"])
+            self._authorize_proposal_result(principal, receipt)
+            return {"phase": "terminal", "terminal_receipt": receipt}
+        proposal = self._read_pending(route_scope, proposal_id)
+        if proposal is None:
+            return None
+        self._authorize_proposal_result(principal, proposal)
+        return self._read_status(route_scope, proposal_id)
+
+    def get_receipt(
+        self,
+        principal: AuthenticatedPrincipal,
+        *,
+        proposal_id: str,
+        proposal_payload_hash: str = "",
+    ) -> dict[str, Any] | None:
+        terminal = self.repository.coordinator.read_terminal_receipt(
+            proposal_id,
+            proposal_payload_hash=proposal_payload_hash,
+        )
+        if terminal is None:
+            return None
+        receipt = dict(terminal["receipt_payload"])
+        self._authorize_proposal_result(principal, receipt)
+        return receipt
+
+    def resolve_review(
+        self,
+        principal: AuthenticatedPrincipal,
+        command: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Execute the selected review action, then finalize the open review."""
+
+        value = _json_clone(dict(command))
+        route_scope = str(value.get("route_scope", ""))
+        proposal_id = str(value.get("proposal_id", ""))
+        command_id = str(value.get("review_command_id", ""))
+        action = str(value.get("action", ""))
+        for item, name in (
+            (route_scope, "route_scope"),
+            (proposal_id, "proposal_id"),
+            (command_id, "review_command_id"),
+        ):
+            self.repository._validate_id(item, name)
+        if action not in {"bind_existing", "create_new_sense", "submit_revised", "discard"}:
+            raise GeneratedAssetValidationError("generated_review_action_invalid")
+        command_hash = _payload_hash(value, exclude={"command_payload_hash"})
+        if value.get("command_payload_hash") and value.get("command_payload_hash") != command_hash:
+            raise GeneratedAssetConflictError("generated_review_command_hash_mismatch")
+        existing = self.repository.get_review_resolution(
+            principal,
+            route_scope=route_scope,
+            review_command_id=command_id,
+        )
+        if existing:
+            if existing.get("command_payload_hash") != command_hash:
+                raise GeneratedAssetConflictError("generated_review_command_id_conflict")
+            self._finalize_reviewed_proposal(
+                principal,
+                route_scope=route_scope,
+                proposal_id=proposal_id,
+                proposal_payload_hash=str(value.get("proposal_payload_hash", "")),
+            )
+            return existing
+        terminal = self.repository.coordinator.read_terminal_receipt(
+            proposal_id,
+            proposal_payload_hash=str(value.get("proposal_payload_hash", "")),
+        )
+        if not terminal or terminal["receipt_payload"].get("outcome") != "review_required":
+            raise FileNotFoundError("generated_review_not_found")
+        original_receipt = dict(terminal["receipt_payload"])
+        if int(value.get("expected_receipt_cursor", 0) or 0) != int(
+            original_receipt.get("receipt_cursor", 0) or 0
+        ):
+            raise GeneratedAssetConflictError("generated_review_receipt_cursor_conflict")
+        review = self.repository._read_active_json(
+            self.repository._review_target(route_scope, proposal_id),
+            None,
+        )
+        if (
+            not review
+            or review.get("status") != "open"
+            or review.get("owner_user_id") != principal.user_id
+        ):
+            raise GeneratedAssetAuthorizationError("generated_review_owner_required")
+        original_proposal = dict(review.get("proposal", {}))
+        if original_proposal.get("route_scope") != route_scope:
+            raise GeneratedAssetConflictError("generated_review_route_mismatch")
+        strategy = self.strategies.get(route_scope)
+        if strategy is None:
+            raise GeneratedAssetValidationError("generated_route_strategy_not_registered")
+
+        effect_receipt: dict[str, Any] | None = None
+        if action == "bind_existing":
+            effect_receipt = self._resolve_review_bind_existing(
+                principal,
+                value,
+                review,
+                original_proposal,
+                strategy,
+            )
+        elif action == "create_new_sense":
+            effect_receipt = self._resolve_review_create_new_sense(
+                principal,
+                value,
+                review,
+                original_proposal,
+                strategy,
+            )
+        elif action == "submit_revised":
+            effect_receipt = self._resolve_review_submit_revised(
+                principal,
+                value,
+                original_proposal,
+                strategy,
+            )
+        resolved = self.repository.resolve_review(
+            principal,
+            value,
+            effect_receipt=effect_receipt,
+        )
+        strategy.finalize_commit(original_proposal, original_receipt, principal)
+        return resolved
+
+    def _finalize_reviewed_proposal(
+        self,
+        principal: AuthenticatedPrincipal,
+        *,
+        route_scope: str,
+        proposal_id: str,
+        proposal_payload_hash: str,
+    ) -> None:
+        strategy = self.strategies.get(route_scope)
+        if strategy is None:
+            raise GeneratedAssetValidationError(
+                "generated_route_strategy_not_registered"
+            )
+        terminal = self.repository.coordinator.read_terminal_receipt(
+            proposal_id,
+            proposal_payload_hash=proposal_payload_hash,
+        )
+        if terminal is None:
+            raise FileNotFoundError("generated_review_not_found")
+        receipt = dict(terminal["receipt_payload"])
+        strategy.finalize_commit(receipt, receipt, principal)
+
+    def _resolve_review_bind_existing(
+        self,
+        principal: AuthenticatedPrincipal,
+        command: dict[str, Any],
+        review: dict[str, Any],
+        original: dict[str, Any],
+        strategy: GeneratedRouteStrategy,
+    ) -> dict[str, Any]:
+        target_id = str(command.get("target_canonical_resource_id", ""))
+        self.repository._validate_id(target_id, "target_canonical_resource_id")
+        target_revision = int(command.get("target_canonical_revision", 0) or 0)
+        target_hash = str(command.get("target_canonical_content_hash", ""))
+        if target_revision < 1 or not re.fullmatch(r"sha256:[0-9a-f]{64}", target_hash):
+            raise GeneratedAssetValidationError("generated_review_exact_target_required")
+        manifest = self.repository.get_manifest(target_id)
+        if not manifest or manifest.get("lifecycle_status", "active") != "active":
+            raise FileNotFoundError("canonical_generated_asset_not_found")
+        proposed = generated_route_decision_from_mapping(
+            dict(review.get("proposed_decision", {}))
+        )
+        head_name = str(
+            command.get("target_head_name")
+            or proposed.head_name
+            or "latest_owner"
+        )
+        grant_id = str(
+            command.get("target_grant_id")
+            or proposed.grant_id
+            or ""
+        )
+        ref = self.repository._write_head_ref(
+            self.repository.get_heads(target_id),
+            head_name,
+            grant_id,
+        )
+        if (
+            not ref
+            or int(ref.get("canonical_revision", 0) or 0) != target_revision
+            or str(ref.get("canonical_content_hash", "")) != target_hash
+        ):
+            raise GeneratedAssetConflictError("generated_review_target_head_changed")
+        proposal = self._synthetic_review_proposal(
+            original,
+            command,
+            canonical_resource_id=target_id,
+            base_revision=target_revision,
+            base_hash=target_hash,
+        )
+        self.repository._validate_existing_identity(proposal, manifest)
+        strategy.validate_proposal(proposal, principal)
+        decision = GeneratedRouteDecision(
+            route_decision_code="owner_review_bind_existing",
+            engine_action="bind_existing",
+            canonical_resource_id=target_id,
+            manifest=dict(proposed.manifest),
+            search_projection=dict(proposed.search_projection),
+            head_name=head_name,
+            grant_id=grant_id,
+            reason="owner_resolved_semantic_identity",
+            actual_candidate_id=target_id,
+        )
+        return self.repository.commit_revision(principal, proposal, decision)
+
+    def _resolve_review_create_new_sense(
+        self,
+        principal: AuthenticatedPrincipal,
+        command: dict[str, Any],
+        review: dict[str, Any],
+        original: dict[str, Any],
+        strategy: GeneratedRouteStrategy,
+    ) -> dict[str, Any]:
+        proposal = self._synthetic_review_proposal(
+            original,
+            command,
+            canonical_resource_id="",
+            base_revision=0,
+            base_hash="",
+        )
+        strategy.validate_proposal(proposal, principal)
+        decision = generated_route_decision_from_mapping(
+            dict(review.get("proposed_decision", {}))
+        )
+        decision.route_decision_code = "owner_review_new_sense"
+        decision.engine_action = "create_revision"
+        decision.canonical_resource_id = ""
+        decision.stale_base_action = "conflict"
+        decision.actual_candidate_id = ""
+        decision.reason = "owner_created_distinct_semantic_identity"
+        return self.repository.commit_revision(principal, proposal, decision)
+
+    def _resolve_review_submit_revised(
+        self,
+        principal: AuthenticatedPrincipal,
+        command: dict[str, Any],
+        original: dict[str, Any],
+        strategy: GeneratedRouteStrategy,
+    ) -> dict[str, Any]:
+        revised_raw = command.get("revised_proposal")
+        if not isinstance(revised_raw, Mapping):
+            raise GeneratedAssetValidationError("generated_review_revised_proposal_required")
+        revised = _json_clone(dict(revised_raw))
+        if (
+            revised.get("proposal_id") == original.get("proposal_id")
+            or revised.get("route_scope") != original.get("route_scope")
+            or revised.get("owner_user_id") != principal.user_id
+            or revised.get("origin_endpoint_id") != principal.endpoint_id
+        ):
+            raise GeneratedAssetConflictError("generated_review_revised_proposal_identity_invalid")
+        expected_id = str(command.get("revised_proposal_id", ""))
+        if expected_id and revised.get("proposal_id") != expected_id:
+            raise GeneratedAssetConflictError("generated_review_revised_proposal_id_mismatch")
+        self.repository._validate_proposal(principal, revised)
+        strategy.validate_proposal(revised, principal)
+        submitted = self.submit(principal, revised)
+        if submitted.get("status") == "terminal":
+            return dict(submitted["terminal_receipt"])
+        return self.process(
+            principal,
+            str(revised["proposal_id"]),
+            route_scope=str(revised["route_scope"]),
+            lease_token="",
+        )
+
+    @staticmethod
+    def _synthetic_review_proposal(
+        original: Mapping[str, Any],
+        command: Mapping[str, Any],
+        *,
+        canonical_resource_id: str,
+        base_revision: int,
+        base_hash: str,
+    ) -> dict[str, Any]:
+        proposal = _json_clone(dict(original))
+        command_id = str(command["review_command_id"])
+        proposal["proposal_id"] = (
+            "review_effect_"
+            + _digest_token(sha256_text(f"generated-review-effect.v1:{command_id}"))[:32]
+        )
+        proposal["canonical_resource_id"] = canonical_resource_id
+        proposal["base_canonical_revision"] = int(base_revision)
+        proposal["base_canonical_content_hash"] = str(base_hash)
+        proposal["governance_run_id"] = f"review-resolution:{command_id}"
+        proposal["submitted_at"] = str(original.get("submitted_at", now_iso()))
+        proposal["proposal_payload_hash"] = _payload_hash(
+            proposal,
+            exclude={"proposal_payload_hash", "submitted_at"},
+        )
+        return proposal
+
+    @staticmethod
+    def _authorize_proposal_result(
+        principal: AuthenticatedPrincipal,
+        value: Mapping[str, Any],
+    ) -> None:
+        if value.get("owner_user_id") != principal.user_id:
+            raise GeneratedAssetAuthorizationError("generated_proposal_owner_required")
+        endpoint_id = str(value.get("origin_endpoint_id", ""))
+        if endpoint_id and endpoint_id != principal.endpoint_id:
+            raise GeneratedAssetAuthorizationError("generated_proposal_endpoint_required")
+
+    def claim(
+        self,
+        route_scope: str,
+        worker_id: str,
+        *,
+        limit: int = 16,
+        lease_seconds: int = 300,
+        now_epoch: int | None = None,
+    ) -> list[dict[str, Any]]:
+        if not worker_id:
+            raise GeneratedAssetValidationError("generated_worker_id_required")
+        current = int(time.time()) if now_epoch is None else int(now_epoch)
+        root = self._pending_root(route_scope)
+        root.mkdir(parents=True, exist_ok=True)
+        claimed: list[dict[str, Any]] = []
+        with self.store.lock():
+            for path in sorted(root.glob("*.json")):
+                if len(claimed) >= max(1, min(int(limit), 100)):
+                    break
+                proposal = json.loads(path.read_text(encoding="utf-8"))
+                proposal_id = str(proposal["proposal_id"])
+                if self.repository.coordinator.read_terminal_receipt(proposal_id):
+                    continue
+                status = self._read_status(route_scope, proposal_id) or {}
+                phase = str(status.get("phase", "queued"))
+                stale = phase in {"leased", "running"} and int(status.get("lease_expires_at_epoch", 0)) <= current
+                ready = (
+                    phase == "queued"
+                    or phase == "retryable" and int(status.get("retry_after_epoch", 0)) <= current
+                    or stale
+                )
+                if not ready:
+                    continue
+                status.update({
+                    "proposal_id": proposal_id,
+                    "proposal_payload_hash": proposal["proposal_payload_hash"],
+                    "route_scope": route_scope,
+                    "phase": "leased",
+                    "attempts": int(status.get("attempts", 0) or 0) + 1,
+                    "worker_id": worker_id,
+                    "lease_token": uuid.uuid4().hex,
+                    "lease_expires_at_epoch": current + max(1, int(lease_seconds)),
+                    "retry_after_epoch": 0,
+                    "last_error": "",
+                    "updated_at": now_iso(),
+                })
+                _atomic_write_json(self._status_path(route_scope, proposal_id), status)
+                claimed.append({"proposal": proposal, "status": status})
+        return claimed
+
+    def process(
+        self,
+        principal: AuthenticatedPrincipal,
+        proposal_id: str,
+        *,
+        route_scope: str,
+        lease_token: str = "",
+    ) -> dict[str, Any]:
+        proposal = self._read_pending(route_scope, proposal_id)
+        if proposal is None:
+            terminal = self.repository.coordinator.read_terminal_receipt(proposal_id)
+            if terminal:
+                return dict(terminal["receipt_payload"])
+            raise FileNotFoundError("generated_proposal_not_found")
+        self.repository._validate_proposal(principal, proposal)
+        status = self._read_status(route_scope, proposal_id)
+        if status and status.get("lease_token") and status.get("lease_token") != lease_token:
+            raise GeneratedAssetConflictError("generated_proposal_lease_conflict")
+        strategy = self.strategies.get(route_scope)
+        if strategy is None:
+            raise GeneratedAssetValidationError("generated_route_strategy_not_registered")
+        strategy.validate_proposal(proposal, principal)
+        terminal = self.repository.coordinator.read_terminal_receipt(
+            proposal_id,
+            proposal_payload_hash=str(proposal["proposal_payload_hash"]),
+        )
+        if terminal is not None:
+            receipt = dict(terminal["receipt_payload"])
+            strategy.finalize_commit(proposal, receipt, principal)
+            try:
+                self._pending_path(
+                    route_scope,
+                    proposal_id,
+                    str(proposal["proposal_payload_hash"]),
+                ).unlink()
+            except FileNotFoundError:
+                pass
+            try:
+                self._status_path(route_scope, proposal_id).unlink()
+            except FileNotFoundError:
+                pass
+            return receipt
+        partition_key = strategy.partition_key(proposal, principal)
+        if not partition_key:
+            raise GeneratedAssetValidationError("generated_strategy_partition_key_required")
+        current_id = str(proposal.get("canonical_resource_id", ""))
+        current = self.repository.get_manifest(current_id) if current_id else None
+        candidate_ids = strategy.candidate_ids(self.repository, proposal, principal)
+        candidates = [
+            item
+            for item in (self.repository.get_manifest(resource_id) for resource_id in candidate_ids)
+            if item is not None
+        ]
+        decision = strategy.decide(proposal, current, candidates, principal)
+        receipt = self.repository.commit_revision(principal, proposal, decision)
+        strategy.finalize_commit(proposal, receipt, principal)
+        try:
+            self._pending_path(route_scope, proposal_id, str(proposal["proposal_payload_hash"])).unlink()
+        except FileNotFoundError:
+            pass
+        try:
+            self._status_path(route_scope, proposal_id).unlink()
+        except FileNotFoundError:
+            pass
+        return receipt
+
+    def mark_retryable(
+        self,
+        route_scope: str,
+        proposal_id: str,
+        *,
+        lease_token: str,
+        error: str,
+        retry_after_epoch: int,
+    ) -> dict[str, Any]:
+        status = self._read_status(route_scope, proposal_id)
+        if not status:
+            raise FileNotFoundError("generated_proposal_status_not_found")
+        if status.get("lease_token") != lease_token:
+            raise GeneratedAssetConflictError("generated_proposal_lease_conflict")
+        status.update({
+            "phase": "retryable",
+            "worker_id": "",
+            "lease_token": "",
+            "lease_expires_at_epoch": 0,
+            "retry_after_epoch": int(retry_after_epoch),
+            "last_error": str(error)[:1000],
+            "updated_at": now_iso(),
+        })
+        _atomic_write_json(self._status_path(route_scope, proposal_id), status)
+        return status
+
+    def _pending_root(self, route_scope: str) -> Path:
+        return self.team_root / "proposals" / route_scope / "pending"
+
+    def _pending_path(self, route_scope: str, proposal_id: str, payload_hash: str) -> Path:
+        return self._pending_root(route_scope) / f"{proposal_id}-{_digest_token(payload_hash)}.json"
+
+    def _status_path(self, route_scope: str, proposal_id: str) -> Path:
+        return self.team_root / "proposals" / route_scope / "status" / f"{proposal_id}.json"
+
+    def _read_pending(self, route_scope: str, proposal_id: str) -> dict[str, Any] | None:
+        paths = list(self._pending_root(route_scope).glob(f"{proposal_id}-*.json"))
+        if not paths:
+            return None
+        if len(paths) != 1:
+            raise GeneratedAssetConflictError("generated_proposal_id_conflict")
+        return json.loads(paths[0].read_text(encoding="utf-8"))
+
+    def _read_status(self, route_scope: str, proposal_id: str) -> dict[str, Any] | None:
+        path = self._status_path(route_scope, proposal_id)
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def _generated_route_search_enabled(route_scope: str) -> bool:
+    return str(route_scope) in _GENERATED_SEARCH_ROUTE_SCOPES
+
+
+def _generated_search_entry_content_hash(
+    entry: Mapping[str, Any],
+    canonical_revision: int,
+) -> str:
+    heads = dict(entry.get("heads", {}))
+    refs: list[Mapping[str, Any]] = []
+    for name in ("latest_owner", "latest_owner_confirmed"):
+        value = heads.get(name)
+        if isinstance(value, Mapping):
+            refs.append(value)
+    refs.extend(
+        item
+        for item in dict(heads.get("latest_shared", {})).values()
+        if isinstance(item, Mapping)
+    )
+    for ref in refs:
+        if int(ref.get("canonical_revision", 0) or 0) != int(
+            canonical_revision
+        ):
+            continue
+        content_hash = str(ref.get("canonical_content_hash", ""))
+        if re.fullmatch(r"sha256:[0-9a-f]{64}", content_hash):
+            return content_hash
+    return ""
+
+
+def _generated_search_lexical_terms(value: str) -> list[str]:
+    terms = list(
+        dict.fromkeys(
+            match
+            for match in re.findall(
+                r"[a-z0-9]+|[\u4e00-\u9fff]+",
+                str(value).casefold(),
+            )
+            if match
+        )
+    )
+    if len(terms) > _GENERATED_SEARCH_MAX_QUERY_TERMS:
+        raise GeneratedAssetValidationError(
+            "generated_search_query_term_limit_exceeded"
+        )
+    return terms
+
+
+def _generated_search_terms(value: str, *, limit: int) -> list[str]:
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def append(term: str) -> bool:
+        if not term or term in seen:
+            return False
+        seen.add(term)
+        terms.append(term)
+        return len(terms) >= max(1, int(limit))
+
+    for base in re.findall(
+        r"[a-z0-9]+|[\u4e00-\u9fff]+",
+        str(value).casefold(),
+    ):
+        if append(base):
+            break
+        is_cjk = bool(re.fullmatch(r"[\u4e00-\u9fff]+", base))
+        minimum = 1 if is_cjk else 2
+        maximum = min(8, len(base))
+        for width in range(minimum, maximum + 1):
+            for start in range(0, len(base) - width + 1):
+                if append(base[start : start + width]):
+                    return terms
+    return terms
+
+
+def _generated_search_partitions(
+    document: Mapping[str, Any],
+) -> list[str]:
+    partitions: list[str] = []
+    acl = dict(document.get("acl_partition", {}))
+    if acl.get("kind") == "owner_private" and acl.get("owner_user_id"):
+        partitions.append(f"owner:{acl['owner_user_id']}")
+    if any(
+        isinstance(grant, Mapping) and grant.get("state") == "active"
+        for grant in dict(document.get("publication_grants", {})).values()
+    ):
+        partitions.append("shared")
+    return list(dict.fromkeys(partitions))
+
+
+def _generated_search_sqlite_bytes(
+    *,
+    route_scope: str,
+    generation_id: str,
+    documents: Sequence[Mapping[str, Any]],
+) -> bytes:
+    partition_resources: dict[str, set[str]] = {}
+    postings: dict[tuple[str, str], set[str]] = {}
+    for document in documents:
+        resource_id = str(document.get("canonical_resource_id", ""))
+        if not _SAFE_ID.fullmatch(resource_id):
+            raise GeneratedAssetValidationError(
+                "generated_search_document_resource_id_invalid"
+            )
+        searchable = _canonical_json(
+            {
+                "subject": document.get("subject", ""),
+                "summary": document.get("summary", ""),
+                "evolution_excerpt": document.get(
+                    "evolution_excerpt", ""
+                ),
+                "module_terms": document.get("module_terms", []),
+                "tags": document.get("tags", []),
+                "intents": document.get("intents", []),
+                "question_types": document.get("question_types", []),
+                "design_domain": document.get("design_domain", ""),
+                "object_kind": document.get("object_kind", ""),
+                "design_object_key": document.get(
+                    "design_object_key", ""
+                ),
+                "canonical_name": document.get("canonical_name", ""),
+                "object_aliases": document.get("object_aliases", []),
+            }
+        )
+        terms = _generated_search_terms(
+            searchable,
+            limit=_GENERATED_SEARCH_MAX_DOCUMENT_TERMS,
+        )
+        for partition in _generated_search_partitions(document):
+            partition_resources.setdefault(partition, set()).add(resource_id)
+            for term in terms:
+                postings.setdefault((partition, term), set()).add(
+                    resource_id
+                )
+
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.executescript(
+            """
+            PRAGMA journal_mode = OFF;
+            PRAGMA synchronous = OFF;
+            PRAGMA temp_store = MEMORY;
+            CREATE TABLE search_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TABLE postings (
+                partition_key TEXT NOT NULL,
+                term TEXT NOT NULL,
+                resource_id TEXT NOT NULL,
+                PRIMARY KEY (partition_key, term, resource_id)
+            ) WITHOUT ROWID;
+            CREATE TABLE posting_stats (
+                partition_key TEXT NOT NULL,
+                term TEXT NOT NULL,
+                total_count INTEGER NOT NULL,
+                stored_count INTEGER NOT NULL,
+                PRIMARY KEY (partition_key, term)
+            ) WITHOUT ROWID;
+            CREATE TABLE browse_candidates (
+                partition_key TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                resource_id TEXT NOT NULL,
+                PRIMARY KEY (partition_key, ordinal)
+            ) WITHOUT ROWID;
+            CREATE TABLE partition_stats (
+                partition_key TEXT PRIMARY KEY,
+                total_count INTEGER NOT NULL,
+                stored_count INTEGER NOT NULL
+            ) WITHOUT ROWID;
+            """
+        )
+        connection.executemany(
+            "INSERT INTO search_meta(key, value) VALUES(?, ?)",
+            [
+                ("index_schema_version", _GENERATED_SEARCH_INDEX_SCHEMA),
+                ("route_scope", route_scope),
+                ("generation_id", generation_id),
+                (
+                    "candidate_budget",
+                    str(_GENERATED_SEARCH_CANDIDATE_BUDGET),
+                ),
+            ],
+        )
+        for partition, resource_ids in sorted(
+            partition_resources.items()
+        ):
+            ordered = sorted(resource_ids)
+            stored = ordered[:_GENERATED_SEARCH_CANDIDATE_BUDGET]
+            connection.execute(
+                "INSERT INTO partition_stats("
+                "partition_key, total_count, stored_count) VALUES(?, ?, ?)",
+                (partition, len(ordered), len(stored)),
+            )
+            connection.executemany(
+                "INSERT INTO browse_candidates("
+                "partition_key, ordinal, resource_id) VALUES(?, ?, ?)",
+                [
+                    (partition, index, resource_id)
+                    for index, resource_id in enumerate(stored)
+                ],
+            )
+        for (partition, term), resource_ids in sorted(postings.items()):
+            ordered = sorted(resource_ids)
+            stored = ordered[:_GENERATED_SEARCH_CANDIDATE_BUDGET]
+            connection.execute(
+                "INSERT INTO posting_stats("
+                "partition_key, term, total_count, stored_count) "
+                "VALUES(?, ?, ?, ?)",
+                (partition, term, len(ordered), len(stored)),
+            )
+            connection.executemany(
+                "INSERT INTO postings("
+                "partition_key, term, resource_id) VALUES(?, ?, ?)",
+                [
+                    (partition, term, resource_id)
+                    for resource_id in stored
+                ],
+            )
+        connection.commit()
+        return bytes(connection.serialize())
+    finally:
+        connection.close()
+
+
+def _digest_token(value: str) -> str:
+    token = str(value).removeprefix("sha256:")
+    if not re.fullmatch(r"[0-9a-f]{64}", token):
+        raise GeneratedAssetValidationError("sha256_digest_invalid")
+    return token
+
+
+def _commit_id(proposal_id: str, payload_hash: str, suffix: str = "") -> str:
+    material = f"{proposal_id}:{payload_hash}:{suffix}"
+    return f"generated_{_digest_token(sha256_text(material))[:32]}"
+
+
+def _grant_id(scope_ref: str) -> str:
+    return f"grant_{_digest_token(sha256_text(scope_ref))[:24]}"
+
+
+def _payload_hash(value: Mapping[str, Any], *, exclude: set[str] | None = None) -> str:
+    copied = {key: item for key, item in value.items() if key not in (exclude or set())}
+    serialized = json.dumps(copied, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return sha256_text(serialized)
+
+
+def generated_command_payload_hash(command: Mapping[str, Any]) -> str:
+    return _payload_hash(command, exclude={"command_payload_hash"})
+
+
+def _json_clone(value: Any) -> Any:
+    return json.loads(json.dumps(value, ensure_ascii=False))
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _atomic_write_json(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8") + b"\n"
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    tmp.write_bytes(content)
+    atomic_replace(tmp, path)
+
+
+__all__ = [
+    "CanonicalRevisionRef",
+    "CentralGeneratedAssetRepository",
+    "GeneratedAssetAuthorizationError",
+    "GeneratedAssetConflictError",
+    "GeneratedAssetValidationError",
+    "GeneratedCatalogGapError",
+    "GeneratedProposalEngine",
+    "GeneratedRouteDecision",
+    "GeneratedRouteStrategy",
+    "generated_command_payload_hash",
+]

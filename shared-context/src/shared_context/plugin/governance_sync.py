@@ -1,0 +1,647 @@
+from __future__ import annotations
+
+from typing import Any, Callable, Mapping, Protocol
+from urllib.error import HTTPError, URLError
+
+from ..contracts.governance import (
+    AuthenticatedPrincipal,
+    GovernedScopeDirectory,
+    USER_OWNER_SYNC_CONTRACT,
+)
+from ..contracts.models import Identity
+from ..contracts.models import LocalPolicies
+from ..contracts.utils import now_iso, stable_id
+from .artifact_registry import ArtifactHandle, LocalArtifactRegistry
+from .generated_assets import (
+    GeneratedChangeFeedGapError,
+    GeneratedChangeProposal,
+    GeneratedProposalOutbox,
+    GeneratedProposalReceipt,
+    proposal_wire_payload,
+)
+
+
+class GovernanceCentralPort(Protocol):
+    def governed_scope_catalog(self, request_payload: dict[str, Any]) -> dict[str, Any]: ...
+    def submit_generated_proposal(self, proposal: dict[str, Any]) -> dict[str, Any]: ...
+    def generated_proposal_status(
+        self, route_scope: str, proposal_id: str, proposal_payload_hash: str
+    ) -> dict[str, Any]: ...
+    def generated_changes(self, request_payload: dict[str, Any]) -> dict[str, Any]: ...
+    def generated_catalog(self, request_payload: dict[str, Any]) -> dict[str, Any]: ...
+    def submit_artifact_command(self, command: dict[str, Any]) -> dict[str, Any]: ...
+    def artifact_command_status(self, command_id: str) -> dict[str, Any]: ...
+    def artifact_command_receipt(self, command_id: str) -> dict[str, Any]: ...
+    def artifact_changes(self, request_payload: dict[str, Any]) -> dict[str, Any]: ...
+    def artifact_catalog(self, request_payload: dict[str, Any]) -> dict[str, Any]: ...
+    def pending_artifact_grant_directives(self) -> dict[str, Any]: ...
+    def acknowledge_artifact_grant_directive(
+        self, acknowledgement: Mapping[str, Any]
+    ) -> dict[str, Any]: ...
+
+
+class GovernanceSyncAuthorizationError(PermissionError):
+    pass
+
+
+class GovernanceSyncUnavailableError(ConnectionError):
+    pass
+
+
+class GeneratedReceiptProjector(Protocol):
+    """Route-owned projection invoked after the generic binding is durable."""
+
+    def __call__(
+        self,
+        principal: AuthenticatedPrincipal,
+        proposal: GeneratedChangeProposal,
+        receipt: GeneratedProposalReceipt,
+    ) -> Mapping[str, Any]: ...
+
+
+class ArtifactBindingReconciler(Protocol):
+    """Route-owned reconciliation after generic Artifact receipts are durable."""
+
+    def __call__(
+        self,
+        principal: AuthenticatedPrincipal,
+    ) -> Mapping[str, Any]: ...
+
+
+class GovernanceSyncService:
+    """Durable client sync for the single Generated and Artifact control planes."""
+
+    def __init__(
+        self,
+        *,
+        central: GovernanceCentralPort,
+        generated_outboxes: Mapping[str, GeneratedProposalOutbox],
+        artifact_registry: LocalArtifactRegistry,
+        scope_directory: GovernedScopeDirectory,
+        policy_provider: Callable[[], LocalPolicies],
+        generated_receipt_projectors: Mapping[
+            str, GeneratedReceiptProjector
+        ] | None = None,
+        artifact_binding_reconcilers: Mapping[
+            str, ArtifactBindingReconciler
+        ] | None = None,
+    ) -> None:
+        self.central = central
+        self.generated_outboxes = dict(generated_outboxes)
+        self.artifact_registry = artifact_registry
+        self.scope_directory = scope_directory
+        self.policy_provider = policy_provider
+        self.generated_receipt_projectors = dict(
+            generated_receipt_projectors or {}
+        )
+        self.artifact_binding_reconcilers = dict(
+            artifact_binding_reconcilers or {}
+        )
+        unknown_projectors = set(self.generated_receipt_projectors).difference(
+            self.generated_outboxes
+        )
+        if unknown_projectors:
+            raise ValueError(
+                "generated_receipt_projector_route_missing:"
+                + ",".join(sorted(unknown_projectors))
+            )
+        first = next(iter(self.generated_outboxes.values()), None)
+        if first is None:
+            raise ValueError("generated_outboxes_required")
+        self.store = first.store
+        self.root = first.paths.runtime / "governance-sync"
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def sync_once(self, identity: Identity) -> dict[str, Any]:
+        if not identity.user_id or not identity.local_device_id:
+            raise ValueError("sync_identity_required")
+        try:
+            principal = AuthenticatedPrincipal.from_identity(identity)
+            scopes = self.sync_scopes(identity)
+            generated = {
+                route_scope: self._sync_generated_route(
+                    route_scope,
+                    outbox,
+                    principal,
+                )
+                for route_scope, outbox in sorted(self.generated_outboxes.items())
+            }
+            artifact = self._sync_artifacts(principal)
+            result = {
+                "status": "ok",
+                "scopes": scopes,
+                "generated": generated,
+                "artifact": artifact,
+                "completed_at": now_iso(),
+            }
+        except Exception as exc:
+            classified = classify_sync_failure(exc)
+            result = {
+                "status": classified[0],
+                "reason": classified[1],
+                "completed_at": now_iso(),
+            }
+        self.store.write_json(self.root / "last-sync.json", result)
+        return result
+
+    def sync_scopes(self, identity: Identity) -> dict[str, Any]:
+        principal = AuthenticatedPrincipal.from_identity(identity)
+        cursor = 0
+        expected_revision: int | None = None
+        items: list[dict[str, Any]] = []
+        while True:
+            page = self.central.governed_scope_catalog(
+                {
+                    "cursor": cursor,
+                    "limit": 200,
+                    "expected_catalog_revision": expected_revision,
+                }
+            )
+            if not isinstance(page, dict) or not isinstance(page.get("items"), list):
+                raise GovernanceSyncUnavailableError("governed_scope_catalog_invalid")
+            revision = int(page.get("catalog_revision", -1))
+            if revision < 0:
+                raise GovernanceSyncUnavailableError("governed_scope_catalog_revision_missing")
+            if expected_revision is None:
+                expected_revision = revision
+            elif revision != expected_revision:
+                raise GovernanceSyncUnavailableError("governed_scope_catalog_changed")
+            items.extend(dict(item) for item in page["items"] if isinstance(item, dict))
+            next_cursor = page.get("next_cursor")
+            if next_cursor is None:
+                break
+            parsed_cursor = int(next_cursor)
+            if parsed_cursor <= cursor:
+                raise GovernanceSyncUnavailableError("governed_scope_catalog_cursor_invalid")
+            cursor = parsed_cursor
+        return self.scope_directory.replace_central_authorized_snapshot(
+            principal,
+            items,
+            source_catalog_revision=int(expected_revision or 0),
+        )
+
+    def _sync_generated_route(
+        self,
+        route_scope: str,
+        outbox: GeneratedProposalOutbox,
+        principal: AuthenticatedPrincipal,
+    ) -> dict[str, Any]:
+        submitted = 0
+        receipts = 0
+        for proposal in outbox.list_pending():
+            status = outbox.get_status(proposal.proposal_id)
+            if status is None or status.phase in {"queued", "retryable"}:
+                response = self.central.submit_generated_proposal(
+                    proposal_wire_payload(proposal)
+                )
+                if response.get("status") in {"proposal_submitted", "terminal"}:
+                    submitted += 1
+            remote = self.central.generated_proposal_status(
+                route_scope,
+                proposal.proposal_id,
+                proposal.proposal_payload_hash,
+            )
+            terminal = remote.get("terminal_receipt") if isinstance(remote, dict) else None
+            if isinstance(terminal, dict):
+                outbox.record_receipt(terminal)
+                receipts += 1
+            elif isinstance(remote, dict) and remote.get("phase") in {
+                "queued",
+                "leased",
+                "running",
+                "retryable",
+                "budget_deferred",
+                "submitted",
+            }:
+                local = outbox.get_status(proposal.proposal_id)
+                if local and local.phase not in {"leased", "running"}:
+                    outbox.set_phase(
+                        proposal.proposal_id,
+                        str(remote["phase"]),
+                        retry_after_epoch=int(remote.get("retry_after_epoch", 0) or 0),
+                        last_error=str(remote.get("last_error", "")),
+                    )
+
+        cursor_state = self.store.read_json(
+            outbox.sync_root / "change-feed.json",
+            {"cursor": 0},
+        )
+        cursor = int(cursor_state.get("cursor", 0) or 0)
+        change_request: dict[str, Any] = {
+            "route_scope": route_scope,
+            "cursor": cursor,
+            "limit": 500,
+        }
+        if route_scope == "user_distillation":
+            change_request["sync_contract"] = USER_OWNER_SYNC_CONTRACT
+        page = self.central.generated_changes(change_request)
+        reconciled = False
+        if page.get("gap") or page.get("requires_catalog_reconcile"):
+            self._reconcile_generated_catalog(route_scope, outbox)
+            reconciled = True
+        else:
+            try:
+                outbox.sync_changes(
+                    page.get("changes", []),
+                    scan_cursor=int(page.get("cursor", cursor) or cursor),
+                    high_watermark=int(page.get("high_watermark", cursor) or cursor),
+                )
+            except GeneratedChangeFeedGapError:
+                self._reconcile_generated_catalog(route_scope, outbox)
+                reconciled = True
+        projection_results: list[dict[str, Any]] = []
+        projector = self.generated_receipt_projectors.get(route_scope)
+        if projector is not None:
+            for proposal, receipt in outbox.list_receipts():
+                projection_results.append(
+                    dict(projector(principal, proposal, receipt))
+                )
+        return {
+            "submitted": submitted,
+            "receipts": receipts,
+            "catalog_reconciled": reconciled,
+            "receipt_projections": projection_results,
+        }
+
+    def _reconcile_generated_catalog(
+        self,
+        route_scope: str,
+        outbox: GeneratedProposalOutbox,
+    ) -> None:
+        cursor = 0
+        snapshot_id = ""
+        while True:
+            catalog_request: dict[str, Any] = {
+                "route_scope": route_scope,
+                "cursor": cursor,
+                "limit": 200,
+                "catalog_snapshot_id": snapshot_id,
+            }
+            if route_scope == "user_distillation":
+                catalog_request["sync_contract"] = USER_OWNER_SYNC_CONTRACT
+            page = self.central.generated_catalog(catalog_request)
+            snapshot_id = str(page["catalog_snapshot_id"])
+            next_cursor = page.get("next_cursor")
+            outbox.apply_catalog_page(
+                catalog_snapshot_id=snapshot_id,
+                page_cursor=cursor,
+                items=list(page.get("items", [])),
+                next_cursor=int(next_cursor) if next_cursor is not None else None,
+                reconciliation_high_watermark=int(
+                    page.get("reconciliation_high_watermark", 0) or 0
+                ),
+            )
+            if next_cursor is None:
+                return
+            cursor = int(next_cursor)
+
+    def _sync_artifacts(
+        self,
+        principal: AuthenticatedPrincipal,
+    ) -> dict[str, Any]:
+        submitted = 0
+        receipts = 0
+        for command in self.artifact_registry.list_commands(
+            statuses=["queued", "leased", "retryable", "review_required"]
+        ):
+            if command["status"] in {"queued", "retryable"}:
+                self.central.submit_artifact_command(command)
+                submitted += 1
+            receipt = self.central.artifact_command_receipt(str(command["command_id"]))
+            if receipt.get("status") != "not_found":
+                self.artifact_registry.apply_terminal_receipt(receipt)
+                receipts += 1
+                continue
+            remote = self.central.artifact_command_status(str(command["command_id"]))
+            phase = str(remote.get("status", ""))
+            if phase in {"queued", "leased", "retryable", "review_required"}:
+                self.artifact_registry.update_command_status(
+                    str(command["command_id"]),
+                    str(command["command_payload_hash"]),
+                    phase,
+                )
+
+        grant_directives = self._sync_artifact_grant_directives()
+
+        state = self.store.read_json(self.root / "artifact-feed.json", {"cursor": 0})
+        cursor = int(state.get("cursor", 0) or 0)
+        while True:
+            changes = self.central.artifact_changes({"cursor": cursor, "limit": 500})
+            for item in changes.get("items", []):
+                change_cursor = int(item.get("change_cursor", 0) or 0)
+                if change_cursor <= cursor:
+                    continue
+                self.store.write_json(
+                    self.root / "artifact-changes" / f"{change_cursor}.json",
+                    item,
+                )
+            next_cursor = int(changes.get("next_cursor", cursor) or cursor)
+            if next_cursor < cursor:
+                self._reconcile_artifact_catalog()
+                return {
+                    "submitted": submitted,
+                    "receipts": receipts,
+                    "grant_directives": grant_directives,
+                    "catalog_reconciled": True,
+                    "binding_reconciliations": (
+                        self._reconcile_artifact_bindings(principal)
+                    ),
+                }
+            cursor = next_cursor
+            self.store.write_json(
+                self.root / "artifact-feed.json",
+                {"cursor": cursor, "updated_at": now_iso()},
+            )
+            if not changes.get("has_more"):
+                break
+        return {
+            "submitted": submitted,
+            "receipts": receipts,
+            "grant_directives": grant_directives,
+            "catalog_reconciled": False,
+            "binding_reconciliations": (
+                self._reconcile_artifact_bindings(principal)
+            ),
+        }
+
+    def _reconcile_artifact_bindings(
+        self,
+        principal: AuthenticatedPrincipal,
+    ) -> dict[str, Any]:
+        return {
+            route_scope: dict(reconciler(principal))
+            for route_scope, reconciler in sorted(
+                self.artifact_binding_reconcilers.items()
+            )
+        }
+
+    def _sync_artifact_grant_directives(self) -> dict[str, Any]:
+        response = self.central.pending_artifact_grant_directives()
+        if not isinstance(response, dict) or not isinstance(
+            response.get("items"), list
+        ):
+            raise GovernanceSyncUnavailableError(
+                "artifact_grant_directives_invalid"
+            )
+        policies = self.policy_provider()
+        results: list[dict[str, Any]] = []
+        for raw in response["items"]:
+            if not isinstance(raw, Mapping):
+                results.append(
+                    {
+                        "status": "retryable",
+                        "reason": "artifact_grant_directive_object_required",
+                    }
+                )
+                continue
+            directive = dict(raw)
+            grant_id = str(directive.get("grant_id", ""))
+            grant_revision = int(directive.get("grant_revision", 0) or 0)
+            canonical_resource_id = str(
+                directive.get("canonical_resource_id", "")
+            )
+            canonical_view_id = str(directive.get("canonical_view_id", ""))
+            canonical_view_revision = int(
+                directive.get("canonical_view_revision", 0) or 0
+            )
+            artifact_view_id = str(directive.get("artifact_view_id", ""))
+            artifact_view_revision = int(
+                directive.get("expected_artifact_view_revision", 0) or 0
+            )
+            route_scope = str(directive.get("route_scope", ""))
+            governed_scope_ref = str(
+                directive.get("governed_scope_ref", "")
+            )
+            source_binding_id = str(
+                directive.get("source_binding_id", "")
+            )
+            action = str(directive.get("action", ""))
+            try:
+                if action == "install":
+                    record = self.artifact_registry.get_record(
+                        str(directive.get("local_artifact_id", ""))
+                    )
+                    if record is None:
+                        raise KeyError("artifact_grant_local_record_missing")
+                    if (
+                        int(record.get("record_revision", 0) or 0)
+                        != int(
+                            directive.get(
+                                "expected_local_record_revision", 0
+                            )
+                            or 0
+                        )
+                        or str(
+                            dict(record.get("source_version", {})).get(
+                                "full_content_digest", ""
+                            )
+                        )
+                        != str(
+                            directive.get("expected_full_content_digest", "")
+                        )
+                    ):
+                        raise ValueError("artifact_grant_local_version_stale")
+                    local_binding_id = str(
+                        directive.get("local_binding_id", "")
+                    )
+                    binding = next(
+                        (
+                            item
+                            for item in record.get("bindings", [])
+                            if item.get("binding_id") == local_binding_id
+                            and item.get("binding_status") == "active"
+                        ),
+                        None,
+                    )
+                    if binding is None:
+                        raise ValueError("artifact_grant_local_binding_stale")
+                    self.artifact_registry.install_scope_read_grant(
+                        ArtifactHandle(
+                            str(record["local_artifact_id"]),
+                            int(record["record_revision"]),
+                            local_binding_id,
+                            str(
+                                record["source_version"][
+                                    "full_content_digest"
+                                ]
+                            ),
+                        ),
+                        grant_id=grant_id,
+                        grant_revision=grant_revision,
+                        canonical_resource_id=canonical_resource_id,
+                        canonical_view_id=canonical_view_id,
+                        canonical_view_revision=canonical_view_revision,
+                        artifact_view_id=artifact_view_id,
+                        artifact_view_revision=artifact_view_revision,
+                        route_scope=route_scope,
+                        governed_scope_ref=governed_scope_ref,
+                        source_binding_id=source_binding_id,
+                        source_binding_revision=int(
+                            directive.get(
+                                "expected_source_binding_revision", 0
+                            )
+                            or 0
+                        ),
+                        scope_ref=str(directive.get("scope_ref", "")),
+                        acl_version=int(
+                            directive.get("acl_version", 0) or 0
+                        ),
+                        scope_lifecycle_epoch=int(
+                            directive.get("scope_lifecycle_epoch", 0) or 0
+                        ),
+                        operations=[
+                            str(item)
+                            for item in directive.get("operations", [])
+                        ],
+                        directive_digest=str(
+                            directive.get("directive_digest", "")
+                        ),
+                        command_id=stable_id(
+                            "artifact-grant-directive",
+                            f"{grant_id}:{grant_revision}:{source_binding_id}",
+                        ),
+                        command_payload_hash=str(
+                            directive.get("directive_digest", "")
+                        ),
+                        workspace_index_enabled=policies.workspace_index_enabled,
+                        artifact_index_enabled=policies.artifact_index_enabled,
+                        owner_read_through_enabled=policies.owner_read_through_enabled,
+                    )
+                    local_effect = self.artifact_registry.activate_scope_read_grant(
+                        grant_id=grant_id,
+                        grant_revision=grant_revision,
+                        canonical_resource_id=canonical_resource_id,
+                        canonical_view_id=canonical_view_id,
+                        canonical_view_revision=canonical_view_revision,
+                        artifact_view_id=artifact_view_id,
+                        artifact_view_revision=artifact_view_revision,
+                        route_scope=route_scope,
+                        governed_scope_ref=governed_scope_ref,
+                        directive_digest=str(
+                            directive.get("directive_digest", "")
+                        ),
+                    )
+                    effect = "installed"
+                elif action == "withdraw":
+                    local_effect = (
+                        self.artifact_registry.withdraw_scope_read_grant(
+                            grant_id=grant_id,
+                            grant_revision=grant_revision,
+                            canonical_resource_id=canonical_resource_id,
+                            canonical_view_id=canonical_view_id,
+                            canonical_view_revision=canonical_view_revision,
+                            artifact_view_id=artifact_view_id,
+                            artifact_view_revision=artifact_view_revision,
+                            route_scope=route_scope,
+                            governed_scope_ref=governed_scope_ref,
+                            directive_digest=str(
+                                directive.get("directive_digest", "")
+                            ),
+                        )
+                    )
+                    effect = "withdrawn"
+                else:
+                    raise ValueError("artifact_grant_directive_action_invalid")
+                acknowledgement = {
+                    "grant_id": grant_id,
+                    "grant_revision": grant_revision,
+                    "canonical_resource_id": canonical_resource_id,
+                    "canonical_view_id": canonical_view_id,
+                    "canonical_view_revision": canonical_view_revision,
+                    "artifact_view_id": artifact_view_id,
+                    "artifact_view_revision": artifact_view_revision,
+                    "route_scope": route_scope,
+                    "governed_scope_ref": governed_scope_ref,
+                    "source_binding_id": source_binding_id,
+                    "directive_digest": str(
+                        directive.get("directive_digest", "")
+                    ),
+                    "effect": effect,
+                    "local_effect": local_effect,
+                }
+                self.central.acknowledge_artifact_grant_directive(
+                    acknowledgement
+                )
+                results.append(
+                    {
+                        "grant_id": grant_id,
+                        "grant_revision": grant_revision,
+                        "source_binding_id": source_binding_id,
+                        "status": effect,
+                        "local_state": str(
+                            local_effect.get("installation_state", "")
+                        ),
+                    }
+                )
+            except Exception as exc:
+                results.append(
+                    {
+                        "grant_id": grant_id,
+                        "grant_revision": grant_revision,
+                        "source_binding_id": source_binding_id,
+                        "status": "retryable",
+                        "reason": f"{type(exc).__name__}:{exc}",
+                    }
+                )
+        return {
+            "pending_count": len(response["items"]),
+            "processed_count": sum(
+                1 for item in results if item.get("status") != "retryable"
+            ),
+            "items": results,
+        }
+
+    def _reconcile_artifact_catalog(self) -> None:
+        cursor = ""
+        high: int | None = None
+        snapshot_id = ""
+        visible_ids: set[str] = set()
+        while True:
+            page = self.central.artifact_catalog(
+                {
+                    "cursor": cursor,
+                    "limit": 200,
+                    "reconciliation_high_watermark": high,
+                    "catalog_snapshot_id": snapshot_id,
+                }
+            )
+            if high is None:
+                high = int(page.get("reconciliation_high_watermark", 0) or 0)
+                snapshot_id = str(page.get("catalog_snapshot_id", ""))
+            for item in page.get("items", []):
+                canonical_id = str(item.get("canonical_resource_id", ""))
+                if canonical_id:
+                    visible_ids.add(canonical_id)
+                    self.store.write_json(
+                        self.root / "artifact-catalog" / f"{canonical_id}.json",
+                        item,
+                    )
+            if not page.get("has_more"):
+                break
+            cursor = str(page.get("next_cursor", ""))
+        self.store.write_json(
+            self.root / "artifact-catalog.json",
+            {
+                "canonical_resource_ids": sorted(visible_ids),
+                "reconciliation_high_watermark": int(high or 0),
+                "updated_at": now_iso(),
+            },
+        )
+        self.store.write_json(
+            self.root / "artifact-feed.json",
+            {"cursor": int(high or 0), "updated_at": now_iso()},
+        )
+
+
+def classify_sync_failure(exc: Exception) -> tuple[str, str]:
+    if isinstance(exc, GovernanceSyncAuthorizationError):
+        return "authorization_failed", str(exc)
+    if isinstance(exc, (PermissionError,)):
+        return "authorization_failed", f"{type(exc).__name__}:{exc}"
+    if isinstance(exc, HTTPError):
+        if int(exc.code) in {401, 403}:
+            return "authorization_failed", f"HTTPError:{exc.code}"
+        return "central_error", f"HTTPError:{exc.code}"
+    if isinstance(exc, (GovernanceSyncUnavailableError, URLError, TimeoutError, ConnectionError)):
+        return "central_unavailable", f"{type(exc).__name__}:{exc}"
+    return "sync_failed", f"{type(exc).__name__}:{exc}"
