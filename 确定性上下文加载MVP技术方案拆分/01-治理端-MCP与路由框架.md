@@ -20,12 +20,12 @@
 | `run_context_trigger_tool` | 运行显式刷新或服务恢复补偿；观察型事件走通用事件入口 | 否 |
 | `recommend_context_resources_tool` | 通用 Context Resource 与 Design Generated 的使用端搜索入口；根据自然语言任务调用中央服 `/resources/search` 推荐候选，并合并当前工作区本机候选；不召回 User Knowledge Card | 否 |
 | `list_context_resources_tool` | 搜索式浏览入口；复用中央搜索和本地候选合并，不拉全量可见 manifest | 否 |
-| `search_user_handbook_tool` | User Knowledge Card 唯一发现入口；当前 owner 合并本机 v2 与中央 v5 Handbook，其他 owner 只返回中央授权卡片；任一来源异常显式返回 partial | 否 |
+| `search_user_handbook_tool` | User Knowledge Card 唯一发现入口；当前 owner 合并本机 v3 与中央 v7 Handbook，其他 owner 只返回中央授权卡片；任一来源异常显式返回 partial | 否 |
 | `read_user_handbook_card_tool` | 原样消费搜索返回的 `user_handbook_read_selector.v1`；分别读取 exact local 或 central revision/hash | 是 |
 | `resolve_user_handbook_step_components_tool` | 原样消费 Handbook selector，只解析选中 Playbook 的一个步骤；组件正文继续独立鉴权 | 按组件授权返回 |
 | `inspect_context_resource_tool` | 查看单个资源详情、适用场景和限制；中央候选必须原样回传搜索结果的 `exact_selector` | 否 |
 | `check_context_access_tool` | 检查资源是否可读；中央候选缺 selector 或 selector stale 时 fail-closed | 否 |
-| `read_context_resource_tool` | 按 `resource_id + exact_selector` 渐进读取 summary / search / line_range / full_text；当前工作区本机文件返回本地工具指引，同事资源不暴露远端路径 | 按资源位置返回 |
+| `read_context_resource_tool` | 按 `resource_id + exact_selector` 渐进读取 summary / search / line_range / full_text；同一 endpoint 的当前或其它已登记工作区文件返回原生文件工具指引和经授权本地路径，只有其它电脑的资源走 owner-side read-through 且不暴露远端 locator | 按资源位置返回 |
 | `get_context_pack_tool` | 打包远端 / 授权摘要资源；每个中央 resource id 必须有 matching `exact_selectors[]`，当前工作区本机文件只返回 `local_file_references` | 按资源位置返回 |
 | `request_context_access_tool` | 对不可读资源发起授权请求 | 否 |
 | `submit_context_resource_tool` | 提交或发布资源 manifest；中央服先走发布快路径，是否进入项目 / 用户 / 能力视图由 Central Steward 维护队列治理 | 否 |

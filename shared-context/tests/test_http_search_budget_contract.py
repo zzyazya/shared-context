@@ -211,7 +211,7 @@ def test_http_search_reports_per_source_statistics_without_fake_totals(
             "candidate_scan_budget": 240,
             "candidate_scanned": 11,
             "truncated": False,
-            "index_kind": "central_search.v6",
+            "index_kind": "central_search.v8",
             "catalog_version": "generic-catalog",
             "permission_version": "generic-permission",
         }
@@ -232,7 +232,7 @@ def test_http_search_reports_per_source_statistics_without_fake_totals(
             "candidate_scanned": 19,
             "candidate_total_hint": 23,
             "truncated": False,
-            "index_kind": "generated_route_search.v6",
+            "index_kind": "generated_route_search.v8",
             "catalog_version": "generated-catalog",
             "permission_version": "generated-permission",
         }
@@ -293,7 +293,7 @@ def test_http_search_reports_per_source_statistics_without_fake_totals(
                         "candidate_scan_budget": 240,
                     "candidate_scanned": 11,
                     "truncated": truncated_source == "generic",
-                    "index_kind": "central_search.v6",
+                    "index_kind": "central_search.v8",
                 },
                     "artifact": {
                         "status": "ok",
@@ -311,7 +311,7 @@ def test_http_search_reports_per_source_statistics_without_fake_totals(
                     "candidate_scan_budget": 256,
                     "candidate_scanned": 19,
                     "truncated": truncated_source == "generated",
-                        "index_kind": "generated_route_search.v6",
+                        "index_kind": "generated_route_search.v8",
                     "candidate_total_hint": 23,
                 },
             }
@@ -381,7 +381,7 @@ def test_http_search_reports_per_source_statistics_without_fake_totals(
             "candidate_scan_budget": 256,
             "candidate_scanned": 0,
             "truncated": False,
-            "index_kind": "generated_route_search.v6",
+            "index_kind": "generated_route_search.v8",
             "candidate_total_hint": 0,
         }
 
@@ -394,7 +394,7 @@ def test_http_search_reports_per_source_statistics_without_fake_totals(
                 "retryable": False,
                 "catalog_version": "generic-meta",
                 "permission_version": "generic-permission",
-                "schema_version": "central_search.v6",
+                "schema_version": "central_search.v8",
             },
         )
 
@@ -415,7 +415,7 @@ def test_http_search_reports_per_source_statistics_without_fake_totals(
                 "retryable": False,
                 "catalog_version": "generated-meta",
                 "permission_version": "generated-permission",
-                "index_kind": "generated_route_search.v6",
+                "index_kind": "generated_route_search.v8",
             },
         )
         meta = post_json(
@@ -438,7 +438,7 @@ def test_http_search_reports_per_source_statistics_without_fake_totals(
             "retryable": True,
             "catalog_version": "",
             "permission_version": "",
-            "index_kind": "sqlite_token_postings",
+            "index_kind": "sqlite_sparse_token_postings.v1",
         }
     finally:
         server.shutdown()

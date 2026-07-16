@@ -441,7 +441,7 @@ def test_local_handbook_v1_state_fails_closed_then_maintenance_rebuilds_v2(
     assert unavailable["status"] == "unknown"
     assert unavailable["reason"] == "local_handbook_search_index_unavailable"
     assert maintained["status"] == "rebuilt"
-    assert maintained["schema_version"] == "local_user_handbook_index.v2"
+    assert maintained["schema_version"] == "local_user_handbook_index.v3"
     assert available["status"] == "ok"
 
 

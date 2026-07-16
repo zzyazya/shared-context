@@ -13,7 +13,12 @@ from ..contracts.handbook import (
     validate_user_handbook_read_selector,
 )
 from ..contracts.paths import ContextPaths
-from ..contracts.query import SEARCH_QUERY_MAX_TERMS, validate_search_query
+from ..contracts.query import (
+    SEARCH_DOCUMENT_MAX_TERMS,
+    SEARCH_QUERY_MAX_TERMS,
+    sparse_search_document_terms,
+    validate_search_query,
+)
 from ..contracts.storage import JsonStore, atomic_replace
 from ..contracts.utils import now_iso, sha256_text
 from ..contracts.user_knowledge import USER_SCOPE_APPLICATION_LIMIT
@@ -635,40 +640,44 @@ def _index_bytes(owner_user_id: str, documents: list[dict[str, Any]]) -> bytes:
         connection.close()
 
 
-def _tokens(value: Any) -> set[str]:
-    text = str(value or "").casefold()
-    result = {match.group(0) for match in _TOKEN.finditer(text)}
-    for phrase in re.findall(r"[\u4e00-\u9fff]{2,}", text):
-        result.add(phrase)
-        for size in (2, 3, 4):
-            result.update(
-                phrase[index : index + size]
-                for index in range(max(0, len(phrase) - size + 1))
-            )
-    return {item for item in result if 1 < len(item) <= 80}
-
-
 def _document_terms(document: Mapping[str, Any]) -> set[str]:
     components = [
         item
         for item in document.get("method_components", [])
         if isinstance(item, Mapping)
     ]
-    values = [
-        document.get("title", ""),
-        document.get("summary", ""),
-        document.get("work_domain", ""),
-        document.get("candidate_anchor", ""),
-        *document.get("domain_tags", []),
-        *document.get("problem_types", []),
-        *document.get("question_types", []),
-        *document.get("future_use_questions", []),
-        *(item.get("component_role", "") for item in components),
-        *(item.get("component_kind", "") for item in components),
-        *(item.get("step_key", "") for item in components),
-        document.get("resource_type", ""),
-    ]
-    return _tokens(" ".join(str(item) for item in values))
+    return set(
+        sparse_search_document_terms(
+            [
+                [
+                    document.get("title", ""),
+                    document.get("candidate_anchor", ""),
+                ],
+                [
+                    document.get("resource_type", ""),
+                    document.get("work_domain", ""),
+                ],
+                document.get("domain_tags", []),
+                document.get("problem_types", []),
+                document.get("question_types", []),
+                document.get("future_use_questions", []),
+                [
+                    item.get("component_role", "")
+                    for item in components
+                ],
+                [
+                    value
+                    for item in components
+                    for value in (
+                        item.get("component_kind", ""),
+                        item.get("step_key", ""),
+                    )
+                ],
+                document.get("summary", ""),
+            ],
+            max_terms=SEARCH_DOCUMENT_MAX_TERMS,
+        )
+    )
 
 
 def _validate_local_handbook_query(query: Mapping[str, Any]) -> None:

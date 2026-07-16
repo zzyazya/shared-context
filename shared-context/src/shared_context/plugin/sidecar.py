@@ -158,6 +158,7 @@ class LocalSidecar:
                 identity.user_id,
                 identity.team_id,
             )
+        self._fast_sync_registered = False
         self.recommender = RecommendationEngine()
         self.conversation_inbox = ConversationInbox(self.state)
         self.artifact_inbox = ArtifactInbox(self.state)
@@ -2165,6 +2166,60 @@ class LocalSidecar:
                 ),
             },
             "completed_at": now_iso(),
+        }
+
+    def run_fast_artifact_sync_once(self) -> dict[str, Any]:
+        """Converge Artifact receipts without running any Route or LLM work."""
+
+        identity = self.state.get_identity()
+        if identity is None:
+            return {
+                "status": "skipped",
+                "reason": "identity_required",
+                "contains_route_work": False,
+                "contains_llm_work": False,
+            }
+        if isinstance(self.team, DisabledTeamClient):
+            return {
+                "status": "central_not_configured",
+                "contains_route_work": False,
+                "contains_llm_work": False,
+            }
+        registration: dict[str, Any] = {
+            "status": "already_registered"
+        }
+        if not self._fast_sync_registered:
+            registration = self._register_owner_endpoint(identity)
+            if registration.get("status") != "ok":
+                return {
+                    "status": "central_unavailable",
+                    "reason": str(
+                        registration.get(
+                            "reason",
+                            "endpoint_registration_failed",
+                        )
+                    ),
+                    "registration": registration,
+                    "contains_route_work": False,
+                    "contains_llm_work": False,
+                }
+            self._fast_sync_registered = True
+        result = self.governance_sync.sync_artifacts_once(identity)
+        if result.get("status") != "ok" and any(
+            marker in str(result.get("reason", "")).casefold()
+            for marker in (
+                "authenticated_endpoint",
+                "endpoint_credential",
+                "unauthorized",
+                "forbidden",
+            )
+        ):
+            self._fast_sync_registered = False
+        return {
+            **result,
+            "registration": registration,
+            "contains_route_work": False,
+            "contains_llm_work": False,
         }
 
     def _drain_due_route_work(
@@ -4878,8 +4933,12 @@ class LocalSidecar:
             "usage_guidance": resource_usage_guidance(
                 resource,
                 identity,
-                policy_workspace,
-                self._local_file_reference_for(resource, identity, policy_workspace),
+                current_workspace,
+                self._local_file_reference_for(
+                    resource,
+                    identity,
+                    current_workspace,
+                ),
             ),
             "next_actions": ["check_context_access", "read_context_resource", "get_context_pack", "request_context_access"],
         }
@@ -6221,6 +6280,45 @@ class LocalSidecar:
     def _local_file_reference_for(self, resource: ResourceManifest, identity: Identity, workspace) -> dict[str, Any] | None:
         if not is_artifact_registry_projection(resource):
             return None
+        same_device = bool(
+            resource.owner_user_id == identity.user_id
+            and resource.source.owner_endpoint_id
+            and resource.source.owner_endpoint_id
+            == identity.local_device_id
+        )
+        source_workspace = (
+            self.state.find_workspace(workspace_id=resource.workspace_id)
+            if resource.workspace_id
+            else None
+        )
+        if same_device:
+            local_path = authorized_same_device_artifact_path(
+                resource,
+                source_workspace,
+                self.state.get_policies(),
+            )
+            if local_path is not None:
+                same_workspace = bool(
+                    workspace is not None
+                    and source_workspace is not None
+                    and workspace.workspace_id
+                    == source_workspace.workspace_id
+                )
+                return local_file_reference(
+                    resource,
+                    local_path,
+                    workspace,
+                    (
+                        "same_device_current_workspace"
+                        if same_workspace
+                        else "same_device_registered_workspace"
+                    ),
+                    source_workspace_id=(
+                        source_workspace.workspace_id
+                        if source_workspace is not None
+                        else ""
+                    ),
+                )
         if workspace is None:
             return None
         same_workspace = (
@@ -6229,12 +6327,19 @@ class LocalSidecar:
             and resource.workspace_id == workspace.workspace_id
             and resource.content_strategy.mode == "source_read"
         )
-        same_device = bool(resource.source.owner_endpoint_id and resource.source.owner_endpoint_id == identity.local_device_id)
-        local_path = local_candidate_path(resource, workspace, allow_locator=same_device or same_workspace)
-        if local_path and same_device:
-            return local_file_reference(resource, local_path, workspace, "same_device")
+        local_path = local_candidate_path(
+            resource,
+            workspace,
+            allow_locator=same_workspace,
+        )
         if local_path and same_workspace:
-            return local_file_reference(resource, local_path, workspace, "current_workspace")
+            return local_file_reference(
+                resource,
+                local_path,
+                workspace,
+                "current_workspace",
+                source_workspace_id=workspace.workspace_id,
+            )
         public_match = self._public_project_local_reference(resource, workspace)
         if public_match is not None:
             return public_match
@@ -7412,9 +7517,19 @@ def resource_usage_guidance(
     if blocks_full_read_for_risks(risks):
         operations = ["summary"]
     if local_reference:
+        requires_workspace_access = bool(
+            local_reference.get("requires_agent_workspace_access", False)
+        )
         return {
             "read_path": "local_agent_file_tools_preferred",
-            "reason": "该资源已映射到本机文件；shared-context 只负责发现和指路，Agent 应使用普通本地文件工具读取、搜索和编辑。",
+            "reason": (
+                "该资源位于同一电脑的另一个已授权工作区；"
+                "shared-context 返回经本地授权验证的绝对路径，Agent 仍应使用"
+                "原生文件工具读取、搜索和编辑。如 Agent 沙箱拒绝该路径，"
+                "应请求加入工作区或目录权限，不得默认改走 owner-side read-through。"
+                if requires_workspace_access
+                else "该资源已映射到本机文件；shared-context 只负责发现和指路，Agent 应使用普通本地文件工具读取、搜索和编辑。"
+            ),
             "local_relative_path": local_reference.get("local_relative_path", ""),
             "local_absolute_path": local_reference.get("local_absolute_path", ""),
             "local_resolution_reason": local_reference.get("reason", ""),
@@ -7423,7 +7538,12 @@ def resource_usage_guidance(
             "must_not_use_path_for_remote": False,
             "must_not_modify_remote": True,
             "supports_progressive_disclosure": True,
-            "recommended_flow": ["use_normal_agent_file_search_or_read_for_local_workspace", "use_shared_context_only_for_discovery_and_remote_resources", "get_context_pack_when_teammate_or_snapshot_resources_are_needed"],
+            "requires_agent_workspace_access": requires_workspace_access,
+            "recommended_flow": [
+                "use_normal_agent_file_search_or_read_for_same_device_file",
+                "request_agent_workspace_access_if_native_tools_reject_absolute_path",
+                "use_shared_context_read_through_only_for_other_devices",
+            ],
         }
     if generated_identity_kind == "local_generated_asset":
         return {
@@ -8109,16 +8229,21 @@ def local_candidate_path(resource: ResourceManifest, workspace: Any, allow_locat
 def local_file_reference(
     resource: ResourceManifest,
     local_path: Path,
-    workspace: Any,
+    workspace: Any | None,
     reason: str,
     project_id: str = "",
+    source_workspace_id: str = "",
 ) -> dict[str, Any]:
     local_path = local_path.resolve()
-    workspace_root = Path(workspace.root_path).resolve()
-    try:
-        local_relative_path = local_path.relative_to(workspace_root).as_posix()
-    except ValueError:
-        local_relative_path = ""
+    local_relative_path = ""
+    if workspace is not None:
+        workspace_root = Path(workspace.root_path).resolve()
+        try:
+            local_relative_path = local_path.relative_to(
+                workspace_root
+            ).as_posix()
+        except ValueError:
+            local_relative_path = ""
     hash_status, local_hash = local_hash_status(local_path, resource.source.last_known_hash)
     payload = {
         "resource_id": resource.resource_id,
@@ -8131,7 +8256,13 @@ def local_file_reference(
         "hash_status": hash_status,
         "reason": reason,
         "matched_project_id": project_id,
-        "recommended_flow": ["rg_or_agent_file_search", "read_local_file_lines", "edit_with_agent_file_tools_if_needed"],
+        "source_workspace_id": source_workspace_id,
+        "requires_agent_workspace_access": not bool(local_relative_path),
+        "recommended_flow": [
+            "rg_or_agent_file_search",
+            "read_local_file_lines",
+            "edit_with_agent_file_tools_if_needed",
+        ],
         "shared_context_did_not_read_raw_text": True,
     }
     if not local_relative_path:
@@ -8141,7 +8272,62 @@ def local_file_reference(
     return payload
 
 
+def authorized_same_device_artifact_path(
+    resource: ResourceManifest,
+    source_workspace: Any | None,
+    policies: LocalPolicies,
+) -> Path | None:
+    """Resolve an owner-local Artifact only inside an authorized local root.
+
+    The current Agent workspace is deliberately not the authority here.  A
+    same-endpoint owner may have several enabled workspaces, and the purpose
+    of the local locator vault is to return the exact native path without
+    routing a local file through the Central Broker.  Policy validation still
+    confines the locator to its registered source workspace or an explicitly
+    authorized personal root.
+    """
+
+    if source_workspace is not None and not bool(source_workspace.enabled):
+        source_workspace = None
+    candidates: list[Path] = []
+    if source_workspace is not None and resource.source.relative_path:
+        candidates.append(
+            Path(source_workspace.root_path)
+            / resource.source.relative_path
+        )
+    if resource.source.locator:
+        candidates.append(Path(resource.source.locator).expanduser())
+    allowed_roots = [
+        Path(item).expanduser()
+        for item in policies.allowed_personal_asset_roots
+    ]
+    gate = PolicyGate(policies)
+    seen: set[str] = set()
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        key = str(resolved).casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            gate.validate_local_path(
+                resolved,
+                allowed_roots,
+                source_workspace,
+            )
+        except (OSError, PolicyError):
+            continue
+        return resolved
+    return None
+
+
 def local_file_tools_result(resource: ResourceManifest, operation: str, reference: dict[str, Any]) -> dict[str, Any]:
+    cross_workspace = bool(
+        reference.get("requires_agent_workspace_access", False)
+    )
     return {
         "status": "use_local_file_tools",
         "resource_id": resource.resource_id,
@@ -8150,8 +8336,12 @@ def local_file_tools_result(resource: ResourceManifest, operation: str, referenc
         "content_hash": reference.get("content_hash") or resource.source.last_known_hash,
         "local_content_hash": reference.get("local_content_hash", ""),
         "hash_status": reference.get("hash_status", ""),
-        "source_boundary": "current_workspace_local_file_reference",
-        "reason": "current_workspace_file_should_be_read_with_agent_native_file_tools",
+        "source_boundary": "same_endpoint_authorized_file_reference",
+        "reason": (
+            "same_device_registered_workspace_file_should_be_read_with_agent_native_file_tools"
+            if cross_workspace
+            else "current_workspace_file_should_be_read_with_agent_native_file_tools"
+        ),
         "local_relative_path": reference.get("local_relative_path", ""),
         "local_absolute_path": reference.get("local_absolute_path", ""),
         "path_display": reference.get("path_display") or resource.source.path_display or resource.source.relative_path,
@@ -8159,7 +8349,13 @@ def local_file_tools_result(resource: ResourceManifest, operation: str, referenc
         "matches": [],
         "lines": [],
         "shared_context_did_not_read_raw_text": True,
-        "recommended_flow": ["rg_or_agent_file_search", "read_local_file_lines", "edit_with_agent_file_tools_if_needed"],
+        "requires_agent_workspace_access": cross_workspace,
+        "recommended_flow": [
+            "rg_or_agent_file_search",
+            "read_local_file_lines",
+            "edit_with_agent_file_tools_if_needed",
+            "request_agent_workspace_access_if_native_tools_reject_absolute_path",
+        ],
     }
 
 

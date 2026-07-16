@@ -690,6 +690,147 @@ class CentralCommitCoordinator:
     ) -> bytes:
         return self.resolve_committed_target(target_path, commit_id=commit_id).read_bytes()
 
+    def prune_derived_immutable_targets(
+        self,
+        *,
+        target_prefix: str,
+        retained_prefixes: Sequence[str],
+        role: str,
+        guard_target_path: str = "",
+        expected_guard_content_hash: str = "",
+    ) -> dict[str, Any]:
+        """Remove unreachable immutable derived targets under one namespace.
+
+        Canonical revision bodies and control objects are intentionally outside
+        this API.  Callers must provide the exact derived-object role and the
+        retained generation prefixes.  A Windows file still held by a reader
+        is left registered and retried by a later prune pass.
+        """
+
+        normalized_prefix = _normalize_target_prefix(target_prefix)
+        normalized_retained = tuple(
+            sorted(
+                {
+                    _normalize_target_prefix(value)
+                    for value in retained_prefixes
+                }
+            )
+        )
+        if not role or any(
+            not value.startswith(normalized_prefix)
+            for value in normalized_retained
+        ):
+            raise CommitValidationError(
+                "derived target retention prefix is outside its namespace"
+            )
+        normalized_guard = (
+            normalize_target_path(guard_target_path)
+            if guard_target_path
+            else ""
+        )
+        if bool(normalized_guard) != bool(expected_guard_content_hash):
+            raise CommitValidationError(
+                "derived target pruning guard is incomplete"
+            )
+        if expected_guard_content_hash:
+            _validate_digest(
+                expected_guard_content_hash,
+                field_name="expected_guard_content_hash",
+            )
+
+        removed: list[str] = []
+        deferred: list[str] = []
+        with self._coordinator_lock():
+            with self._connect() as connection:
+                if normalized_guard:
+                    guard = connection.execute(
+                        "SELECT content_hash FROM active_targets "
+                        "WHERE target_path=?",
+                        (normalized_guard,),
+                    ).fetchone()
+                    actual_guard_hash = (
+                        str(guard["content_hash"])
+                        if guard is not None
+                        else MISSING_CONTENT_HASH
+                    )
+                    if actual_guard_hash != expected_guard_content_hash:
+                        return {
+                            "removed_target_count": 0,
+                            "deferred_target_count": 0,
+                            "removed_targets": [],
+                            "deferred_targets": [],
+                            "skipped": True,
+                            "reason": "derived_retention_guard_changed",
+                        }
+                rows = connection.execute(
+                    "SELECT active.target_path, active.commit_id, "
+                    "objects.immutable, objects.role "
+                    "FROM active_targets active "
+                    "JOIN committed_objects objects "
+                    "ON objects.commit_id=active.commit_id "
+                    "AND objects.target_path=active.target_path "
+                    "WHERE active.target_path LIKE ? AND objects.role=? "
+                    "ORDER BY active.target_path",
+                    (normalized_prefix + "%", role),
+                ).fetchall()
+                for row in rows:
+                    target_path = str(row["target_path"])
+                    if any(
+                        target_path.startswith(prefix)
+                        for prefix in normalized_retained
+                    ):
+                        continue
+                    if not bool(row["immutable"]):
+                        raise CommitValidationError(
+                            "derived target pruning encountered a mutable object"
+                        )
+                    target = self._target_path(target_path)
+                    try:
+                        target.unlink(missing_ok=True)
+                    except OSError:
+                        deferred.append(target_path)
+                        continue
+                    connection.execute("BEGIN IMMEDIATE")
+                    try:
+                        connection.execute(
+                            "DELETE FROM active_targets "
+                            "WHERE target_path=? AND commit_id=?",
+                            (target_path, str(row["commit_id"])),
+                        )
+                        connection.execute(
+                            "DELETE FROM committed_objects "
+                            "WHERE target_path=? AND commit_id=?",
+                            (target_path, str(row["commit_id"])),
+                        )
+                        connection.commit()
+                    except BaseException:
+                        if connection.in_transaction:
+                            connection.rollback()
+                        raise
+                    removed.append(target_path)
+
+        root = self._target_path(normalized_prefix + ".retention-root")
+        root = root.parent
+        if root.is_dir():
+            directories = sorted(
+                (path for path in root.rglob("*") if path.is_dir()),
+                key=lambda path: len(path.parts),
+                reverse=True,
+            )
+            for directory in directories:
+                try:
+                    directory.rmdir()
+                except OSError:
+                    continue
+        return {
+            "removed_target_count": len(removed),
+            "deferred_target_count": len(deferred),
+            "removed_targets": removed,
+            "deferred_targets": deferred,
+            "skipped": False,
+            "reason": "",
+        }
+
     def _prepare_locked(self, plan: CommitPlan) -> dict[str, Any]:
         control_record = self._read_commit_record(plan.commit_id)
         if control_record is not None:
@@ -1879,6 +2020,12 @@ def normalize_target_path(value: str) -> str:
     if normalized in {"", "."}:
         raise CommitValidationError(f"target path must name a file: {value!r}")
     return normalized
+
+
+def _normalize_target_prefix(value: str) -> str:
+    raw = str(value).replace("\\", "/").rstrip("/")
+    normalized_marker = normalize_target_path(raw + "/retention-marker")
+    return normalized_marker.rsplit("/", 1)[0] + "/"
 
 
 def sha256_bytes(value: bytes) -> str:

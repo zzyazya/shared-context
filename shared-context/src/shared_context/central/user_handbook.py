@@ -20,8 +20,10 @@ from ..contracts.identity import validate_user_id
 from ..contracts.handbook import USER_HANDBOOK_READ_SELECTOR_VERSION
 from ..contracts.paths import ContextPaths
 from ..contracts.query import (
+    SEARCH_DOCUMENT_MAX_TERMS,
     SEARCH_QUERY_MAX_CHARS,
     SEARCH_QUERY_MAX_TERMS,
+    sparse_search_document_terms,
     validate_search_query,
 )
 from ..contracts.storage import JsonStore, atomic_replace
@@ -40,11 +42,11 @@ from .commit_coordinator import CommitRecoveryError
 from .user_knowledge import USER_ROUTE_SCOPE
 
 
-HANDBOOK_INDEX_SCHEMA = "user_collaboration_handbook_index.v5"
+HANDBOOK_INDEX_SCHEMA = "user_collaboration_handbook_index.v7"
 HANDBOOK_QUERY_LIMIT = 20
 HANDBOOK_SEARCH_CANDIDATE_BUDGET = 256
 HANDBOOK_SEARCH_MAX_QUERY_TERMS = SEARCH_QUERY_MAX_TERMS
-HANDBOOK_SEARCH_MAX_DOCUMENT_TERMS = 768
+HANDBOOK_SEARCH_MAX_DOCUMENT_TERMS = SEARCH_DOCUMENT_MAX_TERMS
 HANDBOOK_QUERY_MAX_TEXT_CHARS = SEARCH_QUERY_MAX_CHARS
 HANDBOOK_QUERY_MAX_TEXT_BYTES = 8_000
 HANDBOOK_QUERY_MAX_VALUES = 24
@@ -1070,9 +1072,12 @@ class UserCollaborationHandbook:
                 for terms in groups:
                     term_marks = ",".join("?" for _ in terms)
                     selects.append(
-                        "SELECT document_id FROM postings "
-                        f"WHERE partition_key IN ({partition_marks}) "
-                        f"AND term IN ({term_marks}) GROUP BY document_id"
+                        "SELECT posting.document_id FROM postings posting "
+                        "JOIN document_partitions partition "
+                        "ON partition.document_id=posting.document_id "
+                        f"WHERE partition.partition_key IN ({partition_marks}) "
+                        f"AND posting.term IN ({term_marks}) "
+                        "GROUP BY posting.document_id"
                     )
                     eligible_parameters.extend([*partitions, *terms])
                 eligible_sql = " INTERSECT ".join(selects)
@@ -1090,58 +1095,41 @@ class UserCollaborationHandbook:
                     f"FROM ({eligible_sql}) AS eligible "
                     "LEFT JOIN postings AS matched "
                     "ON matched.document_id = eligible.document_id "
-                    f"AND matched.partition_key IN ({partition_marks}) "
                     f"AND matched.term IN ({all_term_marks}) "
                     "GROUP BY eligible.document_id "
                     "ORDER BY hit_count DESC, eligible.document_id ASC "
                     "LIMIT ?",
                     [
                         *eligible_parameters,
-                        *partitions,
                         *all_terms,
                         HANDBOOK_SEARCH_CANDIDATE_BUDGET + 1,
                     ],
                 ).fetchall()
-                stats = connection.execute(
-                    "SELECT COALESCE(MAX(total_count), 0) AS total_count, "
-                    "COALESCE(MAX(CASE WHEN total_count > stored_count "
-                    "THEN 1 ELSE 0 END), 0) AS truncated "
-                    "FROM posting_stats "
-                    f"WHERE partition_key IN ({partition_marks}) "
-                    f"AND term IN ({all_term_marks})",
-                    [*partitions, *all_terms],
-                ).fetchone()
                 stored_total = int(total_row["total_count"] or 0)
-                candidate_total_hint = max(
-                    stored_total,
-                    int(stats["total_count"] or 0),
-                )
+                candidate_total_hint = stored_total
                 truncated = (
-                    bool(stats["truncated"])
-                    or stored_total > HANDBOOK_SEARCH_CANDIDATE_BUDGET
+                    stored_total > HANDBOOK_SEARCH_CANDIDATE_BUDGET
                     or len(rows) > HANDBOOK_SEARCH_CANDIDATE_BUDGET
                 )
             else:
                 stats = connection.execute(
-                    "SELECT COALESCE(SUM(total_count), 0) AS total_count, "
-                    "COALESCE(MAX(CASE WHEN total_count > stored_count "
-                    "THEN 1 ELSE 0 END), 0) AS truncated "
-                    "FROM partition_stats "
+                    "SELECT COUNT(DISTINCT document_id) AS total_count "
+                    "FROM document_partitions "
                     f"WHERE partition_key IN ({partition_marks})",
                     partitions,
                 ).fetchone()
                 rows = connection.execute(
-                    "SELECT document_id, MIN(ordinal) AS first_ordinal "
-                    "FROM browse_candidates "
+                    "SELECT DISTINCT document_id "
+                    "FROM document_partitions "
                     f"WHERE partition_key IN ({partition_marks}) "
-                    "GROUP BY document_id "
-                    "ORDER BY first_ordinal ASC, document_id ASC "
+                    "ORDER BY document_id ASC "
                     "LIMIT ?",
                     [*partitions, HANDBOOK_SEARCH_CANDIDATE_BUDGET + 1],
                 ).fetchall()
                 candidate_total_hint = int(stats["total_count"] or 0)
                 truncated = (
-                    bool(stats["truncated"])
+                    candidate_total_hint
+                    > HANDBOOK_SEARCH_CANDIDATE_BUDGET
                     or len(rows) > HANDBOOK_SEARCH_CANDIDATE_BUDGET
                 )
 
@@ -2266,46 +2254,10 @@ def purge_user_handbook_index(
         }
 
 
-def _handbook_base_terms(value: str) -> list[str]:
-    return list(
-        dict.fromkeys(
-            " ".join(match.strip().casefold().split())[:120]
-            for match in _TOKEN.findall(str(value))
-            if match.strip()
-        )
-    )
-
-
 def _handbook_search_terms(value: str, *, limit: int) -> list[str]:
-    """Produce a fixed-size exact-token and substring posting vocabulary."""
+    """Produce the shared sparse exact-token and Chinese 2/3/4-gram set."""
 
-    maximum = max(1, int(limit))
-    bases = _handbook_base_terms(value)
-    terms: list[str] = []
-    seen: set[str] = set()
-
-    def append(term: str) -> bool:
-        if not term or term in seen:
-            return False
-        seen.add(term)
-        terms.append(term)
-        return len(terms) >= maximum
-
-    # Preserve every exact token before spending the remaining budget on
-    # substrings.  This keeps long identifiers searchable without allowing
-    # one early token to consume the complete document vocabulary.
-    for base in bases:
-        if append(base):
-            return terms
-    for base in bases:
-        compact = base.replace(" ", "")
-        is_cjk = bool(re.search(r"[\u4e00-\u9fff]", compact))
-        minimum = 1 if is_cjk else 2
-        for width in range(minimum, min(8, len(compact)) + 1):
-            for start in range(0, len(compact) - width + 1):
-                if append(compact[start : start + width]):
-                    return terms
-    return terms
+    return sparse_search_document_terms([value], max_terms=limit)
 
 
 def _handbook_dimension_term(prefix: str, value: Any) -> str:
@@ -2339,23 +2291,24 @@ def _handbook_revision_posting_terms(
         ],
     ]
     dimensions = list(dict.fromkeys(term for term in dimensions if term))
-    lexical_values: list[Any] = [
-        revision.get("title", ""),
-        revision.get("summary", ""),
-        *revision.get("surface_terms", []),
-        *revision.get("domain_tags", []),
-        *revision.get("problem_types", []),
-        *revision.get("question_types", []),
-        *revision.get("future_use_questions", []),
-        *revision.get("lexical_terms", []),
-    ]
     lexical_budget = max(
         1,
         HANDBOOK_SEARCH_MAX_DOCUMENT_TERMS - len(dimensions),
     )
-    lexical = _handbook_search_terms(
-        " ".join(str(value) for value in lexical_values),
-        limit=lexical_budget,
+    lexical = sparse_search_document_terms(
+        [
+            [revision.get("title", ""), revision.get("surface_terms", [])],
+            [
+                revision.get("work_domain", ""),
+                revision.get("domain_tags", []),
+            ],
+            revision.get("problem_types", []),
+            revision.get("question_types", []),
+            revision.get("future_use_questions", []),
+            revision.get("lexical_terms", []),
+            revision.get("summary", ""),
+        ],
+        max_terms=lexical_budget,
     )
     return list(
         dict.fromkeys(
@@ -2389,8 +2342,8 @@ def _handbook_search_sqlite_bytes(
     generation_id: str,
     documents: Sequence[Mapping[str, Any]],
 ) -> bytes:
-    partition_documents: dict[str, set[str]] = {}
-    postings: dict[tuple[str, str], set[str]] = {}
+    document_partitions: set[tuple[str, str]] = set()
+    postings: dict[str, set[str]] = {}
     encoded_documents: list[tuple[str, str]] = []
     seen_document_ids: set[str] = set()
     for raw_document in documents:
@@ -2456,13 +2409,9 @@ def _handbook_search_sqlite_bytes(
         seen_document_ids.add(document_id)
         encoded_documents.append((document_id, encoded))
         for partition in set(partition_keys):
-            partition_documents.setdefault(partition, set()).add(
-                document_id
-            )
-            for term in terms:
-                postings.setdefault((partition, term), set()).add(
-                    document_id
-                )
+            document_partitions.add((partition, document_id))
+        for term in terms:
+            postings.setdefault(term, set()).add(document_id)
 
     connection = sqlite3.connect(":memory:")
     try:
@@ -2479,30 +2428,20 @@ def _handbook_search_sqlite_bytes(
                 document_id TEXT PRIMARY KEY,
                 entry_json TEXT NOT NULL
             ) WITHOUT ROWID;
+            CREATE TABLE document_partitions (
+                partition_key TEXT NOT NULL,
+                document_id TEXT NOT NULL,
+                PRIMARY KEY (partition_key, document_id)
+            ) WITHOUT ROWID;
+            CREATE INDEX document_partition_by_document
+                ON document_partitions(document_id, partition_key);
             CREATE TABLE postings (
-                partition_key TEXT NOT NULL,
                 term TEXT NOT NULL,
                 document_id TEXT NOT NULL,
-                PRIMARY KEY (partition_key, term, document_id)
+                PRIMARY KEY (term, document_id)
             ) WITHOUT ROWID;
-            CREATE TABLE posting_stats (
-                partition_key TEXT NOT NULL,
-                term TEXT NOT NULL,
-                total_count INTEGER NOT NULL,
-                stored_count INTEGER NOT NULL,
-                PRIMARY KEY (partition_key, term)
-            ) WITHOUT ROWID;
-            CREATE TABLE browse_candidates (
-                partition_key TEXT NOT NULL,
-                ordinal INTEGER NOT NULL,
-                document_id TEXT NOT NULL,
-                PRIMARY KEY (partition_key, ordinal)
-            ) WITHOUT ROWID;
-            CREATE TABLE partition_stats (
-                partition_key TEXT PRIMARY KEY,
-                total_count INTEGER NOT NULL,
-                stored_count INTEGER NOT NULL
-            ) WITHOUT ROWID;
+            CREATE INDEX postings_by_document
+                ON postings(document_id, term);
             """
         )
         connection.executemany(
@@ -2524,39 +2463,19 @@ def _handbook_search_sqlite_bytes(
             "INSERT INTO documents(document_id, entry_json) VALUES(?, ?)",
             encoded_documents,
         )
-        for partition, document_ids in sorted(partition_documents.items()):
-            ordered = sorted(document_ids)
-            stored = ordered[:HANDBOOK_SEARCH_CANDIDATE_BUDGET]
-            connection.execute(
-                "INSERT INTO partition_stats("
-                "partition_key, total_count, stored_count) VALUES(?, ?, ?)",
-                (partition, len(ordered), len(stored)),
-            )
-            connection.executemany(
-                "INSERT INTO browse_candidates("
-                "partition_key, ordinal, document_id) VALUES(?, ?, ?)",
-                [
-                    (partition, index, document_id)
-                    for index, document_id in enumerate(stored)
-                ],
-            )
-        for (partition, term), document_ids in sorted(postings.items()):
-            ordered = sorted(document_ids)
-            stored = ordered[:HANDBOOK_SEARCH_CANDIDATE_BUDGET]
-            connection.execute(
-                "INSERT INTO posting_stats("
-                "partition_key, term, total_count, stored_count) "
-                "VALUES(?, ?, ?, ?)",
-                (partition, term, len(ordered), len(stored)),
-            )
-            connection.executemany(
-                "INSERT INTO postings("
-                "partition_key, term, document_id) VALUES(?, ?, ?)",
-                [
-                    (partition, term, document_id)
-                    for document_id in stored
-                ],
-            )
+        connection.executemany(
+            "INSERT INTO document_partitions("
+            "partition_key, document_id) VALUES(?, ?)",
+            sorted(document_partitions),
+        )
+        connection.executemany(
+            "INSERT INTO postings(term, document_id) VALUES(?, ?)",
+            [
+                (term, document_id)
+                for term, document_ids in sorted(postings.items())
+                for document_id in sorted(document_ids)
+            ],
+        )
         connection.commit()
         return bytes(connection.serialize())
     finally:

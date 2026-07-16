@@ -2,15 +2,105 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 
 SEARCH_QUERY_MAX_CHARS = 2_000
 SEARCH_QUERY_MAX_TERMS = 24
+SEARCH_DOCUMENT_MAX_TERMS = 96
+SEARCH_DOCUMENT_MAX_TERMS_PER_FIELD = 24
 
 _QUERY_BASE_TERM = re.compile(r"[a-z0-9_.+#-]+|[\u4e00-\u9fff]+")
 _CJK_TERM = re.compile(r"[\u4e00-\u9fff]+")
+_DOCUMENT_STOP_TERMS = frozenset(
+    {
+        "about",
+        "above",
+        "after",
+        "again",
+        "against",
+        "all",
+        "also",
+        "and",
+        "any",
+        "are",
+        "around",
+        "before",
+        "between",
+        "bind",
+        "both",
+        "but",
+        "can",
+        "cannot",
+        "could",
+        "did",
+        "does",
+        "doing",
+        "done",
+        "each",
+        "for",
+        "from",
+        "had",
+        "has",
+        "have",
+        "how",
+        "into",
+        "its",
+        "more",
+        "most",
+        "need",
+        "not",
+        "off",
+        "once",
+        "only",
+        "other",
+        "our",
+        "out",
+        "over",
+        "same",
+        "should",
+        "than",
+        "the",
+        "this",
+        "that",
+        "their",
+        "them",
+        "then",
+        "there",
+        "these",
+        "those",
+        "through",
+        "under",
+        "until",
+        "use",
+        "used",
+        "using",
+        "was",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "while",
+        "with",
+        "within",
+        "without",
+        "would",
+        "your",
+        "什么",
+        "为什么",
+        "如何",
+        "怎么",
+        "这个",
+        "那个",
+        "其中",
+        "里面",
+        "相关",
+        "需要",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -87,6 +177,138 @@ def bounded_search_query_terms(
     )
 
 
+def sparse_search_document_terms(
+    values: Iterable[Any] | Any,
+    *,
+    max_terms: int = SEARCH_DOCUMENT_MAX_TERMS,
+    max_terms_per_field: int = SEARCH_DOCUMENT_MAX_TERMS_PER_FIELD,
+) -> list[str]:
+    """Build one small, deterministic vocabulary for persistent indexes.
+
+    Values are ordered semantic fields, not one serialized document. Each
+    field receives a bounded exact-token plus Chinese 2/3/4-gram vocabulary,
+    and the final merge is round-robin so a long summary cannot crowd out a
+    title, tag, intent, or object key. Single-character Chinese postings and
+    arbitrary 5-8 character substring expansion are deliberately excluded.
+    """
+
+    maximum = max(1, int(max_terms))
+    per_field = max(1, int(max_terms_per_field))
+    raw_values = (
+        [values]
+        if isinstance(values, (str, bytes, Mapping))
+        or not isinstance(values, Iterable)
+        else list(values)
+    )
+    field_terms = [
+        _sparse_field_terms(_search_field_text(value), per_field)
+        for value in raw_values
+    ]
+    field_terms = [terms for terms in field_terms if terms]
+    result: list[str] = []
+    seen: set[str] = set()
+    for offset in range(per_field):
+        for terms in field_terms:
+            if offset >= len(terms):
+                continue
+            term = terms[offset]
+            if term in seen:
+                continue
+            seen.add(term)
+            result.append(term)
+            if len(result) >= maximum:
+                return result
+    return result
+
+
+def _search_field_text(value: Any) -> str:
+    if isinstance(value, Mapping):
+        return " ".join(
+            text
+            for item in value.values()
+            if (text := _search_field_text(item))
+        )
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return " ".join(
+            text
+            for item in value
+            if (text := _search_field_text(item))
+        )
+    return str(value or "")
+
+
+def _sparse_field_terms(value: str, limit: int) -> list[str]:
+    bases = [
+        match.casefold()
+        for match in _QUERY_BASE_TERM.findall(str(value).casefold())
+        if match.strip()
+    ]
+    result: list[str] = []
+    seen: set[str] = set()
+
+    def append(term: str) -> bool:
+        normalized = term.strip().casefold()
+        if (
+            len(normalized) < 2
+            or len(normalized) > 80
+            or normalized.isdigit()
+            or normalized in _DOCUMENT_STOP_TERMS
+            or normalized in seen
+        ):
+            return False
+        seen.add(normalized)
+        result.append(normalized)
+        return len(result) >= limit
+
+    cjk_bases: list[str] = []
+    for base in bases:
+        if _CJK_TERM.fullmatch(base):
+            cjk_bases.append(base)
+            if len(base) <= 8 and append(base):
+                return result
+        elif append(base):
+            return result
+
+    for width in (2, 3, 4):
+        windows: list[str] = []
+        window_seen: set[str] = set()
+        max_start = max(
+            (len(base) - width for base in cjk_bases),
+            default=-1,
+        )
+        for start in range(max_start + 1):
+            for base in cjk_bases:
+                if start + width > len(base):
+                    continue
+                window = base[start : start + width]
+                if (
+                    window in seen
+                    or window in window_seen
+                    or window in _DOCUMENT_STOP_TERMS
+                ):
+                    continue
+                window_seen.add(window)
+                windows.append(window)
+        remaining = limit - len(result)
+        if remaining <= 0:
+            break
+        for window in _uniformly_sample(windows, remaining):
+            if append(window):
+                return result
+    return result
+
+
+def _uniformly_sample(values: list[str], limit: int) -> list[str]:
+    if len(values) <= limit:
+        return values
+    if limit <= 1:
+        return [values[len(values) // 2]] if values and limit == 1 else []
+    return [
+        values[round(index * (len(values) - 1) / (limit - 1))]
+        for index in range(limit)
+    ]
+
+
 def _bounded_terms(raw_terms: list[str]) -> list[str]:
     terms: list[str] = []
     seen: set[str] = set()
@@ -141,7 +363,10 @@ def _bounded_terms(raw_terms: list[str]) -> list[str]:
 __all__ = [
     "SEARCH_QUERY_MAX_CHARS",
     "SEARCH_QUERY_MAX_TERMS",
+    "SEARCH_DOCUMENT_MAX_TERMS",
+    "SEARCH_DOCUMENT_MAX_TERMS_PER_FIELD",
     "SearchQueryContract",
     "bounded_search_query_terms",
+    "sparse_search_document_terms",
     "validate_search_query",
 ]

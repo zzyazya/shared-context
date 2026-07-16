@@ -8,8 +8,14 @@ from shared_context.central.generated_assets import (
     _generated_search_lexical_terms,
     _generated_search_sqlite_bytes,
 )
+from shared_context.central.commit_coordinator import (
+    CommitObject,
+    CommitPlan,
+    compute_generation_digest,
+)
 from shared_context.contracts.governance import AuthenticatedPrincipal
 from shared_context.contracts.paths import ContextPaths
+from shared_context.contracts.utils import sha256_text
 import pytest
 
 
@@ -325,10 +331,10 @@ def test_materialized_generated_source_without_v6_generation_is_unavailable(
     assert result["status"] == "index_unavailable"
     assert result["retryable"] is True
     assert result["candidate_scanned"] == 0
-    assert result["index_kind"] == "generated_route_search.v6"
+    assert result["index_kind"] == "generated_route_search.v8"
     assert meta["status"] == "index_unavailable"
     assert meta["retryable"] is True
-    assert meta["index_kind"] == "generated_route_search.v6"
+    assert meta["index_kind"] == "generated_route_search.v8"
 
 
 def test_generated_search_rejects_one_oversized_term_before_ngram_expansion() -> None:
@@ -407,3 +413,94 @@ def test_generated_contributor_recall_is_target_specific_recent_first_and_bounde
         f"canonical_{index:04d}" for index in range(319, 299, -1)
     ]
     assert sparse["truncated"] is False
+
+
+def test_generated_search_retains_only_active_and_two_previous_generations(
+    tmp_path: Path,
+) -> None:
+    repository = CentralGeneratedAssetRepository(
+        ContextPaths(tmp_path / "local", tmp_path / "team")
+    )
+    generation_ids = [
+        f"generation_{index:032x}"
+        for index in range(1, 5)
+    ]
+    previous = ""
+    previous_pointer_hash = ""
+    for index, generation_id in enumerate(generation_ids, start=1):
+        generation_object = CommitObject.from_json(
+            repository._search_generation_target(
+                "design_thinking",
+                generation_id,
+            ),
+            {
+                "generation_id": generation_id,
+                "base_generation_id": previous,
+            },
+            role="search_generation",
+            immutable=True,
+        )
+        pointer_object = CommitObject.from_json(
+            repository._search_pointer_target("design_thinking"),
+            {
+                "index_schema_version": "generated_route_search.v8",
+                "generation_id": generation_id,
+                "base_generation_id": previous,
+                "route_scope": "design_thinking",
+            },
+            role="control",
+            expected_content_hash=previous_pointer_hash,
+        )
+        search_generation = {
+            "generation_id": generation_id,
+            "base_generation_id": previous,
+            "digest": compute_generation_digest([generation_object]),
+        }
+        repository.coordinator.execute(
+            CommitPlan(
+                commit_id=f"generation-retention-{index}",
+                proposal_id=f"generation-retention-proposal-{index}",
+                proposal_payload_hash=sha256_text(
+                    f"generation-retention-{index}"
+                ),
+                objects=(generation_object, pointer_object),
+                receipt_payload={"outcome": "completed"},
+                search_generation=search_generation,
+                metadata={"route_scope": "design_thinking"},
+            )
+        )
+        previous = generation_id
+        previous_pointer_hash = pointer_object.content_hash
+
+    stale_prune = repository._prune_search_generations(
+        "design_thinking",
+        active_generation_id=generation_ids[-2],
+    )
+    assert stale_prune["skipped"] is True
+    assert repository.coordinator.resolve_committed_target(
+        repository._search_generation_target(
+            "design_thinking",
+            generation_ids[-1],
+        )
+    ).is_file()
+
+    pruned = repository._prune_search_generations(
+        "design_thinking",
+        active_generation_id=generation_ids[-1],
+    )
+
+    assert pruned["removed_target_count"] == 1
+    with pytest.raises(FileNotFoundError):
+        repository.coordinator.resolve_committed_target(
+            repository._search_generation_target(
+                "design_thinking",
+                generation_ids[0],
+            )
+        )
+    for generation_id in generation_ids[1:]:
+        assert repository.coordinator.resolve_committed_target(
+            repository._search_generation_target(
+                "design_thinking",
+                generation_id,
+            )
+        ).is_file()

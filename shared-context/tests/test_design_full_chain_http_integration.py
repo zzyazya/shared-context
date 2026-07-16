@@ -241,9 +241,10 @@ def test_design_route_full_http_mcp_round_trip_is_exact_and_fail_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv(
-        "SHARED_CONTEXT_CENTRAL_MAINTENANCE_POLL_SECONDS",
+        "SHARED_CONTEXT_CENTRAL_LLM_POLL_SECONDS",
         "60",
     )
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_FAST_POLL_SECONDS", "60")
     route_llm = DeterministicDesignRouteLLM()
     monkeypatch.setattr(
         "shared_context.plugin.design_thinking.llm.design_admission_json",

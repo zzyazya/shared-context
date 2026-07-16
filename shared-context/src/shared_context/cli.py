@@ -131,6 +131,7 @@ def run_dev_reset(args: argparse.Namespace) -> dict[str, Any]:
         paths,
         remove_central=args.all,
         remove_mcp=args.remove_mcp,
+        clear_workspaces=(args.clear_workspaces or args.all),
         workspace_path=Path(args.workspace_path),
     )
 
@@ -460,6 +461,11 @@ def build_parser() -> argparse.ArgumentParser:
     reset.add_argument("--all", action="store_true", help="Also remove central/team broker state")
     reset.add_argument("--allow-central-reset", action="store_true", help="Required with --all to explicitly permit deleting central/team broker state")
     reset.add_argument("--remove-mcp", action="store_true", help="Remove shared-context MCP entries from supported agent configs")
+    reset.add_argument(
+        "--clear-workspaces",
+        action="store_true",
+        help="Remove enabled workspace registrations after MCP cleanup so no project is rebuilt on restart",
+    )
     reset.add_argument("--workspace-path", default=".", help="Workspace whose .mcp.json should be cleaned when --remove-mcp is used")
     return parser
 
@@ -789,7 +795,13 @@ def config_llm_budget_fields() -> frozenset[str]:
     )
 
 
-def reset_dev_state(paths: ContextPaths, remove_central: bool, remove_mcp: bool, workspace_path: Path) -> dict[str, Any]:
+def reset_dev_state(
+    paths: ContextPaths,
+    remove_central: bool,
+    remove_mcp: bool,
+    clear_workspaces: bool,
+    workspace_path: Path,
+) -> dict[str, Any]:
     for target in [paths.root, paths.team_root] if remove_central else [paths.root]:
         reason = unsafe_reset_target_reason(target)
         if reason:
@@ -808,7 +820,10 @@ def reset_dev_state(paths: ContextPaths, remove_central: bool, remove_mcp: bool,
             paths,
             workspace_path,
         )
-    removed_paths = remove_local_derived_state(paths)
+    removed_paths = remove_local_derived_state(
+        paths,
+        clear_workspaces=clear_workspaces,
+    )
     if remove_central:
         central_root = paths.team_root.expanduser().resolve()
         local_root = paths.root.expanduser().resolve()
@@ -826,6 +841,7 @@ def reset_dev_state(paths: ContextPaths, remove_central: bool, remove_mcp: bool,
         "stopped_services": stop_result,
         "removed_paths": removed_paths,
         "removed_central": remove_central,
+        "cleared_workspaces": clear_workspaces,
     }
     if remove_mcp:
         result["mcp"] = {
@@ -901,16 +917,22 @@ def discover_reset_mcp_workspaces(
     return workspaces, response
 
 
-def remove_local_derived_state(paths: ContextPaths) -> list[str]:
+def remove_local_derived_state(
+    paths: ContextPaths,
+    *,
+    clear_workspaces: bool = False,
+) -> list[str]:
     """Remove only rebuildable plugin state.
 
-    Identity, device credentials, workspace registrations, LocalPolicies,
-    runtime configuration, auth credentials, and any unknown user-owned file
-    are deliberately outside this allowlist.
+    Identity, device credentials, LocalPolicies, runtime configuration, auth
+    credentials, and any unknown user-owned file are deliberately outside
+    this allowlist.  The explicit clean-test mode additionally removes the
+    workspace registry after callers have used it to clean per-workspace MCP
+    entries.
     """
 
     local_root = paths.root.expanduser().resolve()
-    targets = (
+    targets = [
         paths.resources,
         paths.runtime,
         paths.queue,
@@ -918,7 +940,9 @@ def remove_local_derived_state(paths: ContextPaths) -> list[str]:
         paths.cache,
         paths.local_resources_root,
         local_root / "registry",
-    )
+    ]
+    if clear_workspaces:
+        targets.append(paths.workspaces)
     removed: list[str] = []
     for target in targets:
         resolved = target.expanduser().resolve()

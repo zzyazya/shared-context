@@ -23,7 +23,8 @@ $localDerivedTargets = @(
   (Join-Path $statePaths.Home "logs"),
   (Join-Path $statePaths.Home "cache"),
   (Join-Path $statePaths.Home "resources"),
-  (Join-Path $statePaths.Home "registry")
+  (Join-Path $statePaths.Home "registry"),
+  (Join-Path $statePaths.Home "workspaces.json")
 )
 $agentConfigTargets = @(
   (Join-Path $HOME ".cursor\mcp.json"),
@@ -76,7 +77,8 @@ Write-Host "  - Remove only shared-context MCP and Hook entries from these confi
 foreach ($target in $agentConfigTargets) {
   Write-Host "      $target"
 }
-Write-Host "Preserved: identity, device, workspace registration, policies, runtime config, credentials, business workspace files, and $($Script:ProjectRoot)\shared-context.team.env"
+Write-Host "Preserved: identity, device, policies, runtime config, credentials, business workspace files, and $($Script:ProjectRoot)\shared-context.team.env"
+Write-Host "Cleared: every enabled workspace registration, so restarting the Sidecar cannot rebuild an old project."
 Write-Host "Open Agent apps are not killed. Restart every currently open Agent app after reset so its existing shared-context MCP session is released."
 Write-Host "Execution confirmation without -Yes: type $expectedConfirmation after reviewing every target above."
 
@@ -98,7 +100,7 @@ if (-not $Yes) {
 $resetArgs = @(
   "--home", $statePaths.Home,
   "--team-home", $statePaths.TeamHome,
-  "dev", "reset", "--yes", "--remove-mcp",
+  "dev", "reset", "--yes", "--remove-mcp", "--clear-workspaces",
   "--workspace-path", $WorkspacePath
 )
 if ($centralIsLocal) {

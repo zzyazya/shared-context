@@ -9,6 +9,7 @@ import pytest
 from helpers import start_broker, stop_server, write_runtime_config
 from shared_context.central.artifact_registry import SCHEMA_VERSION as ARTIFACT_SCHEMA
 from shared_context.central.broker import OWNER_READ_CAPABILITY_SCHEMA
+from shared_context.central.control_plane import CentralGovernanceControlPlane
 from shared_context.central.generated_assets import GENERATED_SEARCH_INDEX_SCHEMA
 from shared_context.central.registry import (
     CENTRAL_SEARCH_SCHEMA_VERSION,
@@ -92,6 +93,71 @@ def test_broker_health_publishes_current_build_and_schema_contracts(
         "user_owner_sync": USER_OWNER_SYNC_CONTRACT,
         "central_steward": CENTRAL_STEWARD_SCHEMA_VERSION,
     }
+
+
+def test_broker_fast_worker_runs_while_llm_worker_is_blocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fast_seen = threading.Event()
+    llm_started = threading.Event()
+    release_llm = threading.Event()
+
+    monkeypatch.setattr(
+        "shared_context.central.http_server.central_fast_maintenance_poll_seconds",
+        lambda: 0.01,
+    )
+    monkeypatch.setattr(
+        "shared_context.central.http_server.central_llm_maintenance_poll_seconds",
+        lambda: 0.01,
+    )
+
+    def fast_once(_self, *, limit: int):
+        assert limit > 0
+        fast_seen.set()
+        return {
+            "status": "ok",
+            "partial_reasons": [],
+            "artifact": {"claimed": 0, "completed": 0, "retryable": 0},
+        }
+
+    def blocked_llm(
+        _self,
+        *,
+        limit_per_route: int,
+        max_concurrency: int,
+    ):
+        assert limit_per_route > 0
+        assert max_concurrency > 0
+        llm_started.set()
+        assert release_llm.wait(3)
+        return {"status": "ok", "partial_reasons": []}
+
+    monkeypatch.setattr(
+        CentralGovernanceControlPlane,
+        "process_fast_once",
+        fast_once,
+    )
+    monkeypatch.setattr(
+        CentralGovernanceControlPlane,
+        "process_llm_once",
+        blocked_llm,
+    )
+    broker = start_broker(tmp_path / "team")
+    try:
+        assert llm_started.wait(1)
+        assert fast_seen.wait(1)
+        health = get_json(
+            f"http://127.0.0.1:{broker.server_port}/health",
+            token="broker-token",
+        )
+        background = health["background_maintenance"]
+        assert background["fast"]["status"] == "ok"
+        assert background["fast"]["contains_llm_work"] is False
+        assert background["llm"]["contains_llm_work"] is True
+    finally:
+        release_llm.set()
+        stop_server(broker)
 
 
 def test_broker_health_uses_maintained_generic_hint_without_authority_scan(

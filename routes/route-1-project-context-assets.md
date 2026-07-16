@@ -320,11 +320,11 @@ Receipt 是按 operation 闭合的中央不可变 JSON：`terminal_status` 是�
 
 同 `command_id + payload hash` 必须返回同一 status / receipt；同 ID 不同 hash 直接冲突。只有 selector 仍指向当前 local revision 的 completed receipt 才推进 `cart/cview` binding、accepted base/view 和 sync 状态，不推进本机内容 `local_record_revision`；该 revision 只由本机 Artifact 内容、binding 或 lifecycle 变化推进。若 rev1 的 publish receipt 到达时本机已进入 rev2，该中央 receipt 仍以 terminal 事实完整落盘、command 闭合为 completed，但本机记录 `skipped_superseded / newer_local_record_revision_preserved`，绝不覆盖 rev2；之后的 move、republish 或 unregister 继续按 command sequence 收敛。status、terminal receipt 和 principal-scoped binding change feed 都必须分页持久化。`service_reconcile` 统一执行：重试本机 outbox、查询未终态 status、按 receipt / change feed 同步、在 Registry transaction 中 CAS 应用 canonical base binding、canonical view binding、accepted base/view、receipt-applied marker 和 sync cursor。
 
-中央 Registry 唯一 schema 为 `central_artifact_registry.v11`，`artifact_commands` 的列集合必须精确匹配，不接受旧列、额外列、迁移读取或双写兼容。`move_binding` 命中已 `unregistered` 的 source binding 时必须把它复活为 `active` 并推进 binding revision；此前 exact binding revision 上的 cview/grant/search 投影自动失效，后续 `publish_manifest` 以新 revision 刷新，不允许 move 偷带旧授权继续可见。
+中央 Registry 唯一 schema 为 `central_artifact_registry.v12`，`artifact_commands` 的列集合必须精确匹配，不接受旧列、额外列、迁移读取或双写兼容。`move_binding` 命中已 `unregistered` 的 source binding 时必须把它复活为 `active` 并推进 binding revision；此前 exact binding revision 上的 cview/grant/search 投影自动失效，后续 `publish_manifest` 以新 revision 刷新，不允许 move 偷带旧授权继续可见。
 
 恢复规则固定为：本机提交后未发送则重发同一 command；中央已提交但客户端未收到则按 command ID 取回同一 receipt；receipt 已应用但本机尚未清 outbox 时幂等收尾；worker lease 过期后只重放同一 command，不创建新 ID。中央 command processor 自身使用 WAL / commit journal，任何崩溃点都不得留下“cart 已变但 cview、binding、search、feed 或 receipt 未提交”的半状态。`revoke_canonical` 不是删除文件的默认动作，只允许 sole-owner private 或通过 maintainer 权限、无其它有效 binding 且 canonical record CAS 成功的显式请求。
 
-`reset_local_state / reset_all` 保留 Identity、Device、LocalPolicies 和已启用 Workspace，但会清理可重建的 Route runtime / Registry。用户再次执行“启用工作区”时，Sidecar 同时检查 Route 1 source baseline 和当前 workspace 的 active canonical binding；baseline 缺失，或中央可用但资产仍 unbound，都会重新派发 `workspace_enabled`、重建 Command 并立即执行 governance sync。恢复完成后再次启用才返回 `index_skipped=true`，不要求用户理解 project scope 或另记恢复命令。
+`reset_local_state` 保留 Identity、Device、LocalPolicies 和已启用 Workspace，但会清理可重建的 Route runtime / Registry。用户再次执行“启用工作区”时，Sidecar 检查 Route 1 source baseline 和当前 workspace 的 active canonical binding；baseline 缺失或资产仍 unbound 时重新派发 `workspace_enabled`、重建 Command 并立即 sync。`reset_all` 是另一条干净重测语义：先利用 workspace registry 清理各工作区 MCP，再删除 `workspaces.json`，因此 Sidecar 重启后不会恢复任何旧项目；只有用户重新显式启用的 workspace 才从零进入 Route 1。两者都保留 Identity、Device、LocalPolicies、配置、凭据和业务文件。
 
 完整 inventory 发现既有 source 已真实消失时，处理取决于它是否进入过中央发布链。只有 local-workspace view、且没有中央 Command / canonical binding 的资产，在同一个 SQLite 事务中标记 base/binding missing 并删除本地 view，不生成 `unregister_binding`。已经存在 governed view、Command 或 canonical binding 的资产才由 `ensure_missing_with_unregister` 原子提交 missing 与 unregister outbox。事务提交前失败则零变化；提交后投影可从 SQLite 真相重放，且不会重复 Command。
 
@@ -432,7 +432,7 @@ project_context_role 不是空值、project_identity_hint 或 uncertain_project_
 | `team-broker/artifact-registry/artifact-registry.db`：`canonical_artifacts` / `canonical_artifact_bindings` | `cart` base、完整版本和多个 endpoint source bindings；不保存源文件正文，也不双写 Generic Resource。 |
 | 同库：`canonical_artifact_views` / `artifact_read_grants` / `artifact_read_grant_bindings` | `cview(route_scope, governed_scope_ref)` 的语义 Manifest、view revision、ACL 与 exact endpoint 安装证明。搜索、推荐和读取均以 exact view 为 selector。 |
 | 同库：`artifact_commands` / `artifact_command_receipts` / `artifact_commit_journal` / `artifact_change_feed` | 非终态状态、不可变终态回执、事务 journal 与单调 change feed；这些控制事实不再生成重复 JSON 文件投影。 |
-| 同库：`artifact_search_documents` / `artifact_search_partitions` / `artifact_search_postings` | cview 的权限分区搜索；与发布、grant、更新和撤销处于同一 SQLite 事务。 |
+| 同库：`artifact_search_documents` / `artifact_search_partitions` / `artifact_search_postings` | cview 的稀疏搜索；document 最多 96 个词，posting 只保存一次 `token -> cview`，权限另存 `partition -> cview`，与发布、grant、更新和撤销处于同一 SQLite 事务。 |
 | 同库：`artifact_steward_jobs` | 每个 `canonical_view_id + source_view_revision` 一条 durable Central LLM 任务；确定性 Artifact Command 先终态提交，LLM 失败只令任务 retryable。 |
 | 同库：`artifact_steward_projections` | exact cview revision 的中央目录分类、归一摘要、标签、意图、适用边界、推荐理由、风险与重复提示；不修改原始 cview Manifest、identity 或 ACL。 |
 | 同库：`artifact_steward_actions` | 分类、风险、重复与维护建议审计。 |
@@ -560,7 +560,7 @@ artifact-registry/artifact-registry.db
   cart base / source bindings
   cview / grants / installation proofs
   commands / receipts / commit journal / change feed
-  permission-partitioned search documents / postings
+  sparse search documents + independent permission partitions / postings
   Central Steward jobs / exact-revision projections / actions
 ```
 
@@ -735,10 +735,12 @@ Central Steward LLM 只在中央服处理已经提交且授权通过的 cview Ma
 | exact backing 生命周期 | 最后一个符合当前 revision/digest/view/ack 的 source binding 消失后，cview 立即退出搜索且正文读取 fail-closed；另一个 exact acknowledged mirror 仍在时保持可用。历史 cart/cview/receipt 保留不等于仍获授权。 |
 | rename 中央收敛 | 首次 publish 未 receipt 时，move / republish 复用最早 durable publish 的 canonical key；已有 completed receipt 时使用 accepted key。顺序固定 publish → move → republish，不按新路径创建第二 cart；中央 move 可复活 unregistered binding，republish 刷新失效的 exact cview/grant/search。 |
 | move 后恢复 | move 后旧 exact binding、grant 与 search 立即失效；只有 republish + 新 installation ack 完成后才恢复搜索/读取。 |
-| aview/cview 同源融合 | 同机 exact aview 与中央 cview 指向同一 canonical binding 时，推荐只保留本机 aview；吸收中央 summary、风险、推荐理由与排名，中央 selector 只放在 `central_read_fallback`，不把两个候选重复呈现。 |
-| Pack 去重与加载状态 | 同一 physical Artifact 的 aview/cview 同时输入时只处理一次。本机业务文件不由 Pack 代读，返回 `local_file_references`、`load_status=local_read_required`；远端 exact cview 成功回源时返回 `remote_content_loaded=true / load_status=loaded_remote`；stale、撤权或无 backing 明确进入 skipped。 |
+| 同机原生文件能力 | 资源 owner endpoint 与当前 Identity 的 `local_device_id` 相同，且 locator 能通过源 Workspace 登记或 `allowed_personal_asset_roots`、扩展名和屏蔽规则校验时，始终返回本机文件引用：当前工作区可带相对路径，其它已登记工作区带绝对路径。Codex / Cursor 等 Agent 使用原生搜索、读取、编辑；沙箱拒绝时增加 Agent 目录权限，不能为了绕过沙箱改走 owner-side read-through。 |
+| aview/cview 同源融合 | 同一 endpoint 的 exact aview 与中央 cview 指向同一 canonical binding 时，推荐只保留本机 aview；吸收中央 summary、风险、推荐理由与排名，中央 selector 只放在 `central_read_fallback`，不把两个候选重复呈现，也不因当前 Agent 打开的是另一个 workspace 就优先读取 cview。 |
+| Pack 去重与加载状态 | 同一 physical Artifact 的 aview/cview 同时输入时只处理一次。同一 endpoint 的本机业务文件不由 Pack 代读，返回 `local_file_references`、`load_status=local_read_required`；跨工作区引用必须包含授权校验后的 `local_absolute_path`。只有其它电脑的远端 exact cview 才通过 owner-side read-through，成功时返回 `remote_content_loaded=true / load_status=loaded_remote`；stale、撤权或无 backing 明确进入 skipped。 |
 | Artifact command 状态与终态 | queued / leased / retryable / review_required 只有 status；闭合 terminal receipt 后才可能绑定 cart/cview。中央 receipt 使用 `terminal_status`，拒绝 status alias 和缺失的 completed `binding_action`；command id + 同 payload hash 幂等，不同 payload hash 冲突。 |
 | Artifact receipt 同步 | 中央 immutable `receipt_json` 与本机 projection status/reason 分存。rev1 receipt 被当前 rev2 超越时仍 terminal 落盘并将 command 闭合，但本机记 `skipped_superseded` 且不覆盖 rev2；后续 unregister 仍按 command sequence 收敛。receipt 与 binding change feed 分页持久化，不能靠进程内返回值。 |
+| 快速队列不受 LLM 阻塞 | Broker Fast Worker 默认每 1 秒、每批 100 提交 Command / terminal receipt / 初始搜索文档并入队 Steward，绝不调用 LLM；Sidecar 默认每 2 秒只同步 Artifact command、receipt、grant、feed、binding，不运行 Route 或 LLM。因此 Artifact 的确定性可用状态不等待 Central Steward。 |
 | Artifact command 崩溃恢复 | 在本机 transaction 后未发送、中央 commit 后未返回、receipt 应用后未清 outbox、lease 过期等点注入故障；只重放同一 command，最终无重复 binding / version、无错误 base、无永久 running。 |
 | missing / unregister 原子恢复 | 只有完整 inventory 能触发。已进入中央链的资产原子提交 missing 与 unregister outbox；纯 local-workspace view 则原子标记 missing 并删除本地 view，不生成 Command。事务前失败零变化，事务后派生投影可重放且不重复 command。 |
 | read-through fail-closed | 发现与发布后 grant 表仍为空；只有三个本机开关仍开启，短时 capability 的签名、TTL、nonce、AuthenticatedPrincipal、operation、cart/cview/aview revision、source binding、view scope、grant scope、ACL version 与 digest 全部匹配时，Owner 才读取。读取前后完整文件 digest 任一不一致都丢弃正文并 deny。 |

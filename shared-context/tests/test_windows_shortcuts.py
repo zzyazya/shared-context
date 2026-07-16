@@ -256,7 +256,7 @@ def test_reset_all_remote_url_is_local_only_even_with_matching_record(
     call = calls[0]
     assert f"--home {home}" in call
     assert f"--team-home {team_home}" in call
-    assert "dev reset --yes --remove-mcp" in call
+    assert "dev reset --yes --remove-mcp --clear-workspaces" in call
     assert "--all" not in call
     assert "--allow-central-reset" not in call
 
@@ -280,6 +280,7 @@ def test_reset_all_local_url_requires_exact_broker_record_targets(
     assert len(calls) == 1
     assert f"--home {home}" in calls[0]
     assert f"--team-home {team_home}" in calls[0]
+    assert "--clear-workspaces" in calls[0]
     assert "--all" not in calls[0]
 
 
@@ -304,6 +305,7 @@ def test_reset_all_local_exact_broker_record_allows_central_reset(
     assert f"--team-home {team_home}" in call
     assert "--all" in call
     assert "--allow-central-reset" in call
+    assert "--clear-workspaces" in call
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows reset safety contract")
@@ -340,6 +342,7 @@ def test_reset_all_preview_shows_exact_plan_without_invoking_cli_or_changing_fil
     assert f"Local home: {home}" in output
     assert f"Team home: {team_home}" in output
     assert "Workspace registry: registered_workspaces_loaded" in output
+    assert "Cleared: every enabled workspace registration" in output
     assert output.count(str(workspace)) >= 1
     assert str(registered_workspace) in output
     assert "Preview only: no service, state, MCP, or Hook change was performed." in output

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from typing import Any, Callable, Mapping, Protocol
 from urllib.error import HTTPError, URLError
 
@@ -124,8 +125,13 @@ class GovernanceSyncService:
         self.store = first.store
         self.root = first.paths.runtime / "governance-sync"
         self.root.mkdir(parents=True, exist_ok=True)
+        self._sync_lock = threading.Lock()
 
     def sync_once(self, identity: Identity) -> dict[str, Any]:
+        with self._sync_lock:
+            return self._sync_once_locked(identity)
+
+    def _sync_once_locked(self, identity: Identity) -> dict[str, Any]:
         if not identity.user_id or not identity.local_device_id:
             raise ValueError("sync_identity_required")
         try:
@@ -167,6 +173,38 @@ class GovernanceSyncService:
                 }
         self.store.write_json(self.root / "last-sync.json", result)
         return result
+
+    def sync_artifacts_once(self, identity: Identity) -> dict[str, Any]:
+        """Converge only Artifact commands, receipts, grants, and bindings.
+
+        This short path is safe to poll while local commands are non-terminal;
+        it never runs Routes, conversation governance, Generated LLM work, or
+        full scope/catalog reconciliation.
+        """
+
+        if not identity.user_id or not identity.local_device_id:
+            raise ValueError("sync_identity_required")
+        with self._sync_lock:
+            try:
+                principal = AuthenticatedPrincipal.from_identity(identity)
+                artifact = self._sync_artifacts(principal)
+                result = {
+                    "status": "ok",
+                    "artifact": artifact,
+                    "completed_at": now_iso(),
+                }
+            except Exception as exc:
+                classified = classify_sync_failure(exc)
+                result = {
+                    "status": classified[0],
+                    "reason": classified[1],
+                    "completed_at": now_iso(),
+                }
+            self.store.write_json(
+                self.root / "last-artifact-sync.json",
+                result,
+            )
+            return result
 
     def sync_scopes(self, identity: Identity) -> dict[str, Any]:
         principal = AuthenticatedPrincipal.from_identity(identity)

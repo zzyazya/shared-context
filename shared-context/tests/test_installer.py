@@ -455,6 +455,9 @@ def test_dev_reset_all_removes_only_local_derived_state_plus_explicit_central_an
     assert ctx_home.exists()
     for name, value in preserved.items():
         path = ctx_home / name
+        if name == "workspaces.json":
+            assert not path.exists()
+            continue
         assert path.exists()
         if isinstance(value, str):
             assert path.read_text(encoding="utf-8") == value

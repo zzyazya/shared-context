@@ -839,7 +839,7 @@ def test_http_user_inspect_keeps_healthy_planes_when_one_plane_fails(
                 "candidate_scanned": 0,
                 "truncated": False,
                 "catalog_version": "artifact-inspect",
-                "index_kind": "sqlite_token_postings",
+                "index_kind": "sqlite_sparse_token_postings.v1",
             },
         )
 
@@ -863,7 +863,7 @@ def test_http_user_inspect_keeps_healthy_planes_when_one_plane_fails(
                 "candidate_scanned": 0,
                 "truncated": False,
                 "catalog_version": "handbook-inspect",
-                "index_kind": "user_collaboration_handbook_index.v5",
+                "index_kind": "user_collaboration_handbook_index.v7",
             },
         )
 
@@ -896,7 +896,7 @@ def test_http_user_inspect_keeps_healthy_planes_when_one_plane_fails(
             "candidate_scanned": 0,
             "truncated": False,
             "catalog_version": "",
-            "index_kind": "generated_route_search.v6",
+            "index_kind": "generated_route_search.v8",
             "does_not_return_raw_text": True,
         }
     finally:
@@ -1203,6 +1203,114 @@ def test_load_current_project_rules_runs_route1_sync_search_and_pack(
         assert "UNIQUE_FULL_BODY_SHOULD_LOAD_ONLY_IN_PACK" not in (
             result["context_pack"]["pack"]
         )
+    finally:
+        owner_http.shutdown()
+        owner_http.server_close()
+        stop_server(broker)
+
+
+def test_same_endpoint_artifact_in_another_workspace_uses_native_absolute_path(
+    tmp_path: Path,
+) -> None:
+    team = tmp_path / "central-team"
+    home = tmp_path / "owner-home"
+    source_project = make_workspace_project(tmp_path, "source-project")
+    consumer_project = tmp_path / "consumer-project"
+    consumer_project.mkdir()
+    source_file = source_project / "AGENTS.md"
+    source_file.write_text(
+        "# Source rules\n\nSAME_ENDPOINT_NATIVE_FILE_NEEDLE",
+        encoding="utf-8",
+    )
+    broker = start_broker(team)
+    owner_http = make_sidecar_server(
+        "127.0.0.1",
+        0,
+        home,
+        team,
+        token="owner-endpoint-token",
+    )
+    owner_thread = threading.Thread(
+        target=owner_http.serve_forever,
+        daemon=True,
+    )
+    owner_thread.start()
+    write_runtime_config(
+        home,
+        f"http://127.0.0.1:{broker.server_port}",
+        owner_url=f"http://127.0.0.1:{owner_http.server_port}",
+        owner_token="owner-endpoint-token",
+    )
+    sidecar = LocalSidecar(home, team)
+    try:
+        setup = sidecar.setup_workspace(
+            str(source_project),
+            user_id="gz1270",
+            team_id="team-a",
+            confirmed_by_user=True,
+        )
+        assert setup["status"] == "ready"
+        identity = sidecar.state.require_identity()
+        for _ in range(40):
+            broker.governance_control_plane.process_fast_once(limit=100)
+            synced = sidecar.governance_sync.sync_once(identity)
+            records = sidecar.local_artifact_registry.list_records()["items"]
+            if records and all(
+                item["canonical_binding"]["status"] == "bound"
+                for item in records
+            ):
+                break
+            time.sleep(0.05)
+        assert synced["status"] == "ok"
+
+        recommended = sidecar.recommend_context_resources(
+            query="SAME_ENDPOINT_NATIVE_FILE_NEEDLE",
+            workspace_path=str(consumer_project),
+            scope="all",
+            limit=10,
+        )
+        candidate = next(
+            item
+            for item in recommended["resources"]
+            if item.get("source_display") == "AGENTS.md"
+        )
+        assert candidate["resource_id"].startswith("aview_")
+        assert candidate["central_read_fallback"]["resource_id"].startswith(
+            "cview_"
+        )
+
+        inspected = sidecar.inspect_context_resource(
+            candidate["resource_id"],
+            workspace_path=str(consumer_project),
+        )
+        guidance = inspected["usage_guidance"]
+        assert guidance["read_path"] == "local_agent_file_tools_preferred"
+        assert guidance["local_absolute_path"] == str(source_file.resolve())
+        assert guidance["requires_agent_workspace_access"] is True
+
+        read = sidecar.read_context_resource(
+            candidate["resource_id"],
+            operation="full_text",
+            workspace_path=str(consumer_project),
+        )
+        assert read["status"] == "use_local_file_tools"
+        assert read["local_absolute_path"] == str(source_file.resolve())
+        assert read["requires_agent_workspace_access"] is True
+        assert read["content"] == ""
+
+        packed = sidecar.get_context_pack(
+            [candidate["resource_id"]],
+            task="Use native Agent file tools",
+            workspace_path=str(consumer_project),
+        )
+        assert not packed["loaded_resources"]
+        assert not packed["skipped_resources"]
+        assert packed["local_file_references"][0][
+            "local_absolute_path"
+        ] == str(source_file.resolve())
+        assert packed["local_file_references"][0][
+            "requires_agent_workspace_access"
+        ] is True
     finally:
         owner_http.shutdown()
         owner_http.server_close()

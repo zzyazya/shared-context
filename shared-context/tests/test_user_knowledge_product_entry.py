@@ -493,7 +493,8 @@ def test_http_owner_command_retry_reexecutes_retryable_and_enforces_origin_endpo
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_MAINTENANCE_POLL_SECONDS", "60")
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_POLL_SECONDS", "60")
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_FAST_POLL_SECONDS", "60")
     team = tmp_path / "team"
     broker = start_broker(team)
     base_url = f"http://127.0.0.1:{broker.server_port}"

@@ -45,14 +45,37 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
         "interval_seconds": background_maintenance_interval_seconds(),
         "runs_in_sidecar_worker": True,
     }
+    fast_artifact_sync: dict[str, Any] = {
+        "status": "pending",
+        "interval_seconds": fast_artifact_sync_interval_seconds(),
+        "runs_in_sidecar_worker": True,
+        "contains_route_work": False,
+        "contains_llm_work": False,
+    }
+    worker_state_lock = threading.Lock()
+
+    def replace_worker_state(
+        target: dict[str, Any],
+        value: dict[str, Any],
+    ) -> None:
+        with worker_state_lock:
+            target.clear()
+            target.update(value)
+
+    def worker_state_snapshot() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        with worker_state_lock:
+            return (
+                dict(startup_triggers),
+                dict(background_maintenance),
+                dict(fast_artifact_sync),
+            )
 
     def run_startup_triggers() -> None:
         try:
             result = sidecar.run_context_triggers(trigger_name="service_reconcile", all_workspaces=True)
         except Exception as exc:
             result = {"status": "error", "trigger_name": "service_reconcile", "error_type": type(exc).__name__, "error": str(exc)}
-        startup_triggers.clear()
-        startup_triggers.update(result)
+        replace_worker_state(startup_triggers, result)
 
     def run_background_worker() -> None:
         run_startup_triggers()
@@ -64,25 +87,55 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
                 result = sidecar.run_background_maintenance_once()
             except Exception as exc:
                 result = {"status": "error", "error_type": type(exc).__name__, "error": str(exc)}
-            background_maintenance.clear()
-            background_maintenance.update(
+            replace_worker_state(
+                background_maintenance,
                 {
                     **result,
                     "interval_seconds": interval,
                     "runs_in_sidecar_worker": True,
+                },
+            )
+
+    def run_fast_artifact_sync_worker() -> None:
+        interval = fast_artifact_sync_interval_seconds()
+        while not server.maintenance_stop_event.wait(interval):
+            try:
+                result = sidecar.run_fast_artifact_sync_once()
+            except Exception as exc:
+                result = {
+                    "status": "error",
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
                 }
+            replace_worker_state(
+                fast_artifact_sync,
+                {
+                    **result,
+                    "interval_seconds": interval,
+                    "runs_in_sidecar_worker": True,
+                    "contains_route_work": False,
+                    "contains_llm_work": False,
+                },
             )
 
     def route_get(path: str, _payload: dict[str, Any]) -> dict[str, Any]:
         if path == "/health":
             base = sidecar.health()
-            startup_status = str(startup_triggers.get("status", "pending"))
+            startup, background, artifact_sync = worker_state_snapshot()
+            startup_status = str(startup.get("status", "pending"))
             maintenance_status = str(
-                background_maintenance.get("status", "pending")
+                background.get("status", "pending")
+            )
+            artifact_sync_status = str(
+                artifact_sync.get("status", "pending")
             )
             degraded = [
                 status
-                for status in (startup_status, maintenance_status)
+                for status in (
+                    startup_status,
+                    maintenance_status,
+                    artifact_sync_status,
+                )
                 if status in {"partial", "error"}
             ]
             return {
@@ -95,8 +148,9 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
                     if degraded
                     else str(base.get("status", "ok"))
                 ),
-                "startup_triggers": dict(startup_triggers),
-                "background_maintenance": dict(background_maintenance),
+                "startup_triggers": startup,
+                "background_maintenance": background,
+                "fast_artifact_sync": artifact_sync,
             }
         return {"status": "not_found", "path": path}
 
@@ -210,6 +264,11 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
     server.route_get = route_get  # type: ignore[attr-defined]
     server.route_post = route_post  # type: ignore[attr-defined]
     threading.Thread(target=run_background_worker, name="shared-context-background-maintenance", daemon=True).start()
+    threading.Thread(
+        target=run_fast_artifact_sync_worker,
+        name="shared-context-fast-artifact-sync",
+        daemon=True,
+    ).start()
     return server
 
 
@@ -219,6 +278,17 @@ def background_maintenance_interval_seconds() -> int:
         return max(60, min(86400, int(raw)))
     except ValueError:
         return 300
+
+
+def fast_artifact_sync_interval_seconds() -> int:
+    raw = os.environ.get(
+        "SHARED_CONTEXT_FAST_ARTIFACT_SYNC_SECONDS",
+        "2",
+    )
+    try:
+        return max(1, min(60, int(raw)))
+    except ValueError:
+        return 2
 
 
 def first_invalid_json_boolean(

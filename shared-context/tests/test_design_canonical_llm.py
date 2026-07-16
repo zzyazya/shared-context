@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
+import threading
 
 import pytest
 
@@ -232,6 +233,147 @@ def test_first_design_note_without_central_llm_stays_retryable_and_unpublished(
         principal,
         route_scope="design_thinking",
     )["items"] == []
+
+
+def test_same_partition_design_proposals_are_serialized_before_semantic_decision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    credentials = EndpointCredentialRegistry(paths)
+    first_endpoint = credentials.register(
+        endpoint_id="e1",
+        user_id="gz1001",
+        team_id="team",
+        endpoint_secret="secret-e1",
+    )
+    second_endpoint = credentials.register(
+        endpoint_id="e2",
+        user_id="gz1001",
+        team_id="team",
+        endpoint_secret="secret-e2",
+    )
+    control = CentralGovernanceControlPlane(
+        paths,
+        endpoint_credentials=credentials,
+    )
+    decision_state = {"active": 0, "maximum": 0}
+    decision_lock = threading.Lock()
+    observed_revisions: list[int] = []
+
+    def decide(payload: dict) -> dict:
+        current = payload["current"]
+        if current is None:
+            return {
+                "decision": "new",
+                "target_candidate_id": "",
+                "merged_content": "",
+                "normalized": {"summary": "Initial canonical design"},
+                "search_projection": {},
+                "stale_base_action": "conflict",
+                "reason": "Create the first canonical design.",
+            }
+        with decision_lock:
+            decision_state["active"] += 1
+            decision_state["maximum"] = max(
+                decision_state["maximum"],
+                decision_state["active"],
+            )
+            observed_revisions.append(int(current["canonical_revision"]))
+        threading.Event().wait(0.04)
+        with decision_lock:
+            decision_state["active"] -= 1
+        return {
+            "decision": "evolve",
+            "target_candidate_id": current["canonical_resource_id"],
+            "merged_content": (
+                str(current["content"])
+                + "\n\n## Concurrent update\n\nObserved in parallel."
+            ),
+            "normalized": {"summary": "Concurrent canonical design"},
+            "search_projection": {},
+            "stale_base_action": "rebase",
+            "reason": "Each proposal observes the committed partition head.",
+        }
+
+    monkeypatch.setattr(
+        "shared_context.central.design_canonical.central_design_canonical_json",
+        decide,
+    )
+
+    initial = _proposal(
+        proposal_id="design-parallel-initial",
+        content="# Initial\n\nCanonical base.",
+        local_revision=1,
+        owner_user_id=first_endpoint.user_id,
+        origin_endpoint_id=first_endpoint.endpoint_id,
+    )
+    initial["route_payload"]["manifest"]["artifact_refs"] = []
+    initial["route_payload"]["manifest"]["artifact_members"] = []
+    initial["proposal_payload_hash"] = proposal_payload_hash(initial)
+    control.proposal_engine.submit(first_endpoint, initial)
+    initial_result = control.process_llm_once(
+        limit_per_route=1,
+        max_concurrency=1,
+    )
+    assert initial_result["generated"]["design_thinking"]["completed"] == 1
+    initial_receipt = (
+        control.generated_repository.coordinator.read_terminal_receipt(
+            initial["proposal_id"]
+        )["receipt_payload"]
+    )
+
+    proposals = []
+    for ordinal, endpoint in enumerate(
+        (first_endpoint, second_endpoint),
+        start=1,
+    ):
+        value = _proposal(
+            proposal_id=f"design-parallel-{ordinal}",
+            content=f"# Concurrent {ordinal}\n\nEndpoint evidence {ordinal}.",
+            local_revision=ordinal + 1,
+            canonical_resource_id=initial_receipt["canonical_resource_id"],
+            base_revision=initial_receipt["accepted_canonical_revision"],
+            base_hash=initial_receipt["accepted_canonical_content_hash"],
+            owner_user_id=endpoint.user_id,
+            origin_endpoint_id=endpoint.endpoint_id,
+            local_resource_id=f"local-design-{ordinal}",
+        )
+        value["route_payload"]["manifest"]["artifact_refs"] = []
+        value["route_payload"]["manifest"]["artifact_members"] = []
+        value["proposal_payload_hash"] = proposal_payload_hash(value)
+        control.proposal_engine.submit(endpoint, value)
+        proposals.append((endpoint, value))
+
+    result = control.process_llm_once(
+        limit_per_route=2,
+        max_concurrency=2,
+    )
+
+    route_result = result["generated"]["design_thinking"]
+    assert route_result["claimed"] == 2
+    assert route_result["completed"] == 2
+    assert route_result["retryable"] == 0
+    canonical = control.generated_repository.get_manifest(
+        initial_receipt["canonical_resource_id"]
+    )
+    assert canonical is not None
+    assert canonical["latest_canonical_revision"] == 3
+    assert observed_revisions == [1, 2]
+    assert decision_state["maximum"] == 1
+    statuses = [
+        control.proposal_engine.get_status(
+            endpoint,
+            route_scope="design_thinking",
+            proposal_id=value["proposal_id"],
+            proposal_payload_hash=value["proposal_payload_hash"],
+        )
+        for endpoint, value in proposals
+    ]
+    assert [item["phase"] for item in statuses if item is not None] == [
+        "terminal",
+        "terminal",
+    ]
 
 
 def test_design_canonical_llm_creates_then_merges_exact_current_revision(

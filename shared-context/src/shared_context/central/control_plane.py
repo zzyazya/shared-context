@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -35,6 +37,7 @@ from .user_knowledge import (
     central_user_budget_limits,
 )
 from .method_component_resolver import CentralMethodComponentResolver
+from .registry import central_steward_batch_size
 from .steward_llm import central_handbook_rerank
 
 
@@ -363,25 +366,57 @@ class CentralGovernanceControlPlane:
             ),
         )
 
-    def process_once(self, *, limit_per_route: int = 8) -> dict[str, Any]:
+    def process_fast_once(self, *, limit: int = 100) -> dict[str, Any]:
+        """Drain non-LLM Artifact commands without waiting for governance.
+
+        Durable command application, canonical view creation, terminal
+        receipts, initial deterministic search documents, and Steward job
+        enqueueing all belong to this latency-sensitive plane.  No Central
+        Steward request is made here.
+        """
+
         worker_id = f"central_{uuid.uuid4().hex}"
-        generic = (
-            self.broker.process_internal_maintenance_jobs(
-                limit=max(1, min(int(limit_per_route), 100))
-            )
-            if self.broker is not None
-            else {
-                "status": "not_configured",
-                "processed": [],
-                "remaining_queued": 0,
-            }
+        artifact = self._process_artifact_commands(
+            worker_id,
+            limit=max(1, min(int(limit), 100)),
         )
-        replay_retention = self.user_knowledge_strategy.budget.prune_replay_results()
+        partial_reasons = (
+            ["artifact_retryable"]
+            if int(artifact.get("retryable", 0) or 0) > 0
+            else []
+        )
+        return {
+            "status": "partial" if partial_reasons else "ok",
+            "partial_reasons": partial_reasons,
+            "artifact": artifact,
+        }
+
+    def process_llm_once(
+        self,
+        *,
+        limit_per_route: int = 20,
+        max_concurrency: int = 8,
+    ) -> dict[str, Any]:
+        """Run all Central LLM governance in one bounded concurrency pool.
+
+        Generic Steward, Generated Proposal, and Artifact Steward work are
+        independent. They can run at the same time, but the pool is the global
+        concurrency limit for this worker pass. Generated and Artifact leases
+        are claimed only when an executor slot can start them immediately.
+        """
+
+        worker_id = f"central_llm_{uuid.uuid4().hex}"
+        limit = max(1, min(int(limit_per_route), 100))
+        concurrency = max(1, min(int(max_concurrency), 32, limit))
+        replay_retention = (
+            self.user_knowledge_strategy.budget.prune_replay_results()
+        )
+        route_scopes = sorted(self.proposal_engine.strategies)
+        generated_claimed: dict[str, list[Mapping[str, Any]]] = {
+            route_scope: [] for route_scope in route_scopes
+        }
         generated: dict[str, Any] = {}
-        for route_scope in sorted(self.proposal_engine.strategies):
-            completed = 0
-            quota_deferred = 0
-            retryable = 0
+        for route_scope in route_scopes:
             quota_released = 0
             if (
                 route_scope == "user_distillation"
@@ -391,55 +426,142 @@ class CentralGovernanceControlPlane:
                     ]
                 )
             ):
-                quota_released = self.proposal_engine.release_quota_deferred(
-                    route_scope
+                quota_released = (
+                    self.proposal_engine.release_quota_deferred(route_scope)
                 )
-            claimed = self.proposal_engine.claim(
-                route_scope,
-                worker_id,
-                limit=limit_per_route,
-            )
-            for item in claimed:
-                proposal = dict(item["proposal"])
-                status = dict(item["status"])
-                try:
-                    principal = self.endpoint_credentials.principal_for_registered_endpoint(
-                        str(proposal.get("origin_endpoint_id", ""))
-                    )
-                    if principal.user_id != proposal.get("owner_user_id"):
-                        raise PermissionError("proposal_owner_endpoint_mismatch")
-                    self.proposal_engine.process(
-                        principal,
-                        str(proposal["proposal_id"]),
-                        route_scope=route_scope,
-                        lease_token=str(status.get("lease_token", "")),
-                    )
-                    completed += 1
-                except CentralUserQuotaExceeded as exc:
-                    self.proposal_engine.mark_retryable(
-                        route_scope,
-                        str(proposal["proposal_id"]),
-                        lease_token=str(status.get("lease_token", "")),
-                        error=f"quota_deferred:{exc}",
-                        retry_after_epoch=int(time.time()) + 3600,
-                    )
-                    quota_deferred += 1
-                except Exception as exc:
-                    self.proposal_engine.mark_retryable(
-                        route_scope,
-                        str(proposal["proposal_id"]),
-                        lease_token=str(status.get("lease_token", "")),
-                        error=f"{type(exc).__name__}:{exc}",
-                        retry_after_epoch=int(time.time()) + 60,
-                    )
-                    retryable += 1
             generated[route_scope] = {
-                "claimed": len(claimed),
-                "completed": completed,
-                "quota_deferred": quota_deferred,
+                "claimed": 0,
+                "completed": 0,
+                "quota_deferred": 0,
                 "quota_released": quota_released,
-                "retryable": retryable,
+                "retryable": 0,
             }
+
+        generic = {
+            "status": "not_configured",
+            "processed": [],
+            "remaining_retryable": 0,
+        }
+        steward_claimed: list[Mapping[str, Any]] = []
+        generated_futures: dict[str, list[Any]] = {
+            route_scope: [] for route_scope in route_scopes
+        }
+        generated_partition_locks: dict[
+            tuple[str, str], threading.Lock
+        ] = {}
+        steward_futures: list[Any] = []
+        with ThreadPoolExecutor(
+            max_workers=concurrency,
+            thread_name_prefix="central-llm",
+        ) as executor:
+            generic_future = None
+            if self.broker is not None:
+                # Process one configured Generic Steward batch per pass. This
+                # prevents a long Generic backlog from serially blocking the
+                # Generated and Artifact planes.
+                generic_future = executor.submit(
+                    self._process_generic_maintenance,
+                    min(limit, central_steward_batch_size()),
+                )
+
+            immediately_available = concurrency - (
+                1 if generic_future is not None else 0
+            )
+            if immediately_available == 0 and generic_future is not None:
+                generic = self._future_mapping_result(
+                    generic_future,
+                    failure_reason="generic_maintenance_exception",
+                )
+                generic_future = None
+                immediately_available = 1
+
+            remaining_slots = min(limit, immediately_available)
+            generated_lease_seconds = max(
+                300,
+                130 * max(1, remaining_slots),
+            )
+            source_order = [
+                *(
+                    ("generated", route_scope)
+                    for route_scope in route_scopes
+                ),
+                ("artifact", "artifact_steward"),
+            ]
+            while remaining_slots > 0:
+                claimed_in_round = 0
+                for source_kind, source_name in source_order:
+                    if remaining_slots <= 0:
+                        break
+                    if source_kind == "generated":
+                        claimed = self.proposal_engine.claim(
+                            source_name,
+                            worker_id,
+                            limit=1,
+                            lease_seconds=generated_lease_seconds,
+                        )
+                        if not claimed:
+                            continue
+                        item = claimed[0]
+                        generated_claimed[source_name].append(item)
+                        partition_key = self._generated_partition_key(
+                            source_name,
+                            item,
+                        )
+                        partition_lock = generated_partition_locks.setdefault(
+                            (source_name, partition_key),
+                            threading.Lock(),
+                        )
+                        generated_futures[source_name].append(
+                            executor.submit(
+                                self._process_generated_proposal_in_partition,
+                                source_name,
+                                item,
+                                partition_lock,
+                            )
+                        )
+                    else:
+                        claimed = self.artifact_registry.claim_steward_jobs(
+                            worker_id,
+                            limit=1,
+                        )
+                        if not claimed:
+                            continue
+                        job = claimed[0]
+                        steward_claimed.append(job)
+                        steward_futures.append(
+                            executor.submit(
+                                self._process_artifact_steward_job,
+                                job,
+                                worker_id,
+                            )
+                        )
+                    remaining_slots -= 1
+                    claimed_in_round += 1
+                if claimed_in_round == 0:
+                    break
+
+            if generic_future is not None:
+                generic = self._future_mapping_result(
+                    generic_future,
+                    failure_reason="generic_maintenance_exception",
+                )
+            for route_scope in route_scopes:
+                outcomes = [
+                    self._future_string_result(future)
+                    for future in generated_futures[route_scope]
+                ]
+                generated[route_scope].update(
+                    {
+                        "claimed": len(generated_claimed[route_scope]),
+                        "completed": outcomes.count("completed"),
+                        "quota_deferred": outcomes.count("quota_deferred"),
+                        "retryable": outcomes.count("retryable"),
+                    }
+                )
+            steward_outcomes = [
+                self._future_string_result(future)
+                for future in steward_futures
+            ]
 
         try:
             handbook_index = self.user_handbook.maintenance_rebuild_if_needed()
@@ -450,9 +572,82 @@ class CentralGovernanceControlPlane:
                 "reason": str(exc),
             }
 
+        steward = {
+            "claimed": len(steward_claimed),
+            "completed": steward_outcomes.count("completed"),
+            "retryable": steward_outcomes.count("retryable"),
+            "superseded": steward_outcomes.count("superseded"),
+        }
+        partial_reasons: list[str] = []
+        if generic.get("status") in {"partial", "error"} or int(
+            generic.get("remaining_retryable", 0) or 0
+        ) > 0:
+            partial_reasons.append("generic_retryable")
+        if any(
+            int(item.get("quota_deferred", 0) or 0) > 0
+            or int(item.get("retryable", 0) or 0) > 0
+            for item in generated.values()
+        ):
+            partial_reasons.append("generated_retryable")
+        if int(steward.get("retryable", 0) or 0) > 0:
+            partial_reasons.append("artifact_steward_retryable")
+        if handbook_index.get("status") == "error":
+            partial_reasons.append("user_handbook_index_retryable")
+        return {
+            "status": "partial" if partial_reasons else "ok",
+            "partial_reasons": partial_reasons,
+            "generic": generic,
+            "generated": generated,
+            "user_handbook_index": handbook_index,
+            "replay_retention": replay_retention,
+            "artifact_steward": steward,
+            "max_concurrency": concurrency,
+        }
+
+    def process_once(
+        self,
+        *,
+        limit_per_route: int = 8,
+        max_concurrency: int = 8,
+    ) -> dict[str, Any]:
+        """One explicit full maintenance pass used by tests and CLI flows."""
+
+        fast = self.process_fast_once(limit=limit_per_route)
+        llm = self.process_llm_once(
+            limit_per_route=limit_per_route,
+            max_concurrency=max_concurrency,
+        )
+        partial_reasons = list(
+            dict.fromkeys(
+                [
+                    *fast.get("partial_reasons", []),
+                    *llm.get("partial_reasons", []),
+                ]
+            )
+        )
+        return {
+            "status": "partial" if partial_reasons else "ok",
+            "partial_reasons": partial_reasons,
+            "generic": llm["generic"],
+            "generated": llm["generated"],
+            "user_handbook_index": llm["user_handbook_index"],
+            "replay_retention": llm["replay_retention"],
+            "artifact": {
+                **dict(fast["artifact"]),
+                "steward": dict(llm["artifact_steward"]),
+            },
+            "max_concurrency": llm["max_concurrency"],
+        }
+
+    def _process_artifact_commands(
+        self,
+        worker_id: str,
+        *,
+        limit: int,
+    ) -> dict[str, Any]:
         artifact_claimed = self.artifact_registry.claim_commands(
             worker_id,
-            limit=max(1, min(int(limit_per_route), 100)),
+            limit=limit,
         )
         artifact_completed = 0
         for command in artifact_claimed:
@@ -495,63 +690,142 @@ class CentralGovernanceControlPlane:
                     worker_id,
                     f"{type(exc).__name__}:{exc}",
                 )
-        steward_claimed = self.artifact_registry.claim_steward_jobs(
-            worker_id,
-            limit=max(1, min(int(limit_per_route), 100)),
-        )
-        steward_completed = 0
-        steward_retryable = 0
-        steward_superseded = 0
-        for job in steward_claimed:
-            try:
-                result = self.artifact_registry.process_steward_job(
-                    str(job["job_id"]),
-                    worker_id,
-                )
-            except Exception:
-                steward_retryable += 1
-                continue
-            if result.get("state") == "completed":
-                if result.get("result_reason") == "superseded":
-                    steward_superseded += 1
-                else:
-                    steward_completed += 1
-            elif result.get("state") == "retryable":
-                steward_retryable += 1
-        artifact_retryable = len(artifact_claimed) - artifact_completed
-        partial_reasons: list[str] = []
-        if generic.get("status") in {"partial", "error"} or int(
-            generic.get("remaining_retryable", 0) or 0
-        ) > 0:
-            partial_reasons.append("generic_retryable")
-        if any(
-            int(item.get("quota_deferred", 0) or 0) > 0
-            or int(item.get("retryable", 0) or 0) > 0
-            for item in generated.values()
-        ):
-            partial_reasons.append("generated_retryable")
-        if artifact_retryable > 0:
-            partial_reasons.append("artifact_retryable")
-        if steward_retryable > 0:
-            partial_reasons.append("artifact_steward_retryable")
-        if handbook_index.get("status") == "error":
-            partial_reasons.append("user_handbook_index_retryable")
         return {
-            "status": "partial" if partial_reasons else "ok",
-            "partial_reasons": partial_reasons,
-            "generic": generic,
-            "generated": generated,
-            "user_handbook_index": handbook_index,
-            "replay_retention": replay_retention,
-            "artifact": {
-                "claimed": len(artifact_claimed),
-                "completed": artifact_completed,
-                "retryable": artifact_retryable,
-                "steward": {
-                    "claimed": len(steward_claimed),
-                    "completed": steward_completed,
-                    "retryable": steward_retryable,
-                    "superseded": steward_superseded,
-                },
-            },
+            "claimed": len(artifact_claimed),
+            "completed": artifact_completed,
+            "retryable": len(artifact_claimed) - artifact_completed,
         }
+
+    def _process_artifact_steward_job(
+        self,
+        job: Mapping[str, Any],
+        worker_id: str,
+    ) -> str:
+        try:
+            result = self.artifact_registry.process_steward_job(
+                str(job["job_id"]),
+                worker_id,
+            )
+        except Exception:
+            return "retryable"
+        if result.get("state") == "completed":
+            return (
+                "superseded"
+                if result.get("result_reason") == "superseded"
+                else "completed"
+            )
+        return "retryable"
+
+    def _process_generated_proposal(
+        self,
+        route_scope: str,
+        item: Mapping[str, Any],
+    ) -> str:
+        proposal = dict(item["proposal"])
+        status = dict(item["status"])
+        proposal_id = str(proposal["proposal_id"])
+        lease_token = str(status.get("lease_token", ""))
+        try:
+            principal = (
+                self.endpoint_credentials.principal_for_registered_endpoint(
+                    str(proposal.get("origin_endpoint_id", ""))
+                )
+            )
+            if principal.user_id != proposal.get("owner_user_id"):
+                raise PermissionError("proposal_owner_endpoint_mismatch")
+            self.proposal_engine.process(
+                principal,
+                proposal_id,
+                route_scope=route_scope,
+                lease_token=lease_token,
+            )
+            return "completed"
+        except CentralUserQuotaExceeded as exc:
+            self.proposal_engine.mark_retryable(
+                route_scope,
+                proposal_id,
+                lease_token=lease_token,
+                error=f"quota_deferred:{exc}",
+                retry_after_epoch=int(time.time()) + 3600,
+            )
+            return "quota_deferred"
+        except Exception as exc:
+            self.proposal_engine.mark_retryable(
+                route_scope,
+                proposal_id,
+                lease_token=lease_token,
+                error=f"{type(exc).__name__}:{exc}",
+                retry_after_epoch=int(time.time()) + 60,
+            )
+            return "retryable"
+
+    def _generated_partition_key(
+        self,
+        route_scope: str,
+        item: Mapping[str, Any],
+    ) -> str:
+        proposal = dict(item.get("proposal", {}))
+        proposal_id = str(proposal.get("proposal_id", ""))
+        try:
+            principal = (
+                self.endpoint_credentials.principal_for_registered_endpoint(
+                    str(proposal.get("origin_endpoint_id", ""))
+                )
+            )
+            if principal.user_id != proposal.get("owner_user_id"):
+                raise PermissionError("proposal_owner_endpoint_mismatch")
+            strategy = self.proposal_engine.strategies[route_scope]
+            partition_key = str(
+                strategy.partition_key(proposal, principal)
+            )
+            if not partition_key:
+                raise ValueError("generated_strategy_partition_key_required")
+            return partition_key
+        except Exception:
+            # Invalid proposals still need the normal processor to persist a
+            # retryable error. Isolating them by proposal id prevents an
+            # invalid partition hint from blocking unrelated valid work.
+            return f"invalid:{proposal_id}"
+
+    def _process_generated_proposal_in_partition(
+        self,
+        route_scope: str,
+        item: Mapping[str, Any],
+        partition_lock: threading.Lock,
+    ) -> str:
+        with partition_lock:
+            return self._process_generated_proposal(route_scope, item)
+
+    def _process_generic_maintenance(self, limit: int) -> dict[str, Any]:
+        if self.broker is None:
+            return {
+                "status": "not_configured",
+                "processed": [],
+                "remaining_retryable": 0,
+            }
+        return self.broker.process_internal_maintenance_jobs(limit=limit)
+
+    @staticmethod
+    def _future_string_result(future: Any) -> str:
+        try:
+            return str(future.result())
+        except Exception:
+            return "retryable"
+
+    @staticmethod
+    def _future_mapping_result(
+        future: Any,
+        *,
+        failure_reason: str,
+    ) -> dict[str, Any]:
+        try:
+            return dict(future.result())
+        except Exception as exc:
+            return {
+                "status": "error",
+                "reason": failure_reason,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+                "processed": [],
+                "remaining_retryable": 1,
+            }

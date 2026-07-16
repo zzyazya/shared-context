@@ -5,7 +5,7 @@ from typing import Any, Mapping
 
 
 USER_HANDBOOK_READ_SELECTOR_VERSION = "user_handbook_read_selector.v1"
-LOCAL_USER_HANDBOOK_INDEX_VERSION = "local_user_handbook_index.v2"
+LOCAL_USER_HANDBOOK_INDEX_VERSION = "local_user_handbook_index.v3"
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,191}$")
 _CONTENT_HASH = re.compile(r"^sha256:[0-9a-f]{64}$")
 

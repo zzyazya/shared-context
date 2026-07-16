@@ -36,8 +36,10 @@ from ..contracts.policy import (
     governed_project_ids,
 )
 from ..contracts.query import (
+    SEARCH_DOCUMENT_MAX_TERMS,
     SEARCH_QUERY_MAX_TERMS,
     bounded_search_query_terms,
+    sparse_search_document_terms,
     validate_search_query,
 )
 from ..contracts.risk import blocks_full_read_for_risks, central_risk_flags, requires_confirmation_for_risks, risk_score_penalty, string_list
@@ -66,7 +68,7 @@ CENTRAL_STEWARD_MERGE_PROPOSAL_JOB_TYPE = "central_steward_merge_proposal"
 CENTRAL_STEWARD_OFFICIAL_CANDIDATE_JOB_TYPE = "central_steward_official_resource_candidate"
 CENTRAL_ASSET_IDENTITY_CONFLICT_JOB_TYPE = "central_asset_identity_conflict"
 CENTRAL_ASSET_IDENTITY_SCHEMA_VERSION = "central_asset_identity.v1"
-CENTRAL_SEARCH_SCHEMA_VERSION = "central_search.v6"
+CENTRAL_SEARCH_SCHEMA_VERSION = "central_search.v8"
 CENTRAL_SEARCH_RERANK_CANDIDATE_LIMIT = 30
 CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT = 240
 CENTRAL_SEARCH_INDEX_KIND = CENTRAL_SEARCH_SCHEMA_VERSION
@@ -3614,7 +3616,9 @@ def acl_search_sqlite_bytes(
     candidate budget and cannot influence hit counters.
     """
 
-    rows: list[tuple[str, str, str, float, str, str]] = []
+    resource_rows: list[tuple[str, float, str]] = []
+    partition_rows: list[tuple[str, str]] = []
+    posting_rows: list[tuple[str, str, str]] = []
     for doc in docs:
         resource_id = str(doc.get("resource_id", "")).strip()
         owner_user_id = str(doc.get("owner_user_id", "")).strip()
@@ -3631,18 +3635,11 @@ def acl_search_sqlite_bytes(
             raise RuntimeError("central_acl_search_document_unindexable")
         quality = float(doc.get("quality", 0.0) or 0.0)
         updated_at = str(doc.get("updated_at", ""))
+        resource_rows.append((resource_id, quality, updated_at))
         for partition_key in sorted(partitions):
-            for signal_kind, signal_key in signals:
-                rows.append(
-                    (
-                        partition_key,
-                        signal_kind,
-                        signal_key,
-                        quality,
-                        updated_at,
-                        resource_id,
-                    )
-                )
+            partition_rows.append((partition_key, resource_id))
+        for signal_kind, signal_key in signals:
+            posting_rows.append((signal_kind, signal_key, resource_id))
 
     connection = sqlite3.connect(":memory:")
     try:
@@ -3655,26 +3652,28 @@ def acl_search_sqlite_bytes(
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             ) WITHOUT ROWID;
-            CREATE TABLE search_postings (
+            CREATE TABLE search_resources (
+                resource_id TEXT PRIMARY KEY,
+                quality REAL NOT NULL,
+                updated_at TEXT NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TABLE search_resource_partitions (
                 partition_key TEXT NOT NULL,
+                resource_id TEXT NOT NULL,
+                PRIMARY KEY (partition_key, resource_id)
+            ) WITHOUT ROWID;
+            CREATE INDEX resource_partition_lookup
+                ON search_resource_partitions(resource_id, partition_key);
+            CREATE TABLE search_postings (
                 signal_kind TEXT NOT NULL,
                 signal_key TEXT NOT NULL,
-                quality REAL NOT NULL,
-                updated_at TEXT NOT NULL,
                 resource_id TEXT NOT NULL,
-                PRIMARY KEY (
-                    partition_key, signal_kind, signal_key, resource_id
-                )
+                PRIMARY KEY (signal_kind, signal_key, resource_id)
             ) WITHOUT ROWID;
             CREATE INDEX posting_lookup_ranked
-                ON search_postings(
-                    partition_key, signal_kind, signal_key,
-                    quality DESC, updated_at DESC, resource_id DESC
-                );
+                ON search_postings(signal_kind, signal_key, resource_id);
             CREATE INDEX posting_resource_scope
-                ON search_postings(
-                    resource_id, signal_kind, signal_key, partition_key
-                );
+                ON search_postings(resource_id, signal_kind, signal_key);
             """
         )
         connection.executemany(
@@ -3690,10 +3689,19 @@ def acl_search_sqlite_bytes(
             ],
         )
         connection.executemany(
+            "INSERT INTO search_resources("
+            "resource_id, quality, updated_at) VALUES(?, ?, ?)",
+            resource_rows,
+        )
+        connection.executemany(
+            "INSERT INTO search_resource_partitions("
+            "partition_key, resource_id) VALUES(?, ?)",
+            partition_rows,
+        )
+        connection.executemany(
             "INSERT INTO search_postings("
-            "partition_key, signal_kind, signal_key, quality, updated_at, "
-            "resource_id) VALUES(?, ?, ?, ?, ?, ?)",
-            rows,
+            "signal_kind, signal_key, resource_id) VALUES(?, ?, ?)",
+            posting_rows,
         )
         connection.commit()
         return bytes(connection.serialize())
@@ -3761,7 +3769,7 @@ def validate_acl_search_index(
         indexed_resource_ids = {
             str(row["resource_id"])
             for row in connection.execute(
-                "SELECT DISTINCT resource_id FROM search_postings"
+                "SELECT resource_id FROM search_resources"
             )
         }
         if indexed_resource_ids != expected_resource_ids:
@@ -3859,6 +3867,11 @@ def read_acl_search_candidates(
         candidate_rows = connection.execute(
             "WITH authorized(partition_key) AS ("
             "  SELECT CAST(value AS TEXT) FROM json_each(?)"
+            "), authorized_resources(resource_id) AS ("
+            "  SELECT DISTINCT partition.resource_id "
+            "  FROM search_resource_partitions partition "
+            "  JOIN authorized a "
+            "    ON a.partition_key=partition.partition_key"
             "), requested(signal_kind, signal_key, hit_label) AS ("
             "  SELECT CAST(json_extract(value, '$.kind') AS TEXT), "
             "         CAST(json_extract(value, '$.key') AS TEXT), "
@@ -3866,17 +3879,18 @@ def read_acl_search_candidates(
             "  FROM json_each(?)"
             "), matched AS ("
             "  SELECT p.resource_id AS resource_id, "
-            "         MAX(p.quality) AS quality, "
-            "         MAX(p.updated_at) AS updated_at "
+            "         resource.quality AS quality, "
+            "         resource.updated_at AS updated_at "
             "  FROM search_postings p "
-            "  JOIN authorized a ON a.partition_key=p.partition_key "
+            "  JOIN authorized_resources visible "
+            "    ON visible.resource_id=p.resource_id "
+            "  JOIN search_resources resource "
+            "    ON resource.resource_id=p.resource_id "
             "  JOIN requested r "
             "    ON r.signal_kind=p.signal_kind "
             "   AND r.signal_key=p.signal_key "
             "  WHERE (?=0 OR EXISTS ("
             "    SELECT 1 FROM search_postings scoped "
-            "    JOIN authorized scoped_a "
-            "      ON scoped_a.partition_key=scoped.partition_key "
             "    JOIN json_each(?) required_project "
             "      ON CAST(required_project.value AS TEXT)=scoped.signal_key "
             "    WHERE scoped.resource_id=p.resource_id "
@@ -3909,6 +3923,11 @@ def read_acl_search_candidates(
         count_rows = connection.execute(
             "WITH authorized(partition_key) AS ("
             "  SELECT CAST(value AS TEXT) FROM json_each(?)"
+            "), authorized_resources(resource_id) AS ("
+            "  SELECT DISTINCT partition.resource_id "
+            "  FROM search_resource_partitions partition "
+            "  JOIN authorized a "
+            "    ON a.partition_key=partition.partition_key"
             "), requested(signal_kind, signal_key, hit_label) AS ("
             "  SELECT CAST(json_extract(value, '$.kind') AS TEXT), "
             "         CAST(json_extract(value, '$.key') AS TEXT), "
@@ -3919,7 +3938,8 @@ def read_acl_search_candidates(
             ") SELECT r.hit_label AS hit_label, "
             "         COUNT(DISTINCT p.resource_id) AS hit_count "
             "FROM search_postings p "
-            "JOIN authorized a ON a.partition_key=p.partition_key "
+            "JOIN authorized_resources visible "
+            "  ON visible.resource_id=p.resource_id "
             "JOIN requested r "
             "  ON r.signal_kind=p.signal_kind "
             " AND r.signal_key=p.signal_key "
@@ -3976,9 +3996,9 @@ def count_acl_search_resources(
         ):
             raise RuntimeError("central_acl_search_index_metadata_invalid")
         row = connection.execute(
-            "SELECT COUNT(DISTINCT p.resource_id) AS visible_count "
-            "FROM search_postings p "
-            "WHERE p.partition_key IN ("
+            "SELECT COUNT(DISTINCT partition.resource_id) AS visible_count "
+            "FROM search_resource_partitions partition "
+            "WHERE partition.partition_key IN ("
             "  SELECT CAST(value AS TEXT) FROM json_each(?)"
             ")",
             (encoded_partitions,),
@@ -4354,32 +4374,47 @@ def search_doc(resource: ResourceManifest, projects: list[ProjectRecord], offici
         if value
     )
     fields_for_terms = [
-        resource.title,
+        [resource.title, canonical_name, object_aliases],
+        [
+            resource.resource_type,
+            resource.source.relative_path,
+            resource.source.metadata.get("project_context_role", ""),
+            design_domain,
+            object_kind,
+            design_object_key,
+            document_role,
+            lifecycle_state,
+        ],
+        tags,
+        intents,
+        [module_terms, covered_object_keys, proposal_object_keys],
+        [summary, source_summary],
+        [examples, evolution_excerpt, artifact_member_text],
         resource.description,
-        summary,
-        source_summary,
-        " ".join(tags),
-        " ".join(intents),
-        " ".join(examples),
-        evolution_excerpt,
-        " ".join(module_terms),
-        design_domain,
-        object_kind,
-        design_object_key,
-        canonical_name,
-        " ".join(object_aliases),
-        " ".join(covered_object_keys),
-        " ".join(proposal_object_keys),
-        document_role,
-        lifecycle_state,
-        artifact_member_text,
-        resource.resource_type,
-        resource.source.relative_path,
-        str(resource.source.metadata.get("project_context_role", "")),
     ]
-    term_set = search_terms(" ".join(fields_for_terms))
-    terms = sorted(term_set)
-    entities = sorted(search_entities(resource, term_set))
+    searchable_for_keywords = json.dumps(
+        fields_for_terms,
+        ensure_ascii=False,
+        default=str,
+    ).casefold()
+    important_terms = [
+        keyword
+        for keyword in SEARCH_KEYWORDS
+        if keyword in searchable_for_keywords
+    ]
+    terms = list(
+        dict.fromkeys(
+            [
+                *important_terms,
+                *sparse_search_document_terms(
+                    fields_for_terms,
+                    max_terms=SEARCH_DOCUMENT_MAX_TERMS,
+                ),
+            ]
+        )
+    )[:SEARCH_DOCUMENT_MAX_TERMS]
+    term_set = set(terms)
+    entities = sorted(search_entities(resource, term_set))[:32]
     question_types = sorted(question_types_for_resource(resource, term_set))
     return {
         "schema_version": CENTRAL_SEARCH_SCHEMA_VERSION,

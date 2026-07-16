@@ -148,6 +148,52 @@ def test_sidecar_health_propagates_background_partial(
         server.server_close()
 
 
+def test_fast_artifact_sync_does_not_run_routes_llm_or_full_sync(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    write_runtime_config(home, "http://central.invalid")
+    sidecar = LocalSidecar(home, tmp_path / "team")
+    identity = sidecar.state.register_identity(
+        "gz1270",
+        team_id="team-a",
+    )
+    calls = {"registration": 0, "artifact_sync": 0}
+
+    def register(_identity):
+        assert _identity == identity
+        calls["registration"] += 1
+        return {"status": "ok"}
+
+    def artifact_sync(_identity):
+        assert _identity == identity
+        calls["artifact_sync"] += 1
+        return {"status": "ok", "artifact": {"receipts": 1}}
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("fast_artifact_sync_must_not_run_route_or_full_sync")
+
+    monkeypatch.setattr(sidecar, "_register_owner_endpoint", register)
+    monkeypatch.setattr(
+        sidecar.governance_sync,
+        "sync_artifacts_once",
+        artifact_sync,
+    )
+    monkeypatch.setattr(sidecar.governance_sync, "sync_once", forbidden)
+    monkeypatch.setattr(sidecar, "run_context_triggers", forbidden)
+    monkeypatch.setattr(sidecar, "run_background_maintenance_once", forbidden)
+
+    first = sidecar.run_fast_artifact_sync_once()
+    second = sidecar.run_fast_artifact_sync_once()
+
+    assert first["status"] == "ok"
+    assert second["status"] == "ok"
+    assert first["contains_route_work"] is False
+    assert first["contains_llm_work"] is False
+    assert calls == {"registration": 1, "artifact_sync": 2}
+
+
 def test_service_reconcile_refreshes_owner_endpoint_without_new_publish(
     tmp_path: Path,
 ) -> None:

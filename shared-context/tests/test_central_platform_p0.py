@@ -860,7 +860,7 @@ def test_generic_search_reads_only_validated_immutable_generation(
     # contains plausible index files from an interrupted/old build.
     broker.store.write_json(
         broker.paths.team_search_index / "version.json",
-        {"schema_version": "central_search.v6"},
+        {"schema_version": "central_search.v8"},
     )
     broker.paths.team_search_current.unlink()
     with pytest.raises(

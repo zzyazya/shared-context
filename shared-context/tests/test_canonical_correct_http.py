@@ -279,9 +279,10 @@ def test_two_pc_canonical_correct_is_local_draft_then_http_proposal(
 
     monkeypatch.setattr(UserDistillationLLM, "owner_draft", owner_draft)
     monkeypatch.setenv(
-        "SHARED_CONTEXT_CENTRAL_MAINTENANCE_POLL_SECONDS",
+        "SHARED_CONTEXT_CENTRAL_LLM_POLL_SECONDS",
         "60",
     )
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_FAST_POLL_SECONDS", "60")
     central_team = tmp_path / "central-team"
     broker = start_broker(central_team)
     broker.governance_control_plane.proposal_engine.strategies[
@@ -488,9 +489,10 @@ def test_two_pc_project_scoped_canonical_correct_preserves_scope_attestation(
 
     monkeypatch.setattr(UserDistillationLLM, "owner_draft", owner_draft)
     monkeypatch.setenv(
-        "SHARED_CONTEXT_CENTRAL_MAINTENANCE_POLL_SECONDS",
+        "SHARED_CONTEXT_CENTRAL_LLM_POLL_SECONDS",
         "60",
     )
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_FAST_POLL_SECONDS", "60")
     central_team = tmp_path / "central-team-project"
     broker = start_broker(central_team)
     base_url = f"http://127.0.0.1:{broker.server_port}"
@@ -625,9 +627,10 @@ def test_canonical_correct_rejects_invalid_scope_attestations_before_business_wr
         owner_draft_must_not_run,
     )
     monkeypatch.setenv(
-        "SHARED_CONTEXT_CENTRAL_MAINTENANCE_POLL_SECONDS",
+        "SHARED_CONTEXT_CENTRAL_LLM_POLL_SECONDS",
         "60",
     )
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_FAST_POLL_SECONDS", "60")
     central_team = tmp_path / "central-team-invalid-scopes"
     broker = start_broker(central_team)
     base_url = f"http://127.0.0.1:{broker.server_port}"

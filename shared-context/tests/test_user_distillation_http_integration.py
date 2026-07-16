@@ -277,7 +277,8 @@ def test_automatic_user_distillation_cross_endpoint_http_round_trip(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_MAINTENANCE_POLL_SECONDS", "60")
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_POLL_SECONDS", "60")
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_FAST_POLL_SECONDS", "60")
     deterministic = DeterministicUserDistillation()
     monkeypatch.setattr(
         UserDistillationLLM,

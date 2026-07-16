@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -15,6 +17,9 @@ from shared_context.central.artifact_registry import (
     CentralArtifactConflict,
     CentralArtifactRegistry,
     command_payload_hash,
+)
+from shared_context.central.control_plane import (
+    CentralGovernanceControlPlane,
 )
 from shared_context.plugin.artifact_registry import artifact_route_view_id
 
@@ -484,6 +489,162 @@ def test_artifact_steward_is_async_durable_and_updates_exact_view_projection(
         ).fetchone()[0] == 2
 
 
+def test_control_plane_runs_independent_artifact_steward_llms_concurrently(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    control = CentralGovernanceControlPlane(tmp_path / "central")
+    actor = _principal(maintainer=True)
+    for ordinal in range(4):
+        payload = _publish_payload(
+            title=f"Concurrent artifact {ordinal}",
+            local_revision=1,
+            artifact_view_revision=1,
+        )
+        local_id = f"local-artifact-{ordinal}"
+        payload.update(
+            {
+                "local_artifact_id": local_id,
+                "local_binding_id": f"local-binding-{ordinal}",
+                "canonical_key": f"concurrent-artifact-{ordinal}",
+                "artifact_view_id": artifact_route_view_id(
+                    local_id,
+                    "project_context_assets",
+                    WORKSPACE_SCOPE,
+                ),
+            }
+        )
+        receipt = _submit(
+            control.artifact_registry,
+            f"publish-concurrent-{ordinal}",
+            payload,
+            actor,
+        )
+        assert receipt["terminal_status"] == "completed"
+
+    state = {"active": 0, "maximum": 0}
+    state_lock = threading.Lock()
+
+    def steward(_task, _payload):
+        with state_lock:
+            state["active"] += 1
+            state["maximum"] = max(
+                state["maximum"],
+                state["active"],
+            )
+        time.sleep(0.08)
+        with state_lock:
+            state["active"] -= 1
+        return {
+            "schema_version": "central_steward.v2",
+            "summary": "Concurrent governed summary",
+            "tags": ["concurrent"],
+            "intents": ["parallel governance"],
+            "examples": [],
+            "view_route": "capabilities",
+            "reason": "Independent resource.",
+            "recommend_reason": "Concurrent classification.",
+            "applicability": ["independent resources"],
+            "anti_applicability": [],
+            "risk_flags": [],
+            "confidence": 0.95,
+            "maintenance_actions": [],
+            "duplicate_hint": {},
+        }
+
+    monkeypatch.setattr(
+        "shared_context.central.artifact_registry.central_steward_json",
+        steward,
+    )
+    result = control.process_llm_once(
+        limit_per_route=4,
+        max_concurrency=4,
+    )
+
+    assert result["artifact_steward"] == {
+        "claimed": 4,
+        "completed": 4,
+        "retryable": 0,
+        "superseded": 0,
+    }
+    assert state["maximum"] >= 2
+
+
+def test_generic_and_artifact_steward_share_one_parallel_pool(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    control = CentralGovernanceControlPlane(tmp_path / "central")
+    actor = _principal(maintainer=True)
+    payload = _publish_payload(
+        title="Cross-plane concurrency",
+        local_revision=1,
+        artifact_view_revision=1,
+    )
+    receipt = _submit(
+        control.artifact_registry,
+        "publish-cross-plane-concurrency",
+        payload,
+        actor,
+    )
+    assert receipt["terminal_status"] == "completed"
+
+    generic_started = threading.Event()
+    artifact_started = threading.Event()
+
+    class GenericBroker:
+        def process_internal_maintenance_jobs(self, limit: int):
+            assert limit > 0
+            generic_started.set()
+            assert artifact_started.wait(2)
+            return {
+                "status": "ok",
+                "processed": [{"job_id": "generic-job"}],
+                "remaining_retryable": 0,
+            }
+
+    def steward(_task, _payload):
+        artifact_started.set()
+        assert generic_started.wait(2)
+        return {
+            "schema_version": "central_steward.v2",
+            "summary": "Cross-plane governed summary",
+            "tags": ["parallel"],
+            "intents": ["cross plane governance"],
+            "examples": [],
+            "view_route": "capabilities",
+            "reason": "Independent planes can run together.",
+            "recommend_reason": "Bounded cross-plane concurrency.",
+            "applicability": ["central governance"],
+            "anti_applicability": [],
+            "risk_flags": [],
+            "confidence": 0.95,
+            "maintenance_actions": [],
+            "duplicate_hint": {},
+        }
+
+    control.broker = GenericBroker()  # type: ignore[assignment]
+    monkeypatch.setattr(
+        "shared_context.central.artifact_registry.central_steward_json",
+        steward,
+    )
+
+    result = control.process_llm_once(
+        limit_per_route=2,
+        max_concurrency=2,
+    )
+
+    assert result["generic"]["processed"] == [
+        {"job_id": "generic-job"}
+    ]
+    assert result["artifact_steward"] == {
+        "claimed": 1,
+        "completed": 1,
+        "retryable": 0,
+        "superseded": 0,
+    }
+
+
 def test_search_recall_is_bounded_and_reports_truncation(
     tmp_path: Path,
     monkeypatch,
@@ -622,6 +783,51 @@ def test_long_description_cannot_crowd_title_out_of_bounded_postings(
     assert [item["title"] for item in result["resources"]] == [
         "priority-title-needle"
     ]
+    with registry._connect() as db:
+        searchable_length = db.execute(
+            "SELECT LENGTH(searchable_text) FROM artifact_search_documents "
+            "WHERE canonical_view_id='cview_0001'"
+        ).fetchone()[0]
+    assert searchable_length <= 16_384
+
+
+def test_artifact_terms_are_stored_once_across_permission_partitions(
+    tmp_path: Path,
+) -> None:
+    registry = CentralArtifactRegistry(tmp_path / "central")
+    with registry._transaction() as db:
+        _seed_indexed_view(
+            registry,
+            db,
+            ordinal=1,
+            title="Current workflow architecture",
+        )
+        view = db.execute(
+            "SELECT * FROM canonical_artifact_views "
+            "WHERE canonical_view_id='cview_0001'"
+        ).fetchone()
+        assert view is not None
+        registry._replace_artifact_search_partitions(
+            db,
+            canonical_view_id="cview_0001",
+            partition_keys=["owner:owner", "scope:workspace-a"],
+        )
+        partition_count = db.execute(
+            "SELECT COUNT(*) FROM artifact_search_partitions "
+            "WHERE canonical_view_id='cview_0001'"
+        ).fetchone()[0]
+        posting_count = db.execute(
+            "SELECT COUNT(*) FROM artifact_search_postings "
+            "WHERE canonical_view_id='cview_0001'"
+        ).fetchone()[0]
+        distinct_token_count = db.execute(
+            "SELECT COUNT(DISTINCT token) FROM artifact_search_postings "
+            "WHERE canonical_view_id='cview_0001'"
+        ).fetchone()[0]
+
+    assert partition_count == 2
+    assert posting_count == distinct_token_count
+    assert posting_count <= 96
 
 
 def test_search_postings_replace_on_view_update_and_disappear_on_revoke(

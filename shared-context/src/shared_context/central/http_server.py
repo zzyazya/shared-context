@@ -80,10 +80,23 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
         project_records=broker.list_projects(),
         broker=broker,
     )
+    maintenance_state_lock = threading.Lock()
     maintenance_state: dict[str, Any] = {
         "status": "pending",
-        "poll_seconds": central_maintenance_poll_seconds(),
-        "runs_in_broker_worker": True,
+        "runs_in_broker_workers": True,
+        "fast": {
+            "status": "pending",
+            "poll_seconds": central_fast_maintenance_poll_seconds(),
+            "batch_size": central_fast_maintenance_batch_size(),
+            "contains_llm_work": False,
+        },
+        "llm": {
+            "status": "pending",
+            "poll_seconds": central_llm_maintenance_poll_seconds(),
+            "batch_size": central_llm_maintenance_batch_size(),
+            "max_concurrency": central_llm_maintenance_concurrency(),
+            "contains_llm_work": True,
+        },
     }
 
     def identity_for_principal(principal: AuthenticatedPrincipal) -> Identity:
@@ -181,26 +194,72 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             (project_scope.scope_ref,),
         )
 
-    def run_maintenance_worker() -> None:
-        poll = central_maintenance_poll_seconds()
+    def update_maintenance_state(
+        plane: str,
+        result: Mapping[str, Any],
+    ) -> None:
+        with maintenance_state_lock:
+            configured = dict(maintenance_state[plane])
+            maintenance_state[plane] = {
+                **configured,
+                **dict(result),
+                "completed_at": now_iso(),
+            }
+            statuses = {
+                str(maintenance_state[item].get("status", "pending"))
+                for item in ("fast", "llm")
+            }
+            maintenance_state["status"] = (
+                "error"
+                if "error" in statuses
+                else "partial"
+                if "partial" in statuses
+                else "ok"
+                if statuses == {"ok"}
+                else "pending"
+            )
+
+    def maintenance_snapshot() -> dict[str, Any]:
+        with maintenance_state_lock:
+            return {
+                **maintenance_state,
+                "fast": dict(maintenance_state["fast"]),
+                "llm": dict(maintenance_state["llm"]),
+            }
+
+    def run_fast_maintenance_worker() -> None:
+        poll = central_fast_maintenance_poll_seconds()
+        batch_size = central_fast_maintenance_batch_size()
         while not server.maintenance_stop_event.wait(poll):
             try:
-                result = governance.process_once(limit_per_route=central_maintenance_batch_size())
+                result = governance.process_fast_once(limit=batch_size)
             except Exception as exc:
                 result = {"status": "error", "error_type": type(exc).__name__, "error": str(exc)}
-            maintenance_state.clear()
-            maintenance_state.update(
-                {
-                    **result,
-                    "poll_seconds": poll,
-                    "runs_in_broker_worker": True,
+            update_maintenance_state("fast", result)
+
+    def run_llm_maintenance_worker() -> None:
+        poll = central_llm_maintenance_poll_seconds()
+        batch_size = central_llm_maintenance_batch_size()
+        concurrency = central_llm_maintenance_concurrency()
+        while not server.maintenance_stop_event.wait(poll):
+            try:
+                result = governance.process_llm_once(
+                    limit_per_route=batch_size,
+                    max_concurrency=concurrency,
+                )
+            except Exception as exc:
+                result = {
+                    "status": "error",
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
                 }
-            )
+            update_maintenance_state("llm", result)
 
     def route_get(path: str, _payload: dict[str, Any]) -> dict[str, Any]:
         if path == "/health":
+            background = maintenance_snapshot()
             maintenance_status = str(
-                maintenance_state.get("status", "pending")
+                background.get("status", "pending")
             )
             return {
                 "status": (
@@ -210,7 +269,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 ),
                 **broker_build_contract_payload(),
                 "team_home": str(broker.paths.team_root),
-                "background_maintenance": dict(maintenance_state),
+                "background_maintenance": background,
                 "storage_planes": {
                     "artifact": governance.artifact_registry.storage_status(),
                     "generated": governance.generated_repository.storage_status(),
@@ -1614,7 +1673,16 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
         headers,
         endpoint_credentials,
     )  # type: ignore[attr-defined]
-    threading.Thread(target=run_maintenance_worker, name="shared-context-central-maintenance", daemon=True).start()
+    threading.Thread(
+        target=run_fast_maintenance_worker,
+        name="shared-context-central-fast-maintenance",
+        daemon=True,
+    ).start()
+    threading.Thread(
+        target=run_llm_maintenance_worker,
+        name="shared-context-central-llm-maintenance",
+        daemon=True,
+    ).start()
     return server
 
 
@@ -1677,9 +1745,9 @@ def handbook_read_failure_payload(
 
 
 _SEARCH_PLANE_DEFAULTS: dict[str, tuple[int, str]] = {
-    "generic": (240, "central_search.v6"),
-    "artifact": (256, "sqlite_token_postings"),
-    "generated": (256, "generated_route_search.v6"),
+    "generic": (240, "central_search.v8"),
+    "artifact": (256, "sqlite_sparse_token_postings.v1"),
+    "generated": (256, "generated_route_search.v8"),
 }
 
 
@@ -1728,9 +1796,9 @@ def inspect_plane_failure_payload(
 ) -> dict[str, Any]:
     index_kinds = {
         "generic": "central_user_inspect.v1",
-        "artifact": "sqlite_token_postings",
-        "design": "generated_route_search.v6",
-        "handbook": "user_collaboration_handbook_index.v5",
+        "artifact": "sqlite_sparse_token_postings.v1",
+        "design": "generated_route_search.v8",
+        "handbook": "user_collaboration_handbook_index.v7",
     }
     budgets = {
         "generic": 240,
@@ -2463,20 +2531,59 @@ def handbook_positive_int_from_payload(
     return value
 
 
-def central_maintenance_poll_seconds() -> int:
-    raw = os.environ.get("SHARED_CONTEXT_CENTRAL_MAINTENANCE_POLL_SECONDS", "2")
+def central_fast_maintenance_poll_seconds() -> int:
+    raw = os.environ.get(
+        "SHARED_CONTEXT_CENTRAL_FAST_POLL_SECONDS",
+        "1",
+    )
+    try:
+        return max(1, min(10, int(raw)))
+    except ValueError:
+        return 1
+
+
+def central_fast_maintenance_batch_size() -> int:
+    raw = os.environ.get(
+        "SHARED_CONTEXT_CENTRAL_FAST_BATCH_SIZE",
+        "100",
+    )
+    try:
+        return max(1, min(100, int(raw)))
+    except ValueError:
+        return 100
+
+
+def central_llm_maintenance_poll_seconds() -> int:
+    raw = os.environ.get(
+        "SHARED_CONTEXT_CENTRAL_LLM_POLL_SECONDS",
+        "2",
+    )
     try:
         return max(1, min(60, int(raw)))
     except ValueError:
         return 2
 
 
-def central_maintenance_batch_size() -> int:
-    raw = os.environ.get("SHARED_CONTEXT_CENTRAL_MAINTENANCE_BATCH_SIZE", "3")
+def central_llm_maintenance_batch_size() -> int:
+    raw = os.environ.get(
+        "SHARED_CONTEXT_CENTRAL_LLM_BATCH_SIZE",
+        "32",
+    )
     try:
-        return max(1, min(20, int(raw)))
+        return max(1, min(100, int(raw)))
     except ValueError:
-        return 3
+        return 32
+
+
+def central_llm_maintenance_concurrency() -> int:
+    raw = os.environ.get(
+        "SHARED_CONTEXT_CENTRAL_LLM_CONCURRENCY",
+        "8",
+    )
+    try:
+        return max(1, min(32, int(raw)))
+    except ValueError:
+        return 8
 
 
 

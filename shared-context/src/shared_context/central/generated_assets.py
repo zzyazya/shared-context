@@ -19,8 +19,10 @@ from ..contracts.governance import (
 )
 from ..contracts.paths import ContextPaths
 from ..contracts.query import (
+    SEARCH_DOCUMENT_MAX_TERMS,
     SEARCH_QUERY_MAX_TERMS,
     bounded_search_query_terms,
+    sparse_search_document_terms,
     validate_search_query,
 )
 from ..contracts.selectors import (
@@ -43,11 +45,12 @@ from .commit_coordinator import (
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,191}$")
 _TERMINAL_OUTCOMES = {"completed", "review_required", "rejected"}
 _READ_OPERATIONS = {"summary", "search", "line_range", "full_text"}
-GENERATED_SEARCH_INDEX_SCHEMA = "generated_route_search.v6"
+GENERATED_SEARCH_INDEX_SCHEMA = "generated_route_search.v8"
 _GENERATED_SEARCH_CANDIDATE_BUDGET = 256
 _GENERATED_SEARCH_MAX_QUERY_TERMS = SEARCH_QUERY_MAX_TERMS
-_GENERATED_SEARCH_MAX_DOCUMENT_TERMS = 768
+_GENERATED_SEARCH_MAX_DOCUMENT_TERMS = SEARCH_DOCUMENT_MAX_TERMS
 _GENERATED_SEARCH_ROUTE_SCOPES = frozenset({"design_thinking"})
+_GENERATED_SEARCH_GENERATIONS_TO_KEEP = 3
 _GENERATED_CATALOG_SNAPSHOT_TTL_SECONDS = 900
 _DESIGN_SEARCH_COMPACT_MEMBER_LIMIT = 20
 _DESIGN_SEARCH_COMPACT_MEMBER_TERM_LIMIT = 12
@@ -1817,7 +1820,7 @@ class CentralGeneratedAssetRepository:
             metadata=plan_metadata,
         )
         try:
-            journal = self.coordinator.execute(plan)
+            journal = self._execute_plan(plan)
         except CommitCasConflictError as exc:
             observed_target_controls = {
                 self._heads_target(canonical_id),
@@ -1976,6 +1979,7 @@ class CentralGeneratedAssetRepository:
             "high_watermark": cursor,
             "updated_at": now_iso(),
         }
+        search_metadata: dict[str, Any] = {}
         search_commit_objects: list[CommitObject] = []
         if (
             manifest
@@ -1988,7 +1992,7 @@ class CentralGeneratedAssetRepository:
                     {},
                 )
             )
-            search_objects, _search_metadata, search_pointer = (
+            search_objects, search_metadata, search_pointer = (
                 self._build_search_generation(
                     route_scope,
                     catalog_after,
@@ -2054,6 +2058,7 @@ class CentralGeneratedAssetRepository:
                 objects,
                 receipt_payload=receipt,
                 canonical_base=canonical_base,
+                search_generation=search_metadata,
                 metadata=plan_metadata,
             ),
         )
@@ -2064,10 +2069,11 @@ class CentralGeneratedAssetRepository:
             objects=tuple(objects),
             receipt_payload=receipt,
             canonical_base=canonical_base,
+            search_generation=search_metadata,
             metadata=plan_metadata,
         )
         try:
-            return dict(self.coordinator.execute(plan)["receipt_payload"])
+            return dict(self._execute_plan(plan)["receipt_payload"])
         except CommitCasConflictError as exc:
             retryable = {
                 self._feed_state_target(route_scope),
@@ -2305,7 +2311,7 @@ class CentralGeneratedAssetRepository:
             metadata=plan_metadata,
         )
         try:
-            return dict(self.coordinator.execute(plan)["receipt_payload"])
+            return dict(self._execute_plan(plan)["receipt_payload"])
         except CommitCasConflictError as exc:
             if (
                 self._decision_has_observed_target(decision)
@@ -2477,7 +2483,7 @@ class CentralGeneratedAssetRepository:
             metadata={"route_scope": route_scope, "change_cursor": cursor, "review_resolution": True},
         )
         try:
-            return dict(self.coordinator.execute(plan)["receipt_payload"])
+            return dict(self._execute_plan(plan)["receipt_payload"])
         except CommitCasConflictError as exc:
             if exc.target_path == self._feed_state_target(route_scope) and _control_retry < 5:
                 return self.resolve_review(
@@ -3035,7 +3041,7 @@ class CentralGeneratedAssetRepository:
             metadata={"route_scope": route_scope, "change_cursor": cursor, "control_operation": operation},
         )
         try:
-            return dict(self.coordinator.execute(plan)["receipt_payload"])
+            return dict(self._execute_plan(plan)["receipt_payload"])
         except CommitCasConflictError as exc:
             retryable_controls = {
                 self._catalog_target(route_scope),
@@ -3512,7 +3518,7 @@ class CentralGeneratedAssetRepository:
             },
         )
         try:
-            return dict(self.coordinator.execute(plan)["receipt_payload"])
+            return dict(self._execute_plan(plan)["receipt_payload"])
         except CommitCasConflictError as exc:
             retryable_controls = {
                 self._catalog_target(route_scope),
@@ -4271,6 +4277,80 @@ class CentralGeneratedAssetRepository:
         }
         return objects, metadata, pointer
 
+    def _execute_plan(self, plan: CommitPlan) -> dict[str, Any]:
+        journal = self.coordinator.execute(plan)
+        generation_id = str(plan.search_generation.get("generation_id", ""))
+        route_scope = str(plan.metadata.get("route_scope", ""))
+        if generation_id and _generated_route_search_enabled(route_scope):
+            self._prune_search_generations(
+                route_scope,
+                active_generation_id=generation_id,
+            )
+        return journal
+
+    def _prune_search_generations(
+        self,
+        route_scope: str,
+        *,
+        active_generation_id: str,
+    ) -> dict[str, Any]:
+        pointer, pointer_hash = self._read_active_json_with_hash(
+            self._search_pointer_target(route_scope),
+            {},
+        )
+        if str(pointer.get("generation_id", "")) != active_generation_id:
+            return {
+                "removed_target_count": 0,
+                "deferred_target_count": 0,
+                "removed_targets": [],
+                "deferred_targets": [],
+                "skipped": True,
+                "reason": "generated_search_pointer_advanced",
+            }
+        retained: list[str] = []
+        generation_id = active_generation_id
+        while (
+            generation_id
+            and generation_id not in retained
+            and len(retained) < _GENERATED_SEARCH_GENERATIONS_TO_KEEP
+        ):
+            if re.fullmatch(r"generation_[0-9a-f]{32}", generation_id) is None:
+                raise GeneratedAssetConflictError(
+                    "generated_search_generation_id_invalid"
+                )
+            retained.append(generation_id)
+            try:
+                generation = json.loads(
+                    self.coordinator.read_committed_bytes(
+                        self._search_generation_target(
+                            route_scope,
+                            generation_id,
+                        )
+                    ).decode("utf-8")
+                )
+            except FileNotFoundError:
+                break
+            if not isinstance(generation, Mapping):
+                raise GeneratedAssetConflictError(
+                    "generated_search_generation_metadata_invalid"
+                )
+            generation_id = str(generation.get("base_generation_id", ""))
+
+        generation_root = (
+            "indexes/generated-route-search/"
+            f"{route_scope}/generations/"
+        )
+        return self.coordinator.prune_derived_immutable_targets(
+            target_prefix=generation_root,
+            retained_prefixes=[
+                f"{generation_root}{generation}/"
+                for generation in retained
+            ],
+            role="search_generation",
+            guard_target_path=self._search_pointer_target(route_scope),
+            expected_guard_content_hash=pointer_hash,
+        )
+
     def _upsert_catalog_entry(
         self,
         catalog: Mapping[str, Any],
@@ -4580,39 +4660,40 @@ class CentralGeneratedAssetRepository:
                 term_marks = ",".join("?" for _ in terms)
                 parameters = [*partitions, *terms]
                 stats = connection.execute(
-                    "SELECT COALESCE(SUM(total_count), 0) AS total_count, "
-                    "COALESCE(MAX(CASE WHEN total_count > stored_count "
-                    "THEN 1 ELSE 0 END), 0) AS truncated "
-                    "FROM posting_stats "
-                    f"WHERE partition_key IN ({partition_marks}) "
-                    f"AND term IN ({term_marks})",
+                    "SELECT COUNT(DISTINCT posting.resource_id) "
+                    "AS total_count "
+                    "FROM postings posting "
+                    "JOIN resource_partitions partition "
+                    "ON partition.resource_id=posting.resource_id "
+                    f"WHERE partition.partition_key IN ({partition_marks}) "
+                    f"AND posting.term IN ({term_marks})",
                     parameters,
                 ).fetchone()
                 rows = connection.execute(
-                    "SELECT resource_id, COUNT(DISTINCT term) AS hit_count "
-                    "FROM postings "
-                    f"WHERE partition_key IN ({partition_marks}) "
-                    f"AND term IN ({term_marks}) "
-                    "GROUP BY resource_id "
-                    "ORDER BY hit_count DESC, resource_id ASC "
+                    "SELECT posting.resource_id, "
+                    "COUNT(DISTINCT posting.term) AS hit_count "
+                    "FROM postings posting "
+                    "JOIN resource_partitions partition "
+                    "ON partition.resource_id=posting.resource_id "
+                    f"WHERE partition.partition_key IN ({partition_marks}) "
+                    f"AND posting.term IN ({term_marks}) "
+                    "GROUP BY posting.resource_id "
+                    "ORDER BY hit_count DESC, posting.resource_id ASC "
                     "LIMIT ?",
                     [*parameters, page_limit + 1],
                 ).fetchall()
             else:
                 stats = connection.execute(
-                    "SELECT COALESCE(SUM(total_count), 0) AS total_count, "
-                    "COALESCE(MAX(CASE WHEN total_count > stored_count "
-                    "THEN 1 ELSE 0 END), 0) AS truncated "
-                    "FROM partition_stats "
+                    "SELECT COUNT(DISTINCT resource_id) AS total_count "
+                    "FROM resource_partitions "
                     f"WHERE partition_key IN ({partition_marks})",
                     partitions,
                 ).fetchone()
                 rows = connection.execute(
-                    "SELECT resource_id, MIN(ordinal) AS first_ordinal "
-                    "FROM browse_candidates "
+                    "SELECT DISTINCT resource_id "
+                    "FROM resource_partitions "
                     f"WHERE partition_key IN ({partition_marks}) "
-                    "GROUP BY resource_id "
-                    "ORDER BY first_ordinal ASC, resource_id ASC "
+                    "ORDER BY resource_id ASC "
                     "LIMIT ?",
                     [*partitions, page_limit + 1],
                 ).fetchall()
@@ -4624,7 +4705,8 @@ class CentralGeneratedAssetRepository:
             return {
                 "canonical_resource_ids": ids,
                 "candidate_total_hint": int(stats["total_count"] or 0),
-                "truncated": bool(stats["truncated"]) or len(rows) > page_limit,
+                "truncated": int(stats["total_count"] or 0) > page_limit
+                or len(rows) > page_limit,
             }
         except (sqlite3.DatabaseError, KeyError, TypeError, ValueError) as exc:
             raise GeneratedAssetConflictError(
@@ -4731,22 +4813,25 @@ class CentralGeneratedAssetRepository:
                 )
             partition_marks = ",".join("?" for _ in partitions)
             stats = connection.execute(
-                "SELECT COALESCE(SUM(total_count), 0) AS total_count, "
-                "COALESCE(MAX(CASE WHEN total_count > stored_count "
-                "THEN 1 ELSE 0 END), 0) AS truncated "
-                "FROM contributor_stats "
-                f"WHERE partition_key IN ({partition_marks}) "
-                "AND contributor_user_id=?",
+                "SELECT COUNT(DISTINCT contributor.resource_id) "
+                "AS total_count "
+                "FROM contributors contributor "
+                "JOIN resource_partitions partition "
+                "ON partition.resource_id=contributor.resource_id "
+                f"WHERE partition.partition_key IN ({partition_marks}) "
+                "AND contributor.contributor_user_id=?",
                 [*partitions, contributor_user_id],
             ).fetchone()
             rows = connection.execute(
-                "SELECT resource_id, MAX(updated_at) AS newest_at, "
-                "MIN(ordinal) AS first_ordinal "
-                "FROM contributor_candidates "
-                f"WHERE partition_key IN ({partition_marks}) "
-                "AND contributor_user_id=? "
-                "GROUP BY resource_id "
-                "ORDER BY newest_at DESC, resource_id DESC "
+                "SELECT contributor.resource_id, "
+                "MAX(contributor.updated_at) AS newest_at "
+                "FROM contributors contributor "
+                "JOIN resource_partitions partition "
+                "ON partition.resource_id=contributor.resource_id "
+                f"WHERE partition.partition_key IN ({partition_marks}) "
+                "AND contributor.contributor_user_id=? "
+                "GROUP BY contributor.resource_id "
+                "ORDER BY newest_at DESC, contributor.resource_id DESC "
                 "LIMIT ?",
                 [*partitions, contributor_user_id, page_limit + 1],
             ).fetchall()
@@ -4763,7 +4848,7 @@ class CentralGeneratedAssetRepository:
                 "candidate_total_hint": int(
                     stats["total_count"] or 0
                 ),
-                "truncated": bool(stats["truncated"])
+                "truncated": int(stats["total_count"] or 0) > page_limit
                 or len(rows) > page_limit,
             }
         except (sqlite3.DatabaseError, KeyError, TypeError, ValueError) as exc:
@@ -6091,42 +6176,10 @@ def _generated_search_lexical_terms(value: Any) -> list[str]:
 
 
 def _generated_search_terms(value: str, *, limit: int) -> list[str]:
-    terms: list[str] = []
-    seen: set[str] = set()
-
-    def append(term: str) -> bool:
-        if not term or term in seen:
-            return False
-        seen.add(term)
-        terms.append(term)
-        return len(terms) >= max(1, int(limit))
-
-    bases = re.findall(
-        r"[a-z0-9]+|[\u4e00-\u9fff]+",
-        str(value).casefold(),
+    return sparse_search_document_terms(
+        [value],
+        max_terms=limit,
     )
-    # Index exact English and short object/module lexical units first.
-    for base in bases:
-        is_cjk = bool(re.fullmatch(r"[\u4e00-\u9fff]+", base))
-        if (not is_cjk or len(base) <= 8) and append(base):
-            return terms
-    cjk_bases = [
-        base
-        for base in bases
-        if re.fullmatch(r"[\u4e00-\u9fff]+", base)
-    ]
-    for width in (2, 3, 4):
-        max_start = max(
-            (len(base) - width for base in cjk_bases),
-            default=-1,
-        )
-        for start in range(max_start + 1):
-            for base in cjk_bases:
-                if start + width > len(base):
-                    continue
-                if append(base[start : start + width]):
-                    return terms
-    return terms
 
 
 def _generated_binding_receipts(
@@ -6298,26 +6351,29 @@ def _generated_search_sqlite_bytes(
     generation_id: str,
     documents: Sequence[Mapping[str, Any]],
 ) -> bytes:
-    partition_resources: dict[str, set[str]] = {}
-    contributor_partition_resources: dict[
-        tuple[str, str], dict[str, str]
-    ] = {}
-    postings: dict[tuple[str, str], set[str]] = {}
+    resource_partitions: set[tuple[str, str]] = set()
+    contributor_resources: dict[tuple[str, str], str] = {}
+    postings: dict[str, set[str]] = {}
     for document in documents:
         resource_id = str(document.get("canonical_resource_id", ""))
         if not _SAFE_ID.fullmatch(resource_id):
             raise GeneratedAssetValidationError(
                 "generated_search_document_resource_id_invalid"
             )
-        searchable = _canonical_json(
-            {
-                "subject": document.get("subject", ""),
-                "summary": document.get("summary", ""),
-                "evolution_excerpt": document.get(
-                    "evolution_excerpt", ""
-                ),
-                "module_terms": document.get("module_terms", []),
-                "artifact_member_terms": [
+        terms = sparse_search_document_terms(
+            [
+                [
+                    document.get("subject", ""),
+                    document.get("canonical_name", ""),
+                    document.get("object_aliases", []),
+                ],
+                [
+                    document.get("design_domain", ""),
+                    document.get("object_kind", ""),
+                    document.get("design_object_key", ""),
+                ],
+                document.get("module_terms", []),
+                [
                     value
                     for member in document.get("artifact_members", [])
                     if isinstance(member, Mapping)
@@ -6327,21 +6383,15 @@ def _generated_search_sqlite_bytes(
                     )
                     if isinstance(value, str)
                 ],
-                "tags": document.get("tags", []),
-                "intents": document.get("intents", []),
-                "question_types": document.get("question_types", []),
-                "design_domain": document.get("design_domain", ""),
-                "object_kind": document.get("object_kind", ""),
-                "design_object_key": document.get(
-                    "design_object_key", ""
-                ),
-                "canonical_name": document.get("canonical_name", ""),
-                "object_aliases": document.get("object_aliases", []),
-            }
-        )
-        terms = _generated_search_terms(
-            searchable,
-            limit=_GENERATED_SEARCH_MAX_DOCUMENT_TERMS,
+                document.get("tags", []),
+                [
+                    document.get("intents", []),
+                    document.get("question_types", []),
+                ],
+                document.get("summary", ""),
+                document.get("evolution_excerpt", ""),
+            ],
+            max_terms=_GENERATED_SEARCH_MAX_DOCUMENT_TERMS,
         )
         contributor_user_ids = [
             str(item)
@@ -6355,15 +6405,13 @@ def _generated_search_sqlite_bytes(
                 "generated_search_contributor_user_ids_invalid"
             )
         for partition in _generated_search_partitions(document):
-            partition_resources.setdefault(partition, set()).add(resource_id)
-            for contributor_user_id in contributor_user_ids:
-                contributor_partition_resources.setdefault(
-                    (partition, contributor_user_id), {}
-                )[resource_id] = str(document.get("updated_at", ""))
-            for term in terms:
-                postings.setdefault((partition, term), set()).add(
-                    resource_id
-                )
+            resource_partitions.add((partition, resource_id))
+        for contributor_user_id in contributor_user_ids:
+            contributor_resources[(contributor_user_id, resource_id)] = str(
+                document.get("updated_at", "")
+            )
+        for term in terms:
+            postings.setdefault(term, set()).add(resource_id)
 
     connection = sqlite3.connect(":memory:")
     try:
@@ -6376,46 +6424,25 @@ def _generated_search_sqlite_bytes(
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             ) WITHOUT ROWID;
+            CREATE TABLE resource_partitions (
+                partition_key TEXT NOT NULL,
+                resource_id TEXT NOT NULL,
+                PRIMARY KEY (partition_key, resource_id)
+            ) WITHOUT ROWID;
+            CREATE INDEX resource_partition_by_resource
+                ON resource_partitions(resource_id, partition_key);
             CREATE TABLE postings (
-                partition_key TEXT NOT NULL,
                 term TEXT NOT NULL,
                 resource_id TEXT NOT NULL,
-                PRIMARY KEY (partition_key, term, resource_id)
+                PRIMARY KEY (term, resource_id)
             ) WITHOUT ROWID;
-            CREATE TABLE posting_stats (
-                partition_key TEXT NOT NULL,
-                term TEXT NOT NULL,
-                total_count INTEGER NOT NULL,
-                stored_count INTEGER NOT NULL,
-                PRIMARY KEY (partition_key, term)
-            ) WITHOUT ROWID;
-            CREATE TABLE browse_candidates (
-                partition_key TEXT NOT NULL,
-                ordinal INTEGER NOT NULL,
-                resource_id TEXT NOT NULL,
-                PRIMARY KEY (partition_key, ordinal)
-            ) WITHOUT ROWID;
-            CREATE TABLE partition_stats (
-                partition_key TEXT PRIMARY KEY,
-                total_count INTEGER NOT NULL,
-                stored_count INTEGER NOT NULL
-            ) WITHOUT ROWID;
-            CREATE TABLE contributor_candidates (
-                partition_key TEXT NOT NULL,
+            CREATE INDEX postings_by_resource
+                ON postings(resource_id, term);
+            CREATE TABLE contributors (
                 contributor_user_id TEXT NOT NULL,
-                ordinal INTEGER NOT NULL,
                 resource_id TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                PRIMARY KEY (
-                    partition_key, contributor_user_id, ordinal
-                )
-            ) WITHOUT ROWID;
-            CREATE TABLE contributor_stats (
-                partition_key TEXT NOT NULL,
-                contributor_user_id TEXT NOT NULL,
-                total_count INTEGER NOT NULL,
-                stored_count INTEGER NOT NULL,
-                PRIMARY KEY (partition_key, contributor_user_id)
+                PRIMARY KEY (contributor_user_id, resource_id)
             ) WITHOUT ROWID;
             """
         )
@@ -6431,82 +6458,31 @@ def _generated_search_sqlite_bytes(
                 ),
             ],
         )
-        for partition, resource_ids in sorted(
-            partition_resources.items()
-        ):
-            ordered = sorted(resource_ids)
-            stored = ordered[:_GENERATED_SEARCH_CANDIDATE_BUDGET]
-            connection.execute(
-                "INSERT INTO partition_stats("
-                "partition_key, total_count, stored_count) VALUES(?, ?, ?)",
-                (partition, len(ordered), len(stored)),
-            )
-            connection.executemany(
-                "INSERT INTO browse_candidates("
-                "partition_key, ordinal, resource_id) VALUES(?, ?, ?)",
-                [
-                    (partition, index, resource_id)
-                    for index, resource_id in enumerate(stored)
-                ],
-            )
-        for (
-            partition,
-            contributor_user_id,
-        ), resources_by_id in sorted(
-            contributor_partition_resources.items()
-        ):
-            ordered = sorted(
-                resources_by_id,
-                key=lambda resource_id: (
-                    resources_by_id[resource_id],
-                    resource_id,
-                ),
-                reverse=True,
-            )
-            stored = ordered[:_GENERATED_SEARCH_CANDIDATE_BUDGET]
-            connection.execute(
-                "INSERT INTO contributor_stats("
-                "partition_key, contributor_user_id, total_count, "
-                "stored_count) VALUES(?, ?, ?, ?)",
-                (
-                    partition,
+        connection.executemany(
+            "INSERT INTO resource_partitions("
+            "partition_key, resource_id) VALUES(?, ?)",
+            sorted(resource_partitions),
+        )
+        connection.executemany(
+            "INSERT INTO contributors("
+            "contributor_user_id, resource_id, updated_at) "
+            "VALUES(?, ?, ?)",
+            [
+                (contributor_user_id, resource_id, updated_at)
+                for (
                     contributor_user_id,
-                    len(ordered),
-                    len(stored),
-                ),
-            )
-            connection.executemany(
-                "INSERT INTO contributor_candidates("
-                "partition_key, contributor_user_id, ordinal, "
-                "resource_id, updated_at) VALUES(?, ?, ?, ?, ?)",
-                [
-                    (
-                        partition,
-                        contributor_user_id,
-                        index,
-                        resource_id,
-                        resources_by_id[resource_id],
-                    )
-                    for index, resource_id in enumerate(stored)
-                ],
-            )
-        for (partition, term), resource_ids in sorted(postings.items()):
-            ordered = sorted(resource_ids)
-            stored = ordered[:_GENERATED_SEARCH_CANDIDATE_BUDGET]
-            connection.execute(
-                "INSERT INTO posting_stats("
-                "partition_key, term, total_count, stored_count) "
-                "VALUES(?, ?, ?, ?)",
-                (partition, term, len(ordered), len(stored)),
-            )
-            connection.executemany(
-                "INSERT INTO postings("
-                "partition_key, term, resource_id) VALUES(?, ?, ?)",
-                [
-                    (partition, term, resource_id)
-                    for resource_id in stored
-                ],
-            )
+                    resource_id,
+                ), updated_at in sorted(contributor_resources.items())
+            ],
+        )
+        connection.executemany(
+            "INSERT INTO postings(term, resource_id) VALUES(?, ?)",
+            [
+                (term, resource_id)
+                for term, resource_ids in sorted(postings.items())
+                for resource_id in sorted(resource_ids)
+            ],
+        )
         connection.commit()
         return bytes(connection.serialize())
     finally:

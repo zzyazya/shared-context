@@ -2,13 +2,13 @@
 
 本目录从拆分前的 `../确定性上下文加载MVP技术方案.md` 按开发职责拆出详细内容，并按每个模块的阅读路径重新编排标题、导语和交叉引用。原文件保留框架、模块索引和开发导航；需要进入某个功能面时，只加载对应模块，避免一次性加载整份大文档。
 
-当前正式口径：通用 Context Resource 与 Design Generated 的使用端召回走中央服 `/resources/search`，版本探针走 `/resources/search-meta`；不保留 `/resources/list`、全量可见目录缓存或本地全量 manifest 遍历作为搜索路径。User Knowledge Card 不进入该通用入口：中央分支只走 `/user-handbook/search`、`/user-handbook/read-exact` 和 `/user-handbook/resolve-step-components`，当前 owner 的本机分支由 Sidecar 直接查询 `local_user_handbook_index.v2`，不经过中央 HTTP。
+当前正式口径：通用 Context Resource 与 Design Generated 的使用端召回走中央服 `/resources/search`，版本探针走 `/resources/search-meta`；不保留 `/resources/list`、全量可见目录缓存或本地全量 manifest 遍历作为搜索路径。User Knowledge Card 不进入该通用入口：中央分支只走 `/user-handbook/search`、`/user-handbook/read-exact` 和 `/user-handbook/resolve-step-components`，当前 owner 的本机分支由 Sidecar 直接查询 `local_user_handbook_index.v3`，不经过中央 HTTP。
 
-当前实现的硬版本契约为：Generic `central_search.v6`、Design `generated_route_search.v6`、Artifact local / central v11、User state schema 13 / Admission v3、中央 Handbook v5、本机 Handbook v2。主搜索使用 `exact_resource_selector.v1`；User 本机 / 中央读取统一使用 `user_handbook_read_selector.v1`；Design member 与 Generated 正文分别使用 `design_member_read.v1`、`canonical_generated_exact_read_response.v1` 闭合响应。缺失、stale、字段多余或 echo 错配都 fail-closed。
+当前实现的硬版本契约为：Generic `central_search.v8`、Design `generated_route_search.v8`、Artifact local v11 / central v12、User state schema 13 / Admission v3、中央 Handbook v7、本机 Handbook v3。持久搜索统一采用每 document 96、每字段 24 的稀疏词元预算，并将词元与权限 partition 分开。主搜索使用 `exact_resource_selector.v1`；User 本机 / 中央读取统一使用 `user_handbook_read_selector.v1`；Design member 与 Generated 正文分别使用 `design_member_read.v1`、`canonical_generated_exact_read_response.v1` 闭合响应。缺失、stale、字段多余或 echo 错配都 fail-closed。
 
 中央服按 Generic、Artifact、Generated 三个权威数据面隔离存储，再由 Broker 聚合搜索结果；User Handbook 是 Generated 事实上的独立召回平面，不是第四套权威资产库。`ContextPaths.ensure()` 只创建 team root，业务目录按首次真实写入懒创建；空目录不存在不代表中央 LLM、搜索或治理能力被删除。
 
-四个召回平面是 Generic、Artifact、Design、Handbook。`/resources/search`、`/resources/search-meta` 与 `/users/inspect` 按数据面分源返回；任一数据面不可用时保留健康结果并显式返回 `partial`，不披露不可见数量，也不缓存 partial 响应。当前 owner 的 User 搜索融合本机 v2 与中央 v5；中央离线时本机正式 revision 仍可 exact-read，但结果标记中央新鲜度未核验。共享 scope 搜索分区固定包含 scope ref、ACL version 与 lifecycle epoch。所有 search/meta/inspect/health 请求只读已维护索引或 O(1) hint，重建只发生在启动 / 后台 maintenance。
+四个召回平面是 Generic、Artifact、Design、Handbook。`/resources/search`、`/resources/search-meta` 与 `/users/inspect` 按数据面分源返回；任一数据面不可用时保留健康结果并显式返回 `partial`，不披露不可见数量，也不缓存 partial 响应。当前 owner 的 User 搜索融合本机 v3 与中央 v7；中央离线时本机正式 revision 仍可 exact-read，但结果标记中央新鲜度未核验。共享 scope 搜索分区固定包含 scope ref、ACL version 与 lifecycle epoch。所有 search/meta/inspect/health 请求只读已维护索引或 O(1) hint，重建只发生在启动 / 后台 maintenance。
 
 所有 query 与渐进读取入口统一限制 2000 字符、24 个工作词；durable audit / diagnostic 只保存 query hash、长度和词数，不保存 raw query。同一真实会话的 native transcript / Hook Inbox 只按可信 opaque transcript、session 或 window ref 折叠为一个逻辑 cluster，不做跨任务全局内容去重。
 

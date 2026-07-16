@@ -27,15 +27,17 @@ from ..contracts.risk import (
     risk_score_penalty,
 )
 from ..contracts.query import (
+    SEARCH_DOCUMENT_MAX_TERMS,
     SEARCH_QUERY_MAX_TERMS,
     bounded_search_query_terms,
+    sparse_search_document_terms,
 )
 from ..contracts.utils import now_iso, sha256_text
 from .registry import filter_duplicate_hint, validate_steward_decision
 from .steward_llm import central_steward_json
 
 
-SCHEMA_VERSION = "central_artifact_registry.v11"
+SCHEMA_VERSION = "central_artifact_registry.v12"
 COMMAND_OPERATIONS = frozenset(
     {
         "publish_manifest",
@@ -67,10 +69,11 @@ ARTIFACT_COMMAND_MAX_DEPTH = 8
 ARTIFACT_COMMAND_MAX_ARRAY_ITEMS = 100
 ARTIFACT_COMMAND_MAX_STRING_BYTES = 24_000
 ARTIFACT_SEARCH_CANDIDATE_SCAN_BUDGET = 256
-ARTIFACT_SEARCH_INDEX_KIND = "sqlite_token_postings"
+ARTIFACT_SEARCH_INDEX_KIND = "sqlite_sparse_token_postings.v1"
 ARTIFACT_SEARCH_MAX_QUERY_TERMS = SEARCH_QUERY_MAX_TERMS
-ARTIFACT_SEARCH_MAX_RECALL_TERMS = 64
-ARTIFACT_SEARCH_MAX_DOCUMENT_TERMS = 768
+ARTIFACT_SEARCH_MAX_RECALL_TERMS = SEARCH_QUERY_MAX_TERMS
+ARTIFACT_SEARCH_MAX_DOCUMENT_TERMS = SEARCH_DOCUMENT_MAX_TERMS
+ARTIFACT_SEARCH_MAX_TEXT_CHARS = 16_384
 ARTIFACT_STEWARD_MAX_CANDIDATES = 12
 ARTIFACT_STEWARD_MIN_APPLY_CONFIDENCE = 0.45
 ARTIFACT_COMMAND_RETRY_BASE_SECONDS = 30
@@ -519,9 +522,8 @@ class CentralArtifactRegistry:
                 ) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS artifact_search_postings(
                     token TEXT NOT NULL,
-                    partition_key TEXT NOT NULL,
                     canonical_view_id TEXT NOT NULL REFERENCES artifact_search_documents(canonical_view_id) ON DELETE CASCADE,
-                    PRIMARY KEY(token, partition_key, canonical_view_id)
+                    PRIMARY KEY(token, canonical_view_id)
                 ) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS artifact_steward_jobs(
                     job_id TEXT PRIMARY KEY,
@@ -663,7 +665,7 @@ class CentralArtifactRegistry:
                 "canonical_view_id", "partition_key",
             },
             "artifact_search_postings": {
-                "token", "partition_key", "canonical_view_id",
+                "token", "canonical_view_id",
             },
             "artifact_steward_jobs": {
                 "job_id", "canonical_view_id", "canonical_resource_id",
@@ -1910,10 +1912,9 @@ class CentralArtifactRegistry:
             )
         )
         normalized_tokens = _artifact_search_query_terms(query)
-        recall_tokens = _artifact_search_posting_tokens(
-            " ".join(normalized_tokens),
-            limit=ARTIFACT_SEARCH_MAX_RECALL_TERMS,
-        )
+        recall_tokens = normalized_tokens[
+            :ARTIFACT_SEARCH_MAX_RECALL_TERMS
+        ]
         partition_keys = _artifact_search_principal_partitions(principal)
         with closing(self._connect()) as db:
             high = int(
@@ -2267,14 +2268,17 @@ class CentralArtifactRegistry:
             ).fetchall()
         if not recall_tokens:
             return []
-        # Each posting lookup is independently limited and uses the
-        # (token, canonical_view_id) primary key.  Round-robin union keeps one
+        # Each posting lookup is independently limited and joins the small
+        # token/view vocabulary to the caller's current ACL partitions.
+        # Round-robin union keeps one
         # common query term from consuming the whole recall budget while
         # ensuring the index itself never walks an unbounded match set.
         by_token = [
             db.execute(
                 """SELECT posting.canonical_view_id
-                   FROM artifact_search_postings AS posting"""
+                   FROM artifact_search_postings AS posting
+                   JOIN artifact_search_partitions AS partition
+                     ON partition.canonical_view_id=posting.canonical_view_id"""
                 + (
                     " JOIN canonical_artifact_views AS view"
                     " ON view.canonical_view_id=posting.canonical_view_id"
@@ -2282,7 +2286,7 @@ class CentralArtifactRegistry:
                     else ""
                 )
                 + """ WHERE posting.token=?
-                   AND posting.partition_key IN ("""
+                   AND partition.partition_key IN ("""
                 + partition_marks
                 + ") "
                 + (
@@ -2333,9 +2337,14 @@ class CentralArtifactRegistry:
         steward_projection: Mapping[str, Any] | None = None,
         updated_at: str,
     ) -> None:
-        searchable_text = _artifact_searchable_text(
-            _artifact_search_projection(manifest, steward_projection),
+        projection = _artifact_search_projection(
             manifest,
+            steward_projection,
+        )
+        searchable_text = _artifact_searchable_text(projection, manifest)
+        recall_terms = sparse_search_document_terms(
+            _artifact_search_recall_fields(projection, manifest),
+            max_terms=ARTIFACT_SEARCH_MAX_DOCUMENT_TERMS,
         )
         db.execute(
             """INSERT INTO artifact_search_documents(
@@ -2355,11 +2364,15 @@ class CentralArtifactRegistry:
                 updated_at,
             ),
         )
+        self._replace_artifact_search_terms(
+            db,
+            canonical_view_id=canonical_view_id,
+            tokens=recall_terms,
+        )
         self._replace_artifact_search_partitions(
             db,
             canonical_view_id=canonical_view_id,
             partition_keys=partition_keys,
-            searchable_text=searchable_text,
         )
 
     @staticmethod
@@ -2666,7 +2679,6 @@ class CentralArtifactRegistry:
         *,
         canonical_view_id: str,
         partition_keys: Sequence[str],
-        searchable_text: str,
     ) -> None:
         normalized_partitions = sorted(
             {
@@ -2677,10 +2689,6 @@ class CentralArtifactRegistry:
         )
         db.execute(
             "DELETE FROM artifact_search_partitions WHERE canonical_view_id=?",
-            (canonical_view_id,),
-        )
-        db.execute(
-            "DELETE FROM artifact_search_postings WHERE canonical_view_id=?",
             (canonical_view_id,),
         )
         if not normalized_partitions:
@@ -2694,18 +2702,26 @@ class CentralArtifactRegistry:
                 for partition_key in normalized_partitions
             ),
         )
-        tokens = _artifact_search_posting_tokens(
-            searchable_text,
-            limit=ARTIFACT_SEARCH_MAX_DOCUMENT_TERMS,
+
+    @staticmethod
+    def _replace_artifact_search_terms(
+        db: sqlite3.Connection,
+        *,
+        canonical_view_id: str,
+        tokens: Sequence[str],
+    ) -> None:
+        db.execute(
+            "DELETE FROM artifact_search_postings WHERE canonical_view_id=?",
+            (canonical_view_id,),
         )
         db.executemany(
             """INSERT INTO artifact_search_postings(
-                   token, partition_key, canonical_view_id)
-               VALUES(?,?,?)""",
+                   token, canonical_view_id)
+               VALUES(?,?)""",
             (
-                (token, partition_key, canonical_view_id)
-                for partition_key in normalized_partitions
-                for token in tokens
+                (str(token), canonical_view_id)
+                for token in dict.fromkeys(tokens)
+                if str(token)
             ),
         )
 
@@ -2720,8 +2736,7 @@ class CentralArtifactRegistry:
                       view.visibility, view.owner_user_id,
                       view.governed_scope_ref, view.view_revision,
                       artifact.canonical_record_revision,
-                      artifact.full_content_digest,
-                      document.searchable_text
+                      artifact.full_content_digest
                FROM canonical_artifact_views AS view
                JOIN canonical_artifacts AS artifact
                  ON artifact.canonical_resource_id=view.canonical_resource_id
@@ -2741,17 +2756,11 @@ class CentralArtifactRegistry:
                 "WHERE canonical_view_id=?",
                 (canonical_view_id,),
             )
-            db.execute(
-                "DELETE FROM artifact_search_postings "
-                "WHERE canonical_view_id=?",
-                (canonical_view_id,),
-            )
             return
         self._replace_artifact_search_partitions(
             db,
             canonical_view_id=canonical_view_id,
             partition_keys=partitions,
-            searchable_text=str(row["searchable_text"]),
         )
 
     def get_visible_resource(
@@ -6142,49 +6151,6 @@ def _artifact_search_query_terms(query: Any) -> list[str]:
         raise CentralArtifactConflict(str(exc)) from exc
 
 
-def _artifact_search_posting_tokens(
-    value: str,
-    *,
-    limit: int,
-) -> list[str]:
-    result: list[str] = []
-    seen: set[str] = set()
-
-    def append(term: str) -> bool:
-        if not term or term in seen:
-            return False
-        seen.add(term)
-        result.append(term)
-        return len(result) >= max(1, int(limit))
-
-    bases = re.findall(
-        r"[a-z0-9]+|[\u4e00-\u9fff]+",
-        str(value).casefold(),
-    )
-    # Put every exact lexical unit in the index before spending the bounded
-    # remainder on substrings.  A long first field must not crowd every later
-    # title/tag/scope signal out of the document budget.
-    for base in bases:
-        if append(base):
-            return result
-    for width in range(1, 9):
-        max_start = max(
-            (len(base) - width for base in bases),
-            default=-1,
-        )
-        for start in range(max_start + 1):
-            for base in bases:
-                is_cjk = bool(
-                    re.fullmatch(r"[\u4e00-\u9fff]+", base)
-                )
-                minimum = 1 if is_cjk else 2
-                if width < minimum or start + width > len(base):
-                    continue
-                if append(base[start : start + width]):
-                    return result
-    return result
-
-
 def _artifact_search_principal_partitions(
     principal: AuthenticatedArtifactPrincipal,
 ) -> list[str]:
@@ -6372,7 +6338,67 @@ def _artifact_searchable_text(
             projection.get("central_risk_flags", []), 1024
         ),
     ]
-    return "\n".join(part for part in parts if part).casefold()
+    return "\n".join(part for part in parts if part).casefold()[
+        :ARTIFACT_SEARCH_MAX_TEXT_CHARS
+    ]
+
+
+def _artifact_search_recall_fields(
+    projection: Mapping[str, Any],
+    manifest: Mapping[str, Any],
+) -> list[Any]:
+    raw_index = projection.get("content_index", {})
+    content_index = (
+        dict(raw_index) if isinstance(raw_index, Mapping) else {}
+    )
+    raw_source_index = manifest.get("content_index", {})
+    source_index = (
+        dict(raw_source_index)
+        if isinstance(raw_source_index, Mapping)
+        else {}
+    )
+    return [
+        [
+            projection.get("title", ""),
+            manifest.get("canonical_name", ""),
+            manifest.get("binding_display", ""),
+        ],
+        [
+            projection.get("resource_type", ""),
+            manifest.get("route_scope", ""),
+            manifest.get("project_context_role", ""),
+            manifest.get("artifact_role", ""),
+            manifest.get("document_role", ""),
+            manifest.get("design_domain", ""),
+            manifest.get("object_kind", ""),
+        ],
+        [content_index.get("tags", []), source_index.get("tags", [])],
+        [
+            content_index.get("intents", []),
+            source_index.get("intents", []),
+        ],
+        [
+            manifest.get("module_terms", []),
+            manifest.get("design_object_key", ""),
+            manifest.get("parent_object_key", ""),
+            manifest.get("route_claims", []),
+        ],
+        [
+            content_index.get("summary", ""),
+            source_index.get("summary", ""),
+        ],
+        [
+            content_index.get("examples", []),
+            source_index.get("examples", []),
+            projection.get("description", ""),
+        ],
+        [
+            projection.get("central_directory_class", ""),
+            projection.get("central_recommend_reason", ""),
+            projection.get("central_applicability", []),
+            projection.get("central_anti_applicability", []),
+        ],
+    ]
 
 
 def _bounded_artifact_search_text(value: Any, limit: int) -> str:

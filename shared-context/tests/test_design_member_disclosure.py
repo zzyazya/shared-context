@@ -207,7 +207,8 @@ def test_design_member_http_search_progressive_read_and_fail_closed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_MAINTENANCE_POLL_SECONDS", "60")
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_POLL_SECONDS", "60")
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_FAST_POLL_SECONDS", "60")
     server = start_broker(tmp_path / "central-team")
     try:
         (
