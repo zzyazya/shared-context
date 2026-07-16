@@ -5,6 +5,9 @@ from pathlib import Path
 
 import pytest
 
+from shared_context.contracts.artifact_access import (
+    artifact_read_installation_proof_digest,
+)
 from shared_context.central.artifact_registry import (
     ARTIFACT_SEARCH_CANDIDATE_SCAN_BUDGET,
     ARTIFACT_SEARCH_INDEX_KIND,
@@ -110,6 +113,74 @@ def _submit(
     return registry.process_submitted_command(command_id, actor)
 
 
+def _ack_publish_grant(
+    registry: CentralArtifactRegistry,
+    actor: AuthenticatedArtifactPrincipal,
+    *,
+    canonical_view_id: str = "",
+) -> None:
+    directive = next(
+        item
+        for item in registry.pending_read_grant_directives(actor)
+        if not canonical_view_id
+        or item["canonical_view_id"] == canonical_view_id
+    )
+    local_effect = {
+        "grant_id": directive["grant_id"],
+        "grant_revision": directive["grant_revision"],
+        "canonical_resource_id": directive["canonical_resource_id"],
+        "canonical_view_id": directive["canonical_view_id"],
+        "canonical_view_revision": directive["canonical_view_revision"],
+        "artifact_view_id": directive["artifact_view_id"],
+        "artifact_view_revision": directive[
+            "expected_artifact_view_revision"
+        ],
+        "route_scope": directive["route_scope"],
+        "governed_scope_ref": directive["governed_scope_ref"],
+        "source_binding_id": directive["source_binding_id"],
+        "source_binding_revision": directive[
+            "expected_source_binding_revision"
+        ],
+        "local_artifact_id": directive["local_artifact_id"],
+        "local_binding_id": directive["local_binding_id"],
+        "local_record_revision": directive[
+            "expected_local_record_revision"
+        ],
+        "full_content_digest": directive["expected_full_content_digest"],
+        "scope_ref": directive["scope_ref"],
+        "acl_version": directive["acl_version"],
+        "scope_lifecycle_epoch": directive["scope_lifecycle_epoch"],
+        "operations": sorted(directive["operations"]),
+        "directive_digest": directive["directive_digest"],
+        "installation_state": "active",
+    }
+    local_effect["installation_proof_digest"] = (
+        artifact_read_installation_proof_digest(local_effect)
+    )
+    registry.acknowledge_read_grant_directive(
+        actor,
+        {
+            "grant_id": directive["grant_id"],
+            "grant_revision": directive["grant_revision"],
+            "source_binding_id": directive["source_binding_id"],
+            "directive_digest": directive["directive_digest"],
+            "canonical_resource_id": directive["canonical_resource_id"],
+            "canonical_view_id": directive["canonical_view_id"],
+            "canonical_view_revision": directive[
+                "canonical_view_revision"
+            ],
+            "artifact_view_id": directive["artifact_view_id"],
+            "artifact_view_revision": directive[
+                "expected_artifact_view_revision"
+            ],
+            "route_scope": directive["route_scope"],
+            "governed_scope_ref": directive["governed_scope_ref"],
+            "effect": "installed",
+            "local_effect": local_effect,
+        },
+    )
+
+
 def _seed_indexed_view(
     registry: CentralArtifactRegistry,
     db,
@@ -176,21 +247,241 @@ def _seed_indexed_view(
             timestamp,
         ),
     )
+    if visibility == "project":
+        source_binding_id = f"source-binding-{ordinal:04d}"
+        grant_id = f"grant-{ordinal:04d}"
+        db.execute(
+            """INSERT INTO canonical_artifact_bindings(
+                   source_binding_id, canonical_resource_id,
+                   owner_user_id, owner_endpoint_id, local_artifact_id,
+                   local_binding_id, local_record_revision, binding_key,
+                   full_content_digest, binding_revision, binding_status,
+                   endpoint_status, created_at, updated_at
+               ) VALUES(?,?,?,?,?,?,?,?,?,1,'active','online',?,?)""",
+            (
+                source_binding_id,
+                canonical_resource_id,
+                owner_user_id,
+                "endpoint-owner",
+                f"local-{ordinal:04d}",
+                f"local-binding-{ordinal:04d}",
+                1,
+                f"binding-key-{ordinal:04d}",
+                DIGEST,
+                timestamp,
+                timestamp,
+            ),
+        )
+        db.execute(
+            """INSERT INTO artifact_read_grants(
+                   grant_id, canonical_resource_id, canonical_view_id,
+                   canonical_view_revision, route_scope, owner_user_id,
+                   scope_ref, acl_version, scope_lifecycle_epoch,
+                   operations_json, principals_json,
+                   canonical_record_revision, full_content_digest,
+                   grant_revision, state, command_id,
+                   command_payload_hash, created_at, updated_at
+               ) VALUES(?,?,?,1,'project_context_assets',?,?,1,1,?,?,1,?,1,
+                        'active',?,?,?,?)""",
+            (
+                grant_id,
+                canonical_resource_id,
+                canonical_view_id,
+                owner_user_id,
+                WORKSPACE_SCOPE,
+                json.dumps(["summary", "search", "full_text"]),
+                json.dumps([owner_user_id]),
+                DIGEST,
+                f"command-{ordinal:04d}",
+                f"hash-{ordinal:04d}",
+                timestamp,
+                timestamp,
+            ),
+        )
+        db.execute(
+            """INSERT INTO artifact_read_grant_bindings(
+                   grant_id, source_binding_id, artifact_view_id,
+                   expected_artifact_view_revision, owner_endpoint_id,
+                   expected_source_binding_revision,
+                   expected_local_record_revision,
+                   expected_full_content_digest, installation_state,
+                   directive_digest, acknowledgement_json, updated_at
+               ) VALUES(?,?,?,1,'endpoint-owner',1,1,?,'acknowledged',
+                        'directive','{}',?)""",
+            (
+                grant_id,
+                source_binding_id,
+                f"aview-{ordinal:04d}",
+                DIGEST,
+                timestamp,
+            ),
+        )
+    view = db.execute(
+        "SELECT * FROM canonical_artifact_views WHERE canonical_view_id=?",
+        (canonical_view_id,),
+    ).fetchone()
+    assert view is not None
     registry._upsert_artifact_search_document(
         db,
         canonical_view_id=canonical_view_id,
         canonical_resource_id=canonical_resource_id,
-        partition_keys=[
-            (
-                f"scope:{governed_scope_ref}"
-                if visibility == "project"
-                else f"owner:{owner_user_id}"
-            )
-        ],
+        partition_keys=registry._artifact_view_partition_keys(db, view),
         view_revision=1,
         manifest=manifest,
         updated_at=timestamp,
     )
+
+
+def test_artifact_team_scope_excludes_owner_private_views(
+    tmp_path: Path,
+) -> None:
+    registry = CentralArtifactRegistry(tmp_path / "central")
+    with registry._transaction() as db:
+        _seed_indexed_view(
+            registry,
+            db,
+            ordinal=1,
+            title="Project visible",
+            visibility="project",
+        )
+        _seed_indexed_view(
+            registry,
+            db,
+            ordinal=2,
+            title="Owner private secret",
+            visibility="private",
+        )
+
+    result = registry.search_resources(
+        _principal(),
+        scope="team",
+        limit=20,
+    )
+
+    assert [item["title"] for item in result["resources"]] == [
+        "Project visible"
+    ]
+
+
+def test_artifact_steward_is_async_durable_and_updates_exact_view_projection(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    registry = CentralArtifactRegistry(tmp_path / "central")
+    actor = _principal(maintainer=True)
+    payload = _publish_payload(
+        title="Original manifest title",
+        local_revision=1,
+        artifact_view_revision=1,
+    )
+
+    receipt = _submit(registry, "publish-with-steward", payload, actor)
+    assert receipt["terminal_status"] == "completed"
+    _ack_publish_grant(registry, actor)
+    with registry._connect() as db:
+        job = db.execute("SELECT * FROM artifact_steward_jobs").fetchone()
+        assert job is not None
+        assert job["state"] == "pending"
+        view = db.execute("SELECT * FROM canonical_artifact_views").fetchone()
+        assert view is not None
+        original_manifest = json.loads(view["manifest_json"])
+
+    def steward(task, llm_payload):
+        assert task == "classify_resource"
+        assert llm_payload["engineering_boundaries"][
+            "identity_and_acl_are_immutable"
+        ] is True
+        assert "locator" not in json.dumps(llm_payload, ensure_ascii=False)
+        return {
+            "schema_version": "central_steward.v2",
+            "summary": "GOVERNED_NEEDLE reusable release workflow",
+            "tags": ["release-workflow"],
+            "intents": ["prepare-release"],
+            "examples": ["Prepare a safe release"],
+            "view_route": "capabilities",
+            "reason": "Reusable across projects.",
+            "recommend_reason": "Use for release preparation.",
+            "applicability": ["software releases"],
+            "anti_applicability": ["personal notes"],
+            "risk_flags": ["sensitive_content_detected"],
+            "confidence": 0.9,
+            "maintenance_actions": [],
+            "duplicate_hint": {},
+        }
+
+    monkeypatch.setattr(
+        "shared_context.central.artifact_registry.central_steward_json",
+        steward,
+    )
+    claimed = registry.claim_steward_jobs("steward-worker")
+    assert len(claimed) == 1
+    result = registry.process_steward_job(
+        claimed[0]["job_id"],
+        "steward-worker",
+    )
+
+    assert result["state"] == "completed"
+    projection = registry.get_steward_projection(
+        str(view["canonical_view_id"])
+    )
+    assert projection is not None
+    assert projection["directory_class"] == "capabilities"
+    assert projection["summary"].startswith("GOVERNED_NEEDLE")
+    visible = registry.get_visible_resource(
+        str(view["canonical_resource_id"]),
+        actor,
+    )
+    assert visible is not None
+    assert visible["content_index"]["tags"] == ["release-workflow"]
+    assert visible["source"]["metadata"]["central_directory_class"] == "capabilities"
+    blocked = registry.select_current_read_binding(
+        str(view["canonical_view_id"]),
+        actor,
+        "full_text",
+        expected_full_content_digest=DIGEST,
+        expected_record_revision=1,
+        expected_canonical_view_revision=1,
+    )
+    assert blocked.allowed is False
+    assert blocked.reason.startswith(
+        "artifact_read_blocked_by_central_risk"
+    )
+    searched = registry.search_resources(
+        actor,
+        query="GOVERNED_NEEDLE",
+    )
+    assert [item["resource_id"] for item in searched["resources"]] == [
+        str(view["canonical_view_id"])
+    ]
+    source_recall = registry.search_resources(
+        actor,
+        query="Original manifest title",
+    )
+    assert [
+        item["resource_id"] for item in source_recall["resources"]
+    ] == [str(view["canonical_view_id"])]
+    selector = searched["resources"][0]["exact_selector"]
+    assert selector == {
+        "selector_version": "exact_resource_selector.v1",
+        "plane": "artifact",
+        "resource_id": str(view["canonical_view_id"]),
+        "canonical_resource_id": str(view["canonical_resource_id"]),
+        "canonical_view_id": str(view["canonical_view_id"]),
+        "canonical_record_revision": 1,
+        "canonical_view_revision": 1,
+        "content_digest": DIGEST,
+        "scope_ref": WORKSPACE_SCOPE,
+    }
+    with registry._connect() as db:
+        durable_manifest = json.loads(
+            db.execute(
+                "SELECT manifest_json FROM canonical_artifact_views"
+            ).fetchone()["manifest_json"]
+        )
+        assert durable_manifest == original_manifest
+        assert db.execute(
+            "SELECT COUNT(*) FROM artifact_steward_actions"
+        ).fetchone()[0] == 2
 
 
 def test_search_recall_is_bounded_and_reports_truncation(
@@ -281,10 +572,23 @@ def test_search_index_supports_cjk_substrings_and_bounds_query_terms(
             ordinal=1,
             title="当前方案设计说明",
         )
+        _seed_indexed_view(
+            registry,
+            db,
+            ordinal=2,
+            title="当前项目 Agent 规则与开发约束",
+        )
 
     result = registry.search_resources(_principal(), query="方案")
     assert [item["title"] for item in result["resources"]] == [
         "当前方案设计说明"
+    ]
+    sentence_result = registry.search_resources(
+        _principal(),
+        query="这个项目开发时要遵守什么规则",
+    )
+    assert [item["title"] for item in sentence_result["resources"]] == [
+        "当前项目 Agent 规则与开发约束"
     ]
     with pytest.raises(
         CentralArtifactConflict,
@@ -335,6 +639,7 @@ def test_search_postings_replace_on_view_update_and_disappear_on_revoke(
         ),
         actor,
     )
+    _ack_publish_grant(registry, actor)
     assert registry.search_resources(actor, query="obsoletekeyword")[
         "resources"
     ]
@@ -351,6 +656,11 @@ def test_search_postings_replace_on_view_update_and_disappear_on_revoke(
             base_digest=created["accepted_full_content_digest"],
         ),
         actor,
+    )
+    _ack_publish_grant(
+        registry,
+        actor,
+        canonical_view_id=updated["canonical_view_id"],
     )
     assert registry.search_resources(actor, query="obsoletekeyword")[
         "resources"

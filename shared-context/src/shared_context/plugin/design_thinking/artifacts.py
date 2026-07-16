@@ -48,6 +48,7 @@ from .llm import (
     DESIGN_STANDALONE_VALUES,
     DesignThinkingLLMError,
     design_artifact_batch_json,
+    design_llm_defer_reason,
     normalize_design_object_key,
     repair_design_artifact_json,
 )
@@ -55,6 +56,17 @@ from .llm import (
 
 DOCUMENT_ROLES = {"current_spec", "subsystem_spec", "implementation_plan", "decision_record", "unknown"}
 LIFECYCLE_STATES = {"current", "candidate", "superseded", "unknown"}
+DESIGN_ARTIFACT_MEMBERS_SCHEMA_VERSION = "design_artifact_members.v2"
+
+
+def require_design_artifact_members_schema(
+    value: dict[str, Any],
+) -> dict[str, Any]:
+    if value.get("schema_version") != DESIGN_ARTIFACT_MEMBERS_SCHEMA_VERSION:
+        raise RuntimeError("design_artifact_members_schema_reset_required")
+    if not isinstance(value.get("members"), dict):
+        raise RuntimeError("design_artifact_members_index_invalid")
+    return value
 
 
 class DesignArtifactIndexer:
@@ -144,7 +156,7 @@ class DesignArtifactIndexer:
             except DesignThinkingLLMError as exc:
                 batch_error = str(exc)
             except Exception as exc:
-                batch_error = f"{type(exc).__name__}:{exc}"
+                batch_error = design_llm_defer_reason(exc)
         for observation in observations:
             guard()
             observation_id = str(observation.get("observation_id", ""))
@@ -186,7 +198,7 @@ class DesignArtifactIndexer:
                     }
                 )
             except Exception as exc:
-                reason = f"{type(exc).__name__}:{exc}"
+                reason = design_llm_defer_reason(exc)
                 self.inbox.retry(observation, reason)
                 processed.append(
                     {
@@ -254,7 +266,8 @@ class DesignArtifactIndexer:
             guard()
             metadata = resource.source.metadata
             if (
-                resource.status == "revoked"
+                resource.resource_type != "design_artifact"
+                or resource.status == "revoked"
                 or metadata.get("route_scope") != "design_thinking"
                 or resource.workspace_id != workspace.workspace_id
                 or metadata.get("binding_status") != "bound"
@@ -389,14 +402,124 @@ class DesignArtifactIndexer:
                 classification,
                 claim_type="artifact_member",
             )
-            self._record_member(handle, source_version, relative, classification, observation, workspace)
+            scope = self._scope_attestation(identity, workspace)
+            summary = str(classification["summary"])[:12000]
+            hints = LocalExtractionHints(
+                summary=summary,
+                tags=dedupe_strings(
+                    [
+                        "design-artifact-member",
+                        *classification.get("tags", []),
+                        *classification.get("module_terms", []),
+                    ],
+                    20,
+                ),
+                intents=dedupe_strings(
+                    ["当前方案", *classification.get("intents", [])],
+                    12,
+                ),
+                examples=dedupe_strings(
+                    classification.get("examples", []), 3
+                ),
+                project_context_role="project_specific_adaptation",
+                project_binding_evidence=[
+                    f"agent_modified_artifact:{relative}"
+                ],
+                status=str(
+                    classification.get(
+                        "classification_status",
+                        "design_artifact_member_classified",
+                    )
+                ),
+                source="design_artifact_classifier",
+                reason=str(classification.get("reason", ""))[:500],
+            )
+            existing = self.state.find_artifact_view(
+                handle.local_artifact_id,
+                "design_thinking",
+                str(scope["scope_ref"]),
+            )
+            resource = self._project_design_manifest(
+                handle,
+                source_version,
+                identity,
+                workspace,
+                policies,
+                relative,
+                path,
+                hints,
+                classification,
+                existing,
+            )
+            resource.resource_type = "design_artifact_member"
+            resource.source.metadata.update(
+                {
+                    "route_scope": "design_thinking",
+                    "artifact_role": "design_artifact_member",
+                    "artifact_member_only": True,
+                    "design_domain": classification["design_domain"],
+                    "object_kind": classification["object_kind"],
+                    "object_level": classification["object_level"],
+                    "standalone_value": classification[
+                        "standalone_value"
+                    ],
+                    "parent_object_key": classification.get(
+                        "parent_object_key", ""
+                    ),
+                    "design_object_key": classification[
+                        "design_object_key"
+                    ],
+                    "canonical_name": classification["canonical_name"],
+                    "module_terms": classification.get(
+                        "module_terms", []
+                    ),
+                    "document_role": classification.get(
+                        "document_role", "unknown"
+                    ),
+                    "lifecycle_state": classification.get(
+                        "lifecycle_state", "unknown"
+                    ),
+                    "governed_scope_type": scope["scope_type"],
+                    "governed_scope_id": scope["scope_id"],
+                    "governed_scope_ref": scope["scope_ref"],
+                    "scope_acl_version": scope["acl_version"],
+                    "scope_lifecycle_epoch": scope["lifecycle_epoch"],
+                    "binding_status": "bound",
+                    "binding_basis": ["governed_artifact"],
+                    "does_not_upload_raw_text": True,
+                }
+            )
+            self.state.upsert_artifact_view(
+                handle,
+                route_scope="design_thinking",
+                scope_ref=str(scope["scope_ref"]),
+                resource=resource,
+            )
+            self._record_member(
+                handle,
+                source_version,
+                relative,
+                classification,
+                observation,
+                workspace,
+                governed_scope_ref=str(scope["scope_ref"]),
+            )
+            command = self._enqueue_publish(
+                handle,
+                identity,
+                workspace,
+                policies,
+                relative,
+                classification,
+                source_version,
+                artifact_role="design_artifact_member",
+            )
             self._record_negative(relative, classification, observation)
-            self._deprecate_projection(handle.local_artifact_id, "reclassified_as_artifact_member")
             return {
                 "status": "ok",
                 "reason": "child_artifact_attached_to_parent",
                 "local_artifact_id": handle.local_artifact_id,
-                **artifact_command_reference(None),
+                **artifact_command_reference(command),
                 "artifact_member": True,
                 "parent_object_key": classification.get("parent_object_key", ""),
                 "classification": compact_classification(classification),
@@ -630,7 +753,11 @@ class DesignArtifactIndexer:
         repo_fingerprint = repo_fingerprint_for_path(root)
         compact_manifest = {
             "schema_version": "artifact_manifest.v1",
-            "resource_type": "design_artifact",
+            "resource_type": (
+                "design_artifact_member"
+                if artifact_role == "design_artifact_member"
+                else "design_artifact"
+            ),
             "route_scope": "design_thinking",
             "title": str(
                 classification.get("canonical_name")
@@ -789,14 +916,20 @@ class DesignArtifactIndexer:
         classification: dict[str, Any],
         observation: dict[str, Any],
         workspace: WorkspaceRecord,
+        *,
+        governed_scope_ref: str,
     ) -> None:
         path = self.state.paths.runtime_design_thinking / "artifact-members.json"
         member_id = stable_member_id(handle.local_artifact_id)
         with self.state.store.lock():
             data = self.state.store.read_json(
                 path,
-                {"schema_version": "design_artifact_members.v1", "members": {}},
+                {
+                    "schema_version": DESIGN_ARTIFACT_MEMBERS_SCHEMA_VERSION,
+                    "members": {},
+                },
             )
+            require_design_artifact_members_schema(data)
             members = dict(data.get("members", {}))
             members[member_id] = {
                 "member_id": member_id,
@@ -804,7 +937,13 @@ class DesignArtifactIndexer:
                 "artifact_ref": {
                     "identity_kind": "local_artifact",
                     "artifact_id": handle.local_artifact_id,
+                    "artifact_view_id": artifact_route_view_id(
+                        handle.local_artifact_id,
+                        "design_thinking",
+                        governed_scope_ref,
+                    ),
                 },
+                "governed_scope_ref": governed_scope_ref,
                 "full_version_digest": source_version.full_content_digest,
                 "binding_display": relative,
                 "title": classification.get("canonical_name", ""),
@@ -825,7 +964,7 @@ class DesignArtifactIndexer:
             }
             self.state.store.write_json(
                 path,
-                {"schema_version": "design_artifact_members.v1", "updated_at": now_iso(), "members": members},
+                {"schema_version": DESIGN_ARTIFACT_MEMBERS_SCHEMA_VERSION, "updated_at": now_iso(), "members": members},
             )
         for resource in self.state.list_artifact_views(
             route_scope="design_thinking"
@@ -879,8 +1018,12 @@ class DesignArtifactIndexer:
     def _members_for_parent(self, workspace_id: str, parent_object_key: str) -> list[dict[str, Any]]:
         data = self.state.store.read_json(
             self.state.paths.runtime_design_thinking / "artifact-members.json",
-            {"members": {}},
+            {
+                "schema_version": DESIGN_ARTIFACT_MEMBERS_SCHEMA_VERSION,
+                "members": {},
+            },
         )
+        require_design_artifact_members_schema(data)
         result = []
         for member in data.get("members", {}).values():
             if (
@@ -893,6 +1036,9 @@ class DesignArtifactIndexer:
                 {
                     "artifact_ref": member.get("artifact_ref", {}),
                     "full_version_digest": member.get("full_version_digest", ""),
+                    "governed_scope_ref": member.get(
+                        "governed_scope_ref", ""
+                    ),
                     "binding_display": member.get("binding_display", ""),
                     "title": member.get("title", ""),
                     "document_role": member.get("document_role", "unknown"),
@@ -1026,8 +1172,12 @@ def deactivate_artifact_member(state: LocalState, local_artifact_id: str) -> Non
     with state.store.lock():
         data = state.store.read_json(
             path,
-            {"schema_version": "design_artifact_members.v1", "members": {}},
+            {
+                "schema_version": DESIGN_ARTIFACT_MEMBERS_SCHEMA_VERSION,
+                "members": {},
+            },
         )
+        require_design_artifact_members_schema(data)
         members = dict(data.get("members", {}))
         member = dict(members.get(member_id, {}))
         if not member:
@@ -1037,7 +1187,7 @@ def deactivate_artifact_member(state: LocalState, local_artifact_id: str) -> Non
         members[member_id] = member
         state.store.write_json(
             path,
-            {"schema_version": "design_artifact_members.v1", "updated_at": now_iso(), "members": members},
+            {"schema_version": DESIGN_ARTIFACT_MEMBERS_SCHEMA_VERSION, "updated_at": now_iso(), "members": members},
         )
 
 

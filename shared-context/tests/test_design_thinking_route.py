@@ -15,15 +15,24 @@ from shared_context.contracts.utils import to_plain
 from shared_context.central.control_plane import CentralGovernanceControlPlane
 from shared_context.plugin.design_thinking import AgentHistoryResolverRegistry, DesignThinkingLLM, DesignThinkingLLMError, DesignThinkingRouteEngine
 from shared_context.plugin.design_thinking.engine import DesignEffectApplier
+from shared_context.plugin.llm_budget import LLMDeadlineExceeded, LLMQuotaExceeded
 from shared_context.plugin.artifact_registry import LocalArtifactRegistry
 from shared_context.plugin.conversation_inbox import ConversationInbox
 from shared_context.plugin.conversation_runtime import (
     ConversationGovernanceRuntime,
+    ConversationProcessingConflict,
     DESIGN_OWNER_DIALOGUE_PROFILE,
 )
-from shared_context.plugin.design_thinking.llm import design_llm_timeout_seconds
+from shared_context.plugin.design_thinking.llm import (
+    design_llm_timeout_seconds,
+    request_design_json,
+)
 from shared_context.plugin.conversation_sources import HookInboxResolver
-from shared_context.plugin.generated_assets import GeneratedProposalOutbox, LocalGeneratedAssetRepository
+from shared_context.plugin.generated_assets import (
+    GeneratedProposalOutbox,
+    GeneratedProposalReceipt,
+    LocalGeneratedAssetRepository,
+)
 from shared_context.plugin.lease_heartbeat import LeaseLostError
 from shared_context.plugin.sidecar import LocalSidecar
 from shared_context.plugin.state import LocalState
@@ -993,6 +1002,256 @@ def test_llm_failure_is_retryable_and_does_not_advance_cursor(tmp_path: Path) ->
     )
 
 
+@pytest.mark.parametrize(
+    "invalid_field",
+    [
+        "workspace_id",
+        "authenticated_endpoint_id",
+        "cursor_range",
+        "source_generation",
+        "projection_version",
+    ],
+)
+def test_design_projection_envelope_fails_before_any_semantic_side_effect(
+    tmp_path: Path,
+    invalid_field: str,
+) -> None:
+    analyzer_calls: list[dict] = []
+
+    def analyzer(payload):
+        analyzer_calls.append(payload)
+        return note_output(payload)
+
+    state, identity, workspace, route, codex_root, _ = route_fixture(
+        tmp_path,
+        analyzer,
+    )
+    write_codex_transcript(
+        codex_root / "invalid-envelope.jsonl",
+        Path(workspace.root_path),
+        [("user", "设计战斗系统"), ("assistant", "采用事件驱动架构")],
+    )
+    route.run_event(
+        workspace_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+    claimed = route.conversation_runtime.claim_projection_batch(
+        route_scope="design_thinking",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )
+    assert len(claimed) == 1
+    value = claimed[0]
+    if invalid_field == "workspace_id":
+        value["coverage"] = {
+            **value["coverage"],
+            "workspace_id": "workspace-other",
+        }
+    elif invalid_field == "authenticated_endpoint_id":
+        value[invalid_field] = "device-other"
+    elif invalid_field == "cursor_range":
+        value[invalid_field] = "missing-range"
+    elif invalid_field == "source_generation":
+        value[invalid_field] = int(value[invalid_field]) + 1
+    else:
+        value[invalid_field] = "design-owner-dialogue.invalid"
+
+    with pytest.raises((ValueError, ConversationProcessingConflict)):
+        route.process_projection(
+            value,
+            identity=identity,
+            workspace=workspace,
+            policies=state.get_policies(),
+        )
+
+    assert analyzer_calls == []
+    assert [
+        item for item in state.list_resources()
+        if item.resource_type == "design_evolution"
+    ] == []
+    assert route.generated_assets.list_assets("design_thinking") == []
+    assert route.generated_proposals.list_pending() == []
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        committed = connection.execute(
+            "SELECT committed_cursor FROM consumer_bindings "
+            "WHERE route_scope='design_thinking'"
+        ).fetchone()[0]
+        receipts = connection.execute(
+            "SELECT COUNT(*) FROM effect_receipts"
+        ).fetchone()[0]
+    assert committed == 0
+    assert receipts == 0
+
+
+@pytest.mark.parametrize(
+    ("error_type", "source_reason", "expected_reason"),
+    [
+        (
+            LLMQuotaExceeded,
+            "workspace_background_llm_call_quota_exhausted",
+            "llm_quota_exceeded",
+        ),
+        (
+            LLMDeadlineExceeded,
+            "maintenance_llm_deadline_exceeded",
+            "llm_deadline_exceeded",
+        ),
+    ],
+)
+def test_design_budget_failures_use_stable_projection_defer_reason(
+    tmp_path: Path,
+    error_type,
+    source_reason: str,
+    expected_reason: str,
+) -> None:
+    def analyzer(_payload):
+        raise error_type(source_reason)
+
+    state, identity, workspace, route, codex_root, _ = route_fixture(
+        tmp_path,
+        analyzer,
+    )
+    write_codex_transcript(
+        codex_root / "session.jsonl",
+        Path(workspace.root_path),
+        [("user", "设计战斗系统"), ("assistant", "采用事件驱动架构")],
+    )
+    route.run_event(
+        workspace_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+
+    result = run_reconcile(route, identity, workspace, 1)[0]
+
+    assert [
+        item["reason"] for item in result["deferred_projections"]
+    ] == [expected_reason]
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        task = connection.execute(
+            "SELECT status, last_error FROM projection_tasks "
+            "WHERE route_scope='design_thinking'"
+        ).fetchone()
+    assert task == ("retryable", expected_reason)
+
+
+@pytest.mark.parametrize(
+    ("error_type", "source_reason"),
+    [
+        (
+            LLMQuotaExceeded,
+            "workspace_background_llm_call_quota_exhausted",
+        ),
+        (
+            LLMDeadlineExceeded,
+            "maintenance_llm_deadline_exceeded",
+        ),
+    ],
+)
+def test_request_design_json_preserves_budget_exception_type(
+    monkeypatch: pytest.MonkeyPatch,
+    error_type,
+    source_reason: str,
+) -> None:
+    monkeypatch.setenv("SHARED_CONTEXT_PLUGIN_LLM_API_KEY", "test-key")
+
+    def reject_charge(*_args, **_kwargs):
+        raise error_type(source_reason)
+
+    monkeypatch.setattr(
+        "shared_context.plugin.design_thinking.llm.charge_active_llm_call",
+        reject_charge,
+    )
+
+    with pytest.raises(error_type, match=source_reason):
+        request_design_json(
+            system="system",
+            task="design-test",
+            schema={},
+            rules={},
+            payload={"operation_id": "operation-test"},
+        )
+
+
+def test_due_work_drain_resumes_projection_without_discovery_or_marker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fail = True
+
+    def analyzer(payload):
+        if fail:
+            raise DesignThinkingLLMError("temporary_llm_failure")
+        return note_output(payload)
+
+    state, identity, workspace, route, codex_root, _ = route_fixture(
+        tmp_path, analyzer
+    )
+    write_codex_transcript(
+        codex_root / "session.jsonl",
+        Path(workspace.root_path),
+        [
+            ("user", "设计战斗系统"),
+            ("assistant", "采用事件驱动架构以隔离状态写入"),
+        ],
+    )
+    route.run_event(
+        workspace_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+    run_reconcile(route, identity, workspace, 1)
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        connection.execute(
+            "UPDATE projection_tasks SET retry_at_epoch=0 "
+            "WHERE route_scope='design_thinking' "
+            "AND status='retryable'"
+        )
+        connection.commit()
+
+    fail = False
+    monkeypatch.setattr(
+        route.conversation_runtime,
+        "ensure_adoption",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            AssertionError("due drain adopted history")
+        ),
+    )
+    monkeypatch.setattr(
+        route.conversation_runtime,
+        "reconcile",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            AssertionError("due drain reconciled sources")
+        ),
+    )
+    monkeypatch.setattr(
+        route.conversation_runtime,
+        "capture_event_marker",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            AssertionError("due drain wrote event marker")
+        ),
+    )
+
+    result = route.drain_due_work(
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+
+    assert result["status"] == "ok"
+    assert result["due_count"] == 1
+    assert result["processed_count"] == 1
+    assert result["deferred_count"] == 0
+    assert result["failed_count"] == 0
+    assert result["discovery_ran"] is False
+    assert result["event_marker_written"] is False
+
+
 def test_backfill_catches_messages_appended_during_governance_and_updates_same_note(tmp_path: Path) -> None:
     calls = []
     runtime_holder = {}
@@ -1486,6 +1745,84 @@ def test_upload_disabled_keeps_formal_note_local_only_without_central_queue(tmp_
     assert route.generated_assets.read_local_head("design_thinking", resource.resource_id) is not None
     assert route.generated_proposals.list_pending() == []
     assert not (state.paths.queue / "route-hints" / "design_thinking.jsonl").exists()
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected_state"),
+    [
+        ("completed", "completed"),
+        ("review_required", "review_required"),
+        ("rejected", "rejected"),
+    ],
+)
+def test_design_terminal_receipt_converges_local_proposal_state(
+    tmp_path: Path,
+    outcome: str,
+    expected_state: str,
+) -> None:
+    state, identity, workspace, route, codex_root, _ = route_fixture(
+        tmp_path,
+        note_output,
+    )
+    write_codex_transcript(
+        codex_root / "terminal-receipt.jsonl",
+        Path(workspace.root_path),
+        [("user", "设计战斗系统"), ("assistant", "采用事件驱动架构")],
+    )
+    route.run_event(
+        workspace_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+    run_reconcile(route, identity, workspace, 2)
+    proposal = route.generated_proposals.list_pending()[0]
+    resource = next(
+        item
+        for item in state.list_resources()
+        if item.resource_id == proposal.local_resource_id
+    )
+    assert resource.source.metadata["proposal_state"] == "queued"
+    completed = outcome == "completed"
+    route.generated_proposals.record_receipt(
+        GeneratedProposalReceipt(
+            proposal_id=proposal.proposal_id,
+            proposal_payload_hash=proposal.proposal_payload_hash,
+            route_scope="design_thinking",
+            outcome=outcome,
+            engine_action="create_revision" if completed else outcome,
+            route_decision_code="new" if completed else outcome,
+            binding_action="created" if completed else "unchanged",
+            owner_user_id=proposal.owner_user_id,
+            origin_endpoint_id=proposal.origin_endpoint_id,
+            local_resource_id=proposal.local_resource_id,
+            local_revision=proposal.local_revision,
+            local_content_hash=proposal.local_content_hash,
+            canonical_resource_id="canonical-design" if completed else "",
+            accepted_canonical_revision=1 if completed else 0,
+            accepted_canonical_content_hash=(
+                proposal.local_content_hash if completed else ""
+            ),
+            reason=f"terminal {outcome}",
+            receipt_cursor=1,
+        )
+    )
+
+    first = route._reconcile_generated_proposals(workspace)
+    second = route._reconcile_generated_proposals(workspace)
+    reconciled = next(
+        item
+        for item in state.list_resources()
+        if item.resource_id == proposal.local_resource_id
+    )
+
+    assert reconciled.source.metadata["proposal_state"] == expected_state
+    assert reconciled.source.metadata["canonical_binding_status"] == (
+        "bound" if completed else outcome
+    )
+    assert first["applied_binding_count"] == 1
+    assert second["applied_binding_count"] == 0
+    assert first["pending_proposal_count"] == 0
 
 
 def test_low_confidence_candidate_is_reused_by_later_delta_and_removed_after_formal_note(tmp_path: Path) -> None:

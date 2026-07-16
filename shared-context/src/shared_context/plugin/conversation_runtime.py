@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -11,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Protocol
 
+from ..contracts.config import llm_budget_config, load_runtime_config
 from ..contracts.models import ContextEvent, Identity, WorkspaceRecord
 from ..contracts.sqlite_runtime import (
     initialize_runtime_sqlite_statements,
@@ -26,17 +28,65 @@ from .conversation_models import (
     TranscriptMessage,
     TranscriptSource,
 )
+from .conversation_identity import (
+    CORRELATION_BASES,
+    LOGICAL_CONVERSATION_CLUSTER_PREFIX,
+    isolated_source_cluster_ref,
+    logical_conversation_cluster_ref,
+    normalize_conversation_agent,
+    validated_identity_refs,
+)
 from .conversation_sources import AgentHistoryResolverRegistry, HookInboxResolver
 from .execution_fence import ExecutionFence, noop_execution_guard
 from .lease_heartbeat import LeaseLostError, lease_heartbeat
 from .state import LocalState
 
 
-CONTROL_SCHEMA_VERSION = "conversation_governance.v4"
+CONTROL_SCHEMA_VERSION = "conversation_governance.v5"
 DEFAULT_LEASE_SECONDS = 300
 HISTORY_DISCOVERY_PAGE_SIZE = 200
 HISTORY_DISCOVERY_INTERVAL_SECONDS = 24 * 60 * 60
 HISTORY_DISCOVERY_CONTINUATION_SECONDS = 60 * 60
+QUOTA_RETRY_REASONS = frozenset(
+    {"llm_quota_exceeded", "quota:llm_quota_exceeded"}
+)
+_PROJECTION_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+_PROJECTION_CURSOR_RANGE = re.compile(r"^(0|[1-9][0-9]*):([1-9][0-9]*)$")
+_CLAIMED_PROJECTION_REQUIRED_FIELDS = frozenset(
+    {
+        "processing_unit_id",
+        "lease_token",
+        "lease_expires_at_epoch",
+        "source_ref_id",
+        "source_generation",
+        "source_range_class",
+        "cursor_range",
+        "projection_digest",
+        "content_digest",
+        "projection_version",
+        "text",
+        "actor_user_id",
+        "speaker_role",
+        "attribution_status",
+        "authenticated_endpoint_id",
+        "quoted_or_forwarded",
+        "occurred_at",
+        "cluster_id",
+        "cluster_alias_refs",
+        "coverage",
+        "message_count",
+        "explicit_owner_statement",
+        "owner_authored",
+        "artifact_candidate_refs",
+    }
+)
+_CLAIMED_PROJECTION_OPTIONAL_FIELDS = frozenset(
+    {
+        "projected_messages",
+        "retention_expires_at_epoch",
+        "retention_cursor_deadlines",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -59,6 +109,133 @@ class ConversationInventoryPlan:
     history_discovery_ran: bool
     next_history_discovery_cursor: str
     history_discovery_exhausted: bool
+
+
+@dataclass(frozen=True)
+class ClaimedProjectionEnvelope:
+    source_generation: int
+    cursor_from: int
+    cursor_to: int
+    adoption_epoch: int
+
+
+def validate_claimed_projection_envelope(
+    projection: Mapping[str, Any],
+    *,
+    owner_user_id: str,
+    workspace_id: str,
+    endpoint_id: str,
+    projection_version: str,
+) -> ClaimedProjectionEnvelope:
+    """Validate the route-neutral claimed Projection wire before side effects."""
+
+    if any(not isinstance(key, str) for key in projection):
+        raise ValueError("claimed_projection_field_names_invalid")
+    fields = set(projection)
+    missing = _CLAIMED_PROJECTION_REQUIRED_FIELDS - fields
+    unknown = fields - (
+        _CLAIMED_PROJECTION_REQUIRED_FIELDS
+        | _CLAIMED_PROJECTION_OPTIONAL_FIELDS
+    )
+    if missing:
+        raise ValueError(
+            "claimed_projection_fields_missing:" + ",".join(sorted(missing))
+        )
+    if unknown:
+        raise ValueError(
+            "claimed_projection_unknown_fields:" + ",".join(sorted(unknown))
+        )
+    for field in (
+        "processing_unit_id",
+        "lease_token",
+        "source_ref_id",
+        "text",
+        "occurred_at",
+        "cluster_id",
+    ):
+        if not isinstance(projection.get(field), str) or not str(
+            projection[field]
+        ):
+            raise ValueError(f"claimed_projection_{field}_required")
+    source_generation = projection.get("source_generation")
+    lease_expires = projection.get("lease_expires_at_epoch")
+    message_count = projection.get("message_count")
+    if (
+        isinstance(source_generation, bool)
+        or not isinstance(source_generation, int)
+        or source_generation < 1
+    ):
+        raise ValueError("claimed_projection_source_generation_invalid")
+    if (
+        isinstance(lease_expires, bool)
+        or not isinstance(lease_expires, int)
+        or lease_expires < 1
+    ):
+        raise ValueError("claimed_projection_lease_expiry_invalid")
+    if (
+        isinstance(message_count, bool)
+        or not isinstance(message_count, int)
+        or message_count < 1
+    ):
+        raise ValueError("claimed_projection_message_count_invalid")
+    if projection.get("source_range_class") != "message_cursor_range":
+        raise ValueError("claimed_projection_source_range_class_invalid")
+    for field in ("projection_digest", "content_digest"):
+        if _PROJECTION_DIGEST.fullmatch(str(projection.get(field, ""))) is None:
+            raise ValueError(f"claimed_projection_{field}_invalid")
+    match = _PROJECTION_CURSOR_RANGE.fullmatch(
+        str(projection.get("cursor_range", ""))
+    )
+    if match is None:
+        raise ValueError("claimed_projection_cursor_range_invalid")
+    cursor_first = int(match.group(1))
+    cursor_to = int(match.group(2))
+    if cursor_first < 1 or cursor_to < cursor_first:
+        raise ValueError("claimed_projection_cursor_range_invalid")
+    if projection.get("projection_version") != projection_version:
+        raise ValueError("claimed_projection_version_mismatch")
+    if projection.get("actor_user_id") != owner_user_id:
+        raise ValueError("claimed_projection_owner_mismatch")
+    if projection.get("authenticated_endpoint_id") != endpoint_id:
+        raise ValueError("claimed_projection_endpoint_mismatch")
+    coverage = projection.get("coverage")
+    if not isinstance(coverage, Mapping):
+        raise ValueError("claimed_projection_coverage_invalid")
+    if coverage.get("workspace_id") != workspace_id:
+        raise ValueError("claimed_projection_workspace_mismatch")
+    adoption_epoch = coverage.get("adoption_epoch")
+    if (
+        isinstance(adoption_epoch, bool)
+        or not isinstance(adoption_epoch, int)
+        or adoption_epoch < 1
+    ):
+        raise ValueError("claimed_projection_adoption_epoch_invalid")
+    if (
+        coverage.get("source_ref_is_opaque") is not True
+        or coverage.get("opaque_source_only") is not True
+    ):
+        raise ValueError("claimed_projection_opaque_source_required")
+    for field in (
+        "quoted_or_forwarded",
+        "explicit_owner_statement",
+        "owner_authored",
+    ):
+        if not isinstance(projection.get(field), bool):
+            raise ValueError(f"claimed_projection_{field}_boolean_required")
+    if not isinstance(projection.get("cluster_alias_refs"), list):
+        raise ValueError("claimed_projection_cluster_alias_refs_invalid")
+    if not isinstance(projection.get("artifact_candidate_refs"), list):
+        raise ValueError("claimed_projection_artifact_candidate_refs_invalid")
+    if "projected_messages" in projection and not isinstance(
+        projection["projected_messages"], list
+    ):
+        raise ValueError("claimed_projection_projected_messages_invalid")
+    return ClaimedProjectionEnvelope(
+        source_generation=source_generation,
+        cursor_from=cursor_first - 1,
+        cursor_to=cursor_to,
+        adoption_epoch=adoption_epoch,
+    )
 
 
 DESIGN_OWNER_DIALOGUE_PROFILE = ConversationProjectionProfile(
@@ -516,6 +693,18 @@ class ConversationGovernanceRuntime:
                 if source.access_status != "readable":
                     unavailable += 1
                 guard()
+            if (
+                self._projection_profile(route_scope).profile_id
+                == USER_WORK_ANCHOR_PROFILE.profile_id
+            ):
+                self._record_logical_cluster_repairs_locked(
+                    connection,
+                    route_scope=route_scope,
+                    owner_user_id=identity.user_id,
+                    workspace_id=workspace.workspace_id,
+                    sources=inventory.sources,
+                    execution_guard=guard,
+                )
             coverage_rows: list[dict[str, Any]] = []
             for item in inventory.coverage:
                 guard()
@@ -622,6 +811,7 @@ class ConversationGovernanceRuntime:
     ) -> list[dict[str, Any]]:
         batch_limit = max(1, min(int(limit), 100))
         now_epoch = int(time.time())
+        release_quota_retries = self._release_quota_retries()
         worker_id = f"worker_{uuid.uuid4().hex}"
         claimed: list[dict[str, Any]] = []
         with self.transaction() as connection:
@@ -640,12 +830,29 @@ class ConversationGovernanceRuntime:
                   AND binding.source_generation=catalog.source_generation
                   AND binding.access_status='readable'
                   AND catalog.access_status='readable'
-                  AND task.status IN ('pending','retryable') AND task.retry_at_epoch<=?
+                  AND task.status IN ('pending','retryable')
+                  AND (
+                    task.retry_at_epoch<=?
+                    OR (
+                      ?=1 AND task.status='retryable'
+                      AND task.last_error IN (
+                        'llm_quota_exceeded',
+                        'quota:llm_quota_exceeded'
+                      )
+                    )
+                  )
                   AND task.cursor_from=binding.committed_cursor
                 ORDER BY task.created_at, task.processing_unit_id
                 LIMIT ?
                 """,
-                (route_scope, owner_user_id, workspace_id, now_epoch, batch_limit),
+                (
+                    route_scope,
+                    owner_user_id,
+                    workspace_id,
+                    now_epoch,
+                    int(release_quota_retries),
+                    batch_limit,
+                ),
             ).fetchall()
             for row in rows:
                 lease_token = uuid.uuid4().hex
@@ -674,6 +881,86 @@ class ConversationGovernanceRuntime:
                 payload["lease_expires_at_epoch"] = expires
                 claimed.append(payload)
         return claimed
+
+    def validate_claimed_projection(
+        self,
+        projection: Mapping[str, Any],
+        *,
+        route_scope: str,
+        owner_user_id: str,
+        workspace_id: str,
+        endpoint_id: str,
+        projection_version: str,
+    ) -> ClaimedProjectionEnvelope:
+        """Recheck a claimed wire against its durable task and live authority."""
+
+        envelope = validate_claimed_projection_envelope(
+            projection,
+            owner_user_id=owner_user_id,
+            workspace_id=workspace_id,
+            endpoint_id=endpoint_id,
+            projection_version=projection_version,
+        )
+        processing_unit_id = str(projection["processing_unit_id"])
+        with closing(self._connect(self.db_path)) as connection:
+            task = connection.execute(
+                "SELECT * FROM projection_tasks WHERE processing_unit_id=?",
+                (processing_unit_id,),
+            ).fetchone()
+            if task is None:
+                raise ConversationProcessingConflict(
+                    "claimed_projection_task_not_found"
+                )
+            if (
+                str(task["route_scope"]) != route_scope
+                or str(task["owner_user_id"]) != owner_user_id
+                or str(task["workspace_id"]) != workspace_id
+                or str(task["source_ref_id"])
+                != str(projection["source_ref_id"])
+                or int(task["source_generation"])
+                != envelope.source_generation
+                or int(task["cursor_from"]) != envelope.cursor_from
+                or int(task["cursor_to"]) != envelope.cursor_to
+                or str(task["projection_digest"])
+                != str(projection["projection_digest"])
+                or str(task["content_digest"])
+                != str(projection["content_digest"])
+            ):
+                raise ConversationProcessingConflict(
+                    "claimed_projection_task_mismatch"
+                )
+            persisted = json.loads(str(task["projection_json"]))
+            claimed_payload = {
+                key: value
+                for key, value in projection.items()
+                if key not in {"lease_token", "lease_expires_at_epoch"}
+            }
+            if canonical_json(persisted) != canonical_json(claimed_payload):
+                raise ConversationProcessingConflict(
+                    "claimed_projection_payload_mismatch"
+                )
+            self._require_current_source_generation(connection, task)
+            self._require_live_lease(task, str(projection["lease_token"]))
+            adoption = connection.execute(
+                """
+                SELECT binding.adoption_epoch, adoption.is_current
+                FROM consumer_bindings binding
+                JOIN adoptions adoption
+                  ON adoption.adoption_id=binding.adoption_id
+                WHERE binding.binding_id=?
+                """,
+                (task["binding_id"],),
+            ).fetchone()
+            if (
+                adoption is None
+                or int(adoption["is_current"]) != 1
+                or int(adoption["adoption_epoch"])
+                != envelope.adoption_epoch
+            ):
+                raise ConversationProcessingConflict(
+                    "claimed_projection_adoption_mismatch"
+                )
+        return envelope
 
     @contextmanager
     def projection_batch_lease(
@@ -894,6 +1181,231 @@ class ConversationGovernanceRuntime:
             ).fetchone()
         return int(row["count"])
 
+    def due_projection_work(
+        self,
+        *,
+        route_scope: str,
+        owner_user_id: str,
+        workspace_id: str,
+        now_epoch: int | None = None,
+    ) -> dict[str, Any]:
+        """Inspect runnable durable projection work without rediscovering sources.
+
+        The background maintenance loop uses this as a scheduling fact.  It is
+        deliberately independent from ContextEvent admission and history
+        discovery throttles: an already-created pending/retryable unit must be
+        able to resume as soon as its durable ``retry_at_epoch`` is due.
+        """
+
+        current_epoch = int(time.time()) if now_epoch is None else int(now_epoch)
+        release_quota_retries = self._release_quota_retries()
+        with self.transaction() as connection:
+            self._expire_projection_payloads_locked(connection, current_epoch)
+            self._reclaim_expired_locked(connection, current_epoch)
+            rows = connection.execute(
+                """
+                SELECT task.status, task.retry_at_epoch, task.last_error
+                FROM projection_tasks task
+                JOIN consumer_bindings binding ON binding.binding_id=task.binding_id
+                JOIN adoptions adoption ON adoption.adoption_id=binding.adoption_id
+                JOIN source_catalog catalog
+                  ON catalog.source_ref_id=binding.source_ref_id
+                WHERE task.route_scope=? AND task.owner_user_id=?
+                  AND task.workspace_id=? AND adoption.is_current=1
+                  AND task.source_generation=binding.source_generation
+                  AND binding.source_generation=catalog.source_generation
+                  AND binding.access_status='readable'
+                  AND catalog.access_status='readable'
+                  AND task.status IN ('pending','retryable')
+                  AND task.cursor_from=binding.committed_cursor
+                ORDER BY task.retry_at_epoch, task.created_at,
+                         task.processing_unit_id
+                """,
+                (route_scope, owner_user_id, workspace_id),
+            ).fetchall()
+        released_quota_retries = [
+            row
+            for row in rows
+            if release_quota_retries
+            and str(row["status"]) == "retryable"
+            and str(row["last_error"]) in QUOTA_RETRY_REASONS
+            and int(row["retry_at_epoch"]) > current_epoch
+        ]
+        due = [
+            row
+            for row in rows
+            if int(row["retry_at_epoch"]) <= current_epoch
+            or row in released_quota_retries
+        ]
+        next_due_epoch = min(
+            (int(row["retry_at_epoch"]) for row in rows),
+            default=0,
+        )
+        return {
+            "status": "due" if due else "idle",
+            "route_scope": route_scope,
+            "owner_user_id": owner_user_id,
+            "workspace_id": workspace_id,
+            "due_count": len(due),
+            "pending_count": len(rows),
+            "due_pending_count": sum(
+                1 for row in due if str(row["status"]) == "pending"
+            ),
+            "due_retryable_count": sum(
+                1 for row in due if str(row["status"]) == "retryable"
+            ),
+            "released_quota_retry_count": len(released_quota_retries),
+            "next_due_at_epoch": next_due_epoch,
+        }
+
+    def _release_quota_retries(self) -> bool:
+        """Unlimited mode removes only quota backoff, never other retries."""
+
+        return not bool(
+            llm_budget_config(load_runtime_config(self.paths))["enabled"]
+        )
+
+    def pending_logical_cluster_repairs(
+        self,
+        *,
+        route_scope: str,
+        owner_user_id: str,
+        workspace_id: str,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        bounded_limit = max(1, min(int(limit), 1000))
+        with self.transaction() as connection:
+            rows = connection.execute(
+                """
+                SELECT repair_id, canonical_cluster_ref, alias_cluster_ref,
+                       created_at
+                FROM logical_cluster_repairs
+                WHERE route_scope=? AND owner_user_id=? AND workspace_id=?
+                  AND status='pending'
+                ORDER BY created_at, repair_id LIMIT ?
+                """,
+                (
+                    route_scope,
+                    owner_user_id,
+                    workspace_id,
+                    bounded_limit,
+                ),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def complete_logical_cluster_repair(
+        self,
+        *,
+        route_scope: str,
+        owner_user_id: str,
+        workspace_id: str,
+        repair_id: str,
+        canonical_cluster_ref: str,
+        alias_cluster_ref: str,
+    ) -> None:
+        if not repair_id:
+            raise ValueError("logical_cluster_repair_id_required")
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM logical_cluster_repairs WHERE repair_id=?",
+                (repair_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError("logical_cluster_repair_not_found")
+            expected = (
+                route_scope,
+                owner_user_id,
+                workspace_id,
+                canonical_cluster_ref,
+                alias_cluster_ref,
+            )
+            actual = (
+                str(row["route_scope"]),
+                str(row["owner_user_id"]),
+                str(row["workspace_id"]),
+                str(row["canonical_cluster_ref"]),
+                str(row["alias_cluster_ref"]),
+            )
+            if actual != expected:
+                raise ConversationProcessingConflict(
+                    "logical_cluster_repair_identity_conflict"
+                )
+            if str(row["status"]) == "completed":
+                return
+            connection.execute(
+                """
+                UPDATE logical_cluster_repairs
+                SET status='completed', completed_at=?, updated_at=?
+                WHERE repair_id=? AND status='pending'
+                """,
+                (now_iso(), now_iso(), repair_id),
+            )
+
+    def _record_logical_cluster_repairs_locked(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        route_scope: str,
+        owner_user_id: str,
+        workspace_id: str,
+        sources: list[TranscriptSource],
+        execution_guard: Callable[[], None],
+    ) -> None:
+        for source in sources:
+            execution_guard()
+            canonical = str(
+                source.metadata.get("logical_conversation_cluster_ref", "")
+            )
+            if not canonical.startswith(
+                f"{LOGICAL_CONVERSATION_CLUSTER_PREFIX}_"
+            ):
+                raise ConversationGovernanceError(
+                    "logical_conversation_cluster_ref_required"
+                )
+            aliases = sorted(
+                {
+                    str(item)
+                    for item in source.metadata.get(
+                        "logical_conversation_cluster_alias_refs",
+                        [],
+                    )
+                    if str(item).startswith(
+                        f"{LOGICAL_CONVERSATION_CLUSTER_PREFIX}_"
+                    )
+                    and str(item) != canonical
+                }
+            )
+            for alias in aliases:
+                execution_guard()
+                repair_id = stable_id(
+                    "cluster-repair",
+                    (
+                        f"{route_scope}:{owner_user_id}:{workspace_id}:"
+                        f"{canonical}:{alias}"
+                    ),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO logical_cluster_repairs(
+                        repair_id, route_scope, owner_user_id, workspace_id,
+                        canonical_cluster_ref, alias_cluster_ref, status,
+                        created_at, updated_at, completed_at
+                    ) VALUES(?,?,?,?,?,?,'pending',?,?,'')
+                    ON CONFLICT(repair_id) DO NOTHING
+                    """,
+                    (
+                        repair_id,
+                        route_scope,
+                        owner_user_id,
+                        workspace_id,
+                        canonical,
+                        alias,
+                        now_iso(),
+                        now_iso(),
+                    ),
+                )
+        execution_guard()
+
     def source_availability(
         self,
         *,
@@ -1076,6 +1588,17 @@ class ConversationGovernanceRuntime:
             unique.values(),
             key=lambda item: _guarded_source_sort_key(item, guard),
         )
+        persisted_cluster_refs = self._persisted_logical_conversation_clusters(
+            ordered,
+            adoption=adoption,
+            execution_guard=guard,
+        )
+        assign_logical_conversation_clusters(
+            ordered,
+            hook_resolver_name=self.hook_resolver.agent_name,
+            persisted_cluster_refs=persisted_cluster_refs,
+            execution_guard=guard,
+        )
         guard()
         digest_rows: list[str] = []
         for source in ordered:
@@ -1099,6 +1622,94 @@ class ConversationGovernanceRuntime:
             next_cursor,
             discovery_exhausted,
         )
+
+    def _persisted_logical_conversation_clusters(
+        self,
+        sources: list[TranscriptSource],
+        *,
+        adoption: Mapping[str, Any],
+        execution_guard: Callable[[], None],
+    ) -> dict[str, list[str]]:
+        """Read prior assignments only from this consumer adoption.
+
+        ``source_catalog`` is shared by Route consumers.  A source ref that is
+        merely present in the catalog must not lend an older owner/workspace's
+        cluster metadata to a newly discovered consumer.  Existing bindings
+        for this exact adoption are the authority for carrying an assignment
+        forward; new sources deterministically establish their own cluster.
+        """
+
+        execution_guard()
+        wanted = {source.source_id for source in sources}
+        if not wanted:
+            return {}
+        with closing(self._connect(self.db_path)) as connection:
+            rows = connection.execute(
+                """
+                SELECT binding.source_ref_id, binding.source_generation,
+                       binding.logical_cluster_ref,
+                       binding.logical_cluster_alias_refs_json,
+                       binding.updated_at, binding.binding_id
+                FROM consumer_bindings binding
+                JOIN adoptions owner_adoption
+                  ON owner_adoption.adoption_id=binding.adoption_id
+                WHERE binding.adoption_id=?
+                  AND binding.route_scope=?
+                  AND binding.owner_user_id=?
+                  AND binding.workspace_id=?
+                  AND owner_adoption.is_current=1
+                  AND owner_adoption.route_scope=?
+                  AND owner_adoption.owner_user_id=?
+                  AND owner_adoption.workspace_id=?
+                  AND binding.logical_cluster_ref!=''
+                ORDER BY binding.source_ref_id,
+                         binding.source_generation DESC,
+                         binding.updated_at DESC,
+                         binding.binding_id
+                """,
+                (
+                    str(adoption["adoption_id"]),
+                    str(adoption["route_scope"]),
+                    str(adoption["owner_user_id"]),
+                    str(adoption["workspace_id"]),
+                    str(adoption["route_scope"]),
+                    str(adoption["owner_user_id"]),
+                    str(adoption["workspace_id"]),
+                ),
+            ).fetchall()
+        result: dict[str, list[str]] = {}
+        for row in rows:
+            execution_guard()
+            source_ref_id = str(row["source_ref_id"])
+            if source_ref_id not in wanted:
+                continue
+            canonical = str(row["logical_cluster_ref"])
+            raw_aliases = json.loads(
+                str(row["logical_cluster_alias_refs_json"])
+            )
+            if not isinstance(raw_aliases, list):
+                raise ConversationGovernanceError(
+                    "consumer_binding_cluster_aliases_invalid"
+                )
+            aliases = sorted(
+                {
+                    str(item)
+                    for item in raw_aliases
+                    if str(item).startswith(
+                        f"{LOGICAL_CONVERSATION_CLUSTER_PREFIX}_"
+                    )
+                    and str(item) != canonical
+                }
+            )
+            if canonical.startswith(
+                f"{LOGICAL_CONVERSATION_CLUSTER_PREFIX}_"
+            ):
+                existing = result.setdefault(source_ref_id, [])
+                for value in (canonical, *aliases):
+                    if value not in existing:
+                        existing.append(value)
+        execution_guard()
+        return result
 
     def _bound_history_sources(
         self,
@@ -1242,12 +1853,15 @@ class ConversationGovernanceRuntime:
                 execution_guard=execution_guard,
             )
             return "filtered"
-        if self._projection_profile(route_scope).deduplicate_content:
+        profile = self._projection_profile(route_scope)
+        duplicate = None
+        if profile.deduplicate_content:
             execution_guard()
             duplicate = connection.execute(
                 """
                 SELECT status FROM projection_tasks
                 WHERE route_scope=? AND owner_user_id=? AND workspace_id=? AND content_digest=?
+                  AND status IN ('pending','retryable','running','completed')
                 ORDER BY created_at LIMIT 1
                 """,
                 (
@@ -1257,18 +1871,40 @@ class ConversationGovernanceRuntime:
                     projection["content_digest"],
                 ),
             ).fetchone()
+        elif profile.profile_id == USER_WORK_ANCHOR_PROFILE.profile_id:
+            # User repetition is evidence only across logical conversations.
+            # The same occurrence represented by native history and Hook Inbox
+            # shares cluster+content and is therefore queued exactly once.
             execution_guard()
-            if duplicate is not None:
-                if str(duplicate["status"]) == "completed":
-                    self._advance_filtered_binding_locked(
-                        connection,
-                        str(binding["binding_id"]),
-                        cursor_from,
-                        cursor_to,
-                        execution_guard=execution_guard,
-                    )
-                    return "deduplicated"
-                return "duplicate_waiting"
+            duplicate = connection.execute(
+                """
+                SELECT status FROM projection_tasks
+                WHERE route_scope=? AND owner_user_id=? AND workspace_id=?
+                  AND logical_cluster_ref=? AND content_digest=?
+                  AND status IN ('pending','retryable','running','completed')
+                ORDER BY CASE status WHEN 'completed' THEN 0 ELSE 1 END,
+                         created_at LIMIT 1
+                """,
+                (
+                    route_scope,
+                    identity.user_id,
+                    binding["workspace_id"],
+                    projection["cluster_id"],
+                    projection["content_digest"],
+                ),
+            ).fetchone()
+        if duplicate is not None:
+            execution_guard()
+            if str(duplicate["status"]) == "completed":
+                self._advance_filtered_binding_locked(
+                    connection,
+                    str(binding["binding_id"]),
+                    cursor_from,
+                    cursor_to,
+                    execution_guard=execution_guard,
+                )
+                return "deduplicated"
+            return "duplicate_waiting"
         execution_guard()
         processing_unit_id = stable_id(
             "processing-unit",
@@ -1285,11 +1921,12 @@ class ConversationGovernanceRuntime:
             INSERT INTO projection_tasks(
                 processing_unit_id, route_scope, owner_user_id, workspace_id,
                 binding_id, source_ref_id, source_generation, cursor_from, cursor_to,
-                projection_digest, content_digest, projection_json, status, retry_at_epoch, attempts,
+                projection_digest, content_digest, logical_cluster_ref,
+                projection_json, status, retry_at_epoch, attempts,
                 lease_owner, lease_token, acquired_at_epoch, heartbeat_at_epoch,
                 lease_expires_at_epoch, receipt_set_digest, last_error, created_at,
                 updated_at, completed_at, retention_expires_at_epoch
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'pending',0,0,'','',0,0,0,'','',?,?,'',?)
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',0,0,'','',0,0,0,'','',?,?,'',?)
             ON CONFLICT DO NOTHING
             """,
             (
@@ -1304,6 +1941,7 @@ class ConversationGovernanceRuntime:
                 cursor_to,
                 projection["projection_digest"],
                 projection["content_digest"],
+                projection["cluster_id"],
                 payload,
                 now_iso(),
                 now_iso(),
@@ -1478,7 +2116,10 @@ class ConversationGovernanceRuntime:
         occurred_at = ""
         for message in messages:
             execution_guard()
-            text_rows.append(message.text)
+            safe_message_text = scrub_conversation_projection_text(
+                message.text
+            )
+            text_rows.append(safe_message_text)
             message_hashes.append(message.content_hash)
             content_rows.append(
                 {"role": message.role, "content_hash": message.content_hash}
@@ -1505,9 +2146,48 @@ class ConversationGovernanceRuntime:
         artifact_candidate_refs: list[Any] = []
         for item in chunk.source.metadata.get("artifact_candidate_refs", []):
             execution_guard()
-            artifact_candidate_refs.append(item)
+            if not isinstance(item, Mapping):
+                continue
+            candidate_ref = str(item.get("artifact_candidate_ref", ""))[:200]
+            if not candidate_ref:
+                continue
+            artifact_candidate_refs.append(
+                {
+                    "artifact_candidate_ref": candidate_ref,
+                    "display_role": str(item.get("display_role", ""))[:100],
+                }
+            )
             if len(artifact_candidate_refs) >= 20:
                 break
+        logical_cluster_ref = str(
+            chunk.source.metadata.get("logical_conversation_cluster_ref", "")
+        )
+        logical_cluster_alias_refs = sorted(
+            {
+                str(item)
+                for item in chunk.source.metadata.get(
+                    "logical_conversation_cluster_alias_refs",
+                    [],
+                )
+                if str(item).startswith(
+                    f"{LOGICAL_CONVERSATION_CLUSTER_PREFIX}_"
+                )
+                and str(item) != logical_cluster_ref
+            }
+        )
+        if profile.profile_id == USER_WORK_ANCHOR_PROFILE.profile_id:
+            if not logical_cluster_ref.startswith(
+                f"{LOGICAL_CONVERSATION_CLUSTER_PREFIX}_"
+            ):
+                raise ConversationGovernanceError(
+                    "logical_conversation_cluster_ref_required"
+                )
+            evidence_cluster_id = logical_cluster_ref
+        else:
+            evidence_cluster_id = stable_id(
+                "evidence-cluster",
+                chunk.source.source_id,
+            )
         projection = {
             "source_ref_id": chunk.source.source_id,
             "source_generation": int(binding["source_generation"]),
@@ -1522,7 +2202,12 @@ class ConversationGovernanceRuntime:
             "authenticated_endpoint_id": identity.local_device_id,
             "quoted_or_forwarded": False,
             "occurred_at": occurred_at or now_iso(),
-            "cluster_id": stable_id("evidence-cluster", chunk.source.source_id),
+            "cluster_id": evidence_cluster_id,
+            "cluster_alias_refs": (
+                logical_cluster_alias_refs
+                if profile.profile_id == USER_WORK_ANCHOR_PROFILE.profile_id
+                else []
+            ),
             "coverage": {
                 **dict(chunk.coverage),
                 "workspace_id": binding["workspace_id"],
@@ -1554,7 +2239,7 @@ class ConversationGovernanceRuntime:
                 projected_messages.append({
                     "cursor": int(message.cursor),
                     "role": message.role,
-                    "text": message.text,
+                    "text": scrub_conversation_projection_text(message.text),
                     "content_hash": message.content_hash,
                     "timestamp": message.timestamp,
                 })
@@ -1866,6 +2551,28 @@ class ConversationGovernanceRuntime:
         execution_guard: Callable[[], None],
     ) -> dict[str, Any]:
         execution_guard()
+        logical_cluster_ref = str(
+            source.metadata.get("logical_conversation_cluster_ref", "")
+        )
+        if not logical_cluster_ref.startswith(
+            f"{LOGICAL_CONVERSATION_CLUSTER_PREFIX}_"
+        ):
+            raise ConversationGovernanceError(
+                "logical_conversation_cluster_ref_required"
+            )
+        logical_cluster_alias_refs = sorted(
+            {
+                str(item)
+                for item in source.metadata.get(
+                    "logical_conversation_cluster_alias_refs",
+                    [],
+                )
+                if str(item).startswith(
+                    f"{LOGICAL_CONVERSATION_CLUSTER_PREFIX}_"
+                )
+                and str(item) != logical_cluster_ref
+            }
+        )
         binding_id = stable_id(
             "consumer-binding",
             f"{adoption['adoption_id']}:{source.source_id}:{source_generation}",
@@ -1926,7 +2633,8 @@ class ConversationGovernanceRuntime:
             connection.execute(
                 """
                 UPDATE consumer_bindings SET discovered_high_watermark=?, access_status=?,
-                    coverage_json=?, status=?,
+                    coverage_json=?, logical_cluster_ref=?,
+                    logical_cluster_alias_refs_json=?, status=?,
                     stage_cursor=CASE WHEN ?='unavailable'
                         THEN committed_cursor ELSE stage_cursor END,
                     updated_at=? WHERE binding_id=?
@@ -1935,6 +2643,8 @@ class ConversationGovernanceRuntime:
                     high,
                     source.access_status,
                     canonical_json({"binding_evidence": source.binding_evidence, **scrub_source_metadata(source.metadata)}),
+                    logical_cluster_ref,
+                    canonical_json(logical_cluster_alias_refs),
                     status,
                     status,
                     now_iso(),
@@ -1949,8 +2659,10 @@ class ConversationGovernanceRuntime:
                     binding_id, adoption_id, route_scope, owner_user_id, workspace_id,
                     adoption_epoch, source_ref_id, source_generation, start_cursor,
                     committed_cursor, stage_cursor, discovered_high_watermark,
-                    access_status, coverage_json, status, created_at, updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    access_status, coverage_json, logical_cluster_ref,
+                    logical_cluster_alias_refs_json, status, created_at,
+                    updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     binding_id,
@@ -1967,6 +2679,8 @@ class ConversationGovernanceRuntime:
                     int(source.end_cursor),
                     source.access_status,
                     canonical_json({"binding_evidence": source.binding_evidence, **scrub_source_metadata(source.metadata)}),
+                    logical_cluster_ref,
+                    canonical_json(logical_cluster_alias_refs),
                     (
                         "unavailable"
                         if source.access_status != "readable"
@@ -2409,6 +3123,233 @@ def assert_no_locator(value: Any) -> None:
             raise ValueError("conversation_projection_contains_locator")
 
 
+_WINDOWS_USER_LOCATOR = re.compile(
+    r"(?i)(?:file:/+)?[a-z]:\\users\\[^\s`\"'<>]+"
+)
+_UNIX_HOME_LOCATOR = re.compile(
+    r"(?i)(?:file:/+)?/home/[^\s`\"'<>]+"
+)
+_GENERIC_FILE_URI = re.compile(r"(?i)file://[^\s`\"'<>]+")
+
+
+def scrub_conversation_projection_text(value: str) -> str:
+    """Redact local user-home locators without dropping the whole projection."""
+
+    text = str(value)
+    text = _WINDOWS_USER_LOCATOR.sub("[opaque-local-ref]", text)
+    text = _UNIX_HOME_LOCATOR.sub("[opaque-local-ref]", text)
+    text = _GENERIC_FILE_URI.sub("[opaque-local-ref]", text)
+    return text
+
+
+def assign_logical_conversation_clusters(
+    sources: list[TranscriptSource],
+    *,
+    hook_resolver_name: str,
+    persisted_cluster_refs: Mapping[str, list[str]] | None = None,
+    execution_guard: Callable[[], None] | None = None,
+) -> None:
+    """Assign User evidence clusters from verified conversation identities.
+
+    Native and Hook sources are joined only by equality of closed opaque
+    transcript/session/window refs.  Text, content hashes and timestamps never
+    participate, so equal wording in two real tasks remains independent.
+    """
+
+    guard = execution_guard or noop_execution_guard
+    persisted = persisted_cluster_refs or {}
+    guard()
+    if not sources:
+        return
+
+    descriptors: list[dict[str, Any]] = []
+    for index, source in enumerate(sources):
+        guard()
+        is_hook = bool(
+            source.agent_name == hook_resolver_name
+            and str(source.metadata.get("source_kind", "")) == "hook_inbox"
+        )
+        agent_name = normalize_conversation_agent(
+            str(source.metadata.get("original_agent_name", ""))
+            if is_hook
+            else source.agent_name
+        )
+        persisted_values = [
+            str(item)
+            for item in persisted.get(source.source_id, [])
+            if str(item).startswith(
+                f"{LOGICAL_CONVERSATION_CLUSTER_PREFIX}_"
+            )
+        ]
+        descriptors.append(
+            {
+                "index": index,
+                "source": source,
+                "agent_name": agent_name,
+                "is_hook": is_hook,
+                "refs": validated_identity_refs(
+                    source.metadata.get("logical_conversation_identity_refs", {})
+                ),
+                "persisted_clusters": sorted(
+                    set(persisted_values)
+                ),
+                "persisted_canonical": (
+                    persisted_values[0] if persisted_values else ""
+                ),
+            }
+        )
+
+    parents = list(range(len(descriptors)))
+
+    def find(value: int) -> int:
+        while parents[value] != value:
+            parents[value] = parents[parents[value]]
+            value = parents[value]
+        return value
+
+    def union(left: int, right: int) -> None:
+        left_root = find(left)
+        right_root = find(right)
+        if left_root != right_root:
+            parents[right_root] = left_root
+
+    by_ref: dict[tuple[str, str, str], list[int]] = {}
+    for descriptor in descriptors:
+        guard()
+        for basis, ref in descriptor["refs"].items():
+            guard()
+            by_ref.setdefault(
+                (descriptor["agent_name"], basis, ref),
+                [],
+            ).append(int(descriptor["index"]))
+
+    for members in by_ref.values():
+        guard()
+        has_hook = any(descriptors[index]["is_hook"] for index in members)
+        has_native = any(not descriptors[index]["is_hook"] for index in members)
+        if not (has_hook and has_native):
+            continue
+        first = members[0]
+        for index in members[1:]:
+            guard()
+            union(first, index)
+
+    components: dict[int, list[int]] = {}
+    for index in range(len(descriptors)):
+        guard()
+        components.setdefault(find(index), []).append(index)
+
+    for members in components.values():
+        guard()
+        member_set = set(members)
+        shared_cross_surface: list[tuple[int, str, str, str]] = []
+        for (agent_name, basis, ref), ref_members in by_ref.items():
+            guard()
+            participating = [
+                index for index in ref_members if index in member_set
+            ]
+            if not participating:
+                continue
+            if not any(descriptors[index]["is_hook"] for index in participating):
+                continue
+            if not any(
+                not descriptors[index]["is_hook"] for index in participating
+            ):
+                continue
+            shared_cross_surface.append(
+                (CORRELATION_BASES.index(basis), agent_name, basis, ref)
+            )
+
+        if shared_cross_surface:
+            _, agent_name, basis, ref = min(shared_cross_surface)
+            persisted_canonicals = sorted(
+                {
+                    str(descriptors[index]["persisted_canonical"])
+                    for index in members
+                    if str(descriptors[index]["persisted_canonical"])
+                }
+            )
+            cluster_ref = (
+                persisted_canonicals[0]
+                if persisted_canonicals
+                else logical_conversation_cluster_ref(
+                    agent_name,
+                    basis,
+                    ref,
+                )
+            )
+            aliases = sorted(
+                {
+                    item
+                    for index in members
+                    for item in descriptors[index]["persisted_clusters"]
+                    if item != cluster_ref
+                }
+            )
+            for index in members:
+                guard()
+                source = descriptors[index]["source"]
+                source.metadata["logical_conversation_cluster_ref"] = cluster_ref
+                source.metadata["logical_conversation_cluster_basis"] = basis
+                source.metadata[
+                    "logical_conversation_cross_surface_verified"
+                ] = True
+                source.metadata[
+                    "logical_conversation_cluster_alias_refs"
+                ] = aliases
+            continue
+
+        for index in members:
+            guard()
+            descriptor = descriptors[index]
+            refs = descriptor["refs"]
+            selected = next(
+                (
+                    (basis, refs[basis])
+                    for basis in CORRELATION_BASES
+                    if basis in refs
+                ),
+                None,
+            )
+            persisted_canonical = str(
+                descriptor["persisted_canonical"]
+            )
+            if persisted_canonical:
+                basis = str(
+                    descriptor["source"].metadata.get(
+                        "logical_conversation_cluster_basis",
+                        "persisted_source",
+                    )
+                )
+                cluster_ref = persisted_canonical
+            elif selected is None:
+                basis = "isolated_source"
+                cluster_ref = isolated_source_cluster_ref(
+                    descriptor["source"].source_id
+                )
+            else:
+                basis, ref = selected
+                cluster_ref = logical_conversation_cluster_ref(
+                    descriptor["agent_name"],
+                    basis,
+                    ref,
+                )
+            source = descriptor["source"]
+            source.metadata["logical_conversation_cluster_ref"] = cluster_ref
+            source.metadata["logical_conversation_cluster_basis"] = basis
+            source.metadata[
+                "logical_conversation_cross_surface_verified"
+            ] = False
+            source.metadata["logical_conversation_cluster_alias_refs"] = sorted(
+                {
+                    item
+                    for item in descriptor["persisted_clusters"]
+                    if item != cluster_ref
+                }
+            )
+    guard()
+
+
 def scrub_source_metadata(value: Any) -> Any:
     if isinstance(value, dict):
         result: dict[str, Any] = {}
@@ -2431,7 +3372,7 @@ CONTROL_SCHEMA = """
 PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS schema_meta(schema_version TEXT NOT NULL);
 INSERT INTO schema_meta(schema_version)
-SELECT 'conversation_governance.v4' WHERE NOT EXISTS(SELECT 1 FROM schema_meta);
+SELECT 'conversation_governance.v5' WHERE NOT EXISTS(SELECT 1 FROM schema_meta);
 CREATE TABLE IF NOT EXISTS adoptions(
     adoption_id TEXT PRIMARY KEY,
     route_scope TEXT NOT NULL,
@@ -2486,6 +3427,8 @@ CREATE TABLE IF NOT EXISTS consumer_bindings(
     discovered_high_watermark INTEGER NOT NULL,
     access_status TEXT NOT NULL,
     coverage_json TEXT NOT NULL,
+    logical_cluster_ref TEXT NOT NULL,
+    logical_cluster_alias_refs_json TEXT NOT NULL,
     status TEXT NOT NULL,
     last_error TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
@@ -2504,6 +3447,7 @@ CREATE TABLE IF NOT EXISTS projection_tasks(
     cursor_to INTEGER NOT NULL,
     projection_digest TEXT NOT NULL,
     content_digest TEXT NOT NULL,
+    logical_cluster_ref TEXT NOT NULL,
     projection_json TEXT NOT NULL,
     status TEXT NOT NULL,
     retry_at_epoch INTEGER NOT NULL,
@@ -2523,6 +3467,31 @@ CREATE TABLE IF NOT EXISTS projection_tasks(
 );
 CREATE INDEX IF NOT EXISTS projection_tasks_content
 ON projection_tasks(route_scope, owner_user_id, workspace_id, content_digest, status);
+CREATE INDEX IF NOT EXISTS projection_tasks_logical_occurrence
+ON projection_tasks(
+    route_scope, owner_user_id, workspace_id,
+    logical_cluster_ref, content_digest, status
+);
+CREATE TABLE IF NOT EXISTS logical_cluster_repairs(
+    repair_id TEXT PRIMARY KEY,
+    route_scope TEXT NOT NULL,
+    owner_user_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    canonical_cluster_ref TEXT NOT NULL,
+    alias_cluster_ref TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT NOT NULL,
+    UNIQUE(
+        route_scope, owner_user_id, workspace_id,
+        canonical_cluster_ref, alias_cluster_ref
+    )
+);
+CREATE INDEX IF NOT EXISTS logical_cluster_repairs_pending
+ON logical_cluster_repairs(
+    route_scope, owner_user_id, workspace_id, status, created_at
+);
 CREATE TABLE IF NOT EXISTS effect_receipts(
     processing_unit_id TEXT NOT NULL REFERENCES projection_tasks(processing_unit_id),
     receipt_digest TEXT NOT NULL,

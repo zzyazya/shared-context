@@ -9,6 +9,8 @@ from shared_context.contracts.serde import (
     read_result_from_dict,
 )
 from shared_context.contracts.config import DEFAULT_CONFIG, merge_config
+from shared_context.contracts.models import MaintenanceJob
+from shared_context.contracts.utils import to_plain
 from shared_context.central.generated_assets import (
     GeneratedAssetValidationError,
     generated_route_decision_from_mapping,
@@ -116,6 +118,21 @@ def test_central_persisted_models_reject_unknown_fields() -> None:
                 "job_type": "refresh",
                 "legacy_payload": {},
             }
+        )
+    current = to_plain(MaintenanceJob("job-current", "refresh"))
+    old_shape = dict(current)
+    old_shape.pop("retry_after_epoch")
+    with pytest.raises(
+        ValueError,
+        match="MaintenanceJob_required_fields_missing:retry_after_epoch",
+    ):
+        maintenance_job_from_dict(old_shape)
+    with pytest.raises(
+        ValueError,
+        match="MaintenanceJob_schema_version_reset_required",
+    ):
+        maintenance_job_from_dict(
+            {**current, "schema_version": "central_maintenance_job.v1"}
         )
 
 

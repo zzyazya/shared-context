@@ -40,10 +40,30 @@ class CentralSearchResultCache:
             or data.get("permission_version") == expected_permission_version
         )
         if not versions_match:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
             return None, {"status": "stale", "reason": "version_changed"}
         if float(data.get("expires_at_epoch", 0)) <= time.time():
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
             return None, {"status": "stale", "reason": "ttl_expired"}
-        return data.get("result", {}), {
+        cached_result = strip_raw_search_query(data.get("result", {}))
+        if not isinstance(cached_result, dict) or cached_result.get(
+            "status"
+        ) != "ok":
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            return None, {
+                "status": "stale",
+                "reason": "non_authoritative_result_not_cacheable",
+            }
+        return cached_result, {
             "status": "hit",
             "cache_key": key,
             "catalog_version": data.get("catalog_version", ""),
@@ -52,7 +72,14 @@ class CentralSearchResultCache:
         }
 
     def write(self, key: str, result: dict[str, Any]) -> dict[str, Any]:
+        if result.get("status") != "ok":
+            return {
+                "status": "skipped",
+                "reason": "non_authoritative_result_not_cacheable",
+                "cache_key": key,
+            }
         now = time.time()
+        cached_result = strip_raw_search_query(result)
         payload = {
             "cache_key": key,
             "generated_at": now_iso(),
@@ -62,13 +89,13 @@ class CentralSearchResultCache:
             "catalog_version": result.get("catalog_version", ""),
             "permission_version": result.get("permission_version", ""),
             "result": {
-                **result,
+                **cached_result,
                 "does_not_return_raw_text": True,
             },
             "does_not_cache_raw_text": True,
+            "does_not_cache_query": True,
         }
         self.store.write_json(self._path(key), payload)
-        self._write_candidates(result)
         return {
             "status": "stored",
             "cache_key": key,
@@ -78,22 +105,19 @@ class CentralSearchResultCache:
             "ttl_seconds": self.ttl_seconds,
         }
 
-    def _write_candidates(self, result: dict[str, Any]) -> None:
-        for candidate in result.get("resources", []):
-            resource_id = str(candidate.get("resource_id", ""))
-            if not resource_id:
-                continue
-            self.store.write_json(
-                self.paths.central_search_candidates_cache / f"{safe_name(resource_id, 'resource')}.json",
-                {
-                    "resource_id": resource_id,
-                    "candidate": candidate,
-                    "catalog_version": result.get("catalog_version", ""),
-                    "permission_version": result.get("permission_version", ""),
-                    "generated_at": now_iso(),
-                    "does_not_cache_raw_text": True,
-                },
-            )
-
     def _path(self, key: str) -> Path:
         return self.paths.central_search_results_cache / f"{safe_name(key, 'central_search')}.json"
+
+
+def strip_raw_search_query(value: Any) -> Any:
+    """Remove caller-authored query text before a search result is persisted."""
+
+    if isinstance(value, dict):
+        return {
+            key: strip_raw_search_query(item)
+            for key, item in value.items()
+            if key not in {"query", "raw_query"}
+        }
+    if isinstance(value, list):
+        return [strip_raw_search_query(item) for item in value]
+    return value

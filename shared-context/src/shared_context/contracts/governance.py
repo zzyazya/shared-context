@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 from pathlib import Path
-import secrets
 from typing import Any, Iterable
 
 from .models import Identity, ProjectRecord
@@ -85,20 +83,41 @@ class GovernedScopeDirectory:
     versioned authorization records and a monotonic change feed.
     """
 
-    def __init__(self, paths: ContextPaths | Path):
+    def __init__(
+        self,
+        paths: ContextPaths | Path,
+        *,
+        storage_plane: str = "central_authority",
+    ):
         if isinstance(paths, ContextPaths):
             self.paths = paths
         else:
             self.paths = ContextPaths(Path(paths))
+        if storage_plane not in {"central_authority", "local_replica"}:
+            raise ValueError("governed_scope_storage_plane_invalid")
+        self.storage_plane = storage_plane
         self.store = JsonStore(self.paths)
-        self.root = self.paths.team_root / "governed-scopes"
+        self.root = (
+            self.paths.team_root / "governed-scopes"
+            if storage_plane == "central_authority"
+            else self.paths.runtime
+            / "governance-sync"
+            / "governed-scope-replica"
+        )
         self.catalog_path = self.root / "catalog.json"
         self.feed_path = self.root / "changes.jsonl"
         self.root.mkdir(parents=True, exist_ok=True)
         if not self.catalog_path.exists():
             with self.store.lock():
                 if not self.catalog_path.exists():
-                    self.store.write_json(self.catalog_path, {"revision": 0, "scopes": []})
+                    self.store.write_json(
+                        self.catalog_path,
+                        {
+                            "revision": 0,
+                            "storage_plane": self.storage_plane,
+                            "scopes": [],
+                        },
+                    )
 
     def resolve_owner_private_scope(self, principal: AuthenticatedPrincipal) -> GovernedScopeRecord:
         self._require_principal(principal)
@@ -209,6 +228,71 @@ class GovernedScopeDirectory:
             "catalog_revision": catalog_revision,
         }
 
+    def collect_authorized_governed_scopes(
+        self,
+        principal: AuthenticatedPrincipal,
+        operation: str,
+        *,
+        max_records: int = 5000,
+    ) -> dict[str, Any]:
+        """Read one revision-stable authorized snapshot with a hard bound.
+
+        Internal authorization consumers must not silently treat the first
+        page as the complete principal.  A changing catalog, repeated cursor,
+        duplicate scope, or an account exceeding the explicit bound fails
+        closed instead of dropping grants or returning a partial ACL view.
+        """
+
+        record_limit = max(1, min(int(max_records), 50_000))
+        cursor = 0
+        expected_revision: int | None = None
+        items: list[dict[str, Any]] = []
+        seen_refs: set[str] = set()
+        while True:
+            page = self.list_authorized_governed_scopes(
+                principal,
+                operation,
+                cursor=cursor,
+                limit=min(500, record_limit + 1),
+                expected_catalog_revision=expected_revision,
+            )
+            revision = int(page.get("catalog_revision", -1))
+            if revision < 0:
+                raise GovernanceConflictError(
+                    "governed_scope_catalog_revision_missing"
+                )
+            if expected_revision is None:
+                expected_revision = revision
+            elif revision != expected_revision:
+                raise GovernanceConflictError(
+                    "governed_scope_catalog_revision_changed"
+                )
+            for raw in page.get("items", []):
+                scope_ref = str(raw.get("scope_ref", ""))
+                if not scope_ref or scope_ref in seen_refs:
+                    raise GovernanceConflictError(
+                        "governed_scope_snapshot_identity_invalid"
+                    )
+                seen_refs.add(scope_ref)
+                items.append(dict(raw))
+                if len(items) > record_limit:
+                    raise GovernanceConflictError(
+                        "governed_scope_authorized_snapshot_limit_exceeded"
+                    )
+            next_cursor = page.get("next_cursor")
+            if next_cursor is None:
+                break
+            parsed_cursor = int(next_cursor)
+            if parsed_cursor <= cursor:
+                raise GovernanceConflictError(
+                    "governed_scope_catalog_cursor_invalid"
+                )
+            cursor = parsed_cursor
+        return {
+            "items": items,
+            "catalog_revision": int(expected_revision or 0),
+        }
+
     def replace_central_authorized_snapshot(
         self,
         principal: AuthenticatedPrincipal,
@@ -224,6 +308,10 @@ class GovernedScopeDirectory:
         """
 
         self._require_principal(principal)
+        if self.storage_plane != "local_replica":
+            raise GovernanceConflictError(
+                "central_scope_authority_snapshot_replace_forbidden"
+            )
         source_revision = int(source_catalog_revision)
         if source_revision < 0:
             raise GovernanceConflictError("governed_scope_source_revision_invalid")
@@ -292,6 +380,7 @@ class GovernedScopeDirectory:
                 self.catalog_path,
                 {
                     "revision": local_revision,
+                    "storage_plane": self.storage_plane,
                     "central_source_revision": source_revision,
                     "scopes": next_rows,
                 },
@@ -355,48 +444,73 @@ class GovernedScopeDirectory:
         record: GovernedScopeRecord,
         *,
         expected_acl_version: int,
+        already_locked: bool = False,
     ) -> GovernedScopeRecord:
         if not record.binding_source or not record.identity_fact_refs:
             raise GovernanceConflictError("scope_projection_fact_source_required")
         if record.lifecycle_status not in {"active", "revoked"}:
             raise ValueError("invalid_scope_lifecycle_status")
-        with self.store.lock():
-            catalog = self.store.read_json(self.catalog_path, {"revision": 0, "scopes": []})
-            rows = list(catalog.get("scopes", []))
-            current = next((scope_from_dict(row) for row in rows if row.get("scope_ref") == record.scope_ref), None)
-            actual_version = current.acl_version if current else 0
-            if actual_version != int(expected_acl_version):
-                raise GovernanceConflictError(
-                    f"scope_acl_version_conflict:{record.scope_ref}:{expected_acl_version}:{actual_version}"
-                )
-            if current:
-                if scope_projection_payload(current) == scope_projection_payload(record):
-                    return current
-                record.created_at = current.created_at
-                record.acl_version = current.acl_version + 1
-                record.lifecycle_epoch = max(
-                    current.lifecycle_epoch + int(current.lifecycle_status != record.lifecycle_status),
-                    record.lifecycle_epoch,
-                )
-            else:
-                record.acl_version = 1
-                record.lifecycle_epoch = max(1, record.lifecycle_epoch)
-            record.updated_at = now_iso()
-            rows = [row for row in rows if row.get("scope_ref") != record.scope_ref]
-            rows.append(to_plain(record))
-            revision = int(catalog.get("revision", 0)) + 1
-            self.store.write_json(self.catalog_path, {"revision": revision, "scopes": rows})
-            self.store.append_jsonl(
-                self.feed_path,
-                {
-                    "cursor": len(self._feed_rows_unlocked()) + 1,
-                    "scope_ref": record.scope_ref,
-                    "acl_version": record.acl_version,
-                    "lifecycle_epoch": record.lifecycle_epoch,
-                    "lifecycle_status": record.lifecycle_status,
-                    "changed_at": record.updated_at,
-                },
+        if already_locked:
+            return self._upsert_projected_scope_unlocked(
+                record,
+                expected_acl_version=expected_acl_version,
             )
+        with self.store.lock():
+            return self._upsert_projected_scope_unlocked(
+                record,
+                expected_acl_version=expected_acl_version,
+            )
+
+    def _upsert_projected_scope_unlocked(
+        self,
+        record: GovernedScopeRecord,
+        *,
+        expected_acl_version: int,
+    ) -> GovernedScopeRecord:
+        catalog = self.store.read_json(self.catalog_path, {"revision": 0, "scopes": []})
+        rows = list(catalog.get("scopes", []))
+        current = next((scope_from_dict(row) for row in rows if row.get("scope_ref") == record.scope_ref), None)
+        actual_version = current.acl_version if current else 0
+        if actual_version != int(expected_acl_version):
+            raise GovernanceConflictError(
+                f"scope_acl_version_conflict:{record.scope_ref}:{expected_acl_version}:{actual_version}"
+            )
+        if current:
+            if scope_projection_payload(current) == scope_projection_payload(record):
+                return current
+            record.created_at = current.created_at
+            record.acl_version = current.acl_version + 1
+            record.lifecycle_epoch = max(
+                current.lifecycle_epoch + int(current.lifecycle_status != record.lifecycle_status),
+                record.lifecycle_epoch,
+            )
+        else:
+            record.acl_version = 1
+            record.lifecycle_epoch = max(1, record.lifecycle_epoch)
+        record.updated_at = now_iso()
+        rows = [row for row in rows if row.get("scope_ref") != record.scope_ref]
+        rows.append(to_plain(record))
+        revision = int(catalog.get("revision", 0)) + 1
+        self.store.write_json(
+            self.catalog_path,
+            {
+                **catalog,
+                "revision": revision,
+                "storage_plane": self.storage_plane,
+                "scopes": rows,
+            },
+        )
+        self.store.append_jsonl(
+            self.feed_path,
+            {
+                "cursor": len(self._feed_rows_unlocked()) + 1,
+                "scope_ref": record.scope_ref,
+                "acl_version": record.acl_version,
+                "lifecycle_epoch": record.lifecycle_epoch,
+                "lifecycle_status": record.lifecycle_status,
+                "changed_at": record.updated_at,
+            },
+        )
         return record
 
     def _authorize_record(
@@ -463,7 +577,12 @@ class GovernedScopeProjector:
             raise ValueError("project_id_required")
         return stable_id("scope", f"central-project:{project_key}")
 
-    def project_project_record(self, project: ProjectRecord) -> GovernedScopeRecord:
+    def project_project_record(
+        self,
+        project: ProjectRecord,
+        *,
+        already_locked: bool = False,
+    ) -> GovernedScopeRecord:
         project_id = str(project.project_id).strip()
         if not project_id:
             raise ValueError("project_id_required")
@@ -504,6 +623,7 @@ class GovernedScopeProjector:
         return self.directory._upsert_projected_scope(
             record,
             expected_acl_version=int(current.acl_version if current else 0),
+            already_locked=already_locked,
         )
 
     def rebuild_projects(self, projects: Iterable[ProjectRecord]) -> list[GovernedScopeRecord]:
@@ -588,28 +708,22 @@ def attest_scopes(
 
 
 class EndpointCredentialRegistry:
-    """Central endpoint credential registry.
+    """Central registry for automatically registered endpoint principals.
 
-    A central-machine administrator issues a short-lived, one-time enrollment
-    credential that is bound to one user/team/endpoint tuple.  The HTTP
-    deployment bearer remains a transport credential and can never mint or
-    replace this enrollment authority.  After enrollment, requests authenticate
-    only with the endpoint id and endpoint secret; request bodies never become
-    identity facts.
+    The deployment bearer authorizes a member installation to create its first
+    exact ``user_id + team_id + endpoint_id + endpoint_secret`` binding.  Every
+    request after that uses the endpoint id and secret; an existing endpoint id
+    can never be rebound or have its secret silently replaced.
     """
 
-    SCHEMA = "authenticated_endpoints.v2"
-    MAX_ENROLLMENT_TTL_SECONDS = 3600
-    DEFAULT_ENROLLMENT_TTL_SECONDS = 900
+    SCHEMA = "authenticated_endpoints.v3"
 
     def __init__(self, paths: ContextPaths | Path):
         supplied_paths = (
             paths if isinstance(paths, ContextPaths) else ContextPaths(Path(paths))
         )
-        # The lock authority is derived only from the central team root.  A
-        # central-local CLI may use a different SHARED_CONTEXT_HOME than the
-        # Broker process, but issuance and HTTP consumption must still contend
-        # on the exact same lock.
+        # The lock authority is derived only from the central team root so
+        # concurrent first-use registration is atomic across Broker workers.
         self.paths = ContextPaths(
             supplied_paths.team_root.parent,
             supplied_paths.team_root,
@@ -626,7 +740,6 @@ class EndpointCredentialRegistry:
                             "schema": self.SCHEMA,
                             "revision": 0,
                             "endpoints": {},
-                            "enrollment_credentials": {},
                         },
                     )
         self._read_state()
@@ -637,141 +750,68 @@ class EndpointCredentialRegistry:
             raise EndpointCredentialError(
                 "endpoint_credential_registry_schema_mismatch_reset_required"
             )
-        if not isinstance(data.get("endpoints"), dict) or not isinstance(
-            data.get("enrollment_credentials"), dict
-        ):
+        if not isinstance(data.get("endpoints"), dict):
             raise EndpointCredentialError(
                 "endpoint_credential_registry_state_invalid"
             )
         return data
 
-    def issue_enrollment_credential(
-        self,
-        *,
-        endpoint_id: str,
-        user_id: str,
-        team_id: str,
-        ttl_seconds: int = DEFAULT_ENROLLMENT_TTL_SECONDS,
-    ) -> dict[str, Any]:
-        """Issue an opaque credential from trusted central-machine code only."""
-
-        normalized_endpoint_id = str(endpoint_id).strip()
-        normalized_team_id = str(team_id).strip()
-        normalized_user_id = validate_user_id(user_id)
-        if not normalized_endpoint_id or not normalized_team_id:
-            raise EndpointCredentialError("endpoint_enrollment_binding_incomplete")
-        if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int):
-            raise EndpointCredentialError("endpoint_enrollment_ttl_integer_required")
-        if ttl_seconds < 1 or ttl_seconds > self.MAX_ENROLLMENT_TTL_SECONDS:
-            raise EndpointCredentialError("endpoint_enrollment_ttl_out_of_range")
-        issued_at = datetime.now(timezone.utc)
-        expires_at = issued_at + timedelta(seconds=ttl_seconds)
-        credential = "sce_" + secrets.token_urlsafe(32)
-        digest = enrollment_credential_digest(credential)
-        with self.store.lock():
-            data = self._read_state()
-            credentials = dict(data.get("enrollment_credentials", {}))
-            credentials[digest] = {
-                "credential_digest": digest,
-                "endpoint_id": normalized_endpoint_id,
-                "user_id": normalized_user_id,
-                "team_id": normalized_team_id,
-                "status": "issued",
-                "issued_at": issued_at.isoformat(timespec="seconds"),
-                "expires_at": expires_at.isoformat(timespec="seconds"),
-                "consumed_at": "",
-            }
-            self.store.write_json(
-                self.path,
-                {
-                    "schema": self.SCHEMA,
-                    "revision": int(data.get("revision", 0) or 0) + 1,
-                    "endpoints": dict(data.get("endpoints", {})),
-                    "enrollment_credentials": credentials,
-                },
-            )
-        return {
-            "status": "ok",
-            "enrollment_credential": credential,
-            "endpoint_id": normalized_endpoint_id,
-            "user_id": normalized_user_id,
-            "team_id": normalized_team_id,
-            "expires_at": expires_at.isoformat(timespec="seconds"),
-            "one_time": True,
-        }
-
-    def enroll(
+    def register(
         self,
         *,
         endpoint_id: str,
         user_id: str,
         team_id: str,
         endpoint_secret: str,
-        enrollment_credential: str,
         roles: tuple[str, ...] = ("member",),
     ) -> AuthenticatedPrincipal:
         endpoint_id = str(endpoint_id).strip()
         team_id = str(team_id).strip()
         endpoint_secret = str(endpoint_secret)
-        enrollment_credential = str(enrollment_credential).strip()
         if not endpoint_id or not user_id or not team_id or len(endpoint_secret) < 8:
-            raise EndpointCredentialError("endpoint_enrollment_incomplete")
-        if not enrollment_credential:
-            raise EndpointCredentialError("endpoint_enrollment_credential_required")
+            raise EndpointCredentialError("endpoint_registration_incomplete")
         normalized_user_id = validate_user_id(user_id)
         incoming_secret_digest = endpoint_secret_digest(
             endpoint_id,
             endpoint_secret,
         )
-        credential_digest = enrollment_credential_digest(enrollment_credential)
         with self.store.lock():
             data = self._read_state()
             endpoints = dict(data.get("endpoints", {}))
             current = dict(endpoints.get(endpoint_id, {}))
-            credentials = dict(data.get("enrollment_credentials", {}))
-            credential_record = dict(credentials.get(credential_digest, {}))
-            if not credential_record:
-                raise EndpointCredentialError("endpoint_enrollment_credential_invalid")
-            if credential_record.get("status") != "issued":
-                raise EndpointCredentialError("endpoint_enrollment_credential_replayed")
-            expires_at = parse_credential_timestamp(
-                str(credential_record.get("expires_at", ""))
-            )
-            if expires_at <= datetime.now(timezone.utc):
-                raise EndpointCredentialError("endpoint_enrollment_credential_expired")
-            if (
-                credential_record.get("endpoint_id") != endpoint_id
-                or credential_record.get("user_id") != normalized_user_id
-                or credential_record.get("team_id") != team_id
-            ):
-                raise EndpointCredentialError("endpoint_enrollment_binding_mismatch")
             if current:
-                raise EndpointCredentialError(
-                    "endpoint_already_enrolled_use_authenticated_refresh"
+                exact_binding = (
+                    current.get("user_id") == normalized_user_id
+                    and current.get("team_id") == team_id
+                    and hmac.compare_digest(
+                        str(current.get("secret_digest", "")),
+                        incoming_secret_digest,
+                    )
                 )
-            endpoints[endpoint_id] = {
-                "endpoint_id": endpoint_id,
-                "user_id": normalized_user_id,
-                "team_id": team_id,
-                "roles": sorted(set(roles) | {"member"}),
-                "secret_digest": incoming_secret_digest,
-                "credential_generation": 1,
-                "status": "active",
-                "created_at": now_iso(),
-                "updated_at": now_iso(),
-            }
-            credential_record["status"] = "consumed"
-            credential_record["consumed_at"] = now_iso()
-            credentials[credential_digest] = credential_record
-            self.store.write_json(
-                self.path,
-                {
-                    "schema": self.SCHEMA,
-                    "revision": int(data.get("revision", 0) or 0) + 1,
-                    "endpoints": endpoints,
-                    "enrollment_credentials": credentials,
-                },
-            )
+                if not exact_binding:
+                    raise EndpointCredentialError("endpoint_registration_conflict")
+                if current.get("status") != "active":
+                    raise EndpointCredentialError("endpoint_not_registered_or_inactive")
+            else:
+                endpoints[endpoint_id] = {
+                    "endpoint_id": endpoint_id,
+                    "user_id": normalized_user_id,
+                    "team_id": team_id,
+                    "roles": sorted(set(roles) | {"member"}),
+                    "secret_digest": incoming_secret_digest,
+                    "credential_generation": 1,
+                    "status": "active",
+                    "created_at": now_iso(),
+                    "updated_at": now_iso(),
+                }
+                self.store.write_json(
+                    self.path,
+                    {
+                        "schema": self.SCHEMA,
+                        "revision": int(data.get("revision", 0) or 0) + 1,
+                        "endpoints": endpoints,
+                    },
+                )
         return AuthenticatedPrincipal(
             user_id=normalized_user_id,
             endpoint_id=endpoint_id,
@@ -826,9 +866,6 @@ class EndpointCredentialRegistry:
                     "schema": self.SCHEMA,
                     "revision": int(data.get("revision", 0) or 0) + 1,
                     "endpoints": endpoints,
-                    "enrollment_credentials": dict(
-                        data.get("enrollment_credentials", {})
-                    ),
                 },
             )
 
@@ -846,24 +883,3 @@ def endpoint_secret_digest(endpoint_id: str, endpoint_secret: str) -> str:
     return "sha256:" + hashlib.sha256(
         f"shared-context-endpoint.v1\n{endpoint_id}\n{endpoint_secret}".encode("utf-8")
     ).hexdigest()
-
-
-def enrollment_credential_digest(enrollment_credential: str) -> str:
-    return "sha256:" + hashlib.sha256(
-        (
-            "shared-context-endpoint-enrollment.v1\n"
-            + str(enrollment_credential).strip()
-        ).encode("utf-8")
-    ).hexdigest()
-
-
-def parse_credential_timestamp(value: str) -> datetime:
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise EndpointCredentialError(
-            "endpoint_enrollment_credential_invalid_expiry"
-        ) from exc
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)

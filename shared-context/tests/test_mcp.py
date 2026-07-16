@@ -92,8 +92,7 @@ def test_mcp_json_rpc_uses_package_version_and_explicit_tool_schemas() -> None:
     assert schemas["inspect_user_context_tool"]["required"] == ["target_user_id"]
     assert schemas["inspect_user_context_tool"]["properties"]["target_user_id"]["pattern"] == r"^gz\d{4}$"
     assert "check_llm" in schemas["doctor_context_tool"]["properties"]
-    assert "run_central_maintenance_tool" in schemas
-    assert "limit" in schemas["run_central_maintenance_tool"]["properties"]
+    assert "run_central_maintenance_tool" not in schemas
     assert "set_personal_permissions_tool" in schemas
     assert schemas["set_personal_permissions_tool"]["properties"]["preset"]["enum"] == [
         "unchanged",
@@ -244,7 +243,7 @@ def test_all_mcp_tools_have_actionable_descriptions_and_parameter_guidance() -> 
     listed = handle_json_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, registry, descriptions)
     schemas = {item["name"]: item["inputSchema"] for item in listed["result"]["tools"]}
 
-    assert len(registry) == 30
+    assert len(registry) == 31
     assert set(descriptions) == set(registry)
     assert set(schemas) == set(registry)
     for name, description in descriptions.items():
@@ -273,9 +272,7 @@ def test_all_mcp_tools_have_actionable_descriptions_and_parameter_guidance() -> 
     ]
     assert schemas["search_user_handbook_tool"]["required"] == []
     assert schemas["read_user_handbook_card_tool"]["required"] == [
-        "canonical_resource_id",
-        "exact_revision",
-        "expected_content_hash",
+        "handbook_read_selector"
     ]
     assert "requester" not in schemas["search_user_handbook_tool"]["properties"]
     assert "requester" not in schemas["read_user_handbook_card_tool"]["properties"]
@@ -287,9 +284,69 @@ def test_all_mcp_tools_have_actionable_descriptions_and_parameter_guidance() -> 
     } == {"availability", "summary", "search", "line_range", "full_text"}
     assert all("operation" in branch["required"] for branch in component_schema["oneOf"])
     assert all("load_content" not in branch["properties"] for branch in component_schema["oneOf"])
+    design_member_schema = schemas["resolve_design_artifact_member_tool"]
+    assert design_member_schema["required"] == [
+        "parent_exact_selector",
+        "member_canonical_view_id",
+        "operation",
+    ]
+    assert design_member_schema["properties"]["operation"]["enum"] == [
+        "availability",
+        "summary",
+        "search",
+        "line_range",
+        "full_text",
+    ]
+    assert design_member_schema["properties"]["parent_exact_selector"][
+        "properties"
+    ]["plane"]["enum"] == ["generated"]
     assert "not" in descriptions["set_personal_permissions_tool"] or "never" in descriptions["set_personal_permissions_tool"]
+    assert schemas["manage_artifact_commands_tool"]["properties"]["action"]["enum"] == [
+        "list_pending",
+        "list_reviews",
+        "accept_review",
+        "reject_review",
+        "withdraw",
+        "cancel",
+    ]
+    assert schemas["manage_artifact_commands_tool"]["required"] == ["action"]
     assert "does not watch files" in descriptions["run_context_trigger_tool"]
     assert "business project" in schemas["route_shared_context_command_tool"]["properties"]["workspace_path"]["description"]
+
+
+def test_artifact_command_control_rejects_unknown_or_ambiguous_actions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared_context.mcp.server import manage_artifact_commands
+
+    def must_not_construct_sidecar():
+        raise AssertionError("invalid control input reached sidecar")
+
+    monkeypatch.setattr(
+        "shared_context.mcp.server.sidecar",
+        must_not_construct_sidecar,
+    )
+
+    assert manage_artifact_commands("typo_cancel") == {
+        "status": "invalid_request",
+        "reason": "artifact_command_control_action_invalid",
+    }
+    assert manage_artifact_commands(
+        "list_reviews",
+        command_id="cmd-must-not-be-used",
+    ) == {
+        "status": "invalid_request",
+        "reason": "artifact_command_list_mutation_fields_forbidden",
+    }
+    assert manage_artifact_commands(
+        "cancel",
+        command_id="cmd-a",
+        expected_status_cursor=3,
+        cursor=1,
+    ) == {
+        "status": "invalid_request",
+        "reason": "artifact_command_mutation_pagination_fields_forbidden",
+    }
 
 
 def test_usage_query_without_identity_requests_identity_not_workspace(tmp_path: Path) -> None:

@@ -11,8 +11,12 @@ from pathlib import Path
 
 import pytest
 
-from shared_context.contracts.governance import GovernedScopeDirectory
-from shared_context.contracts.models import ContextEvent, LocalPolicies
+from shared_context.contracts.config import update_local_llm_budget_config
+from shared_context.contracts.governance import (
+    AuthenticatedPrincipal,
+    GovernedScopeDirectory,
+)
+from shared_context.contracts.models import ContextEvent, Identity, LocalPolicies
 from shared_context.contracts.utils import sha256_text
 from shared_context.plugin import conversation_runtime as conversation_runtime_module
 from shared_context.plugin.conversation_models import (
@@ -29,6 +33,8 @@ from shared_context.plugin.conversation_runtime import (
     DESIGN_OWNER_DIALOGUE_PROFILE,
     HISTORY_DISCOVERY_INTERVAL_SECONDS,
     HISTORY_DISCOVERY_PAGE_SIZE,
+    assert_no_locator,
+    scrub_conversation_projection_text,
     USER_WORK_ANCHOR_PROFILE,
 )
 from shared_context.plugin.lease_heartbeat import LeaseLostError
@@ -41,10 +47,35 @@ from shared_context.plugin.conversation_sources import (
     AgentHistoryResolverRegistry,
     JsonlAgentResolver,
 )
+from shared_context.plugin.hook_adapter import normalize_agent_hook
 from shared_context.plugin.sidecar import LocalSidecar
 from shared_context.plugin.state import LocalState
 from shared_context.plugin.user_distillation import adapters as user_adapters_module
 from shared_context.plugin.user_distillation.adapters import UserArtifactRegistryAdapter
+from shared_context.plugin.user_distillation.models import (
+    EvidenceClaim,
+    KnowledgeCardDraft,
+    evidence_threshold,
+)
+from shared_context.plugin.user_distillation.engine import (
+    UserDistillationRouteEngine,
+)
+from shared_context.plugin.user_distillation.storage import (
+    UserDistillationStore,
+)
+
+
+def test_projection_text_redacts_local_user_home_locators() -> None:
+    raw = (
+        r"Review C:\Users\alice\AppData\Local\Temp\note.md and "
+        "file:///home/alice/private/note.md before continuing."
+    )
+    scrubbed = scrub_conversation_projection_text(raw)
+
+    assert "C:\\Users\\alice" not in scrubbed
+    assert "/home/alice" not in scrubbed
+    assert scrubbed.count("[opaque-local-ref]") == 2
+    assert_no_locator({"text": scrubbed})
 
 
 class FakeResolverRegistry:
@@ -301,6 +332,408 @@ def adopt_and_reconcile(
         execution_guard=execution_guard,
     )
     return adopted
+
+
+def test_persisted_logical_cluster_snapshot_is_adoption_scoped(
+    tmp_path: Path,
+) -> None:
+    _state, identity, workspace, runtime, source = runtime_fixture(tmp_path)
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="owner-a-cluster",
+    )
+    owner_a_cluster = str(
+        source.metadata["logical_conversation_cluster_ref"]
+    )
+
+    other = Identity(
+        user_id="gz2002",
+        local_device_id="device-b",
+        team_id="team-a",
+    )
+    runtime.ensure_adoption(
+        route_scope="user_distillation",
+        identity=other,
+        workspace=workspace,
+        lookback_days=14,
+        policy_epoch="owner-b-cluster",
+    )
+    owner_b_adoption = runtime._current_adoption(
+        "user_distillation",
+        other.user_id,
+        workspace.workspace_id,
+    )
+    assert owner_b_adoption is not None
+
+    persisted = runtime._persisted_logical_conversation_clusters(
+        [source],
+        adoption=owner_b_adoption,
+        execution_guard=lambda: None,
+    )
+
+    assert persisted == {}
+    assert owner_a_cluster.startswith("logical-conversation-cluster_")
+
+
+def test_consumer_cluster_snapshot_survives_shared_catalog_generation_advance(
+    tmp_path: Path,
+) -> None:
+    _state, identity, workspace, runtime, source = runtime_fixture(tmp_path)
+    source.metadata["logical_conversation_identity_refs"] = {
+        "session": "session_initial-owner-context"
+    }
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="stable-across-source-generation",
+    )
+    original_cluster = str(
+        source.metadata["logical_conversation_cluster_ref"]
+    )
+
+    # Another consumer advances the shared catalog before this adoption has
+    # rebound the new generation.  It also exposes a different current
+    # session identity, which would change the cluster if the old assignment
+    # lived only in source_catalog metadata.
+    with runtime.transaction() as connection:
+        current = connection.execute(
+            "SELECT source_generation FROM source_catalog "
+            "WHERE source_ref_id=?",
+            (source.source_id,),
+        ).fetchone()
+        assert current is not None
+        connection.execute(
+            "UPDATE source_catalog SET source_generation=?, updated_at=? "
+            "WHERE source_ref_id=?",
+            (
+                int(current["source_generation"]) + 1,
+                datetime.now(timezone.utc).isoformat(),
+                source.source_id,
+            ),
+        )
+    source.metadata["logical_conversation_identity_refs"] = {
+        "session": "session_replaced-owner-context"
+    }
+
+    runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+
+    with runtime.transaction() as connection:
+        bindings = connection.execute(
+            "SELECT source_generation, logical_cluster_ref "
+            "FROM consumer_bindings WHERE adoption_id=("
+            "SELECT adoption_id FROM adoptions WHERE route_scope=? "
+            "AND owner_user_id=? AND workspace_id=? AND is_current=1"
+            ") AND source_ref_id=? ORDER BY source_generation",
+            (
+                "user_distillation",
+                identity.user_id,
+                workspace.workspace_id,
+                source.source_id,
+            ),
+        ).fetchall()
+    assert len(bindings) == 2
+    assert {str(row["logical_cluster_ref"]) for row in bindings} == {
+        original_cluster
+    }
+    assert source.metadata["logical_conversation_cluster_ref"] == (
+        original_cluster
+    )
+
+
+def test_logical_cluster_repair_replays_after_completion_crash_without_cross_owner_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    runtime = ConversationGovernanceRuntime(
+        state,
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+    )
+    store = UserDistillationStore(state.paths)
+    canonical_ref = "logical-conversation-cluster_" + "a" * 64
+    alias_ref = "logical-conversation-cluster_" + "b" * 64
+    canonical_subject = store.evidence_subject_ref(
+        owner_user_id=identity.user_id,
+        subject_kind="evidence_cluster",
+        semantic_value=canonical_ref,
+    )
+    alias_subject = store.evidence_subject_ref(
+        owner_user_id=identity.user_id,
+        subject_kind="evidence_cluster",
+        semantic_value=alias_ref,
+    )
+    owner_claim = persisted_projection_claim(
+        store,
+        {
+            "source_ref_id": "source-owner-a",
+            "source_generation": 1,
+            "cursor_range": "1:1",
+            "projection_digest": "sha256:" + "c" * 64,
+            "cluster_id": alias_ref,
+        },
+        claim_id="claim-owner-a-alias",
+    )
+    assert store.append_evidence(owner_claim)["status"] == "created"
+
+    other_key_id, other_digest = store.source_hmac_digest(
+        owner_user_id="gz2002",
+        source_ref_id="source-owner-b",
+        source_generation=1,
+        cursor_range="1:1",
+        projection_digest="sha256:" + "d" * 64,
+    )
+    other_claim = EvidenceClaim(
+        claim_id="claim-owner-b-same-cluster-string",
+        owner_user_id="gz2002",
+        candidate_anchor="subject-hmac:owner-b-candidate",
+        card_type="user_lexicon_entry",
+        safe_summary="另一个 owner 的独立证据。",
+        evidence_mode="repeated_usage",
+        claim_basis="observed_pattern",
+        cluster_id=alias_subject,
+        source_ref_id="source-owner-b",
+        source_generation=1,
+        source_range_class="message_cursor_range",
+        source_hmac_digest=other_digest,
+        hmac_key_id=other_key_id,
+        projection_version="user-work-anchor.v2",
+        occurred_at=datetime.now(timezone.utc).isoformat(),
+        scope_applications=[],
+        source_cursor_from=1,
+        source_cursor_to=1,
+        source_projection_digest="sha256:" + "d" * 64,
+    )
+    assert store.append_evidence(other_claim)["status"] == "created"
+
+    repair_id = "cluster-repair-crash-replay"
+    created_at = datetime.now(timezone.utc).isoformat()
+    with runtime.transaction() as connection:
+        connection.execute(
+            """
+            INSERT INTO logical_cluster_repairs(
+                repair_id, route_scope, owner_user_id, workspace_id,
+                canonical_cluster_ref, alias_cluster_ref, status,
+                created_at, updated_at, completed_at
+            ) VALUES(?,?,?,?,?,?,'pending',?,?,'')
+            """,
+            (
+                repair_id,
+                "user_distillation",
+                identity.user_id,
+                workspace.workspace_id,
+                canonical_ref,
+                alias_ref,
+                created_at,
+                created_at,
+            ),
+        )
+
+    with pytest.raises(
+        ConversationProcessingConflict,
+        match="logical_cluster_repair_identity_conflict",
+    ):
+        runtime.complete_logical_cluster_repair(
+            route_scope="user_distillation",
+            owner_user_id="gz2002",
+            workspace_id=workspace.workspace_id,
+            repair_id=repair_id,
+            canonical_cluster_ref=canonical_ref,
+            alias_cluster_ref=alias_ref,
+        )
+
+    engine = UserDistillationRouteEngine(
+        state,
+        conversation_runtime=runtime,
+        generated_assets=object(),
+    )
+    original_complete = runtime.complete_logical_cluster_repair
+
+    def crash_before_completion(**_kwargs: object) -> None:
+        raise OSError("crash_after_evidence_cluster_remap")
+
+    monkeypatch.setattr(
+        runtime,
+        "complete_logical_cluster_repair",
+        crash_before_completion,
+    )
+    with pytest.raises(OSError, match="crash_after_evidence_cluster_remap"):
+        engine._drain_logical_cluster_repairs(
+            AuthenticatedPrincipal.from_identity(identity),
+            workspace,
+            execution_guard=lambda: None,
+        )
+
+    owner_after_crash = store.list_evidence(identity.user_id)
+    other_after_crash = store.list_evidence("gz2002")
+    assert [item.cluster_id for item in owner_after_crash] == [
+        canonical_subject
+    ]
+    assert [item.cluster_id for item in other_after_crash] == [alias_subject]
+    assert len(
+        runtime.pending_logical_cluster_repairs(
+            route_scope="user_distillation",
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+        )
+    ) == 1
+
+    monkeypatch.setattr(
+        runtime,
+        "complete_logical_cluster_repair",
+        original_complete,
+    )
+    replayed = engine._drain_logical_cluster_repairs(
+        AuthenticatedPrincipal.from_identity(identity),
+        workspace,
+        execution_guard=lambda: None,
+    )
+
+    assert replayed["repair_count"] == 1
+    assert replayed["remapped_claim_ids"] == []
+    assert runtime.pending_logical_cluster_repairs(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+    ) == []
+    assert [
+        item.cluster_id for item in store.list_evidence("gz2002")
+    ] == [alias_subject]
+
+
+def test_due_projection_work_is_independent_from_history_discovery_throttle(
+    tmp_path: Path,
+) -> None:
+    _state, identity, workspace, runtime, source = runtime_fixture(tmp_path)
+    original = runtime.resolvers
+    counting = CountingResolverRegistry(source, list(original.messages))
+    runtime.resolvers = counting
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="due-work",
+    )
+    inventory_calls = counting.inventory_calls
+    refresh_calls = counting.refresh_calls
+    read_calls = counting.read_calls
+
+    initial = runtime.due_projection_work(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+    )
+    assert initial["status"] == "due"
+    assert initial["due_pending_count"] == 1
+
+    projection = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+    future = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()
+    runtime.defer_processing_unit(
+        route_scope="user_distillation",
+        processing_unit_id=projection["processing_unit_id"],
+        lease_token=projection["lease_token"],
+        reason="provider_retryable",
+        retry_at=future,
+    )
+
+    waiting = runtime.due_projection_work(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+    )
+    assert waiting["status"] == "idle"
+    assert waiting["pending_count"] == 1
+    assert waiting["next_due_at_epoch"] > int(time.time())
+
+    due_epoch = waiting["next_due_at_epoch"] + 1
+    due = runtime.due_projection_work(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        now_epoch=due_epoch,
+    )
+    assert due["status"] == "due"
+    assert due["due_retryable_count"] == 1
+    assert counting.inventory_calls == inventory_calls
+    assert counting.refresh_calls == refresh_calls
+    assert counting.read_calls == read_calls
+
+
+@pytest.mark.parametrize(
+    "quota_reason",
+    ["llm_quota_exceeded", "quota:llm_quota_exceeded"],
+)
+def test_switching_to_unlimited_immediately_releases_quota_only_retries(
+    tmp_path: Path,
+    quota_reason: str,
+) -> None:
+    state, identity, workspace, runtime, _source = runtime_fixture(tmp_path)
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch=f"quota-release:{quota_reason}",
+    )
+    update_local_llm_budget_config(state.paths, enabled=True)
+    projection = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+    future = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()
+    runtime.defer_processing_unit(
+        route_scope="user_distillation",
+        processing_unit_id=projection["processing_unit_id"],
+        lease_token=projection["lease_token"],
+        reason=quota_reason,
+        retry_at=future,
+    )
+
+    limited = runtime.due_projection_work(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+    )
+    assert limited["status"] == "idle"
+    assert limited["released_quota_retry_count"] == 0
+
+    update_local_llm_budget_config(state.paths, enabled=False)
+    released = runtime.due_projection_work(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+    )
+    assert released["status"] == "due"
+    assert released["due_retryable_count"] == 1
+    assert released["released_quota_retry_count"] == 1
+    resumed = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )
+    assert [item["processing_unit_id"] for item in resumed] == [
+        projection["processing_unit_id"]
+    ]
 
 
 def test_adoption_is_pending_until_explicit_reconcile_and_history_inventory_closes(
@@ -2703,3 +3136,679 @@ def test_runtime_closes_sqlite_handles_before_derived_state_cleanup(tmp_path: Pa
     runtime_root = runtime.root
     shutil.rmtree(runtime_root)
     assert not runtime_root.exists()
+
+
+def write_correlated_native_conversation(
+    path: Path,
+    *,
+    agent_name: str,
+    workspace_root: Path,
+    session_id: str,
+    text: str,
+    include_native_session_id: bool = True,
+) -> None:
+    timestamp = datetime.now(timezone.utc).isoformat()
+    if agent_name == "codex":
+        session_payload = {"cwd": str(workspace_root)}
+        if include_native_session_id:
+            session_payload["id"] = session_id
+        rows = [
+            {
+                "timestamp": timestamp,
+                "type": "session_meta",
+                "payload": session_payload,
+            },
+            {
+                "timestamp": timestamp,
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            },
+            {
+                "timestamp": timestamp,
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_started",
+                    "turn_id": f"turn-{session_id}",
+                },
+            },
+            {
+                "timestamp": timestamp,
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "turn_id": f"turn-{session_id}",
+                    "last_agent_message": "收到",
+                },
+            },
+        ]
+    else:
+        native_session = {"sessionId": session_id} if include_native_session_id else {}
+        rows = [
+            {
+                "timestamp": timestamp,
+                "type": "user",
+                "cwd": str(workspace_root),
+                **native_session,
+                "message": {"role": "user", "content": text},
+            },
+            {
+                "timestamp": timestamp,
+                "type": "assistant",
+                "cwd": str(workspace_root),
+                **native_session,
+                "message": {"role": "assistant", "content": "收到"},
+            },
+        ]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "\n".join(json.dumps(item, ensure_ascii=False) for item in rows) + "\n",
+        encoding="utf-8",
+    )
+
+
+def capture_correlated_hook_prompt(
+    inbox: ConversationInbox,
+    *,
+    agent_name: str,
+    workspace,
+    identity,
+    session_id: str,
+    text: str,
+    transcript_path: Path | None,
+    reliable_refs: bool = True,
+) -> None:
+    raw = {
+        "prompt": text,
+        "session_id": session_id,
+        "window_id": f"window-{session_id}",
+        "turn_id": f"turn-{session_id}",
+    }
+    if transcript_path is not None:
+        raw["transcript_path"] = str(transcript_path)
+    normalized = normalize_agent_hook(
+        agent_name,
+        "UserPromptSubmit",
+        raw,
+        workspace.root_path,
+    )[0]
+    if not reliable_refs:
+        normalized.payload["session_identity_reliable"] = False
+        normalized.payload["window_identity_reliable"] = False
+    captured = inbox.capture(
+        agent_name,
+        "UserPromptSubmit",
+        raw,
+        workspace,
+        normalized.payload,
+        identity,
+    )
+    assert captured["status"] == "captured"
+    if transcript_path is not None:
+        baseline = inbox.capture_transcript_delta(
+            agent_name,
+            "UserPromptSubmit",
+            raw,
+            workspace,
+            normalized.payload,
+            identity,
+        )
+        assert baseline["status"] == "baseline_updated"
+
+
+def repeated_evidence_claim(index: int, cluster_id: str) -> EvidenceClaim:
+    return EvidenceClaim(
+        claim_id=f"claim-{index}",
+        owner_user_id="gz1001",
+        candidate_anchor="same-candidate",
+        card_type="user_lexicon_entry",
+        safe_summary="同一个可复用术语。",
+        evidence_mode="repeated_usage",
+        claim_basis="observed_pattern",
+        cluster_id=cluster_id,
+        source_ref_id=f"source-{index}",
+        source_generation=1,
+        source_range_class="message_cursor_range",
+        source_hmac_digest=f"hmac-sha256:{index}",
+        hmac_key_id="test-key",
+        projection_version="user-work-anchor.v2",
+        occurred_at=datetime.now(timezone.utc).isoformat(),
+        scope_applications=[],
+    )
+
+
+def persisted_projection_claim(
+    store: UserDistillationStore,
+    projection: dict[str, object],
+    *,
+    claim_id: str,
+) -> EvidenceClaim:
+    key_id, digest = store.source_hmac_digest(
+        owner_user_id="gz1001",
+        source_ref_id=str(projection["source_ref_id"]),
+        source_generation=int(projection["source_generation"]),
+        cursor_range=str(projection["cursor_range"]),
+        projection_digest=str(projection["projection_digest"]),
+    )
+    return EvidenceClaim(
+        claim_id=claim_id,
+        owner_user_id="gz1001",
+        candidate_anchor="subject-hmac:same-candidate",
+        card_type="user_lexicon_entry",
+        safe_summary="心流表示减少切换并连续推进。",
+        evidence_mode="repeated_usage",
+        claim_basis="observed_pattern",
+        cluster_id=store.evidence_subject_ref(
+            owner_user_id="gz1001",
+            subject_kind="evidence_cluster",
+            semantic_value=str(projection["cluster_id"]),
+        ),
+        source_ref_id=str(projection["source_ref_id"]),
+        source_generation=int(projection["source_generation"]),
+        source_range_class="message_cursor_range",
+        source_hmac_digest=digest,
+        hmac_key_id=key_id,
+        projection_version="user-work-anchor.v2",
+        occurred_at=datetime.now(timezone.utc).isoformat(),
+        scope_applications=[],
+        source_cursor_from=1,
+        source_cursor_to=1,
+        source_projection_digest=str(projection["projection_digest"]),
+    )
+
+
+@pytest.mark.parametrize("agent_name", ["codex", "claude-code"])
+@pytest.mark.parametrize("association_mode", ["transcript", "session"])
+def test_native_and_hook_same_verified_conversation_count_as_one_evidence_cluster(
+    tmp_path: Path,
+    monkeypatch,
+    agent_name: str,
+    association_mode: str,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(workspace_root, workspace_id="workspace-a")
+    codex_root = tmp_path / "codex"
+    claude_root = tmp_path / "claude"
+    native_root = codex_root if agent_name == "codex" else claude_root
+    transcript = native_root / "bound" / "session-a.jsonl"
+    text = "我说的心流是减少切换并连续推进。"
+    write_correlated_native_conversation(
+        transcript,
+        agent_name=agent_name,
+        workspace_root=workspace_root,
+        session_id="session-a",
+        text=text,
+    )
+    env_name = (
+        "SHARED_CONTEXT_CODEX_SESSIONS_ROOT"
+        if agent_name == "codex"
+        else "SHARED_CONTEXT_CLAUDE_PROJECTS_ROOT"
+    )
+    monkeypatch.setenv(env_name, str(native_root))
+    capture_correlated_hook_prompt(
+        ConversationInbox(state),
+        agent_name=agent_name,
+        workspace=workspace,
+        identity=identity,
+        session_id="session-a",
+        text=text,
+        transcript_path=(
+            transcript if association_mode == "transcript" else None
+        ),
+    )
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=AgentHistoryResolverRegistry(
+            codex_root=codex_root,
+            claude_root=claude_root,
+            cursor_root=tmp_path / "missing-cursor",
+        ),
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+    )
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch=f"same-cross-surface:{agent_name}:{association_mode}",
+    )
+    projections = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=10,
+    )
+
+    assert len(projections) == 1
+    with sqlite3.connect(runtime.db_path) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM consumer_bindings"
+        ).fetchone()[0] == 2
+        assert connection.execute(
+            "SELECT COUNT(*) FROM projection_tasks"
+        ).fetchone()[0] == 1
+    assert len({item["content_digest"] for item in projections}) == 1
+    clusters = {item["cluster_id"] for item in projections}
+    assert len(clusters) == 1
+    evidence = [
+        repeated_evidence_claim(index, item["cluster_id"])
+        for index, item in enumerate(projections, start=1)
+    ]
+    assert not evidence_threshold("user_lexicon_entry", evidence)
+    runtime.commit_processing_unit(
+        route_scope="user_distillation",
+        processing_unit_id=projections[0]["processing_unit_id"],
+        lease_token=projections[0]["lease_token"],
+        target_receipts=[],
+    )
+    runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+    assert runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=10,
+    ) == []
+
+
+@pytest.mark.parametrize("agent_name", ["codex", "claude-code"])
+def test_same_text_in_two_verified_conversations_remains_two_evidence_clusters(
+    tmp_path: Path,
+    monkeypatch,
+    agent_name: str,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(workspace_root, workspace_id="workspace-a")
+    codex_root = tmp_path / "codex"
+    claude_root = tmp_path / "claude"
+    native_root = codex_root if agent_name == "codex" else claude_root
+    env_name = (
+        "SHARED_CONTEXT_CODEX_SESSIONS_ROOT"
+        if agent_name == "codex"
+        else "SHARED_CONTEXT_CLAUDE_PROJECTS_ROOT"
+    )
+    monkeypatch.setenv(env_name, str(native_root))
+    inbox = ConversationInbox(state)
+    text = "我说的心流是减少切换并连续推进。"
+    for session_id in ("session-a", "session-b"):
+        transcript = native_root / "bound" / f"{session_id}.jsonl"
+        write_correlated_native_conversation(
+            transcript,
+            agent_name=agent_name,
+            workspace_root=workspace_root,
+            session_id=session_id,
+            text=text,
+        )
+        capture_correlated_hook_prompt(
+            inbox,
+            agent_name=agent_name,
+            workspace=workspace,
+            identity=identity,
+            session_id=session_id,
+            text=text,
+            transcript_path=transcript,
+        )
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=AgentHistoryResolverRegistry(
+            codex_root=codex_root,
+            claude_root=claude_root,
+            cursor_root=tmp_path / "missing-cursor",
+        ),
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+    )
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch=f"two-real-conversations:{agent_name}",
+    )
+    projections = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=10,
+    )
+
+    assert len(projections) == 2
+    assert len({item["content_digest"] for item in projections}) == 1
+    clusters = {item["cluster_id"] for item in projections}
+    assert len(clusters) == 2
+    evidence = [
+        repeated_evidence_claim(index, item["cluster_id"])
+        for index, item in enumerate(projections, start=1)
+    ]
+    assert evidence_threshold("user_lexicon_entry", evidence)
+
+
+@pytest.mark.parametrize("agent_name", ["codex", "claude-code"])
+def test_equal_text_without_verified_cross_surface_ref_is_not_merged(
+    tmp_path: Path,
+    agent_name: str,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(workspace_root, workspace_id="workspace-a")
+    codex_root = tmp_path / "codex"
+    claude_root = tmp_path / "claude"
+    native_root = codex_root if agent_name == "codex" else claude_root
+    transcript = native_root / "bound" / "native-without-session.jsonl"
+    text = "完全相同的文字不能成为跨任务合并依据。"
+    write_correlated_native_conversation(
+        transcript,
+        agent_name=agent_name,
+        workspace_root=workspace_root,
+        session_id="native-session",
+        text=text,
+        include_native_session_id=False,
+    )
+    capture_correlated_hook_prompt(
+        ConversationInbox(state),
+        agent_name=agent_name,
+        workspace=workspace,
+        identity=identity,
+        session_id="unrelated-hook-session",
+        text=text,
+        transcript_path=None,
+    )
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=AgentHistoryResolverRegistry(
+            codex_root=codex_root,
+            claude_root=claude_root,
+            cursor_root=tmp_path / "missing-cursor",
+        ),
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+    )
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch=f"no-content-merge:{agent_name}",
+    )
+    projections = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=10,
+    )
+
+    assert len(projections) == 2
+    assert len({item["content_digest"] for item in projections}) == 1
+    assert len({item["cluster_id"] for item in projections}) == 2
+
+
+def test_late_verified_cross_surface_alias_atomically_repairs_evidence_and_card(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(workspace_root, workspace_id="workspace-a")
+    codex_root = tmp_path / "codex"
+    transcript = codex_root / "bound" / "session-a.jsonl"
+    text = "我说的心流是减少切换并连续推进。"
+    write_correlated_native_conversation(
+        transcript,
+        agent_name="codex",
+        workspace_root=workspace_root,
+        session_id="session-a",
+        text=text,
+    )
+    monkeypatch.setenv("SHARED_CONTEXT_CODEX_SESSIONS_ROOT", str(codex_root))
+    inbox = ConversationInbox(state)
+    capture_correlated_hook_prompt(
+        inbox,
+        agent_name="codex",
+        workspace=workspace,
+        identity=identity,
+        session_id="session-a",
+        text=text,
+        transcript_path=None,
+        reliable_refs=False,
+    )
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=AgentHistoryResolverRegistry(
+            codex_root=codex_root,
+            claude_root=tmp_path / "missing-claude",
+            cursor_root=tmp_path / "missing-cursor",
+        ),
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+    )
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="late-correlation",
+    )
+    projections = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=10,
+    )
+    assert len(projections) == 2
+    assert len({item["cluster_id"] for item in projections}) == 2
+
+    store = UserDistillationStore(state.paths)
+    claims = [
+        persisted_projection_claim(
+            store,
+            projection,
+            claim_id=f"claim-{index}",
+        )
+        for index, projection in enumerate(projections, start=1)
+    ]
+    for claim in claims:
+        assert store.append_evidence(claim)["status"] == "created"
+    assert evidence_threshold("user_lexicon_entry", claims)
+    card = KnowledgeCardDraft(
+        local_resource_id="lcard-late-cluster-alias",
+        owner_user_id=identity.user_id,
+        resource_type="user_lexicon_entry",
+        title="心流",
+        summary="减少切换并连续推进。",
+        work_domain="technology",
+        candidate_anchor="subject-hmac:same-candidate",
+        candidate_identity="candidate-heart-flow",
+        content_body="含义：减少切换并连续推进。\n\n边界：不等于无计划地持续工作。",
+        scope_applications=[],
+        evidence_refs=[item.claim_id for item in claims],
+        future_use_questions=["他说心流时是什么意思？"],
+    )
+    store.record_card_control(card, 1, card.content_hash)
+    assert store.get_card_control(card.local_resource_id)[
+        "maintenance_state"
+    ] == "clean"
+    for projection in projections:
+        runtime.commit_processing_unit(
+            route_scope="user_distillation",
+            processing_unit_id=str(projection["processing_unit_id"]),
+            lease_token=str(projection["lease_token"]),
+            target_receipts=[],
+        )
+
+    raw = {
+        "prompt": text,
+        "session_id": "session-a",
+        "window_id": "window-session-a",
+        "turn_id": "turn-session-a",
+        "transcript_path": str(transcript),
+    }
+    safe_refs = normalize_agent_hook(
+        "codex",
+        "UserPromptSubmit",
+        raw,
+        workspace.root_path,
+    )[0].payload
+    assert inbox.capture_transcript_delta(
+        "codex",
+        "UserPromptSubmit",
+        raw,
+        workspace,
+        safe_refs,
+        identity,
+    )["status"] == "baseline_updated"
+    runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+    pending_repairs = runtime.pending_logical_cluster_repairs(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+    )
+    assert len(pending_repairs) == 1
+
+    engine = UserDistillationRouteEngine(
+        state,
+        conversation_runtime=runtime,
+        generated_assets=object(),
+    )
+    repaired = engine._drain_logical_cluster_repairs(
+        AuthenticatedPrincipal.from_identity(identity),
+        workspace,
+        execution_guard=lambda: None,
+    )
+    assert repaired["repair_count"] == 1
+    assert set(repaired["remapped_claim_ids"]) in (
+        {claims[0].claim_id},
+        {claims[1].claim_id},
+    )
+    remapped = store.list_evidence(
+        identity.user_id,
+        "subject-hmac:same-candidate",
+        "user_lexicon_entry",
+    )
+    assert len({item.cluster_id for item in remapped}) == 1
+    assert not evidence_threshold("user_lexicon_entry", remapped)
+    assert store.get_card_control(card.local_resource_id)[
+        "maintenance_state"
+    ] == "needs_refresh"
+    assert runtime.pending_logical_cluster_repairs(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+    ) == []
+
+    replay = persisted_projection_claim(
+        store,
+        projections[0],
+        claim_id="claim-replay-same-source-range",
+    )
+    replayed = store.append_evidence(replay)
+    assert replayed["status"] == "duplicate"
+    assert len(
+        {
+            item.cluster_id
+            for item in store.list_evidence(
+                identity.user_id,
+                "subject-hmac:same-candidate",
+                "user_lexicon_entry",
+            )
+        }
+    ) == 1
+
+
+def test_native_cluster_is_stable_when_correlated_hook_appears_after_evidence(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(workspace_root, workspace_id="workspace-a")
+    codex_root = tmp_path / "codex"
+    transcript = codex_root / "bound" / "session-a.jsonl"
+    text = "我说的心流是减少切换并连续推进。"
+    write_correlated_native_conversation(
+        transcript,
+        agent_name="codex",
+        workspace_root=workspace_root,
+        session_id="session-a",
+        text=text,
+    )
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=AgentHistoryResolverRegistry(
+            codex_root=codex_root,
+            claude_root=tmp_path / "missing-claude",
+            cursor_root=tmp_path / "missing-cursor",
+        ),
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+    )
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="native-first-stable-cluster",
+    )
+    native_projection = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=10,
+    )[0]
+    store = UserDistillationStore(state.paths)
+    native_claim = persisted_projection_claim(
+        store,
+        native_projection,
+        claim_id="claim-native-first",
+    )
+    store.append_evidence(native_claim)
+    runtime.commit_processing_unit(
+        route_scope="user_distillation",
+        processing_unit_id=str(native_projection["processing_unit_id"]),
+        lease_token=str(native_projection["lease_token"]),
+        target_receipts=[],
+    )
+
+    capture_correlated_hook_prompt(
+        ConversationInbox(state),
+        agent_name="codex",
+        workspace=workspace,
+        identity=identity,
+        session_id="session-a",
+        text=text,
+        transcript_path=None,
+    )
+    runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+
+    assert runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=10,
+    ) == []
+    assert runtime.pending_logical_cluster_repairs(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+    ) == []
+    persisted = store.list_evidence(
+        identity.user_id,
+        "subject-hmac:same-candidate",
+        "user_lexicon_entry",
+    )
+    assert [item.cluster_id for item in persisted] == [native_claim.cluster_id]

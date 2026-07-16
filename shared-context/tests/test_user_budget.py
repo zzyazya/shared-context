@@ -97,6 +97,7 @@ def test_local_owner_budget_charges_actual_usage_and_releases_unsent_reservation
         ContextPaths(tmp_path / "local", tmp_path / "team")
     )
     limits = {
+        "budget_enabled": True,
         "max_calls_per_day": 2,
         "max_input_tokens_per_day": 100,
         "max_output_tokens_per_day": 100,
@@ -123,6 +124,7 @@ def test_unknown_local_llm_attempt_is_charged_at_reserved_limit(tmp_path: Path) 
         ContextPaths(tmp_path / "local", tmp_path / "team")
     )
     limits = {
+        "budget_enabled": True,
         "max_calls_per_day": 2,
         "max_input_tokens_per_day": 100,
         "max_output_tokens_per_day": 100,
@@ -138,6 +140,34 @@ def test_unknown_local_llm_attempt_is_charged_at_reserved_limit(tmp_path: Path) 
         store.reserve_budget("gz1001", "deep", "blocked", "cycle-b", 21, 21, **limits)
 
 
+def test_local_user_budget_unlimited_mode_keeps_reservations(
+    tmp_path: Path,
+) -> None:
+    store = UserDistillationStore(
+        ContextPaths(tmp_path / "local", tmp_path / "team")
+    )
+    limits = {
+        "budget_enabled": False,
+        "max_calls_per_day": 1,
+        "max_input_tokens_per_day": 1,
+        "max_output_tokens_per_day": 1,
+        "max_calls_per_cycle": 1,
+        "max_input_tokens_per_cycle": 1,
+        "max_output_tokens_per_cycle": 1,
+    }
+    for index in range(20):
+        reservation = store.reserve_budget(
+            "gz1001",
+            "triage",
+            f"unlimited-{index}",
+            "same-cycle",
+            100,
+            100,
+            **limits,
+        )
+        assert reservation["state"] == "reserved"
+
+
 def test_local_cycle_budget_enforces_operation_calls_and_shared_tokens(
     tmp_path: Path,
 ) -> None:
@@ -145,6 +175,7 @@ def test_local_cycle_budget_enforces_operation_calls_and_shared_tokens(
         ContextPaths(tmp_path / "local", tmp_path / "team")
     )
     limits = {
+        "budget_enabled": True,
         "max_calls_per_day": 20,
         "max_input_tokens_per_day": 10_000,
         "max_output_tokens_per_day": 10_000,
@@ -238,6 +269,7 @@ def test_local_user_llm_sends_exact_reserved_output_limit_to_provider(
 
     assert result == {"windows": []}
     assert captured["body"]["max_completion_tokens"] == 731
+    assert captured["body"]["temperature"] == 0.0
 
 
 def test_central_steward_sends_explicit_user_budget_limit_to_provider(

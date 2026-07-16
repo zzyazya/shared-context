@@ -48,6 +48,14 @@ class GovernanceSyncUnavailableError(ConnectionError):
     pass
 
 
+_ARTIFACT_NON_TERMINAL_STATUSES = frozenset(
+    {"queued", "leased", "retryable", "review_required"}
+)
+_ARTIFACT_TERMINAL_STATUSES = frozenset(
+    {"completed", "rejected", "conflict", "cancelled"}
+)
+
+
 class GeneratedReceiptProjector(Protocol):
     """Route-owned projection invoked after the generic binding is durable."""
 
@@ -85,6 +93,10 @@ class GovernanceSyncService:
         artifact_binding_reconcilers: Mapping[
             str, ArtifactBindingReconciler
         ] | None = None,
+        post_sync_maintenance: Callable[
+            [Identity, Mapping[str, Any]], Mapping[str, Any]
+        ]
+        | None = None,
     ) -> None:
         self.central = central
         self.generated_outboxes = dict(generated_outboxes)
@@ -97,6 +109,7 @@ class GovernanceSyncService:
         self.artifact_binding_reconcilers = dict(
             artifact_binding_reconcilers or {}
         )
+        self.post_sync_maintenance = post_sync_maintenance
         unknown_projectors = set(self.generated_receipt_projectors).difference(
             self.generated_outboxes
         )
@@ -141,6 +154,17 @@ class GovernanceSyncService:
                 "reason": classified[1],
                 "completed_at": now_iso(),
             }
+        if self.post_sync_maintenance is not None:
+            try:
+                result["post_sync_maintenance"] = dict(
+                    self.post_sync_maintenance(identity, result)
+                )
+            except Exception as exc:
+                result["post_sync_maintenance"] = {
+                    "status": "error",
+                    "reason": f"{type(exc).__name__}:{exc}",
+                    "retry_required": True,
+                }
         self.store.write_json(self.root / "last-sync.json", result)
         return result
 
@@ -210,7 +234,6 @@ class GovernanceSyncService:
                 "leased",
                 "running",
                 "retryable",
-                "budget_deferred",
                 "submitted",
             }:
                 local = outbox.get_status(proposal.proposal_id)
@@ -302,24 +325,68 @@ class GovernanceSyncService:
         submitted = 0
         receipts = 0
         for command in self.artifact_registry.list_commands(
-            statuses=["queued", "leased", "retryable", "review_required"]
+            statuses=sorted(_ARTIFACT_NON_TERMINAL_STATUSES)
         ):
             if command["status"] in {"queued", "retryable"}:
                 self.central.submit_artifact_command(command)
                 submitted += 1
             receipt = self.central.artifact_command_receipt(str(command["command_id"]))
-            if receipt.get("status") != "not_found":
+            if not isinstance(receipt, dict):
+                raise GovernanceSyncUnavailableError(
+                    "artifact_command_receipt_invalid"
+                )
+            if "terminal_status" in receipt:
                 self.artifact_registry.apply_terminal_receipt(receipt)
                 receipts += 1
                 continue
+            if receipt != {"status": "not_ready"}:
+                raise GovernanceSyncUnavailableError(
+                    "artifact_command_receipt_invalid"
+                )
             remote = self.central.artifact_command_status(str(command["command_id"]))
+            if not isinstance(remote, dict):
+                raise GovernanceSyncUnavailableError(
+                    "artifact_command_status_invalid"
+                )
+            if (
+                str(remote.get("command_id", ""))
+                != str(command["command_id"])
+                or str(remote.get("command_payload_hash", ""))
+                != str(command["command_payload_hash"])
+                or str(remote.get("operation", ""))
+                != str(command["operation"])
+            ):
+                raise GovernanceSyncUnavailableError(
+                    "artifact_command_status_identity_invalid"
+                )
             phase = str(remote.get("status", ""))
-            if phase in {"queued", "leased", "retryable", "review_required"}:
+            if phase in _ARTIFACT_NON_TERMINAL_STATUSES:
+                if "terminal_receipt" in remote:
+                    raise GovernanceSyncUnavailableError(
+                        "artifact_command_status_terminal_receipt_invalid"
+                    )
                 self.artifact_registry.update_command_status(
                     str(command["command_id"]),
                     str(command["command_payload_hash"]),
                     phase,
                 )
+                continue
+            if phase in _ARTIFACT_TERMINAL_STATUSES:
+                status_receipt = remote.get("terminal_receipt")
+                if (
+                    not isinstance(status_receipt, dict)
+                    or str(status_receipt.get("terminal_status", ""))
+                    != phase
+                ):
+                    raise GovernanceSyncUnavailableError(
+                        "artifact_command_status_terminal_receipt_invalid"
+                    )
+                self.artifact_registry.apply_terminal_receipt(status_receipt)
+                receipts += 1
+                continue
+            raise GovernanceSyncUnavailableError(
+                "artifact_command_status_invalid"
+            )
 
         grant_directives = self._sync_artifact_grant_directives()
 

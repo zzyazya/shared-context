@@ -9,9 +9,29 @@
     "auto_register": true,
     "url": "",
     "token": "",
-    "enrollment_credential": "",
     "host": "0.0.0.0",
     "port": 8765,
     "advertise_host": "auto"
+  },
+  "llm_budget": {
+    "enabled": false,
+    "endpoint_daily_calls": 128,
+    "workspace_daily_calls": 48,
+    "endpoint_explicit_reserved_calls": 16,
+    "workspace_explicit_reserved_calls": 8,
+    "route1_calls_per_pass": 8,
+    "user_daily_calls": 32,
+    "user_daily_input_tokens": 320000,
+    "user_daily_output_tokens": 80000,
+    "user_triage_calls_per_cycle": 2,
+    "user_deep_calls_per_cycle": 2,
+    "user_input_tokens_per_cycle": 48000,
+    "user_output_tokens_per_cycle": 12000,
+    "explicit_owner_daily_calls": 8,
+    "explicit_owner_daily_input_tokens": 320000,
+    "explicit_owner_daily_output_tokens": 32000,
+    "central_user_daily_calls": 32,
+    "central_user_daily_input_tokens": 320000,
+    "central_user_daily_output_tokens": 80000
   }
 }

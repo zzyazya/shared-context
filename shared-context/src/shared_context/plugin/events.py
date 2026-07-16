@@ -42,6 +42,7 @@ class ContextEventDispatcher:
         policies: LocalPolicies,
         execution_guard: Callable[[], None] | None = None,
         producer_execution_authority: ProducerExecutionAuthority | None = None,
+        target_route_scopes: frozenset[str] | None = None,
         _llm_budget_bound: bool = False,
     ) -> dict[str, Any]:
         if self.llm_budget is not None and not _llm_budget_bound:
@@ -62,6 +63,7 @@ class ContextEventDispatcher:
                     policies,
                     execution_guard=execution_guard,
                     producer_execution_authority=producer_execution_authority,
+                    target_route_scopes=target_route_scopes,
                     _llm_budget_bound=True,
                 )
         outer_guard = execution_guard or (lambda: None)
@@ -110,9 +112,40 @@ class ContextEventDispatcher:
                 "skipped_routes": [],
                 "event_dispatcher_does_not_encode_route_behavior": True,
             }
+        all_routes = self.route_registry.all_routes()
+        requested_scopes = (
+            frozenset(str(item).strip() for item in target_route_scopes)
+            if target_route_scopes is not None
+            else None
+        )
+        if requested_scopes is not None:
+            known_scopes = {route.route_scope for route in all_routes}
+            unknown_scopes = sorted(requested_scopes - known_scopes)
+            if not requested_scopes or unknown_scopes:
+                return {
+                    "status": "rejected",
+                    "reason": (
+                        "target_route_scopes_required"
+                        if not requested_scopes
+                        else "unknown_target_route_scopes:"
+                        + ",".join(unknown_scopes)
+                    ),
+                    "event": to_plain(event),
+                    "routes_considered": [],
+                    "routes_executed": 0,
+                    "routes_skipped": 0,
+                    "route_results": [],
+                    "skipped_routes": [],
+                    "route_selection_is_out_of_band": True,
+                    "event_dispatcher_does_not_encode_route_behavior": True,
+                }
         route_results: list[dict[str, Any]] = []
         skipped_routes: list[dict[str, str]] = []
-        routes = self.route_registry.all_routes()
+        routes = tuple(
+            route
+            for route in all_routes
+            if requested_scopes is None or route.route_scope in requested_scopes
+        )
         for route in routes:
             guard()
             if not self.route_registry.is_subscribed(route, event.action):
@@ -158,17 +191,26 @@ class ContextEventDispatcher:
                     }
                 )
             guard()
-        executed = [item for item in route_results if item.get("status") == "ok"]
+        executed = [
+            item
+            for item in route_results
+            if item.get("status") in {"ok", "partial"}
+        ]
         failed = [item for item in route_results if item.get("status") == "error"]
+        deferred = [
+            item for item in route_results if route_result_has_deferred_work(item)
+        ]
         return {
-            "status": "partial" if failed else "ok",
+            "status": "partial" if failed or deferred else "ok",
             "event": to_plain(event),
             "routes_considered": [route.route_scope for route in routes],
             "routes_executed": len(executed),
             "routes_failed": len(failed),
+            "routes_deferred": len(deferred),
             "routes_skipped": len(skipped_routes) + len([item for item in route_results if item.get("status") == "skipped"]),
             "route_results": route_results,
             "skipped_routes": skipped_routes,
+            "route_selection_is_out_of_band": requested_scopes is not None,
             "event_dispatcher_does_not_encode_route_behavior": True,
         }
 
@@ -207,6 +249,27 @@ class ContextEventDispatcher:
         return ""
 
 
+def route_result_has_deferred_work(result: dict[str, Any]) -> bool:
+    if result.get("status") == "partial" or bool(result.get("retry_required")):
+        return True
+    deferred_projections = result.get("deferred_projections")
+    if isinstance(deferred_projections, list) and deferred_projections:
+        return True
+    summary = result.get("runtime_summary", {})
+    if not isinstance(summary, dict):
+        return False
+    for key, value in summary.items():
+        if "deferred" not in str(key):
+            continue
+        try:
+            if int(value or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            if bool(value):
+                return True
+    return False
+
+
 def summarize_route_results(route_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     summaries: list[dict[str, Any]] = []
     for item in route_results:
@@ -215,6 +278,8 @@ def summarize_route_results(route_results: list[dict[str, Any]]) -> list[dict[st
                 "route_scope": item.get("route_scope", ""),
                 "status": item.get("status", ""),
                 "route_action": item.get("route_action", ""),
+                "reason": item.get("reason", ""),
+                "retry_required": bool(item.get("retry_required", False)),
                 "summary": to_plain(item.get("runtime_summary", {})),
             }
         )

@@ -9,7 +9,6 @@ from urllib.error import HTTPError
 import pytest
 
 from helpers import (
-    issue_test_endpoint_enrollment,
     start_broker,
     stop_server,
     write_runtime_config,
@@ -183,6 +182,18 @@ def seed_project_scoped_canonical(
     *,
     proposal_id: str,
 ) -> tuple[str, object]:
+    broker.governance_control_plane.user_knowledge_strategy.analyzer = (
+        lambda payload, _max_completion_tokens: {
+            "decision": "new",
+            "candidate_canonical_resource_id": "",
+            "canonical_content": str(
+                dict(payload["proposal"]).get(
+                    "proposed_content_body", ""
+                )
+            ),
+            "reason": "test_central_new_project_scoped_canonical",
+        }
+    )
     project_scope = broker.governance_control_plane.scope_projector.project_project_record(
         canonical_correct_project_record()
     )
@@ -276,7 +287,7 @@ def test_two_pc_canonical_correct_is_local_draft_then_http_proposal(
     broker.governance_control_plane.proposal_engine.strategies[
         "user_distillation"
     ].analyzer = lambda payload, _max_completion_tokens: {
-        "decision": "evolve",
+        "decision": "evolve" if payload.get("current") else "new",
         "candidate_canonical_resource_id": str(
             dict(payload.get("current") or {}).get(
                 "canonical_resource_id", ""
@@ -293,16 +304,10 @@ def test_two_pc_canonical_correct_is_local_draft_then_http_proposal(
     write_runtime_config(
         home_a,
         base_url,
-        enrollment_credential=issue_test_endpoint_enrollment(
-            central_team, home_a, "gz1001", "team-a"
-        ),
     )
     write_runtime_config(
         home_b,
         base_url,
-        enrollment_credential=issue_test_endpoint_enrollment(
-            central_team, home_b, "gz1001", "team-a"
-        ),
     )
     sidecar_a = LocalSidecar(home_a, tmp_path / "pc-a-team")
     sidecar_b = LocalSidecar(home_b, tmp_path / "pc-b-team")
@@ -494,16 +499,10 @@ def test_two_pc_project_scoped_canonical_correct_preserves_scope_attestation(
     write_runtime_config(
         home_a,
         base_url,
-        enrollment_credential=issue_test_endpoint_enrollment(
-            central_team, home_a, "gz1001", "team-a"
-        ),
     )
     write_runtime_config(
         home_b,
         base_url,
-        enrollment_credential=issue_test_endpoint_enrollment(
-            central_team, home_b, "gz1001", "team-a"
-        ),
     )
     sidecar_a = LocalSidecar(home_a, tmp_path / "project-pc-a-team")
     sidecar_b = LocalSidecar(home_b, tmp_path / "project-pc-b-team")
@@ -636,9 +635,6 @@ def test_canonical_correct_rejects_invalid_scope_attestations_before_business_wr
     write_runtime_config(
         home_a,
         base_url,
-        enrollment_credential=issue_test_endpoint_enrollment(
-            central_team, home_a, "gz1001", "team-a"
-        ),
     )
     sidecar_a = LocalSidecar(home_a, tmp_path / "invalid-scope-pc-a-team")
     try:
@@ -656,9 +652,6 @@ def test_canonical_correct_rejects_invalid_scope_attestations_before_business_wr
             write_runtime_config(
                 home,
                 base_url,
-                enrollment_credential=issue_test_endpoint_enrollment(
-                    central_team, home, "gz1001", "team-a"
-                ),
             )
             sidecar = LocalSidecar(
                 home,

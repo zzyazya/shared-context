@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 
 from ..contracts.models import ReadResult, ResourceManifest
@@ -14,9 +15,32 @@ def build_context_pack(
     max_tokens: int = 6000,
     local_file_references: list[dict] | None = None,
 ) -> dict:
+    if (
+        isinstance(max_tokens, bool)
+        or not isinstance(max_tokens, int)
+        or max_tokens <= 0
+    ):
+        raise ValueError(
+            "context_pack_max_tokens_positive_integer_required"
+        )
     local_file_references = local_file_references or []
     budgeted_loaded, budgeted_skipped, trimmed = apply_token_budget(loaded, skipped, max_tokens)
     pack = render_pack(task, budgeted_loaded, budgeted_skipped, scope, trimmed, local_file_references)
+    if max_tokens > 0 and estimate_tokens(pack) > max_tokens:
+        (
+            budgeted_loaded,
+            budgeted_skipped,
+            trimmed,
+            pack,
+        ) = fit_compact_pack_to_budget(
+            task,
+            budgeted_loaded,
+            budgeted_skipped,
+            scope,
+            trimmed,
+            local_file_references,
+            max_tokens,
+        )
     return {
         "status": "ok",
         "pack": pack,
@@ -183,8 +207,7 @@ def apply_token_budget(
             budgeted_loaded.append((resource, result))
             remaining -= content_tokens
             continue
-        allowed_chars = max(0, remaining * 4)
-        clipped = content[:allowed_chars].rstrip()
+        clipped = clip_to_estimated_tokens(content, max(0, remaining - 16))
         reason = result.reason or ""
         reason = (reason + "; " if reason else "") + "trimmed_by_max_tokens"
         clipped_result = replace(
@@ -208,4 +231,313 @@ def apply_token_budget(
 def estimate_tokens(text: str) -> int:
     if not text:
         return 0
-    return max(1, (len(text) + 3) // 4)
+    # A deterministic conservative estimator: CJK/full-width characters are
+    # approximately one token each, while ASCII runs average four characters.
+    # This is materially safer than applying the ASCII ratio to Chinese text.
+    cjk = sum(1 for char in text if _is_cjk(char))
+    non_cjk = len(text) - cjk
+    return max(1, cjk + (non_cjk + 3) // 4)
+
+
+_TRIM_NOTICE = "[shared-context: 内容因 max_tokens 限制已裁剪。]"
+_CJK = re.compile(
+    r"[\u2e80-\u2fff\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf"
+    r"\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]"
+)
+
+
+def _is_cjk(char: str) -> bool:
+    return _CJK.fullmatch(char) is not None
+
+
+def clip_to_estimated_tokens(text: str, max_tokens: int) -> str:
+    if max_tokens <= 0 or not text:
+        return ""
+    if estimate_tokens(text) <= max_tokens:
+        return text.rstrip()
+    low = 0
+    high = len(text)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if estimate_tokens(text[:middle]) <= max_tokens:
+            low = middle
+        else:
+            high = middle - 1
+    return text[:low].rstrip()
+
+
+def fit_compact_pack_to_budget(
+    task: str,
+    loaded: list[tuple[ResourceManifest, ReadResult]],
+    skipped: list[dict],
+    scope: str,
+    trimmed: list[dict],
+    local_file_references: list[dict],
+    max_tokens: int,
+) -> tuple[
+    list[tuple[ResourceManifest, ReadResult]],
+    list[dict],
+    list[dict],
+    str,
+]:
+    """Fit content and its structured claims into one hard envelope.
+
+    Resources whose minimum intact heading plus trim notice cannot fit are
+    downgraded to ``skipped`` before rendering.  Presentation text is never
+    chopped independently of ``loaded_resources``.
+    """
+
+    del scope
+    compact_skipped = [dict(item) for item in skipped]
+    original_trimmed = {
+        str(item.get("resource_id", "")): dict(item)
+        for item in trimmed
+    }
+    retained = list(loaded)
+
+    def minimum_loaded() -> list[tuple[ResourceManifest, ReadResult]]:
+        return [
+            (
+                resource,
+                replace(
+                    result,
+                    content=_TRIM_NOTICE,
+                    reason=_trimmed_reason(result.reason),
+                ),
+            )
+            for resource, result in retained
+        ]
+
+    # Drop whole resources until every remaining loaded claim has an intact
+    # metadata heading and an explicit trim notice inside the budget.
+    while retained:
+        minimum = minimum_loaded()
+        minimum_pack = render_compact_pack(
+            task,
+            minimum,
+            compact_skipped,
+            [
+                _trimmed_projection(resource, result, _TRIM_NOTICE)
+                for resource, result in retained
+            ],
+            local_file_references,
+        )
+        if estimate_tokens(minimum_pack) <= max_tokens:
+            break
+        resource, _result = retained.pop()
+        original_trimmed.pop(resource.resource_id, None)
+        compact_skipped.append(
+            {
+                "resource_id": resource.resource_id,
+                "reason": "max_tokens_metadata_exceeded",
+                "fallback": "authorized_but_not_included",
+            }
+        )
+
+    if not retained:
+        pack = render_compact_pack(
+            task,
+            [],
+            compact_skipped,
+            [],
+            local_file_references,
+        )
+        if estimate_tokens(pack) > max_tokens:
+            pack = minimal_closed_context_pack(max_tokens)
+        return [], compact_skipped, [], pack
+
+    compact_loaded = minimum_loaded()
+    trimmed_by_id: dict[str, dict] = {
+        resource.resource_id: dict(
+            original_trimmed.get(resource.resource_id)
+            or _trimmed_projection(resource, result, _TRIM_NOTICE)
+        )
+        for resource, result in retained
+    }
+    for index, (resource, original_result) in enumerate(retained):
+        original_content = original_result.content.rstrip()
+        if original_content.endswith(_TRIM_NOTICE):
+            original_content = original_content[
+                : -len(_TRIM_NOTICE)
+            ].rstrip()
+        pretrimmed = resource.resource_id in original_trimmed
+        full_result = replace(
+            original_result,
+            content=original_content,
+        )
+        full_candidate = list(compact_loaded)
+        full_candidate[index] = (resource, full_result)
+        full_trimmed = dict(trimmed_by_id)
+        if not pretrimmed:
+            full_trimmed.pop(resource.resource_id, None)
+        full_pack = render_compact_pack(
+            task,
+            full_candidate,
+            compact_skipped,
+            list(full_trimmed.values()),
+            local_file_references,
+        )
+        if not pretrimmed and estimate_tokens(full_pack) <= max_tokens:
+            compact_loaded = full_candidate
+            trimmed_by_id = full_trimmed
+            continue
+
+        low = 0
+        high = len(original_content)
+        best_content = _TRIM_NOTICE
+        while low <= high:
+            middle = (low + high) // 2
+            prefix = original_content[:middle].rstrip()
+            content = (
+                (prefix + "\n\n" if prefix else "") + _TRIM_NOTICE
+            )
+            candidate = list(compact_loaded)
+            candidate[index] = (
+                resource,
+                replace(
+                    original_result,
+                    content=content,
+                    reason=_trimmed_reason(original_result.reason),
+                ),
+            )
+            current_trimmed = _trimmed_projection(
+                resource,
+                original_result,
+                content,
+            )
+            if pretrimmed:
+                current_trimmed["original_estimated_tokens"] = int(
+                    original_trimmed[resource.resource_id][
+                        "original_estimated_tokens"
+                    ]
+                )
+            candidate_trimmed = {
+                **trimmed_by_id,
+                resource.resource_id: current_trimmed,
+            }
+            rendered = render_compact_pack(
+                task,
+                candidate,
+                compact_skipped,
+                list(candidate_trimmed.values()),
+                local_file_references,
+            )
+            if estimate_tokens(rendered) <= max_tokens:
+                best_content = content
+                low = middle + 1
+            else:
+                high = middle - 1
+        compact_loaded[index] = (
+            resource,
+            replace(
+                original_result,
+                content=best_content,
+                reason=_trimmed_reason(original_result.reason),
+            ),
+        )
+        retained_trimmed = _trimmed_projection(
+            resource,
+            original_result,
+            best_content,
+        )
+        if pretrimmed:
+            retained_trimmed["original_estimated_tokens"] = int(
+                original_trimmed[resource.resource_id][
+                    "original_estimated_tokens"
+                ]
+            )
+        trimmed_by_id[resource.resource_id] = retained_trimmed
+
+    pack = render_compact_pack(
+        task,
+        compact_loaded,
+        compact_skipped,
+        list(trimmed_by_id.values()),
+        local_file_references,
+    )
+    if estimate_tokens(pack) > max_tokens:
+        raise RuntimeError("context_pack_budget_invariant_failed")
+    return (
+        compact_loaded,
+        compact_skipped,
+        list(trimmed_by_id.values()),
+        pack,
+    )
+
+
+def _trimmed_reason(reason: str) -> str:
+    value = str(reason or "")
+    if "trimmed_by_max_tokens" in value:
+        return value
+    return (value + "; " if value else "") + "trimmed_by_max_tokens"
+
+
+def _trimmed_projection(
+    resource: ResourceManifest,
+    result: ReadResult,
+    included_content: str,
+) -> dict:
+    original = result.content.rstrip()
+    if original.endswith(_TRIM_NOTICE):
+        original = original[: -len(_TRIM_NOTICE)].rstrip()
+    return {
+        "resource_id": resource.resource_id,
+        "reason": "trimmed_by_max_tokens",
+        "original_estimated_tokens": estimate_tokens(original),
+        "included_estimated_tokens": estimate_tokens(included_content),
+    }
+
+
+def minimal_closed_context_pack(max_tokens: int) -> str:
+    """Return a parseable empty Context Pack for an extreme positive budget."""
+
+    descriptive = "# Context Pack\n无正文。\n"
+    if estimate_tokens(descriptive) <= max_tokens:
+        return descriptive
+    empty_json = "[]\n"
+    if estimate_tokens(empty_json) <= max_tokens:
+        return empty_json
+    return ""
+
+
+def render_compact_pack(
+    task: str,
+    loaded: list[tuple[ResourceManifest, ReadResult]],
+    skipped: list[dict],
+    trimmed: list[dict],
+    local_file_references: list[dict],
+) -> str:
+    lines = ["# Context Pack", f"任务：{task or '当前任务'}"]
+    for resource, result in loaded:
+        lines.extend(
+            [
+                "",
+                f"## {resource.title} ({resource.resource_id})",
+                result.content.rstrip(),
+            ]
+        )
+    if local_file_references:
+        lines.extend(
+            [
+                "",
+                "本地文件："
+                + "；".join(
+                    str(item.get("local_relative_path") or item.get("path_display") or item.get("resource_id"))
+                    for item in local_file_references
+                ),
+            ]
+        )
+    if skipped:
+        lines.extend(
+            [
+                "",
+                "未加载："
+                + "；".join(
+                    f"{item.get('resource_id')}({item.get('reason')})"
+                    for item in skipped
+                ),
+            ]
+        )
+    if trimmed:
+        lines.extend(["", "说明：内容因 max_tokens 限制已裁剪。"])
+    return "\n".join(lines).rstrip() + "\n"

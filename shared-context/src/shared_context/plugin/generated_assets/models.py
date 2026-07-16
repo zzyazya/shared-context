@@ -150,6 +150,11 @@ class GeneratedProposalReceipt:
     engine_action: str
     route_decision_code: str
     binding_action: str
+    owner_user_id: str = ""
+    origin_endpoint_id: str = ""
+    local_resource_id: str = ""
+    local_revision: int = 0
+    local_content_hash: str = ""
     canonical_resource_id: str = ""
     accepted_canonical_revision: int = 0
     accepted_canonical_content_hash: str = ""
@@ -172,6 +177,13 @@ def model_from_dict(model: type[_T], value: dict[str, Any]) -> _T:
             "generated_model_unknown_fields:"
             f"{model.__name__}:{','.join(unknown)}"
         )
+    if model is GeneratedProposalReceipt:
+        missing = sorted(allowed - set(value))
+        if missing:
+            raise ValueError(
+                "generated_model_missing_fields:"
+                f"{model.__name__}:{','.join(missing)}"
+            )
     copied = dict(value)
     if model is LocalGeneratedHeads:
         for name in ("latest_local", "latest_local_confirmed"):

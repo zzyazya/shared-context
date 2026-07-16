@@ -528,9 +528,22 @@ def uninstall_nested_hook_config(path: Path, target: str) -> dict[str, Any]:
         kept = []
         for item in items:
             nested = item.get("hooks", []) if isinstance(item, dict) else []
-            if isinstance(nested, list) and any(isinstance(value, dict) and is_shared_context_hook_command(value.get("command")) for value in nested):
-                removed = True
-                continue
+            if isinstance(nested, list):
+                kept_nested = [
+                    value
+                    for value in nested
+                    if not (
+                        isinstance(value, dict)
+                        and is_shared_context_hook_command(value.get("command"))
+                    )
+                ]
+                if len(kept_nested) != len(nested):
+                    removed = True
+                    if kept_nested:
+                        preserved_group = dict(item)
+                        preserved_group["hooks"] = kept_nested
+                        kept.append(preserved_group)
+                    continue
             kept.append(item)
         if kept:
             hooks[event] = kept
@@ -570,17 +583,30 @@ def uninstall_flat_hook_config(path: Path, target: str) -> dict[str, Any]:
     return {"status": "ok", "target": target, "config_path": str(path), "removed": removed, "backup_path": backup}
 
 
-def uninstall_all_agent_mcp(workspace_path: Path | None = None, agent_home: Path | None = None) -> dict[str, Any]:
-    workspace = workspace_path or Path.cwd()
+def uninstall_agent_mcp_for_workspaces(
+    workspace_paths: list[Path],
+    agent_home: Path | None = None,
+) -> dict[str, Any]:
+    workspaces = [workspace.expanduser().resolve() for workspace in workspace_paths]
     results = [
         uninstall_cursor_mcp(agent_home=agent_home),
         uninstall_codex_mcp_config(agent_home=agent_home),
-        uninstall_claude_code_mcp(workspace),
+        *(uninstall_claude_code_mcp(workspace) for workspace in workspaces),
         uninstall_cursor_hooks(agent_home=agent_home),
         uninstall_codex_hooks(agent_home=agent_home),
         uninstall_claude_code_hooks(agent_home=agent_home),
     ]
-    return {"status": "ok", "target": "all", "results": results}
+    return {
+        "status": "ok",
+        "target": "all",
+        "workspace_paths": [str(workspace) for workspace in workspaces],
+        "results": results,
+    }
+
+
+def uninstall_all_agent_mcp(workspace_path: Path | None = None, agent_home: Path | None = None) -> dict[str, Any]:
+    workspace = workspace_path or Path.cwd()
+    return uninstall_agent_mcp_for_workspaces([workspace], agent_home=agent_home)
 
 
 def install_shared_context_config(

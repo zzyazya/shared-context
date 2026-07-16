@@ -435,8 +435,6 @@ class CentralCommitCoordinator:
         self._thread_lock = _process_lock_for(self.lock_path)
 
         self.transaction_root.mkdir(parents=True, exist_ok=True)
-        self.staging_root.mkdir(parents=True, exist_ok=True)
-        self.committed_object_root.mkdir(parents=True, exist_ok=True)
         self._initialize_control_db()
         self.startup_recovery_results: list[dict[str, Any]] = []
         if recover_on_startup:
@@ -543,7 +541,12 @@ class CentralCommitCoordinator:
 
                 raise CommitRecoveryError(f"journal {commit_id} has unknown state {state!r}")
 
-            for candidate in sorted(self.staging_root.iterdir(), key=lambda item: item.name):
+            staging_candidates = (
+                self.staging_root.iterdir()
+                if self.staging_root.is_dir()
+                else ()
+            )
+            for candidate in sorted(staging_candidates, key=lambda item: item.name):
                 if not candidate.is_dir() or candidate.name in known_commit_ids:
                     continue
                 _validate_id(candidate.name, field_name="orphan staging commit_id")
@@ -556,8 +559,13 @@ class CentralCommitCoordinator:
                         "receipt_payload": {},
                     }
                 )
+            committed_candidates = (
+                self.committed_object_root.iterdir()
+                if self.committed_object_root.is_dir()
+                else ()
+            )
             for candidate in sorted(
-                self.committed_object_root.iterdir(),
+                committed_candidates,
                 key=lambda item: item.name,
             ):
                 if not candidate.is_dir():

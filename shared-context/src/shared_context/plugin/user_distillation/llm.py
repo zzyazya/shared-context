@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from typing import Any, Callable
 from urllib import request
 
 from ..plugin_llm import PluginLLMError, chat_completions_url, load_plugin_llm_config, parse_json_content
-from ..llm_budget import LLMBudgetExceeded, active_llm_timeout, charge_active_llm_call
+from ..llm_budget import active_llm_timeout, charge_active_llm_call
 
 
 UserLLMCallable = Callable[[str, dict[str, Any], int], dict[str, Any]]
 OWNER_DRAFT_MAX_COMPLETION_TOKENS = 4_000
+USER_DISTILLATION_LLM_TIMEOUT_DEFAULT_SECONDS = 120.0
+USER_DISTILLATION_LLM_TIMEOUT_MAX_SECONDS = 900.0
 USER_DISTILLATION_SYSTEM_PROMPT = (
     "你是 shared-context 的用户工作知识治理器。只处理当前设备已授权的工作材料。"
     "目标是降低协作摩擦，抽取个人术语、判断框架、方法 Playbook 和协作约定。"
@@ -33,6 +36,19 @@ class UserDistillationLLM:
     ) -> dict[str, Any]:
         return self._call(
             "user_work_knowledge_admission_batch.v1",
+            payload,
+            admission_schema(),
+            max_completion_tokens=max_completion_tokens,
+        )
+
+    def repair_admission_batch(
+        self,
+        payload: dict[str, Any],
+        *,
+        max_completion_tokens: int,
+    ) -> dict[str, Any]:
+        return self._call(
+            "user_work_knowledge_admission_schema_repair.v1",
             payload,
             admission_schema(),
             max_completion_tokens=max_completion_tokens,
@@ -92,16 +108,15 @@ def user_distillation_json(
     if not config.should_try:
         raise PluginLLMError("user_distillation_llm_unavailable")
     operation_id = str(payload.get("operation_id", "")).strip()
-    try:
-        charge_active_llm_call(task, operation_id)
-        request_timeout = active_llm_timeout(config.timeout_seconds)
-    except LLMBudgetExceeded as exc:
-        raise PluginLLMError(str(exc)) from exc
+    charge_active_llm_call(task, operation_id)
+    request_timeout = active_llm_timeout(
+        user_distillation_llm_timeout_seconds(config.timeout_seconds)
+    )
     completion_limit = _completion_token_limit(max_completion_tokens)
     body = {
         "model": config.model,
         "messages": user_distillation_messages(task, payload, schema),
-        "temperature": 0.1,
+        "temperature": 0.0,
         "response_format": {"type": "json_object"},
         "max_completion_tokens": completion_limit,
     }
@@ -131,6 +146,28 @@ def _completion_token_limit(value: int) -> int:
     if limit <= 0:
         raise ValueError("user_distillation_completion_token_limit_required")
     return limit
+
+
+def user_distillation_llm_timeout_seconds(
+    plugin_timeout_seconds: float = 8.0,
+) -> float:
+    """User governance is background work and must not inherit an interactive timeout."""
+
+    configured = os.environ.get(
+        "SHARED_CONTEXT_USER_DISTILLATION_LLM_TIMEOUT_SECONDS",
+        "",
+    ).strip()
+    if configured:
+        try:
+            value = float(configured)
+        except ValueError:
+            value = USER_DISTILLATION_LLM_TIMEOUT_DEFAULT_SECONDS
+    else:
+        value = max(
+            USER_DISTILLATION_LLM_TIMEOUT_DEFAULT_SECONDS,
+            float(plugin_timeout_seconds or 0.0),
+        )
+    return max(20.0, min(USER_DISTILLATION_LLM_TIMEOUT_MAX_SECONDS, value))
 
 
 def user_distillation_messages(
@@ -193,11 +230,12 @@ def admission_schema() -> dict[str, Any]:
                 "anchors": [
                     {
                         "anchor_id": "anchor_id from an input safe slice",
-                        "safe_slice_ref": "matching safe_slice_ref from input",
+                        "safe_slice_ref": "copy the matching slice_ref from the referenced input safe_slices item exactly",
                         "admission_status": "admitted_work_candidate|unbound_work_candidate|rejected",
                         "rejection_reason": "life_or_private|unrelated_external_context|one_off_content_production|generic_knowledge|project_fact_or_progress|transient_state|no_future_use|not_actionable|privacy_or_scope_risk|none",
                         "work_domain": "product|technology|art|production_collaboration|none",
                         "candidate_anchor": "normalized owner-specific work concept",
+                        "existing_candidate_ref": "candidate_ref from input existing_knowledge_candidates when this is the same concept despite wording differences; otherwise empty",
                         "future_use_questions": ["specific future question"],
                         "likely_card_types": [
                             "user_lexicon_entry|user_judgment_lens|user_method_playbook|user_collaboration_protocol"
@@ -209,7 +247,9 @@ def admission_schema() -> dict[str, Any]:
                                 "transfer_basis": "current_work_application|repeated_cross_task|explicit_owner_transfer",
                             }
                         ],
-                        "missing_admission_evidence": ["string"],
+                        "missing_admission_evidence": [
+                            "work_scope|owner_specific|future_use|reuse_horizon|actionability|transfer_safety|governed_scope"
+                        ],
                         "disposition": "deep_extract|accumulate_evidence|negative",
                         "short_reason": "closed concise reason",
                         "risk_flags": ["string"],

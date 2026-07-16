@@ -9,6 +9,7 @@ import time
 from typing import Any, Callable, Iterator
 
 from ...contracts.models import Identity, LocalPolicies, WorkspaceRecord
+from ...contracts.config import llm_budget_config, load_runtime_config
 from ...contracts.policy import PolicyError, PolicyGate
 from ...contracts.utils import now_iso, stable_id
 from ..artifact_registry import ArtifactStableReadError, stable_full_file_snapshot
@@ -38,6 +39,7 @@ class WorkspaceMaterialBuilder:
     def __init__(self, policies: LocalPolicies, state: LocalState):
         self.policies = policies
         self.gate = PolicyGate(policies)
+        self.paths = state.paths
         self.cache = Route1ExtractionCache(state.paths.cache)
 
     def build(
@@ -58,7 +60,9 @@ class WorkspaceMaterialBuilder:
         )
         now_epoch = int(time.time())
         force_provider_retry = source_event == "explicit_refresh"
-        llm_attempt_limit = route1_llm_attempt_limit()
+        llm_budget = llm_budget_config(load_runtime_config(self.paths))
+        llm_attempt_limit = int(llm_budget["route1_calls_per_pass"])
+        llm_limits_enabled = bool(llm_budget["enabled"])
         llm_deadline = time.monotonic() + route1_llm_time_budget_seconds()
         defer_interactive_llm = source_event not in {
             "agent_window_long_silence_observed",
@@ -140,7 +144,10 @@ class WorkspaceMaterialBuilder:
                     )
                     cycle_budget_blocked = bool(
                         defer_interactive_llm
-                        or llm_attempts >= llm_attempt_limit
+                        or (
+                            llm_limits_enabled
+                            and llm_attempts >= llm_attempt_limit
+                        )
                         or remaining_llm_seconds <= 0
                     )
                     allow_llm = not provider_blocked and not cycle_budget_blocked

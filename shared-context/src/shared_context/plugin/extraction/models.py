@@ -52,7 +52,6 @@ class ExtractionContext:
     policies: LocalPolicies
     materials: MaterialBundle
     governed_project_scope: GovernedScopeRecord | None = None
-    governed_owner_scope: GovernedScopeRecord | None = None
     known_resource_ids: list[str] = field(default_factory=list)
     runtime_state: dict[str, Any] = field(default_factory=dict)
 
@@ -100,4 +99,8 @@ class AppliedEffects:
     source_fingerprint_cache_count: int = 0
     event_log_count: int = 0
     workspace_hint_count: int = 0
+    project_scope_required_count: int = 0
+    project_scope_required_local_artifact_ids: list[str] = field(
+        default_factory=list
+    )
     effect_counts: dict[str, int] = field(default_factory=dict)

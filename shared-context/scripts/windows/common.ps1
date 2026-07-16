@@ -3,6 +3,106 @@ param()
 $ErrorActionPreference = "Stop"
 $Script:ProjectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\..")).Path
 
+function Resolve-SharedContextAbsolutePath {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string] $Path
+  )
+  $value = [Environment]::ExpandEnvironmentVariables($Path.Trim().Trim('"'))
+  if ($value -eq "~") {
+    $value = $HOME
+  } elseif ($value.StartsWith("~\") -or $value.StartsWith("~/")) {
+    $value = Join-Path $HOME $value.Substring(2)
+  }
+  return [System.IO.Path]::GetFullPath($value)
+}
+
+function Get-SharedContextStatePaths {
+  $homePath = $env:SHARED_CONTEXT_HOME
+  if ([string]::IsNullOrWhiteSpace($homePath)) {
+    $homePath = Join-Path $HOME ".shared-context"
+  }
+  $homePath = Resolve-SharedContextAbsolutePath -Path $homePath
+
+  $teamHomePath = $env:SHARED_CONTEXT_TEAM_HOME
+  if ([string]::IsNullOrWhiteSpace($teamHomePath)) {
+    $teamHomePath = Join-Path $homePath "team-broker"
+  }
+  $teamHomePath = Resolve-SharedContextAbsolutePath -Path $teamHomePath
+
+  return [PSCustomObject]@{
+    Home = $homePath
+    TeamHome = $teamHomePath
+  }
+}
+
+function Get-SharedContextResetWorkspacePlan {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string] $ExplicitWorkspacePath,
+    [Parameter(Mandatory = $true)]
+    [string] $HomePath
+  )
+  $explicit = Resolve-SharedContextAbsolutePath -Path $ExplicitWorkspacePath
+  $registryPath = Join-Path $HomePath "workspaces.json"
+  $fallback = [ordered]@{
+    Status = "workspace_registry_missing"
+    Reason = "workspaces_json_not_found"
+    RegistryPath = $registryPath
+    FallbackToExplicitOnly = $false
+    WorkspaceRoots = @($explicit)
+  }
+  if (-not (Test-Path -LiteralPath $registryPath -PathType Leaf)) {
+    return [PSCustomObject] $fallback
+  }
+
+  try {
+    $payload = Get-Content -LiteralPath $registryPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($null -eq $payload) {
+      throw "workspaces_registry_shape_invalid"
+    }
+    $workspacesProperty = $payload.PSObject.Properties["workspaces"]
+    if ($null -eq $workspacesProperty -or $workspacesProperty.Value -isnot [System.Array]) {
+      throw "workspaces_registry_shape_invalid"
+    }
+    $registered = New-Object System.Collections.Generic.List[string]
+    foreach ($item in $workspacesProperty.Value) {
+      if ($null -eq $item) {
+        throw "workspace_record_not_object"
+      }
+      $rootProperty = $item.PSObject.Properties["root_path"]
+      if ($null -eq $rootProperty -or [string]::IsNullOrWhiteSpace([string] $rootProperty.Value)) {
+        throw "workspace_root_path_missing"
+      }
+      $rawRoot = ([string] $rootProperty.Value).Trim()
+      if (-not [System.IO.Path]::IsPathRooted($rawRoot)) {
+        throw "workspace_root_path_not_absolute"
+      }
+      $registered.Add((Resolve-SharedContextAbsolutePath -Path $rawRoot))
+    }
+  } catch {
+    $fallback.Status = "fallback_explicit_only"
+    $fallback.Reason = [string] $_.Exception.Message
+    $fallback.FallbackToExplicitOnly = $true
+    return [PSCustomObject] $fallback
+  }
+
+  $seen = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)
+  $roots = New-Object System.Collections.Generic.List[string]
+  foreach ($candidate in @($explicit) + @($registered)) {
+    if ($seen.Add([string] $candidate)) {
+      $roots.Add([string] $candidate)
+    }
+  }
+  return [PSCustomObject]@{
+    Status = "registered_workspaces_loaded"
+    Reason = ""
+    RegistryPath = $registryPath
+    FallbackToExplicitOnly = $false
+    WorkspaceRoots = @($roots)
+  }
+}
+
 function Invoke-SharedContext {
   param(
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -48,7 +148,8 @@ function Get-SharedContextLocalConfig {
   param(
     [switch] $FallbackToProjectDefault
   )
-  $configPaths = @((Join-Path $HOME ".shared-context\config.json"))
+  $statePaths = Get-SharedContextStatePaths
+  $configPaths = @((Join-Path $statePaths.Home "config.json"))
   if ($FallbackToProjectDefault) {
     $configPaths += (Join-Path $Script:ProjectRoot "shared-context.config.json")
   }
@@ -65,10 +166,30 @@ function Get-SharedContextLocalConfig {
   return $null
 }
 
+function Test-SharedContextSamePath {
+  param(
+    [string] $Left,
+    [string] $Right
+  )
+  if ([string]::IsNullOrWhiteSpace($Left) -or [string]::IsNullOrWhiteSpace($Right)) {
+    return $false
+  }
+  try {
+    $leftPath = Resolve-SharedContextAbsolutePath -Path $Left
+    $rightPath = Resolve-SharedContextAbsolutePath -Path $Right
+  } catch {
+    return $false
+  }
+  return [StringComparer]::OrdinalIgnoreCase.Equals($leftPath.TrimEnd('\', '/'), $rightPath.TrimEnd('\', '/'))
+}
+
 function Get-SharedContextCentralUrl {
   param(
     [object] $Config
   )
+  if (-not [string]::IsNullOrWhiteSpace($env:SHARED_CONTEXT_BROKER_URL)) {
+    return $env:SHARED_CONTEXT_BROKER_URL.Trim()
+  }
   if ($Config -and $Config.central) {
     return [string] $Config.central.url
   }
@@ -126,4 +247,88 @@ function Test-CentralUrlTargetsLocalMachine {
     }
   }
   return $localIps.Contains($normalized)
+}
+
+function Get-SharedContextLocalBrokerResetProof {
+  param(
+    [string] $CentralUrl,
+    [Parameter(Mandatory = $true)]
+    [string] $HomePath,
+    [Parameter(Mandatory = $true)]
+    [string] $TeamHomePath
+  )
+  $recordPath = Join-Path $HomePath "runtime\services\broker.json"
+  $proof = [ordered]@{
+    Eligible = $false
+    Reason = "central_url_not_local_interface"
+    CentralUrl = $CentralUrl
+    CentralPort = $null
+    RecordPath = $recordPath
+    RecordPort = $null
+    RecordHome = ""
+    RecordTeamHome = ""
+  }
+
+  if (-not (Test-CentralUrlTargetsLocalMachine -Url $CentralUrl)) {
+    return [PSCustomObject] $proof
+  }
+  try {
+    $uri = [System.Uri] $CentralUrl
+    if (@("http", "https") -notcontains $uri.Scheme.ToLowerInvariant()) {
+      $proof.Reason = "central_url_scheme_not_http"
+      return [PSCustomObject] $proof
+    }
+    $proof.CentralPort = [int] $uri.Port
+    if ($proof.CentralPort -lt 1 -or $proof.CentralPort -gt 65535) {
+      $proof.Reason = "central_url_port_invalid"
+      return [PSCustomObject] $proof
+    }
+  } catch {
+    $proof.Reason = "central_url_invalid"
+    return [PSCustomObject] $proof
+  }
+  if (-not (Test-Path -LiteralPath $recordPath -PathType Leaf)) {
+    $proof.Reason = "local_broker_record_missing"
+    return [PSCustomObject] $proof
+  }
+  try {
+    $record = Get-Content -LiteralPath $recordPath -Raw | ConvertFrom-Json
+  } catch {
+    $proof.Reason = "local_broker_record_unreadable"
+    return [PSCustomObject] $proof
+  }
+
+  $proof.RecordPort = $record.port
+  $proof.RecordHome = [string] $record.home
+  $proof.RecordTeamHome = [string] $record.team_home
+  if ([string] $record.mode -ne "broker") {
+    $proof.Reason = "local_broker_record_mode_mismatch"
+    return [PSCustomObject] $proof
+  }
+  try {
+    $recordPort = [int] $record.port
+  } catch {
+    $proof.Reason = "local_broker_record_port_invalid"
+    return [PSCustomObject] $proof
+  }
+  if ($recordPort -lt 1 -or $recordPort -gt 65535) {
+    $proof.Reason = "local_broker_record_port_invalid"
+    return [PSCustomObject] $proof
+  }
+  if ($recordPort -ne $proof.CentralPort) {
+    $proof.Reason = "local_broker_record_port_mismatch"
+    return [PSCustomObject] $proof
+  }
+  if (-not (Test-SharedContextSamePath -Left $proof.RecordHome -Right $HomePath)) {
+    $proof.Reason = "local_broker_record_home_mismatch"
+    return [PSCustomObject] $proof
+  }
+  if (-not (Test-SharedContextSamePath -Left $proof.RecordTeamHome -Right $TeamHomePath)) {
+    $proof.Reason = "local_broker_record_team_home_mismatch"
+    return [PSCustomObject] $proof
+  }
+
+  $proof.Eligible = $true
+  $proof.Reason = "local_broker_record_exact_match"
+  return [PSCustomObject] $proof
 }

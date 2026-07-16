@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import re
-
 from ..contracts.models import Identity, ResourceManifest, WorkspaceRecord
 from ..contracts.policy import can_discover
+from ..contracts.query import SEARCH_QUERY_MAX_TERMS, validate_search_query
 from ..contracts.risk import central_risk_flags, requires_confirmation_for_risks, risk_score_penalty, string_list
+from ..contracts.selectors import exact_resource_selector
+from .artifact_registry import LOCAL_WORKSPACE_ARTIFACT_VIEW_AUTHORITY
 
 QUERY_INTENT_ALIASES: dict[str, dict[str, set[str]]] = {
     "workflow": {
@@ -65,29 +66,53 @@ class RecommendationEngine:
             for item in resources
             if can_discover(identity, item, workspace)
         ]
-        if scope not in {"all", "local"}:
+        if scope == "team":
+            visible = [
+                item
+                for item in visible
+                if item.status == "shared"
+                and item.space != "personal"
+                and item.visibility not in {"private", "personal"}
+            ]
+        elif scope in {"workspace", "project"}:
+            if workspace is None:
+                visible = []
+            else:
+                visible = [
+                    item
+                    for item in visible
+                    if item.workspace_id == workspace.workspace_id
+                    and (
+                        item.space in {"workspace", "project"}
+                        or item.visibility in {"workspace", "project"}
+                    )
+                ]
+        elif scope not in {"all", "local"}:
             visible = [item for item in visible if item.space == scope or item.visibility == scope]
-        scored = [(score_resource(item, query, workspace), item) for item in visible]
+        query_features = analyze_query(query)
+        if query.strip():
+            visible = [
+                item
+                for item in visible
+                if resource_matches_query(item, query_features)
+            ]
+        scored = [
+            (score_resource(item, query, workspace, query_features), item)
+            for item in visible
+        ]
         scored.sort(key=lambda pair: (pair[0], pair[1].updated_at), reverse=True)
         return [candidate_payload(item, score, query) for score, item in scored[: max(0, limit)]]
 
 
-def score_resource(resource: ResourceManifest, query: str, workspace: WorkspaceRecord | None) -> float:
+def score_resource(
+    resource: ResourceManifest,
+    query: str,
+    workspace: WorkspaceRecord | None,
+    query_features: dict[str, set[str]] | None = None,
+) -> float:
     score = float(resource.quality.confidence)
-    query_features = analyze_query(query)
-    haystack_parts = [
-        resource.title,
-        resource.description,
-        resource.content_index.summary,
-        " ".join(resource.content_index.tags),
-        " ".join(resource.content_index.intents),
-        " ".join(resource.content_index.examples),
-        resource.resource_type,
-        str(resource.source.metadata.get("canonical_name", "")),
-        " ".join(string_list(resource.source.metadata.get("object_aliases"))),
-        " ".join(string_list(resource.source.metadata.get("module_terms"))),
-    ]
-    haystack = " ".join(haystack_parts).lower()
+    query_features = query_features or analyze_query(query)
+    haystack = resource_search_text(resource)
     terms = query_features["terms"]
     if terms:
         hits = sum(1 for term in terms if term in haystack)
@@ -128,29 +153,51 @@ def score_resource(resource: ResourceManifest, query: str, workspace: WorkspaceR
     return round(max(0.0, score), 4)
 
 
+def resource_search_text(resource: ResourceManifest) -> str:
+    haystack_parts = [
+        resource.title,
+        resource.description,
+        resource.content_index.summary,
+        " ".join(resource.content_index.tags),
+        " ".join(resource.content_index.intents),
+        " ".join(resource.content_index.examples),
+        resource.resource_type,
+        str(resource.source.metadata.get("canonical_name", "")),
+        " ".join(string_list(resource.source.metadata.get("object_aliases"))),
+        " ".join(string_list(resource.source.metadata.get("module_terms"))),
+    ]
+    return " ".join(haystack_parts).casefold()
+
+
+def resource_matches_query(
+    resource: ResourceManifest,
+    query_features: dict[str, set[str]],
+) -> bool:
+    if resource.resource_type in query_features["resource_types"]:
+        return True
+    haystack = resource_search_text(resource)
+    return any(term in haystack for term in query_features["terms"])
+
+
 def analyze_query(query: str) -> dict[str, set[str]]:
-    normalized = query.strip().lower()
-    terms: set[str] = set()
+    contract = validate_search_query(query)
+    normalized = contract.normalized.casefold()
+    ordered_terms: list[str] = []
     resource_types: set[str] = set()
-    for item in re.findall(r"[a-z0-9_.+#-]+", normalized):
-        if len(item) >= 2:
-            terms.add(item)
     for alias in QUERY_INTENT_ALIASES.values():
         if any(phrase in normalized for phrase in alias["phrases"]):
-            terms.update(alias["terms"])
+            ordered_terms.extend(sorted(alias["terms"]))
             resource_types.update(alias["types"])
-    for phrase in re.findall(r"[\u4e00-\u9fff]{2,}", normalized):
-        cleaned = phrase
-        for stop in [*QUERY_STOP_TERMS, "为什么", "是什么", "怎么样", "实际", "方案", "设计", "原因", "模块"]:
-            cleaned = cleaned.replace(stop, " ")
-        for chunk in re.split(r"[\s的了和与及或是要中里上下]+", cleaned):
-            if len(chunk) >= 2:
-                terms.add(chunk)
-                if len(chunk) <= 12:
-                    for width in (2, 3, 4):
-                        if len(chunk) >= width:
-                            terms.update(chunk[index:index + width] for index in range(len(chunk) - width + 1))
-    terms.difference_update({item.lower() for item in QUERY_STOP_TERMS})
+    ordered_terms.extend(contract.terms)
+    terms = set(
+        list(
+            dict.fromkeys(
+                item
+                for item in ordered_terms
+                if item not in {value.casefold() for value in QUERY_STOP_TERMS}
+            )
+        )[:SEARCH_QUERY_MAX_TERMS]
+    )
     return {"terms": terms, "resource_types": resource_types}
 
 
@@ -158,13 +205,32 @@ def candidate_payload(resource: ResourceManifest, score: float, query: str) -> d
     access_status = "readable_now"
     if resource.status == "revoked" or resource.access.publish_state == "revoked":
         access_status = "revoked"
-    elif resource.content_strategy.mode == "reference_only":
+    elif (
+        resource.content_strategy.mode == "reference_only"
+        and resource.source.metadata.get("identity_kind")
+        not in {"local_generated_asset", "canonical_generated_asset"}
+    ):
         access_status = "summary_only"
     elif resource.content_strategy.mode == "owner_read_through":
         access_status = "readable_now"
     risk_flags = central_risk_flags(resource)
     requires_confirmation = requires_confirmation_for_risks(risk_flags)
-    return {
+    artifact_view_authority = str(
+        resource.source.metadata.get("artifact_view_authority", "")
+    )
+    local_workspace_view = (
+        artifact_view_authority
+        == LOCAL_WORKSPACE_ARTIFACT_VIEW_AUTHORITY
+    )
+    artifact_view_ref = str(
+        resource.source.metadata.get(
+            "local_workspace_view_ref"
+            if local_workspace_view
+            else "governed_view_scope_ref",
+            "",
+        )
+    )
+    payload = {
         "resource_id": resource.resource_id,
         "local_artifact_id": str(
             resource.source.metadata.get("local_artifact_id", "")
@@ -175,8 +241,12 @@ def candidate_payload(resource: ResourceManifest, score: float, query: str) -> d
         "artifact_route_scope": str(
             resource.source.metadata.get("route_scope", "")
         ),
-        "artifact_scope_ref": str(
-            resource.source.metadata.get("governed_view_scope_ref", "")
+        "artifact_view_authority": artifact_view_authority,
+        "artifact_scope_ref": (
+            "" if local_workspace_view else artifact_view_ref
+        ),
+        "local_workspace_view_ref": (
+            artifact_view_ref if local_workspace_view else ""
         ),
         "title": resource.title,
         "resource_type": resource.resource_type,
@@ -206,6 +276,9 @@ def candidate_payload(resource: ResourceManifest, score: float, query: str) -> d
         "requires_user_confirmation": requires_confirmation,
         "allowed_next_actions": ["inspect_context_resource", "check_context_access", "get_context_pack"],
     }
+    if resource.source.metadata.get("identity_kind") == "local_generated_asset":
+        payload["exact_selector"] = exact_resource_selector(resource)
+    return payload
 
 
 def recommend_reason(resource: ResourceManifest, query: str) -> str:

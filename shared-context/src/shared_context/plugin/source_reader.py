@@ -14,6 +14,7 @@ from ..contracts.models import (
     WorkspaceRecord,
 )
 from ..contracts.policy import PolicyError, PolicyGate
+from ..contracts.query import validate_search_query
 from ..contracts.utils import sha256_file, text_summary
 
 DISCOVERY_EXCLUDE_DIRS = {
@@ -159,6 +160,22 @@ class LocalSourceReader:
                 "source_boundary": "manifest_summary",
                 "does_not_expose_path": True,
             }
+        query_contract = None
+        if operation == "search":
+            try:
+                query_contract = validate_search_query(
+                    query,
+                    allow_empty=False,
+                    reason_prefix="resource_read_query",
+                )
+            except ValueError as exc:
+                return {
+                    "status": "forbidden",
+                    "resource_id": resource.resource_id,
+                    "operation": operation,
+                    "reason": str(exc),
+                    "source_boundary": "query_validation",
+                }
         full = self.read_source_resource(resource, workspace, load_mode="full_text")
         if full.status != "readable_now":
             return {
@@ -204,20 +221,15 @@ class LocalSourceReader:
                 "source_boundary": full.source_boundary,
                 "does_not_expose_path": True,
             }
-        needle = query.strip()
-        if not needle:
-            return {
-                "status": "forbidden",
-                "resource_id": resource.resource_id,
-                "operation": operation,
-                "reason": "query_required",
-                "source_boundary": full.source_boundary,
-            }
+        assert query_contract is not None
         max_hits = min(50, max(1, int(max_results or 20)))
-        lowered = needle.lower()
         matches: list[dict[str, str | int]] = []
         for index, line in enumerate(lines, start=1):
-            if lowered in line.lower():
+            folded = line.casefold()
+            score = sum(
+                1 for term in query_contract.terms if term in folded
+            )
+            if score:
                 matches.append({"line_number": index, "text": line})
                 if len(matches) >= max_hits:
                     break
@@ -226,7 +238,7 @@ class LocalSourceReader:
             "resource_id": resource.resource_id,
             "operation": operation,
             "loaded_mode": "search",
-            "query": needle,
+            "query": query_contract.normalized,
             "matches": matches,
             "match_count": len(matches),
             "content": "\n".join(f"{item['line_number']}: {item['text']}" for item in matches),

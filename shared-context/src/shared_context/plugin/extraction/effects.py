@@ -21,8 +21,12 @@ from ..artifact_registry import (
     ArtifactPrincipal,
     ArtifactRouteClaim,
     ArtifactVersion,
+    CENTRAL_GOVERNED_ARTIFACT_VIEW_AUTHORITY,
     LocalArtifactRegistry,
+    LOCAL_WORKSPACE_ARTIFACT_VIEW_AUTHORITY,
     artifact_route_view_id,
+    is_local_workspace_artifact_view,
+    local_workspace_artifact_view_ref,
 )
 from ..state import LocalState
 from ..source_reader import DEFAULT_CONTEXT_PATTERNS, is_context_asset
@@ -67,18 +71,69 @@ class EffectApplier:
             applied.effect_counts[effect.effect_type] = applied.effect_counts.get(effect.effect_type, 0) + 1
             if effect.effect_type == "ResolveProjectContextArtifact":
                 handle = resolve(effect.payload)
-                resource = self._project_manifest(handle, effect.payload)
-                scope_ref = str(
-                    dict(effect.payload.get("manifest", {})).get(
-                        "grant_scope_ref", ""
+                manifest = dict(effect.payload.get("manifest", {}))
+                scope_ref = str(manifest.get("grant_scope_ref", ""))
+                if scope_ref:
+                    resource = self._project_manifest(
+                        handle,
+                        effect.payload,
+                        local_only=False,
                     )
-                )
-                self.state.upsert_artifact_view(
-                    handle,
-                    route_scope="project_context_assets",
-                    scope_ref=scope_ref,
-                    resource=resource,
-                )
+                    self.state.upsert_artifact_view(
+                        handle,
+                        route_scope="project_context_assets",
+                        scope_ref=scope_ref,
+                        resource=resource,
+                        replace_local_workspace_view=True,
+                    )
+                else:
+                    # This is a same-machine use view, not a replacement
+                    # GovernedScope. It is owner-only, carries no central ACL,
+                    # and never produces a central command. If an exact
+                    # governed view already exists, retain that single view.
+                    record = self.artifacts.get_record(
+                        handle.local_artifact_id
+                    )
+                    route_views = (
+                        dict(record.get("route_views", {}))
+                        if record is not None
+                        else {}
+                    )
+                    governed_view_exists = any(
+                        item.get("route_scope")
+                        == "project_context_assets"
+                        and not is_local_workspace_artifact_view(
+                            str(item.get("scope_ref", "")),
+                            dict(item.get("projection", {})),
+                        )
+                        for item in route_views.values()
+                    )
+                    if governed_view_exists:
+                        self.state.rebuild_artifact_projection(
+                            handle.local_artifact_id,
+                            self.artifacts,
+                        )
+                    else:
+                        local_view_ref = (
+                            local_workspace_artifact_view_ref(
+                                str(manifest.get("workspace_id", ""))
+                            )
+                        )
+                        resource = self._project_manifest(
+                            handle,
+                            effect.payload,
+                            local_only=True,
+                        )
+                        self.state.upsert_artifact_view(
+                            handle,
+                            route_scope="project_context_assets",
+                            scope_ref=local_view_ref,
+                            resource=resource,
+                        )
+                    applied.project_scope_required_count += 1
+                    applied.project_scope_required_local_artifact_ids.append(
+                        handle.local_artifact_id
+                    )
                 applied.local_artifact_ids.append(handle.local_artifact_id)
                 self._write_artifact_audit(handle, effect.payload)
                 self._upsert_artifact_fingerprint(handle, effect.payload)
@@ -151,6 +206,9 @@ class EffectApplier:
                 applied.event_log_count += 1
         applied.local_artifact_ids = sorted(set(applied.local_artifact_ids))
         applied.artifact_command_ids = sorted(set(applied.artifact_command_ids))
+        applied.project_scope_required_local_artifact_ids = sorted(
+            set(applied.project_scope_required_local_artifact_ids)
+        )
         return applied
 
     def reconcile_missing_project_context_assets(
@@ -230,21 +288,53 @@ class EffectApplier:
                     str(record["source_version"]["full_content_digest"]),
                 )
                 reason = "route1_source_missing_from_complete_inventory"
-                missing_handle, command = (
-                    self.artifacts.ensure_missing_with_unregister(
-                        handle,
-                        ArtifactPrincipal(
-                            identity.user_id,
-                            identity.local_device_id,
-                        ),
-                        {
-                            "operation": "unregister_binding",
-                            "binding_display": source_display,
-                            "reason": reason,
-                            "does_not_include_raw_text": True,
-                        },
+                route_views = [
+                    dict(item)
+                    for item in dict(
+                        record.get("route_views", {})
+                    ).values()
+                ]
+                local_only_views = bool(route_views) and all(
+                    is_local_workspace_artifact_view(
+                        str(item.get("scope_ref", "")),
+                        dict(item.get("projection", {})),
                     )
+                    for item in route_views
                 )
+                unpublished_local_only = (
+                    not route_views or local_only_views
+                ) and str(
+                    dict(record.get("canonical_binding", {})).get(
+                        "status", ""
+                    )
+                ) != "bound"
+                if unpublished_local_only:
+                    missing_handle = (
+                        self.artifacts.ensure_missing_local_only(
+                            handle,
+                            ArtifactPrincipal(
+                                identity.user_id,
+                                identity.local_device_id,
+                            ),
+                        )
+                    )
+                    command = None
+                else:
+                    missing_handle, command = (
+                        self.artifacts.ensure_missing_with_unregister(
+                            handle,
+                            ArtifactPrincipal(
+                                identity.user_id,
+                                identity.local_device_id,
+                            ),
+                            {
+                                "operation": "unregister_binding",
+                                "binding_display": source_display,
+                                "reason": reason,
+                                "does_not_include_raw_text": True,
+                            },
+                        )
+                    )
                 self.state.deprecate_resource_projection(
                     missing_handle.local_artifact_id,
                     reason,
@@ -267,9 +357,15 @@ class EffectApplier:
                     workspace.workspace_id,
                     source_display,
                     missing_handle.local_artifact_id,
+                    operation=(
+                        "local_missing_view_deleted"
+                        if command is None
+                        else "unregister_binding"
+                    ),
                 )
                 missing_ids.append(missing_handle.local_artifact_id)
-                command_ids.append(command.command_id)
+                if command is not None:
+                    command_ids.append(command.command_id)
             if not page["has_more"]:
                 break
             cursor = str(page["next_cursor"])
@@ -320,15 +416,39 @@ class EffectApplier:
             str(observation.get("principal_endpoint_id", "")),
         )
 
-    def _project_manifest(self, handle: ArtifactHandle, payload: dict[str, Any]) -> ResourceManifest:
+    def _project_manifest(
+        self,
+        handle: ArtifactHandle,
+        payload: dict[str, Any],
+        *,
+        local_only: bool,
+    ) -> ResourceManifest:
         manifest = dict(payload.get("manifest", {}))
         version = dict(payload.get("source_version", {}))
         observation = dict(payload.get("observation", {}))
         owner_user_id = str(observation.get("principal_user_id", ""))
         endpoint_id = str(observation.get("principal_endpoint_id", ""))
         workspace_id = str(manifest.get("workspace_id", ""))
-        principals = [f"user:{owner_user_id}", f"workspace:{workspace_id}"]
+        principals = [f"user:{owner_user_id}"]
+        if not local_only:
+            principals.append(f"workspace:{workspace_id}")
         content_index = dict(manifest.get("content_index", {}))
+        authority_metadata = {
+            "artifact_view_authority": (
+                LOCAL_WORKSPACE_ARTIFACT_VIEW_AUTHORITY
+                if local_only
+                else CENTRAL_GOVERNED_ARTIFACT_VIEW_AUTHORITY
+            )
+        }
+        if local_only:
+            authority_metadata.update(
+                {
+                    "local_workspace_id": workspace_id,
+                    "local_workspace_view_ref": (
+                        local_workspace_artifact_view_ref(workspace_id)
+                    ),
+                }
+            )
         return ResourceManifest(
             resource_id=handle.local_artifact_id,
             resource_type=str(manifest.get("resource_type", "context_asset")),
@@ -337,7 +457,7 @@ class EffectApplier:
             owner_user_id=owner_user_id,
             space="workspace",
             workspace_id=workspace_id,
-            visibility="workspace",
+            visibility="private" if local_only else "workspace",
             source=ResourceSource(
                 source_type="local_artifact",
                 locator="",
@@ -360,8 +480,24 @@ class EffectApplier:
                     "bytes_hashed": version.get("bytes_hashed", 0),
                     "file_size": version.get("file_size", 0),
                     "stable_read_proof": version.get("stable_read_proof", ""),
-                    "grant_scope_ref": manifest.get("grant_scope_ref", ""),
-                    "grant_acl_version": manifest.get("grant_acl_version", ""),
+                    **authority_metadata,
+                    "grant_scope_ref": (
+                        ""
+                        if local_only
+                        else manifest.get("grant_scope_ref", "")
+                    ),
+                    "grant_acl_version": (
+                        0
+                        if local_only
+                        else manifest.get("grant_acl_version", 0)
+                    ),
+                    "grant_scope_lifecycle_epoch": (
+                        0
+                        if local_only
+                        else manifest.get(
+                            "grant_scope_lifecycle_epoch", 0
+                        )
+                    ),
                 },
             ),
             content_strategy=ContentStrategy(
@@ -372,8 +508,12 @@ class EffectApplier:
             access=AccessPolicy(
                 discover=principals,
                 read=principals,
-                publish_state="shared",
-                permission_hint="artifact_registry_grant_required",
+                publish_state="private" if local_only else "shared",
+                permission_hint=(
+                    "local_workspace_owner_only"
+                    if local_only
+                    else "artifact_registry_grant_required"
+                ),
             ),
             content_index=ContentIndex(
                 summary=str(content_index.get("summary", "")),
@@ -382,7 +522,7 @@ class EffectApplier:
                 examples=[str(item) for item in content_index.get("examples", [])],
             ),
             quality=ResourceQuality(confidence=1.0, review_state="auto"),
-            status="shared",
+            status="private" if local_only else "shared",
         )
 
     def _write_artifact_audit(self, handle: ArtifactHandle, payload: dict[str, Any]) -> None:
@@ -510,7 +650,14 @@ class EffectApplier:
         workspace_id: str,
         source_display: str,
         local_artifact_id: str,
+        *,
+        operation: str,
     ) -> None:
+        if operation not in {
+            "local_missing_view_deleted",
+            "unregister_binding",
+        }:
+            raise ValueError("artifact_missing_operation_invalid")
         path = self.paths.cache / "hashes" / "source_fingerprints.json"
         with self.state.store.lock():
             data = self.state.store.read_json(path, {"items": {}})
@@ -524,7 +671,7 @@ class EffectApplier:
                     item.update(
                         {
                             "access_status": "missing",
-                            "last_operation": "unregister_binding",
+                            "last_operation": operation,
                             "updated_at": now_iso(),
                         }
                     )
@@ -539,7 +686,7 @@ class EffectApplier:
                 "workspace_id": workspace_id,
                 "source_display": source_display,
                 "access_status": "missing",
-                "last_operation": "unregister_binding",
+                "last_operation": operation,
                 "source_boundary": "project_context_assets",
                 "does_not_cache_raw_text": True,
                 "does_not_cache_query": True,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 import fnmatch
 from pathlib import Path
 
@@ -8,6 +9,72 @@ from .models import ContextEvent, Identity, LocalPolicies, PolicyDecision, Proje
 
 class PolicyError(PermissionError):
     pass
+
+
+@dataclass(frozen=True)
+class GovernedWorkspaceContext:
+    """Central authorization facts plus an untrusted ranking hint.
+
+    The workspace supplied by an HTTP client is useful for ranking, but it is
+    never an authorization fact.  Only workspace/project ids projected from
+    scopes authorized for the authenticated endpoint are accepted here.
+    """
+
+    ranking_hint: WorkspaceRecord | None = None
+    authorized_workspace_ids: frozenset[str] = frozenset()
+    authorized_project_ids: frozenset[str] = frozenset()
+
+    @property
+    def workspace_id(self) -> str:
+        return self.ranking_hint.workspace_id if self.ranking_hint else ""
+
+    @property
+    def display_name(self) -> str:
+        return self.ranking_hint.display_name if self.ranking_hint else ""
+
+    @property
+    def root_path(self) -> str:
+        return ""
+
+    @property
+    def vcs_root(self) -> str:
+        return ""
+
+    @property
+    def authorization_principals(self) -> frozenset[str]:
+        return frozenset(
+            {
+                *(f"workspace:{item}" for item in self.authorized_workspace_ids),
+                *(f"project:{item}" for item in self.authorized_project_ids),
+            }
+        )
+
+
+def governed_project_ids(
+    workspace: WorkspaceRecord | GovernedWorkspaceContext | None,
+) -> frozenset[str] | None:
+    if isinstance(workspace, GovernedWorkspaceContext):
+        return workspace.authorized_project_ids
+    return None
+
+
+def discover_principals(
+    identity: Identity,
+    workspace: WorkspaceRecord | GovernedWorkspaceContext | None = None,
+) -> set[str]:
+    allowed = {"public", "*", f"user:{identity.user_id}", f"team:{identity.team_id}"}
+    if isinstance(workspace, GovernedWorkspaceContext):
+        allowed.update(workspace.authorization_principals)
+    elif workspace:
+        # A local WorkspaceRecord is a locally trusted fact.  Central HTTP
+        # ingress always replaces it with GovernedWorkspaceContext.
+        allowed.update(
+            {
+                f"workspace:{workspace.workspace_id}",
+                f"project:{workspace.workspace_id}",
+            }
+        )
+    return allowed
 
 
 class PolicyGate:
@@ -120,14 +187,6 @@ class PolicyGate:
             if not is_project_maintainer(identity, project):
                 return denied(action, actor, event.resource_id, "project_maintainer_required")
             return allowed(action, actor, event.resource_id, "project_maintainer_allowed")
-        if action == "enqueue_maintenance_job":
-            if actor == "central_steward":
-                return allowed(action, actor, event.resource_id, "central_steward_allowed")
-            if identity is None:
-                return denied(action, actor, event.resource_id, "identity_required")
-            if project and is_project_maintainer(identity, project):
-                return allowed(action, actor, event.resource_id, "project_maintainer_allowed")
-            return denied(action, actor, event.resource_id, "central_steward_or_project_maintainer_required")
         return denied(action, actor, event.resource_id, "unknown_action")
 
     def validate_local_path(self, path: Path, roots: list[Path], workspace: WorkspaceRecord | None = None) -> None:
@@ -165,30 +224,32 @@ def is_team_admin(identity: Identity, team_admin_user_ids: list[str]) -> bool:
     return identity.user_id in set(team_admin_user_ids)
 
 
-def can_discover(identity: Identity, resource: ResourceManifest, workspace: WorkspaceRecord | None = None) -> bool:
+def can_discover(
+    identity: Identity,
+    resource: ResourceManifest,
+    workspace: WorkspaceRecord | GovernedWorkspaceContext | None = None,
+) -> bool:
     if resource.owner_user_id == identity.user_id:
         return True
     return any(principal_matches(identity, item, workspace) for item in resource.access.discover)
 
 
-def can_read(identity: Identity, resource: ResourceManifest, workspace: WorkspaceRecord | None = None) -> bool:
+def can_read(
+    identity: Identity,
+    resource: ResourceManifest,
+    workspace: WorkspaceRecord | GovernedWorkspaceContext | None = None,
+) -> bool:
     if resource.owner_user_id == identity.user_id:
         return True
     return any(principal_matches(identity, item, workspace) for item in resource.access.read)
 
 
-def principal_matches(identity: Identity, principal: str, workspace: WorkspaceRecord | None = None) -> bool:
-    if principal in {"public", "*"}:
-        return True
-    if principal == f"user:{identity.user_id}":
-        return True
-    if principal == f"team:{identity.team_id}":
-        return True
-    if workspace and principal == f"workspace:{workspace.workspace_id}":
-        return True
-    if workspace and principal == f"project:{workspace.workspace_id}":
-        return True
-    return False
+def principal_matches(
+    identity: Identity,
+    principal: str,
+    workspace: WorkspaceRecord | GovernedWorkspaceContext | None = None,
+) -> bool:
+    return principal in discover_principals(identity, workspace)
 
 
 def is_within(path: Path, root: Path) -> bool:

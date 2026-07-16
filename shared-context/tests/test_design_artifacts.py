@@ -17,6 +17,7 @@ from shared_context.plugin.design_thinking.artifacts import (
     stable_member_id,
 )
 from shared_context.plugin.design_thinking.llm import DesignThinkingLLMError
+from shared_context.plugin.llm_budget import LLMDeadlineExceeded, LLMQuotaExceeded
 from shared_context.plugin.sidecar import LocalSidecar
 from shared_context.plugin.state import LocalState
 
@@ -35,7 +36,7 @@ def test_artifact_member_rmw_is_serialized_across_state_instances(
     first_state.store.write_json(
         target,
         {
-            "schema_version": "design_artifact_members.v1",
+            "schema_version": "design_artifact_members.v2",
             "members": {
                 member_a: {"member_id": member_a, "status": "active"},
                 member_b: {"member_id": member_b, "status": "active"},
@@ -78,6 +79,30 @@ def test_artifact_member_rmw_is_serialized_across_state_instances(
     stored = first_state.store.read_json(target, {"members": {}})["members"]
     assert stored[member_a]["status"] == "deleted"
     assert stored[member_b]["status"] == "deleted"
+
+
+def test_artifact_member_v1_requires_clean_schema_reset(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "home", tmp_path / "team")
+    state.store.write_json(
+        state.paths.runtime_design_thinking / "artifact-members.json",
+        {
+            "schema_version": "design_artifact_members.v1",
+            "members": {},
+        },
+    )
+    indexer = DesignArtifactIndexer(
+        state,
+        artifact_registry=LocalArtifactRegistry(state.paths.root),
+        scope_directory=GovernedScopeDirectory(state.paths),
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="design_artifact_members_schema_reset_required",
+    ):
+        indexer._members_for_parent("workspace-a", "system-a")
 
 
 def test_artifact_inbox_captures_each_markdown_before_event_throttle(tmp_path: Path) -> None:
@@ -289,6 +314,66 @@ def test_design_artifact_llm_failure_keeps_retryable_inbox_without_engineering_a
     assert result["local_artifact_ids"] == []
     assert inbox.pending_count(workspace.workspace_id) == 1
     assert not any(resource.resource_type == "design_artifact" for resource in state.list_resources())
+
+
+@pytest.mark.parametrize(
+    ("error_type", "source_reason", "expected_reason"),
+    [
+        (
+            LLMQuotaExceeded,
+            "workspace_background_llm_call_quota_exhausted",
+            "llm_quota_exceeded",
+        ),
+        (
+            LLMDeadlineExceeded,
+            "maintenance_llm_deadline_exceeded",
+            "llm_deadline_exceeded",
+        ),
+    ],
+)
+def test_design_artifact_budget_failure_uses_stable_retry_reason(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    error_type,
+    source_reason: str,
+    expected_reason: str,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    document = project / "技术框架方案.md"
+    document.write_text(
+        "# 技术框架方案\n\n这是足够长且具有明显方案关键词的设计内容。",
+        encoding="utf-8",
+    )
+    state = LocalState(tmp_path / "home", tmp_path / "team")
+    identity = state.register_identity("gz1270", team_id="weiguang")
+    workspace = state.enable_workspace(project, workspace_id="weiguang")
+    inbox = ArtifactInbox(state)
+    inbox.capture_path(
+        workspace,
+        str(document),
+        agent_name="cursor",
+        provenance="agent_after_file_edit_hook",
+        change_kind="modified",
+    )
+
+    def unavailable(_payload):
+        raise error_type(source_reason)
+
+    monkeypatch.setattr(
+        "shared_context.plugin.design_thinking.artifacts.design_artifact_batch_json",
+        unavailable,
+    )
+    result = DesignArtifactIndexer(
+        state,
+        artifact_registry=LocalArtifactRegistry(state.paths.root),
+        scope_directory=GovernedScopeDirectory(state.paths),
+        inbox=inbox,
+    ).process_pending(identity, workspace, state.get_policies())
+
+    assert result["processed"][0]["status"] == "retryable"
+    assert result["processed"][0]["reason"] == expected_reason
+    assert inbox.pending_count(workspace.workspace_id) == 1
 
 
 def test_child_artifact_is_attached_to_parent_without_creating_resource(monkeypatch, tmp_path: Path) -> None:

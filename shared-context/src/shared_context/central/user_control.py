@@ -249,12 +249,6 @@ class UserKnowledgeControlPlane:
         self.budget = budget or CentralUserBudgetLedger(self.paths)
         self.store = JsonStore(self.paths)
         self.root = self.paths.team_root / "commands" / "user_distillation"
-        self.status_root = self.root / "status"
-        self.receipt_root = self.root / "receipts"
-        self.deletion_root = self.root / "deletions"
-        self.directive_root = self.root / "purge-directives"
-        for path in (self.status_root, self.receipt_root, self.deletion_root, self.directive_root):
-            path.mkdir(parents=True, exist_ok=True)
         self.db_path = self.root / "control.db"
         initialize_runtime_sqlite_statements(
             self.db_path,
@@ -315,7 +309,6 @@ class UserKnowledgeControlPlane:
                     now_iso(),
                 ),
             )
-        self._write_status(command_id, command_hash, "queued", 1)
         return self._execute(principal, command)
 
     def retry(self, principal: AuthenticatedPrincipal, command_id: str) -> dict[str, Any]:
@@ -453,7 +446,6 @@ class UserKnowledgeControlPlane:
                 "UPDATE deletions SET payload_json=?, updated_at=? WHERE command_id=?",
                 (canonical_json(status), status["updated_at"], command_id),
             )
-        self.store.write_json(self.deletion_root / f"{command_id}.json", status)
         if (
             status.get("central_content_purge") == "completed"
             and status.get("initiating_endpoint_purge") == "completed"
@@ -744,10 +736,6 @@ class UserKnowledgeControlPlane:
             ).fetchone()
         if existing:
             durable = json.loads(existing["payload_json"])
-            self.store.write_json(
-                self.deletion_root / f"{command['command_id']}.json",
-                durable,
-            )
             if existing["phase"] != "deleting":
                 self._set_phase(
                     str(command["command_id"]),
@@ -1322,12 +1310,7 @@ class UserKnowledgeControlPlane:
                     ),
                 )
         if durable is not None:
-            self.store.write_json(
-                self.deletion_root / f"{command['command_id']}.json",
-                durable,
-            )
             return durable
-        self.store.write_json(self.deletion_root / f"{command['command_id']}.json", status)
         self._set_phase(str(command["command_id"]), "deleting", reason="endpoint_purge_pending")
         return status
 
@@ -1345,7 +1328,6 @@ class UserKnowledgeControlPlane:
                 """,
                 (phase, cursor, reason[:1000], now_iso(), command_id),
             )
-        self._write_status(command_id, row["command_payload_hash"], phase, cursor, reason)
         return {
             "command_id": command_id,
             "command_payload_hash": row["command_payload_hash"],
@@ -1373,31 +1355,7 @@ class UserKnowledgeControlPlane:
                 "UPDATE commands SET phase='terminal', terminal_receipt_json=?, updated_at=? WHERE command_id=?",
                 (payload, now_iso(), command_id),
             )
-        self.store.write_json(self.receipt_root / f"{command_id}.json", value)
-        status_path = self.status_root / f"{command_id}.json"
-        if status_path.exists():
-            status_path.unlink()
         return value
-
-    def _write_status(
-        self,
-        command_id: str,
-        command_hash: str,
-        phase: str,
-        cursor: int,
-        reason: str = "",
-    ) -> None:
-        self.store.write_json(
-            self.status_root / f"{command_id}.json",
-            {
-                "command_id": command_id,
-                "command_payload_hash": command_hash,
-                "phase": phase,
-                "status_cursor": cursor,
-                "reason": reason,
-                "updated_at": now_iso(),
-            },
-        )
 
     @staticmethod
     def _status_from_row(row: sqlite3.Row, idempotent: bool = False) -> dict[str, Any]:

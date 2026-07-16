@@ -95,7 +95,21 @@ class LocalGeneratedAssetRepository:
                 self._canonical_link_path(route_scope, local_id),
                 CanonicalBinding(route_scope=route_scope, local_resource_id=local_id),
             )
+            self._bump_catalog_state(route_scope, "asset_created")
         return asset
+
+    def catalog_state(self, route_scope: str) -> dict[str, Any]:
+        """Return a constant-time invalidation token for route-local assets."""
+
+        if not _SAFE_COMPONENT.fullmatch(route_scope or ""):
+            raise ValueError("invalid_generated_route_scope")
+        value = self.store.read_json(self._catalog_state_path(route_scope), {})
+        return {
+            "schema_version": "local_generated_catalog_state.v1",
+            "route_scope": route_scope,
+            "generation": int(value.get("generation", 0) or 0),
+            "updated_at": str(value.get("updated_at", "")),
+        }
 
     def get_asset(self, route_scope: str, local_resource_id: str) -> LocalGeneratedAsset | None:
         self._validate_identity(route_scope, local_resource_id)
@@ -136,6 +150,7 @@ class LocalGeneratedAssetRepository:
             asset.control_revision += 1
             asset.updated_at = now_iso()
             self.store.write_json(path, asset)
+            self._bump_catalog_state(route_scope, "manifest_updated")
             return asset
 
     def append_local_revision(
@@ -229,6 +244,7 @@ class LocalGeneratedAssetRepository:
                     heads.generation += 1
                     heads.updated_at = now_iso()
                     self.store.write_json(self._heads_path(route_scope, local_resource_id), heads)
+                    self._bump_catalog_state(route_scope, "revision_head_recovered")
                 unit["state"] = "committed"
                 unit["updated_at"] = now_iso()
                 self.store.write_json(unit_path, unit)
@@ -268,6 +284,7 @@ class LocalGeneratedAssetRepository:
             heads.generation += 1
             heads.updated_at = now_iso()
             self.store.write_json(self._heads_path(route_scope, local_resource_id), heads)
+            self._bump_catalog_state(route_scope, "revision_appended")
             unit["state"] = "committed"
             unit["updated_at"] = now_iso()
             self.store.write_json(unit_path, unit)
@@ -359,6 +376,7 @@ class LocalGeneratedAssetRepository:
             heads.generation += 1
             heads.updated_at = now_iso()
             self.store.write_json(self._heads_path(route_scope, local_resource_id), heads)
+            self._bump_catalog_state(route_scope, "head_updated")
             return heads
 
     def confirm_local_revision(
@@ -466,6 +484,7 @@ class LocalGeneratedAssetRepository:
                 effect_path,
                 effect,
             )
+            self._bump_catalog_state(route_scope, "revision_confirmed")
             return heads
 
     def get_local_revision_confirmation(
@@ -547,6 +566,7 @@ class LocalGeneratedAssetRepository:
             effect["state"] = "completed"
             effect["updated_at"] = now_iso()
             self.store.write_json(effect_path, effect)
+            self._bump_catalog_state(route_scope, "maintenance_state_updated")
             return {
                 "local_resource_id": local_resource_id,
                 "maintenance_state": "needs_refresh",
@@ -645,6 +665,7 @@ class LocalGeneratedAssetRepository:
             tombstone["state"] = "committed"
             tombstone["updated_at"] = now_iso()
             self.store.write_json(tombstone_path, tombstone)
+            self._bump_catalog_state(route_scope, "asset_tombstoned")
             return dict(tombstone)
 
     def purge_tombstoned_asset(
@@ -697,6 +718,7 @@ class LocalGeneratedAssetRepository:
             tombstone["purge_result"] = result
             tombstone["updated_at"] = now_iso()
             self.store.write_json(tombstone_path, tombstone)
+            self._bump_catalog_state(route_scope, "asset_purged")
             return result
 
     def find_assets_by_canonical_resource_id(
@@ -882,6 +904,7 @@ class LocalGeneratedAssetRepository:
                 updated_at=now_iso(),
             )
             self.store.write_json(path, binding)
+            self._bump_catalog_state(route_scope, "canonical_base_attached")
         return current_asset, current, binding
 
     def get_tombstone(self, route_scope: str, local_resource_id: str) -> dict[str, Any] | None:
@@ -900,7 +923,29 @@ class LocalGeneratedAssetRepository:
         if receipt.outcome not in {"completed", "review_required", "rejected"}:
             raise ValueError("generated_receipt_not_terminal")
         with self.store.lock():
-            self._require_active_asset(route_scope, local_resource_id)
+            asset = self._require_active_asset(route_scope, local_resource_id)
+            if (
+                receipt.local_resource_id != local_resource_id
+                or receipt.route_scope != asset.route_scope
+                or not receipt.owner_user_id
+                or receipt.owner_user_id != asset.owner_user_id
+                or not receipt.origin_endpoint_id
+                or receipt.local_revision < 1
+                or re.fullmatch(
+                    r"sha256:[0-9a-f]{64}", receipt.local_content_hash
+                )
+                is None
+                or self._read_revision_unlocked(
+                    route_scope,
+                    local_resource_id,
+                    receipt.local_revision,
+                    receipt.local_content_hash,
+                )
+                is None
+            ):
+                raise GeneratedAssetConflictError(
+                    "generated_receipt_local_asset_identity_mismatch"
+                )
             path = self._canonical_link_path(route_scope, local_resource_id)
             current_value = self.store.read_json(path, None)
             current = (
@@ -934,6 +979,7 @@ class LocalGeneratedAssetRepository:
                 updated_at=now_iso(),
             )
             self.store.write_json(path, binding)
+            self._bump_catalog_state(route_scope, "receipt_binding_updated")
             return binding
 
     def reconcile_catalog_bindings(
@@ -968,6 +1014,8 @@ class LocalGeneratedAssetRepository:
                 binding.updated_at = now_iso()
                 self.store.write_json(path, binding)
                 cleared.append(asset.local_resource_id)
+            if cleared:
+                self._bump_catalog_state(route_scope, "catalog_binding_reconciled")
         return cleared
 
     def _read_revision_unlocked(
@@ -1023,6 +1071,25 @@ class LocalGeneratedAssetRepository:
     def _asset_dir(self, route_scope: str, local_resource_id: str) -> Path:
         self._validate_identity(route_scope, local_resource_id)
         return self.root / route_scope / local_resource_id
+
+    def _catalog_state_path(self, route_scope: str) -> Path:
+        if not _SAFE_COMPONENT.fullmatch(route_scope or ""):
+            raise ValueError("invalid_generated_route_scope")
+        return self.root / route_scope / "catalog-state.json"
+
+    def _bump_catalog_state(self, route_scope: str, reason: str) -> None:
+        path = self._catalog_state_path(route_scope)
+        current = self.store.read_json(path, {})
+        self.store.write_json(
+            path,
+            {
+                "schema_version": "local_generated_catalog_state.v1",
+                "route_scope": route_scope,
+                "generation": int(current.get("generation", 0) or 0) + 1,
+                "reason": str(reason),
+                "updated_at": now_iso(),
+            },
+        )
 
     def _heads_path(self, route_scope: str, local_resource_id: str) -> Path:
         return self._asset_dir(route_scope, local_resource_id) / "heads.json"

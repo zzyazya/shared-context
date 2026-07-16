@@ -9,6 +9,7 @@ from .models import (
     ContentStrategy,
     Device,
     Identity,
+    MAINTENANCE_JOB_SCHEMA_VERSION,
     MaintenanceJob,
     ProjectMaintainer,
     ProjectRecord,
@@ -69,7 +70,32 @@ def project_from_dict(data: dict[str, Any]) -> ProjectRecord:
 
 
 def maintenance_job_from_dict(data: dict[str, Any]) -> MaintenanceJob:
-    return dataclass_from_dict(MaintenanceJob, data)
+    allowed = {field.name for field in fields(MaintenanceJob)}
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise ValueError(
+            f"MaintenanceJob_unknown_fields:{','.join(unknown)}"
+        )
+    missing = sorted(allowed - set(data))
+    if missing:
+        raise ValueError(
+            f"MaintenanceJob_required_fields_missing:{','.join(missing)}"
+        )
+    if data.get("schema_version") != MAINTENANCE_JOB_SCHEMA_VERSION:
+        raise ValueError("MaintenanceJob_schema_version_reset_required")
+    if (
+        isinstance(data.get("attempt_count"), bool)
+        or not isinstance(data.get("attempt_count"), int)
+        or int(data["attempt_count"]) < 0
+    ):
+        raise ValueError("MaintenanceJob_attempt_count_invalid")
+    if (
+        isinstance(data.get("retry_after_epoch"), bool)
+        or not isinstance(data.get("retry_after_epoch"), int)
+        or int(data["retry_after_epoch"]) < 0
+    ):
+        raise ValueError("MaintenanceJob_retry_after_epoch_invalid")
+    return MaintenanceJob(**data)
 
 
 def read_result_from_dict(
@@ -91,6 +117,8 @@ def read_result_from_dict(
         "needs_permission",
         "forbidden",
         "revoked",
+        "stale",
+        "invalid_request",
     }
     if "status" not in data:
         raise ValueError("read_result_status_required")

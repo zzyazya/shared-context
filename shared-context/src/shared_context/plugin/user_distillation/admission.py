@@ -7,11 +7,12 @@ from typing import Any
 
 from ...contracts.utils import make_id, sha256_text
 from .models import (
+    ADMISSION_EVIDENCE_GAPS,
     CARD_TYPES,
     AdmissionDecision,
     KnowledgeCardDraft,
     ScopeApplication,
-WORK_DOMAINS,
+    WORK_DOMAINS,
 )
 
 
@@ -19,6 +20,7 @@ MAX_DEEP_CARDS = 6
 MAX_CARD_BODY_CHARS = 12_000
 MAX_ADMISSION_OUTPUT_CHARS = 24_000
 MAX_DEEP_OUTPUT_CHARS = 48_000
+ADMISSION_MAX_EXISTING_CANDIDATES = 40
 
 
 def validate_user_llm_output_limits(raw: dict[str, Any], *, task: str) -> None:
@@ -48,6 +50,212 @@ def validate_user_llm_output_limits(raw: dict[str, Any], *, task: str) -> None:
                 raise ValueError("deep_method_component_count_exceeded")
             if len(card.get("relation_refs", []) or []) > 20:
                 raise ValueError("deep_relation_count_exceeded")
+
+
+def build_admission_alias_request(
+    projections: list[dict[str, Any]],
+    *,
+    scope_candidates: dict[str, list[ScopeApplication]],
+    existing_candidates: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Alias projection, anchor, slice, and candidate identities per call."""
+
+    if len(existing_candidates) > ADMISSION_MAX_EXISTING_CANDIDATES:
+        raise ValueError("admission_existing_candidate_limit_exceeded")
+    window_aliases: dict[str, str] = {}
+    anchor_aliases: dict[str, dict[str, str]] = {}
+    slice_aliases: dict[str, dict[str, str]] = {}
+    aliased_projections: list[dict[str, Any]] = []
+    aliased_scopes: dict[str, list[dict[str, Any]]] = {}
+    for window_index, projection in enumerate(projections, start=1):
+        real_window_ref = str(projection.get("projection_ref_id", ""))
+        if not real_window_ref or real_window_ref in window_aliases.values():
+            raise ValueError("admission_projection_reference_invalid")
+        window_alias = f"w{window_index}"
+        window_aliases[window_alias] = real_window_ref
+        anchor_aliases[window_alias] = {}
+        slice_aliases[window_alias] = {}
+        aliased_slices: list[dict[str, Any]] = []
+        real_anchors: set[str] = set()
+        real_slices: set[str] = set()
+        for anchor_index, safe_slice in enumerate(
+            projection.get("safe_slices", []),
+            start=1,
+        ):
+            if not isinstance(safe_slice, dict):
+                raise ValueError("admission_safe_slice_object_required")
+            real_anchor = str(safe_slice.get("anchor_id", ""))
+            real_slice = str(safe_slice.get("slice_ref", ""))
+            if not real_anchor or not real_slice:
+                raise ValueError("admission_safe_slice_reference_invalid")
+            if real_anchor in real_anchors or real_slice in real_slices:
+                raise ValueError("admission_safe_slice_reference_duplicate")
+            real_anchors.add(real_anchor)
+            real_slices.add(real_slice)
+            anchor_alias = f"a{anchor_index}"
+            slice_alias = f"s{anchor_index}"
+            anchor_aliases[window_alias][anchor_alias] = real_anchor
+            slice_aliases[window_alias][slice_alias] = real_slice
+            aliased_slices.append(
+                {
+                    **{
+                        key: value
+                        for key, value in safe_slice.items()
+                        if key not in {"anchor_id", "slice_ref"}
+                    },
+                    "anchor_id": anchor_alias,
+                    "slice_ref": slice_alias,
+                }
+            )
+        aliased_projections.append(
+            {
+                **{
+                    key: value
+                    for key, value in projection.items()
+                    if key
+                    not in {
+                        "projection_ref_id",
+                        "source_projection_ref_id",
+                        "safe_slices",
+                    }
+                },
+                "projection_ref_id": window_alias,
+                "safe_slices": aliased_slices,
+            }
+        )
+        if real_window_ref not in scope_candidates:
+            raise ValueError("admission_scope_candidates_missing")
+        aliased_scopes[window_alias] = [
+            scope_payload_for_alias(scope)
+            for scope in scope_candidates.get(real_window_ref, [])
+        ]
+
+    candidate_aliases: dict[str, str] = {}
+    aliased_candidates: list[dict[str, Any]] = []
+    seen_candidates: set[str] = set()
+    for candidate_index, candidate in enumerate(
+        existing_candidates,
+        start=1,
+    ):
+        candidate_ref = str(candidate.get("candidate_ref", ""))
+        if not candidate_ref or candidate_ref in seen_candidates:
+            raise ValueError("admission_existing_candidate_identity_invalid")
+        seen_candidates.add(candidate_ref)
+        alias = f"c{candidate_index}"
+        candidate_aliases[alias] = candidate_ref
+        aliased_candidates.append(
+            {
+                **{
+                    key: value
+                    for key, value in candidate.items()
+                    if key != "candidate_ref"
+                },
+                "candidate_ref": alias,
+            }
+        )
+    aliases = {
+        "windows": window_aliases,
+        "anchors": anchor_aliases,
+        "slices": slice_aliases,
+        "candidates": candidate_aliases,
+    }
+    return (
+        {
+            "projections": aliased_projections,
+            "scope_candidates": aliased_scopes,
+            "existing_knowledge_candidates": aliased_candidates,
+            "allowed_reference_aliases": admission_alias_contract(aliases),
+        },
+        aliases,
+    )
+
+
+def scope_payload_for_alias(scope: ScopeApplication) -> dict[str, Any]:
+    return {
+        "scope_ref": scope.scope_ref,
+        "scope_role": scope.scope_role,
+        "transfer_basis": scope.transfer_basis,
+        "expected_acl_version": scope.expected_acl_version,
+        "observed_scope_lifecycle_epoch": (
+            scope.observed_scope_lifecycle_epoch
+        ),
+    }
+
+
+def admission_alias_contract(aliases: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "windows": [
+            {
+                "projection_ref_id": window_alias,
+                "anchors": [
+                    {
+                        "anchor_id": anchor_alias,
+                        "safe_slice_ref": slice_alias,
+                    }
+                    for anchor_alias, slice_alias in zip(
+                        aliases["anchors"][window_alias],
+                        aliases["slices"][window_alias],
+                        strict=True,
+                    )
+                ],
+            }
+            for window_alias in aliases["windows"]
+        ],
+        "existing_candidate_refs": list(aliases["candidates"]),
+    }
+
+
+def restore_admission_output_aliases(
+    raw: dict[str, Any],
+    aliases: dict[str, Any],
+) -> dict[str, Any]:
+    """Resolve only aliases issued in this call; real IDs are never accepted."""
+
+    validate_user_llm_output_limits(raw, task="admission")
+    restored = json.loads(json.dumps(raw, ensure_ascii=False))
+    windows = restored.get("windows")
+    if not isinstance(windows, list):
+        raise ValueError("admission_windows_array_required")
+    for window in windows:
+        if not isinstance(window, dict):
+            raise ValueError("admission_window_object_required")
+        window_alias = str(window.get("projection_ref_id", ""))
+        real_window_ref = aliases["windows"].get(window_alias)
+        if real_window_ref is None:
+            raise ValueError("admission_projection_alias_invalid")
+        anchors = window.get("anchors")
+        if not isinstance(anchors, list):
+            raise ValueError("admission_anchors_array_required")
+        for anchor in anchors:
+            if not isinstance(anchor, dict):
+                raise ValueError("admission_anchor_object_required")
+            anchor_alias = str(anchor.get("anchor_id", ""))
+            slice_alias = str(anchor.get("safe_slice_ref", ""))
+            real_anchor = aliases["anchors"][window_alias].get(
+                anchor_alias
+            )
+            real_slice = aliases["slices"][window_alias].get(slice_alias)
+            if real_anchor is None or real_slice is None:
+                raise ValueError("admission_anchor_alias_invalid")
+            expected_index = anchor_alias.removeprefix("a")
+            if slice_alias != f"s{expected_index}":
+                raise ValueError("admission_anchor_slice_alias_mismatch")
+            anchor["anchor_id"] = real_anchor
+            anchor["safe_slice_ref"] = real_slice
+            candidate_alias = clean_string(
+                anchor.get("existing_candidate_ref")
+            )
+            if candidate_alias:
+                real_candidate_ref = aliases["candidates"].get(
+                    candidate_alias
+                )
+                if real_candidate_ref is None:
+                    raise ValueError(
+                        "admission_existing_candidate_alias_invalid"
+                    )
+                anchor["existing_candidate_ref"] = real_candidate_ref
+        window["projection_ref_id"] = real_window_ref
+    return restored
 
 
 def _validate_llm_value_shape(value: Any, depth: int = 0) -> None:
@@ -153,16 +361,23 @@ def deterministic_explicit_admission(
     work_domain = infer_work_domain(text)
     card_types = infer_card_types(text)
     anchor = infer_candidate_anchor(text)
+    candidate_subject = "subject-hmac:" + sha256_text(
+        f"explicit-owner-candidate:{owner_user_id}:{anchor}"
+    )
+    knowledge_candidate_ref = "kcand_" + sha256_text(
+        f"knowledge-candidate.v1:{owner_user_id}:{candidate_subject}"
+    )[-24:]
     future_questions = infer_future_questions(card_types, anchor)
     missing: list[str] = []
     if not explicit_owner_statement:
-        missing.append("owner_specificity_or_repeated_evidence")
+        missing.append("owner_specific")
     if work_domain not in WORK_DOMAINS:
-        missing.append("work_domain")
+        missing.append("work_scope")
     if not scopes:
         missing.append("governed_scope")
     if not anchor:
-        missing.append("candidate_anchor")
+        missing.append("owner_specific")
+    missing = list(dict.fromkeys(missing))
     if missing:
         return AdmissionDecision(
             admission_id=admission_id_for(projection_digest, anchor_id),
@@ -175,7 +390,9 @@ def deterministic_explicit_admission(
             work_domain=work_domain,
             future_use_questions=future_questions,
             card_types=card_types,
-            candidate_anchor=anchor,
+            candidate_anchor=candidate_subject if anchor else "",
+            knowledge_candidate_ref=(knowledge_candidate_ref if anchor else ""),
+            candidate_label=anchor,
             scope_applications=scopes,
             missing_evidence=missing,
             expires_at=unbound_expiry(),
@@ -191,7 +408,9 @@ def deterministic_explicit_admission(
         work_domain=work_domain,
         future_use_questions=future_questions,
         card_types=card_types,
-        candidate_anchor=anchor,
+        candidate_anchor=candidate_subject,
+        knowledge_candidate_ref=knowledge_candidate_ref,
+        candidate_label=anchor,
         scope_applications=scopes,
     )
     decision.validate()
@@ -203,6 +422,7 @@ def validate_admission_batch(
     *,
     projections: list[dict[str, Any]],
     scope_candidates: dict[str, list[ScopeApplication]],
+    existing_candidates: dict[str, dict[str, Any]] | None = None,
 ) -> list[AdmissionDecision]:
     validate_user_llm_output_limits(raw, task="admission")
     windows_raw = raw.get("windows")
@@ -236,6 +456,7 @@ def validate_admission_batch(
         if not source_projection_ref_id:
             raise ValueError("admission_source_projection_reference_invalid")
         expected[projection_ref_id] = item
+    allowed_existing_candidates = dict(existing_candidates or {})
     results: list[AdmissionDecision] = []
     seen_windows: set[str] = set()
     for window in windows_raw:
@@ -280,6 +501,32 @@ def validate_admission_batch(
             work_domain = str(item.get("work_domain", ""))
             card_types = dedupe_card_types(item.get("likely_card_types", []))
             anchor = normalize_anchor(str(item.get("candidate_anchor", "")))
+            existing_candidate_ref = clean_string(
+                item.get("existing_candidate_ref")
+            )
+            existing_candidate: dict[str, Any] | None = None
+            if existing_candidate_ref:
+                existing_candidate = allowed_existing_candidates.get(
+                    existing_candidate_ref
+                )
+                if existing_candidate is None:
+                    raise ValueError(
+                        "admission_existing_candidate_ref_invalid"
+                    )
+                existing_domain = str(
+                    existing_candidate.get("work_domain", "")
+                )
+                if (
+                    existing_domain
+                    and work_domain
+                    and existing_domain != work_domain
+                ):
+                    raise ValueError(
+                        "admission_existing_candidate_domain_conflict"
+                    )
+                anchor = normalize_anchor(
+                    str(existing_candidate.get("candidate_label", ""))
+                ) or anchor
             allowed_scopes = {
                 scope.scope_ref: scope
                 for scope in scope_candidates.get(window_ref_id, [])
@@ -310,11 +557,29 @@ def validate_admission_batch(
                 "transfer_safety",
             }
             failed_gates = sorted(gate for gate in required_gates if gate_results.get(gate) is not True)
-            missing = string_list(item.get("missing_admission_evidence"), 8, 120)
-            if status == "admitted_work_candidate" and failed_gates:
+            raw_missing = item.get("missing_admission_evidence", [])
+            if not isinstance(raw_missing, list):
+                raise ValueError(
+                    "admission_missing_evidence_array_required"
+                )
+            missing = string_list(raw_missing, 8, 120)
+            unknown_missing = set(missing) - ADMISSION_EVIDENCE_GAPS
+            if unknown_missing:
+                raise ValueError(
+                    "admission_missing_evidence_invalid"
+                )
+            missing = list(dict.fromkeys([*missing, *failed_gates]))
+            if status == "admitted_work_candidate" and missing:
                 status = "unbound_work_candidate"
-                missing = list(dict.fromkeys([*missing, *failed_gates]))
+            if status == "unbound_work_candidate" and not missing:
+                raise ValueError(
+                    "unbound_candidate_missing_evidence_required"
+                )
             anchor_projection_digest = sha256_text(f"{source_digest}:{anchor_id}:{safe_slice_ref}")
+            knowledge_candidate_ref = (
+                existing_candidate_ref
+                or stable_new_candidate_ref(source_digest, anchor_id)
+            )
             decision = AdmissionDecision(
                 admission_id=admission_id_for(source_digest, anchor_id),
                 projection_digest=anchor_projection_digest,
@@ -330,6 +595,8 @@ def validate_admission_batch(
                 future_use_questions=string_list(item.get("future_use_questions"), 5, 240),
                 card_types=card_types,
                 candidate_anchor=anchor,
+                knowledge_candidate_ref=knowledge_candidate_ref,
+                candidate_label=anchor,
                 scope_applications=selected_scopes,
                 missing_evidence=missing,
                 expires_at=unbound_expiry() if status == "unbound_work_candidate" else "",
@@ -337,7 +604,11 @@ def validate_admission_batch(
             if decision.status == "admitted_work_candidate" and not selected_scopes:
                 decision.status = "unbound_work_candidate"
                 decision.reason = "governed_scope_not_selected"
-                decision.missing_evidence.append("governed_scope")
+                decision.missing_evidence = list(
+                    dict.fromkeys(
+                        [*decision.missing_evidence, "governed_scope"]
+                    )
+                )
                 decision.expires_at = unbound_expiry()
             decision.validate()
             results.append(decision)
@@ -367,7 +638,18 @@ def unbound_expiry() -> str:
 
 def admission_id_for(source_projection_digest: str, anchor_id: str) -> str:
     return "admission_" + sha256_text(
-        f"user_work_anchor_admission.v2:{source_projection_digest}:{anchor_id}"
+        f"user_work_anchor_admission.v3:{source_projection_digest}:{anchor_id}"
+    )[-24:]
+
+
+def stable_new_candidate_ref(
+    source_projection_digest: str,
+    anchor_id: str,
+) -> str:
+    """Temporary closed identity replaced by the owner-keyed local identity."""
+
+    return "new-kcand_" + sha256_text(
+        f"new-knowledge-candidate.v1:{source_projection_digest}:{anchor_id}"
     )[-24:]
 
 

@@ -16,7 +16,8 @@ from shared_context.contracts.models import (
     ResourceManifest,
     ResourceSource,
 )
-from shared_context.contracts.utils import to_plain
+from shared_context.contracts.selectors import exact_resource_selector
+from shared_context.contracts.utils import sha256_text, to_plain
 from shared_context.plugin.artifact_registry import artifact_route_view_id
 
 
@@ -44,7 +45,7 @@ def manifest(
             source_type=source_type,
             relative_path=f"resources/{resource_id}.md",
             owner_endpoint_id=owner.local_device_id,
-            last_known_hash=f"sha256:{resource_id}",
+            last_known_hash=sha256_text(resource_id),
             metadata=metadata,
         ),
         content_strategy=ContentStrategy(
@@ -65,7 +66,6 @@ def test_generic_broker_rejects_artifact_identity_and_namespace_without_breaking
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH", "0")
     broker = TeamBroker(tmp_path / "team")
     owner = Identity("gz1001", "endpoint-owner", team_id="weiguang")
 
@@ -112,7 +112,7 @@ def test_generic_broker_rejects_artifact_identity_and_namespace_without_breaking
         identity_kind="local_artifact",
     )
     broker.registry.upsert_resource(bypassed, owner)
-    assert broker.get_visible_resource(bypassed.resource_id, owner)["reason"] == ARTIFACT_REASON
+    assert broker.get_resource_result(bypassed.resource_id, owner)["reason"] == ARTIFACT_REASON
     assert broker.read_through(bypassed.resource_id, owner).reason == ARTIFACT_REASON
     assert broker.read_through_slice(bypassed.resource_id, owner)["reason"] == ARTIFACT_REASON
     assert broker.revoke_resource(bypassed.resource_id, owner)["reason"] == ARTIFACT_REASON
@@ -122,28 +122,37 @@ def test_generic_broker_rejects_artifact_identity_and_namespace_without_breaking
     published = broker.publish_resource(generic, owner)
     assert published["status"] == "ok"
     generic_id = published["resource_id"]
-    assert broker.get_visible_resource(generic_id, owner)["status"] == "ok"
-    assert broker.read_through(generic_id, owner, "summary").status == "summary_only"
-    assert broker.read_through_slice(generic_id, owner, "summary")["status"] == "summary_only"
+    stored_generic = broker.find_resource(generic_id)
+    assert stored_generic is not None
+    selector = exact_resource_selector(stored_generic)
+    assert broker.get_resource_result(
+        generic_id,
+        owner,
+        exact_selector=selector,
+    )["status"] == "ok"
+    assert broker.read_through(
+        generic_id,
+        owner,
+        "summary",
+        exact_selector=selector,
+    ).status == "summary_only"
+    assert broker.read_through_slice(
+        generic_id,
+        owner,
+        "summary",
+        exact_selector=selector,
+    )["status"] == "summary_only"
     assert broker.revoke_resource(generic_id, owner)["status"] == "ok"
 
 
 def test_http_artifact_namespace_never_falls_back_to_generic_shadow(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH", "0")
     team = tmp_path / "team"
     server = make_broker_server("127.0.0.1", 0, team, token="broker-token")
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base_url = f"http://127.0.0.1:{server.server_port}"
 
-    def enroll(user_id: str, endpoint_id: str, secret: str) -> None:
-        enrollment_credential = (
-            server.governance_control_plane.endpoint_credentials.issue_enrollment_credential(
-                endpoint_id=endpoint_id,
-                user_id=user_id,
-                team_id="weiguang",
-            )["enrollment_credential"]
-        )  # type: ignore[attr-defined]
+    def register(user_id: str, endpoint_id: str, secret: str) -> None:
         result = post_json(
             base_url + "/owner-endpoints/register",
             {
@@ -152,7 +161,6 @@ def test_http_artifact_namespace_never_falls_back_to_generic_shadow(tmp_path: Pa
                 "team_id": "weiguang",
                 "token": secret,
                 "status": "online",
-                "enrollment_credential": enrollment_credential,
             },
             token="broker-token",
         )
@@ -170,8 +178,8 @@ def test_http_artifact_namespace_never_falls_back_to_generic_shadow(tmp_path: Pa
         )
 
     try:
-        enroll("gz1001", "endpoint-owner", "owner-secret")
-        enroll("gz1002", "endpoint-outsider", "outsider-secret")
+        register("gz1001", "endpoint-owner", "owner-secret")
+        register("gz1002", "endpoint-outsider", "outsider-secret")
         control = server.governance_control_plane  # type: ignore[attr-defined]
         owner_auth = AuthenticatedPrincipal(
             "gz1001",
@@ -361,9 +369,17 @@ def test_http_artifact_namespace_never_falls_back_to_generic_shadow(tmp_path: Pa
             "owner-secret",
         )
         assert published["status"] == "ok"
+        assert control.broker is not None
+        stored_generic = control.broker.find_resource(generic.resource_id)
+        assert stored_generic is not None
+        selector = exact_resource_selector(stored_generic)
         generic_get = call(
             "/resources/get",
-            {"resource_id": generic.resource_id, "identity": request_identity},
+            {
+                "resource_id": generic.resource_id,
+                "identity": request_identity,
+                "exact_selector": selector,
+            },
             "endpoint-outsider",
             "outsider-secret",
         )
@@ -373,6 +389,7 @@ def test_http_artifact_namespace_never_falls_back_to_generic_shadow(tmp_path: Pa
                 "resource_id": generic.resource_id,
                 "requester": request_identity,
                 "load_mode": "summary",
+                "exact_selector": selector,
             },
             "endpoint-outsider",
             "outsider-secret",

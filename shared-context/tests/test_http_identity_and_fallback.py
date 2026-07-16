@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -9,13 +10,36 @@ from urllib.request import Request, urlopen
 import pytest
 
 from helpers import (
-    issue_test_endpoint_enrollment,
     start_broker,
     stop_server,
     write_runtime_config,
 )
 from shared_context.contracts.http_client import get_json
+from shared_context.contracts.handbook import (
+    LOCAL_USER_HANDBOOK_INDEX_VERSION,
+    USER_HANDBOOK_READ_SELECTOR_VERSION,
+)
+from shared_context.contracts.design_member import (
+    DESIGN_MEMBER_READ_CONTRACT_VERSION,
+)
+from shared_context.contracts.generated_read import (
+    CANONICAL_GENERATED_EXACT_READ_RESPONSE_VERSION,
+)
+from shared_context.contracts.governance import (
+    USER_OWNER_SYNC_CONTRACT,
+    EndpointCredentialRegistry,
+)
+from shared_context.contracts.sidecar_runtime import (
+    SIDECAR_SCHEMA_VERSIONS,
+    sidecar_build_contract_payload,
+)
 from shared_context.plugin.http_server import make_sidecar_server
+from shared_context.plugin.design_thinking.artifacts import (
+    DESIGN_ARTIFACT_MEMBERS_SCHEMA_VERSION,
+)
+from shared_context.plugin.event_admission import EVENT_ADMISSION_SCHEMA
+from shared_context.plugin.llm_budget import LLM_BUDGET_SCHEMA_VERSION
+from shared_context.plugin.owner_endpoint import OWNER_READ_CAPABILITY_SCHEMA
 from shared_context.plugin.sidecar import LocalSidecar
 
 
@@ -46,6 +70,79 @@ def test_http_sidecar_requires_token(tmp_path: Path) -> None:
         assert exc.value.code == 401
         ok = get_json(url, token="secret")
         assert ok["status"] == "ok"
+        expected = sidecar_build_contract_payload()
+        assert {
+            field: ok[field]
+            for field in expected
+        } == expected
+        assert SIDECAR_SCHEMA_VERSIONS == {
+            "local_artifact_registry": "local_artifact_registry.v11",
+            "conversation_governance": "conversation_governance.v5",
+            "conversation_inbox": "conversation_inbox.v2",
+            "user_distillation": "user_distillation.v13",
+            "user_handbook_read_selector": (
+                USER_HANDBOOK_READ_SELECTOR_VERSION
+            ),
+            "local_user_handbook": LOCAL_USER_HANDBOOK_INDEX_VERSION,
+            "context_events": "context_events.v1",
+            "window_activity": "window_activity.v9",
+            "exact_resource_selector": "exact_resource_selector.v1",
+            "design_member_read": DESIGN_MEMBER_READ_CONTRACT_VERSION,
+            "canonical_generated_exact_read_response": (
+                CANONICAL_GENERATED_EXACT_READ_RESPONSE_VERSION
+            ),
+            "endpoint_llm_budget": LLM_BUDGET_SCHEMA_VERSION,
+            "design_artifact_members": (
+                DESIGN_ARTIFACT_MEMBERS_SCHEMA_VERSION
+            ),
+            "event_admission": EVENT_ADMISSION_SCHEMA,
+            "owner_read_capability": OWNER_READ_CAPABILITY_SCHEMA,
+            "authenticated_endpoints": EndpointCredentialRegistry.SCHEMA,
+            "user_owner_sync": USER_OWNER_SYNC_CONTRACT,
+        }
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_sidecar_health_propagates_background_partial(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        "shared_context.plugin.http_server.background_maintenance_interval_seconds",
+        lambda: 0.01,
+    )
+    monkeypatch.setattr(
+        LocalSidecar,
+        "run_background_maintenance_once",
+        lambda _self: {
+            "status": "partial",
+            "reason": "durable_route_retryable",
+        },
+    )
+    server = make_sidecar_server(
+        "127.0.0.1",
+        0,
+        tmp_path / "home",
+        tmp_path / "team",
+        token="health-token",
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_port}/health"
+    try:
+        result: dict = {}
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            result = get_json(url, token="health-token")
+            if result.get("status") == "partial":
+                break
+            time.sleep(0.02)
+        assert result["status"] == "partial"
+        assert result["background_maintenance"]["reason"] == (
+            "durable_route_retryable"
+        )
     finally:
         server.shutdown()
         server.server_close()
@@ -61,12 +158,6 @@ def test_service_reconcile_refreshes_owner_endpoint_without_new_publish(
     write_runtime_config(
         owner_home,
         broker_url,
-        enrollment_credential=issue_test_endpoint_enrollment(
-            team,
-            owner_home,
-            "gz1001",
-            "weiguang",
-        ),
     )
     try:
         owner = LocalSidecar(owner_home, team)

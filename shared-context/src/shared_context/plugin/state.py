@@ -175,6 +175,22 @@ class LocalState:
     def upsert_workspace(self, workspace: WorkspaceRecord) -> None:
         with self.store.lock():
             data = self.store.read_json(self.paths.workspaces, {"workspaces": []})
+            candidate_root = Path(workspace.root_path).resolve()
+            for item in data.get("workspaces", []):
+                existing_id = str(item.get("workspace_id", ""))
+                existing_root = Path(
+                    str(item.get("root_path", ""))
+                ).resolve()
+                if (
+                    existing_id == workspace.workspace_id
+                    and existing_root != candidate_root
+                ):
+                    raise ValueError("workspace_id_root_is_immutable")
+                if (
+                    existing_root == candidate_root
+                    and existing_id != workspace.workspace_id
+                ):
+                    raise ValueError("workspace_root_id_is_immutable")
             items = [
                 item
                 for item in data.get("workspaces", [])
@@ -241,6 +257,9 @@ class LocalState:
         """
 
         from ..contracts.policy import can_discover
+        from .artifact_registry import (
+            LOCAL_WORKSPACE_ARTIFACT_VIEW_AUTHORITY,
+        )
 
         generic = [
             item
@@ -249,10 +268,31 @@ class LocalState:
         ]
         views: list[ResourceManifest] = []
         for resource in self.list_artifact_views():
+            metadata = resource.source.metadata
+            if metadata.get("artifact_view_authority") == (
+                LOCAL_WORKSPACE_ARTIFACT_VIEW_AUTHORITY
+            ) and (
+                workspace is None
+                or str(metadata.get("local_workspace_id", ""))
+                != workspace.workspace_id
+                or resource.workspace_id != workspace.workspace_id
+                or resource.owner_user_id != identity.user_id
+                or resource.source.owner_endpoint_id
+                != identity.local_device_id
+            ):
+                continue
+            if (
+                metadata.get("artifact_role")
+                == "design_artifact_member"
+            ):
+                # A member view is an exact authorized read selector carried
+                # by its parent Design Note, not an independently recommended
+                # Context Resource.
+                continue
             if not can_discover(identity, resource, workspace):
                 continue
             artifact_view_id = str(
-                resource.source.metadata.get("artifact_view_id", "")
+                metadata.get("artifact_view_id", "")
             )
             if not artifact_view_id:
                 raise RuntimeError("artifact_view_id_missing")
@@ -287,6 +327,7 @@ class LocalState:
         route_scope: str,
         scope_ref: str,
         resource: ResourceManifest,
+        replace_local_workspace_view: bool = False,
     ) -> dict[str, Any]:
         from .artifact_registry import (
             ArtifactRouteView,
@@ -300,6 +341,9 @@ class LocalState:
                 route_scope=route_scope,
                 scope_ref=scope_ref,
                 projection=resource_projection(resource),
+            ),
+            replace_local_workspace_view=(
+                replace_local_workspace_view
             ),
         )
         self.rebuild_artifact_projection(handle.local_artifact_id, registry)
@@ -355,6 +399,11 @@ class LocalState:
         registry: Any,
         view: dict[str, Any],
     ) -> ResourceManifest:
+        from .artifact_registry import (
+            LOCAL_WORKSPACE_ARTIFACT_VIEW_REF_PREFIX,
+            is_local_workspace_artifact_view,
+        )
+
         resource = manifest_from_dict(dict(view["projection"]))
         local_artifact_id = str(view["local_artifact_id"])
         record = registry.get_record(local_artifact_id)
@@ -370,11 +419,27 @@ class LocalState:
         resource.source.last_known_hash = str(
             record["source_version"]["full_content_digest"]
         )
-        resource.source.metadata.update(
+        metadata = resource.source.metadata
+        scope_ref = str(view["scope_ref"])
+        if scope_ref.startswith(
+            LOCAL_WORKSPACE_ARTIFACT_VIEW_REF_PREFIX
+        ):
+            if not is_local_workspace_artifact_view(
+                scope_ref,
+                dict(view["projection"]),
+            ):
+                raise RuntimeError(
+                    "artifact_local_workspace_view_authority_invalid"
+                )
+            metadata.pop("governed_view_scope_ref", None)
+            metadata["local_workspace_view_ref"] = scope_ref
+        else:
+            metadata.pop("local_workspace_view_ref", None)
+            metadata["governed_view_scope_ref"] = scope_ref
+        metadata.update(
             {
                 "artifact_view_id": str(view["artifact_view_id"]),
                 "route_scope": str(view["route_scope"]),
-                "governed_view_scope_ref": str(view["scope_ref"]),
                 "artifact_view_revision": int(view["view_revision"]),
                 "artifact_record_revision": int(record["record_revision"]),
                 "full_version_digest": str(

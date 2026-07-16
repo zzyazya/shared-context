@@ -9,6 +9,8 @@ from typing import Any, Callable, Literal
 from uuid import uuid4
 
 from ..plugin.sidecar import LocalSidecar
+from ..contracts.design_member import DESIGN_MEMBER_QUERY_MAX_CHARS
+from ..contracts.query import SEARCH_QUERY_MAX_CHARS, SEARCH_QUERY_MAX_TERMS
 from ..contracts.utils import to_plain
 from ..version import __version__
 
@@ -79,6 +81,13 @@ ComponentResolutionOperation = Literal[
     "line_range",
     "full_text",
 ]
+DesignMemberOperation = Literal[
+    "availability",
+    "summary",
+    "search",
+    "line_range",
+    "full_text",
+]
 OwnerKnowledgeOperation = Literal[
     "teach",
     "correct",
@@ -101,6 +110,14 @@ OwnerKnowledgeCardType = Literal[
     "user_collaboration_protocol",
 ]
 OwnerKnowledgeEvidenceMode = Literal["detach_only", "delete_unreferenced"]
+ArtifactCommandControlAction = Literal[
+    "list_pending",
+    "list_reviews",
+    "accept_review",
+    "reject_review",
+    "withdraw",
+    "cancel",
+]
 
 
 def set_personal_permissions(
@@ -250,23 +267,15 @@ def search_user_handbook(
 
 
 def read_user_handbook_card(
-    canonical_resource_id: str,
-    exact_revision: int,
-    expected_content_hash: str,
+    handbook_read_selector: dict[str, Any],
     operation: ReadOperation = "full_text",
-    scope_ref: str = "",
-    grant_id: str = "",
     query: str = "",
     start_line: int = 1,
     line_count: int = 80,
 ) -> dict[str, Any]:
     return sidecar().read_user_handbook_card(
-        canonical_resource_id,
-        exact_revision=exact_revision,
-        expected_content_hash=expected_content_hash,
+        handbook_read_selector,
         operation=operation,
-        scope_ref=scope_ref,
-        grant_id=grant_id,
         query=query,
         start_line=start_line,
         line_count=line_count,
@@ -274,26 +283,38 @@ def read_user_handbook_card(
 
 
 def resolve_user_handbook_step_components(
-    canonical_resource_id: str,
-    exact_revision: int,
-    expected_content_hash: str,
+    handbook_read_selector: dict[str, Any],
     step_key: str,
     operation: ComponentResolutionOperation,
-    scope_ref: str = "",
-    grant_id: str = "",
     query: str = "",
     start_line: int = 1,
     line_count: int = 80,
     max_results: int = 20,
 ) -> dict[str, Any]:
     return sidecar().resolve_user_handbook_step_components(
-        canonical_resource_id,
-        exact_revision=exact_revision,
-        expected_content_hash=expected_content_hash,
+        handbook_read_selector,
         step_key=step_key,
         operation=operation,
-        scope_ref=scope_ref,
-        grant_id=grant_id,
+        query=query,
+        start_line=start_line,
+        line_count=line_count,
+        max_results=max_results,
+    )
+
+
+def resolve_design_artifact_member(
+    parent_exact_selector: dict[str, Any],
+    member_canonical_view_id: str,
+    operation: DesignMemberOperation,
+    query: str = "",
+    start_line: int = 1,
+    line_count: int = 80,
+    max_results: int = 20,
+) -> dict[str, Any]:
+    return sidecar().resolve_design_artifact_member(
+        parent_exact_selector,
+        member_canonical_view_id,
+        operation=operation,
         query=query,
         start_line=start_line,
         line_count=line_count,
@@ -361,12 +382,91 @@ def get_user_knowledge_command_status(
     return sidecar().get_user_knowledge_command_status(command_id)
 
 
-def inspect_context_resource(resource_id: str, workspace_path: str = ".") -> dict[str, Any]:
-    return sidecar().inspect_context_resource(resource_id, workspace_path)
+def manage_artifact_commands(
+    action: ArtifactCommandControlAction,
+    command_id: str = "",
+    expected_status_cursor: int = 0,
+    cursor: int = 0,
+    limit: int = 50,
+) -> dict[str, Any]:
+    allowed_actions = {
+        "list_pending",
+        "list_reviews",
+        "accept_review",
+        "reject_review",
+        "withdraw",
+        "cancel",
+    }
+    if action not in allowed_actions:
+        return {
+            "status": "invalid_request",
+            "reason": "artifact_command_control_action_invalid",
+        }
+    if action in {"list_pending", "list_reviews"}:
+        if command_id or int(expected_status_cursor) != 0:
+            return {
+                "status": "invalid_request",
+                "reason": "artifact_command_list_mutation_fields_forbidden",
+            }
+    elif int(cursor) != 0 or int(limit) != 50:
+        return {
+            "status": "invalid_request",
+            "reason": "artifact_command_mutation_pagination_fields_forbidden",
+        }
+    current = sidecar()
+    if action == "list_pending":
+        return current.list_pending_artifact_commands(cursor, limit)
+    if action == "list_reviews":
+        return current.list_artifact_reviews(cursor, limit)
+    if not command_id:
+        return {
+            "status": "invalid_request",
+            "reason": "artifact_command_id_required",
+        }
+    if int(expected_status_cursor) <= 0:
+        return {
+            "status": "invalid_request",
+            "reason": "artifact_command_status_cursor_required",
+        }
+    if action in {"accept_review", "reject_review"}:
+        return current.resolve_artifact_review(
+            command_id,
+            "accept" if action == "accept_review" else "reject",
+            expected_status_cursor,
+        )
+    if action == "withdraw":
+        return current.withdraw_artifact_command(
+            command_id,
+            expected_status_cursor,
+        )
+    return current.cancel_artifact_command(
+        command_id,
+        expected_status_cursor,
+    )
 
 
-def check_context_access(resource_id: str, workspace_path: str = ".") -> dict[str, Any]:
-    return sidecar().check_context_access(resource_id, workspace_path)
+def inspect_context_resource(
+    resource_id: str,
+    workspace_path: str = ".",
+    exact_selector: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return sidecar().inspect_context_resource(
+        resource_id,
+        workspace_path,
+        exact_selector=exact_selector,
+    )
+
+
+def check_context_access(
+    resource_id: str,
+    workspace_path: str = ".",
+    exact_selector: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return sidecar().check_context_access(
+        resource_id,
+        workspace_path,
+        exact_selector=exact_selector,
+    )
 
 
 def read_context_resource(
@@ -377,6 +477,7 @@ def read_context_resource(
     line_count: int = 80,
     max_results: int = 20,
     workspace_path: str = ".",
+    exact_selector: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return sidecar().read_context_resource(
         resource_id=resource_id,
@@ -386,6 +487,7 @@ def read_context_resource(
         line_count=line_count,
         max_results=max_results,
         workspace_path=workspace_path,
+        exact_selector=exact_selector,
     )
 
 
@@ -397,8 +499,18 @@ def get_context_pack(
     workspace_path: str = ".",
     activation: PackActivation = "confirmed_by_user",
     max_tokens: int = 6000,
+    exact_selectors: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    return sidecar().get_context_pack(resource_ids, task, load_mode, scope, workspace_path, activation, max_tokens)
+    return sidecar().get_context_pack(
+        resource_ids,
+        task,
+        load_mode,
+        scope,
+        workspace_path,
+        activation,
+        max_tokens,
+        exact_selectors=exact_selectors,
+    )
 
 
 def request_context_access(resource_id: str, reason: str = "", requested_by: str = "") -> dict[str, Any]:
@@ -439,10 +551,6 @@ def set_project_members(
     return sidecar().set_project_members(project_id, member_user_ids)
 
 
-def run_central_maintenance(limit: int = 20) -> dict[str, Any]:
-    return sidecar().run_central_maintenance(limit=limit)
-
-
 def revoke_context_resource(resource_id: str) -> dict[str, Any]:
     return sidecar().revoke_context_resource(resource_id)
 
@@ -475,9 +583,11 @@ def tool_registry() -> dict[str, Callable[..., dict[str, Any]]]:
         "search_user_handbook_tool": search_user_handbook,
         "read_user_handbook_card_tool": read_user_handbook_card,
         "resolve_user_handbook_step_components_tool": resolve_user_handbook_step_components,
+        "resolve_design_artifact_member_tool": resolve_design_artifact_member,
         "manage_user_knowledge_tool": manage_user_knowledge,
         "retry_user_knowledge_command_tool": retry_user_knowledge_command,
         "get_user_knowledge_command_status_tool": get_user_knowledge_command_status,
+        "manage_artifact_commands_tool": manage_artifact_commands,
         "inspect_context_resource_tool": inspect_context_resource,
         "check_context_access_tool": check_context_access,
         "read_context_resource_tool": read_context_resource,
@@ -487,7 +597,6 @@ def tool_registry() -> dict[str, Callable[..., dict[str, Any]]]:
         "create_public_project_view_tool": create_public_project_view,
         "set_project_maintainers_tool": set_project_maintainers,
         "set_project_members_tool": set_project_members,
-        "run_central_maintenance_tool": run_central_maintenance,
         "revoke_context_resource_tool": revoke_context_resource,
         "doctor_context_tool": doctor_context,
     }
@@ -506,25 +615,26 @@ def tool_descriptions() -> dict[str, str]:
         "get_background_recovery_status_tool": "Use to read the durable local receipt for one exact background recovery id after a lost response or retry. It is owner-local, returns no chat text, never changes window state, and cannot be used to clear another target.",
         "recommend_context_resources_tool": "Recommend visible Context Resource Manifests for a specific task/query. Use when the user asks whether there is an available workflow, skill, rule, method, teammate resource, example, demo flow, or reusable context, including Chinese requests like “有没有做 demo 的工作流”. Requires shared-context identity but does not require the current project to be enabled; workspace_path is optional relevance context only. Returns metadata, summaries, reasons, and resource_id values only; never returns raw source text. Show candidates for the user/Agent to choose, then use get_context_pack_tool or read_context_resource_tool for authorized loading.",
         "list_context_resources_tool": "List visible Context Resource Manifests with optional query/scope filters. Use for browsing or debugging available resources, not for loading content. It does not reindex and never returns raw source text or private locators. Prefer recommend_context_resources_tool when the user has a concrete task intent.",
-        "inspect_user_context_tool": "Inspect one gz#### user's visible shared-context footprint: user profile, owner endpoint status, visible projects inferred from authorized resources, visible resource summaries, and capability summaries. Use when the user asks what projects/resources/capabilities a teammate has, such as “gz1188 这个用户有什么项目”. Requires identity but does not require the current project to be enabled. It returns only resources visible to the requester; permission-hidden resources are not disclosed beyond aggregate counts.",
+        "inspect_user_context_tool": "Inspect one gz#### user's visible shared-context footprint across Generic resources, Artifact contributions, Design canonicals, and compact User Handbook cards. Use when the user asks what projects/resources/capabilities or reusable working knowledge a teammate has, such as “gz1188 这个用户有什么项目”. Requires identity but does not require the current project to be enabled. Every plane uses bounded permission-partitioned recall and authoritative ACL rechecks; permission-hidden resources, projects, titles, and counts are not disclosed. Handbook cards return a dedicated handbook_read_selector for the specialized exact-read tool, never a generic resource selector.",
         "search_user_handbook_tool": "Search User Collaboration Handbooks for owner-specific work terminology, judgment criteria, reusable methods, or collaboration protocols. Set owner_user_id for questions such as “他所说的心流是什么意思” or “他怎样设计 Unity 架构来减少 Bug”; leave it empty only for a real cross-member question such as “团队里谁公开过这类方法”. This is not a general user profile or personality search. It returns only ACL-filtered exact card revisions and compact component contracts, never raw evidence. If status is unknown, report insufficient evidence and use clarification_questions rather than inventing an answer.",
-        "read_user_handbook_card_tool": "Use this to read one exact User Collaboration Handbook card revision selected by search_user_handbook_tool. Pass canonical_resource_id, resolved_revision as exact_revision, and content_hash as expected_content_hash exactly as returned by search. For a teammate card, also pass that result's scope_ref and grant_id. This reads only the canonical generated card, never the owner's raw chats or evidence; needs_refresh cards require the explicit exact scope/grant binding and return a stale warning.",
-        "resolve_user_handbook_step_components_tool": "Resolve only one step of an exact User Method Playbook revision. Use after search_user_handbook_tool selects a user_method_playbook. Pass the exact resource id, revision, content hash, step_key, and any scope/grant from the search result. Choose operation=availability to inspect independently authorized component operations without loading content, or request exactly one of summary/search/line_range/full_text. The result never upgrades a component grant. Do not treat missing, permission_required, owner_offline, or stale components as read.",
+        "read_user_handbook_card_tool": "Use this to read one exact User Collaboration Handbook card selected by search_user_handbook_tool. Copy that result's complete handbook_read_selector unchanged; it is a closed central-or-local selector and must not be reconstructed from flat fields. This reads only the exact generated card snapshot, never raw chats or evidence, and supports summary/search/line_range/full_text progressive reads. Treat stale, owner_offline, and permission states as unreadable.",
+        "resolve_user_handbook_step_components_tool": "Resolve only one step of an exact User Method Playbook selected by search_user_handbook_tool. Copy the complete handbook_read_selector unchanged, then pass the exact step_key and one explicit availability/summary/search/line_range/full_text operation. Local-only Playbooks resolve exact owner-private local Artifact components without falling back to Central; central selectors use the private broker wire. Missing, permission_required, owner_offline, and stale components are not readable.",
+        "resolve_design_artifact_member_tool": "Use this to resolve exactly one compact artifact_members entry from an exact Design Evolution search result. Copy the parent exact_selector unchanged and use one canonical_view_id disclosed by that result. operation=availability checks the independently authorized member binding without reading either parent or member body; summary/search/line_range/full_text loads only that member through its current exact Design cview and owner read-through. Stale parent revisions, withdrawn permission, mismatched cview/digest/scope, and offline owners fail closed.",
         "manage_user_knowledge_tool": "Explicit owner control for User Collaboration Handbook knowledge. Use only when the current user asks to teach, correct, review, confirm, share, unshare, revoke, delete a card, or delete its evidence. Identity always comes from the authenticated local endpoint; this tool accepts no owner, endpoint, team, actor, or requester identity fields. For every mutation of an existing card, copy the exact revision, content hash, head generation, lifecycle epoch, scope ACL version, scope lifecycle epoch, grant id, and evidence ledger controls from the latest owner review/status result as applicable. distill_enabled=false disables automatic conversation distillation but does not disable an explicit owner command. Owner-authored text is not written to the shared-context audit log.",
         "retry_user_knowledge_command_tool": "Retry one previously submitted non-terminal Owner Knowledge command by its exact command_id. The stored immutable command payload is reused; do not submit replacement text or changed CAS values under the same id. Use after a retryable central/network result or an interrupted deletion/purge flow.",
         "get_user_knowledge_command_status_tool": "Read the owner-visible phase and terminal receipt for one exact Owner Knowledge command_id. This never returns the stored command payload, so owner-authored teach/correction text is not exposed through status. Use the returned exact receipt/control values before a follow-up confirm, share, correction, evidence deletion, or delete command.",
-        "inspect_context_resource_tool": "Inspect one visible resource by resource_id before loading it. Returns sanitized manifest metadata, applicability, limitations, usage_guidance, and next actions. It never returns raw source text or an internal owner locator. Use this when you need to decide whether to use local file tools, read_context_resource_tool, get_context_pack_tool, or request access.",
-        "check_context_access_tool": "Check policy and content-strategy access for one visible resource_id. Returns statuses such as readable_now, summary_only, needs_permission, or not_found plus allowed operations and risk policy. Call before loading if the resource looks sensitive or if the user asks why something cannot be read.",
-        "read_context_resource_tool": "Progressively read exactly one visible resource_id. operation must be summary, search, line_range, or full_text. Requires identity but not an enabled current project for team/teammate resources. For current-workspace local files this returns guidance to use native Agent file tools instead of duplicating file reads; for teammate/team resources it reads only through shared-context authorization. Never treat path_display as a local path for remote resources.",
-        "get_context_pack_tool": "Build a Context Pack from selected resource_ids for the current task. Use after recommendations or user confirmation when multiple resources should be loaded together. Requires identity but not an enabled current project for team/teammate resources. Current-workspace local files appear in local_file_references for native Agent file tools; teammate/snapshot resources may appear in loaded_resources; skipped_resources must not be claimed as read. Respect max_tokens and usage_instructions.",
+        "manage_artifact_commands_tool": "Low-mind Artifact Registry command control. Use action=list_pending for the current user's non-terminal commands or list_reviews for currently authorized reviews; both return status/review metadata and scan cursor without retained payloads. For accept_review, reject_review, withdraw, or cancel, copy the exact command_id and latest expected_status_cursor from a list/status result. Accept rechecks the original endpoint and current operation-specific scope; withdraw requires that exact submitter endpoint; cancel requires current maintainer/admin authority. Stale cursors fail closed.",
+        "inspect_context_resource_tool": "Inspect one visible resource before loading it. For a central search result, copy its exact_selector unchanged together with resource_id so inspection cannot drift to a newer revision or grant. Returns sanitized metadata and never raw text or an owner locator.",
+        "check_context_access_tool": "Check access for one selected resource. For central resources, copy the exact_selector from search; stale selectors fail closed and require a new search. Returns readable_now, summary_only, needs_permission, stale, or not_found plus allowed operations and risk policy.",
+        "read_context_resource_tool": "Progressively read exactly one selected resource. Copy exact_selector unchanged from central recommendation/search; Artifact and Generated revisions, Generic manifests, hashes and scope/grants are pinned and never silently advance. Local current-workspace files still use native Agent file tools.",
+        "get_context_pack_tool": "Build a Context Pack from selected resource_ids. Pass each central result's exact_selector in exact_selectors; local workspace files need no selector. A stale/missing central selector is skipped instead of silently reading a newer revision. Respect max_tokens and usage_instructions.",
         "request_context_access_tool": "Create a local access request for a resource_id that is not readable now. Use only after inspect/check/read/pack indicates needs_permission, owner_offline, summary_only when full text is needed, or another access blocker. Include a human-readable reason tied to the current task and requested_by if known.",
         "submit_context_resource_tool": "Publish an eligible generic local resource manifest to the Team Broker after explicit owner/user confirmation. This entry never accepts external Artifacts or Route-generated assets: external files must use Artifact Registry Commands, and Design/User generated assets must use Generated Proposals plus owner control. For eligible generic resources it publishes manifest/summary/tags/permissions without raw source text. Do not use this to create a public project.",
         "create_public_project_view_tool": "Create or update the current Agent-opened workspace as a public project view after maintainer/user confirmation. workspace_path must be the absolute path of the business project the user is talking about, such as weiguang, not the shared-context plugin repository unless explicitly requested. This creates project identity, route preset, and official resource view metadata; it does not upload project source files. If unsure, call route_shared_context_command_tool first with the user's @shared-context request.",
         "set_project_maintainers_tool": "Administrative tool to replace or initialize project maintainer user ids in gz#### format. Use only when the user is acting as a team admin or existing project maintainer and explicitly asks to manage maintainers. Maintainers can confirm public project creation and manage official resources. Do not infer maintainers from chat participants without confirmation.",
         "set_project_members_tool": "Replace the explicit member list of an existing project. Use only when a team admin or project maintainer explicitly grants or removes project membership. Public visibility does not imply whole-team membership, and members do not become maintainers.",
-        "run_central_maintenance_tool": "Ask the central broker to process queued Central Steward maintenance jobs, such as pending LLM retries, non-destructive merge proposals, and official-resource candidates. Use for admin/diagnostic maintenance, not for normal user recommendation or loading. It returns processed job summaries and should not be treated as user-facing content.",
         "revoke_context_resource_tool": "Revoke an eligible generic owner-published resource by resource_id. Artifact identities require Artifact Registry owner commands; Route-generated assets require their generated-asset owner control and are rejected here. Use only when the owner/user explicitly asks to revoke the generic resource.",
-        "doctor_context_tool": "Run local diagnostics for Sidecar, MCP registration health, Team Broker connectivity, identity/workspace state, registry, policy, queue, audit, caches, and optionally Central Steward LLM connectivity. Use when setup/install/status seems broken. check_llm may make a live LLM connectivity probe; keep it false unless the user asks to verify LLM configuration.",
+        "doctor_context_tool": "Run local diagnostics for Sidecar, MCP registration health, Team Broker connectivity and build contract, identity/workspace state, registry, policy, queue, audit, caches, local plugin LLM configuration, and Broker-owned Central Steward LLM configuration. Use when setup/install/status seems broken. check_llm asks both owning processes to make bounded live LLM probes; keep it false unless the user asks to verify connectivity.",
     }
 
 
@@ -594,9 +704,123 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
         "description": "Human-readable project display name. Leave empty to derive it from the workspace.",
         "default": "",
     }
-    resource_id = text("Exact Context Resource ID returned by central search, recommendation, or inspect. Do not invent it from a title.", pattern=r"^(res|ctx)_[A-Za-z0-9_\-]+$")
-    query = text("Natural-language task or search query. Keep the user's wording when possible, e.g. “当前有没有做 demo 的工作流”.", default="")
-    scope = text("Resource scope filter.", default="all", enum=["all", "workspace", "team", "project", "personal", "private"])
+    resource_id = text(
+        "Exact Context Resource ID returned by central search, recommendation, or inspect. Do not invent it from a title.",
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,191}$",
+    )
+    selector_common = {
+        "selector_version": text(
+            "Closed exact-selector contract version.",
+            enum=["exact_resource_selector.v1"],
+        ),
+        "resource_id": resource_id,
+        "content_digest": text(
+            "Exact selected content boundary digest.",
+            pattern=r"^sha256:[0-9a-f]{64}$",
+        ),
+    }
+    exact_selector = {
+        "description": "Exact selector copied unchanged from the selected recommendation/search result. It pins plane, revision/hash, view and scope/grant so a later read cannot drift to a newer resource.",
+        "oneOf": [
+            {
+                "type": "object",
+                "properties": {
+                    **selector_common,
+                    "plane": text("Resource authority plane.", enum=["generic"]),
+                    "manifest_digest": text(
+                        "Exact Generic manifest digest.",
+                        pattern=r"^sha256:[0-9a-f]{64}$",
+                    ),
+                },
+                "required": [
+                    "selector_version",
+                    "plane",
+                    "resource_id",
+                    "manifest_digest",
+                    "content_digest",
+                ],
+                "additionalProperties": False,
+            },
+            {
+                "type": "object",
+                "properties": {
+                    **selector_common,
+                    "plane": text("Resource authority plane.", enum=["artifact"]),
+                    "canonical_resource_id": text("Exact canonical Artifact id."),
+                    "canonical_view_id": text("Exact canonical Artifact view id."),
+                    "canonical_record_revision": integer_prop("Exact Artifact record revision.", minimum=1),
+                    "canonical_view_revision": integer_prop("Exact Artifact view revision.", minimum=1),
+                    "scope_ref": text("Exact governed scope selected by search.", default=""),
+                },
+                "required": [
+                    "selector_version",
+                    "plane",
+                    "resource_id",
+                    "canonical_resource_id",
+                    "canonical_view_id",
+                    "canonical_record_revision",
+                    "canonical_view_revision",
+                    "content_digest",
+                    "scope_ref",
+                ],
+                "additionalProperties": False,
+            },
+            {
+                "type": "object",
+                "properties": {
+                    **selector_common,
+                    "plane": text("Resource authority plane.", enum=["generated"]),
+                    "canonical_resource_id": text("Exact canonical Generated id."),
+                    "canonical_revision": integer_prop("Exact canonical Generated revision.", minimum=1),
+                    "scope_ref": text("Exact governed scope selected by search.", default=""),
+                    "grant_id": text("Exact publication grant selected by search.", default=""),
+                },
+                "required": [
+                    "selector_version",
+                    "plane",
+                    "resource_id",
+                    "canonical_resource_id",
+                    "canonical_revision",
+                    "content_digest",
+                    "scope_ref",
+                    "grant_id",
+                ],
+                "additionalProperties": False,
+            },
+            {
+                "type": "object",
+                "properties": {
+                    **selector_common,
+                    "plane": text("Resource authority plane.", enum=["local_generated"]),
+                    "local_revision": integer_prop("Exact local Generated revision.", minimum=1),
+                },
+                "required": [
+                    "selector_version",
+                    "plane",
+                    "resource_id",
+                    "local_revision",
+                    "content_digest",
+                ],
+                "additionalProperties": False,
+            },
+        ],
+    }
+    generated_parent_exact_selector = {
+        **dict(exact_selector["oneOf"][2]),
+        "description": "Exact generated selector copied unchanged from the selected Design Evolution search result.",
+    }
+    query = {
+        **text("Natural-language task or search query. Keep the user's wording when possible, e.g. “当前有没有做 demo 的工作流”.", default=""),
+        "maxLength": SEARCH_QUERY_MAX_CHARS,
+    }
+    scope = text(
+        "Resource scope filter. workspace/project both mean the one central "
+        "project uniquely mapped from workspace_path; missing, ambiguous, or "
+        "unauthorized mapping returns no project candidates. team returns "
+        "shared team/project candidates and excludes owner-private resources.",
+        default="all",
+        enum=["all", "workspace", "team", "project", "personal", "private"],
+    )
     pack_scope = text("Scope label to render into the Context Pack.", default="workspace", enum=["all", "workspace", "team", "project", "personal", "private"])
     limit = integer_prop("Maximum number of resources/results to return.", default=10, minimum=1, maximum=50)
     user_id = text("shared-context user id in gz#### format, collected from the user in chat.", default="", pattern=r"^gz\d{4}$")
@@ -605,9 +829,79 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
     handbook_content_hash = text("Exact sha256 content hash returned with the selected Handbook card revision.", pattern=r"^sha256:[0-9a-f]{64}$")
     governed_scope_ref = text("Opaque governed scope ref returned by Handbook search. Required with grant_id for teammate exact reads; leave empty for owner-private reads.", default="")
     handbook_grant_id = text("Exact publication grant id returned by Handbook search. Required with scope_ref for teammate exact reads.", default="")
+    handbook_read_selector = {
+        "description": "Copy the complete closed handbook_read_selector from Handbook search unchanged; central and local selector fields cannot be mixed.",
+        "oneOf": [
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "selector_version": {
+                        "const": "user_handbook_read_selector.v1"
+                    },
+                    "source": {"const": "central"},
+                    "owner_user_id": text(
+                        "Exact gz#### card owner from Handbook search.",
+                        pattern=r"^gz\d{4}$",
+                    ),
+                    "canonical_resource_id": handbook_resource_id,
+                    "exact_revision": integer_prop(
+                        "Exact canonical revision from Handbook search.",
+                        minimum=1,
+                    ),
+                    "expected_content_hash": handbook_content_hash,
+                    "scope_ref": governed_scope_ref,
+                    "grant_id": handbook_grant_id,
+                },
+                "required": [
+                    "selector_version",
+                    "source",
+                    "owner_user_id",
+                    "canonical_resource_id",
+                    "exact_revision",
+                    "expected_content_hash",
+                    "scope_ref",
+                    "grant_id",
+                ],
+            },
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "selector_version": {
+                        "const": "user_handbook_read_selector.v1"
+                    },
+                    "source": {"const": "local"},
+                    "owner_user_id": text(
+                        "Exact gz#### local card owner from Handbook search.",
+                        pattern=r"^gz\d{4}$",
+                    ),
+                    "local_resource_id": text(
+                        "Exact local User card id from Handbook search."
+                    ),
+                    "local_revision": integer_prop(
+                        "Exact current local card revision.", minimum=1
+                    ),
+                    "local_content_hash": handbook_content_hash,
+                },
+                "required": [
+                    "selector_version",
+                    "source",
+                    "owner_user_id",
+                    "local_resource_id",
+                    "local_revision",
+                    "local_content_hash",
+                ],
+            },
+        ],
+    }
     owner_command_id = text(
         "Client-generated immutable Owner Knowledge command id. Reuse it only to retry the exact same intent.",
         pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,191}$",
+    )
+    artifact_status_cursor = integer_prop(
+        "Exact latest Artifact command status_cursor used as a compare-and-swap fence.",
+        minimum=1,
     )
     owner_relation_ref = {
         "type": "object",
@@ -878,22 +1172,13 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
         ],
     }
     component_resolution_common = {
-        "canonical_resource_id": handbook_resource_id,
-        "exact_revision": integer_prop(
-            "Exact Method Playbook canonical revision returned by Handbook search.",
-            minimum=1,
-        ),
-        "expected_content_hash": handbook_content_hash,
+        "handbook_read_selector": handbook_read_selector,
         "step_key": text(
             "Exact step_key from the selected Method Playbook's component contract."
         ),
-        "scope_ref": governed_scope_ref,
-        "grant_id": handbook_grant_id,
     }
     component_resolution_required = [
-        "canonical_resource_id",
-        "exact_revision",
-        "expected_content_hash",
+        "handbook_read_selector",
         "step_key",
         "operation",
     ]
@@ -912,7 +1197,10 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                     "full_text",
                 ],
             ),
-            "query": text("Required search term for a search component read."),
+            "query": {
+                **text("Required search term for a search component read."),
+                "maxLength": SEARCH_QUERY_MAX_CHARS,
+            },
             "max_results": integer_prop(
                 "Maximum matching component lines for search.",
                 minimum=1,
@@ -956,7 +1244,10 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 "properties": {
                     **component_resolution_common,
                     "operation": {"type": "string", "const": "search"},
-                    "query": text("Required search term for this component read."),
+                    "query": {
+                        **text("Required search term for this component read."),
+                        "maxLength": SEARCH_QUERY_MAX_CHARS,
+                    },
                     "max_results": integer_prop(
                         "Maximum matching component lines.", minimum=1, maximum=50
                     ),
@@ -1124,7 +1415,10 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                     default="",
                     enum=["", "explain_term", "compare_term_senses", "understand_judgment", "apply_method", "collaborate_with", "compare_methods"],
                 ),
-                "text": text("Natural-language question about this member's work terminology, judgment, method, or collaboration protocol.", default=""),
+                "text": {
+                    **text("Natural-language question about this member's work terminology, judgment, method, or collaboration protocol.", default=""),
+                    "maxLength": SEARCH_QUERY_MAX_CHARS,
+                },
                 "resource_types": string_array(
                     "Optional card type filter.",
                     default=[],
@@ -1135,7 +1429,10 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                     default=[],
                     enum=["product", "technology", "art", "production_collaboration"],
                 ),
-                "terms": string_array("Owner-specific terms or lexical anchors to match, such as 心流 or 舒适的美术调性.", default=[]),
+                "terms": {
+                    **string_array("Owner-specific terms or lexical anchors to match, such as 心流 or 舒适的美术调性.", default=[]),
+                    "maxItems": SEARCH_QUERY_MAX_TERMS,
+                },
                 "problem_types": string_array("Reusable work problem types to match, such as learn_new_framework.", default=[]),
                 "question_types": string_array("Question-type tags stored on the card, such as apply_method.", default=[]),
                 "component_roles": string_array("Method component roles required by the current task, such as learning_plan_template.", default=[]),
@@ -1152,19 +1449,43 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
         ),
         "read_user_handbook_card_tool": schema(
             {
-                "canonical_resource_id": handbook_resource_id,
-                "exact_revision": integer_prop("Exact canonical revision returned by Handbook search.", minimum=1),
-                "expected_content_hash": handbook_content_hash,
-                "operation": text("Progressive canonical-card read operation.", default="full_text", enum=["summary", "search", "line_range", "full_text"]),
-                "scope_ref": governed_scope_ref,
-                "grant_id": handbook_grant_id,
-                "query": text("Search term when operation is search.", default=""),
+                "handbook_read_selector": handbook_read_selector,
+                "operation": text("Progressive exact-card read operation.", default="full_text", enum=["summary", "search", "line_range", "full_text"]),
+                "query": {
+                    **text("Search term when operation is search.", default=""),
+                    "maxLength": SEARCH_QUERY_MAX_CHARS,
+                },
                 "start_line": integer_prop("1-based starting line when operation is line_range.", default=1, minimum=1),
                 "line_count": integer_prop("Number of lines when operation is line_range.", default=80, minimum=1, maximum=500),
             },
-            ["canonical_resource_id", "exact_revision", "expected_content_hash"],
+            ["handbook_read_selector"],
         ),
         "resolve_user_handbook_step_components_tool": component_resolution_schema,
+        "resolve_design_artifact_member_tool": schema(
+            {
+                "parent_exact_selector": generated_parent_exact_selector,
+                "member_canonical_view_id": text(
+                    "Exact canonical Design Artifact cview id disclosed in the selected parent result's compact artifact_members.",
+                    pattern=r"^cview_[A-Za-z0-9_.-]{1,185}$",
+                ),
+                "operation": text(
+                    "One progressive member operation. availability reads no body.",
+                    enum=["availability", "summary", "search", "line_range", "full_text"],
+                ),
+                "query": {
+                    **text("Required only when operation is search.", default=""),
+                    "maxLength": DESIGN_MEMBER_QUERY_MAX_CHARS,
+                },
+                "start_line": integer_prop("1-based starting line for line_range.", default=1, minimum=1),
+                "line_count": integer_prop("Number of lines for line_range.", default=80, minimum=1, maximum=500),
+                "max_results": integer_prop("Maximum matches for search.", default=20, minimum=1, maximum=50),
+            },
+            [
+                "parent_exact_selector",
+                "member_canonical_view_id",
+                "operation",
+            ],
+        ),
         "manage_user_knowledge_tool": schema(
             {
                 "command_id": owner_command_id,
@@ -1210,17 +1531,72 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
             {"command_id": owner_command_id},
             ["command_id"],
         ),
-        "inspect_context_resource_tool": schema({"resource_id": resource_id, "workspace_path": workspace_path}, ["resource_id"]),
-        "check_context_access_tool": schema({"resource_id": resource_id, "workspace_path": workspace_path}, ["resource_id"]),
+        "manage_artifact_commands_tool": schema(
+            {
+                "action": text(
+                    "One explicit list or mutation action.",
+                    enum=[
+                        "list_pending",
+                        "list_reviews",
+                        "accept_review",
+                        "reject_review",
+                        "withdraw",
+                        "cancel",
+                    ],
+                ),
+                "command_id": text(
+                    "Exact Artifact command id; required for mutation actions.",
+                    default="",
+                    pattern=r"^(|[A-Za-z0-9][A-Za-z0-9_.:-]{0,191})$",
+                ),
+                "expected_status_cursor": {
+                    **artifact_status_cursor,
+                    "default": 0,
+                    "minimum": 0,
+                },
+                "cursor": integer_prop(
+                    "Scan cursor returned by a previous list page.",
+                    default=0,
+                    minimum=0,
+                ),
+                "limit": integer_prop(
+                    "Maximum visible statuses or reviews to return.",
+                    default=50,
+                    minimum=1,
+                    maximum=200,
+                ),
+            },
+            ["action"],
+        ),
+        "inspect_context_resource_tool": schema(
+            {
+                "resource_id": resource_id,
+                "workspace_path": workspace_path,
+                "exact_selector": exact_selector,
+            },
+            ["resource_id"],
+        ),
+        "check_context_access_tool": schema(
+            {
+                "resource_id": resource_id,
+                "workspace_path": workspace_path,
+                "exact_selector": exact_selector,
+            },
+            ["resource_id"],
+        ),
         "read_context_resource_tool": schema(
             {
                 "resource_id": resource_id,
                 "operation": text("Progressive read operation.", default="summary", enum=["summary", "search", "line_range", "full_text"]),
-                "query": text("Search query when operation is search. Ignored for summary/full_text/line_range.", default=""),
+                "query": {
+                    **text("Search query when operation is search. Ignored for summary/full_text/line_range.", default=""),
+                    "maxLength": SEARCH_QUERY_MAX_CHARS,
+                },
                 "start_line": integer_prop("1-based starting line when operation is line_range.", default=1, minimum=1),
                 "line_count": integer_prop("Number of lines to read when operation is line_range.", default=80, minimum=1, maximum=500),
                 "max_results": integer_prop("Maximum matches when operation is search.", default=20, minimum=1, maximum=100),
                 "workspace_path": workspace_path,
+                "exact_selector": exact_selector,
             },
             ["resource_id"],
         ),
@@ -1233,6 +1609,12 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 "workspace_path": workspace_path,
                 "activation": text("Why these resources are being loaded.", default="confirmed_by_user", enum=["confirmed_by_user", "explicit_context", "task_required"]),
                 "max_tokens": integer_prop("Approximate pack token budget; content may be trimmed with explanation.", default=6000, minimum=500, maximum=50000),
+                "exact_selectors": {
+                    "type": "array",
+                    "items": exact_selector,
+                    "description": "Exact selectors copied unchanged for the selected resource_ids. Central resources require one matching selector; local workspace files do not.",
+                    "default": [],
+                },
             },
             ["resource_ids"],
         ),
@@ -1273,7 +1655,6 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
             },
             ["project_id", "member_user_ids"],
         ),
-        "run_central_maintenance_tool": schema({"limit": integer_prop("Maximum queued maintenance jobs to process.", default=20, minimum=1, maximum=100)}),
         "revoke_context_resource_tool": schema({"resource_id": resource_id}, ["resource_id"]),
         "doctor_context_tool": schema({"workspace_path": workspace_path, "check_llm": check_llm}),
     }

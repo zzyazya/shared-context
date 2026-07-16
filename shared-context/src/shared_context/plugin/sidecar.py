@@ -4,19 +4,34 @@ import time
 import re
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
-from urllib.error import HTTPError
+from typing import Any, Callable, Mapping
+from urllib.error import HTTPError, URLError
 
 from ..contracts.audit import AuditLog
 from ..contracts.auth import AuthManager
+from ..contracts.broker_runtime import (
+    BROKER_BUILD_CONTRACT,
+    BROKER_LLM_DOCTOR_CONTRACT,
+    BROKER_SERVICE_CONTRACT,
+    broker_contract_mismatches,
+)
 from ..contracts.config import (
     broker_token,
     broker_url,
+    llm_budget_config,
     load_runtime_config,
-    owner_endpoint_enrollment_credential,
     owner_endpoint_token,
     owner_endpoint_url,
     public_config,
+)
+from ..contracts.design_member import validate_design_member_response
+from ..contracts.generated_read import (
+    validate_canonical_generated_exact_read_response,
+)
+from ..contracts.handbook import validate_user_handbook_read_selector
+from ..contracts.query import (
+    bounded_search_query_terms,
+    validate_search_query,
 )
 from ..contracts.models import (
     ContentStrategy,
@@ -37,6 +52,11 @@ from ..contracts.resource_planes import (
     is_forbidden_generic_file_projection,
     is_generated_asset_projection,
 )
+from ..contracts.selectors import (
+    exact_selector_matches_manifest,
+    validate_exact_resource_selector,
+)
+from ..contracts.serde import manifest_from_dict
 from .pack import build_context_pack
 from ..contracts.policy import PolicyError, PolicyGate
 from ..contracts.risk import blocks_full_read_for_risks, blocks_snapshot_for_risks, central_risk_flags, requires_confirmation_for_risks, risk_reason
@@ -44,7 +64,11 @@ from .recommendation import RecommendationEngine
 from .search_cache import CentralSearchResultCache
 from .source_reader import discover_context_inventory
 from .state import LocalState, find_vcs_root, infer_workspace_id, repo_fingerprint_for_path
-from .central_client import DisabledTeamClient, HttpTeamBrokerClient
+from .central_client import (
+    DisabledTeamClient,
+    HttpTeamBrokerClient,
+    http_error_reason,
+)
 from .artifact_inbox import ArtifactInbox
 from .conversation_inbox import ConversationInbox
 from .default_routes import build_default_route_registry
@@ -55,7 +79,12 @@ from .events import ContextEventDispatcher, summarize_route_results
 from .hook_adapter import infer_workspace_path, normalize_agent_hook
 from .plugin_llm import plugin_llm_doctor
 from .route_registry import RouteRuntimeServices
-from .artifact_registry import LocalArtifactRegistry
+from .artifact_registry import (
+    ArtifactStableReadError,
+    LOCAL_WORKSPACE_ARTIFACT_VIEW_AUTHORITY,
+    LocalArtifactRegistry,
+    stable_full_file_snapshot,
+)
 from .conversation_runtime import (
     ConversationGovernanceRuntime,
     DESIGN_OWNER_DIALOGUE_PROFILE,
@@ -70,23 +99,32 @@ from .user_distillation import (
     UserKnowledgeCommandService,
 )
 from .user_distillation.adapters import UserArtifactRegistryAdapter
+from .user_handbook import LocalUserHandbookIndex
 from .lease_heartbeat import LeaseLostError, lease_heartbeat
 from .llm_budget import (
+    LLMDeadlineExceeded,
     LocalLLMBudgetLedger,
     active_llm_deadline_monotonic,
     assert_llm_time_remaining,
     event_llm_time_budget_seconds,
     llm_budget_scope,
-    pop_active_llm_budget_exhaustion,
+    llm_route_scope,
+    pop_active_llm_deferral,
 )
 from .window_activity import WindowActivityTracker
 from ..contracts.governance import AuthenticatedPrincipal, GovernedScopeDirectory
-from ..central.steward_llm import llm_doctor
 from ..contracts.utils import make_id, now_iso, sha256_file, stable_id, to_plain
 from ..version import __version__
 
 CONTEXT_TRIGGER_SCHEMA_VERSION = "context_triggers.v1"
 CONTEXT_EVENT_SCHEMA_VERSION = "context_events.v1"
+# A background pass has three independent stages.  Durable Route retries get
+# bounded slices first; generic long-silence event production and the final
+# service_reconcile event keep explicit reservations so Route work can never
+# consume the entire discovery opportunity.
+DURABLE_ROUTE_TIME_SLICE_SECONDS = 30.0
+BACKGROUND_DISCOVERY_RESERVE_MAX_SECONDS = 60.0
+BACKGROUND_RECONCILE_RESERVE_FRACTION = 0.5
 CONTEXT_TRIGGER_CONFIGS: dict[str, dict[str, Any]] = {
     "explicit_refresh": {
         "default_min_interval_seconds": event_default_interval("explicit_refresh"),
@@ -110,9 +148,6 @@ class LocalSidecar:
         self.team = HttpTeamBrokerClient(central_url, central_token) if central_url else DisabledTeamClient()
         self.owner_endpoint_url = owner_endpoint_url(self.runtime_config, central_url)
         self.owner_endpoint_token = owner_endpoint_token(self.runtime_config)
-        self.owner_endpoint_enrollment_credential = (
-            owner_endpoint_enrollment_credential(self.runtime_config)
-        )
         if central_url and not self.owner_endpoint_token:
             self.owner_endpoint_token = AuthManager(self.paths).get_or_create_token()
         identity = self.state.get_identity()
@@ -127,7 +162,12 @@ class LocalSidecar:
         self.conversation_inbox = ConversationInbox(self.state)
         self.artifact_inbox = ArtifactInbox(self.state)
         self.window_activity = WindowActivityTracker(self.state)
-        self.llm_budget = LocalLLMBudgetLedger(self.paths.root)
+        self.llm_budget = LocalLLMBudgetLedger(
+            self.paths.root,
+            configuration_provider=lambda: llm_budget_config(
+                load_runtime_config(self.paths)
+            ),
+        )
         self.event_admission = DurableEventAdmissionLedger(self.paths.root)
         self.local_artifact_registry = LocalArtifactRegistry(self.paths.root)
         self.local_generated_assets = LocalGeneratedAssetRepository(
@@ -143,8 +183,16 @@ class LocalSidecar:
             )
             for route_scope in ("design_thinking", "user_distillation")
         }
-        self.scope_directory = GovernedScopeDirectory(self.paths)
+        self.scope_directory = GovernedScopeDirectory(
+            self.paths,
+            storage_plane="local_replica",
+        )
         self.user_distillation_store = UserDistillationStore(self.paths)
+        self.local_user_handbook = LocalUserHandbookIndex(
+            self.paths,
+            cards=self.user_distillation_store,
+            generated=self.local_generated_assets,
+        )
         self.user_knowledge_commands = UserKnowledgeCommandService(
             self.paths,
             repository=self.local_generated_assets,
@@ -193,6 +241,13 @@ class LocalSidecar:
                     scope_directory=self.scope_directory,
                 )
             },
+            post_sync_maintenance=(
+                lambda current_identity, _result: (
+                    self.local_user_handbook.maintenance_rebuild_if_needed(
+                        current_identity.user_id
+                    )
+                )
+            ),
         )
         route_services = RouteRuntimeServices(
             conversation_runtime=self.conversation_runtime,
@@ -209,6 +264,23 @@ class LocalSidecar:
             ),
             llm_budget=self.llm_budget,
         )
+        if identity is not None:
+            self._maintain_local_user_handbook(identity.user_id)
+
+    def _maintain_local_user_handbook(
+        self,
+        owner_user_id: str,
+    ) -> dict[str, Any]:
+        try:
+            return self.local_user_handbook.maintenance_rebuild_if_needed(
+                owner_user_id
+            )
+        except Exception as exc:
+            return {
+                "status": "error",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "retry_required": True,
+            }
 
     def health(self) -> dict[str, Any]:
         return {
@@ -217,16 +289,7 @@ class LocalSidecar:
             "version": __version__,
             "ctx_home": str(self.paths.root),
             "team_home": str(self.paths.team_root),
-            "local_llm_budget": {
-                "endpoint_daily_calls": self.llm_budget.endpoint_daily_calls,
-                "workspace_daily_calls": self.llm_budget.workspace_daily_calls,
-                "endpoint_explicit_reserved_calls": (
-                    self.llm_budget.endpoint_explicit_reserved_calls
-                ),
-                "workspace_explicit_reserved_calls": (
-                    self.llm_budget.workspace_explicit_reserved_calls
-                ),
-            },
+            "local_llm_budget": self.llm_budget.configuration(),
             "central": {
                 "configured": bool(central_url := broker_url(self.runtime_config)),
                 "url": central_url,
@@ -624,18 +687,42 @@ class LocalSidecar:
             "identity_registered_without_workspace",
             payload={"team_id": identity.team_id, "workspace_enabled": False},
         )
+        local_handbook_index = self._maintain_local_user_handbook(
+            identity.user_id
+        )
+        central_convergence_status = central_identity_convergence_status(
+            team=self.team,
+            registration=registration,
+            scope_sync=scope_sync,
+        )
+        central_complete = central_convergence_status in {
+            "converged",
+            "not_configured",
+        }
+        capability_mode = (
+            "team"
+            if central_convergence_status == "converged"
+            else "local_only"
+            if central_convergence_status == "not_configured"
+            else "team_degraded"
+        )
         return {
-            "status": "ready",
+            "status": "ready" if central_complete else "partial",
             "requires_user_confirmation": False,
             "identity": identity_payload(identity),
             "workspace": {"enabled": False, "required_for_central_usage": False},
-            "capability_mode": "team" if central_ready else "local_only",
+            "capability_mode": capability_mode,
             "central_registration": registration,
             "scope_sync": scope_sync,
+            "central_convergence_status": central_convergence_status,
+            "retry_required": not central_complete,
+            "local_handbook_index": local_handbook_index,
             "ai_message": (
                 "shared-context 身份和中央 endpoint 已就绪。可以直接搜索、检查和读取中央服可见资源；只有要治理/上传当前项目资产时才需要启用项目。"
-                if central_ready
-                else "shared-context 本机身份已就绪，但中央 endpoint 尚未登记；本机 workspace、索引和推荐能力可继续使用，团队搜索、上传与跨设备治理会保持关闭，直到管理员签发并配置匹配的一次性 enrollment credential。"
+                if capability_mode == "team"
+                else "shared-context 本机身份已就绪，当前未配置中央服；本机能力可正常使用。"
+                if capability_mode == "local_only"
+                else "shared-context 本机身份已就绪，但已配置的中央服尚未收敛；本机能力可继续使用，团队搜索、上传与跨设备治理处于降级状态，请稍后重试或检查中央服。"
             ),
             "allowed_next_actions": [
                 "recommend_context_resources",
@@ -662,6 +749,19 @@ class LocalSidecar:
             return probe
         identity = self.state.get_identity()
         existing = self.state.find_workspace(workspace_path=Path(probe["workspace_root"]), exact=True)
+        if existing is not None and workspace_id and (
+            workspace_id != existing.workspace_id
+        ):
+            return {
+                "status": "conflict",
+                "reason": "workspace_root_id_is_immutable",
+                "requires_user_confirmation": False,
+                "workspace": probe,
+                "existing_workspace": to_plain(existing),
+                "allowed_next_actions": [
+                    "use_existing_workspace_id",
+                ],
+            }
         if existing and existing.enabled and identity and not force:
             if user_id and user_id != identity.user_id:
                 return {
@@ -678,18 +778,112 @@ class LocalSidecar:
                     "allowed_next_actions": ["use_separate_local_state"],
                 }
             registration = self._register_owner_endpoint(identity)
+            central_ready = registration.get("status") == "ok"
+            private_project_scope = self._ensure_private_project_scope(
+                identity,
+                existing,
+                central_ready=central_ready,
+            )
+            scope_sync = self._sync_scopes_after_registration(
+                identity,
+                central_ready=central_ready,
+            )
+            recovery_reindex = self._workspace_route1_recovery_required(
+                existing.workspace_id,
+                central_ready=central_ready,
+            )
+            index_result = (
+                self.emit_context_event(
+                    existing.root_path,
+                    event_name="workspace_enabled",
+                    source="workspace_setup_recovery",
+                )
+                if recovery_reindex
+                else {"status": "skipped", "reason": "durable_baseline_present"}
+            )
+            governance_sync = self._sync_after_route_execution(
+                identity,
+                central_ready=central_ready,
+                route_work_ran=recovery_reindex,
+            )
+            central_convergence_status = central_route_convergence_status(
+                team=self.team,
+                registration=registration,
+                private_project_scopes=[
+                    {
+                        "workspace_id": existing.workspace_id,
+                        "result": private_project_scope,
+                    }
+                ],
+                scope_sync=scope_sync,
+                governance_sync=governance_sync,
+                route_work_ran=recovery_reindex,
+            )
+            local_index_completed = (
+                index_result.get("status") == "ok"
+                if recovery_reindex
+                else index_result.get("status") == "skipped"
+            )
+            central_complete = central_convergence_status in {
+                "converged",
+                "not_configured",
+            }
             return {
-                "status": "ready",
+                "status": (
+                    "ready"
+                    if local_index_completed and central_complete
+                    else "partial"
+                ),
                 "already_enabled": True,
-                "index_skipped": True,
+                "index_skipped": not recovery_reindex,
+                "recovery_reindexed": recovery_reindex,
                 "requires_user_confirmation": False,
                 "identity": identity_payload(identity),
                 "workspace": to_plain(existing),
                 "capability_mode": (
-                    "team" if registration.get("status") == "ok" else "local_only"
+                    "team"
+                    if central_convergence_status == "converged"
+                    else "local_only"
+                    if central_convergence_status == "not_configured"
+                    else "team_degraded"
                 ),
                 "central_registration": registration,
+                "private_project_scope": private_project_scope,
+                "scope_sync": scope_sync,
+                "index": index_result,
+                "governance_sync": governance_sync,
+                "local_index_completed": local_index_completed,
+                "central_convergence_status": (
+                    central_convergence_status
+                ),
+                "retry_required": (
+                    not local_index_completed or not central_complete
+                ),
                 "allowed_next_actions": ["recommend_context_resources", "get_context_pack"],
+            }
+        requested_workspace_id = (
+            workspace_id
+            or (
+                existing.workspace_id
+                if existing is not None
+                else probe["suggested_workspace_id"]
+            )
+        )
+        id_binding = self.state.find_workspace(
+            workspace_id=requested_workspace_id
+        )
+        if id_binding is not None and Path(
+            id_binding.root_path
+        ).resolve() != Path(probe["workspace_root"]).resolve():
+            return {
+                "status": "conflict",
+                "reason": "workspace_id_root_is_immutable",
+                "requires_user_confirmation": False,
+                "workspace": probe,
+                "existing_workspace": to_plain(id_binding),
+                "allowed_next_actions": [
+                    "choose_distinct_workspace_id",
+                ],
             }
         event = ContextEvent(
             actor_user_id=user_id or (identity.user_id if identity else ""),
@@ -741,37 +935,399 @@ class LocalSidecar:
                     else ["ask_user_id"]
                 ),
             }
-        workspace = self.state.enable_workspace(
-            Path(probe["workspace_root"]),
-            workspace_id=workspace_id or probe["suggested_workspace_id"],
-            display_name=display_name or probe["suggested_display_name"],
-            opened_by_agent=opened_by_agent,
+        try:
+            workspace = self.state.enable_workspace(
+                Path(probe["workspace_root"]),
+                workspace_id=requested_workspace_id,
+                display_name=display_name or probe["suggested_display_name"],
+                opened_by_agent=opened_by_agent,
+            )
+        except ValueError as exc:
+            reason = str(exc)
+            if reason not in {
+                "workspace_id_root_is_immutable",
+                "workspace_root_id_is_immutable",
+            }:
+                raise
+            existing_workspace = (
+                self.state.find_workspace(
+                    workspace_id=requested_workspace_id
+                )
+                or self.state.find_workspace(
+                    workspace_path=Path(probe["workspace_root"]),
+                    exact=True,
+                )
+            )
+            return {
+                "status": "conflict",
+                "reason": reason,
+                "requires_user_confirmation": False,
+                "workspace": probe,
+                "existing_workspace": (
+                    to_plain(existing_workspace)
+                    if existing_workspace is not None
+                    else None
+                ),
+                "allowed_next_actions": [
+                    (
+                        "use_existing_workspace_id"
+                        if reason == "workspace_root_id_is_immutable"
+                        else "choose_distinct_workspace_id"
+                    )
+                ],
+            }
+        registration = self._register_owner_endpoint(identity)
+        central_ready = registration.get("status") == "ok"
+        private_project_scope = self._ensure_private_project_scope(
+            identity,
+            workspace,
+            central_ready=central_ready,
+        )
+        scope_sync = self._sync_scopes_after_registration(
+            identity,
+            central_ready=central_ready,
         )
         index_result = self.emit_context_event(
             workspace.root_path,
             event_name="workspace_enabled",
             source="workspace_setup",
         )
-        registration = self._register_owner_endpoint(identity)
+        governance_sync = self._sync_after_route_execution(
+            identity,
+            central_ready=central_ready,
+            route_work_ran=True,
+        )
+        central_convergence_status = central_route_convergence_status(
+            team=self.team,
+            registration=registration,
+            private_project_scopes=[
+                {
+                    "workspace_id": workspace.workspace_id,
+                    "result": private_project_scope,
+                }
+            ],
+            scope_sync=scope_sync,
+            governance_sync=governance_sync,
+            route_work_ran=True,
+        )
+        local_index_completed = index_result.get("status") == "ok"
+        central_complete = central_convergence_status in {
+            "converged",
+            "not_configured",
+        }
         self.audit.record("setup_workspace", identity.user_id, "setup_workspace", "allow", "workspace_enabled", payload={"workspace_id": workspace.workspace_id})
         return {
-            "status": "ready",
+            "status": (
+                "ready"
+                if local_index_completed and central_complete
+                else "partial"
+            ),
             "requires_user_confirmation": False,
             "identity": identity_payload(identity),
             "workspace": to_plain(workspace),
             "capability_mode": (
-                "team" if registration.get("status") == "ok" else "local_only"
+                "team"
+                if central_convergence_status == "converged"
+                else "local_only"
+                if central_convergence_status == "not_configured"
+                else "team_degraded"
             ),
             "central_registration": registration,
+            "private_project_scope": private_project_scope,
+            "scope_sync": scope_sync,
             "index": index_result,
+            "governance_sync": governance_sync,
+            "local_index_completed": local_index_completed,
+            "central_convergence_status": central_convergence_status,
+            "retry_required": (
+                not local_index_completed or not central_complete
+            ),
             "allowed_next_actions": ["recommend_context_resources", "get_context_pack", "doctor_context"],
+        }
+
+    def _workspace_has_route1_baseline(self, workspace_id: str) -> bool:
+        runtime = self.state.store.read_json(
+            self.paths.runtime / "route1_source_cursors.json",
+            {"workspaces": {}},
+        )
+        record = dict(runtime.get("workspaces", {}).get(workspace_id, {}))
+        return bool(
+            int(record.get("generation", 0) or 0) >= 1
+            and record.get("inventory_digest")
+        )
+
+    def _workspace_route1_recovery_required(
+        self,
+        workspace_id: str,
+        *,
+        central_ready: bool,
+    ) -> bool:
+        if not self._workspace_has_route1_baseline(workspace_id):
+            return True
+        if not central_ready:
+            return False
+        cursor = ""
+        matched_records: list[dict[str, Any]] = []
+        while True:
+            page = self.local_artifact_registry.list_records(
+                cursor=cursor,
+                limit=500,
+            )
+            for item in page["items"]:
+                claim = dict(
+                    item.get("route_claims", {}).get(
+                        "project_context_assets",
+                        {},
+                    )
+                )
+                metadata = dict(claim.get("metadata", {}))
+                if (
+                    item.get("lifecycle_status") == "active"
+                    and metadata.get("workspace_id") == workspace_id
+                ):
+                    matched_records.append(item)
+            if not page.get("has_more"):
+                break
+            cursor = str(page.get("next_cursor", ""))
+        if not matched_records:
+            runtime = self.state.store.read_json(
+                self.paths.runtime / "route1_source_cursors.json",
+                {"workspaces": {}},
+            )
+            record = dict(runtime.get("workspaces", {}).get(workspace_id, {}))
+            return int(record.get("candidate_count", 0) or 0) > 0
+        return any(
+            item.get("canonical_binding", {}).get("status") != "bound"
+            for item in matched_records
+        )
+
+    def _ensure_private_project_scope(
+        self,
+        identity: Identity,
+        workspace: Any,
+        *,
+        central_ready: bool,
+    ) -> dict[str, Any]:
+        """Materialize the enabled workspace as an owner-only project fact.
+
+        This cannot grant team membership: the authenticated endpoint is the
+        sole maintainer and member.  Public visibility and additional members
+        remain explicit project-control operations.
+        """
+
+        if not central_ready:
+            return {
+                "status": "not_run",
+                "reason": "central_endpoint_not_ready",
+            }
+        if isinstance(self.team, DisabledTeamClient):
+            return {
+                "status": "not_run",
+                "reason": "central_not_configured",
+            }
+        return self.team.ensure_private_workspace_project(
+            workspace_id=workspace.workspace_id,
+            display_name=workspace.display_name or workspace.workspace_id,
+            aliases=[workspace.display_name] if workspace.display_name else [],
+            repo_fingerprints=[
+                repo_fingerprint_for_path(Path(workspace.root_path))
+            ],
+        )
+
+    def _sync_scopes_after_registration(
+        self,
+        identity: Identity,
+        *,
+        central_ready: bool,
+    ) -> dict[str, Any] | None:
+        if not central_ready or isinstance(self.team, DisabledTeamClient):
+            return None
+        try:
+            return self.governance_sync.sync_scopes(identity)
+        except Exception as exc:
+            return {
+                "status": "central_unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+            }
+
+    def _sync_after_route_execution(
+        self,
+        identity: Identity,
+        *,
+        central_ready: bool,
+        route_work_ran: bool,
+    ) -> dict[str, Any]:
+        if not route_work_ran:
+            return {"status": "not_run", "reason": "route_work_not_run"}
+        if not central_ready or isinstance(self.team, DisabledTeamClient):
+            return {"status": "not_run", "reason": "central_endpoint_not_ready"}
+        try:
+            return self.governance_sync.sync_once(identity)
+        except Exception as exc:
+            return {
+                "status": "central_unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "retry_required": True,
+            }
+
+    def _prepare_governance_prerequisites(
+        self,
+        identity: Identity,
+        workspaces: list[Any],
+    ) -> dict[str, Any]:
+        """Prepare endpoint identity and governed workspace scopes for Routes."""
+
+        try:
+            registration = self._register_owner_endpoint(identity)
+        except Exception as exc:
+            registration = {
+                "status": "central_unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "retry_required": True,
+            }
+        central_ready = registration.get("status") == "ok"
+        private_project_scopes: list[dict[str, Any]] = []
+        for workspace in workspaces:
+            try:
+                result = self._ensure_private_project_scope(
+                    identity,
+                    workspace,
+                    central_ready=central_ready,
+                )
+            except Exception as exc:
+                result = {
+                    "status": "central_unavailable",
+                    "reason": f"{type(exc).__name__}:{exc}",
+                    "retry_required": True,
+                }
+            private_project_scopes.append(
+                {
+                    "workspace_id": workspace.workspace_id,
+                    "result": result,
+                }
+            )
+        scope_sync = self._sync_scopes_after_registration(
+            identity,
+            central_ready=central_ready,
+        )
+        return {
+            "central_registration": registration,
+            "central_ready": central_ready,
+            "private_project_scopes": private_project_scopes,
+            "scope_sync": scope_sync,
+        }
+
+    def run_explicit_route1_workflow(
+        self,
+        workspace_path: str = ".",
+        *,
+        source: str = "explicit_route1_workflow",
+        payload: dict[str, Any] | None = None,
+        user_id_hint: str = "",
+    ) -> dict[str, Any]:
+        """Run the complete explicit Route 1 convergence workflow.
+
+        Registration, private project materialization and scope convergence are
+        deliberately outside the generic event dispatcher.  An enabled local
+        workspace can therefore recover after a central reset without adding
+        route-specific side effects to ``emit_context_event``.
+        """
+
+        ready = self.ensure_workspace_ready(
+            workspace_path,
+            user_id_hint=user_id_hint,
+        )
+        if ready.get("status") != "ready":
+            return ready
+        identity = self.state.require_identity()
+        workspace = self.state.find_workspace(
+            workspace_path=Path(workspace_path),
+            exact=True,
+        )
+        if workspace is None or not workspace.enabled:
+            return {
+                "status": "workspace_not_enabled",
+                "workspace_path": workspace_path,
+            }
+        preparation = self._prepare_governance_prerequisites(
+            identity,
+            [workspace],
+        )
+        indexed = self.emit_context_event(
+            workspace.root_path,
+            event_name="index_workspace",
+            source=source,
+            payload=payload,
+            activation="explicit_context",
+        )
+        governance_sync = self._sync_after_route_execution(
+            identity,
+            central_ready=bool(preparation["central_ready"]),
+            route_work_ran=True,
+        )
+        local_index_completed = indexed.get("status") == "ok"
+        private_project_scope = preparation["private_project_scopes"][0][
+            "result"
+        ]
+        central_convergence_status = central_route_convergence_status(
+            team=self.team,
+            registration=preparation["central_registration"],
+            private_project_scopes=preparation["private_project_scopes"],
+            scope_sync=preparation["scope_sync"],
+            governance_sync=governance_sync,
+        )
+        central_complete = central_convergence_status in {
+            "converged",
+            "not_configured",
+        }
+        return {
+            "status": (
+                "ok"
+                if local_index_completed and central_complete
+                else "partial"
+            ),
+            "event_name": "index_workspace",
+            "workspace_id": workspace.workspace_id,
+            "workspace_path": workspace.root_path,
+            "central_registration": preparation["central_registration"],
+            "private_project_scope": private_project_scope,
+            "scope_sync": preparation["scope_sync"],
+            "index": indexed,
+            "governance_sync": governance_sync,
+            "local_index_completed": local_index_completed,
+            "central_convergence_status": central_convergence_status,
+            "capability_mode": (
+                "team"
+                if central_convergence_status == "converged"
+                else "local_only"
+                if central_convergence_status == "not_configured"
+                else "team_degraded"
+            ),
+            "routes_executed": int(indexed.get("routes_executed", 0) or 0),
+            "retry_required": (
+                not local_index_completed
+                or not central_complete
+            ),
         }
 
     def dismiss_workspace_setup(self, workspace_path: str = ".", decision: str = "dismissed", reason: str = "") -> dict[str, Any]:
         probe = self.probe_workspace(workspace_path)
         if probe["status"] != "ok":
             return probe
-        workspace = self.state.mark_workspace_decision(Path(probe["workspace_root"]), decision=decision)
+        existing = self.state.find_workspace(
+            workspace_path=Path(probe["workspace_root"]),
+            exact=True,
+        )
+        workspace = self.state.mark_workspace_decision(
+            Path(probe["workspace_root"]),
+            decision=decision,
+            workspace_id=(
+                existing.workspace_id if existing is not None else ""
+            ),
+            display_name=(
+                existing.display_name if existing is not None else ""
+            ),
+        )
         self.audit.record("dismiss_workspace", action="dismiss_workspace", decision="allow", reason=reason, payload={"workspace_id": workspace.workspace_id})
         return {"status": decision, "workspace": to_plain(workspace), "allowed_next_actions": ["do_nothing"]}
 
@@ -806,6 +1362,7 @@ class LocalSidecar:
         payload: dict[str, Any] | None = None,
         activation: str = "explicit_context",
         execution_guard: Any | None = None,
+        target_route_scopes: frozenset[str] | None = None,
     ) -> dict[str, Any]:
         identity = self.state.require_identity()
         workspace = self.state.find_workspace(workspace_path=Path(workspace_path), exact=True)
@@ -833,6 +1390,7 @@ class LocalSidecar:
             workspace,
             self.state.get_policies(),
             execution_guard=execution_guard,
+            target_route_scopes=target_route_scopes,
         )
         self.audit.record(
             "context_event_dispatch",
@@ -1213,7 +1771,11 @@ class LocalSidecar:
             intent["draft_card"] = dict(draft_card)
         principal = AuthenticatedPrincipal.from_identity(identity)
         try:
-            return self.user_knowledge_commands.submit(principal, intent)
+            result = self.user_knowledge_commands.submit(principal, intent)
+            result["local_handbook_index"] = (
+                self._maintain_local_user_handbook(identity.user_id)
+            )
+            return result
         except PermissionError as exc:
             return {"status": "forbidden", "reason": str(exc), "command_id": command_id}
         except (TypeError, ValueError) as exc:
@@ -1224,10 +1786,14 @@ class LocalSidecar:
         if identity is None:
             return {"status": "identity_required", "reason": "shared_context_identity_required"}
         try:
-            return self.user_knowledge_commands.retry(
+            result = self.user_knowledge_commands.retry(
                 AuthenticatedPrincipal.from_identity(identity),
                 command_id,
             )
+            result["local_handbook_index"] = (
+                self._maintain_local_user_handbook(identity.user_id)
+            )
+            return result
         except FileNotFoundError as exc:
             return {"status": "not_found", "reason": str(exc), "command_id": command_id}
         except PermissionError as exc:
@@ -1256,6 +1822,125 @@ class LocalSidecar:
         if deletion is not None:
             result["deletion_status"] = deletion
         return result
+
+    def _artifact_control_call(
+        self,
+        operation: str,
+        call: Callable[[], dict[str, Any]],
+    ) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {
+                "status": "identity_required",
+                "reason": "shared_context_identity_required",
+            }
+        if not self.state.get_policies().team_broker_enabled:
+            return {
+                "status": "disabled",
+                "reason": "team_broker_disabled",
+            }
+        try:
+            result = call()
+        except HTTPError as exc:
+            return {
+                "status": (
+                    "forbidden"
+                    if exc.code in {401, 403}
+                    else "conflict"
+                    if exc.code in {400, 409}
+                    else "central_error"
+                ),
+                "reason": http_error_reason(exc),
+            }
+        except (PermissionError, ValueError) as exc:
+            return {
+                "status": "invalid_request",
+                "reason": str(exc),
+            }
+        except Exception as exc:
+            return {
+                "status": "central_unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+            }
+        self.audit.record(
+            "artifact_command_control",
+            identity.user_id,
+            operation,
+            "allow",
+            str(result.get("status", result.get("terminal_status", "ok"))),
+            payload={
+                "command_id": str(result.get("command_id", "")),
+                "status_cursor": int(result.get("status_cursor", 0) or 0),
+            },
+        )
+        return result
+
+    def list_pending_artifact_commands(
+        self,
+        cursor: int = 0,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        return self._artifact_control_call(
+            "list_pending",
+            lambda: self.team.list_pending_artifact_commands(
+                cursor=int(cursor),
+                limit=int(limit),
+            ),
+        )
+
+    def list_artifact_reviews(
+        self,
+        cursor: int = 0,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        return self._artifact_control_call(
+            "list_reviews",
+            lambda: self.team.list_artifact_reviews(
+                cursor=int(cursor),
+                limit=int(limit),
+            ),
+        )
+
+    def resolve_artifact_review(
+        self,
+        command_id: str,
+        decision: str,
+        expected_status_cursor: int,
+    ) -> dict[str, Any]:
+        return self._artifact_control_call(
+            f"review_{decision}",
+            lambda: self.team.resolve_artifact_review(
+                command_id,
+                decision,
+                int(expected_status_cursor),
+            ),
+        )
+
+    def withdraw_artifact_command(
+        self,
+        command_id: str,
+        expected_status_cursor: int,
+    ) -> dict[str, Any]:
+        return self._artifact_control_call(
+            "withdraw",
+            lambda: self.team.withdraw_artifact_command(
+                command_id,
+                int(expected_status_cursor),
+            ),
+        )
+
+    def cancel_artifact_command(
+        self,
+        command_id: str,
+        expected_status_cursor: int,
+    ) -> dict[str, Any]:
+        return self._artifact_control_call(
+            "cancel",
+            lambda: self.team.cancel_artifact_command(
+                command_id,
+                int(expected_status_cursor),
+            ),
+        )
 
     def run_background_maintenance_once(self) -> dict[str, Any]:
         try:
@@ -1327,10 +2012,23 @@ class LocalSidecar:
                 owner_controls = dict(owner_purge)
         # Owner deletion takes priority over low-frequency route maintenance.
         # A throttled (or slow) reconcile must never defer a pending purge ack.
-        maintenance_deadline = (
-            time.monotonic()
-            + event_llm_time_budget_seconds("service_reconcile")
+        maintenance_budget_seconds = min(
+            300.0,
+            event_llm_time_budget_seconds("service_reconcile"),
         )
+        maintenance_started = time.monotonic()
+        maintenance_deadline = maintenance_started + maintenance_budget_seconds
+        discovery_reserve_seconds = background_discovery_reserve_seconds(
+            maintenance_budget_seconds
+        )
+        reconcile_reserve_seconds = (
+            discovery_reserve_seconds
+            * BACKGROUND_RECONCILE_RESERVE_FRACTION
+        )
+        durable_work_deadline = (
+            maintenance_deadline - discovery_reserve_seconds
+        )
+        silence_deadline = maintenance_deadline - reconcile_reserve_seconds
         with llm_budget_scope(
             self.llm_budget,
             owner_user_id=identity.user_id,
@@ -1338,21 +2036,90 @@ class LocalSidecar:
             event_action="service_reconcile",
             deadline_monotonic=maintenance_deadline,
         ):
-            silence = run_stage(
-                "window_long_silence",
-                lambda: self._emit_long_silence_events(identity),
+            with llm_budget_scope(
+                self.llm_budget,
+                owner_user_id=identity.user_id,
+                workspace_id="",
+                event_action="service_reconcile",
+                deadline_monotonic=durable_work_deadline,
+            ):
+                durable_work = run_stage(
+                    "durable_route_work",
+                    lambda: self._drain_due_route_work(
+                        identity,
+                        maintenance_deadline=durable_work_deadline,
+                    ),
+                )
+            if time.monotonic() >= maintenance_deadline:
+                silence = []
+                silence_deferral_reason = "maintenance_deadline_exceeded"
+                silence_maintenance_coverage = []
+                reconcile = {
+                    "status": "partial",
+                    "reason": "maintenance_deadline_exceeded",
+                    "trigger_name": "service_reconcile",
+                    "results": [],
+                    "deadline_deferred_workspace_ids": [
+                        workspace.workspace_id
+                        for workspace in self.state.list_workspaces()
+                        if workspace.enabled
+                    ],
+                }
+            else:
+                if time.monotonic() >= silence_deadline:
+                    silence = []
+                    silence_deferral_reason = (
+                        "silence_phase_deadline_reserved_for_service_reconcile"
+                    )
+                else:
+                    with llm_budget_scope(
+                        self.llm_budget,
+                        owner_user_id=identity.user_id,
+                        workspace_id="",
+                        event_action="service_reconcile",
+                        deadline_monotonic=silence_deadline,
+                    ):
+                        silence = run_stage(
+                            "window_long_silence",
+                            lambda: self._emit_long_silence_events(identity),
+                        )
+                    silence_deferral_reason = pop_active_llm_deferral()
+                silence_maintenance_coverage = (
+                    self._cover_service_reconcile_with_silence(silence)
+                    if isinstance(silence, list)
+                    else []
+                )
+                reconcile = run_stage(
+                    "service_reconcile",
+                    lambda: self.run_context_triggers(
+                        trigger_name="service_reconcile",
+                        all_workspaces=True,
+                    ),
+                )
+        if (
+            isinstance(durable_work, dict)
+            and durable_work.get("status") == "partial"
+        ):
+            stage_failures.append(
+                {
+                    "status": "error",
+                    "stage": "durable_route_work",
+                    "reason": "durable_route_work_partial",
+                    "retry_required": True,
+                }
             )
-            silence_maintenance_coverage = (
-                self._cover_service_reconcile_with_silence(silence)
-                if isinstance(silence, list)
-                else []
-            )
-            reconcile = run_stage(
-                "service_reconcile",
-                lambda: self.run_context_triggers(
-                    trigger_name="service_reconcile",
-                    all_workspaces=True,
-                ),
+        if isinstance(silence, list) and any(
+            str(item.get("central_convergence_status", ""))
+            not in {"", "converged", "not_configured"}
+            for item in silence
+        ):
+            stage_failures.append(
+                {
+                    "status": "error",
+                    "stage": "window_long_silence",
+                    "reason": "central_convergence_partial_after_local_route",
+                    "retry_required": True,
+                }
             )
         if isinstance(reconcile, dict) and reconcile.get("status") == "partial":
             stage_failures.append(
@@ -1363,17 +2130,313 @@ class LocalSidecar:
                     "retry_required": True,
                 }
             )
+        local_handbook_index = run_stage(
+            "local_handbook_index",
+            lambda: self.local_user_handbook.maintenance_rebuild_if_needed(
+                identity.user_id
+            ),
+        )
         return {
             "status": "partial" if stage_failures else "ok",
+            "durable_route_work": durable_work,
             "silence_events": silence,
+            "silence_deferral_reason": silence_deferral_reason,
             "silence_maintenance_coverage": silence_maintenance_coverage,
             "reconcile": reconcile,
             "owner_purge": owner_purge,
             "owner_controls": owner_controls,
             "governance_sync": sync,
             "conversation_retention": conversation_retention,
+            "local_handbook_index": local_handbook_index,
             "stage_failures": stage_failures,
+            "maintenance_time_budget": {
+                "total_seconds": maintenance_budget_seconds,
+                "durable_route_deadline_offset_seconds": (
+                    maintenance_budget_seconds - discovery_reserve_seconds
+                ),
+                "downstream_event_reserve_seconds": (
+                    discovery_reserve_seconds
+                ),
+                "service_reconcile_reserve_seconds": (
+                    reconcile_reserve_seconds
+                ),
+                "durable_route_time_slice_seconds": (
+                    DURABLE_ROUTE_TIME_SLICE_SECONDS
+                ),
+            },
             "completed_at": now_iso(),
+        }
+
+    def _drain_due_route_work(
+        self,
+        identity: Identity,
+        *,
+        maintenance_deadline: float,
+    ) -> dict[str, Any]:
+        """Resume admitted durable work without synthesizing a Route event."""
+
+        routes = self.route_registry.durable_work_routes()
+        by_workspace_id = {
+            workspace.workspace_id: workspace
+            for workspace in self.state.list_workspaces()
+            if workspace.enabled
+        }
+        ordered_ids = self.llm_budget.rotate_workspaces(
+            "durable_route_work",
+            list(by_workspace_id),
+        )
+        workspaces = [by_workspace_id[item] for item in ordered_ids]
+        preparation = self._prepare_governance_prerequisites(
+            identity,
+            workspaces,
+        )
+        route_results: list[dict[str, Any]] = []
+        skipped_workspaces: list[dict[str, Any]] = []
+        deadline_deferred_workspace_ids: list[str] = []
+        deadline_deferred_routes: list[dict[str, str]] = []
+        route_order_by_workspace: dict[str, list[str]] = {}
+        policies = self.state.get_policies()
+        policy_baseline = to_plain(policies)
+
+        for workspace_index, workspace in enumerate(workspaces):
+            if time.monotonic() >= maintenance_deadline:
+                deadline_deferred_workspace_ids = [
+                    item.workspace_id for item in workspaces[workspace_index:]
+                ]
+                break
+            admission = self.window_activity.background_admission(
+                workspace.workspace_id
+            )
+            if not admission["allowed"]:
+                skipped_workspaces.append(
+                    {
+                        "workspace_id": workspace.workspace_id,
+                        "workspace_path": workspace.root_path,
+                        "reason": admission["reason"],
+                        "background_admission": admission,
+                    }
+                )
+                self.llm_budget.advance_workspace_cursor(
+                    "durable_route_work",
+                    workspace.workspace_id,
+                )
+                continue
+
+            def guard() -> None:
+                assert_llm_time_remaining()
+                if to_plain(self.state.get_policies()) != policy_baseline:
+                    raise LeaseLostError(
+                        "route_policy_changed_during_due_dispatch"
+                    )
+                current = self.window_activity.background_admission(
+                    workspace.workspace_id
+                )
+                if not current["allowed"]:
+                    raise LeaseLostError(str(current["reason"]))
+
+            route_by_scope = {route.route_scope: route for route in routes}
+            ordered_route_scopes = self.llm_budget.rotate_fair_items(
+                f"durable_route_work_routes:{workspace.workspace_id}",
+                list(route_by_scope),
+            )
+            workspace_routes = [
+                route_by_scope[route_scope]
+                for route_scope in ordered_route_scopes
+            ]
+            route_order_by_workspace[workspace.workspace_id] = list(
+                ordered_route_scopes
+            )
+            for route_index, route in enumerate(workspace_routes):
+                route_deadline = min(
+                    maintenance_deadline,
+                    time.monotonic() + DURABLE_ROUTE_TIME_SLICE_SECONDS,
+                )
+                try:
+                    with llm_budget_scope(
+                        self.llm_budget,
+                        owner_user_id=identity.user_id,
+                        workspace_id=workspace.workspace_id,
+                        route_scope=route.route_scope,
+                        event_action="service_reconcile",
+                        deadline_monotonic=route_deadline,
+                    ), llm_route_scope(route.route_scope):
+                        guard()
+                        result = route.drain_due_work(
+                            identity,
+                            workspace,
+                            policies,
+                            execution_guard=guard,
+                        )
+                    route_results.append(
+                        {
+                            **dict(result),
+                            "route_scope": route.route_scope,
+                            "workspace_id": workspace.workspace_id,
+                            "workspace_path": workspace.root_path,
+                        }
+                    )
+                except LLMDeadlineExceeded as exc:
+                    route_results.append(
+                        {
+                            "status": "deferred",
+                            "route_scope": route.route_scope,
+                            "workspace_id": workspace.workspace_id,
+                            "workspace_path": workspace.root_path,
+                            "reason": str(exc),
+                            "failure_class": "deadline",
+                            "retry_required": True,
+                            "route_time_slice_seconds": (
+                                DURABLE_ROUTE_TIME_SLICE_SECONDS
+                            ),
+                        }
+                    )
+                except LeaseLostError as exc:
+                    current = self.window_activity.background_admission(
+                        workspace.workspace_id
+                    )
+                    if not current["allowed"]:
+                        skipped_workspaces.append(
+                            {
+                                "workspace_id": workspace.workspace_id,
+                                "workspace_path": workspace.root_path,
+                                "route_scope": route.route_scope,
+                                "reason": str(exc),
+                                "background_admission": current,
+                                "cancelled_during_execution": True,
+                            }
+                        )
+                        break
+                    route_results.append(
+                        {
+                            "status": "error",
+                            "route_scope": route.route_scope,
+                            "workspace_id": workspace.workspace_id,
+                            "workspace_path": workspace.root_path,
+                            "reason": f"{type(exc).__name__}:{exc}",
+                            "retry_required": True,
+                        }
+                    )
+                except Exception as exc:
+                    route_results.append(
+                        {
+                            "status": "error",
+                            "route_scope": route.route_scope,
+                            "workspace_id": workspace.workspace_id,
+                            "workspace_path": workspace.root_path,
+                            "reason": f"{type(exc).__name__}:{exc}",
+                            "retry_required": True,
+                        }
+                    )
+                route_deferral_reason = pop_active_llm_deferral()
+                if route_deferral_reason and route_results:
+                    route_results[-1][
+                        "llm_deferral_reason"
+                    ] = route_deferral_reason
+                self.llm_budget.advance_fair_cursor(
+                    f"durable_route_work_routes:{workspace.workspace_id}",
+                    route.route_scope,
+                )
+                if time.monotonic() >= maintenance_deadline:
+                    deadline_deferred_routes.extend(
+                        {
+                            "workspace_id": workspace.workspace_id,
+                            "route_scope": pending_route.route_scope,
+                        }
+                        for pending_route in workspace_routes[
+                            route_index + 1 :
+                        ]
+                    )
+                    deadline_deferred_workspace_ids = [
+                        item.workspace_id
+                        for item in workspaces[workspace_index + 1 :]
+                    ]
+                    break
+            self.llm_budget.advance_workspace_cursor(
+                "durable_route_work",
+                workspace.workspace_id,
+            )
+            if (
+                deadline_deferred_workspace_ids
+                or time.monotonic() >= maintenance_deadline
+            ):
+                break
+
+        failed = [
+            item
+            for item in route_results
+            if item.get("status") in {"error", "failed", "partial"}
+            or int(item.get("failed_count", 0) or 0) > 0
+        ]
+        deferred = [
+            item
+            for item in route_results
+            if item.get("status") == "deferred"
+            or int(item.get("deferred_count", 0) or 0) > 0
+            or bool(item.get("deferred"))
+        ]
+        route_work_ran = bool(route_results)
+        governance_sync = self._sync_after_route_execution(
+            identity,
+            central_ready=bool(preparation["central_ready"]),
+            route_work_ran=route_work_ran,
+        )
+        central_convergence_status = central_route_convergence_status(
+            team=self.team,
+            registration=preparation["central_registration"],
+            private_project_scopes=preparation["private_project_scopes"],
+            scope_sync=preparation["scope_sync"],
+            governance_sync=(
+                governance_sync
+                if route_work_ran
+                else {"status": "ok"}
+            ),
+        )
+        central_complete = central_convergence_status in {
+            "converged",
+            "not_configured",
+        }
+        return {
+            "status": (
+                "partial"
+                if failed
+                or deferred
+                or deadline_deferred_workspace_ids
+                or deadline_deferred_routes
+                or not central_complete
+                else "ok"
+            ),
+            "routes_considered": [route.route_scope for route in routes],
+            "route_order_by_workspace": route_order_by_workspace,
+            "workspace_count": len(workspaces),
+            "workspaces_attempted": len(
+                {
+                    str(item.get("workspace_id", ""))
+                    for item in route_results
+                    if item.get("workspace_id")
+                }
+            ),
+            "route_results": route_results,
+            "central_registration": preparation["central_registration"],
+            "private_project_scopes": preparation["private_project_scopes"],
+            "scope_sync": preparation["scope_sync"],
+            "governance_sync": governance_sync,
+            "central_convergence_status": central_convergence_status,
+            "routes_failed_or_partial": len(failed),
+            "routes_deferred": len(deferred),
+            "skipped_workspaces": skipped_workspaces,
+            "deadline_deferred_workspace_ids": (
+                deadline_deferred_workspace_ids
+            ),
+            "deadline_deferred_routes": deadline_deferred_routes,
+            "discovery_ran": False,
+            "event_marker_written": False,
+            "event_admission_used": False,
+            "maintenance_deadline_seconds": min(
+                300.0,
+                event_llm_time_budget_seconds("service_reconcile"),
+            ),
+            "route_time_slice_seconds": DURABLE_ROUTE_TIME_SLICE_SECONDS,
+            "workspace_route_cursor_persisted": True,
         }
 
     def _run_conversation_retention_once(self) -> dict[str, Any]:
@@ -1605,6 +2668,8 @@ class LocalSidecar:
         threshold = background_silence_threshold_seconds()
         repeat_interval = background_silence_repeat_interval_seconds(threshold)
         results: list[dict[str, Any]] = []
+        preparations: dict[str, dict[str, Any]] = {}
+        route_workspaces: set[str] = set()
         lease_owner = make_id("silence_worker")
         # Claim immediately before dispatch so a slow Route never leaves a
         # batch of later windows waiting behind it on aging leases.
@@ -1639,6 +2704,13 @@ class LocalSidecar:
                         now_epoch=int(time.time()),
                     )
                 continue
+            preparation = preparations.get(workspace.workspace_id)
+            if preparation is None:
+                preparation = self._prepare_governance_prerequisites(
+                    identity,
+                    [workspace],
+                )
+                preparations[workspace.workspace_id] = preparation
             if admission.get("status") in {
                 "coalesced_running",
                 "covered_by_success",
@@ -1688,6 +2760,7 @@ class LocalSidecar:
                     interval_seconds=30.0,
                 ) as silence_guard:
                     def assert_silence() -> None:
+                        assert_llm_time_remaining()
                         silence_guard.assert_owned()
                         if not renew_silence():
                             silence_guard.mark_lost()
@@ -1722,6 +2795,8 @@ class LocalSidecar:
                         execution_guard=assert_silence,
                         producer_execution_authority=producer_authority,
                     )
+                    if result.get("route_results"):
+                        route_workspaces.add(workspace.workspace_id)
                     assert_silence()
                 success = result.get("status") == "ok"
                 error = "" if success else str(result.get("reason") or result)
@@ -1745,6 +2820,40 @@ class LocalSidecar:
                     "claim_status": claim_status,
                     "dispatch_result": result,
                 }
+            )
+        convergence_by_workspace: dict[str, dict[str, Any]] = {}
+        for workspace_id in sorted(route_workspaces):
+            preparation = preparations[workspace_id]
+            governance_sync = self._sync_after_route_execution(
+                identity,
+                central_ready=bool(preparation["central_ready"]),
+                route_work_ran=True,
+            )
+            convergence = central_route_convergence_status(
+                team=self.team,
+                registration=preparation["central_registration"],
+                private_project_scopes=preparation["private_project_scopes"],
+                scope_sync=preparation["scope_sync"],
+                governance_sync=governance_sync,
+            )
+            convergence_by_workspace[workspace_id] = {
+                "governance_prerequisites": preparation,
+                "governance_sync": governance_sync,
+                "central_convergence_status": convergence,
+                "capability_mode": (
+                    "team"
+                    if convergence == "converged"
+                    else "local_only"
+                    if convergence == "not_configured"
+                    else "team_degraded"
+                ),
+            }
+        for item in results:
+            item.update(
+                convergence_by_workspace.get(
+                    str(item.get("workspace_id", "")),
+                    {},
+                )
             )
         return results
 
@@ -1805,6 +2914,7 @@ class LocalSidecar:
         min_interval_seconds: int | None = None,
         force: bool = False,
         all_workspaces: bool = False,
+        target_route_scopes: frozenset[str] | None = None,
     ) -> dict[str, Any]:
         trigger = normalize_context_trigger(trigger_name)
         config = CONTEXT_TRIGGER_CONFIGS.get(trigger)
@@ -1824,17 +2934,13 @@ class LocalSidecar:
         identity = self.state.get_identity()
         if identity is None:
             return {"status": "identity_required", "trigger_name": trigger}
-        registration = self._register_owner_endpoint(identity)
-        scope_sync = None
-        if registration.get("status") == "ok" and not isinstance(self.team, DisabledTeamClient):
-            try:
-                scope_sync = self.governance_sync.sync_scopes(identity)
-            except Exception as exc:
-                scope_sync = {
-                    "status": "central_unavailable",
-                    "reason": f"{type(exc).__name__}:{exc}",
-                }
         workspaces = self._trigger_target_workspaces(workspace_path, all_workspaces=all_workspaces)
+        preparation = self._prepare_governance_prerequisites(
+            identity,
+            workspaces,
+        )
+        registration = preparation["central_registration"]
+        scope_sync = preparation["scope_sync"]
         if not workspaces:
             return {
                 "status": "ok",
@@ -1862,8 +2968,11 @@ class LocalSidecar:
             )
             workspaces = [by_workspace_id[item] for item in ordered_ids]
         results: list[dict[str, Any]] = []
-        deferred_workspace_ids: list[str] = []
-        llm_budget_exhausted_reason = ""
+        quota_deferred_workspace_ids: list[str] = []
+        deadline_deferred_workspace_ids: list[str] = []
+        llm_quota_exhausted_reason = ""
+        llm_deadline_exceeded_reason = ""
+        workspace_quota_exhaustions: list[dict[str, str]] = []
         candidate_deadline = (
             time.monotonic() + event_llm_time_budget_seconds(trigger)
             if all_workspaces and trigger == "service_reconcile"
@@ -1888,7 +2997,10 @@ class LocalSidecar:
                     maintenance_deadline is not None
                     and time.monotonic() >= maintenance_deadline
                 ):
-                    deferred_workspace_ids = [
+                    llm_deadline_exceeded_reason = (
+                        "maintenance_llm_deadline_exceeded"
+                    )
+                    deadline_deferred_workspace_ids = [
                         item.workspace_id for item in workspaces[index:]
                     ]
                     break
@@ -1900,6 +3012,7 @@ class LocalSidecar:
                             min_interval_seconds=min_interval,
                             force=force,
                             execution_guard=assert_llm_time_remaining,
+                            target_route_scopes=target_route_scopes,
                         )
                     )
                 except Exception as exc:
@@ -1919,13 +3032,26 @@ class LocalSidecar:
                             "service_reconcile",
                             workspace.workspace_id,
                         )
-                exhaustion = pop_active_llm_budget_exhaustion()
-                if exhaustion.startswith(("endpoint_", "maintenance_")):
-                    llm_budget_exhausted_reason = exhaustion
-                    deferred_workspace_ids = [
+                exhaustion = pop_active_llm_deferral()
+                if exhaustion.startswith("endpoint_"):
+                    llm_quota_exhausted_reason = exhaustion
+                    quota_deferred_workspace_ids = [
                         item.workspace_id for item in workspaces[index + 1 :]
                     ]
                     break
+                if exhaustion.startswith("maintenance_"):
+                    llm_deadline_exceeded_reason = exhaustion
+                    deadline_deferred_workspace_ids = [
+                        item.workspace_id for item in workspaces[index + 1 :]
+                    ]
+                    break
+                if exhaustion.startswith("workspace_"):
+                    workspace_quota_exhaustions.append(
+                        {
+                            "workspace_id": workspace.workspace_id,
+                            "reason": exhaustion,
+                        }
+                    )
         executed_count = sum(int(item.get("dispatch_result", {}).get("routes_executed", 0) or 0) for item in results if item.get("status") == "ok")
         skipped = [item for item in results if item.get("status") == "skipped"]
         failed = [
@@ -1934,20 +3060,85 @@ class LocalSidecar:
             if item.get("status") == "error"
             or item.get("dispatch_result", {}).get("status") == "partial"
         ]
+        route_work_ran = any(
+            bool(
+                item.get("dispatch_result", {}).get("route_results", [])
+            )
+            for item in results
+        )
+        governance_sync = self._sync_after_route_execution(
+            identity,
+            central_ready=bool(preparation["central_ready"]),
+            route_work_ran=route_work_ran,
+        )
+        central_convergence_status = central_route_convergence_status(
+            team=self.team,
+            registration=preparation["central_registration"],
+            private_project_scopes=preparation["private_project_scopes"],
+            scope_sync=scope_sync,
+            governance_sync=(
+                governance_sync
+                if route_work_ran
+                else {"status": "ok"}
+            ),
+        )
+        central_complete = central_convergence_status in {
+            "converged",
+            "not_configured",
+        }
+        local_handbook_index = self._maintain_local_user_handbook(
+            identity.user_id
+        )
         return {
-            "status": "partial" if failed else "ok",
+            "status": (
+                "partial"
+                if failed
+                or quota_deferred_workspace_ids
+                or deadline_deferred_workspace_ids
+                or not central_complete
+                else "ok"
+            ),
             "trigger_name": trigger,
             "description": config["description"],
             "all_workspaces": all_workspaces,
             "workspace_count": len(workspaces),
             "workspaces_attempted": len(results),
-            "workspaces_budget_deferred": len(deferred_workspace_ids),
-            "budget_deferred_workspace_ids": deferred_workspace_ids,
-            "llm_budget_exhausted_reason": llm_budget_exhausted_reason,
+            "workspaces_quota_deferred": len(
+                quota_deferred_workspace_ids
+            ),
+            "quota_deferred_workspace_ids": quota_deferred_workspace_ids,
+            "workspaces_deadline_deferred": len(
+                deadline_deferred_workspace_ids
+            ),
+            "deadline_deferred_workspace_ids": (
+                deadline_deferred_workspace_ids
+            ),
+            "llm_quota_exhausted_reason": llm_quota_exhausted_reason,
+            "llm_deadline_exceeded_reason": llm_deadline_exceeded_reason,
+            "workspace_quota_exhaustions": workspace_quota_exhaustions,
             "routes_executed": executed_count,
             "routes_skipped": len(skipped),
             "workspaces_failed": len(failed),
             "scope_sync": scope_sync,
+            "central_registration": registration,
+            "private_project_scopes": preparation[
+                "private_project_scopes"
+            ],
+            "governance_sync": governance_sync,
+            "central_convergence_status": central_convergence_status,
+            "capability_mode": (
+                "team"
+                if central_convergence_status == "converged"
+                else "local_only"
+                if central_convergence_status == "not_configured"
+                else "team_degraded"
+            ),
+            "local_handbook_index": local_handbook_index,
+            "target_route_scopes": (
+                sorted(target_route_scopes)
+                if target_route_scopes is not None
+                else []
+            ),
             "results": results,
             "does_not_watch_files": True,
             "does_not_poll": True,
@@ -1968,6 +3159,7 @@ class LocalSidecar:
         min_interval_seconds: int,
         force: bool,
         execution_guard: Any | None = None,
+        target_route_scopes: frozenset[str] | None = None,
     ) -> dict[str, Any]:
         outer_guard = execution_guard or (lambda: None)
         outer_guard()
@@ -1996,6 +3188,7 @@ class LocalSidecar:
                 },
                 activation="explicit_context",
                 execution_guard=outer_guard,
+                target_route_scopes=target_route_scopes,
             )
             self._record_context_trigger_run(
                 workspace=workspace,
@@ -2077,6 +3270,7 @@ class LocalSidecar:
                         else "explicit_context"
                     ),
                     execution_guard=assert_admission,
+                    target_route_scopes=target_route_scopes,
                 )
                 assert_admission()
             dispatch_success = dispatch_result.get("status") == "ok"
@@ -2361,7 +3555,6 @@ class LocalSidecar:
             status="online",
             url=self.owner_endpoint_url,
             token=self.owner_endpoint_token,
-            enrollment_credential=self.owner_endpoint_enrollment_credential,
         )
 
     def revoke_context_resource(self, resource_id: str) -> dict[str, Any]:
@@ -2408,13 +3601,23 @@ class LocalSidecar:
         workspace_path: str = ".",
         limit: int = 10,
     ) -> dict[str, Any]:
+        query_contract = validate_search_query(query)
         identity = self.state.get_identity()
         if identity is None:
             return identity_required_for_central_usage(query=query, workspace_path=workspace_path)
         workspace = self.state.find_workspace(workspace_path=Path(workspace_path), exact=True)
         try:
             PolicyGate(self.state.get_policies()).require(
-                ContextEvent(identity.user_id, "recommend", "local_sidecar", workspace_path=workspace_path, payload={"query": query, "scope": scope}),
+                ContextEvent(
+                    identity.user_id,
+                    "recommend",
+                    "local_sidecar",
+                    workspace_path=workspace_path,
+                    payload={
+                        **query_contract.audit_fields(),
+                        "scope": scope,
+                    },
+                ),
                 identity=identity,
                 workspace=workspace,
             )
@@ -2423,20 +3626,60 @@ class LocalSidecar:
         local = self.state.list_resources_for_access(identity, workspace)
         local_candidates = self.recommender.recommend(local, identity, workspace, query=query, scope=scope, limit=limit)
         central_result, cache_status = self._central_search_resources(identity, workspace, query=query, scope=scope, limit=max(limit * 2, limit))
-        candidates = merge_candidate_payloads(local_candidates, central_result.get("resources", []), limit)
+        candidates = merge_candidate_payloads(
+            local_candidates,
+            central_result.get("resources", []),
+            limit,
+            local_artifact_registry=self.local_artifact_registry,
+        )
         central_search = {
             "status": central_result.get("status", ""),
+            "reason": central_result.get("reason", ""),
+            "retryable": bool(central_result.get("retryable", False)),
+            "partial_reasons": list(
+                central_result.get("partial_reasons", [])
+            ),
             "catalog_version": central_result.get("catalog_version", ""),
             "permission_version": central_result.get("permission_version", ""),
+            "design_evolution_judgment": dict(
+                central_result.get("design_evolution_judgment", {})
+            ),
         }
-        if central_result.get("status") == "ok":
-            central_search["source_statistics"] = central_result[
-                "source_statistics"
-            ]
-            central_search["truncated"] = central_result["truncated"]
-        self.audit.record("recommend", identity.user_id, "recommend", "allow", "returned_candidates", payload={"count": len(candidates), "query": query})
+        if isinstance(central_result.get("source_statistics"), Mapping):
+            central_search["source_statistics"] = dict(
+                central_result["source_statistics"]
+            )
+            central_search["truncated"] = bool(
+                central_result.get("truncated", False)
+            )
+        central_status = str(central_result.get("status", ""))
+        overall_status = "ok" if central_status == "ok" else "partial"
+        self.audit.record(
+            "recommend",
+            identity.user_id,
+            "recommend",
+            "allow",
+            "returned_candidates",
+            payload={
+                "count": len(candidates),
+                **query_contract.audit_fields(),
+            },
+        )
         return {
-            "status": "ok",
+            "status": overall_status,
+            "reason": (
+                ""
+                if overall_status == "ok"
+                else str(
+                    central_result.get("reason")
+                    or central_status
+                    or "central_search_partial"
+                )
+            ),
+            "retryable": bool(central_result.get("retryable", False)),
+            "partial_reasons": list(
+                central_result.get("partial_reasons", [])
+            ),
             "resources": candidates,
             "resource_source": "central_search_index",
             "search_engine": central_result.get("search_engine", "central_index"),
@@ -2444,6 +3687,9 @@ class LocalSidecar:
             "does_not_return_raw_text": True,
             "central_search_cache": cache_status,
             "central_search": central_search,
+            "design_evolution_judgment": dict(
+                central_result.get("design_evolution_judgment", {})
+            ),
             "requires_user_confirmation": False,
             "next_step_hint": "按任务需要选择候选资源并调用 get_context_pack；不需要走人工审核。",
         }
@@ -2464,7 +3710,9 @@ class LocalSidecar:
             "inspect_user_context",
             identity.user_id,
             "inspect_user_context",
-            "allow" if result.get("status") in {"ok", "not_found"} else "deny",
+            "allow"
+            if result.get("status") in {"ok", "not_found", "partial"}
+            else "deny",
             str(result.get("status") or ""),
             payload={
                 "target_user_id": target_user_id,
@@ -2495,25 +3743,25 @@ class LocalSidecar:
             raise ValueError("handbook_include_inferred_boolean_required")
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise ValueError("handbook_limit_positive_integer_required")
+        term_values = handbook_string_list(terms, "terms")
+        validate_search_query(text, reason_prefix="handbook_query")
+        query_contract = validate_search_query(
+            " ".join([text, *term_values]),
+            reason_prefix="handbook_query",
+        )
         identity = self.state.get_identity()
         if identity is None:
             return identity_required_for_central_usage(
                 query=text or " ".join(terms or []),
             )
-        if not self.state.get_policies().team_broker_enabled:
-            return {
-                "status": "disabled",
-                "reason": "team_broker_disabled",
-                "owner_user_id": owner_user_id,
-                "results": [],
-            }
+        policies = self.state.get_policies()
         query_payload = {
             "owner_user_id": owner_user_id,
             "question_type": question_type,
             "text": text,
             "resource_types": handbook_string_list(resource_types, "resource_types"),
             "work_domains": handbook_string_list(work_domains, "work_domains"),
-            "terms": handbook_string_list(terms, "terms"),
+            "terms": term_values,
             "problem_types": handbook_string_list(problem_types, "problem_types"),
             "question_types": handbook_string_list(question_types, "question_types"),
             "component_roles": handbook_string_list(component_roles, "component_roles"),
@@ -2525,85 +3773,434 @@ class LocalSidecar:
                 default=["clean"],
             ),
         }
-        result = self.team.search_user_handbook(query_payload, limit=limit)
+        local_result = (
+            self.local_user_handbook.search(
+                identity.user_id,
+                query_payload,
+                limit=limit,
+            )
+            if owner_user_id == identity.user_id
+            else {
+                "status": "not_applicable",
+                "reason": "non_owner_local_handbook_not_applicable",
+                "retryable": False,
+                "results": [],
+                "count": 0,
+                "candidate_scan_budget": 0,
+                "candidate_scanned": 0,
+                "truncated": False,
+                "index_kind": "",
+                "catalog_version": "",
+            }
+        )
+        if not policies.team_broker_enabled:
+            central_result: dict[str, Any] = {
+                "status": "disabled",
+                "reason": "team_broker_disabled",
+                "retryable": False,
+                "results": [],
+                "count": 0,
+                "candidate_scan_budget": 0,
+                "candidate_scanned": 0,
+                "truncated": False,
+                "index_kind": "",
+                "catalog_version": "",
+            }
+        else:
+            try:
+                raw_central = self.team.search_user_handbook(
+                    query_payload,
+                    limit=limit,
+                )
+                if not isinstance(raw_central, Mapping) or not isinstance(
+                    raw_central.get("results", []), list
+                ):
+                    raise ValueError(
+                        "handbook_central_search_response_invalid"
+                    )
+                central_result = _validate_central_handbook_search_response(
+                    raw_central
+                )
+            except Exception as exc:
+                central_result = _unavailable_handbook_search(exc)
+
+        central_items: list[dict[str, Any]] = []
+        if central_result.get("status") not in {
+            "broker_unavailable",
+            "central_unavailable",
+        }:
+            try:
+                for source_rank, raw in enumerate(
+                    central_result.get("results", [])
+                ):
+                    if not isinstance(raw, Mapping):
+                        raise ValueError(
+                            "handbook_central_search_item_invalid"
+                        )
+                    item = dict(raw)
+                    selector = validate_user_handbook_read_selector(
+                        item.get("handbook_read_selector")
+                    )
+                    if (
+                        selector["source"] != "central"
+                        or selector["owner_user_id"]
+                        != str(item.get("owner_user_id", ""))
+                        or selector["canonical_resource_id"]
+                        != str(item.get("canonical_resource_id", ""))
+                        or int(selector["exact_revision"])
+                        != int(item.get("resolved_revision", 0) or 0)
+                        or selector["expected_content_hash"]
+                        != str(item.get("content_hash", ""))
+                        or selector["scope_ref"]
+                        != str(item.get("scope_ref", ""))
+                        or selector["grant_id"]
+                        != str(item.get("grant_id", ""))
+                    ):
+                        raise ValueError(
+                            "handbook_central_search_selector_invalid"
+                        )
+                    item["handbook_read_selector"] = selector
+                    item["_source_rank"] = source_rank
+                    item["_source_kind"] = "central"
+                    central_items.append(item)
+            except (TypeError, ValueError) as exc:
+                central_result = _unavailable_handbook_search(exc)
+                central_items = []
+
+        local_items: list[dict[str, Any]] = []
+        try:
+            for source_rank, raw in enumerate(local_result.get("results", [])):
+                if not isinstance(raw, Mapping):
+                    raise ValueError("handbook_local_search_item_invalid")
+                item = dict(raw)
+                selector = validate_user_handbook_read_selector(
+                    item.get("handbook_read_selector")
+                )
+                if (
+                    selector["source"] != "local"
+                    or selector["owner_user_id"] != identity.user_id
+                    or selector["local_resource_id"]
+                    != str(item.get("local_resource_id", ""))
+                    or int(selector["local_revision"])
+                    != int(item.get("local_revision", 0) or 0)
+                    or selector["local_content_hash"]
+                    != str(item.get("local_content_hash", ""))
+                ):
+                    raise ValueError("handbook_local_search_selector_invalid")
+                item["handbook_read_selector"] = selector
+                item["_source_rank"] = source_rank
+                item["_source_kind"] = "local"
+                local_items.append(item)
+        except (TypeError, ValueError):
+            local_result = {
+                **dict(local_result),
+                "status": "unknown",
+                "reason": "local_handbook_search_index_unavailable",
+                "results": [],
+                "count": 0,
+            }
+            local_items = []
+
+        merged: dict[str, dict[str, Any]] = {}
+        for item in central_items:
+            selector = item["handbook_read_selector"]
+            key = (
+                f"central:{selector['canonical_resource_id']}:"
+                f"{selector['exact_revision']}:"
+                f"{selector['expected_content_hash']}:"
+                f"{selector['scope_ref']}:{selector['grant_id']}"
+            )
+            merged[key] = item
+
+        central_health = handbook_search_source_health(central_result)
+        local_health = handbook_search_source_health(local_result)
+        central_available = central_health["healthy"]
+        for local_item in local_items:
+            selector = local_item["handbook_read_selector"]
+            canonical_base = dict(local_item.get("canonical_base", {}))
+            canonical_id = str(
+                canonical_base.get("canonical_resource_id", "")
+            )
+            matching = [
+                (key, item)
+                for key, item in merged.items()
+                if canonical_id
+                and str(item.get("canonical_resource_id", ""))
+                == canonical_id
+            ]
+            exact_matching = [
+                (key, item)
+                for key, item in matching
+                if int(canonical_base.get("exact_revision", 0) or 0)
+                == int(item["handbook_read_selector"]["exact_revision"])
+                and str(
+                    canonical_base.get("expected_content_hash", "")
+                )
+                == str(
+                    item["handbook_read_selector"][
+                        "expected_content_hash"
+                    ]
+                )
+            ]
+            if (
+                exact_matching
+                and local_item.get("binding_status") == "bound"
+                and local_item.get("maintenance_state") == "clean"
+            ):
+                key, central_item = exact_matching[0]
+                merged[key] = {
+                    **central_item,
+                    **local_item,
+                    "canonical_resource_id": canonical_id,
+                    "resolved_revision": int(
+                        canonical_base["exact_revision"]
+                    ),
+                    "content_hash": str(
+                        canonical_base["expected_content_hash"]
+                    ),
+                    "handbook_read_selector": selector,
+                    "central_snapshot_available": True,
+                    "_source_rank": min(
+                        int(central_item.get("_source_rank", 0) or 0),
+                        int(local_item.get("_source_rank", 0) or 0),
+                    ),
+                }
+                continue
+            if matching and central_available:
+                pending = {
+                    key: local_item.get(key)
+                    for key in (
+                        "candidate_ref_id",
+                        "local_resource_id",
+                        "local_revision",
+                        "local_content_hash",
+                        "binding_status",
+                        "maintenance_state",
+                        "canonical_base",
+                        "handbook_read_selector",
+                    )
+                }
+                for key, central_item in matching:
+                    merged[key] = {
+                        **central_item,
+                        "pending_local_branch": pending,
+                    }
+                continue
+            key = (
+                f"local:{selector['local_resource_id']}:"
+                f"{selector['local_revision']}:"
+                f"{selector['local_content_hash']}"
+            )
+            if not central_available:
+                local_item["central_freshness_unverified"] = True
+                local_item["central_freshness_reason"] = str(
+                    central_health["reason"]
+                )
+                if canonical_id:
+                    local_item["canonical_freshness_unverified"] = True
+            merged[key] = local_item
+        ranked_internal = sorted(
+            merged.values(),
+            key=lambda item: (
+                int(item.get("_source_rank", 0) or 0),
+                -int(item.get("rank_score", 0) or 0),
+                0 if item.get("_source_kind") == "central" else 1,
+                str(item.get("candidate_ref_id", "")),
+            ),
+        )[: max(1, min(int(limit), 20))]
+        ranked = [
+            {
+                key: value
+                for key, value in item.items()
+                if not key.startswith("_source_")
+            }
+            for item in ranked_internal
+        ]
+        source_partial = not bool(local_health["healthy"]) or not bool(
+            central_health["healthy"]
+        )
+        partial_reasons = [
+            str(item["reason"])
+            for item in (local_health, central_health)
+            if not item["healthy"] and str(item["reason"])
+        ]
+        result = {
+            "status": (
+                "partial"
+                if source_partial
+                else "ok"
+                if ranked
+                else "unknown"
+            ),
+            "reason": (
+                "handbook_search_sources_partial:"
+                + ",".join(partial_reasons)
+                if source_partial
+                else ""
+                if ranked
+                else str(
+                    central_result.get("reason")
+                    or local_result.get("reason")
+                    or "insufficient_owner_specific_evidence"
+                )
+            ),
+            "retryable": bool(
+                local_health["retryable"]
+                or central_health["retryable"]
+            ),
+            "partial_reasons": partial_reasons,
+            "owner_user_id": owner_user_id,
+            "results": ranked,
+            "count": len(ranked),
+            "candidate_scan_budget": int(
+                local_result.get("candidate_scan_budget", 0) or 0
+            )
+            + int(central_result.get("candidate_scan_budget", 0) or 0),
+            "candidate_scanned": int(
+                local_result.get("candidate_scanned", 0) or 0
+            )
+            + int(central_result.get("candidate_scanned", 0) or 0),
+            "truncated": bool(local_result.get("truncated", False))
+            or bool(central_result.get("truncated", False)),
+            "catalog_version": (
+                f"local:{local_result.get('catalog_version', '')}|"
+                f"central:{central_result.get('catalog_version', '')}"
+            ),
+            "sources": {
+                "local": handbook_search_source_payload(local_result),
+                "central": handbook_search_source_payload(
+                    central_result
+                ),
+            },
+            "raw_evidence_read": False,
+        }
         self.audit.record(
             "search_user_handbook",
             identity.user_id,
             "search_user_handbook",
-            "allow" if result.get("status") in {"ok", "unknown"} else "deny",
+            "allow"
+            if result.get("status") in {"ok", "unknown", "partial"}
+            else "deny",
             str(result.get("status", "")),
             payload={
                 "owner_user_id": owner_user_id,
                 "result_count": int(result.get("count", 0) or 0),
                 "governed_scope_ref": governed_scope_ref,
+                **query_contract.audit_fields(),
             },
         )
         return result
 
     def read_user_handbook_card(
         self,
-        canonical_resource_id: str,
+        handbook_read_selector: Mapping[str, Any],
         *,
-        exact_revision: int,
-        expected_content_hash: str,
         operation: str = "full_text",
-        scope_ref: str = "",
-        grant_id: str = "",
         start_line: int = 1,
         line_count: int = 80,
         query: str = "",
     ) -> dict[str, Any]:
-        if isinstance(exact_revision, bool) or not isinstance(exact_revision, int) or exact_revision < 1:
-            raise ValueError("handbook_exact_revision_positive_integer_required")
-        if re.fullmatch(r"sha256:[0-9a-f]{64}", expected_content_hash or "") is None:
-            raise ValueError("handbook_expected_content_hash_required")
+        selected = validate_user_handbook_read_selector(
+            handbook_read_selector
+        )
         if operation not in {"summary", "search", "line_range", "full_text"}:
             raise ValueError("handbook_read_operation_invalid")
-        if bool(scope_ref) != bool(grant_id):
-            raise ValueError("handbook_scope_and_grant_pair_required")
+        if operation == "search":
+            validate_search_query(
+                query,
+                allow_empty=False,
+                reason_prefix="handbook_query",
+            )
         for field, value in (("start_line", start_line), ("line_count", line_count)):
-            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < 1
+                or (field == "line_count" and value > 500)
+            ):
                 raise ValueError(f"handbook_{field}_positive_integer_required")
         identity = self.state.get_identity()
         if identity is None:
             return identity_required_for_central_usage(query=query)
-        if not self.state.get_policies().team_broker_enabled:
+        if selected["source"] == "local":
+            result = self.local_user_handbook.read_exact(
+                identity.user_id,
+                selected,
+                operation=operation,
+                query=query,
+                start_line=start_line,
+                line_count=line_count,
+            )
+            target_id = str(selected["local_resource_id"])
+            exact_value = int(selected["local_revision"])
+        elif not self.state.get_policies().team_broker_enabled:
             return {
-                "status": "disabled",
+                "status": "owner_offline",
                 "reason": "team_broker_disabled",
-                "canonical_resource_id": canonical_resource_id,
+                "handbook_read_selector": selected,
             }
-        request = {
-            "canonical_resource_id": canonical_resource_id,
-            "exact_revision": int(exact_revision),
-            "expected_content_hash": expected_content_hash,
-            "operation": operation,
-            "scope_ref": scope_ref,
-            "grant_id": grant_id,
-            "start_line": int(start_line),
-            "line_count": int(line_count),
-            "query": query,
-        }
-        result = dict(self.team.read_user_handbook_card(request))
-        if result.get("status") == "readable_now" and (
-            str(result.get("canonical_resource_id", ""))
-            != canonical_resource_id
-            or int(result.get("exact_revision", 0) or 0) != int(exact_revision)
-            or int(result.get("resolved_revision", 0) or 0)
-            != int(exact_revision)
-            or str(result.get("content_hash", "")) != expected_content_hash
-            or str(result.get("scope_ref", "")) != scope_ref
-            or str(result.get("grant_id", "")) != grant_id
-            or str(result.get("operation", "")) != operation
-        ):
-            result = {
-                "status": "needs_permission",
-                "reason": "handbook_exact_selector_mismatch",
-                "canonical_resource_id": canonical_resource_id,
-                "exact_revision": int(exact_revision),
-                "scope_ref": scope_ref,
-                "grant_id": grant_id,
+        else:
+            request = {
+                "canonical_resource_id": selected["canonical_resource_id"],
+                "exact_revision": int(selected["exact_revision"]),
+                "expected_content_hash": selected[
+                    "expected_content_hash"
+                ],
+                "operation": operation,
+                "scope_ref": selected["scope_ref"],
+                "grant_id": selected["grant_id"],
+                "start_line": int(start_line),
+                "line_count": int(line_count),
+                "query": query,
             }
+            try:
+                raw_result = self.team.read_user_handbook_card(request)
+                if not isinstance(raw_result, Mapping):
+                    raise ValueError(
+                        "handbook_central_read_response_invalid"
+                    )
+                result = _validate_central_handbook_read_response(
+                    raw_result,
+                    selected,
+                    requester_user_id=identity.user_id,
+                )
+            except Exception as exc:
+                result = handbook_read_exception_payload(exc, selected)
+            if result.get("status") in {
+                "broker_unavailable",
+                "central_unavailable",
+            }:
+                result = {
+                    "status": "owner_offline",
+                    "reason": "central_unavailable",
+                    "handbook_read_selector": selected,
+                }
+            if result.get("status") == "readable_now" and (
+                str(result.get("canonical_resource_id", ""))
+                != selected["canonical_resource_id"]
+                or int(result.get("exact_revision", 0) or 0)
+                != int(selected["exact_revision"])
+                or int(result.get("resolved_revision", 0) or 0)
+                != int(selected["exact_revision"])
+                or str(result.get("content_hash", ""))
+                != selected["expected_content_hash"]
+                or str(result.get("scope_ref", ""))
+                != selected["scope_ref"]
+                or str(result.get("grant_id", ""))
+                != selected["grant_id"]
+                or str(result.get("operation", "")) != operation
+                or str(result.get("owner_user_id", ""))
+                != selected["owner_user_id"]
+            ):
+                result = {
+                    "status": "needs_permission",
+                    "reason": "handbook_exact_selector_mismatch",
+                    "handbook_read_selector": selected,
+                }
+            else:
+                result["handbook_read_selector"] = selected
+            target_id = str(selected["canonical_resource_id"])
+            exact_value = int(selected["exact_revision"])
         self.audit.record(
             "read_user_handbook_card",
             identity.user_id,
@@ -2611,32 +4208,27 @@ class LocalSidecar:
             "allow" if result.get("status") == "readable_now" else "deny",
             str(result.get("status", "")),
             payload={
-                "canonical_resource_id": canonical_resource_id,
-                "exact_revision": int(exact_revision),
-                "scope_ref": scope_ref,
+                "resource_id": target_id,
+                "exact_revision": exact_value,
+                "source": selected["source"],
             },
         )
         return result
 
     def resolve_user_handbook_step_components(
         self,
-        canonical_resource_id: str,
+        handbook_read_selector: Mapping[str, Any],
         *,
-        exact_revision: int,
-        expected_content_hash: str,
         step_key: str,
         operation: str,
-        scope_ref: str = "",
-        grant_id: str = "",
         query: str = "",
         start_line: int = 1,
         line_count: int = 80,
         max_results: int = 20,
     ) -> dict[str, Any]:
-        if isinstance(exact_revision, bool) or not isinstance(exact_revision, int) or exact_revision < 1:
-            raise ValueError("handbook_exact_revision_positive_integer_required")
-        if re.fullmatch(r"sha256:[0-9a-f]{64}", expected_content_hash or "") is None:
-            raise ValueError("handbook_expected_content_hash_required")
+        selected = validate_user_handbook_read_selector(
+            handbook_read_selector
+        )
         if not step_key.strip():
             raise ValueError("handbook_component_step_key_required")
         if operation not in {
@@ -2647,8 +4239,12 @@ class LocalSidecar:
             "full_text",
         }:
             raise ValueError("handbook_component_operation_invalid")
-        if operation == "search" and not query.strip():
-            raise ValueError("handbook_component_query_required")
+        if operation == "search":
+            validate_search_query(
+                query,
+                allow_empty=False,
+                reason_prefix="handbook_component_query",
+            )
         if operation == "line_range" and (
             isinstance(start_line, bool)
             or not isinstance(start_line, int)
@@ -2667,22 +4263,39 @@ class LocalSidecar:
         identity = self.state.get_identity()
         if identity is None:
             return identity_required_for_central_usage(query=step_key)
-        if not self.state.get_policies().team_broker_enabled:
-            return {
-                "status": "disabled",
+        if selected["source"] == "local":
+            result = self._resolve_local_user_handbook_step_components(
+                identity,
+                selected,
+                step_key=step_key,
+                operation=operation,
+                query=query,
+                start_line=start_line,
+                line_count=line_count,
+                max_results=max_results,
+            )
+            target_id = str(selected["local_resource_id"])
+            exact_value = int(selected["local_revision"])
+        elif not self.state.get_policies().team_broker_enabled:
+            result = {
+                "status": "owner_offline",
                 "reason": "team_broker_disabled",
-                "canonical_resource_id": canonical_resource_id,
                 "components": [],
+                "handbook_read_selector": selected,
             }
-        result = self.team.resolve_user_handbook_step_components(
-            {
-                "canonical_resource_id": canonical_resource_id,
-                "exact_revision": int(exact_revision),
-                "expected_content_hash": expected_content_hash,
+            target_id = str(selected["canonical_resource_id"])
+            exact_value = int(selected["exact_revision"])
+        else:
+            request = {
+                "canonical_resource_id": selected["canonical_resource_id"],
+                "exact_revision": int(selected["exact_revision"]),
+                "expected_content_hash": selected[
+                    "expected_content_hash"
+                ],
                 "step_key": step_key,
                 "operation": operation,
-                "scope_ref": scope_ref,
-                "grant_id": grant_id,
+                "scope_ref": selected["scope_ref"],
+                "grant_id": selected["grant_id"],
                 **(
                     {"query": query, "max_results": max_results}
                     if operation == "search"
@@ -2694,7 +4307,40 @@ class LocalSidecar:
                     else {}
                 ),
             }
-        )
+            try:
+                raw_result = (
+                    self.team.resolve_user_handbook_step_components(
+                        request
+                    )
+                )
+                if not isinstance(raw_result, Mapping):
+                    raise ValueError(
+                        "handbook_component_response_invalid"
+                    )
+                result = _validate_central_handbook_component_response(
+                    raw_result,
+                    selected,
+                    step_key=step_key,
+                    operation=operation,
+                )
+            except Exception as exc:
+                result = {
+                    "status": "owner_offline",
+                    "reason": f"central_unavailable:{type(exc).__name__}",
+                    "components": [],
+                }
+            if result.get("status") in {
+                "broker_unavailable",
+                "central_unavailable",
+            }:
+                result = {
+                    "status": "owner_offline",
+                    "reason": "central_unavailable",
+                    "components": [],
+                }
+            result["handbook_read_selector"] = selected
+            target_id = str(selected["canonical_resource_id"])
+            exact_value = int(selected["exact_revision"])
         self.audit.record(
             "resolve_user_handbook_step_components",
             identity.user_id,
@@ -2702,8 +4348,9 @@ class LocalSidecar:
             "allow" if result.get("status") == "ok" else "deny",
             str(result.get("status", "")),
             payload={
-                "canonical_resource_id": canonical_resource_id,
-                "exact_revision": int(exact_revision),
+                "resource_id": target_id,
+                "exact_revision": exact_value,
+                "source": selected["source"],
                 "step_key": step_key,
                 "component_count": int(result.get("component_count", 0) or 0),
                 "operation": operation,
@@ -2711,12 +4358,502 @@ class LocalSidecar:
         )
         return result
 
-    def inspect_context_resource(self, resource_id: str, workspace_path: str = ".") -> dict[str, Any]:
+    def _resolve_local_user_handbook_step_components(
+        self,
+        identity: Identity,
+        selector: Mapping[str, Any],
+        *,
+        step_key: str,
+        operation: str,
+        query: str,
+        start_line: int,
+        line_count: int,
+        max_results: int,
+    ) -> dict[str, Any]:
+        snapshot = self.local_user_handbook.exact_revision_manifest(
+            identity.user_id,
+            selector,
+        )
+        if snapshot.get("status") != "ok":
+            return {
+                **snapshot,
+                "components": [],
+                "component_count": 0,
+            }
+        if snapshot.get("resource_type") != "user_method_playbook":
+            raise ValueError("handbook_components_require_method_playbook")
+        manifest = dict(snapshot.get("manifest", {}))
+        components = [
+            dict(item)
+            for item in manifest.get("method_components", [])
+            if isinstance(item, Mapping)
+            and str(item.get("step_key", "")) == step_key
+        ][:50]
+        resolved = [
+            self._resolve_local_user_handbook_component(
+                identity,
+                item,
+                operation=operation,
+                query=query,
+                start_line=start_line,
+                line_count=line_count,
+                max_results=max_results,
+            )
+            for item in components
+        ]
+        return {
+            "status": "ok",
+            "source": "local",
+            "local_resource_id": selector["local_resource_id"],
+            "local_revision": selector["local_revision"],
+            "local_content_hash": selector["local_content_hash"],
+            "step_key": step_key,
+            "operation": operation,
+            "components": resolved,
+            "component_count": len(resolved),
+            "lazy_step_only": True,
+            "handbook_read_selector": dict(selector),
+            "raw_evidence_read": False,
+        }
+
+    def _resolve_local_user_handbook_component(
+        self,
+        identity: Identity,
+        component: Mapping[str, Any],
+        *,
+        operation: str,
+        query: str,
+        start_line: int,
+        line_count: int,
+        max_results: int,
+    ) -> dict[str, Any]:
+        safe = {
+            key: component.get(key, "")
+            for key in (
+                "component_ref_id",
+                "step_key",
+                "component_slot_key",
+                "component_role",
+                "component_kind",
+                "requiredness",
+                "purpose",
+                "input_contract",
+                "output_contract",
+                "quality_contract",
+                "substitution_contract",
+                "content_strategy",
+            )
+        }
+        requiredness = str(component.get("requiredness", "required"))
+        artifact_ref = component.get("artifact_ref", {})
+        availability = "missing"
+        payload: dict[str, Any] = {}
+        artifact_ref_kind = (
+            str(artifact_ref.get("identity_kind", ""))
+            if isinstance(artifact_ref, Mapping)
+            else ""
+        )
+        if (
+            isinstance(artifact_ref, Mapping)
+            and artifact_ref_kind in {"local_artifact", "canonical_artifact"}
+        ):
+            local_id = str(artifact_ref.get("local_artifact_id", ""))
+            expected_revision = int(
+                component.get(
+                    "expected_local_artifact_record_revision", 0
+                )
+                or 0
+            )
+            expected_hash = str(
+                component.get("expected_full_content_digest", "")
+            )
+            record = self.local_artifact_registry.get_record(local_id)
+            if record is None:
+                availability = "missing"
+            elif (
+                record.get("principal_user_id") != identity.user_id
+                or record.get("principal_endpoint_id")
+                != identity.local_device_id
+            ):
+                availability = "permission_required"
+            elif record.get("lifecycle_status") != "active":
+                availability = "missing"
+            elif (
+                int(record.get("record_revision", 0) or 0)
+                != expected_revision
+                or str(
+                    dict(record.get("source_version", {})).get(
+                        "full_content_digest", ""
+                    )
+                )
+                != expected_hash
+            ):
+                availability = "stale"
+            else:
+                owner_scope = (
+                    self.scope_directory.resolve_owner_private_scope(
+                        AuthenticatedPrincipal.from_identity(identity)
+                    )
+                )
+                views = [
+                    dict(item)
+                    for item in dict(record.get("route_views", {})).values()
+                    if item.get("route_scope") == "user_distillation"
+                    and item.get("scope_ref") == owner_scope.scope_ref
+                    and item.get("lifecycle_status") == "active"
+                    and int(item.get("source_record_revision", 0) or 0)
+                    == expected_revision
+                    and item.get("full_content_digest") == expected_hash
+                ]
+                claim = dict(
+                    dict(record.get("route_claims", {})).get(
+                        "user_distillation", {}
+                    )
+                )
+                expected_endpoint_ref = stable_id(
+                    "endpoint-artifact-binding",
+                    f"{identity.user_id}:{identity.local_device_id}:{local_id}",
+                )
+                supplied_endpoint_ref = str(
+                    artifact_ref.get("endpoint_scoped_binding_ref", "")
+                )
+                active_bindings = [
+                    dict(item)
+                    for item in record.get("bindings", [])
+                    if item.get("binding_status") == "active"
+                    and item.get("binding_id")
+                ]
+                exact_binding = len(active_bindings) == 1
+                if artifact_ref_kind == "local_artifact":
+                    exact_binding = (
+                        exact_binding
+                        and supplied_endpoint_ref == expected_endpoint_ref
+                    )
+                else:
+                    view = views[0] if len(views) == 1 else {}
+                    canonical = dict(
+                        dict(record.get("canonical_views", {})).get(
+                            str(view.get("artifact_view_id", "")),
+                            {},
+                        )
+                    )
+                    exact_binding = exact_binding and bool(canonical) and (
+                        canonical.get("status") == "bound"
+                        and canonical.get("artifact_view_id")
+                        == view.get("artifact_view_id")
+                        and int(
+                            canonical.get("artifact_view_revision", 0) or 0
+                        )
+                        == int(view.get("view_revision", 0) or 0)
+                        and canonical.get("route_scope")
+                        == artifact_ref.get("route_scope")
+                        == "user_distillation"
+                        and canonical.get("view_scope_ref")
+                        == artifact_ref.get("governed_scope_ref")
+                        == owner_scope.scope_ref
+                        and canonical.get("canonical_resource_id")
+                        == artifact_ref.get("canonical_resource_id")
+                        and canonical.get("canonical_view_id")
+                        == artifact_ref.get("canonical_view_id")
+                        and int(
+                            canonical.get("canonical_view_revision", 0) or 0
+                        )
+                        == int(
+                            artifact_ref.get("canonical_view_revision", 0)
+                            or 0
+                        )
+                        and int(
+                            canonical.get("canonical_record_revision", 0)
+                            or 0
+                        )
+                        == int(
+                            component.get(
+                                "expected_canonical_artifact_record_revision",
+                                0,
+                            )
+                            or 0
+                        )
+                        and int(
+                            canonical.get("accepted_local_record_revision", 0)
+                            or 0
+                        )
+                        == expected_revision
+                        and canonical.get("canonical_content_digest")
+                        == expected_hash
+                        and canonical.get("source_binding_id")
+                        and int(
+                            canonical.get("source_binding_revision", 0) or 0
+                        )
+                        > 0
+                    )
+                if (
+                    len(views) != 1
+                    or claim.get("claim_type")
+                    != "method_component_ref"
+                    or not exact_binding
+                ):
+                    availability = "stale"
+                elif operation == "availability":
+                    availability = "available"
+                    payload = {
+                        "available_read_operations": [
+                            "summary",
+                            "search",
+                            "line_range",
+                            "full_text",
+                        ]
+                    }
+                else:
+                    locator = self.local_artifact_registry.resolve_locator(
+                        local_id
+                    )
+                    try:
+                        version, encoded = stable_full_file_snapshot(
+                            Path(locator),
+                            excerpt_bytes=int(
+                                dict(record.get("source_version", {})).get(
+                                    "file_size", 0
+                                )
+                                or 0
+                            ),
+                        )
+                        if version.full_content_digest != expected_hash:
+                            raise ArtifactStableReadError(
+                                "component_digest_changed"
+                            )
+                        content = encoded.decode("utf-8")
+                    except (ArtifactStableReadError, OSError, UnicodeError):
+                        availability = "stale"
+                    else:
+                        availability = "available"
+                        projection = dict(views[0].get("projection", {}))
+                        summary = str(
+                            dict(projection.get("content_index", {})).get(
+                                "summary", ""
+                            )
+                            or projection.get("description", "")
+                        )
+                        payload = _local_progressive_read_payload(
+                            content,
+                            summary=summary,
+                            operation=operation,
+                            query=query,
+                            start_line=start_line,
+                            line_count=line_count,
+                            max_results=max_results,
+                        )
+                if availability == "available":
+                    payload.update(
+                        {
+                            "artifact_record_revision": expected_revision,
+                            "full_content_digest": expected_hash,
+                            "source_boundary": "local_artifact_owner_private",
+                        }
+                    )
+        next_action = "continue"
+        if availability != "available":
+            next_action = {
+                "replaceable": "use_substitution_contract",
+                "optional": "skip_optional_component",
+            }.get(requiredness, "request_minimum_access_or_stop")
+            payload = {}
+        return {
+            **safe,
+            "availability_state": availability,
+            "next_action": next_action,
+            "requested_operation": operation,
+            "content_loaded": bool(
+                availability == "available"
+                and operation != "availability"
+                and (
+                    "content" in payload
+                    or "matches" in payload
+                    or "lines" in payload
+                )
+            ),
+            **payload,
+        }
+
+    def resolve_design_artifact_member(
+        self,
+        parent_exact_selector: Mapping[str, Any],
+        member_canonical_view_id: str,
+        *,
+        operation: str,
+        query: str = "",
+        start_line: int = 1,
+        line_count: int = 80,
+        max_results: int = 20,
+    ) -> dict[str, Any]:
+        validated_parent = validate_exact_resource_selector(
+            parent_exact_selector,
+            expected_resource_id=str(
+                parent_exact_selector.get("resource_id", "")
+            ),
+        )
+        if validated_parent["plane"] != "generated":
+            raise ValueError(
+                "design_member_parent_generated_selector_required"
+            )
+        if (
+            not isinstance(member_canonical_view_id, str)
+            or re.fullmatch(
+                r"cview_[A-Za-z0-9_.-]{1,185}",
+                member_canonical_view_id,
+            )
+            is None
+        ):
+            raise ValueError("design_member_canonical_view_id_required")
+        if operation not in {
+            "availability",
+            "summary",
+            "search",
+            "line_range",
+            "full_text",
+        }:
+            raise ValueError("design_member_operation_invalid")
+        if operation == "search":
+            validate_search_query(
+                query,
+                allow_empty=False,
+                reason_prefix="design_member_query",
+            )
+        if operation == "line_range" and (
+            isinstance(start_line, bool)
+            or not isinstance(start_line, int)
+            or start_line < 1
+            or isinstance(line_count, bool)
+            or not isinstance(line_count, int)
+            or not 1 <= line_count <= 500
+        ):
+            raise ValueError("design_member_line_range_invalid")
+        if (
+            isinstance(max_results, bool)
+            or not isinstance(max_results, int)
+            or not 1 <= max_results <= 50
+        ):
+            raise ValueError("design_member_max_results_invalid")
+        identity = self.state.get_identity()
+        if identity is None:
+            return identity_required_for_central_usage(
+                query=member_canonical_view_id
+            )
+        if not self.state.get_policies().team_broker_enabled:
+            return {
+                "status": "disabled",
+                "reason": "team_broker_disabled",
+                "parent_exact_selector": dict(validated_parent),
+                "member_canonical_view_id": member_canonical_view_id,
+                "operation": operation,
+            }
+        request = {
+            "parent_exact_selector": dict(validated_parent),
+            "member_canonical_view_id": member_canonical_view_id,
+            "operation": operation,
+            **(
+                {"query": query, "max_results": max_results}
+                if operation == "search"
+                else {}
+            ),
+            **(
+                {"start_line": start_line, "line_count": line_count}
+                if operation == "line_range"
+                else {}
+            ),
+        }
+        result = dict(self.team.resolve_design_artifact_member(request))
+        if not self._design_member_response_echoes_request(
+            result,
+            parent=validated_parent,
+            member_canonical_view_id=member_canonical_view_id,
+            operation=operation,
+            query=query,
+            start_line=start_line,
+            line_count=line_count,
+            max_results=max_results,
+        ):
+            result = {
+                "status": "stale",
+                "reason": "design_member_exact_echo_mismatch",
+                "parent_exact_selector": dict(validated_parent),
+                "member_canonical_view_id": member_canonical_view_id,
+                "operation": operation,
+                "result": {
+                    "status": "stale",
+                    "availability_state": "stale",
+                    "reason": "design_member_exact_echo_mismatch",
+                    "resource_id": member_canonical_view_id,
+                    "operation": operation,
+                    "content_loaded": False,
+                },
+                "parent_body_read": False,
+            }
+        nested = result.get("result", {})
+        nested_status = (
+            str(nested.get("status", ""))
+            if isinstance(nested, Mapping)
+            else ""
+        )
+        self.audit.record(
+            "resolve_design_artifact_member",
+            identity.user_id,
+            operation,
+            "allow"
+            if nested_status in {"available", "readable_now"}
+            else "deny",
+            str(result.get("reason", nested_status)),
+            payload={
+                "parent_resource_id": str(
+                    validated_parent["resource_id"]
+                ),
+                "member_canonical_view_id": member_canonical_view_id,
+                "operation": operation,
+            },
+        )
+        return result
+
+    @staticmethod
+    def _design_member_response_echoes_request(
+        response: Mapping[str, Any],
+        *,
+        parent: Mapping[str, Any],
+        member_canonical_view_id: str,
+        operation: str,
+        query: str = "",
+        start_line: int = 1,
+        line_count: int = 80,
+        max_results: int = 20,
+    ) -> bool:
+        return validate_design_member_response(
+            response,
+            parent=parent,
+            member_canonical_view_id=member_canonical_view_id,
+            operation=operation,
+            query=query,
+            start_line=start_line,
+            line_count=line_count,
+            max_results=max_results,
+        )
+
+    def inspect_context_resource(
+        self,
+        resource_id: str,
+        workspace_path: str = ".",
+        *,
+        exact_selector: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         identity = self.state.get_identity()
         if identity is None:
             return {"status": "identity_required", "resource_id": resource_id}
         current_workspace = self.state.find_workspace(workspace_path=Path(workspace_path), exact=True)
-        resource = self._find_visible_or_local(resource_id, identity=identity, workspace=current_workspace)
+        resource, selection_error, selected = self._resolve_selected_resource(
+            resource_id,
+            identity=identity,
+            workspace=current_workspace,
+            exact_selector=exact_selector,
+        )
+        if selection_error is not None:
+            return selection_error
         if resource is None:
             return {"status": "not_found", "resource_id": resource_id}
         resource_workspace = self.state.find_workspace(workspace_id=resource.workspace_id) if resource.workspace_id else None
@@ -2730,7 +4867,7 @@ class LocalSidecar:
             )
         except PolicyError as exc:
             return {"status": "forbidden", "resource_id": resource_id, "reason": str(exc)}
-        return {
+        result = {
             "status": "ok",
             "resource": sanitize_manifest(resource),
             "applicability": resource.content_index.intents,
@@ -2746,13 +4883,29 @@ class LocalSidecar:
             ),
             "next_actions": ["check_context_access", "read_context_resource", "get_context_pack", "request_context_access"],
         }
+        if selected is not None:
+            result["exact_selector"] = selected
+        return result
 
-    def check_context_access(self, resource_id: str, workspace_path: str = ".") -> dict[str, Any]:
+    def check_context_access(
+        self,
+        resource_id: str,
+        workspace_path: str = ".",
+        *,
+        exact_selector: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         identity = self.state.get_identity()
         if identity is None:
             return {"status": "identity_required", "resource_id": resource_id}
         workspace = self.state.find_workspace(workspace_path=Path(workspace_path), exact=True)
-        resource = self._find_visible_or_local(resource_id, identity=identity, workspace=workspace)
+        resource, selection_error, selected = self._resolve_selected_resource(
+            resource_id,
+            identity=identity,
+            workspace=workspace,
+            exact_selector=exact_selector,
+        )
+        if selection_error is not None:
+            return selection_error
         if resource is None:
             return {"status": "not_found", "resource_id": resource_id}
         try:
@@ -2774,9 +4927,14 @@ class LocalSidecar:
             "allowed_operations": guidance["allowed_shared_context_operations"],
             "risk_policy": risk_policy,
         }
+        if selected is not None:
+            base["exact_selector"] = selected
         if requires_confirmation_for_risks(risks):
             base["requires_user_confirmation"] = True
-        if resource.content_strategy.mode == "reference_only":
+        if (
+            resource.content_strategy.mode == "reference_only"
+            and not is_generated_asset_projection(resource)
+        ):
             return {"status": "summary_only", "content_strategy": resource.content_strategy.mode, **base}
         return {"status": "readable_now", "content_strategy": resource.content_strategy.mode, **base}
 
@@ -2789,12 +4947,26 @@ class LocalSidecar:
         line_count: int = 80,
         max_results: int = 20,
         workspace_path: str = ".",
+        exact_selector: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if operation == "search":
+            validate_search_query(
+                query,
+                allow_empty=False,
+                reason_prefix="resource_read_query",
+            )
         identity = self.state.get_identity()
         if identity is None:
             return {"status": "identity_required", "resource_id": resource_id}
         workspace = self.state.find_workspace(workspace_path=Path(workspace_path), exact=True)
-        resource = self._find_visible_or_local(resource_id, identity=identity, workspace=workspace)
+        resource, selection_error, selected = self._resolve_selected_resource(
+            resource_id,
+            identity=identity,
+            workspace=workspace,
+            exact_selector=exact_selector,
+        )
+        if selection_error is not None:
+            return selection_error
         if resource is None:
             return {"status": "not_found", "resource_id": resource_id}
         try:
@@ -2831,11 +5003,14 @@ class LocalSidecar:
                 start_line=start_line,
                 line_count=line_count,
                 max_results=max_results,
+                exact_selector=selected,
             )
         cache_update = self._upsert_resource_read_fingerprint(resource, identity, result, operation)
         result["usage_guidance"] = resource_usage_guidance(resource, identity, workspace, local_reference)
         result["source_fingerprint_cache"] = cache_update
         result["allowed_next_actions"] = ["inspect_context_resource", "get_context_pack", "request_context_access"]
+        if selected is not None:
+            result["exact_selector"] = selected
         self.audit.record(
             "read_context_resource",
             identity.user_id,
@@ -2856,7 +5031,20 @@ class LocalSidecar:
         workspace_path: str = ".",
         activation: str = "confirmed_by_user",
         max_tokens: int = 6000,
+        exact_selectors: list[Mapping[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        if (
+            isinstance(max_tokens, bool)
+            or not isinstance(max_tokens, int)
+            or max_tokens <= 0
+        ):
+            return {
+                "status": "invalid_request",
+                "reason": (
+                    "context_pack_max_tokens_positive_integer_required"
+                ),
+                "resource_ids": list(resource_ids),
+            }
         identity = self.state.get_identity()
         if identity is None:
             return {"status": "identity_required", "resource_ids": resource_ids}
@@ -2864,8 +5052,48 @@ class LocalSidecar:
         loaded: list[tuple[ResourceManifest, ReadResult]] = []
         skipped: list[dict[str, Any]] = []
         local_file_references: list[dict[str, Any]] = []
+        selector_index, selector_error = index_exact_selectors(
+            resource_ids,
+            exact_selectors,
+        )
+        if selector_error is not None:
+            return selector_error
+        duplicate_canonical_paths = exact_local_canonical_pack_suppressions(
+            resource_ids,
+            selector_index,
+            self.local_artifact_registry,
+        )
         for resource_id in resource_ids:
-            resource = self._find_visible_or_local(resource_id, identity=identity, workspace=workspace)
+            if resource_id in duplicate_canonical_paths:
+                skipped.append(
+                    {
+                        "resource_id": resource_id,
+                        "status": "deduplicated",
+                        "reason": "exact_local_artifact_primary",
+                        "selected_resource_id": duplicate_canonical_paths[
+                            resource_id
+                        ],
+                        "does_not_load_duplicate": True,
+                    }
+                )
+                continue
+            resource, selection_error, selected = self._resolve_selected_resource(
+                resource_id,
+                identity=identity,
+                workspace=workspace,
+                exact_selector=selector_index.get(resource_id),
+            )
+            if selection_error is not None:
+                skipped.append(
+                    {
+                        "resource_id": resource_id,
+                        "status": selection_error.get("status", "invalid_request"),
+                        "reason": selection_error.get(
+                            "reason", selection_error.get("status", "invalid_request")
+                        ),
+                    }
+                )
+                continue
             if resource is None:
                 skipped.append({"resource_id": resource_id, "reason": "not_found"})
                 continue
@@ -2895,13 +5123,30 @@ class LocalSidecar:
             if local_reference:
                 local_file_references.append(local_reference)
                 continue
-            result = self._read_resource(resource, identity, workspace, load_mode=load_mode)
+            result = self._read_resource(
+                resource,
+                identity,
+                workspace,
+                load_mode=load_mode,
+                exact_selector=selected,
+            )
             if result.status == "readable_now":
                 loaded.append((resource, result))
             elif result.status == "summary_only" and result.content:
                 loaded.append((resource, result))
             else:
-                skipped.append({"resource_id": resource_id, "reason": result.reason or result.status, "fallback": "summary" if resource.content_index.summary else ""})
+                skipped.append(
+                    {
+                        "resource_id": resource_id,
+                        "status": result.status,
+                        "reason": result.reason or result.status,
+                        "fallback": (
+                            "summary"
+                            if resource.content_index.summary
+                            else ""
+                        ),
+                    }
+                )
         pack = build_context_pack(task, loaded, skipped, scope=scope, max_tokens=max_tokens, local_file_references=local_file_references)
         self.audit.record(
             "get_context_pack",
@@ -2988,11 +5233,146 @@ class LocalSidecar:
             if ready.get("status") != "ready":
                 return ready
             return self.create_public_project_view(workspace_path=workspace_path, confirmed_by_user=True)
-        if wants_context_refresh(query):
-            ready = self.ensure_workspace_ready(workspace_path, user_id_hint=user_id_hint)
+        command_intent = shared_context_context_intent(query)
+        if command_intent in {
+            "refresh_project_context",
+            "load_project_context",
+        }:
+            route1_workflow = self.run_explicit_route1_workflow(
+                workspace_path,
+                source="shared_context_command",
+                payload={"command_intent": command_intent},
+                user_id_hint=user_id_hint,
+            )
+            if route1_workflow.get("status") not in {"ok", "partial"}:
+                return route1_workflow
+            indexed = dict(route1_workflow["index"])
+            governance_sync = dict(route1_workflow["governance_sync"])
+            if command_intent == "refresh_project_context":
+                return {
+                    **route1_workflow,
+                    "trigger_intent": command_intent,
+                    "allowed_next_actions": [
+                        "recommend_context_resources",
+                        "get_context_pack",
+                    ],
+                }
+            recommended = self.recommend_context_resources(
+                query="当前项目规则 项目规范 工作约束",
+                scope="workspace",
+                workspace_path=workspace_path,
+                limit=limit,
+            )
+            resource_ids = [
+                str(item.get("resource_id", ""))
+                for item in recommended.get("resources", [])
+                if item.get("resource_id")
+            ]
+            selectors = [
+                dict(item["exact_selector"])
+                for item in recommended.get("resources", [])
+                if isinstance(item.get("exact_selector"), Mapping)
+            ]
+            context_pack = self.get_context_pack(
+                resource_ids,
+                task=query or "加载当前项目规则",
+                load_mode="full_text",
+                scope="workspace",
+                workspace_path=workspace_path,
+                activation="confirmed_by_user",
+                exact_selectors=selectors,
+            )
+            load_state = context_pack_load_state(context_pack)
+            return {
+                **recommended,
+                "status": "ok",
+                "trigger_intent": command_intent,
+                "event_name": "index_workspace",
+                "index": indexed,
+                "governance_sync": governance_sync,
+                "central_registration": route1_workflow[
+                    "central_registration"
+                ],
+                "private_project_scope": route1_workflow[
+                    "private_project_scope"
+                ],
+                "scope_sync": route1_workflow["scope_sync"],
+                "context_pack": context_pack,
+                **load_state,
+                "loaded_resources": list(
+                    context_pack.get("loaded_resources", [])
+                ),
+                "local_file_references": list(
+                    context_pack.get("local_file_references", [])
+                ),
+                "skipped_resources": list(
+                    context_pack.get("skipped_resources", [])
+                ),
+            }
+        if command_intent in {"summarize_design", "record_design_change"}:
+            ready = self.ensure_workspace_ready(
+                workspace_path,
+                user_id_hint=user_id_hint,
+            )
             if ready.get("status") != "ready":
                 return ready
-            return self.run_context_triggers(workspace_path=workspace_path, trigger_name="explicit_refresh", force=True)
+            refreshed = self.run_context_triggers(
+                workspace_path=workspace_path,
+                trigger_name="explicit_refresh",
+                force=True,
+                target_route_scopes=frozenset({"design_thinking"}),
+            )
+            governance_sync = dict(refreshed.get("governance_sync", {}))
+            if command_intent == "record_design_change":
+                return {
+                    **refreshed,
+                    "trigger_intent": command_intent,
+                    "governance_sync": governance_sync,
+                }
+            recommended = self.recommend_context_resources(
+                query=query or "当前方案为什么这样设计",
+                scope="workspace",
+                workspace_path=workspace_path,
+                limit=limit,
+            )
+            resource_ids = [
+                str(item.get("resource_id", ""))
+                for item in recommended.get("resources", [])
+                if item.get("resource_id")
+            ]
+            selectors = [
+                dict(item["exact_selector"])
+                for item in recommended.get("resources", [])
+                if isinstance(item.get("exact_selector"), Mapping)
+            ]
+            context_pack = self.get_context_pack(
+                resource_ids,
+                task=query or "总结当前方案",
+                load_mode="full_text",
+                scope="workspace",
+                workspace_path=workspace_path,
+                activation="confirmed_by_user",
+                exact_selectors=selectors,
+            )
+            load_state = context_pack_load_state(context_pack)
+            return {
+                **recommended,
+                "status": "ok",
+                "trigger_intent": command_intent,
+                "refresh": refreshed,
+                "governance_sync": governance_sync,
+                "context_pack": context_pack,
+                **load_state,
+                "loaded_resources": list(
+                    context_pack.get("loaded_resources", [])
+                ),
+                "local_file_references": list(
+                    context_pack.get("local_file_references", [])
+                ),
+                "skipped_resources": list(
+                    context_pack.get("skipped_resources", [])
+                ),
+            }
         return self.recommend_context_resources(query=query, workspace_path=workspace_path, limit=limit)
 
     def create_public_project_view(
@@ -3085,25 +5465,31 @@ class LocalSidecar:
             result["scope_sync"] = self.governance_sync.sync_scopes(identity)
         return result
 
-    def run_central_maintenance(self, limit: int = 20) -> dict[str, Any]:
-        return self.team.run_maintenance_jobs(limit=limit, actor_user_id="central_steward")
-
     def doctor_context(self, workspace_path: str = ".", check_llm: bool = False) -> dict[str, Any]:
         identity = self.state.get_identity()
         workspace = self.state.find_workspace(workspace_path=Path(workspace_path), exact=True)
         resources = self.state.list_resources()
         meta = self.team.search_meta(identity, workspace) if identity else {}
+        artifact_meta = self._central_artifact_doctor_status(identity)
         client_llm = client_side_llm_status(check_connection=check_llm)
-        server_llm = server_side_llm_status(check_connection=check_llm)
+        server_llm = server_side_llm_status(
+            self.team,
+            check_connection=check_llm,
+        )
         client_llm_ready = client_llm.get("doctor", {}).get("status") in {"ready", "disabled", "missing_api_key"}
-        server_llm_ready = server_llm.get("doctor", {}).get("status") == "ready"
+        server_llm_ready = server_llm.get("status") == "ready"
         checks = [
             {"name": "service", "status": "ok", "detail": "shared-context"},
             {"name": "version", "status": "ok", "detail": __version__},
             {"name": "identity", "status": "ok" if identity else "warning", "detail": identity.user_id if identity else "missing"},
             {"name": "workspace", "status": "ok" if workspace else "warning", "detail": workspace.workspace_id if workspace else "not_enabled"},
             {"name": "local_registry", "status": "ok", "detail": f"{len(resources)} manifests"},
-            {"name": "central_search_registry", "status": "ok" if meta.get("status") == "ok" else "warning", "detail": f"{meta.get('resource_count', 0)} visible search resources"},
+            {"name": "central_search_registry", "status": "ok" if meta.get("status") == "ok" else "warning", "detail": f"{meta.get('resource_count', 0)} visible generic search resources"},
+            {
+                "name": "central_artifact_registry",
+                "status": artifact_meta["status"],
+                "detail": artifact_meta["detail"],
+            },
             {
                 "name": "central_config",
                 "status": "ok" if broker_url(self.runtime_config) else "warning",
@@ -3118,6 +5504,43 @@ class LocalSidecar:
         status = "ok" if all(item["status"] == "ok" for item in checks) else "warning"
         return {"status": status, "checks": checks}
 
+    def _central_artifact_doctor_status(
+        self,
+        identity: Identity | None,
+    ) -> dict[str, str]:
+        if identity is None:
+            return {"status": "warning", "detail": "identity required"}
+        try:
+            page = self.team.artifact_catalog({"cursor": "", "limit": 500})
+        except Exception as exc:
+            return {
+                "status": "warning",
+                "detail": f"{type(exc).__name__}:{exc}",
+            }
+        items = page.get("items")
+        if not isinstance(items, list):
+            return {
+                "status": "warning",
+                "detail": str(
+                    page.get("reason")
+                    or page.get("status")
+                    or "artifact_catalog_invalid"
+                ),
+            }
+        suffix = "+" if page.get("has_more") else ""
+        view_count = sum(
+            len(item.get("views", []))
+            for item in items
+            if isinstance(item, dict) and isinstance(item.get("views"), list)
+        )
+        return {
+            "status": "ok",
+            "detail": (
+                f"{len(items)}{suffix} visible canonical artifacts / "
+                f"{view_count}{suffix} views"
+            ),
+        }
+
     def _central_search_resources(self, identity: Identity, workspace, query: str, scope: str = "all", limit: int = 10) -> tuple[dict[str, Any], dict[str, Any]]:
         policies = self.state.get_policies()
         if not policies.team_broker_enabled:
@@ -3127,7 +5550,8 @@ class LocalSidecar:
         if not hasattr(self.team, "search_meta"):
             return {"status": "central_search_unavailable", "resources": []}, {"status": "miss", "reason": "central_search_meta_unavailable"}
         meta = self.team.search_meta(identity, workspace)
-        if meta.get("status") != "ok":
+        meta_status = str(meta.get("status", ""))
+        if meta_status not in {"ok", "partial"}:
             return {"status": meta.get("status", "central_unavailable"), "resources": []}, {
                 "status": "miss",
                 "reason": meta.get("reason", meta.get("status", "central_search_meta_failed")),
@@ -3136,16 +5560,34 @@ class LocalSidecar:
             }
         expected_catalog = str(meta.get("catalog_version", ""))
         expected_permission = str(meta.get("permission_version", ""))
-        cached, cache_status = cache.read(key, expected_catalog, expected_permission)
-        if cached:
-            return cached, {**cache_status, "meta": meta, "served_stale_cache": False}
+        if meta_status == "ok":
+            cached, cache_status = cache.read(
+                key,
+                expected_catalog,
+                expected_permission,
+            )
+            if cached:
+                return cached, {
+                    **cache_status,
+                    "meta": meta,
+                    "served_stale_cache": False,
+                }
         if not hasattr(self.team, "search_resources"):
             return {"status": "central_search_unavailable", "resources": []}, {"status": "miss", "reason": "central_search_unavailable", "meta": meta}
         result = self.team.search_resources(identity, workspace, query=query, scope=scope, limit=limit, rerank="auto")
-        if result.get("status") == "ok":
+        if result.get("status") == "ok" and meta_status == "ok":
             write_status = cache.write(key, result)
             return result, {"status": "refreshed", "cache_key": key, "write": write_status, "meta": meta}
-        return result, {"status": "miss", "reason": result.get("reason", result.get("status", "central_search_failed")), "meta": meta}
+        return result, {
+            "status": "partial" if result.get("status") == "partial" else "miss",
+            "reason": result.get(
+                "reason",
+                result.get("status", "central_search_failed"),
+            ),
+            "meta": meta,
+            "served_stale_cache": False,
+            "cache_write_skipped": True,
+        }
 
     def _find_visible_or_local(self, resource_id: str, identity: Identity | None = None, workspace=None) -> ResourceManifest | None:
         local = self.state.find_resource(resource_id)
@@ -3156,7 +5598,205 @@ class LocalSidecar:
                 return self.team.get_resource(resource_id, identity, workspace)
         return None
 
-    def _read_resource(self, resource: ResourceManifest, identity: Identity, workspace, load_mode: str) -> ReadResult:
+    def _resolve_selected_resource(
+        self,
+        resource_id: str,
+        *,
+        identity: Identity,
+        workspace: Any,
+        exact_selector: Mapping[str, Any] | None,
+    ) -> tuple[
+        ResourceManifest | None,
+        dict[str, Any] | None,
+        dict[str, Any] | None,
+    ]:
+        """Resolve exactly the discovery result selected by the caller.
+
+        Central resources are never hydrated from a possibly older local
+        projection.  The selector is rechecked by the authoritative central
+        plane first.  Only current-workspace resources and Local Generated
+        revisions are resolved locally.
+        """
+
+        selected: dict[str, Any] | None = None
+        if exact_selector is not None:
+            try:
+                selected = validate_exact_resource_selector(
+                    exact_selector,
+                    expected_resource_id=resource_id,
+                )
+            except (TypeError, ValueError) as exc:
+                return None, {
+                    "status": "invalid_request",
+                    "resource_id": resource_id,
+                    "reason": str(exc),
+                }, None
+            if selected["plane"] == "local_generated":
+                local = self.state.find_resource(resource_id)
+                if local is None:
+                    return None, {
+                        "status": "not_found",
+                        "resource_id": resource_id,
+                        "reason": "local_generated_resource_not_found",
+                    }, selected
+                if not exact_selector_matches_manifest(selected, local):
+                    return None, {
+                        "status": "stale",
+                        "resource_id": resource_id,
+                        "reason": "exact_resource_selector_stale",
+                    }, selected
+                return local, None, selected
+            return self._resolve_central_selected_resource(
+                resource_id,
+                identity=identity,
+                workspace=workspace,
+                exact_selector=selected,
+            )
+
+        local = self.state.find_resource(resource_id)
+        if local is not None:
+            identity_kind = str(
+                local.source.metadata.get("identity_kind", "")
+            )
+            if local.source.metadata.get(
+                "artifact_view_authority"
+            ) == LOCAL_WORKSPACE_ARTIFACT_VIEW_AUTHORITY and (
+                workspace is None
+                or str(
+                    local.source.metadata.get(
+                        "local_workspace_id", ""
+                    )
+                )
+                != workspace.workspace_id
+                or local.workspace_id != workspace.workspace_id
+                or local.owner_user_id != identity.user_id
+                or local.source.owner_endpoint_id
+                != identity.local_device_id
+            ):
+                return None, {
+                    "status": "not_found",
+                    "resource_id": resource_id,
+                    "reason": "local_workspace_view_workspace_mismatch",
+                }, None
+            if (
+                identity_kind == "local_artifact"
+                and local.source.metadata.get(
+                    "requires_explicit_artifact_view"
+                )
+                is True
+            ):
+                return None, {
+                    "status": "invalid_request",
+                    "resource_id": resource_id,
+                    "reason": "artifact_route_view_required",
+                }, None
+            if identity_kind in {
+                "canonical_artifact",
+                "canonical_generated_asset",
+                "local_generated_asset",
+            }:
+                return None, {
+                    "status": "invalid_request",
+                    "resource_id": resource_id,
+                    "reason": "exact_resource_selector_required",
+                }, None
+            central_get = getattr(self.team, "get_resource_result", None)
+            if (
+                not isinstance(self.team, DisabledTeamClient)
+                and callable(central_get)
+            ):
+                # A bare id does not say whether the caller selected the
+                # local candidate or the same-named Generic candidate from
+                # central search.  Ask the authoritative plane before
+                # accepting the local projection.  A visible central match
+                # responds with its selector requirement; returning the
+                # local shadow here would silently change the selected
+                # resource and bypass the immutable discovery boundary.
+                central_probe = central_get(
+                    resource_id,
+                    identity,
+                    workspace,
+                    exact_selector=None,
+                )
+                if (
+                    central_probe.get("status") == "ok"
+                    or central_probe.get("reason")
+                    == "generic_exact_resource_selector_required"
+                ):
+                    return None, {
+                        "status": "invalid_request",
+                        "resource_id": resource_id,
+                        "reason": "exact_resource_selector_required",
+                    }, None
+            return local, None, None
+
+        if isinstance(self.team, DisabledTeamClient):
+            return None, None, None
+        return self._resolve_central_selected_resource(
+            resource_id,
+            identity=identity,
+            workspace=workspace,
+            exact_selector=None,
+        )
+
+    def _resolve_central_selected_resource(
+        self,
+        resource_id: str,
+        *,
+        identity: Identity,
+        workspace: Any,
+        exact_selector: Mapping[str, Any] | None,
+    ) -> tuple[
+        ResourceManifest | None,
+        dict[str, Any] | None,
+        dict[str, Any] | None,
+    ]:
+        result = self.team.get_resource_result(
+            resource_id,
+            identity,
+            workspace,
+            exact_selector=exact_selector,
+        )
+        if result.get("status") != "ok":
+            return None, {
+                **dict(result),
+                "resource_id": resource_id,
+            }, dict(exact_selector) if exact_selector is not None else None
+        try:
+            resource = manifest_from_dict(result.get("resource", {}))
+        except (TypeError, ValueError) as exc:
+            return None, {
+                "status": "central_invalid_response",
+                "resource_id": resource_id,
+                "reason": f"invalid_central_resource_manifest:{exc}",
+            }, dict(exact_selector) if exact_selector is not None else None
+        if exact_selector is None:
+            # Every central plane is exact-selected.  Reaching this branch
+            # would mean the server accepted a selector-less read, which is a
+            # contract violation and must fail closed on the client as well.
+            return None, {
+                "status": "invalid_request",
+                "resource_id": resource_id,
+                "reason": "exact_resource_selector_required",
+            }, None
+        selected = dict(exact_selector)
+        if not exact_selector_matches_manifest(selected, resource):
+            return None, {
+                "status": "stale",
+                "resource_id": resource_id,
+                "reason": "exact_resource_selector_stale",
+            }, selected
+        return resource, None, selected
+
+    def _read_resource(
+        self,
+        resource: ResourceManifest,
+        identity: Identity,
+        workspace: Any,
+        load_mode: str,
+        *,
+        exact_selector: Mapping[str, Any] | None = None,
+    ) -> ReadResult:
         if is_generated_asset_projection(resource):
             result = self._read_generated_resource_slice(
                 resource,
@@ -3164,6 +5804,8 @@ class LocalSidecar:
                 query="",
                 start_line=1,
                 line_count=80,
+                max_results=20,
+                exact_selector=exact_selector,
             )
             result_status = str(result.get("status", "needs_permission"))
             if result_status not in {
@@ -3174,6 +5816,8 @@ class LocalSidecar:
                 "needs_permission",
                 "forbidden",
                 "revoked",
+                "stale",
+                "invalid_request",
             }:
                 result_status = "owner_offline"
             return ReadResult(
@@ -3206,7 +5850,10 @@ class LocalSidecar:
                 reason=ARTIFACT_REGISTRY_REQUIRED_REASON,
                 loaded_mode=load_mode,
             )
-        if resource.content_strategy.mode == "owner_read_through" and resource.owner_user_id != identity.user_id:
+        if resource.content_strategy.mode == "owner_read_through" and (
+            is_artifact_registry_projection(resource)
+            or resource.owner_user_id != identity.user_id
+        ):
             if not hasattr(self.team, "read_through"):
                 return ReadResult("owner_offline", resource.resource_id, reason="central_broker_unavailable", loaded_mode=load_mode)
             exact_version: dict[str, Any] = {}
@@ -3226,6 +5873,7 @@ class LocalSidecar:
                 load_mode=load_mode,
                 workspace=workspace,
                 nonce=make_id("nonce"),
+                exact_selector=exact_selector,
                 **exact_version,
             )
         if resource.content_strategy.mode == "reference_only":
@@ -3246,7 +5894,8 @@ class LocalSidecar:
         query: str,
         start_line: int,
         line_count: int,
-        max_results: int,
+        max_results: int = 20,
+        exact_selector: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         if is_generated_asset_projection(resource):
             return self._read_generated_resource_slice(
@@ -3255,6 +5904,8 @@ class LocalSidecar:
                 query=query,
                 start_line=start_line,
                 line_count=line_count,
+                max_results=max_results,
+                exact_selector=exact_selector,
             )
         if operation == "summary":
             return {
@@ -3273,7 +5924,10 @@ class LocalSidecar:
                 "operation": operation,
                 "reason": ARTIFACT_REGISTRY_REQUIRED_REASON,
             }
-        if resource.content_strategy.mode == "owner_read_through" and resource.owner_user_id != identity.user_id:
+        if resource.content_strategy.mode == "owner_read_through" and (
+            is_artifact_registry_projection(resource)
+            or resource.owner_user_id != identity.user_id
+        ):
             if not hasattr(self.team, "read_through_slice"):
                 return {
                     "status": "owner_offline",
@@ -3302,6 +5956,7 @@ class LocalSidecar:
                 max_results=max_results,
                 workspace=workspace,
                 nonce=make_id("nonce"),
+                exact_selector=exact_selector,
                 **exact_version,
             )
         if resource.content_strategy.mode == "reference_only":
@@ -3329,7 +5984,43 @@ class LocalSidecar:
         query: str,
         start_line: int,
         line_count: int,
+        max_results: int,
+        exact_selector: Mapping[str, Any] | None,
     ) -> dict[str, Any]:
+        if exact_selector is None:
+            return {
+                "status": "invalid_request",
+                "resource_id": resource.resource_id,
+                "operation": operation,
+                "reason": "exact_resource_selector_required",
+            }
+        if not exact_selector_matches_manifest(exact_selector, resource):
+            return {
+                "status": "stale",
+                "resource_id": resource.resource_id,
+                "operation": operation,
+                "reason": "exact_resource_selector_stale",
+            }
+        identity_kind = str(
+            resource.source.metadata.get("identity_kind", "")
+        )
+        if identity_kind == "local_generated_asset":
+            return self._read_local_generated_resource_slice(
+                resource,
+                operation=operation,
+                query=query,
+                start_line=start_line,
+                line_count=line_count,
+                max_results=max_results,
+                exact_selector=exact_selector,
+            )
+        if identity_kind != "canonical_generated_asset":
+            return {
+                "status": "needs_permission",
+                "resource_id": resource.resource_id,
+                "operation": operation,
+                "reason": "generated_asset_identity_kind_invalid",
+            }
         if not hasattr(self.team, "read_generated_asset"):
             return {
                 "status": "owner_offline",
@@ -3354,35 +6045,24 @@ class LocalSidecar:
             }
         try:
             result = dict(self.team.read_generated_asset(request))
-        except Exception as exc:
+        except Exception:
             return {
                 "status": "owner_offline",
                 "resource_id": resource.resource_id,
                 "operation": operation,
-                "reason": f"{type(exc).__name__}:{exc}",
+                "reason": "central_generated_read_failed",
             }
-        if result.get("status") != "readable_now":
-            return {
-                **result,
-                "resource_id": resource.resource_id,
-                "operation": operation,
-            }
-        if (
-            str(result.get("canonical_resource_id", ""))
-            != str(request["canonical_resource_id"])
-            or int(result.get("resolved_revision", 0) or 0)
-            != int(request["exact_revision"])
-            or str(result.get("content_hash", ""))
-            != str(resource.source.last_known_hash)
-            or str(result.get("scope_ref", ""))
-            != str(request.get("scope_ref", ""))
-            or str(result.get("grant_id", ""))
-            != str(request.get("grant_id", ""))
-            or str(result.get("operation", ""))
-            != str(request["operation"])
+        if not validate_canonical_generated_exact_read_response(
+            result,
+            canonical_resource_id=str(request["canonical_resource_id"]),
+            exact_revision=int(request["exact_revision"]),
+            expected_content_hash=str(resource.source.last_known_hash),
+            scope_ref=str(request.get("scope_ref", "")),
+            grant_id=str(request.get("grant_id", "")),
+            operation=str(request["operation"]),
         ):
             return {
-                "status": "needs_permission",
+                "status": "stale",
                 "resource_id": resource.resource_id,
                 "operation": operation,
                 "reason": "canonical_generated_exact_selector_mismatch",
@@ -3393,6 +6073,101 @@ class LocalSidecar:
             "operation": operation,
             "loaded_mode": operation,
             "source_boundary": "canonical_generated_revision",
+        }
+
+    def _read_local_generated_resource_slice(
+        self,
+        resource: ResourceManifest,
+        *,
+        operation: str,
+        query: str,
+        start_line: int,
+        line_count: int,
+        max_results: int,
+        exact_selector: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        if exact_selector is None:
+            return {
+                "status": "invalid_request",
+                "resource_id": resource.resource_id,
+                "operation": operation,
+                "reason": "exact_resource_selector_required",
+            }
+        if not exact_selector_matches_manifest(exact_selector, resource):
+            return {
+                "status": "stale",
+                "resource_id": resource.resource_id,
+                "operation": operation,
+                "reason": "exact_resource_selector_stale",
+            }
+        try:
+            selector = local_generated_exact_read_version(resource)
+        except ValueError as exc:
+            return {
+                "status": "needs_permission",
+                "resource_id": resource.resource_id,
+                "operation": operation,
+                "reason": str(exc),
+            }
+        asset = self.local_generated_assets.get_asset(
+            str(selector["route_scope"]),
+            resource.resource_id,
+        )
+        if (
+            asset is None
+            or asset.owner_user_id != resource.owner_user_id
+            or dict(asset.manifest.get("revision_ref", {}))
+            != {
+                "local_revision": int(selector["exact_local_revision"]),
+                "local_content_hash": str(
+                    selector["expected_local_content_hash"]
+                ),
+            }
+        ):
+            return {
+                "status": "stale",
+                "resource_id": resource.resource_id,
+                "operation": operation,
+                "reason": "local_generated_exact_manifest_mismatch",
+            }
+        revision = self.local_generated_assets.read_local_revision(
+            str(selector["route_scope"]),
+            resource.resource_id,
+            int(selector["exact_local_revision"]),
+            str(selector["expected_local_content_hash"]),
+        )
+        if revision is None:
+            return {
+                "status": "missing",
+                "resource_id": resource.resource_id,
+                "operation": operation,
+                "reason": "local_generated_exact_revision_not_found",
+            }
+        if revision.content_hash != selector["expected_local_content_hash"]:
+            return {
+                "status": "stale",
+                "resource_id": resource.resource_id,
+                "operation": operation,
+                "reason": "local_generated_exact_selector_mismatch",
+            }
+        selected = progressive_generated_text_slice(
+            revision.content,
+            operation=operation,
+            summary=resource.content_index.summary,
+            query=query,
+            start_line=start_line,
+            line_count=line_count,
+            max_results=max_results,
+        )
+        return {
+            "status": "readable_now",
+            "resource_id": resource.resource_id,
+            "operation": operation,
+            "resolved_revision": revision.revision,
+            "content_hash": revision.content_hash,
+            "content": selected,
+            "loaded_mode": operation,
+            "source_boundary": "local_generated_exact_revision",
         }
 
     def _upsert_resource_read_fingerprint(
@@ -3660,6 +6435,467 @@ def handbook_string_list(
     return list(value)
 
 
+def _unavailable_handbook_search(exc: Exception) -> dict[str, Any]:
+    return {
+        "status": "central_unavailable",
+        "reason": f"{type(exc).__name__}:{exc}",
+        "retryable": True,
+        "results": [],
+        "count": 0,
+        "candidate_scan_budget": 0,
+        "candidate_scanned": 0,
+        "truncated": False,
+        "index_kind": "",
+        "catalog_version": "",
+    }
+
+
+def handbook_search_source_health(
+    value: Mapping[str, Any],
+) -> dict[str, Any]:
+    status = str(value.get("status", "unknown"))
+    reason = str(value.get("reason", ""))
+    unavailable = (
+        status
+        in {
+            "disabled",
+            "broker_unavailable",
+            "central_unavailable",
+            "index_unavailable",
+            "error",
+        }
+        or "search_index_unavailable" in reason
+        or "central_unavailable" in reason
+    )
+    return {
+        "healthy": not unavailable,
+        "reason": reason or (status if unavailable else ""),
+        "retryable": bool(value.get("retryable", unavailable)),
+    }
+
+
+def handbook_search_source_payload(
+    value: Mapping[str, Any],
+) -> dict[str, Any]:
+    health = handbook_search_source_health(value)
+    return {
+        "status": str(value.get("status", "unknown")),
+        "reason": str(value.get("reason", "")),
+        "retryable": bool(value.get("retryable", health["retryable"])),
+        "count": int(value.get("count", 0) or 0),
+        "candidate_scan_budget": int(
+            value.get("candidate_scan_budget", 0) or 0
+        ),
+        "candidate_scanned": int(
+            value.get("candidate_scanned", 0) or 0
+        ),
+        "truncated": bool(value.get("truncated", False)),
+        "catalog_version": str(value.get("catalog_version", "")),
+        "index_kind": str(value.get("index_kind", "")),
+    }
+
+
+_CENTRAL_HANDBOOK_SEARCH_FIELDS = frozenset(
+    {
+        "status",
+        "reason",
+        "owner_user_id",
+        "search_scope",
+        "results",
+        "count",
+        "rerank_status",
+        "reranker_invoked",
+        "semantic_judgment_completed",
+        "acl_filtered_before_ranking",
+        "exact_revision_results",
+        "evidence_content_read",
+        "raw_evidence_read",
+        "clarification_questions",
+        "candidate_scan_budget",
+        "candidate_scanned",
+        "candidate_total_hint",
+        "truncated",
+        "index_kind",
+        "catalog_version",
+        "retryable",
+        "url",
+    }
+)
+_CENTRAL_HANDBOOK_CARD_FIELDS = frozenset(
+    {
+        "candidate_ref_id",
+        "canonical_resource_id",
+        "owner_user_id",
+        "resource_type",
+        "title",
+        "summary",
+        "work_domain",
+        "domain_tags",
+        "problem_types",
+        "question_types",
+        "future_use_questions",
+        "confirmation_state",
+        "maintenance_state",
+        "lifecycle_status",
+        "resolved_revision",
+        "content_hash",
+        "scope_ref",
+        "grant_id",
+        "grant_state",
+        "handbook_read_selector",
+        "inferred",
+        "inferred_notice",
+        "method_components",
+        "updated_at",
+        "raw_evidence_read",
+        "rank_score",
+    }
+)
+
+
+def _validate_central_handbook_search_response(
+    value: Mapping[str, Any],
+) -> dict[str, Any]:
+    result = dict(value)
+    unknown = sorted(set(result).difference(_CENTRAL_HANDBOOK_SEARCH_FIELDS))
+    if unknown:
+        raise ValueError(
+            "handbook_central_search_unknown_fields:" + ",".join(unknown)
+        )
+    status = str(result.get("status", ""))
+    if status not in {
+        "ok",
+        "unknown",
+        "broker_unavailable",
+        "central_unavailable",
+    }:
+        raise ValueError("handbook_central_search_status_invalid")
+    items = result.get("results", [])
+    if not isinstance(items, list):
+        raise ValueError("handbook_central_search_results_invalid")
+    if status != "ok" and items:
+        raise ValueError("handbook_central_search_denied_results_forbidden")
+    if "raw_evidence_read" in result and result["raw_evidence_read"] is not False:
+        raise ValueError("handbook_central_search_raw_evidence_forbidden")
+    for raw in items:
+        if not isinstance(raw, Mapping):
+            raise ValueError("handbook_central_search_item_invalid")
+        if set(raw).difference(_CENTRAL_HANDBOOK_CARD_FIELDS):
+            raise ValueError("handbook_central_search_item_unknown_fields")
+        if any(key in raw for key in ("content", "body", "raw_evidence")):
+            raise ValueError("handbook_central_search_content_forbidden")
+    result["results"] = [dict(item) for item in items]
+    result["count"] = len(items)
+    return result
+
+
+_CENTRAL_HANDBOOK_READ_FIELDS = frozenset(
+    {
+        "status",
+        "canonical_resource_id",
+        "resolved_head",
+        "resolved_revision",
+        "content_hash",
+        "scope_ref",
+        "grant_id",
+        "operation",
+        "content",
+        "stale_warning",
+        "exact_revision",
+        "owner_user_id",
+        "resource_type",
+        "confirmation_state",
+        "maintenance_state",
+        "grant_state",
+        "inferred",
+        "inferred_notice",
+        "raw_evidence_read",
+        "revision_card_manifest",
+        "head_generation",
+        "lifecycle_epoch",
+        "latest_owner",
+        "owner_correction_base",
+    }
+)
+
+
+def _validate_central_handbook_read_response(
+    value: Mapping[str, Any],
+    selector: Mapping[str, Any],
+    *,
+    requester_user_id: str,
+) -> dict[str, Any]:
+    result = dict(value)
+    status = str(result.get("status", ""))
+    if status != "readable_now":
+        if status not in {
+            "needs_permission",
+            "stale",
+            "not_found",
+            "broker_unavailable",
+            "central_unavailable",
+        }:
+            raise ValueError("handbook_central_denied_read_status_invalid")
+        if set(result).difference({"status", "reason", "url"}):
+            raise ValueError("handbook_central_denied_read_payload_forbidden")
+        return {
+            "status": status or "needs_permission",
+            "reason": str(result.get("reason", status or "read_denied")),
+        }
+    if set(result).difference(_CENTRAL_HANDBOOK_READ_FIELDS):
+        raise ValueError("handbook_central_read_unknown_fields")
+    required = {
+        "canonical_resource_id",
+        "resolved_revision",
+        "exact_revision",
+        "content_hash",
+        "owner_user_id",
+        "scope_ref",
+        "grant_id",
+        "operation",
+        "content",
+    }
+    if not required.issubset(result):
+        raise ValueError("handbook_central_read_fields_missing")
+    if not isinstance(result.get("content"), str):
+        raise ValueError("handbook_central_read_content_invalid")
+    owner_only_fields = {
+        "revision_card_manifest",
+        "head_generation",
+        "lifecycle_epoch",
+        "latest_owner",
+        "owner_correction_base",
+    }
+    if (
+        selector.get("owner_user_id") != requester_user_id
+        and set(result).intersection(owner_only_fields)
+    ):
+        raise ValueError("handbook_central_owner_fields_forbidden")
+    return result
+
+
+def handbook_read_exception_payload(
+    error: Exception,
+    selector: Mapping[str, Any],
+) -> dict[str, Any]:
+    if isinstance(error, HTTPError):
+        status = {
+            401: "needs_permission",
+            403: "needs_permission",
+            404: "not_found",
+            409: "stale",
+        }.get(int(error.code))
+        if status is None:
+            status = "owner_offline" if int(error.code) >= 500 else "stale"
+        reason = http_error_reason(error)
+    elif isinstance(error, PermissionError):
+        status = "needs_permission"
+        reason = str(error) or "handbook_read_permission_denied"
+    elif isinstance(error, FileNotFoundError):
+        status = "not_found"
+        reason = str(error) or "handbook_read_not_found"
+    elif isinstance(error, ValueError):
+        status = "stale"
+        reason = "handbook_central_read_response_invalid"
+    elif isinstance(
+        error,
+        (URLError, TimeoutError, ConnectionError, OSError),
+    ):
+        status = "owner_offline"
+        reason = "central_unavailable"
+    else:
+        # Unknown application failures are not evidence that the owner is
+        # offline.  Treat the exact response as unusable/stale and fail closed.
+        status = "stale"
+        reason = f"handbook_central_read_failed:{type(error).__name__}"
+    return {
+        "status": status,
+        "reason": reason,
+        "handbook_read_selector": dict(selector),
+    }
+
+
+_CENTRAL_HANDBOOK_COMPONENT_RESPONSE_FIELDS = frozenset(
+    {
+        "status",
+        "canonical_resource_id",
+        "exact_revision",
+        "expected_content_hash",
+        "owner_user_id",
+        "scope_ref",
+        "grant_id",
+        "step_key",
+        "operation",
+        "components",
+        "component_count",
+        "lazy_step_only",
+        "raw_evidence_read",
+    }
+)
+_CENTRAL_HANDBOOK_COMPONENT_FIELDS = frozenset(
+    {
+        "component_ref_id",
+        "step_key",
+        "component_slot_key",
+        "component_role",
+        "component_kind",
+        "requiredness",
+        "purpose",
+        "input_contract",
+        "output_contract",
+        "quality_contract",
+        "substitution_contract",
+        "content_strategy",
+        "availability_state",
+        "next_action",
+        "requested_operation",
+        "content_loaded",
+        "content",
+        "artifact_record_revision",
+        "full_content_digest",
+        "source_boundary",
+        "available_read_operations",
+        "loaded_mode",
+        "operation",
+        "start_line",
+        "end_line",
+        "line_count",
+        "lines",
+        "query",
+        "matches",
+        "match_count",
+    }
+)
+_HANDBOOK_COMPONENT_READ_FIELDS = frozenset(
+    {
+        "content",
+        "loaded_mode",
+        "operation",
+        "start_line",
+        "end_line",
+        "line_count",
+        "lines",
+        "query",
+        "matches",
+        "match_count",
+    }
+)
+
+
+def _validate_central_handbook_component_response(
+    value: Mapping[str, Any],
+    selector: Mapping[str, Any],
+    *,
+    step_key: str,
+    operation: str,
+) -> dict[str, Any]:
+    result = dict(value)
+    if result.get("status") != "ok":
+        if set(result).difference({"status", "reason", "url"}):
+            raise ValueError("handbook_component_denied_payload_forbidden")
+        return {
+            "status": str(result.get("status", "needs_permission")),
+            "reason": str(result.get("reason", "component_resolution_denied")),
+            "components": [],
+        }
+    if set(result).difference(_CENTRAL_HANDBOOK_COMPONENT_RESPONSE_FIELDS):
+        raise ValueError("handbook_component_response_unknown_fields")
+    if (
+        result.get("canonical_resource_id")
+        != selector["canonical_resource_id"]
+        or int(result.get("exact_revision", 0) or 0)
+        != int(selector["exact_revision"])
+        or result.get("expected_content_hash")
+        != selector["expected_content_hash"]
+        or result.get("owner_user_id") != selector["owner_user_id"]
+        or result.get("scope_ref") != selector["scope_ref"]
+        or result.get("grant_id") != selector["grant_id"]
+        or result.get("step_key") != step_key
+        or result.get("operation") != operation
+    ):
+        raise ValueError("handbook_component_selector_echo_mismatch")
+    components = result.get("components")
+    if not isinstance(components, list) or int(
+        result.get("component_count", -1) or 0
+    ) != len(components):
+        raise ValueError("handbook_component_count_invalid")
+    normalized: list[dict[str, Any]] = []
+    for raw in components:
+        if not isinstance(raw, Mapping) or set(raw).difference(
+            _CENTRAL_HANDBOOK_COMPONENT_FIELDS
+        ):
+            raise ValueError("handbook_component_item_invalid")
+        item = dict(raw)
+        if (
+            item.get("step_key") != step_key
+            or item.get("requested_operation") != operation
+        ):
+            raise ValueError("handbook_component_item_echo_mismatch")
+        if (
+            operation == "availability"
+            or item.get("availability_state") != "available"
+        ) and set(item).intersection(_HANDBOOK_COMPONENT_READ_FIELDS):
+            raise ValueError("handbook_component_denied_content_forbidden")
+        normalized.append(item)
+    result["components"] = normalized
+    return result
+
+
+def _local_progressive_read_payload(
+    content: str,
+    *,
+    summary: str,
+    operation: str,
+    query: str,
+    start_line: int,
+    line_count: int,
+    max_results: int,
+) -> dict[str, Any]:
+    if operation == "summary":
+        return {"loaded_mode": "summary", "content": summary}
+    if operation == "full_text":
+        return {"loaded_mode": "full_text", "content": content}
+    lines = content.splitlines()
+    if operation == "line_range":
+        start = max(1, int(start_line))
+        end = min(len(lines), start + max(1, min(int(line_count), 500)) - 1)
+        selected = [
+            {"line_number": line_number, "text": lines[line_number - 1]}
+            for line_number in range(start, end + 1)
+        ]
+        return {
+            "loaded_mode": "line_range",
+            "start_line": start,
+            "end_line": end,
+            "line_count": len(selected),
+            "lines": selected,
+        }
+    contract = validate_search_query(
+        query,
+        allow_empty=False,
+        reason_prefix="resource_read_query",
+    )
+    matches = []
+    for index, line in enumerate(lines, start=1):
+        folded = line.casefold()
+        score = sum(1 for term in contract.terms if term in folded)
+        if score:
+            matches.append(
+                {"line_number": index, "text": line, "score": score}
+            )
+    matches.sort(key=lambda item: (-int(item["score"]), int(item["line_number"])))
+    matches = matches[: max(1, min(int(max_results), 50))]
+    matches.sort(key=lambda item: int(item["line_number"]))
+    for item in matches:
+        item.pop("score", None)
+    return {
+        "loaded_mode": "search",
+        "query": contract.normalized,
+        "matches": matches,
+        "match_count": len(matches),
+    }
+
+
 def identity_required_for_central_usage(query: str = "", workspace_path: str = ".") -> dict[str, Any]:
     arguments: dict[str, Any] = {
         "user_id": "$USER_ID_FROM_CHAT",
@@ -3745,20 +6981,379 @@ def discover_probe_markers(root: Path, limit: int = 30) -> list[str]:
         return []
 
 
-def merge_candidate_payloads(local: list[dict[str, Any]], central: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+def central_route_convergence_status(
+    *,
+    team: Any,
+    registration: Mapping[str, Any],
+    private_project_scopes: list[Mapping[str, Any]],
+    scope_sync: Mapping[str, Any] | None,
+    governance_sync: Mapping[str, Any],
+    route_work_ran: bool = True,
+) -> str:
+    if isinstance(team, DisabledTeamClient):
+        return "not_configured"
+    if str(registration.get("status", "")) != "ok":
+        return "registration_failed"
+    if any(
+        str(dict(item.get("result", {})).get("status", "")) != "ok"
+        for item in private_project_scopes
+    ):
+        return "project_scope_failed"
+    if not scope_sync_completed(scope_sync):
+        return "scope_sync_failed"
+    if route_work_ran and str(governance_sync.get("status", "")) != "ok":
+        return "governance_sync_failed"
+    return "converged"
+
+
+def central_identity_convergence_status(
+    *,
+    team: Any,
+    registration: Mapping[str, Any],
+    scope_sync: Mapping[str, Any] | None,
+) -> str:
+    if isinstance(team, DisabledTeamClient):
+        return "not_configured"
+    if str(registration.get("status", "")) != "ok":
+        return "registration_failed"
+    if not scope_sync_completed(scope_sync):
+        return "scope_sync_failed"
+    return "converged"
+
+
+def scope_sync_completed(
+    result: Mapping[str, Any] | None,
+) -> bool:
+    return bool(
+        result is not None
+        and str(result.get("status", ""))
+        in {"ok", "updated", "unchanged"}
+    )
+
+
+def context_pack_load_state(
+    context_pack: Mapping[str, Any],
+) -> dict[str, Any]:
+    remote_count = len(context_pack.get("loaded_resources", []) or [])
+    local_count = len(context_pack.get("local_file_references", []) or [])
+    skipped_count = len(context_pack.get("skipped_resources", []) or [])
+    if remote_count and not local_count and not skipped_count:
+        status = "loaded_remote"
+    elif local_count and not remote_count and not skipped_count:
+        status = "local_read_required"
+    elif remote_count or local_count or skipped_count:
+        status = "partial"
+    else:
+        status = "empty"
+    return {
+        "load_status": status,
+        "remote_content_loaded_count": remote_count,
+        "local_file_read_required_count": local_count,
+        "skipped_resource_count": skipped_count,
+        "remote_content_loaded": remote_count > 0,
+        "local_read_required": local_count > 0,
+    }
+
+
+def merge_candidate_payloads(
+    local: list[dict[str, Any]],
+    central: list[dict[str, Any]],
+    limit: int,
+    *,
+    local_artifact_registry: LocalArtifactRegistry | None = None,
+) -> list[dict[str, Any]]:
+    """Fuse ranked lists without interpreting plane-specific score fields.
+
+    Central results may have already passed Design engineering/LLM ordering,
+    while local candidates expose a differently calibrated ``confidence``.
+    Reciprocal-rank fusion preserves each list's relative order and gives a
+    duplicate evidence from both sources without treating a missing score as
+    zero relevance.
+    """
+
+    central_to_local: dict[str, str] = {}
+    fused_payloads: dict[str, dict[str, Any]] = {}
+    if local_artifact_registry is not None:
+        local_by_view_id = {
+            str(
+                candidate.get("artifact_view_id")
+                or candidate.get("resource_id", "")
+            ): candidate
+            for candidate in local
+            if str(
+                candidate.get("artifact_view_id")
+                or candidate.get("resource_id", "")
+            ).startswith("aview_")
+        }
+        bindings = local_artifact_registry.get_exact_canonical_view_bindings(
+            list(local_by_view_id)
+        )
+        local_by_canonical_view: dict[
+            str, tuple[Mapping[str, Any], dict[str, Any]]
+        ] = {}
+        for artifact_view_id, local_candidate in local_by_view_id.items():
+            binding = bindings.get(artifact_view_id)
+            if binding is None or not exact_local_binding_is_current(binding):
+                continue
+            local_by_canonical_view.setdefault(
+                str(binding["canonical_view_id"]),
+                (local_candidate, binding),
+            )
+        for central_candidate in central:
+            central_resource_id = str(
+                central_candidate.get("resource_id", "")
+            )
+            matched = local_by_canonical_view.get(central_resource_id)
+            if matched is None:
+                continue
+            local_candidate, binding = matched
+            if not exact_canonical_candidate_matches_binding(
+                central_candidate,
+                binding,
+            ):
+                continue
+            local_resource_id = str(local_candidate["resource_id"])
+            central_to_local[central_resource_id] = local_resource_id
+            fused_payloads[local_resource_id] = fuse_exact_artifact_candidate(
+                local_candidate,
+                central_candidate,
+                binding,
+            )
+
     merged: dict[str, dict[str, Any]] = {}
-    for candidate in [*central, *local]:
-        resource_id = str(candidate.get("resource_id", ""))
-        if not resource_id:
-            continue
-        existing = merged.get(resource_id)
-        if existing is None or float(candidate.get("confidence", 0.0)) > float(existing.get("confidence", 0.0)):
-            merged[resource_id] = candidate
+    rank_state: dict[str, dict[str, Any]] = {}
+    for source_name, candidates in (("central", central), ("local", local)):
+        for index, candidate in enumerate(candidates, start=1):
+            resource_id = str(candidate.get("resource_id", ""))
+            if not resource_id:
+                continue
+            merge_key = (
+                central_to_local.get(resource_id, resource_id)
+                if source_name == "central"
+                else resource_id
+            )
+            contribution = 1.0 / (60.0 + index)
+            state = rank_state.setdefault(
+                merge_key,
+                {
+                    "rank_score": 0.0,
+                    "rank_sources": [],
+                    "central_rank": 0,
+                    "local_rank": 0,
+                },
+            )
+            state["rank_score"] = float(state["rank_score"]) + contribution
+            state["rank_sources"].append(
+                {"source": source_name, "rank": index}
+            )
+            state[f"{source_name}_rank"] = index
+            if merge_key in fused_payloads:
+                merged[merge_key] = dict(fused_payloads[merge_key])
+            # Non-Artifact duplicates still retain the central adjudicated
+            # payload.  Exact local/canonical Artifact pairs are handled above:
+            # the local aview is the single primary candidate and the cview is
+            # retained only as an explicit fallback selector.
+            elif merge_key not in merged or source_name == "central":
+                merged[merge_key] = dict(candidate)
+    for resource_id, candidate in merged.items():
+        state = rank_state[resource_id]
+        candidate["rank_score"] = round(float(state["rank_score"]), 12)
+        candidate["rank_sources"] = list(state["rank_sources"])
     return sorted(
         merged.values(),
-        key=lambda item: (float(item.get("confidence", 0.0)), str(item.get("updated_at", ""))),
-        reverse=True,
+        key=lambda item: (
+            -float(item.get("rank_score", 0.0)),
+            next(
+                (
+                    int(source["rank"])
+                    for source in item.get("rank_sources", [])
+                    if source.get("source") == "central"
+                ),
+                1_000_000,
+            ),
+            next(
+                (
+                    int(source["rank"])
+                    for source in item.get("rank_sources", [])
+                    if source.get("source") == "local"
+                ),
+                1_000_000,
+            ),
+            str(item.get("resource_id", "")),
+        ),
     )[: max(0, limit)]
+
+
+def exact_local_binding_is_current(binding: Mapping[str, Any]) -> bool:
+    return bool(
+        str(binding.get("status", "")) == "bound"
+        and str(binding.get("local_view_lifecycle_status", "")) == "active"
+        and int(binding.get("artifact_view_revision", 0) or 0)
+        == int(binding.get("local_view_revision", 0) or 0)
+        and int(binding.get("accepted_local_record_revision", 0) or 0)
+        == int(binding.get("local_source_record_revision", 0) or 0)
+        and str(binding.get("canonical_content_digest", ""))
+        == str(binding.get("local_content_digest", ""))
+    )
+
+
+def exact_canonical_candidate_matches_binding(
+    central_candidate: Mapping[str, Any],
+    binding: Mapping[str, Any],
+) -> bool:
+    selector = central_candidate.get("exact_selector")
+    if not isinstance(selector, Mapping):
+        return False
+    if str(selector.get("plane", "")) != "artifact":
+        return False
+    exact_pairs = (
+        ("canonical_resource_id", "canonical_resource_id"),
+        ("canonical_view_id", "canonical_view_id"),
+        ("canonical_record_revision", "canonical_record_revision"),
+        ("canonical_view_revision", "canonical_view_revision"),
+        ("canonical_content_digest", "content_digest"),
+        ("view_scope_ref", "scope_ref"),
+    )
+    for binding_field, selector_field in exact_pairs:
+        if str(binding.get(binding_field, "")) != str(
+            selector.get(selector_field, "")
+        ):
+            return False
+    if str(central_candidate.get("resource_id", "")) != str(
+        binding.get("canonical_view_id", "")
+    ):
+        return False
+    return True
+
+
+def fuse_exact_artifact_candidate(
+    local_candidate: Mapping[str, Any],
+    central_candidate: Mapping[str, Any],
+    binding: Mapping[str, Any],
+) -> dict[str, Any]:
+    fused = dict(local_candidate)
+    selector = dict(central_candidate.get("exact_selector", {}))
+    source = central_candidate.get("source", {})
+    source_metadata = (
+        dict(source.get("metadata", {}))
+        if isinstance(source, Mapping)
+        and isinstance(source.get("metadata", {}), Mapping)
+        else {}
+    )
+    content_index = central_candidate.get("content_index", {})
+    central_index = (
+        dict(content_index) if isinstance(content_index, Mapping) else {}
+    )
+    central_summary = str(
+        central_index.get("summary")
+        or central_candidate.get("summary", "")
+    )
+    if central_summary:
+        fused["summary"] = central_summary
+    for field in ("tags", "intents"):
+        values = central_index.get(field, [])
+        if isinstance(values, list) and values:
+            fused[field] = [str(item) for item in values]
+    recommend_reason = str(
+        central_candidate.get("recommend_reason", "")
+        or source_metadata.get("central_recommend_reason", "")
+    )
+    if recommend_reason:
+        fused["recommend_reason"] = recommend_reason
+    risk_flags = [
+        str(item)
+        for item in source_metadata.get("central_risk_flags", [])
+        if str(item)
+    ]
+    fused["risk_flags"] = risk_flags
+    fused["applicability"] = [
+        str(item)
+        for item in source_metadata.get("central_applicability", [])
+        if str(item)
+    ]
+    fused["anti_applicability"] = [
+        str(item)
+        for item in source_metadata.get("central_anti_applicability", [])
+        if str(item)
+    ]
+    fused["requires_user_confirmation"] = requires_confirmation_for_risks(
+        risk_flags
+    )
+    fused["candidate_identity"] = (
+        "exact_local_artifact_with_canonical_governance"
+    )
+    fused["canonical_governance"] = {
+        "source": "central_artifact_registry",
+        "canonical_resource_id": str(binding["canonical_resource_id"]),
+        "canonical_view_id": str(binding["canonical_view_id"]),
+        "canonical_record_revision": int(
+            binding["canonical_record_revision"]
+        ),
+        "canonical_view_revision": int(binding["canonical_view_revision"]),
+        "content_digest": str(binding["canonical_content_digest"]),
+        "scope_ref": str(binding["view_scope_ref"]),
+        "directory_class": str(
+            source_metadata.get("central_directory_class", "")
+        ),
+        "recommend_reason": recommend_reason,
+        "risk_flags": risk_flags,
+        "applicability": list(fused["applicability"]),
+        "anti_applicability": list(fused["anti_applicability"]),
+    }
+    fused["central_read_fallback"] = {
+        "resource_id": str(binding["canonical_view_id"]),
+        "exact_selector": selector,
+        "use_only_if": "exact_local_artifact_unavailable",
+    }
+    # The selector belongs to the cview fallback, never to the local aview.
+    fused.pop("exact_selector", None)
+    return fused
+
+
+def exact_local_canonical_pack_suppressions(
+    resource_ids: list[str],
+    selector_index: Mapping[str, Mapping[str, Any]],
+    registry: LocalArtifactRegistry,
+) -> dict[str, str]:
+    """Prefer an exact local aview when the same cview was also requested.
+
+    The decision is made before Pack reads begin, so input order cannot cause
+    the same physical Artifact to be loaded once through the central owner
+    endpoint and once as a local file reference.
+    """
+
+    local_ids = [
+        str(resource_id)
+        for resource_id in resource_ids
+        if str(resource_id).startswith("aview_")
+    ]
+    central_ids = [
+        str(resource_id)
+        for resource_id in resource_ids
+        if str(resource_id).startswith("cview_")
+        and str(resource_id) in selector_index
+    ]
+    bindings = registry.get_exact_canonical_view_bindings(local_ids)
+    local_by_canonical_view = {
+        str(binding["canonical_view_id"]): local_id
+        for local_id, binding in bindings.items()
+        if exact_local_binding_is_current(binding)
+    }
+    suppressed: dict[str, str] = {}
+    for central_id in central_ids:
+        selector = selector_index[central_id]
+        local_id = local_by_canonical_view.get(central_id)
+        binding = bindings.get(local_id or "")
+        if binding is None or not exact_canonical_candidate_matches_binding(
+            {
+                "resource_id": central_id,
+                "exact_selector": selector,
+            },
+            binding,
+        ):
+            continue
+        suppressed[central_id] = str(local_id)
+    return suppressed
 
 
 def sanitize_manifest(resource: ResourceManifest) -> dict[str, Any]:
@@ -3805,6 +7400,14 @@ def resource_usage_guidance(
     is_owner = resource.owner_user_id == identity.user_id
     same_workspace = bool(workspace and resource.workspace_id and resource.workspace_id == workspace.workspace_id)
     operations = ["summary"] if resource.content_strategy.mode == "reference_only" else ["summary", "search", "line_range", "full_text"]
+    generated_identity_kind = str(
+        resource.source.metadata.get("identity_kind", "")
+    )
+    if generated_identity_kind in {
+        "local_generated_asset",
+        "canonical_generated_asset",
+    }:
+        operations = ["summary", "search", "line_range", "full_text"]
     risks = central_risk_flags(resource)
     if blocks_full_read_for_risks(risks):
         operations = ["summary"]
@@ -3821,6 +7424,34 @@ def resource_usage_guidance(
             "must_not_modify_remote": True,
             "supports_progressive_disclosure": True,
             "recommended_flow": ["use_normal_agent_file_search_or_read_for_local_workspace", "use_shared_context_only_for_discovery_and_remote_resources", "get_context_pack_when_teammate_or_snapshot_resources_are_needed"],
+        }
+    if generated_identity_kind == "local_generated_asset":
+        return {
+            "read_path": "shared_context_local_generated_exact_revision",
+            "reason": "这是 Sidecar 生成资产，不是工作区文件；按 Manifest 固定的 local revision/hash 从本机 Generated Repository 渐进读取。",
+            "allowed_shared_context_operations": operations,
+            "must_not_use_path_for_remote": True,
+            "must_not_modify_remote": True,
+            "supports_progressive_disclosure": True,
+            "recommended_flow": [
+                "read_context_resource:summary",
+                "read_context_resource:search_or_line_range",
+                "get_context_pack_when_full_revision_is_needed",
+            ],
+        }
+    if generated_identity_kind == "canonical_generated_asset":
+        return {
+            "read_path": "shared_context_canonical_generated_exact_revision",
+            "reason": "这是中央 Generated 资产；只能按搜索结果固定的 canonical revision/hash/scope grant 渐进读取。",
+            "allowed_shared_context_operations": operations,
+            "must_not_use_path_for_remote": True,
+            "must_not_modify_remote": True,
+            "supports_progressive_disclosure": True,
+            "recommended_flow": [
+                "read_context_resource:summary",
+                "read_context_resource:search_or_line_range",
+                "get_context_pack_when_full_revision_is_needed",
+            ],
         }
     if resource.content_strategy.mode == "owner_read_through" and not is_owner:
         return {
@@ -3958,39 +7589,72 @@ def wants_public_project_view(query: str) -> bool:
     return any(token in normalized for token in ["提成", "提升", "建立", "创建", "设为", "promote", "create"])
 
 
-def wants_context_refresh(query: str) -> bool:
+def shared_context_context_intent(query: str) -> str:
     normalized = query.strip().lower()
     if not normalized:
-        return False
-    phrases = [
+        return ""
+    if any(
+        phrase in normalized
+        for phrase in [
+            "加载当前项目规则",
+            "重新加载当前项目规则",
+            "加载当前项目上下文",
+            "load current project rules",
+            "reload project rules",
+        ]
+    ):
+        return "load_project_context"
+    if any(
+        phrase in normalized
+        for phrase in [
+            "记录这次方案调整",
+            "记录刚才的方案调整",
+            "更新设计演进",
+            "刷新设计演进",
+            "record this design change",
+            "refresh design evolution",
+        ]
+    ):
+        return "record_design_change"
+    if any(
+        phrase in normalized
+        for phrase in [
+            "总结一下当前方案",
+            "总结刚才的方案",
+            "当前方案为什么",
+            "summarize current design",
+        ]
+    ):
+        return "summarize_design"
+    refresh_phrases = [
         "刷新当前项目",
         "刷新这个项目",
         "刷新项目上下文",
         "刷新当前项目上下文",
         "刷新当前项目规则",
         "刷新项目规则",
-        "当前项目规则",
-        "当前项目上下文",
-        "加载当前项目规则",
-        "重新加载当前项目规则",
         "重新索引当前项目",
         "重新索引项目",
         "更新当前项目上下文",
         "refresh current project",
         "refresh workspace",
         "refresh project context",
-        "reload project rules",
         "reindex workspace",
-        "总结一下当前方案",
-        "总结刚才的方案",
-        "记录这次方案调整",
-        "记录刚才的方案调整",
-        "更新设计演进",
-        "刷新设计演进",
-        "record this design change",
-        "refresh design evolution",
     ]
-    return any(phrase in normalized for phrase in phrases)
+    if any(phrase in normalized for phrase in refresh_phrases):
+        return "refresh_project_context"
+    if any(
+        phrase in normalized
+        for phrase in [
+            "当前项目规则",
+            "当前项目上下文",
+            "查看项目规则",
+            "项目规则是什么",
+            "current project rules",
+        ]
+    ):
+        return "load_project_context"
+    return ""
 
 
 def background_silence_threshold_seconds() -> int:
@@ -4084,16 +7748,148 @@ def generated_exact_read_request(
         or bool(scope_ref) != bool(grant_id)
     ):
         raise ValueError("canonical_generated_exact_read_version_required")
-    return {
+    request = {
         "canonical_resource_id": canonical_id,
         "exact_revision": exact_revision,
         "operation": operation,
         "scope_ref": scope_ref,
         "grant_id": grant_id,
-        "query": str(query),
-        "start_line": max(1, int(start_line)),
-        "line_count": max(1, min(500, int(line_count))),
     }
+    if operation == "search":
+        contract = validate_search_query(
+            query,
+            allow_empty=False,
+            reason_prefix="canonical_generated_search_query",
+        )
+        request["query"] = contract.normalized
+    elif operation == "line_range":
+        request["start_line"] = max(1, int(start_line))
+        request["line_count"] = max(1, min(500, int(line_count)))
+    return request
+
+
+def local_generated_exact_read_version(
+    resource: ResourceManifest,
+) -> dict[str, Any]:
+    """Extract the immutable local Generated revision selected by a manifest."""
+
+    metadata = dict(resource.source.metadata)
+    revision_ref = metadata.get("revision_ref")
+    if not isinstance(revision_ref, dict):
+        raise ValueError("local_generated_exact_read_version_required")
+    route_scope = str(metadata.get("route_scope", ""))
+    exact_revision = int(revision_ref.get("local_revision", 0) or 0)
+    exact_hash = str(revision_ref.get("local_content_hash", ""))
+    if (
+        metadata.get("identity_kind") != "local_generated_asset"
+        or metadata.get("manifest_kind") != "generated_route_asset"
+        or str(metadata.get("resource_ref", "")) != resource.resource_id
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,191}", route_scope)
+        or exact_revision < 1
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", exact_hash)
+        or resource.source.last_known_hash != exact_hash
+    ):
+        raise ValueError("local_generated_exact_read_version_required")
+    return {
+        "route_scope": route_scope,
+        "exact_local_revision": exact_revision,
+        "expected_local_content_hash": exact_hash,
+    }
+
+
+def progressive_generated_text_slice(
+    content: str,
+    *,
+    operation: str,
+    summary: str,
+    query: str,
+    start_line: int,
+    line_count: int,
+    max_results: int,
+) -> str:
+    if operation not in {"summary", "search", "line_range", "full_text"}:
+        raise ValueError("generated_read_operation_invalid")
+    if operation == "summary":
+        return str(summary)
+    if operation == "full_text":
+        return content
+    lines = content.splitlines()
+    if operation == "line_range":
+        start = max(1, int(start_line)) - 1
+        count = max(1, min(500, int(line_count)))
+        return "\n".join(lines[start : start + count])
+    terms = bounded_search_query_terms(
+        query,
+        allow_empty=False,
+        reason_prefix="generated_search_query",
+    )
+    limit = max(1, min(100, int(max_results)))
+    if not terms:
+        return "\n".join(lines[:limit])
+    scored: list[tuple[int, int, str]] = []
+    for index, line in enumerate(lines):
+        folded = line.casefold()
+        score = sum(1 for term in terms if term in folded)
+        if score:
+            scored.append((score, index, line))
+    selected = sorted(scored, key=lambda item: (-item[0], item[1]))[:limit]
+    selected.sort(key=lambda item: item[1])
+    return "\n".join(item[2] for item in selected)
+
+
+def index_exact_selectors(
+    resource_ids: list[str],
+    exact_selectors: list[Mapping[str, Any]] | None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None]:
+    """Validate the closed selector set supplied to a Context Pack."""
+
+    if exact_selectors is None:
+        return {}, None
+    if not isinstance(exact_selectors, list):
+        return {}, {
+            "status": "invalid_request",
+            "reason": "exact_selectors_array_required",
+            "resource_ids": list(resource_ids),
+        }
+    requested = {str(item) for item in resource_ids}
+    indexed: dict[str, dict[str, Any]] = {}
+    for raw_selector in exact_selectors:
+        try:
+            selector = validate_exact_resource_selector(raw_selector)
+        except (TypeError, ValueError) as exc:
+            return {}, {
+                "status": "invalid_request",
+                "reason": str(exc),
+                "resource_ids": list(resource_ids),
+            }
+        resource_id = str(selector["resource_id"])
+        if resource_id not in requested:
+            return {}, {
+                "status": "invalid_request",
+                "reason": "exact_selector_resource_not_requested",
+                "resource_id": resource_id,
+                "resource_ids": list(resource_ids),
+            }
+        if resource_id in indexed:
+            return {}, {
+                "status": "invalid_request",
+                "reason": "duplicate_exact_selector_resource_id",
+                "resource_id": resource_id,
+                "resource_ids": list(resource_ids),
+            }
+        indexed[resource_id] = selector
+    return indexed, None
+
+
+def background_discovery_reserve_seconds(total_seconds: float) -> float:
+    """Reserve a bounded, explicit tail for Route-neutral event discovery."""
+
+    total = max(0.1, float(total_seconds))
+    return min(
+        BACKGROUND_DISCOVERY_RESERVE_MAX_SECONDS,
+        max(1.0, total * 0.2),
+        total * 0.5,
+    )
 
 
 def parse_optional_nonnegative_int(value: Any) -> int | None:
@@ -4126,13 +7922,154 @@ def context_event_entry(runtime: dict[str, Any], workspace_id: str, event_name: 
     return dict(events.get(context_event_key(event_name), {}))
 
 
-def server_side_llm_status(check_connection: bool = False) -> dict[str, Any]:
-    doctor = llm_doctor(check_connection=check_connection)
+def server_side_llm_status(
+    team: Any,
+    check_connection: bool = False,
+) -> dict[str, Any]:
+    role = "central_server_owned"
+    try:
+        health_method = getattr(team, "health", None)
+        if not callable(health_method):
+            raise AttributeError("broker_health_method_missing")
+        health = health_method()
+    except Exception as exc:
+        reason = f"{type(exc).__name__}:{exc}"
+        return {
+            "role": role,
+            "status": "broker_unavailable",
+            "reason": reason,
+            "note": "无法确认中央进程契约，未在本机伪执行 Central Steward LLM 检查。",
+            "doctor": {"status": "broker_unavailable", "reason": reason},
+        }
+    if not isinstance(health, Mapping):
+        return {
+            "role": role,
+            "status": "broker_contract_invalid",
+            "reason": "broker_health_object_required",
+            "note": "中央健康响应无效，未在本机伪执行 Central Steward LLM 检查。",
+            "doctor": {
+                "status": "broker_contract_invalid",
+                "reason": "broker_health_object_required",
+            },
+        }
+    health_status = str(health.get("status", ""))
+    if health_status in {"central_not_configured", "broker_unavailable"}:
+        reason = str(health.get("reason", health_status))
+        return {
+            "role": role,
+            "status": health_status,
+            "reason": reason,
+            "broker_health": dict(health),
+            "note": "中央服未配置或不可达，server_side_llm 未执行。",
+            "doctor": {"status": health_status, "reason": reason},
+        }
+    mismatches = broker_contract_mismatches(health)
+    if mismatches:
+        return {
+            "role": role,
+            "status": "broker_contract_mismatch",
+            "reason": "broker_restart_or_upgrade_required",
+            "mismatches": mismatches,
+            "broker_health": dict(health),
+            "note": "当前端口由旧版或不匹配的 Broker 进程提供，未调用其 LLM doctor。",
+            "doctor": {
+                "status": "broker_contract_mismatch",
+                "reason": "broker_restart_or_upgrade_required",
+            },
+        }
+    doctor_method = getattr(team, "llm_doctor", None)
+    if not callable(doctor_method):
+        return {
+            "role": role,
+            "status": "broker_contract_invalid",
+            "reason": "broker_llm_doctor_method_missing",
+            "broker_health": dict(health),
+            "doctor": {
+                "status": "broker_contract_invalid",
+                "reason": "broker_llm_doctor_method_missing",
+            },
+        }
+    try:
+        response = doctor_method(check_connection=check_connection)
+    except Exception as exc:
+        reason = f"{type(exc).__name__}:{exc}"
+        return {
+            "role": role,
+            "status": "broker_unavailable",
+            "reason": reason,
+            "broker_health": dict(health),
+            "doctor": {"status": "broker_unavailable", "reason": reason},
+        }
+    if not isinstance(response, Mapping):
+        response = {
+            "status": "broker_contract_invalid",
+            "reason": "broker_llm_doctor_response_object_required",
+        }
+    if response.get("status") in {
+        "broker_unavailable",
+        "broker_request_failed",
+    }:
+        reason = str(response.get("reason", response.get("status")))
+        return {
+            "role": role,
+            "status": str(response["status"]),
+            "reason": reason,
+            "broker_health": dict(health),
+            "doctor": {
+                "status": str(response["status"]),
+                "reason": reason,
+            },
+        }
+    expected_fields = {
+        "status",
+        "service_contract",
+        "build_contract",
+        "doctor_contract",
+        "execution",
+        "check_connection",
+        "doctor",
+    }
+    response_fields = set(response)
+    doctor = response.get("doctor")
+    response_valid = (
+        response_fields == expected_fields
+        and response.get("service_contract") == BROKER_SERVICE_CONTRACT
+        and response.get("build_contract") == BROKER_BUILD_CONTRACT
+        and response.get("doctor_contract") == BROKER_LLM_DOCTOR_CONTRACT
+        and response.get("execution") == "broker_process"
+        and response.get("check_connection") is bool(check_connection)
+        and isinstance(doctor, Mapping)
+    )
+    if not response_valid:
+        reason = str(
+            response.get("reason")
+            or response.get("status")
+            or "broker_llm_doctor_contract_invalid"
+        )
+        return {
+            "role": role,
+            "status": "broker_contract_invalid",
+            "reason": reason,
+            "broker_health": dict(health),
+            "broker_response": dict(response),
+            "doctor": {
+                "status": "broker_contract_invalid",
+                "reason": reason,
+            },
+        }
+    doctor_payload = dict(doctor)
+    ready = (
+        response.get("status") == "ok"
+        and doctor_payload.get("status") == "ready"
+    )
     return {
-        "role": "central_server_owned",
-        "status": "not_executed_in_local_sidecar",
-        "note": "Central Steward LLM 由中央服模块执行；插件侧只负责上报和读取，不直接调用服务器侧整理逻辑。",
-        "doctor": doctor,
+        "role": role,
+        "status": "ready" if ready else "warning",
+        "execution": "broker_process",
+        "check_connection": bool(check_connection),
+        "broker_health_status": health_status,
+        "note": "Central Steward LLM 检查由当前 Broker 进程执行。",
+        "doctor": doctor_payload,
     }
 
 
@@ -4147,13 +8084,24 @@ def client_side_llm_status(check_connection: bool = False) -> dict[str, Any]:
 
 
 def local_candidate_path(resource: ResourceManifest, workspace: Any, allow_locator: bool = False) -> Path | None:
+    workspace_root = Path(workspace.root_path).resolve()
     if resource.source.relative_path:
-        candidate = (Path(workspace.root_path) / resource.source.relative_path).resolve()
-        if candidate.exists() and candidate.is_file():
+        candidate = (
+            workspace_root / resource.source.relative_path
+        ).resolve()
+        try:
+            candidate.relative_to(workspace_root)
+        except ValueError:
+            candidate = None
+        if candidate is not None and candidate.exists() and candidate.is_file():
             return candidate
     if allow_locator and resource.source.locator:
         candidate = Path(resource.source.locator).expanduser().resolve()
-        if candidate.exists() and candidate.is_file():
+        try:
+            candidate.relative_to(workspace_root)
+        except ValueError:
+            candidate = None
+        if candidate is not None and candidate.exists() and candidate.is_file():
             return candidate
     return None
 

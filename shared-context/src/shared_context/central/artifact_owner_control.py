@@ -4,16 +4,17 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from ..contracts.governance import AuthenticatedPrincipal, GovernedScopeDirectory
+from ..contracts.generated_proposal import generated_proposal_payload_hash
 from ..contracts.utils import now_iso, sha256_text, stable_id
-from ..plugin.user_distillation.components import (
+from ..contracts.user_components import (
     bind_canonical_component,
     replace_method_component_section,
 )
-from ..plugin.generated_assets import proposal_payload_hash
 from .artifact_registry import (
     AuthenticatedArtifactPrincipal,
     CentralArtifactConflict,
     CentralArtifactRegistry,
+    artifact_command_scope_operations,
     command_payload_hash,
 )
 from .generated_assets import (
@@ -34,7 +35,8 @@ class CentralArtifactOwnerControl:
         generated: CentralGeneratedAssetRepository,
         scopes: GovernedScopeDirectory,
         artifact_principal: Callable[
-            [AuthenticatedPrincipal], AuthenticatedArtifactPrincipal
+            [AuthenticatedPrincipal, str | tuple[str, ...]],
+            AuthenticatedArtifactPrincipal,
         ],
     ) -> None:
         self.artifacts = artifacts
@@ -116,7 +118,8 @@ class CentralArtifactOwnerControl:
         )
         artifact_digest = str(control.get("expected_full_content_digest", ""))
         artifact = self.artifacts.get_exact_record(
-            artifact_id, self.artifact_principal(principal)
+            artifact_id,
+            self.artifact_principal(principal, "read"),
         )
         if artifact is None:
             raise FileNotFoundError("canonical_component_artifact_not_found")
@@ -203,7 +206,9 @@ class CentralArtifactOwnerControl:
             "governance_run_id": command_id,
             "submitted_at": now_iso(),
         }
-        proposal["proposal_payload_hash"] = proposal_payload_hash(proposal)
+        proposal["proposal_payload_hash"] = generated_proposal_payload_hash(
+            proposal
+        )
         decision = GeneratedRouteDecision(
             route_decision_code="owner_component_bind",
             engine_action="create_revision",
@@ -373,13 +378,21 @@ class CentralArtifactOwnerControl:
             f"{command['command_id']}:{operation}",
         )
         nested_hash = command_payload_hash(artifact_payload)
-        artifact_principal = self.artifact_principal(principal)
+        scope_operations = artifact_command_scope_operations(operation)
+        artifact_principal = self.artifact_principal(
+            principal,
+            scope_operations,
+        )
         self.artifacts.submit_command(
             nested_id,
             nested_hash,
             operation,
             artifact_payload,
             artifact_principal,
+        )
+        artifact_principal = self.artifact_principal(
+            principal,
+            scope_operations,
         )
         receipt = self.artifacts.process_submitted_command(
             nested_id, artifact_principal

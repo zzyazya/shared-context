@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 from helpers import (
-    issue_test_endpoint_enrollment,
     start_broker,
     stop_server,
     write_runtime_config,
@@ -278,6 +277,7 @@ def test_automatic_user_distillation_cross_endpoint_http_round_trip(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_MAINTENANCE_POLL_SECONDS", "60")
     deterministic = DeterministicUserDistillation()
     monkeypatch.setattr(
         UserDistillationLLM,
@@ -298,6 +298,26 @@ def test_automatic_user_distillation_cross_endpoint_http_round_trip(
 
     central_team = tmp_path / "central-team"
     broker = start_broker(central_team)
+    central_payloads: list[dict[str, Any]] = []
+
+    def central_analyzer(
+        payload: dict[str, Any],
+        max_completion_tokens: int,
+    ) -> dict[str, str]:
+        assert max_completion_tokens > 0
+        central_payloads.append(payload)
+        assert payload["current"] is None
+        assert payload["candidates"] == []
+        return {
+            "decision": "new",
+            "candidate_canonical_resource_id": "",
+            "canonical_content": payload["proposal"]["proposed_content_body"],
+            "reason": "first canonical owner method card",
+        }
+
+    broker.governance_control_plane.user_knowledge_strategy.analyzer = (
+        central_analyzer
+    )
     broker_url = f"http://127.0.0.1:{broker.server_port}"
     home_a = tmp_path / "pc-a-home"
     home_b = tmp_path / "pc-b-home"
@@ -312,16 +332,10 @@ def test_automatic_user_distillation_cross_endpoint_http_round_trip(
     write_runtime_config(
         home_a,
         broker_url,
-        enrollment_credential=issue_test_endpoint_enrollment(
-            central_team, home_a, "gz1001", "team-a"
-        ),
     )
     write_runtime_config(
         home_b,
         broker_url,
-        enrollment_credential=issue_test_endpoint_enrollment(
-            central_team, home_b, "gz1001", "team-a"
-        ),
     )
     sidecar_a = LocalSidecar(home_a, team_a)
     sidecar_b = LocalSidecar(home_b, team_b)
@@ -454,9 +468,11 @@ def test_automatic_user_distillation_cross_endpoint_http_round_trip(
         assert processed["generated"]["user_distillation"] == {
             "claimed": expected_proposals,
             "completed": expected_proposals,
-            "budget_deferred": 0,
+            "quota_deferred": 0,
+            "quota_released": 0,
             "retryable": 0,
         }
+        assert len(central_payloads) == 1
 
         receipt_sync_a = sidecar_a.governance_sync.sync_once(identity_a)
         receipt_sync_b = sidecar_b.governance_sync.sync_once(identity_b)
@@ -516,11 +532,7 @@ def test_automatic_user_distillation_cross_endpoint_http_round_trip(
         selected = search["results"][0]
         assert selected["canonical_resource_id"] == canonical_id
         exact = sidecar_b.read_user_handbook_card(
-            canonical_id,
-            exact_revision=int(selected["resolved_revision"]),
-            expected_content_hash=str(selected["content_hash"]),
-            scope_ref=str(selected.get("scope_ref", "")),
-            grant_id=str(selected.get("grant_id", "")),
+            selected["handbook_read_selector"],
         )
         assert exact["status"] == "readable_now"
         assert DISTILLED_SEARCH_TOKEN in exact["content"]

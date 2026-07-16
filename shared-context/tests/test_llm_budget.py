@@ -7,7 +7,8 @@ import time
 import pytest
 
 from shared_context.plugin.llm_budget import (
-    LLMBudgetExceeded,
+    LLMDeadlineExceeded,
+    LLMQuotaExceeded,
     LocalLLMBudgetLedger,
     active_llm_timeout,
     charge_active_llm_call,
@@ -22,11 +23,13 @@ from shared_context.contracts.models import (
 from shared_context.plugin.events import ContextEventDispatcher
 from shared_context.plugin.route_registry import RouteRegistry
 from shared_context.plugin.sidecar import LocalSidecar
+from shared_context.cli import build_parser, dispatch
 
 
 def test_endpoint_daily_budget_is_atomic_across_workers(tmp_path: Path) -> None:
     ledger = LocalLLMBudgetLedger(
         tmp_path,
+        enabled=True,
         endpoint_daily_calls=5,
         workspace_daily_calls=5,
         endpoint_explicit_reserved_calls=0,
@@ -44,19 +47,20 @@ def test_endpoint_daily_budget_is_atomic_across_workers(tmp_path: Path) -> None:
                     task="admission",
                 )["status"]
             )
-        except LLMBudgetExceeded as exc:
+        except LLMQuotaExceeded as exc:
             return str(exc)
 
     with ThreadPoolExecutor(max_workers=12) as pool:
         outcomes = list(pool.map(attempt, range(20)))
 
     assert outcomes.count("charged") == 5
-    assert outcomes.count("endpoint_daily_llm_call_budget_exhausted") == 15
+    assert outcomes.count("endpoint_daily_llm_call_quota_exhausted") == 15
 
 
 def test_workspace_budget_and_operation_replay_are_durable(tmp_path: Path) -> None:
     ledger = LocalLLMBudgetLedger(
         tmp_path,
+        enabled=True,
         endpoint_daily_calls=10,
         workspace_daily_calls=2,
         endpoint_explicit_reserved_calls=0,
@@ -77,13 +81,14 @@ def test_workspace_budget_and_operation_replay_are_durable(tmp_path: Path) -> No
     assert first["status"] == "charged"
     assert replay["status"] == "already_charged"
     assert second["status"] == "charged"
-    with pytest.raises(LLMBudgetExceeded, match="workspace_daily"):
+    with pytest.raises(LLMQuotaExceeded, match="workspace_daily"):
         ledger.charge(**common, operation_id="operation-c")
 
 
 def test_background_cannot_consume_explicit_refresh_reserve(tmp_path: Path) -> None:
     ledger = LocalLLMBudgetLedger(
         tmp_path,
+        enabled=True,
         endpoint_daily_calls=3,
         workspace_daily_calls=3,
         endpoint_explicit_reserved_calls=1,
@@ -98,7 +103,7 @@ def test_background_cannot_consume_explicit_refresh_reserve(tmp_path: Path) -> N
 
     ledger.charge(**common, event_action="service_reconcile")
     ledger.charge(**common, event_action="service_reconcile")
-    with pytest.raises(LLMBudgetExceeded, match="background_llm"):
+    with pytest.raises(LLMQuotaExceeded, match="background_llm"):
         ledger.charge(**common, event_action="service_reconcile")
 
     explicit = ledger.charge(**common, event_action="explicit_refresh")
@@ -110,6 +115,7 @@ def test_active_scope_charges_and_clamps_timeout_to_maintenance_deadline(
 ) -> None:
     ledger = LocalLLMBudgetLedger(
         tmp_path,
+        enabled=True,
         endpoint_daily_calls=3,
         workspace_daily_calls=3,
     )
@@ -136,7 +142,7 @@ def test_expired_active_scope_rejects_before_charging(tmp_path: Path) -> None:
         workspace_id="workspace-a",
         deadline_monotonic=time.monotonic() - 1,
     ):
-        with pytest.raises(LLMBudgetExceeded, match="time_budget"):
+        with pytest.raises(LLMDeadlineExceeded, match="deadline"):
             charge_active_llm_call("enrich")
 
 
@@ -158,9 +164,253 @@ def test_maintenance_workspace_rotation_is_durable(tmp_path: Path) -> None:
     ]
 
 
+def test_durable_route_dispatch_has_activity_fence_deadline_and_fair_resume(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    identity = sidecar.state.register_identity("gz1270")
+    for workspace_id in ("a", "b"):
+        root = tmp_path / workspace_id
+        root.mkdir()
+        sidecar.state.enable_workspace(root, workspace_id=workspace_id)
+    attempted: list[str] = []
+    slow_once = True
+
+    class DurableRoute:
+        route_scope = "durable_test"
+        subscriptions = frozenset()
+
+        def accepts(self, _event):
+            return False
+
+        def drain_due_work(
+            self,
+            _identity,
+            workspace,
+            _policies,
+            *,
+            execution_guard,
+        ):
+            nonlocal slow_once
+            execution_guard()
+            attempted.append(workspace.workspace_id)
+            if slow_once:
+                slow_once = False
+                time.sleep(0.08)
+            return {
+                "status": "ok",
+                "processed_count": 1,
+                "deferred_count": 0,
+                "failed_count": 0,
+                "discovery_ran": False,
+                "event_marker_written": False,
+            }
+
+    sidecar.route_registry = RouteRegistry([DurableRoute()])
+    first = sidecar._drain_due_route_work(
+        identity,
+        maintenance_deadline=time.monotonic() + 0.05,
+    )
+
+    assert attempted == ["a"]
+    assert first["status"] == "partial"
+    assert first["deadline_deferred_workspace_ids"] == ["b"]
+    assert first["event_admission_used"] is False
+    assert first["discovery_ran"] is False
+    assert first["event_marker_written"] is False
+
+    attempted.clear()
+    second = sidecar._drain_due_route_work(
+        identity,
+        maintenance_deadline=time.monotonic() + 2,
+    )
+    assert second["status"] == "ok"
+    assert attempted == ["b", "a"]
+
+    attempted.clear()
+    monkeypatch.setattr(
+        sidecar.window_activity,
+        "background_admission",
+        lambda workspace_id: {
+            "allowed": False,
+            "workspace_id": workspace_id,
+            "reason": "window_operation_active",
+        },
+    )
+    fenced = sidecar._drain_due_route_work(
+        identity,
+        maintenance_deadline=time.monotonic() + 2,
+    )
+    assert attempted == []
+    assert len(fenced["skipped_workspaces"]) == 2
+
+
+def test_durable_route_cursor_persists_within_workspace_after_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    identity = sidecar.state.register_identity("gz1270")
+    root = tmp_path / "workspace"
+    root.mkdir()
+    sidecar.state.enable_workspace(root, workspace_id="workspace-a")
+
+    class Clock:
+        value = 1_000.0
+
+        def monotonic(self) -> float:
+            return self.value
+
+        def advance(self, seconds: float) -> None:
+            self.value += seconds
+
+    clock = Clock()
+    monkeypatch.setattr(
+        "shared_context.plugin.sidecar.time.monotonic",
+        clock.monotonic,
+    )
+    monkeypatch.setattr(
+        "shared_context.plugin.llm_budget.time.monotonic",
+        clock.monotonic,
+    )
+    monkeypatch.setattr(
+        "shared_context.plugin.sidecar.DURABLE_ROUTE_TIME_SLICE_SECONDS",
+        5.0,
+    )
+    attempted: list[str] = []
+
+    class Route:
+        subscriptions = frozenset()
+
+        def __init__(self, route_scope: str, *, slow: bool = False):
+            self.route_scope = route_scope
+            self.slow = slow
+
+        def accepts(self, _event):
+            return False
+
+        def drain_due_work(
+            self,
+            _identity,
+            _workspace,
+            _policies,
+            *,
+            execution_guard,
+        ):
+            execution_guard()
+            attempted.append(self.route_scope)
+            if self.slow:
+                clock.advance(6.0)
+                execution_guard()
+            return {"status": "ok", "processed_count": 1}
+
+    routes = [
+        Route("design_thinking", slow=True),
+        Route("user_distillation"),
+    ]
+    sidecar.route_registry = RouteRegistry(routes)
+    first = sidecar._drain_due_route_work(
+        identity,
+        maintenance_deadline=clock.monotonic() + 5.0,
+    )
+
+    assert attempted == ["design_thinking"]
+    assert first["deadline_deferred_routes"] == [
+        {
+            "workspace_id": "workspace-a",
+            "route_scope": "user_distillation",
+        }
+    ]
+    assert first["route_results"][0]["failure_class"] == "deadline"
+
+    # Re-open the ledger from the same local runtime: the Route cursor is not
+    # process memory and User starts before the Route that consumed the prior
+    # pass deadline.
+    restarted = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    restarted.route_registry = RouteRegistry(routes)
+    attempted.clear()
+    second = restarted._drain_due_route_work(
+        identity,
+        maintenance_deadline=clock.monotonic() + 20.0,
+    )
+
+    assert second["route_order_by_workspace"]["workspace-a"] == [
+        "user_distillation",
+        "design_thinking",
+    ]
+    assert attempted[0] == "user_distillation"
+    assert second["workspace_route_cursor_persisted"] is True
+
+
+def test_background_pass_reserves_event_discovery_after_durable_routes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv(
+        "SHARED_CONTEXT_BACKGROUND_LLM_SECONDS_PER_EVENT",
+        "100",
+    )
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.state.register_identity("gz1270")
+
+    class Clock:
+        value = 2_000.0
+
+        def monotonic(self) -> float:
+            return self.value
+
+    clock = Clock()
+    monkeypatch.setattr(
+        "shared_context.plugin.sidecar.time.monotonic",
+        clock.monotonic,
+    )
+    calls: list[str] = []
+    durable_deadlines: list[float] = []
+
+    def consume_durable_reservation(_identity, *, maintenance_deadline):
+        calls.append("durable")
+        durable_deadlines.append(maintenance_deadline)
+        clock.value = maintenance_deadline
+        return {"status": "ok", "route_results": []}
+
+    def emit_silence(_identity):
+        calls.append("silence_event")
+        return []
+
+    def reconcile(**_kwargs):
+        calls.append("service_reconcile_event")
+        return {"status": "ok", "results": []}
+
+    monkeypatch.setattr(
+        sidecar,
+        "_drain_due_route_work",
+        consume_durable_reservation,
+    )
+    monkeypatch.setattr(sidecar, "_emit_long_silence_events", emit_silence)
+    monkeypatch.setattr(sidecar, "run_context_triggers", reconcile)
+
+    result = sidecar.run_background_maintenance_once()
+
+    assert calls == [
+        "durable",
+        "silence_event",
+        "service_reconcile_event",
+    ]
+    assert durable_deadlines == [2_080.0]
+    assert result["maintenance_time_budget"] == {
+        "total_seconds": 100.0,
+        "durable_route_deadline_offset_seconds": 80.0,
+        "downstream_event_reserve_seconds": 20.0,
+        "service_reconcile_reserve_seconds": 10.0,
+        "durable_route_time_slice_seconds": 30.0,
+    }
+
+
 def test_dispatcher_binds_endpoint_budget_and_route_scope(tmp_path: Path) -> None:
     ledger = LocalLLMBudgetLedger(
         tmp_path,
+        enabled=True,
         endpoint_daily_calls=1,
         workspace_daily_calls=1,
         endpoint_explicit_reserved_calls=0,
@@ -178,8 +428,8 @@ def test_dispatcher_binds_endpoint_budget_and_route_scope(tmp_path: Path) -> Non
             execution_guard()
             charge_active_llm_call("first")
             with pytest.raises(
-                LLMBudgetExceeded,
-                match="endpoint_daily_llm_call_budget_exhausted",
+                LLMQuotaExceeded,
+                match="endpoint_daily_llm_call_quota_exhausted",
             ):
                 charge_active_llm_call("second")
             return {"status": "ok", "route_scope": self.route_scope}
@@ -226,7 +476,10 @@ def test_all_workspace_maintenance_has_total_deadline_and_fair_resume(
     )
 
     assert attempted == ["a"]
-    assert first["budget_deferred_workspace_ids"] == ["b"]
+    assert first["deadline_deferred_workspace_ids"] == ["b"]
+    assert first["llm_deadline_exceeded_reason"] == (
+        "maintenance_llm_deadline_exceeded"
+    )
 
     attempted.clear()
 
@@ -240,7 +493,7 @@ def test_all_workspace_maintenance_has_total_deadline_and_fair_resume(
         all_workspaces=True,
     )
 
-    assert second["workspaces_budget_deferred"] == 0
+    assert second["workspaces_deadline_deferred"] == 0
     assert attempted == ["b", "a"]
 
 
@@ -265,6 +518,7 @@ def test_endpoint_budget_exhaustion_stops_pass_and_advances_fair_cursor(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    monkeypatch.setenv("SHARED_CONTEXT_LLM_BUDGET_ENABLED", "true")
     monkeypatch.setenv("SHARED_CONTEXT_ENDPOINT_LLM_CALLS_PER_DAY", "3")
     monkeypatch.setenv("SHARED_CONTEXT_WORKSPACE_LLM_CALLS_PER_DAY", "3")
     monkeypatch.setenv(
@@ -295,10 +549,10 @@ def test_endpoint_budget_exhaustion_stops_pass_and_advances_fair_cursor(
     )
 
     assert attempted == ["a", "b", "c"]
-    assert first["llm_budget_exhausted_reason"] == (
-        "endpoint_background_llm_call_budget_exhausted"
+    assert first["llm_quota_exhausted_reason"] == (
+        "endpoint_background_llm_call_quota_exhausted"
     )
-    assert first["budget_deferred_workspace_ids"] == ["d", "e"]
+    assert first["quota_deferred_workspace_ids"] == ["d", "e"]
 
     attempted.clear()
     second = sidecar.run_context_triggers(
@@ -306,10 +560,10 @@ def test_endpoint_budget_exhaustion_stops_pass_and_advances_fair_cursor(
         all_workspaces=True,
     )
     assert attempted == ["d"]
-    assert second["budget_deferred_workspace_ids"] == ["e", "a", "b", "c"]
+    assert second["quota_deferred_workspace_ids"] == ["e", "a", "b", "c"]
 
 
-def test_shared_budget_database_rejects_process_configuration_mismatch(
+def test_shared_budget_database_accepts_runtime_configuration_change(
     tmp_path: Path,
 ) -> None:
     LocalLLMBudgetLedger(
@@ -319,14 +573,84 @@ def test_shared_budget_database_rejects_process_configuration_mismatch(
         endpoint_explicit_reserved_calls=2,
         workspace_explicit_reserved_calls=1,
     )
-    with pytest.raises(
-        RuntimeError,
-        match="endpoint_llm_budget_configuration_mismatch",
-    ):
-        LocalLLMBudgetLedger(
-            tmp_path,
-            endpoint_daily_calls=11,
-            workspace_daily_calls=5,
-            endpoint_explicit_reserved_calls=2,
-            workspace_explicit_reserved_calls=1,
+    changed = LocalLLMBudgetLedger(
+        tmp_path,
+        enabled=True,
+        endpoint_daily_calls=11,
+        workspace_daily_calls=5,
+        endpoint_explicit_reserved_calls=2,
+        workspace_explicit_reserved_calls=1,
+    )
+    assert changed.configuration()["endpoint_daily_calls"] == 11
+
+
+def test_unlimited_mode_keeps_auditing_without_rejecting_calls(
+    tmp_path: Path,
+) -> None:
+    ledger = LocalLLMBudgetLedger(
+        tmp_path,
+        enabled=False,
+        endpoint_daily_calls=1,
+        workspace_daily_calls=1,
+    )
+    outcomes = [
+        ledger.charge(
+            owner_user_id="gz1270",
+            workspace_id="workspace-a",
+            route_scope="user_distillation",
+            event_action="service_reconcile",
+            task="admission",
+            operation_id=f"unlimited-{index}",
         )
+        for index in range(20)
+    ]
+    assert all(item["status"] == "charged" for item in outcomes)
+    assert all(item["budget_enabled"] is False for item in outcomes)
+    assert all(item["endpoint_remaining"] is None for item in outcomes)
+
+
+def test_cli_switches_live_budget_between_limited_and_unlimited(
+    tmp_path: Path,
+) -> None:
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    parser = build_parser()
+    limited = dispatch(
+        parser.parse_args(
+            [
+                "config",
+                "llm-budget",
+                "limit",
+                "--endpoint-daily-calls",
+                "2",
+                "--workspace-daily-calls",
+                "2",
+                "--endpoint-explicit-reserved-calls",
+                "0",
+                "--workspace-explicit-reserved-calls",
+                "0",
+            ]
+        ),
+        sidecar,
+    )
+    assert limited["llm_budget"]["mode"] == "limited"
+    common = {
+        "owner_user_id": "gz1270",
+        "workspace_id": "workspace-a",
+        "route_scope": "user_distillation",
+        "event_action": "service_reconcile",
+        "task": "admission",
+    }
+    sidecar.llm_budget.charge(**common, operation_id="limited-a")
+    sidecar.llm_budget.charge(**common, operation_id="limited-b")
+    with pytest.raises(LLMQuotaExceeded, match="endpoint_daily"):
+        sidecar.llm_budget.charge(**common, operation_id="limited-c")
+
+    unlimited = dispatch(
+        parser.parse_args(["config", "llm-budget", "unlimited"]),
+        sidecar,
+    )
+    assert unlimited["llm_budget"]["mode"] == "unlimited"
+    assert unlimited["applies_immediately"] is True
+    resumed = sidecar.llm_budget.charge(**common, operation_id="unlimited-c")
+    assert resumed["status"] == "charged"
+    assert resumed["budget_enabled"] is False

@@ -23,6 +23,7 @@ from shared_context.contracts.models import (
 )
 from shared_context.contracts.paths import ContextPaths
 from shared_context.contracts.storage import JsonStore
+from shared_context.contracts.utils import sha256_text
 
 
 def _generic_manifest(resource_id: str, owner: Identity) -> ResourceManifest:
@@ -36,7 +37,7 @@ def _generic_manifest(resource_id: str, owner: Identity) -> ResourceManifest:
         source=ResourceSource(
             source_type="synthetic_catalog_resource",
             owner_endpoint_id=owner.local_device_id,
-            last_known_hash=f"sha256:{resource_id}",
+            last_known_hash=sha256_text(resource_id),
         ),
         content_strategy=ContentStrategy(
             mode="reference_only",
@@ -82,6 +83,7 @@ def test_generic_search_reports_actual_fixed_manifest_review_budget(
             "summary_short": "A reusable workflow.",
             "resource_type": "workflow",
             "owner_user_id": owner.user_id,
+            "status": "shared",
             "quality": 0.8,
             "updated_at": f"2026-07-15T00:{index // 60:02d}:{index % 60:02d}Z",
             "tags": ["workflow"],
@@ -95,13 +97,45 @@ def test_generic_search_reports_actual_fixed_manifest_review_budget(
     }
     reviewed: list[str] = []
 
+    # This unit replaces the immutable search readers with an in-memory
+    # candidate set, but the public read path still requires an activated
+    # generation.  Recovery of a missing pointer is maintenance work and is
+    # covered separately.
+    active_root = tmp_path / "active-search-generation"
+    active_root.mkdir(parents=True)
+    paths.team_search_current.parent.mkdir(parents=True, exist_ok=True)
+    paths.team_search_current.write_text("{}", encoding="utf-8")
+    registry._generic_authority_state = "materialized"
+    registry.store.write_json(
+        active_root / "version.json",
+        {
+            "catalog_version": "test-catalog",
+            "permission_version": "test-permission",
+        },
+    )
+
     monkeypatch.setattr(registry, "list_projects", lambda: [])
     monkeypatch.setattr(registry, "_user_aliases", lambda: {})
-    monkeypatch.setattr(registry, "_search_docs_snapshot", lambda: docs)
+    monkeypatch.setattr(registry, "_search_query_context", lambda _root: ([], {}))
+    monkeypatch.setattr(registry, "_search_docs_snapshot", lambda *_args: docs)
     monkeypatch.setattr(
         registry,
         "_candidate_ids_for_query",
-        lambda *_args: (set(docs), {"term": len(docs)}),
+        lambda *_args, **_kwargs: (
+            list(docs)[:CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT],
+            {
+                "term": min(
+                    len(docs),
+                    CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT,
+                )
+            },
+            len(docs) > CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT,
+        ),
+    )
+    monkeypatch.setattr(
+        registry,
+        "_active_search_root",
+        lambda: active_root,
     )
 
     def find_resource(resource_id: str) -> ResourceManifest | None:
@@ -124,7 +158,10 @@ def test_generic_search_reports_actual_fixed_manifest_review_budget(
     assert result["candidate_scanned"] == (
         CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT
     )
-    assert result["manifest_hydrated_count"] == len(reviewed)
+    assert result["manifest_hydrated_count"] == (
+        CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT
+    )
+    assert len(reviewed) == 2 * CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT
     assert len(set(reviewed)) == CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT
     assert result["truncated"] is expected_truncated
     assert result["index_kind"] == CENTRAL_SEARCH_INDEX_KIND
@@ -150,11 +187,6 @@ def test_http_search_reports_per_source_statistics_without_fake_totals(
     team_id = "team-a"
     try:
         control = server.governance_control_plane  # type: ignore[attr-defined]
-        enrollment = control.endpoint_credentials.issue_enrollment_credential(
-            endpoint_id=endpoint_id,
-            user_id=owner_user_id,
-            team_id=team_id,
-        )["enrollment_credential"]
         registered = post_json(
             base_url + "/owner-endpoints/register",
             {
@@ -163,7 +195,6 @@ def test_http_search_reports_per_source_statistics_without_fake_totals(
                 "team_id": team_id,
                 "token": endpoint_secret,
                 "status": "online",
-                "enrollment_credential": enrollment,
             },
             token="broker-token",
         )
@@ -180,7 +211,7 @@ def test_http_search_reports_per_source_statistics_without_fake_totals(
             "candidate_scan_budget": 240,
             "candidate_scanned": 11,
             "truncated": False,
-            "index_kind": "central_search.v4",
+            "index_kind": "central_search.v6",
             "catalog_version": "generic-catalog",
             "permission_version": "generic-permission",
         }
@@ -201,7 +232,7 @@ def test_http_search_reports_per_source_statistics_without_fake_totals(
             "candidate_scanned": 19,
             "candidate_total_hint": 23,
             "truncated": False,
-            "index_kind": "generated_route_search.v2",
+            "index_kind": "generated_route_search.v6",
             "catalog_version": "generated-catalog",
             "permission_version": "generated-permission",
         }
@@ -250,30 +281,45 @@ def test_http_search_reports_per_source_statistics_without_fake_totals(
             )
 
             assert response["status"] == "ok"
+            assert response["reason"] == ""
+            assert response["retryable"] is False
+            assert response["partial_reasons"] == []
             assert response["truncated"] is (truncated_source is not None)
             assert response["source_statistics"] == {
-                "generic": {
-                    "candidate_scan_budget": 240,
+                    "generic": {
+                        "status": "ok",
+                        "reason": "",
+                        "retryable": False,
+                        "candidate_scan_budget": 240,
                     "candidate_scanned": 11,
                     "truncated": truncated_source == "generic",
-                    "index_kind": "central_search.v4",
+                    "index_kind": "central_search.v6",
                 },
-                "artifact": {
+                    "artifact": {
+                        "status": "ok",
+                        "reason": "",
+                        "retryable": False,
                     "candidate_scan_budget": 256,
                     "candidate_scanned": 17,
                     "truncated": truncated_source == "artifact",
                     "index_kind": "artifact_search_postings.v1",
                 },
-                "generated": {
+                    "generated": {
+                        "status": "ok",
+                        "reason": "",
+                        "retryable": False,
                     "candidate_scan_budget": 256,
                     "candidate_scanned": 19,
                     "truncated": truncated_source == "generated",
-                    "index_kind": "generated_route_search.v2",
+                        "index_kind": "generated_route_search.v6",
                     "candidate_total_hint": 23,
                 },
             }
             assert set(response) == {
                 "status",
+                "reason",
+                "retryable",
+                "partial_reasons",
                 "resources",
                 "query_plan",
                 "does_not_return_raw_text",
@@ -295,6 +341,105 @@ def test_http_search_reports_per_source_statistics_without_fake_totals(
                 "index_hit_counts",
             ):
                 assert removed_top_level_field not in response
+
+        artifact["resources"] = [
+            {
+                "resource_id": "healthy-artifact",
+                "title": "Healthy Artifact",
+                "score": 1.0,
+            }
+        ]
+
+        def generated_unavailable(*_args, **_kwargs):
+            raise RuntimeError("generated index offline")
+
+        monkeypatch.setattr(
+            control.generated_repository,
+            "search_resources",
+            generated_unavailable,
+        )
+        partial = post_json(
+            base_url + "/resources/search",
+            payload,
+            token="broker-token",
+            extra_headers=headers,
+        )
+        assert partial["status"] == "partial"
+        assert partial["reason"] == "central_search_planes_partial"
+        assert partial["retryable"] is True
+        assert partial["partial_reasons"] == [
+            "generated:generated_search_unavailable:RuntimeError"
+        ]
+        assert [item["resource_id"] for item in partial["resources"]] == [
+            "healthy-artifact"
+        ]
+        assert partial["source_statistics"]["artifact"]["status"] == "ok"
+        assert partial["source_statistics"]["generated"] == {
+            "status": "index_unavailable",
+            "reason": "generated_search_unavailable:RuntimeError",
+            "retryable": True,
+            "candidate_scan_budget": 256,
+            "candidate_scanned": 0,
+            "truncated": False,
+            "index_kind": "generated_route_search.v6",
+            "candidate_total_hint": 0,
+        }
+
+        monkeypatch.setattr(
+            TeamBroker,
+            "search_meta",
+            lambda *_args, **_kwargs: {
+                "status": "ok",
+                "reason": "",
+                "retryable": False,
+                "catalog_version": "generic-meta",
+                "permission_version": "generic-permission",
+                "schema_version": "central_search.v6",
+            },
+        )
+
+        def artifact_meta_unavailable(*_args, **_kwargs):
+            raise RuntimeError("artifact meta offline")
+
+        monkeypatch.setattr(
+            control.artifact_registry,
+            "search_meta",
+            artifact_meta_unavailable,
+        )
+        monkeypatch.setattr(
+            control.generated_repository,
+            "search_meta",
+            lambda *_args, **_kwargs: {
+                "status": "ok",
+                "reason": "",
+                "retryable": False,
+                "catalog_version": "generated-meta",
+                "permission_version": "generated-permission",
+                "index_kind": "generated_route_search.v6",
+            },
+        )
+        meta = post_json(
+            base_url + "/resources/search-meta",
+            {"workspace": None},
+            token="broker-token",
+            extra_headers=headers,
+        )
+        assert meta["status"] == "partial"
+        assert meta["reason"] == "central_search_meta_planes_partial"
+        assert meta["retryable"] is True
+        assert meta["partial_reasons"] == [
+            "artifact:artifact_search_meta_unavailable:RuntimeError"
+        ]
+        assert meta["planes"]["generic"]["status"] == "ok"
+        assert meta["planes"]["generated"]["status"] == "ok"
+        assert meta["planes"]["artifact"] == {
+            "status": "index_unavailable",
+            "reason": "artifact_search_meta_unavailable:RuntimeError",
+            "retryable": True,
+            "catalog_version": "",
+            "permission_version": "",
+            "index_kind": "sqlite_token_postings",
+        }
     finally:
         server.shutdown()
         server.server_close()

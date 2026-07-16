@@ -38,25 +38,17 @@ def test_initiating_endpoint_can_complete_while_other_owner_endpoint_remains_pen
 ) -> None:
     paths = ContextPaths(tmp_path / "local", tmp_path / "team")
     credentials = EndpointCredentialRegistry(paths)
-    enrollment_a = credentials.issue_enrollment_credential(
-        endpoint_id="device-a", user_id="gz1001", team_id="team-a"
-    )["enrollment_credential"]
-    enrollment_b = credentials.issue_enrollment_credential(
-        endpoint_id="device-b", user_id="gz1001", team_id="team-a"
-    )["enrollment_credential"]
-    owner_a = credentials.enroll(
+    owner_a = credentials.register(
         endpoint_id="device-a",
         user_id="gz1001",
         team_id="team-a",
         endpoint_secret="secret-a",
-        enrollment_credential=enrollment_a,
     )
-    owner_b = credentials.enroll(
+    owner_b = credentials.register(
         endpoint_id="device-b",
         user_id="gz1001",
         team_id="team-a",
         endpoint_secret="secret-b",
-        enrollment_credential=enrollment_b,
     )
     directory = GovernedScopeDirectory(paths)
     control = UserKnowledgeControlPlane(

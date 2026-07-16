@@ -3,33 +3,31 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from ...contracts.user_knowledge import (
+    CARD_TYPES,
+    EVIDENCE_MODES,
+    MAINTENANCE_STATES,
+    WORK_DOMAINS,
+    USER_SCOPE_APPLICATION_LIMIT,
+)
 from ...contracts.utils import now_iso, sha256_text
 
 
-CARD_TYPES = frozenset(
+ADMISSION_STATES = frozenset({"admitted_work_candidate", "unbound_work_candidate", "rejected"})
+ADMISSION_EVIDENCE_GAPS = frozenset(
     {
-        "user_lexicon_entry",
-        "user_judgment_lens",
-        "user_method_playbook",
-        "user_collaboration_protocol",
+        "work_scope",
+        "owner_specific",
+        "future_use",
+        "reuse_horizon",
+        "actionability",
+        "transfer_safety",
+        "governed_scope",
     }
 )
-WORK_DOMAINS = frozenset({"product", "technology", "art", "production_collaboration"})
-ADMISSION_STATES = frozenset({"admitted_work_candidate", "unbound_work_candidate", "rejected"})
 CONFIRMATION_STATES = frozenset({"inferred", "owner_confirmed"})
-MAINTENANCE_STATES = frozenset({"clean", "conflict", "needs_refresh"})
 LIFECYCLE_STATES = frozenset({"active", "superseded", "revoked", "deleted_tombstone"})
 GRANT_STATES = frozenset({"active", "needs_refresh", "withdrawn"})
-EVIDENCE_MODES = frozenset(
-    {
-        "explicit_owner_statement",
-        "owner_authored_material",
-        "repeated_usage",
-        "demonstrated_workflow",
-        "outcome_artifact",
-        "owner_correction",
-    }
-)
 DELETE_EVIDENCE_LOCAL_CONTROL_FIELDS = frozenset(
     {
         "local_resource_id",
@@ -105,6 +103,8 @@ class AdmissionDecision:
     future_use_questions: list[str] = field(default_factory=list)
     card_types: list[str] = field(default_factory=list)
     candidate_anchor: str = ""
+    knowledge_candidate_ref: str = ""
+    candidate_label: str = ""
     scope_applications: list[ScopeApplication] = field(default_factory=list)
     missing_evidence: list[str] = field(default_factory=list)
     expires_at: str = ""
@@ -125,12 +125,28 @@ class AdmissionDecision:
                 raise ValueError("future_use_question_required")
             if not self.candidate_anchor:
                 raise ValueError("candidate_anchor_required")
+            if not self.knowledge_candidate_ref:
+                raise ValueError("knowledge_candidate_ref_required")
             if not self.source_projection_digest or not self.anchor_id or not self.safe_slice_ref:
                 raise ValueError("anchor_level_admission_identity_required")
             if not self.scope_applications:
                 raise ValueError("scope_application_required")
             for scope in self.scope_applications:
                 scope.validate()
+            if self.missing_evidence:
+                raise ValueError("admitted_candidate_missing_evidence_forbidden")
+        if self.status == "unbound_work_candidate":
+            if not self.missing_evidence:
+                raise ValueError("unbound_candidate_missing_evidence_required")
+            if self.candidate_anchor and not self.knowledge_candidate_ref:
+                raise ValueError("knowledge_candidate_ref_required")
+        unknown_gaps = set(self.missing_evidence) - ADMISSION_EVIDENCE_GAPS
+        if unknown_gaps:
+            raise ValueError(
+                f"invalid_admission_evidence_gap:{','.join(sorted(unknown_gaps))}"
+            )
+        if len(self.missing_evidence) != len(set(self.missing_evidence)):
+            raise ValueError("duplicate_admission_evidence_gap")
         unknown_types = set(self.card_types) - CARD_TYPES
         if unknown_types:
             raise ValueError(f"invalid_card_type:{','.join(sorted(unknown_types))}")
@@ -604,6 +620,10 @@ def evidence_threshold(card_type: str, evidence: list[EvidenceClaim]) -> bool:
 
 
 def normalize_scope_applications(values: list[ScopeApplication | dict[str, Any]]) -> list[ScopeApplication]:
+    if not isinstance(values, list):
+        raise TypeError("invalid_scope_applications")
+    if len(values) > USER_SCOPE_APPLICATION_LIMIT:
+        raise ValueError("scope_application_limit_exceeded")
     normalized: list[ScopeApplication] = []
     allowed = set(ScopeApplication.__dataclass_fields__)
     for value in values:
@@ -618,4 +638,7 @@ def normalize_scope_applications(values: list[ScopeApplication | dict[str, Any]]
                 f"ScopeApplication_unknown_fields:{','.join(unknown)}"
             )
         normalized.append(ScopeApplication(**value))
+    scope_refs = [item.scope_ref for item in normalized]
+    if len(scope_refs) != len(set(scope_refs)):
+        raise ValueError("duplicate_scope_application")
     return normalized

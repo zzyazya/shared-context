@@ -16,7 +16,10 @@ AccessStatus = Literal[
     "needs_permission",
     "forbidden",
     "revoked",
+    "stale",
+    "invalid_request",
 ]
+MAINTENANCE_JOB_SCHEMA_VERSION = "central_maintenance_job.v2"
 
 
 @dataclass
@@ -200,10 +203,13 @@ class PolicyDecision:
 class MaintenanceJob:
     job_id: str
     job_type: str
+    schema_version: str = MAINTENANCE_JOB_SCHEMA_VERSION
     status: str = "queued"
     reason: str = ""
     payload: dict[str, Any] = field(default_factory=dict)
     created_by: str = ""
+    attempt_count: int = 0
+    retry_after_epoch: int = 0
     created_at: str = field(default_factory=now_iso)
     updated_at: str = field(default_factory=now_iso)
 

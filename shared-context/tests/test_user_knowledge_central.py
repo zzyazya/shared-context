@@ -1,25 +1,35 @@
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import pytest
 import shared_context.central.user_knowledge as user_knowledge_module
 
 from shared_context.central.generated_assets import (
     CentralGeneratedAssetRepository,
+    GeneratedDecisionStaleError,
     GeneratedProposalEngine,
+    GeneratedRouteDecision,
 )
+from shared_context.central.control_plane import CentralGovernanceControlPlane
 from shared_context.central.user_knowledge import (
-    CentralUserBudgetExceeded,
     CentralUserBudgetLedger,
+    CentralUserBudgetStateError,
+    CentralUserQuotaExceeded,
     CentralUserReplayCleanupError,
     CentralUserReplayInvalidated,
     UserKnowledgeGeneratedStrategy,
 )
+from shared_context.central.steward_llm import (
+    central_user_knowledge_messages,
+    llm_doctor,
+)
 from shared_context.contracts.governance import (
     AuthenticatedPrincipal,
+    EndpointCredentialRegistry,
     GovernedScopeDirectory,
 )
 from shared_context.contracts.paths import ContextPaths
@@ -125,6 +135,136 @@ def process_one(engine: GeneratedProposalEngine, owner: AuthenticatedPrincipal, 
         route_scope="user_distillation",
         lease_token=claimed[0]["status"]["lease_token"],
     )
+
+
+def new_analysis(payload: Mapping[str, Any]) -> dict[str, str]:
+    return {
+        "decision": "new",
+        "candidate_canonical_resource_id": "",
+        "canonical_content": str(payload["proposal"]["proposed_content_body"]),
+        "reason": "no existing canonical card covers this proposal",
+    }
+
+
+def analysis_reservation_id(
+    strategy: UserKnowledgeGeneratedStrategy,
+    value: Mapping[str, Any],
+    current: Mapping[str, Any] | None,
+    candidates: list[Mapping[str, Any]],
+    owner: AuthenticatedPrincipal,
+) -> str:
+    payload = strategy._analysis_payload(
+        value,
+        current,
+        candidates,
+        owner,
+    )
+    operation_id = user_knowledge_module.user_analysis_operation_id(
+        value,
+        payload,
+    )
+    return sha256_text(f"{operation_id}:attempt:0")
+
+
+def test_first_user_card_without_central_llm_stays_retryable_and_unpublished(
+    tmp_path: Path,
+) -> None:
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    credentials = EndpointCredentialRegistry(paths)
+    owner = credentials.register(
+        endpoint_id="device-a",
+        user_id="gz1001",
+        team_id="team-a",
+        endpoint_secret="secret-a",
+    )
+    control = CentralGovernanceControlPlane(
+        paths,
+        endpoint_credentials=credentials,
+    )
+    value = proposal(
+        control.scope_directory,
+        proposal_id="central-llm-required",
+        local_id="local-central-llm-required",
+        content="# Central LLM required\n\nNever publish this proposal as canonical without stewardship.",
+        owner=owner,
+    )
+    assert control.proposal_engine.submit(owner, value)["status"] == (
+        "proposal_submitted"
+    )
+
+    result = control.process_once(limit_per_route=1)
+    status = control.proposal_engine.get_status(
+        owner,
+        route_scope="user_distillation",
+        proposal_id=value["proposal_id"],
+        proposal_payload_hash=value["proposal_payload_hash"],
+    )
+
+    assert result["generated"]["user_distillation"] == {
+        "claimed": 1,
+        "completed": 0,
+        "quota_deferred": 0,
+        "quota_released": 0,
+        "retryable": 1,
+    }
+    assert status is not None
+    assert status["phase"] == "retryable"
+    assert str(status["last_error"]).startswith(
+        "CentralStewardLLMUnavailable:api_key_missing:"
+    )
+    assert control.generated_repository.coordinator.read_terminal_receipt(
+        value["proposal_id"],
+        proposal_payload_hash=value["proposal_payload_hash"],
+    ) is None
+    assert control.generated_repository.list_generated_route_assets(
+        owner,
+        route_scope="user_distillation",
+    )["items"] == []
+
+
+def test_disabling_quota_releases_deferred_proposal_without_waiting(
+    tmp_path: Path,
+) -> None:
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    directory = GovernedScopeDirectory(paths)
+    repository = CentralGeneratedAssetRepository(
+        paths,
+        scope_directory=directory,
+    )
+    strategy = UserKnowledgeGeneratedStrategy(
+        repository,
+        scope_directory=directory,
+        analyzer=lambda _payload, _limit: {"decision": "new"},
+    )
+    engine = GeneratedProposalEngine(
+        repository,
+        {"user_distillation": strategy},
+    )
+    owner = principal()
+    value = proposal(
+        directory,
+        proposal_id="quota-release",
+        local_id="local-quota-release",
+        content="# Quota release",
+        owner=owner,
+    )
+    assert engine.submit(owner, value)["status"] == "proposal_submitted"
+    leased = engine.claim("user_distillation", "worker-a", limit=1)
+    engine.mark_retryable(
+        "user_distillation",
+        value["proposal_id"],
+        lease_token=leased[0]["status"]["lease_token"],
+        error="quota_deferred:central_owner_day_quota_exhausted",
+        retry_after_epoch=4_102_444_800,
+    )
+
+    assert engine.claim("user_distillation", "worker-b", limit=1) == []
+    assert engine.release_quota_deferred("user_distillation") == 1
+    resumed = engine.claim("user_distillation", "worker-b", limit=1)
+
+    assert len(resumed) == 1
+    assert resumed[0]["proposal"]["proposal_id"] == "quota-release"
+    assert resumed[0]["status"]["last_error"] == ""
 
 
 @pytest.mark.parametrize(
@@ -321,6 +461,46 @@ def test_user_proposal_rejects_one_character_over_content_limit_before_write(
     assert not list(paths.team_root.rglob("*oversized-user-proposal*.json"))
 
 
+def test_user_proposal_rejects_scope_applications_above_shared_contract_limit(
+    tmp_path: Path,
+) -> None:
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    directory = GovernedScopeDirectory(paths)
+    repository = CentralGeneratedAssetRepository(paths, scope_directory=directory)
+    strategy = UserKnowledgeGeneratedStrategy(
+        repository,
+        scope_directory=directory,
+        analyzer=lambda _payload, _limit: (_ for _ in ()).throw(
+            AssertionError("oversized scope proposal reached LLM")
+        ),
+    )
+    engine = GeneratedProposalEngine(repository, {"user_distillation": strategy})
+    owner = principal()
+    value = proposal(
+        directory,
+        proposal_id="oversized-scope-applications",
+        local_id="local-oversized-scopes",
+        content="# Safe card",
+        owner=owner,
+    )
+    template = dict(
+        value["route_payload"]["manifest"]["governed_scope_applications"][0]
+    )
+    value["route_payload"]["manifest"]["governed_scope_applications"] = [
+        {**template, "scope_ref": f"project:scope-{index}"}
+        for index in range(user_knowledge_module.USER_SCOPE_APPLICATION_LIMIT + 1)
+    ]
+    value["proposal_payload_hash"] = proposal_payload_hash(value)
+
+    with pytest.raises(
+        ValueError,
+        match="user_proposal_array_limit_exceeded:manifest_scopes",
+    ):
+        engine.submit(owner, value)
+
+    assert list(engine._pending_root("user_distillation").glob("*.json")) == []
+
+
 def test_central_owner_budget_refunds_unused_tokens_and_is_shared_across_endpoints(
     tmp_path: Path,
 ) -> None:
@@ -336,6 +516,7 @@ def test_central_owner_budget_refunds_unused_tokens_and_is_shared_across_endpoin
         max_calls=2,
         max_input_tokens=100,
         max_output_tokens=100,
+        budget_enabled=True,
     )
     assert first["state"] == "reserved"
     ledger.mark_inflight("owner-call-a")
@@ -358,11 +539,12 @@ def test_central_owner_budget_refunds_unused_tokens_and_is_shared_across_endpoin
         max_calls=2,
         max_input_tokens=100,
         max_output_tokens=100,
+        budget_enabled=True,
     )
     assert second["state"] == "reserved"
     with pytest.raises(
-        CentralUserBudgetExceeded,
-        match="central_owner_day_budget_exhausted",
+        CentralUserQuotaExceeded,
+        match="central_owner_day_quota_exhausted",
     ):
         ledger.reserve(
             reservation_id="owner-call-c",
@@ -373,7 +555,29 @@ def test_central_owner_budget_refunds_unused_tokens_and_is_shared_across_endpoin
             max_calls=2,
             max_input_tokens=100,
             max_output_tokens=100,
+            budget_enabled=True,
         )
+
+
+def test_central_owner_budget_unlimited_mode_keeps_reservations(
+    tmp_path: Path,
+) -> None:
+    ledger = CentralUserBudgetLedger(
+        ContextPaths(tmp_path / "local", tmp_path / "team")
+    )
+    for index in range(20):
+        reservation = ledger.reserve(
+            reservation_id=f"unlimited-{index}",
+            owner_user_id="gz1001",
+            operation="canonical-maintenance",
+            input_tokens=100,
+            output_tokens=100,
+            max_calls=1,
+            max_input_tokens=1,
+            max_output_tokens=1,
+            budget_enabled=False,
+        )
+        assert reservation["state"] == "reserved"
 
 
 def test_central_user_analysis_replays_settled_result_without_second_llm_call(
@@ -387,7 +591,12 @@ def test_central_user_analysis_replays_settled_result_without_second_llm_call(
     def analyzer(_payload: dict, max_completion_tokens: int) -> dict:
         assert max_completion_tokens == 2_000
         calls.append("called")
-        return {"decision": "new", "canonical_content": "# 方法\n\n先调研。"}
+        return {
+            "decision": "new",
+            "candidate_canonical_resource_id": "",
+            "canonical_content": "# 方法\n\n先调研。",
+            "reason": "first canonical card",
+        }
 
     strategy = UserKnowledgeGeneratedStrategy(
         repository,
@@ -521,7 +730,7 @@ def test_replay_relation_invalidation_survives_checkpoint_crash_and_erases_raw_b
         reason="owner_deleted_evidence",
     )
     with pytest.raises(
-        CentralUserBudgetExceeded,
+        CentralUserBudgetStateError,
         match="central_budget_settlement_conflict",
     ):
         ledger.settle(
@@ -552,6 +761,8 @@ def test_review_discard_repairs_post_commit_cleanup_crash_without_replaying_llm(
 
     def analyzer(payload: dict[str, Any], _limit: int) -> dict[str, Any]:
         calls.append(str(payload["proposal"]["proposal_id"]))
+        if payload["current"] is None and not payload["candidates"]:
+            return new_analysis(payload)
         return {
             "decision": "conflict",
             "candidate_canonical_resource_id": payload["candidates"][0][
@@ -603,11 +814,20 @@ def test_review_discard_repairs_post_commit_cleanup_crash_without_replaying_llm(
         proposal_payload_hash=conflicting["proposal_payload_hash"],
     )["receipt_payload"]
     assert original_receipt["outcome"] == "review_required"
-    operation_id = sha256_text(
-        f"central-user-proposal:{conflicting['proposal_id']}:"
-        f"{conflicting['proposal_payload_hash']}"
+    replay_manifest = repository.get_manifest(first["canonical_resource_id"])
+    assert replay_manifest is not None
+    replay_current, replay_candidates = strategy._hydrate_steward_candidates(
+        replay_manifest,
+        [replay_manifest],
+        owner,
     )
-    reservation_id = sha256_text(f"{operation_id}:attempt:0")
+    reservation_id = analysis_reservation_id(
+        strategy,
+        conflicting,
+        replay_current,
+        replay_candidates,
+        owner,
+    )
     assert strategy.budget.get(reservation_id)["result_state"] == "replayable"
 
     command = {
@@ -650,11 +870,11 @@ def test_review_discard_repairs_post_commit_cleanup_crash_without_replaying_llm(
     with pytest.raises(CentralUserReplayInvalidated):
         strategy._analyze(
             conflicting,
-            repository.get_manifest(first["canonical_resource_id"]),
-            [repository.get_manifest(first["canonical_resource_id"])],
+            replay_current,
+            replay_candidates,
             owner,
         )
-    assert calls == ["discard-conflict"]
+    assert calls == ["discard-base", "discard-conflict"]
 
 
 def test_central_user_analysis_forwards_reserved_output_cap_to_steward(
@@ -670,18 +890,22 @@ def test_central_user_analysis_forwards_reserved_output_cap_to_steward(
     captured: dict[str, int | str] = {}
 
     def steward(
-        task: str,
-        _payload: dict,
+        payload: dict,
         _timeout: float | None = None,
         *,
         max_completion_tokens: int,
     ) -> dict:
-        captured["task"] = task
+        captured["task"] = payload["task"]
         captured["max_completion_tokens"] = max_completion_tokens
-        return {"decision": "new", "canonical_content": "# 方法\n\n先调研。"}
+        return {
+            "decision": "new",
+            "candidate_canonical_resource_id": "",
+            "canonical_content": "# 方法\n\n先调研。",
+            "reason": "first canonical card",
+        }
 
     monkeypatch.setattr(
-        "shared_context.central.user_knowledge.central_steward_json",
+        "shared_context.central.user_knowledge.central_user_knowledge_json",
         steward,
     )
     strategy = UserKnowledgeGeneratedStrategy(
@@ -701,9 +925,113 @@ def test_central_user_analysis_forwards_reserved_output_cap_to_steward(
 
     assert result["decision"] == "new"
     assert captured == {
-        "task": "user_knowledge_canonical_maintenance.v1",
+        "task": "user_knowledge_canonical_maintenance",
         "max_completion_tokens": 2_000,
     }
+
+
+def test_user_canonical_uses_dedicated_closed_llm_contract() -> None:
+    messages = central_user_knowledge_messages(
+        {
+            "proposal": {"proposal_id": "proposal-contract"},
+            "current": None,
+            "candidates": [],
+        }
+    )
+    envelope = json.loads(messages[1]["content"])
+
+    assert envelope["task"] == "user_knowledge_canonical_maintenance.v2"
+    assert set(envelope["allowed_schema"]) == {
+        "decision",
+        "candidate_canonical_resource_id",
+        "canonical_content",
+        "reason",
+    }
+    assert "User Knowledge Canonical Steward" in messages[0]["content"]
+    assert "view_route" not in envelope["allowed_schema"]
+
+
+def test_central_llm_doctor_declares_user_governance_and_usage_roles() -> None:
+    capabilities = set(llm_doctor()["capabilities"])
+
+    assert "user_knowledge_canonical_merge" in capabilities
+    assert "user_handbook_bounded_rerank" in capabilities
+
+
+def test_user_canonical_reserves_dynamic_output_for_complete_merge(
+    tmp_path: Path,
+) -> None:
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    directory = GovernedScopeDirectory(paths)
+    repository = CentralGeneratedAssetRepository(
+        paths,
+        scope_directory=directory,
+    )
+    owner = principal()
+    proposed = "P" * 8_000
+    target = "T" * 8_000
+    merged = target + proposed
+    candidate = {
+        "canonical_resource_id": "canonical_dynamic_output",
+        "resource_type": "user_method_playbook",
+        "candidate_anchor": "dynamic output",
+        "work_domain": "technology",
+        "content": target,
+        "content_complete": True,
+        "canonical_revision": 1,
+        "canonical_content_hash": sha256_text(target),
+        "heads": {
+            "latest_owner": {
+                "canonical_revision": 1,
+                "canonical_content_hash": sha256_text(target),
+            }
+        },
+    }
+    value = proposal(
+        directory,
+        proposal_id="dynamic-output-reservation",
+        local_id="local-dynamic-output",
+        content=proposed,
+        owner=owner,
+    )
+    expected_limit = user_knowledge_module.user_knowledge_completion_token_limit(
+        value,
+        candidate,
+        [candidate],
+    )
+
+    def analyzer(_payload: dict[str, Any], completion_limit: int) -> dict[str, Any]:
+        assert completion_limit == expected_limit
+        return {
+            "decision": "evolve",
+            "candidate_canonical_resource_id": candidate[
+                "canonical_resource_id"
+            ],
+            "canonical_content": merged,
+            "reason": "merge complete long-form cards",
+        }
+
+    strategy = UserKnowledgeGeneratedStrategy(
+        repository,
+        scope_directory=directory,
+        analyzer=analyzer,
+    )
+    result = strategy._analyze(value, candidate, [candidate], owner)
+    reservation = strategy.budget.get(
+        analysis_reservation_id(
+            strategy,
+            value,
+            candidate,
+            [candidate],
+            owner,
+        )
+    )
+
+    assert result["canonical_content"] == merged
+    assert 2_000 < expected_limit < 32_000
+    assert reservation is not None
+    assert reservation["reserved_output_tokens"] == expected_limit
+    assert reservation["actual_output_tokens"] == expected_limit
 
 
 def test_same_owner_cross_endpoint_proposals_converge_and_cross_owner_never_merges(tmp_path: Path) -> None:
@@ -713,6 +1041,8 @@ def test_same_owner_cross_endpoint_proposals_converge_and_cross_owner_never_merg
 
     def analyzer(payload, max_completion_tokens):
         assert max_completion_tokens == 2_000
+        if payload["current"] is None and not payload["candidates"]:
+            return new_analysis(payload)
         return {
             "decision": "evolve",
             "candidate_canonical_resource_id": payload["candidates"][0]["canonical_resource_id"],
@@ -748,19 +1078,27 @@ def test_same_owner_cross_endpoint_proposals_converge_and_cross_owner_never_merg
         content=second_content,
         owner=second_owner_endpoint,
     )
+    analysis_manifest = repository.get_manifest(canonical_id)
+    assert analysis_manifest is not None
+    analysis_current, analysis_candidates = strategy._hydrate_steward_candidates(
+        analysis_manifest,
+        [analysis_manifest],
+        second_owner_endpoint,
+    )
+    second_reservation_id = analysis_reservation_id(
+        strategy,
+        second_value,
+        analysis_current,
+        analysis_candidates,
+        second_owner_endpoint,
+    )
     second = process_one(
         engine,
         second_owner_endpoint,
         second_value,
     )
     assert second["canonical_resource_id"] == canonical_id
-    operation_id = sha256_text(
-        f"central-user-proposal:{second_value['proposal_id']}:"
-        f"{second_value['proposal_payload_hash']}"
-    )
-    reservation = strategy.budget.get(
-        sha256_text(f"{operation_id}:attempt:0")
-    )
+    reservation = strategy.budget.get(second_reservation_id)
     assert reservation is not None
     assert reservation["state"] == "settled"
     assert reservation["result_state"] == "compacted"
@@ -794,7 +1132,12 @@ def test_same_content_duplicate_creates_revision_for_new_endpoint_attestation_on
         scope_directory=directory,
     )
 
-    def analyzer(_payload, _max_completion_tokens):
+    analyzer_calls: list[str] = []
+
+    def analyzer(payload, _max_completion_tokens):
+        analyzer_calls.append(str(payload["proposal"]["proposal_id"]))
+        if payload["current"] is None and not payload["candidates"]:
+            return new_analysis(payload)
         raise AssertionError("same-content metadata merge must not call LLM")
 
     strategy = UserKnowledgeGeneratedStrategy(
@@ -870,6 +1213,247 @@ def test_same_content_duplicate_creates_revision_for_new_endpoint_attestation_on
     assert repository.get_manifest(canonical_id)[
         "latest_canonical_revision"
     ] == 2
+    assert analyzer_calls == ["same-content-a"]
+
+
+@pytest.mark.parametrize(
+    ("semantic_code", "expects_observed_target"),
+    [("evolve", True), ("conflict", False)],
+)
+def test_user_semantic_decision_closes_exact_observed_target_contract(
+    tmp_path: Path,
+    semantic_code: str,
+    expects_observed_target: bool,
+) -> None:
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    directory = GovernedScopeDirectory(paths)
+    repository = CentralGeneratedAssetRepository(
+        paths,
+        scope_directory=directory,
+    )
+
+    def analyzer(payload: dict[str, Any], _max_completion_tokens: int) -> dict[str, Any]:
+        if payload["current"] is None and not payload["candidates"]:
+            return new_analysis(payload)
+        candidate = payload["candidates"][0]
+        assert candidate["content_complete"] is True
+        assert candidate["canonical_revision"] == 1
+        assert candidate["content"] == "# 方法\n\n先调研，再实现。"
+        return {
+            "decision": semantic_code,
+            "candidate_canonical_resource_id": candidate["canonical_resource_id"],
+            "canonical_content": "# 方法\n\n合并精确观察到的候选版本。",
+            "reason": "semantic_target_contract_test",
+        }
+
+    strategy = UserKnowledgeGeneratedStrategy(
+        repository,
+        scope_directory=directory,
+        analyzer=analyzer,
+    )
+    engine = GeneratedProposalEngine(
+        repository,
+        {"user_distillation": strategy},
+    )
+    owner = principal()
+    first = process_one(
+        engine,
+        owner,
+        proposal(
+            directory,
+            proposal_id=f"observed-{semantic_code}-first",
+            local_id=f"observed-{semantic_code}-local-first",
+            content="# 方法\n\n先调研，再实现。",
+            owner=owner,
+        ),
+    )
+    next_proposal = proposal(
+        directory,
+        proposal_id=f"observed-{semantic_code}-next",
+        local_id=f"observed-{semantic_code}-local-next",
+        content="# 方法\n\n先横向和纵向调研，再实现。",
+        owner=owner,
+    )
+    candidate_ids = strategy.candidate_ids(repository, next_proposal, owner)
+    candidates = [repository.get_manifest(item) for item in candidate_ids]
+    candidates = [item for item in candidates if item is not None]
+
+    decision = strategy.decide(next_proposal, None, candidates, owner)
+    expected_ref = repository.get_heads(first["canonical_resource_id"])[
+        "latest_owner"
+    ]
+
+    assert decision.canonical_resource_id == first["canonical_resource_id"]
+    if expects_observed_target:
+        assert decision.actual_candidate_id == first["canonical_resource_id"]
+        assert decision.observed_target_revision == expected_ref[
+            "canonical_revision"
+        ]
+        assert decision.observed_target_content_hash == expected_ref[
+            "canonical_content_hash"
+        ]
+    else:
+        assert decision.actual_candidate_id == ""
+        assert decision.observed_target_revision == 0
+        assert decision.observed_target_content_hash == ""
+
+
+def test_user_semantic_decision_reruns_llm_when_observed_target_advances(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    directory = GovernedScopeDirectory(paths)
+    repository = CentralGeneratedAssetRepository(
+        paths,
+        scope_directory=directory,
+    )
+    owner = principal()
+    observed_revisions: list[int] = []
+
+    def analyzer(payload: dict[str, Any], _completion_limit: int) -> dict[str, Any]:
+        if payload["current"] is None and not payload["candidates"]:
+            return new_analysis(payload)
+        current = dict(payload.get("current") or payload["candidates"][0])
+        observed_revisions.append(int(current["canonical_revision"]))
+        return {
+            "decision": "evolve",
+            "candidate_canonical_resource_id": current[
+                "canonical_resource_id"
+            ],
+            "canonical_content": (
+                str(current["content"])
+                + "\n\nPENDING_ENDPOINT_EVIDENCE"
+            ),
+            "reason": "merge against exact current user card",
+        }
+
+    strategy = UserKnowledgeGeneratedStrategy(
+        repository,
+        scope_directory=directory,
+        analyzer=analyzer,
+    )
+    engine = GeneratedProposalEngine(
+        repository,
+        {"user_distillation": strategy},
+    )
+    first = process_one(
+        engine,
+        owner,
+        proposal(
+            directory,
+            proposal_id="user-race-first",
+            local_id="user-race-local-first",
+            content="# 方法\n\nINITIAL_USER_CARD",
+            owner=owner,
+        ),
+    )
+    canonical_id = first["canonical_resource_id"]
+    pending = proposal(
+        directory,
+        proposal_id="user-race-pending",
+        local_id="user-race-local-pending",
+        content="# 方法\n\nPENDING_ENDPOINT_EVIDENCE",
+        owner=owner,
+    )
+    engine.submit(owner, pending)
+    original_execute = repository.coordinator.execute
+    injected = False
+
+    def execute_with_target_race(plan):
+        nonlocal injected
+        if not injected and plan.proposal_id == pending["proposal_id"]:
+            injected = True
+            current = repository.read(
+                owner,
+                canonical_id,
+                exact_revision=1,
+                operation="full_text",
+            )
+            concurrent_content = (
+                str(current["content"])
+                + "\n\nCONCURRENT_ENDPOINT_EVIDENCE"
+            )
+            concurrent = proposal(
+                directory,
+                proposal_id="user-race-concurrent",
+                local_id="user-race-local-concurrent",
+                content=concurrent_content,
+                owner=owner,
+                canonical_resource_id=canonical_id,
+            )
+            concurrent["base_canonical_revision"] = 1
+            concurrent["base_canonical_content_hash"] = str(
+                current["content_hash"]
+            )
+            concurrent["proposal_payload_hash"] = proposal_payload_hash(
+                concurrent
+            )
+            repository.commit_revision(
+                owner,
+                concurrent,
+                GeneratedRouteDecision(
+                    route_decision_code="evolve",
+                    canonical_resource_id=canonical_id,
+                    content=concurrent_content,
+                    manifest=dict(
+                        concurrent["route_payload"]["manifest"]
+                    ),
+                    search_projection={
+                        "summary": "concurrent user card update"
+                    },
+                    stale_base_action="conflict",
+                    reason="advance after first user semantic decision",
+                ),
+            )
+        return original_execute(plan)
+
+    monkeypatch.setattr(
+        repository.coordinator,
+        "execute",
+        execute_with_target_race,
+    )
+    claimed = engine.claim("user_distillation", "worker-race", limit=1)[0]
+    lease_token = str(claimed["status"]["lease_token"])
+    with pytest.raises(
+        GeneratedDecisionStaleError,
+        match="generated_semantic_decision_target_advanced",
+    ):
+        engine.process(
+            owner,
+            pending["proposal_id"],
+            route_scope="user_distillation",
+            lease_token=lease_token,
+        )
+    assert repository.coordinator.read_terminal_receipt(
+        pending["proposal_id"]
+    ) is None
+    engine.mark_retryable(
+        "user_distillation",
+        pending["proposal_id"],
+        lease_token=lease_token,
+        error="GeneratedDecisionStaleError:target_advanced",
+        retry_after_epoch=0,
+    )
+
+    retried = engine.claim("user_distillation", "worker-retry", limit=1)[0]
+    completed = engine.process(
+        owner,
+        pending["proposal_id"],
+        route_scope="user_distillation",
+        lease_token=str(retried["status"]["lease_token"]),
+    )
+    final = repository.read(
+        owner,
+        canonical_id,
+        exact_revision=3,
+        operation="full_text",
+    )
+
+    assert completed["accepted_canonical_revision"] == 3
+    assert "CONCURRENT_ENDPOINT_EVIDENCE" in final["content"]
+    assert "PENDING_ENDPOINT_EVIDENCE" in final["content"]
+    assert observed_revisions == [1, 2]
 
 
 def test_conflict_is_review_required_and_supersede_requires_owner_correction(tmp_path: Path) -> None:
@@ -877,14 +1461,23 @@ def test_conflict_is_review_required_and_supersede_requires_owner_correction(tmp
     directory = GovernedScopeDirectory(paths)
     repository = CentralGeneratedAssetRepository(paths, scope_directory=directory)
     owner = principal()
+
+    def analyzer(payload: dict[str, Any], _max_completion_tokens: int) -> dict[str, Any]:
+        if payload["current"] is None and not payload["candidates"]:
+            return new_analysis(payload)
+        return {
+            "decision": "conflict",
+            "candidate_canonical_resource_id": payload["candidates"][0][
+                "canonical_resource_id"
+            ],
+            "canonical_content": payload["proposal"]["proposed_content_body"],
+            "reason": "same phrase, incompatible method boundary",
+        }
+
     strategy = UserKnowledgeGeneratedStrategy(
         repository,
         scope_directory=directory,
-        analyzer=lambda payload, _max_completion_tokens: {
-            "decision": "conflict",
-            "candidate_canonical_resource_id": payload["candidates"][0]["canonical_resource_id"],
-            "reason": "same phrase, incompatible method boundary",
-        },
+        analyzer=analyzer,
     )
     engine = GeneratedProposalEngine(repository, {"user_distillation": strategy})
     first = process_one(

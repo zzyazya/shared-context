@@ -106,6 +106,11 @@ def test_install_all_agent_mcp_registers_cursor_codex_and_claude_code(tmp_path: 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setenv("SHARED_CONTEXT_HOME", str(home / ".shared-context"))
+    monkeypatch.setenv(
+        "SHARED_CONTEXT_TEAM_HOME",
+        str(home / ".shared-context" / "team-broker"),
+    )
 
     result = install_all_agent_mcp(workspace)
 
@@ -299,6 +304,9 @@ def test_uninstall_all_agent_mcp_removes_only_shared_context_entries(tmp_path: P
     cursor_hooks_path.write_text(json.dumps(cursor_hooks), encoding="utf-8")
     codex_hooks_path = home / ".codex" / "hooks.json"
     codex_hooks = json.loads(codex_hooks_path.read_text(encoding="utf-8"))
+    codex_hooks["hooks"]["SessionStart"][0]["hooks"].append(
+        {"type": "command", "command": "python keep-grouped.py"}
+    )
     codex_hooks["hooks"]["UserPromptSubmit"].append({"hooks": [{"type": "command", "command": "python keep-me.py"}]})
     codex_hooks_path.write_text(json.dumps(codex_hooks), encoding="utf-8")
 
@@ -320,6 +328,9 @@ def test_uninstall_all_agent_mcp_removes_only_shared_context_entries(tmp_path: P
     assert 'command = "unity"' in codex_after
     assert cursor_hooks_after["hooks"]["beforeSubmitPrompt"] == [{"command": "python keep-me.py"}]
     assert codex_hooks_after["hooks"]["UserPromptSubmit"] == [{"hooks": [{"type": "command", "command": "python keep-me.py"}]}]
+    assert codex_hooks_after["hooks"]["SessionStart"] == [
+        {"hooks": [{"type": "command", "command": "python keep-grouped.py"}]}
+    ]
 
 
 def test_uninstall_codex_removes_quoted_shared_context_block(tmp_path: Path) -> None:
@@ -453,6 +464,122 @@ def test_dev_reset_all_removes_only_local_derived_state_plus_explicit_central_an
     assert "shared-context" not in cursor_after["mcpServers"]
     assert "shared-context" not in claude_after["mcpServers"]
     assert "BEGIN shared-context MCP" not in codex_after
+
+
+def test_dev_reset_remove_mcp_cleans_every_registered_workspace_and_globals_once(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    os_home = tmp_path / "os-home"
+    ctx_home = tmp_path / "ctx-home"
+    team_home = tmp_path / "team-home"
+    explicit_workspace = tmp_path / "workspace-a"
+    registered_workspace = tmp_path / "workspace-b"
+    explicit_workspace.mkdir()
+    registered_workspace.mkdir()
+    ctx_home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: os_home)
+    install_all_agent_mcp(explicit_workspace)
+    install_all_agent_mcp(registered_workspace)
+    for workspace in (explicit_workspace, registered_workspace):
+        config_path = workspace / ".mcp.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["mcpServers"]["other"] = {"command": f"other-{workspace.name}"}
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+    (ctx_home / "workspaces.json").write_text(
+        json.dumps(
+            {
+                "workspaces": [
+                    {"workspace_id": "a", "root_path": str(explicit_workspace)},
+                    {"workspace_id": "b", "root_path": str(registered_workspace)},
+                    {"workspace_id": "a-again", "root_path": str(explicit_workspace)},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    code = cli_main(
+        [
+            "--home",
+            str(ctx_home),
+            "--team-home",
+            str(team_home),
+            "dev",
+            "reset",
+            "--yes",
+            "--remove-mcp",
+            "--workspace-path",
+            str(explicit_workspace),
+        ]
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert payload["mcp"]["workspace_discovery"]["status"] == "registered_workspaces_loaded"
+    assert payload["mcp"]["workspace_paths"] == [
+        str(explicit_workspace.resolve()),
+        str(registered_workspace.resolve()),
+    ]
+    targets = [item["target"] for item in payload["mcp"]["results"]]
+    for global_target in (
+        "cursor",
+        "codex",
+        "cursor-hooks",
+        "codex-hooks",
+        "claude-code-hooks",
+    ):
+        assert targets.count(global_target) == 1
+    assert targets.count("claude-code") == 2
+    for workspace in (explicit_workspace, registered_workspace):
+        config = json.loads((workspace / ".mcp.json").read_text(encoding="utf-8"))
+        assert "shared-context" not in config["mcpServers"]
+        assert config["mcpServers"]["other"]["command"] == f"other-{workspace.name}"
+
+
+def test_dev_reset_malformed_workspace_registry_cleans_only_explicit_workspace(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    os_home = tmp_path / "os-home"
+    ctx_home = tmp_path / "ctx-home"
+    team_home = tmp_path / "team-home"
+    explicit_workspace = tmp_path / "workspace-a"
+    untrusted_workspace = tmp_path / "workspace-b"
+    explicit_workspace.mkdir()
+    untrusted_workspace.mkdir()
+    ctx_home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: os_home)
+    install_all_agent_mcp(explicit_workspace)
+    install_all_agent_mcp(untrusted_workspace)
+    (ctx_home / "workspaces.json").write_text('{"workspaces":[', encoding="utf-8")
+
+    code = cli_main(
+        [
+            "--home",
+            str(ctx_home),
+            "--team-home",
+            str(team_home),
+            "dev",
+            "reset",
+            "--yes",
+            "--remove-mcp",
+            "--workspace-path",
+            str(explicit_workspace),
+        ]
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    explicit_config = json.loads((explicit_workspace / ".mcp.json").read_text(encoding="utf-8"))
+    untrusted_config = json.loads((untrusted_workspace / ".mcp.json").read_text(encoding="utf-8"))
+    assert code == 0
+    assert payload["mcp"]["workspace_discovery"]["status"] == "fallback_explicit_only"
+    assert payload["mcp"]["workspace_discovery"]["fallback_to_explicit_only"] is True
+    assert payload["mcp"]["workspace_paths"] == [str(explicit_workspace.resolve())]
+    assert "shared-context" not in explicit_config["mcpServers"]
+    assert "shared-context" in untrusted_config["mcpServers"]
 
 
 def test_dev_reset_all_requires_explicit_central_reset_permission(tmp_path: Path, monkeypatch) -> None:

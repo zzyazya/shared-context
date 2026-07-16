@@ -34,7 +34,7 @@ from shared_context.plugin.artifact_registry import (
     LocalArtifactRegistry,
     stable_full_file_version,
 )
-from shared_context.plugin.user_distillation.components import (
+from shared_context.contracts.user_components import (
     bind_canonical_component,
     canonical_component_contract_hash,
     replace_method_component_section,
@@ -799,7 +799,9 @@ def test_owner_text_unavailable_or_invalid_stays_durable_pending_draft(
 
 def test_explicit_owner_budget_is_eight_and_independent_from_automatic_history(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("SHARED_CONTEXT_LLM_BUDGET_ENABLED", "true")
     provider_calls: list[str] = []
 
     def draft_provider(
@@ -899,6 +901,7 @@ def test_explicit_owner_token_budget_exhaustion_never_calls_provider(
     limit_name: str,
     limit_value: str,
 ) -> None:
+    monkeypatch.setenv("SHARED_CONTEXT_LLM_BUDGET_ENABLED", "true")
     provider_calls = 0
 
     def provider(
@@ -1062,7 +1065,7 @@ def test_bind_component_publishes_route1_only_artifact_then_updates_canonical_an
             "route_scope": USER_ROUTE_SCOPE,
             "owner_user_id": "owner-a",
             "origin_endpoint_id": "endpoint-a",
-            "local_resource_id": "component-control-local",
+                "local_resource_id": central_state["local_resource_id"],
             "local_revision": 2,
             "local_content_hash": content_hash,
             "outcome": "completed",
@@ -1147,6 +1150,11 @@ def test_bind_component_publishes_route1_only_artifact_then_updates_canonical_an
             engine_action="create_revision",
             route_decision_code="new",
             binding_action="created",
+            owner_user_id=authenticated.user_id,
+            origin_endpoint_id=authenticated.endpoint_id,
+            local_resource_id=local_playbook_id,
+            local_revision=playbook_head.local_revision,
+            local_content_hash=playbook_head.local_content_hash,
             canonical_resource_id="canonical-playbook",
             accepted_canonical_revision=1,
             accepted_canonical_content_hash=playbook_head.local_content_hash,
@@ -1166,6 +1174,7 @@ def test_bind_component_publishes_route1_only_artifact_then_updates_canonical_an
         {
             "canonical_components": canonical_components,
             "base_content": playbook_head.content,
+            "local_resource_id": local_playbook_id,
         }
     )
     component_path = tmp_path / "learning-plan.md"

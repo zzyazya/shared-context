@@ -5,15 +5,21 @@ import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from ...central.generated_assets import (
+from .generated_assets import (
     CentralGeneratedAssetRepository,
     GeneratedAssetValidationError,
     GeneratedRouteDecision,
 )
-from ...contracts.governance import AuthenticatedPrincipal
+from ..contracts.design_member import safe_design_member_binding_display
+from ..contracts.governance import AuthenticatedPrincipal
+from ..contracts.utils import sha256_text
 
 
 DesignCanonicalDecider = Callable[[dict[str, Any]], GeneratedRouteDecision | Mapping[str, Any]]
+DesignArtifactMemberResolver = Callable[
+    [Mapping[str, Any], AuthenticatedPrincipal],
+    list[dict[str, Any]],
+]
 
 
 DESIGN_PROPOSAL_MAX_BYTES = 512_000
@@ -105,13 +111,17 @@ _DESIGN_REVISION_REF_FIELDS = frozenset(
 )
 _DESIGN_ARTIFACT_MEMBER_FIELDS = frozenset(
     {
-        "relative_path",
-        "content_hash",
+        "artifact_ref",
+        "full_version_digest",
+        "governed_scope_ref",
+        "binding_display",
         "title",
         "document_role",
         "module_terms",
-        "parent_object_key",
     }
+)
+_DESIGN_ARTIFACT_REF_FIELDS = frozenset(
+    {"identity_kind", "artifact_id", "artifact_view_id"}
 )
 _DESIGN_FORBIDDEN_FIELDS = frozenset(
     {
@@ -146,9 +156,11 @@ class DesignGeneratedRouteStrategy:
         decider: DesignCanonicalDecider | None = None,
         *,
         max_candidates: int = 8,
+        artifact_member_resolver: DesignArtifactMemberResolver | None = None,
     ) -> None:
         self.decider = decider
         self.max_candidates = max(1, min(int(max_candidates), 20))
+        self.artifact_member_resolver = artifact_member_resolver
 
     def validate_proposal(
         self,
@@ -164,6 +176,13 @@ class DesignGeneratedRouteStrategy:
         design_object = dict(route_payload["design_object"])
         if design_object.get("design_domain") not in {"product", "technology", "art"}:
             raise GeneratedAssetValidationError("design_proposal_domain_invalid")
+        if design_object.get("governed_scope_type") not in {
+            "project",
+            "owner_private_professional",
+        }:
+            raise GeneratedAssetValidationError(
+                "design_proposal_scope_type_invalid"
+            )
         if not design_object.get("design_object_key") or not design_object.get("canonical_name"):
             raise GeneratedAssetValidationError("design_proposal_object_identity_required")
         if not design_object.get("governed_scope_id") or not design_object.get("binding_evidence_hashes"):
@@ -275,46 +294,52 @@ class DesignGeneratedRouteStrategy:
         candidates: list[Mapping[str, Any]],
         principal: AuthenticatedPrincipal,
     ) -> GeneratedRouteDecision:
-        if self.decider is not None:
-            raw = self.decider({
-                "proposal": dict(proposal),
-                "current": dict(current) if current else None,
-                "candidates": [dict(item) for item in candidates],
-                "principal": {
-                    "user_id": principal.user_id,
-                    "endpoint_id": principal.endpoint_id,
-                    "team_id": principal.team_id,
-                },
-            })
-            decision = raw if isinstance(raw, GeneratedRouteDecision) else GeneratedRouteDecision(**dict(raw))
-            return self._validated_decision(decision, proposal)
-
-        body = str(proposal.get("proposed_content_body", ""))
-        route_manifest = dict(dict(proposal.get("route_payload", {})).get("manifest", {}))
-        search_projection = {
-            "subject": route_manifest.get("title", ""),
-            "summary": route_manifest.get("summary", ""),
-            "evolution_excerpt": route_manifest.get("evolution_excerpt", ""),
-            "module_terms": route_manifest.get("module_terms", []),
-            "tags": route_manifest.get("tags", []),
-            "intents": route_manifest.get("intents", []),
-            "question_types": ["current_solution", "design_rationale", "module_change_reason"],
-        }
-        if current is not None:
-            return GeneratedRouteDecision(
-                route_decision_code="evolve",
-                canonical_resource_id=str(current["canonical_resource_id"]),
-                content=body,
-                manifest=route_manifest,
-                search_projection=search_projection,
-                stale_base_action="review",
+        if self.decider is None:
+            raise GeneratedAssetValidationError(
+                "design_canonical_decider_required"
             )
-        return GeneratedRouteDecision(
-            route_decision_code="new",
-            content=body,
-            manifest=route_manifest,
-            search_projection=search_projection,
-            stale_base_action="conflict",
+        proposal_for_decider = dict(proposal)
+        proposal_manifest = dict(
+            dict(proposal_for_decider.get("route_payload", {})).get(
+                "manifest", {}
+            )
+        )
+        if (
+            proposal_manifest.get("artifact_members")
+            and self.artifact_member_resolver is None
+        ):
+            raise GeneratedAssetValidationError(
+                "design_artifact_member_resolver_required"
+            )
+        if self.artifact_member_resolver is not None:
+            route_payload = dict(proposal_for_decider.get("route_payload", {}))
+            manifest = dict(route_payload.get("manifest", {}))
+            manifest["artifact_members"] = self.artifact_member_resolver(
+                proposal,
+                principal,
+            )
+            route_payload["manifest"] = manifest
+            proposal_for_decider["route_payload"] = route_payload
+        raw = self.decider({
+            "proposal": proposal_for_decider,
+            "current": dict(current) if current else None,
+            "candidates": [dict(item) for item in candidates],
+            "principal": {
+                "user_id": principal.user_id,
+                "endpoint_id": principal.endpoint_id,
+                "team_id": principal.team_id,
+            },
+        })
+        decision = (
+            raw
+            if isinstance(raw, GeneratedRouteDecision)
+            else GeneratedRouteDecision(**dict(raw))
+        )
+        return self._validated_decision(
+            decision,
+            proposal,
+            current,
+            candidates,
         )
 
     def finalize_commit(
@@ -329,6 +354,8 @@ class DesignGeneratedRouteStrategy:
         self,
         decision: GeneratedRouteDecision,
         proposal: Mapping[str, Any],
+        current: Mapping[str, Any] | None,
+        candidates: list[Mapping[str, Any]],
     ) -> GeneratedRouteDecision:
         if decision.route_decision_code not in {
             "new",
@@ -340,6 +367,52 @@ class DesignGeneratedRouteStrategy:
             raise GeneratedAssetValidationError("design_route_decision_invalid")
         if decision.engine_action not in {"create_revision", "bind_existing", "noop", "no_commit"}:
             raise GeneratedAssetValidationError("design_engine_action_invalid")
+        allowed_candidate_ids = {
+            str(item.get("canonical_resource_id", ""))
+            for item in ([current] if current is not None else []) + candidates
+            if item.get("canonical_resource_id")
+        }
+        target_id = str(decision.canonical_resource_id or "")
+        if decision.route_decision_code in {"new", "conflict"}:
+            if (
+                target_id
+                or decision.actual_candidate_id
+                or decision.observed_target_revision != 0
+                or decision.observed_target_content_hash
+            ):
+                raise GeneratedAssetValidationError(
+                    "design_route_target_forbidden"
+                )
+        elif not target_id or target_id not in allowed_candidate_ids:
+            raise GeneratedAssetValidationError(
+                "design_route_target_not_in_candidates"
+            )
+        elif (
+            decision.actual_candidate_id != target_id
+            or isinstance(decision.observed_target_revision, bool)
+            or not isinstance(decision.observed_target_revision, int)
+            or decision.observed_target_revision < 1
+            or _SHA256.fullmatch(
+                str(decision.observed_target_content_hash)
+            )
+            is None
+        ):
+            raise GeneratedAssetValidationError(
+                "design_route_observed_target_ref_required"
+            )
+        expected_actions = {
+            "new": {"create_revision"},
+            "evolve": {"create_revision"},
+            "supersede": {"create_revision"},
+            "duplicate": {"bind_existing", "noop"},
+            "conflict": {"no_commit"},
+        }
+        if decision.engine_action not in expected_actions[
+            decision.route_decision_code
+        ]:
+            raise GeneratedAssetValidationError(
+                "design_route_decision_action_mismatch"
+            )
         if decision.engine_action == "create_revision" and not decision.content:
             decision.content = str(proposal.get("proposed_content_body", ""))
         if decision.stale_base_action not in {"conflict", "rebase", "review"}:
@@ -567,7 +640,10 @@ def _validate_design_proposal_shape(proposal: Mapping[str, Any]) -> None:
             _DESIGN_ARTIFACT_MEMBER_FIELDS,
             "proposal.route_payload.manifest.artifact_members[]",
         )
-        for field in _DESIGN_ARTIFACT_MEMBER_FIELDS - {"module_terms"}:
+        for field in _DESIGN_ARTIFACT_MEMBER_FIELDS - {
+            "artifact_ref",
+            "module_terms",
+        }:
             _require_string(
                 member,
                 field,
@@ -577,12 +653,47 @@ def _validate_design_proposal_shape(proposal: Mapping[str, Any]) -> None:
             member.get("module_terms"),
             "proposal.route_payload.manifest.artifact_members[].module_terms",
         )
-        if _looks_like_absolute_path(str(member["relative_path"])):
-            raise GeneratedAssetValidationError(
-                "design_proposal_absolute_member_path_forbidden"
+        artifact_ref = _require_mapping(
+            member.get("artifact_ref"),
+            "proposal.route_payload.manifest.artifact_members[].artifact_ref",
+        )
+        _require_closed(
+            artifact_ref,
+            _DESIGN_ARTIFACT_REF_FIELDS,
+            "proposal.route_payload.manifest.artifact_members[].artifact_ref",
+        )
+        for field in _DESIGN_ARTIFACT_REF_FIELDS:
+            _require_string(
+                artifact_ref,
+                field,
+                "proposal.route_payload.manifest.artifact_members[].artifact_ref",
             )
-        digest = str(member["content_hash"])
-        if digest and not _SHA256.fullmatch(digest):
+        if artifact_ref.get("identity_kind") != "local_artifact":
+            raise GeneratedAssetValidationError(
+                "design_proposal_member_local_artifact_ref_required"
+            )
+        artifact_id = str(artifact_ref.get("artifact_id", ""))
+        artifact_view_id = str(artifact_ref.get("artifact_view_id", ""))
+        governed_scope_ref = str(member.get("governed_scope_ref", ""))
+        expected_view_id = "aview_" + sha256_text(
+            f"{artifact_id}:design_thinking:{governed_scope_ref}"
+        ).removeprefix("sha256:")[:32]
+        if (
+            not artifact_id.startswith("lart_")
+            or artifact_view_id != expected_view_id
+            or governed_scope_ref != str(manifest["governed_scope_ref"])
+        ):
+            raise GeneratedAssetValidationError(
+                "design_proposal_member_exact_governed_view_required"
+            )
+        if safe_design_member_binding_display(
+            member["binding_display"]
+        ) != str(member["binding_display"]):
+            raise GeneratedAssetValidationError(
+                "design_proposal_unsafe_member_display_forbidden"
+            )
+        digest = str(member["full_version_digest"])
+        if not _SHA256.fullmatch(digest):
             raise GeneratedAssetValidationError(
                 "design_proposal_member_digest_invalid"
             )

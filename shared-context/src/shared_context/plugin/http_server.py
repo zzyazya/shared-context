@@ -11,6 +11,7 @@ from typing import Any
 
 from ..contracts.auth import AuthManager
 from ..contracts.http_server import JsonHandler
+from ..contracts.sidecar_runtime import sidecar_build_contract_payload
 from ..contracts.utils import to_plain
 from .owner_endpoint import OwnerLocalSidecar
 from .sidecar import LocalSidecar
@@ -74,8 +75,26 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
 
     def route_get(path: str, _payload: dict[str, Any]) -> dict[str, Any]:
         if path == "/health":
+            base = sidecar.health()
+            startup_status = str(startup_triggers.get("status", "pending"))
+            maintenance_status = str(
+                background_maintenance.get("status", "pending")
+            )
+            degraded = [
+                status
+                for status in (startup_status, maintenance_status)
+                if status in {"partial", "error"}
+            ]
             return {
-                **sidecar.health(),
+                **base,
+                **sidecar_build_contract_payload(),
+                "status": (
+                    "error"
+                    if "error" in degraded
+                    else "partial"
+                    if degraded
+                    else str(base.get("status", "ok"))
+                ),
                 "startup_triggers": dict(startup_triggers),
                 "background_maintenance": dict(background_maintenance),
             }
@@ -137,7 +156,17 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
                 str(payload.get("recovery_id", ""))
             )
         if path == "/inspect":
-            return sidecar.inspect_context_resource(payload["resource_id"], payload.get("workspace_path", "."))
+            return sidecar.inspect_context_resource(
+                payload["resource_id"],
+                payload.get("workspace_path", "."),
+                exact_selector=payload.get("exact_selector"),
+            )
+        if path == "/check-access":
+            return sidecar.check_context_access(
+                payload["resource_id"],
+                payload.get("workspace_path", "."),
+                exact_selector=payload.get("exact_selector"),
+            )
         if path == "/read-resource":
             return sidecar.read_context_resource(
                 resource_id=payload["resource_id"],
@@ -147,6 +176,17 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
                 line_count=int(payload.get("line_count", 80) or 80),
                 max_results=int(payload.get("max_results", 20) or 20),
                 workspace_path=payload.get("workspace_path", "."),
+                exact_selector=payload.get("exact_selector"),
+            )
+        if path == "/resolve-design-member":
+            return sidecar.resolve_design_artifact_member(
+                payload["parent_exact_selector"],
+                payload["member_canonical_view_id"],
+                operation=payload.get("operation", "availability"),
+                query=payload.get("query", ""),
+                start_line=payload.get("start_line", 1),
+                line_count=payload.get("line_count", 80),
+                max_results=payload.get("max_results", 20),
             )
         if path == "/pack":
             return sidecar.get_context_pack(**payload)

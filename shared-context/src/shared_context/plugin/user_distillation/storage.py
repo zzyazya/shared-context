@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 from contextlib import contextmanager
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
 from ...contracts.paths import ContextPaths
+from ...contracts.config import llm_budget_config, load_runtime_config
 from ...contracts.sqlite_runtime import (
     ensure_runtime_sqlite_wal,
     open_runtime_sqlite,
@@ -25,6 +27,9 @@ from ...contracts.storage import JsonStore
 from ...contracts.utils import make_id, now_iso, sha256_text, to_plain
 from ..execution_fence import ExecutionFence
 from .models import (
+    ADMISSION_EVIDENCE_GAPS,
+    CARD_TYPES,
+    WORK_DOMAINS,
     AdmissionDecision,
     EvidenceClaim,
     KnowledgeCardDraft,
@@ -35,8 +40,8 @@ from .models import (
 )
 
 
-USER_DISTILLATION_SCHEMA_VERSION = 11
-ADMISSION_VERSION = "user_work_anchor_admission.v2"
+USER_DISTILLATION_SCHEMA_VERSION = 13
+ADMISSION_VERSION = "user_work_anchor_admission.v3"
 CARD_BINDING_STATUSES = frozenset(
     {"local_only", "pending", "bound", "conflict", "rejected"}
 )
@@ -153,6 +158,81 @@ class UserDistillationStore:
             ).fetchone()
         return processing_state_from_row(row) if row else None
 
+    def start_processing_attempt(
+        self,
+        processing_unit_id: str,
+        *,
+        owner_user_id: str,
+    ) -> dict[str, Any]:
+        """Clear active deferral markers before a durable retry starts."""
+
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM processing_journal WHERE processing_unit_id=?",
+                (processing_unit_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError("user_processing_unit_not_found")
+            if str(row["owner_user_id"]) != owner_user_id:
+                raise PermissionError("user_processing_unit_owner_mismatch")
+            if str(row["stage"]) in PROCESSING_TERMINAL_STAGES:
+                return processing_state_from_row(row)
+            payload = json.loads(str(row["payload_json"] or "{}"))
+            payload.pop("deferred", None)
+            payload["attempt_status"] = "running"
+            payload["attempt_started_at"] = now_iso()
+            connection.execute(
+                """
+                UPDATE processing_journal
+                SET stage_revision=stage_revision+1, payload_json=?, updated_at=?
+                WHERE processing_unit_id=?
+                """,
+                (canonical_json(payload), now_iso(), processing_unit_id),
+            )
+        return self.get_processing_unit(processing_unit_id) or {}
+
+    def mark_processing_deferred(
+        self,
+        processing_unit_id: str,
+        *,
+        failure_class: str,
+        failure_code: str,
+        retry_at: str,
+    ) -> dict[str, Any]:
+        allowed_classes = {
+            "schema",
+            "provider",
+            "deadline",
+            "quota",
+            "authorization",
+            "secret",
+            "internal",
+        }
+        if failure_class not in allowed_classes:
+            raise ValueError("user_processing_failure_class_invalid")
+        if not re.fullmatch(r"[a-z][a-z0-9_]{1,80}", failure_code):
+            raise ValueError("user_processing_failure_code_invalid")
+        value = {
+            "failure_class": failure_class,
+            "failure_code": failure_code,
+            "retry_at": retry_at,
+            "deferred_at": now_iso(),
+        }
+        processing = self.get_processing_unit(processing_unit_id)
+        if processing is None:
+            raise KeyError("user_processing_unit_not_found")
+        if str(processing["stage"]) in PROCESSING_TERMINAL_STAGES:
+            return processing
+        return self.advance_processing_unit(
+            processing_unit_id,
+            str(processing["stage"]),
+            {
+                "attempt_status": "deferred",
+                "deferred": value,
+                "last_failure": value,
+            },
+        )
+
     def assert_processing_unit_active(
         self,
         processing_unit_id: str,
@@ -222,6 +302,36 @@ class UserDistillationStore:
             """,
             rows,
         )
+
+    @staticmethod
+    def _remove_knowledge_candidates_for_evidence_locked(
+        connection: sqlite3.Connection,
+        *,
+        owner_user_id: str,
+        claim_ids: list[str],
+    ) -> list[str]:
+        normalized = sorted({str(item) for item in claim_ids if str(item)})
+        if not normalized:
+            return []
+        placeholders = ",".join("?" for _ in normalized)
+        rows = connection.execute(
+            f"""
+            SELECT DISTINCT candidate.candidate_ref
+            FROM knowledge_candidates candidate
+            JOIN knowledge_candidate_evidence_refs relation
+              ON relation.candidate_ref=candidate.candidate_ref
+            WHERE candidate.owner_user_id=?
+              AND relation.claim_id IN ({placeholders})
+            ORDER BY candidate.candidate_ref
+            """,
+            (owner_user_id, *normalized),
+        ).fetchall()
+        refs = [str(row["candidate_ref"]) for row in rows]
+        connection.executemany(
+            "DELETE FROM knowledge_candidates WHERE candidate_ref=?",
+            [(candidate_ref,) for candidate_ref in refs],
+        )
+        return refs
 
     def list_processing_relations(
         self,
@@ -483,6 +593,15 @@ class UserDistillationStore:
                 """,
                 (cutoff,),
             ).fetchall()
+            knowledge_candidate_rows = connection.execute(
+                """
+                SELECT candidate_ref FROM knowledge_candidates
+                WHERE state='unbound_work_candidate'
+                  AND json_extract(payload_json, '$.expires_at')!=''
+                  AND json_extract(payload_json, '$.expires_at')<=?
+                """,
+                (cutoff,),
+            ).fetchall()
             admission_ids: list[tuple[str]] = []
             for row in admission_rows:
                 guard()
@@ -491,6 +610,10 @@ class UserDistillationStore:
             for row in candidate_rows:
                 guard()
                 candidate_ids.append((str(row["candidate_id"]),))
+            knowledge_candidate_refs = [
+                (str(row["candidate_ref"]),)
+                for row in knowledge_candidate_rows
+            ]
             fence.force()
             connection.executemany(
                 "DELETE FROM admissions WHERE admission_id=?",
@@ -501,6 +624,10 @@ class UserDistillationStore:
                 "DELETE FROM candidates WHERE candidate_id=?",
                 candidate_ids,
             )
+            connection.executemany(
+                "DELETE FROM knowledge_candidates WHERE candidate_ref=?",
+                knowledge_candidate_refs,
+            )
             fence.force()
         for row in candidate_rows:
             fence.force()
@@ -509,8 +636,22 @@ class UserDistillationStore:
                 path.unlink()
             except FileNotFoundError:
                 pass
+        for row in knowledge_candidate_rows:
+            path = (
+                self.cache_root
+                / "knowledge-candidates"
+                / f"{row['candidate_ref']}.json"
+            )
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
             fence.force()
-        return {"admissions": len(admission_rows), "candidates": len(candidate_rows)}
+        return {
+            "admissions": len(admission_rows),
+            "candidates": len(candidate_rows),
+            "knowledge_candidates": len(knowledge_candidate_rows),
+        }
 
     def append_evidence(
         self,
@@ -637,6 +778,160 @@ class UserDistillationStore:
         if status == "created":
             result["payload_hash"] = materialized_payload_hash
         return result
+
+    def remap_evidence_clusters(
+        self,
+        *,
+        owner_user_id: str,
+        canonical_cluster_id: str,
+        alias_cluster_ids: list[str],
+    ) -> dict[str, Any]:
+        """Atomically collapse newly verified conversation-cluster aliases.
+
+        This is semantic identity repair, not content deduplication.  Only
+        non-deleted evidence owned by the same principal is rewritten.  Any
+        attached card that no longer meets its independent-cluster threshold
+        is fenced as ``needs_refresh`` in the same SQLite transaction.
+        """
+
+        if not owner_user_id:
+            raise ValueError("evidence_cluster_remap_owner_required")
+        if not canonical_cluster_id.startswith("subject-hmac:"):
+            raise ValueError("evidence_cluster_remap_canonical_invalid")
+        aliases = sorted(
+            {
+                str(item)
+                for item in alias_cluster_ids
+                if str(item).startswith("subject-hmac:")
+                and str(item) != canonical_cluster_id
+            }
+        )
+        if not aliases:
+            return {
+                "status": "unchanged",
+                "remapped_claim_ids": [],
+                "affected_local_resource_ids": [],
+                "cards_needing_refresh": [],
+            }
+
+        placeholders = ",".join("?" for _ in aliases)
+        updated_at = now_iso()
+        evidence_payloads: list[dict[str, Any]] = []
+        remapped_claim_ids: list[str] = []
+        affected_local_ids: list[str] = []
+        cards_needing_refresh: list[str] = []
+        with self.json_store.lock():
+            with self.transaction() as connection:
+                rows = connection.execute(
+                    f"""
+                    SELECT * FROM evidence
+                    WHERE owner_user_id=? AND ledger_state!='discarded'
+                      AND cluster_id IN ({placeholders})
+                    ORDER BY claim_id
+                    """,
+                    (owner_user_id, *aliases),
+                ).fetchall()
+                if not rows:
+                    return {
+                        "status": "unchanged",
+                        "remapped_claim_ids": [],
+                        "affected_local_resource_ids": [],
+                        "cards_needing_refresh": [],
+                    }
+                claim_ids = [str(row["claim_id"]) for row in rows]
+                claim_placeholders = ",".join("?" for _ in claim_ids)
+                affected_local_ids = [
+                    str(row["local_resource_id"])
+                    for row in connection.execute(
+                        f"""
+                        SELECT DISTINCT relation.local_resource_id
+                        FROM card_evidence_refs relation
+                        JOIN evidence linked_evidence
+                          ON linked_evidence.claim_id=relation.claim_id
+                        JOIN card_controls control
+                          ON control.local_resource_id=relation.local_resource_id
+                        WHERE relation.claim_id IN ({claim_placeholders})
+                          AND linked_evidence.owner_user_id=?
+                          AND control.owner_user_id=?
+                          AND control.lifecycle_status='active'
+                        ORDER BY relation.local_resource_id
+                        """,
+                        (*claim_ids, owner_user_id, owner_user_id),
+                    ).fetchall()
+                ]
+                for row in rows:
+                    payload = json.loads(str(row["payload_json"]))
+                    payload["cluster_id"] = canonical_cluster_id
+                    payload["updated_at"] = updated_at
+                    payload_json = canonical_json(payload)
+                    connection.execute(
+                        """
+                        UPDATE evidence SET cluster_id=?, payload_json=?,
+                            payload_hash=?, ledger_revision=ledger_revision+1,
+                            updated_at=?
+                        WHERE claim_id=? AND owner_user_id=?
+                          AND ledger_state!='discarded'
+                        """,
+                        (
+                            canonical_cluster_id,
+                            payload_json,
+                            sha256_text(payload_json),
+                            updated_at,
+                            str(row["claim_id"]),
+                            owner_user_id,
+                        ),
+                    )
+                    evidence_payloads.append(payload)
+                    remapped_claim_ids.append(str(row["claim_id"]))
+
+                for local_resource_id in affected_local_ids:
+                    control = connection.execute(
+                        """
+                        SELECT resource_type, maintenance_state
+                        FROM card_controls
+                        WHERE local_resource_id=? AND owner_user_id=?
+                          AND lifecycle_status='active'
+                        """,
+                        (local_resource_id, owner_user_id),
+                    ).fetchone()
+                    if control is None:
+                        continue
+                    remaining = [
+                        evidence_from_dict(json.loads(str(item["payload_json"])))
+                        for item in connection.execute(
+                            """
+                            SELECT evidence.payload_json FROM evidence
+                            JOIN card_evidence_refs relation
+                              ON relation.claim_id=evidence.claim_id
+                            WHERE relation.local_resource_id=?
+                              AND evidence.owner_user_id=?
+                              AND evidence.ledger_state!='discarded'
+                            ORDER BY evidence.created_at, evidence.claim_id
+                            """,
+                            (local_resource_id, owner_user_id),
+                        ).fetchall()
+                    ]
+                    if evidence_threshold(str(control["resource_type"]), remaining):
+                        continue
+                    cards_needing_refresh.append(local_resource_id)
+                    if str(control["maintenance_state"]) == "needs_refresh":
+                        continue
+                    connection.execute(
+                        """
+                        UPDATE card_controls SET maintenance_state='needs_refresh',
+                            control_revision=control_revision+1,
+                            head_generation=head_generation+1, updated_at=?
+                        WHERE local_resource_id=? AND owner_user_id=?
+                        """,
+                        (updated_at, local_resource_id, owner_user_id),
+                    )
+                self._materialize_evidence_payloads_locked(evidence_payloads)
+        return {
+            "status": "remapped",
+            "remapped_claim_ids": remapped_claim_ids,
+            "affected_local_resource_ids": affected_local_ids,
+            "cards_needing_refresh": cards_needing_refresh,
+        }
 
     def list_evidence(
         self,
@@ -856,6 +1151,265 @@ class UserDistillationStore:
                 "SELECT payload_json FROM candidates WHERE candidate_id=?", (candidate_id,)
             ).fetchone()
         return json.loads(row["payload_json"]) if row else None
+
+    def upsert_knowledge_candidate(
+        self,
+        value: dict[str, Any],
+        *,
+        processing_unit_id: str = "",
+    ) -> dict[str, Any]:
+        candidate_ref = str(value.get("candidate_ref", ""))
+        owner_user_id = str(value.get("owner_user_id", ""))
+        candidate_anchor = str(value.get("candidate_anchor", ""))
+        candidate_label = str(value.get("candidate_label", "")).strip()
+        work_domain = str(value.get("work_domain", ""))
+        card_types = sorted(
+            {str(item) for item in value.get("card_types", []) if str(item)}
+        )
+        missing_gaps = sorted(
+            {str(item) for item in value.get("missing_evidence", []) if str(item)}
+        )
+        evidence_refs = sorted(
+            {str(item) for item in value.get("evidence_refs", []) if str(item)}
+        )
+        if (
+            not candidate_ref
+            or not owner_user_id
+            or not candidate_anchor
+            or not candidate_label
+            or not work_domain
+            or not card_types
+        ):
+            raise ValueError("knowledge_candidate_identity_incomplete")
+        if work_domain not in WORK_DOMAINS:
+            raise ValueError("knowledge_candidate_work_domain_invalid")
+        if not set(card_types).issubset(CARD_TYPES):
+            raise ValueError("knowledge_candidate_card_type_invalid")
+        if not set(missing_gaps).issubset(ADMISSION_EVIDENCE_GAPS):
+            raise ValueError("knowledge_candidate_missing_gap_invalid")
+        state = str(value.get("state", "unbound_work_candidate"))
+        if state not in {
+            "unbound_work_candidate",
+            "insufficient_evidence",
+            "ready_for_extraction",
+            "formalizing",
+            "formalized",
+        }:
+            raise ValueError("knowledge_candidate_state_invalid")
+        payload_value = {
+            **value,
+            "candidate_ref": candidate_ref,
+            "owner_user_id": owner_user_id,
+            "candidate_anchor": candidate_anchor,
+            "candidate_label": candidate_label[:160],
+            "work_domain": work_domain,
+            "card_types": card_types,
+            "missing_evidence": missing_gaps,
+            "evidence_refs": evidence_refs,
+            "state": state,
+            "created_at": str(value.get("created_at") or now_iso()),
+            "updated_at": now_iso(),
+        }
+        payload = canonical_json(payload_value)
+        with self.transaction() as connection:
+            if processing_unit_id:
+                processing = self._require_processing_unit_active_locked(
+                    connection,
+                    processing_unit_id,
+                    owner_user_id=owner_user_id,
+                )
+            existing = connection.execute(
+                "SELECT owner_user_id, candidate_anchor FROM knowledge_candidates WHERE candidate_ref=?",
+                (candidate_ref,),
+            ).fetchone()
+            if existing and (
+                str(existing["owner_user_id"]) != owner_user_id
+                or str(existing["candidate_anchor"]) != candidate_anchor
+            ):
+                raise UserDistillationConflict(
+                    "knowledge_candidate_identity_conflict"
+                )
+            if evidence_refs:
+                placeholders = ",".join("?" for _ in evidence_refs)
+                rows = connection.execute(
+                    f"""
+                    SELECT claim_id FROM evidence
+                    WHERE owner_user_id=? AND ledger_state!='discarded'
+                      AND claim_id IN ({placeholders})
+                    """,
+                    (owner_user_id, *evidence_refs),
+                ).fetchall()
+                if {str(row["claim_id"]) for row in rows} != set(
+                    evidence_refs
+                ):
+                    raise UserDistillationConflict(
+                        "knowledge_candidate_evidence_conflict"
+                    )
+            connection.execute(
+                """
+                INSERT INTO knowledge_candidates(
+                    candidate_ref, owner_user_id, candidate_anchor,
+                    candidate_label, work_domain, state, payload_json,
+                    created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(candidate_ref) DO UPDATE SET
+                    candidate_label=excluded.candidate_label,
+                    work_domain=excluded.work_domain,
+                    state=excluded.state,
+                    payload_json=excluded.payload_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    candidate_ref,
+                    owner_user_id,
+                    candidate_anchor,
+                    candidate_label[:160],
+                    work_domain,
+                    state,
+                    payload,
+                    payload_value["created_at"],
+                    payload_value["updated_at"],
+                ),
+            )
+            connection.execute(
+                "DELETE FROM knowledge_candidate_evidence_refs WHERE candidate_ref=?",
+                (candidate_ref,),
+            )
+            connection.executemany(
+                """
+                INSERT INTO knowledge_candidate_evidence_refs(
+                    candidate_ref, claim_id, created_at
+                ) VALUES(?,?,?)
+                """,
+                [
+                    (candidate_ref, claim_id, now_iso())
+                    for claim_id in evidence_refs
+                ],
+            )
+            if processing_unit_id:
+                self._bind_processing_relations_locked(
+                    connection,
+                    processing_unit_id=processing_unit_id,
+                    owner_user_id=str(processing["owner_user_id"]),
+                    relation_refs={"candidate": [candidate_ref]},
+                )
+        self.json_store.write_json(
+            self.cache_root
+            / "knowledge-candidates"
+            / f"{candidate_ref}.json",
+            payload_value,
+        )
+        return payload_value
+
+    def get_knowledge_candidate(
+        self,
+        candidate_ref: str,
+        *,
+        owner_user_id: str = "",
+    ) -> dict[str, Any] | None:
+        query = "SELECT payload_json FROM knowledge_candidates WHERE candidate_ref=?"
+        params: tuple[Any, ...] = (candidate_ref,)
+        if owner_user_id:
+            query += " AND owner_user_id=?"
+            params = (candidate_ref, owner_user_id)
+        with self._connection() as connection:
+            row = connection.execute(query, params).fetchone()
+            if row is None:
+                return None
+            value = json.loads(str(row["payload_json"]))
+            evidence_rows = connection.execute(
+                """
+                SELECT relation.claim_id
+                FROM knowledge_candidate_evidence_refs relation
+                JOIN evidence ON evidence.claim_id=relation.claim_id
+                WHERE relation.candidate_ref=?
+                  AND evidence.ledger_state!='discarded'
+                ORDER BY relation.claim_id
+                """,
+                (candidate_ref,),
+            ).fetchall()
+        value["evidence_refs"] = [
+            str(item["claim_id"]) for item in evidence_rows
+        ]
+        return value
+
+    def list_knowledge_candidates(
+        self,
+        owner_user_id: str,
+        *,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        page_limit = max(1, min(int(limit), 40))
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT payload_json FROM knowledge_candidates
+                WHERE owner_user_id=?
+                ORDER BY CASE state
+                    WHEN 'unbound_work_candidate' THEN 0
+                    WHEN 'insufficient_evidence' THEN 1
+                    WHEN 'ready_for_extraction' THEN 2
+                    WHEN 'formalizing' THEN 3
+                    ELSE 4
+                END,
+                updated_at DESC, candidate_ref
+                LIMIT ?
+                """,
+                (owner_user_id, page_limit),
+            ).fetchall()
+            values: list[dict[str, Any]] = []
+            for row in rows:
+                value = json.loads(str(row["payload_json"]))
+                evidence_rows = connection.execute(
+                    """
+                    SELECT relation.claim_id
+                    FROM knowledge_candidate_evidence_refs relation
+                    JOIN evidence ON evidence.claim_id=relation.claim_id
+                    WHERE relation.candidate_ref=?
+                      AND evidence.ledger_state!='discarded'
+                    ORDER BY relation.claim_id
+                    """,
+                    (str(value.get("candidate_ref", "")),),
+                ).fetchall()
+                value["evidence_refs"] = [
+                    str(item["claim_id"]) for item in evidence_rows
+                ]
+                values.append(value)
+        return values
+
+    def find_knowledge_candidate_for_evidence(
+        self,
+        owner_user_id: str,
+        claim_ids: list[str],
+    ) -> dict[str, Any] | None:
+        normalized = sorted({str(item) for item in claim_ids if str(item)})
+        if not normalized:
+            return None
+        placeholders = ",".join("?" for _ in normalized)
+        with self._connection() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT DISTINCT candidate.candidate_ref
+                FROM knowledge_candidates candidate
+                JOIN knowledge_candidate_evidence_refs relation
+                  ON relation.candidate_ref=candidate.candidate_ref
+                WHERE candidate.owner_user_id=?
+                  AND relation.claim_id IN ({placeholders})
+                ORDER BY candidate.candidate_ref
+                """,
+                (owner_user_id, *normalized),
+            ).fetchall()
+        refs = [str(row["candidate_ref"]) for row in rows]
+        if len(refs) > 1:
+            raise UserDistillationConflict(
+                "card_evidence_spans_knowledge_candidates"
+            )
+        if not refs:
+            return None
+        return self.get_knowledge_candidate(
+            refs[0],
+            owner_user_id=owner_user_id,
+        )
 
     def record_card_control(
         self,
@@ -1628,6 +2182,7 @@ class UserDistillationStore:
             raise ValueError("invalid_card_evidence_mode")
         evidence_payloads: list[dict[str, Any]] = []
         candidate_ids: list[str] = []
+        knowledge_candidate_refs: list[str] = []
         with self.transaction() as connection:
             effect = connection.execute(
                 "SELECT * FROM card_tombstone_effects WHERE command_id=?",
@@ -1700,6 +2255,7 @@ class UserDistillationStore:
                         local_resource_id,
                     ),
                 )
+                discarded_claim_ids: list[str] = []
                 for claim_id in claim_ids:
                     evidence_row = connection.execute(
                         "SELECT * FROM evidence WHERE claim_id=? AND owner_user_id=?",
@@ -1724,6 +2280,7 @@ class UserDistillationStore:
                             reason="unreferenced_card_evidence_deleted",
                         )
                         payload = redact_evidence_semantics(payload, claim_id, now_iso())
+                        discarded_claim_ids.append(claim_id)
                     payload["updated_at"] = now_iso()
                     payload_json = canonical_json(payload)
                     connection.execute(
@@ -1746,6 +2303,13 @@ class UserDistillationStore:
                         ),
                     )
                     evidence_payloads.append(payload)
+                knowledge_candidate_refs = (
+                    self._remove_knowledge_candidates_for_evidence_locked(
+                        connection,
+                        owner_user_id=owner_user_id,
+                        claim_ids=discarded_claim_ids,
+                    )
+                )
                 result = {
                     "local_resource_id": local_resource_id,
                     "lifecycle_status": "deleted_tombstone",
@@ -1753,6 +2317,9 @@ class UserDistillationStore:
                     "head_generation": int(applied_head_generation),
                     "detached_claim_ids": claim_ids,
                     "removed_candidate_ids": candidate_ids,
+                    "removed_knowledge_candidate_refs": (
+                        knowledge_candidate_refs
+                    ),
                 }
                 connection.execute(
                     """
@@ -1791,6 +2358,17 @@ class UserDistillationStore:
         for candidate_id in candidate_ids:
             try:
                 (self.cache_root / "candidates" / f"{candidate_id}.json").unlink()
+            except FileNotFoundError:
+                pass
+        for candidate_ref in result.get(
+            "removed_knowledge_candidate_refs", []
+        ):
+            try:
+                (
+                    self.cache_root
+                    / "knowledge-candidates"
+                    / f"{candidate_ref}.json"
+                ).unlink()
             except FileNotFoundError:
                 pass
         return result
@@ -1839,6 +2417,23 @@ class UserDistillationStore:
         query += " ORDER BY updated_at DESC"
         with self._connection() as connection:
             return [dict(row) for row in connection.execute(query, params).fetchall()]
+
+    def card_catalog_state(self, owner_user_id: str) -> dict[str, Any]:
+        """Return the trigger-maintained constant-time card catalog epoch."""
+
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT generation, updated_at
+                FROM card_catalog_epochs WHERE owner_user_id=?
+                """,
+                (owner_user_id,),
+            ).fetchone()
+        return {
+            "owner_user_id": owner_user_id,
+            "generation": int(row["generation"] or 0) if row else 0,
+            "updated_at": str(row["updated_at"] or "") if row else "",
+        }
 
     def list_active_card_controls_by_binding(
         self,
@@ -2032,6 +2627,7 @@ class UserDistillationStore:
         updated_at = now_iso()
         affected: list[dict[str, Any]] = []
         candidate_ids: list[str] = []
+        knowledge_candidate_refs: list[str] = []
         with self.transaction() as connection:
             effect = connection.execute(
                 "SELECT * FROM owner_command_effects WHERE command_id=? AND effect_name=?",
@@ -2074,6 +2670,13 @@ class UserDistillationStore:
                 connection.executemany(
                     "DELETE FROM candidates WHERE candidate_id=?",
                     [(candidate_id,) for candidate_id in candidate_ids],
+                )
+                knowledge_candidate_refs = (
+                    self._remove_knowledge_candidates_for_evidence_locked(
+                        connection,
+                        owner_user_id=owner_user_id,
+                        claim_ids=claim_ids,
+                    )
                 )
                 for claim_id in claim_ids:
                     row = connection.execute(
@@ -2145,6 +2748,9 @@ class UserDistillationStore:
                     ),
                     "requires_attestation_republish": True,
                     "removed_candidate_ids": candidate_ids,
+                    "removed_knowledge_candidate_refs": (
+                        knowledge_candidate_refs
+                    ),
                 }
                 connection.execute(
                     """
@@ -2171,6 +2777,17 @@ class UserDistillationStore:
         for candidate_id in result.get("removed_candidate_ids", []):
             try:
                 (self.cache_root / "candidates" / f"{candidate_id}.json").unlink()
+            except FileNotFoundError:
+                pass
+        for candidate_ref in result.get(
+            "removed_knowledge_candidate_refs", []
+        ):
+            try:
+                (
+                    self.cache_root
+                    / "knowledge-candidates"
+                    / f"{candidate_ref}.json"
+                ).unlink()
             except FileNotFoundError:
                 pass
         return result
@@ -2475,6 +3092,7 @@ class UserDistillationStore:
         max_calls_per_cycle: int,
         max_input_tokens_per_cycle: int,
         max_output_tokens_per_cycle: int,
+        budget_enabled: bool | None = None,
     ) -> dict[str, Any]:
         if not cycle_id:
             raise ValueError("user_distillation_cycle_id_required")
@@ -2533,13 +3151,20 @@ class UserDistillationStore:
                 """,
                 (operation, owner_user_id, cycle_id),
             ).fetchone()
-            if (
+            limits_enabled = (
+                bool(budget_enabled)
+                if budget_enabled is not None
+                else bool(
+                    llm_budget_config(load_runtime_config(self.paths))["enabled"]
+                )
+            )
+            if limits_enabled and (
                 int(aggregate["calls"]) + 1 > max_calls_per_day
                 or int(aggregate["input_tokens"]) + estimated_input_tokens > max_input_tokens_per_day
                 or int(aggregate["output_tokens"]) + estimated_output_tokens > max_output_tokens_per_day
             ):
                 raise UserDistillationBudgetExceeded("user_distillation_daily_budget_exhausted")
-            if (
+            if limits_enabled and (
                 int(cycle_usage["operation_calls"]) + 1
                 > max(1, int(max_calls_per_cycle))
                 or int(cycle_usage["input_tokens"]) + estimated_input_tokens
@@ -2655,6 +3280,7 @@ class UserDistillationStore:
         max_calls_per_day: int,
         max_input_tokens_per_day: int,
         max_output_tokens_per_day: int,
+        budget_enabled: bool | None = None,
     ) -> dict[str, Any]:
         """Reserve one call from the owner-only drafting lane.
 
@@ -2707,7 +3333,14 @@ class UserDistillationStore:
                 """,
                 (owner_user_id, day),
             ).fetchone()
-            if (
+            limits_enabled = (
+                bool(budget_enabled)
+                if budget_enabled is not None
+                else bool(
+                    llm_budget_config(load_runtime_config(self.paths))["enabled"]
+                )
+            )
+            if limits_enabled and (
                 int(usage["calls"]) + 1 > call_limit
                 or int(usage["input_tokens"]) + reserved_input > input_limit
                 or int(usage["output_tokens"]) + reserved_output > output_limit
@@ -3106,6 +3739,7 @@ class UserDistillationStore:
         payload_hash = sha256_text(canonical_json(normalized_claim_ids))
         updated_at = now_iso()
         candidate_ids: list[str] = []
+        knowledge_candidate_refs: list[str] = []
         with self.transaction() as connection:
             existing = connection.execute(
                 "SELECT * FROM purge_directive_effects WHERE command_id=? AND directive_digest=?",
@@ -3232,11 +3866,21 @@ class UserDistillationStore:
                     "DELETE FROM candidates WHERE candidate_id=?",
                     [(item,) for item in candidate_ids],
                 )
+                knowledge_candidate_refs = (
+                    self._remove_knowledge_candidates_for_evidence_locked(
+                        connection,
+                        owner_user_id=owner_user_id,
+                        claim_ids=normalized_claim_ids,
+                    )
+                )
                 result = {
                     "deleted_claim_ids": deleted_claim_ids,
                     "absent_claim_ids": absent_claim_ids,
                     "affected_local_resource_ids": sorted(affected_ids),
                     "removed_candidate_ids": sorted(candidate_ids),
+                    "removed_knowledge_candidate_refs": sorted(
+                        knowledge_candidate_refs
+                    ),
                     "card_maintenance_states": resulting_states,
                     "maintenance_state": (
                         "needs_refresh"
@@ -3268,6 +3912,17 @@ class UserDistillationStore:
         for candidate_id in result.get("removed_candidate_ids", []):
             try:
                 (self.cache_root / "candidates" / f"{candidate_id}.json").unlink()
+            except FileNotFoundError:
+                pass
+        for candidate_ref in result.get(
+            "removed_knowledge_candidate_refs", []
+        ):
+            try:
+                (
+                    self.cache_root
+                    / "knowledge-candidates"
+                    / f"{candidate_ref}.json"
+                ).unlink()
             except FileNotFoundError:
                 pass
         return result
@@ -3782,6 +4437,34 @@ class UserDistillationStore:
                 );
                 CREATE INDEX IF NOT EXISTS candidate_evidence_claim
                     ON candidate_evidence_refs(claim_id, candidate_id);
+                CREATE TABLE IF NOT EXISTS knowledge_candidates(
+                    candidate_ref TEXT PRIMARY KEY,
+                    owner_user_id TEXT NOT NULL,
+                    candidate_anchor TEXT NOT NULL,
+                    candidate_label TEXT NOT NULL,
+                    work_domain TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS knowledge_candidates_owner
+                    ON knowledge_candidates(owner_user_id, updated_at);
+                CREATE UNIQUE INDEX IF NOT EXISTS knowledge_candidate_anchor
+                    ON knowledge_candidates(owner_user_id, candidate_anchor);
+                CREATE TABLE IF NOT EXISTS knowledge_candidate_evidence_refs(
+                    candidate_ref TEXT NOT NULL,
+                    claim_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY(candidate_ref, claim_id),
+                    FOREIGN KEY(candidate_ref)
+                        REFERENCES knowledge_candidates(candidate_ref)
+                        ON DELETE CASCADE,
+                    FOREIGN KEY(claim_id) REFERENCES evidence(claim_id)
+                        ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS knowledge_candidate_evidence_claim
+                    ON knowledge_candidate_evidence_refs(claim_id, candidate_ref);
                 CREATE TABLE IF NOT EXISTS card_controls(
                     local_resource_id TEXT PRIMARY KEY,
                     owner_user_id TEXT NOT NULL,
@@ -3808,6 +4491,45 @@ class UserDistillationStore:
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS card_candidate_type
                     ON card_controls(owner_user_id, candidate_identity, resource_type);
+                CREATE TABLE IF NOT EXISTS card_catalog_epochs(
+                    owner_user_id TEXT PRIMARY KEY,
+                    generation INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TRIGGER IF NOT EXISTS card_catalog_epoch_insert
+                AFTER INSERT ON card_controls
+                BEGIN
+                    INSERT INTO card_catalog_epochs(
+                        owner_user_id, generation, updated_at
+                    ) VALUES(NEW.owner_user_id, 1, NEW.updated_at)
+                    ON CONFLICT(owner_user_id) DO UPDATE SET
+                        generation=card_catalog_epochs.generation + 1,
+                        updated_at=excluded.updated_at;
+                END;
+                CREATE TRIGGER IF NOT EXISTS card_catalog_epoch_update
+                AFTER UPDATE ON card_controls
+                BEGIN
+                    INSERT INTO card_catalog_epochs(
+                        owner_user_id, generation, updated_at
+                    ) VALUES(NEW.owner_user_id, 1, NEW.updated_at)
+                    ON CONFLICT(owner_user_id) DO UPDATE SET
+                        generation=card_catalog_epochs.generation + 1,
+                        updated_at=excluded.updated_at;
+                END;
+                CREATE TRIGGER IF NOT EXISTS card_catalog_epoch_delete
+                AFTER DELETE ON card_controls
+                BEGIN
+                    INSERT INTO card_catalog_epochs(
+                        owner_user_id, generation, updated_at
+                    ) VALUES(
+                        OLD.owner_user_id,
+                        1,
+                        strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    )
+                    ON CONFLICT(owner_user_id) DO UPDATE SET
+                        generation=card_catalog_epochs.generation + 1,
+                        updated_at=excluded.updated_at;
+                END;
                 CREATE TABLE IF NOT EXISTS card_revision_confirmations(
                     local_resource_id TEXT NOT NULL,
                     local_revision INTEGER NOT NULL,

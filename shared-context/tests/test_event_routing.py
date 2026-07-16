@@ -13,7 +13,7 @@ from shared_context.plugin.event_definitions import (
     is_hook_observation_event,
     prepare_event_payload,
 )
-from shared_context.plugin.events import ContextEventDispatcher
+from shared_context.plugin.events import ContextEventDispatcher, summarize_route_results
 from shared_context.plugin.route_registry import RouteRegistry
 from shared_context.plugin.sidecar import LocalSidecar
 
@@ -109,6 +109,79 @@ def test_dispatcher_accepts_registered_route_without_concrete_route_import() -> 
     assert result["route_results"][0]["source_event"] == "workspace_opened"
 
 
+def test_dispatcher_route_selection_is_out_of_band_and_does_not_change_event() -> None:
+    class OtherRoute(FakeRoute):
+        route_scope = "other_route"
+
+    dispatcher = ContextEventDispatcher(RouteRegistry([FakeRoute(), OtherRoute()]))
+    event = ContextEvent(
+        actor_user_id="gz1270",
+        action="workspace_opened",
+        source="explicit_product_command",
+        workspace_path="D:/project",
+        payload=prepare_event_payload("workspace_opened", {}),
+    )
+
+    result = dispatcher.dispatch(
+        event,
+        Identity(user_id="gz1270", local_device_id="device-test"),
+        WorkspaceRecord(
+            workspace_id="workspace-test",
+            root_path="D:/project",
+            display_name="project",
+        ),
+        LocalPolicies(),
+        target_route_scopes=frozenset({"fake_route"}),
+    )
+
+    assert result["status"] == "ok"
+    assert result["routes_considered"] == ["fake_route"]
+    assert result["routes_executed"] == 1
+    assert result["route_selection_is_out_of_band"] is True
+    assert result["event"]["payload"]["schema_version"] == (
+        "workspace_opened.v1"
+    )
+    assert result["event"]["payload"]["raw_text_included"] is False
+    assert "route_scope" not in result["event"]["payload"]
+
+
+def test_dispatcher_reports_durable_route_defer_as_partial() -> None:
+    class DeferredRoute(FakeRoute):
+        def run_event(self, *args, execution_guard, **kwargs):
+            result = super().run_event(
+                *args,
+                execution_guard=execution_guard,
+                **kwargs,
+            )
+            result["runtime_summary"] = {
+                "projections_processed": 0,
+                "projections_deferred": 2,
+            }
+            return result
+
+    dispatcher = ContextEventDispatcher(RouteRegistry([DeferredRoute()]))
+    result = dispatcher.dispatch(
+        ContextEvent(
+            actor_user_id="gz1270",
+            action="workspace_opened",
+            source="test",
+            workspace_path="D:/project",
+        ),
+        Identity(user_id="gz1270", local_device_id="device-test"),
+        WorkspaceRecord(
+            workspace_id="workspace-test",
+            root_path="D:/project",
+            display_name="project",
+        ),
+        LocalPolicies(),
+    )
+
+    assert result["status"] == "partial"
+    assert result["routes_executed"] == 1
+    assert result["routes_failed"] == 0
+    assert result["routes_deferred"] == 1
+
+
 def test_dispatcher_isolates_route_failure_and_continues_following_route() -> None:
     calls: list[str] = []
 
@@ -156,6 +229,30 @@ def test_dispatcher_isolates_route_failure_and_continues_following_route() -> No
     assert result["routes_failed"] == 1
     assert result["routes_executed"] == 1
     assert result["route_results"][0]["retry_required"] is True
+
+
+def test_route_result_summary_keeps_failure_diagnostics() -> None:
+    summaries = summarize_route_results(
+        [
+            {
+                "status": "error",
+                "route_scope": "design_thinking",
+                "reason": "ValueError:conversation_projection_contains_locator",
+                "retry_required": True,
+            }
+        ]
+    )
+
+    assert summaries == [
+        {
+            "route_scope": "design_thinking",
+            "status": "error",
+            "route_action": "",
+            "reason": "ValueError:conversation_projection_contains_locator",
+            "retry_required": True,
+            "summary": {},
+        }
+    ]
 
 
 def test_route_registry_rejects_unknown_event_subscription() -> None:

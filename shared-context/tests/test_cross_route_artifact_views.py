@@ -3,6 +3,9 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from shared_context.contracts.artifact_access import (
+    artifact_read_installation_proof_digest,
+)
 from shared_context.central.artifact_registry import (
     AuthenticatedArtifactPrincipal,
     CentralArtifactRegistry,
@@ -308,6 +311,72 @@ def _publish(
     return registry.process_submitted_command(command_id, actor)
 
 
+def _acknowledge_publish_grant(
+    registry: CentralArtifactRegistry,
+    actor: AuthenticatedArtifactPrincipal,
+    canonical_view_id: str,
+) -> None:
+    directive = next(
+        item
+        for item in registry.pending_read_grant_directives(actor)
+        if item["canonical_view_id"] == canonical_view_id
+    )
+    local_effect = {
+        "grant_id": directive["grant_id"],
+        "grant_revision": directive["grant_revision"],
+        "canonical_resource_id": directive["canonical_resource_id"],
+        "canonical_view_id": directive["canonical_view_id"],
+        "canonical_view_revision": directive["canonical_view_revision"],
+        "artifact_view_id": directive["artifact_view_id"],
+        "artifact_view_revision": directive[
+            "expected_artifact_view_revision"
+        ],
+        "route_scope": directive["route_scope"],
+        "governed_scope_ref": directive["governed_scope_ref"],
+        "source_binding_id": directive["source_binding_id"],
+        "source_binding_revision": directive[
+            "expected_source_binding_revision"
+        ],
+        "local_artifact_id": directive["local_artifact_id"],
+        "local_binding_id": directive["local_binding_id"],
+        "local_record_revision": directive[
+            "expected_local_record_revision"
+        ],
+        "full_content_digest": directive["expected_full_content_digest"],
+        "scope_ref": directive["scope_ref"],
+        "acl_version": directive["acl_version"],
+        "scope_lifecycle_epoch": directive["scope_lifecycle_epoch"],
+        "operations": sorted(directive["operations"]),
+        "directive_digest": directive["directive_digest"],
+        "installation_state": "active",
+    }
+    local_effect["installation_proof_digest"] = (
+        artifact_read_installation_proof_digest(local_effect)
+    )
+    registry.acknowledge_read_grant_directive(
+        actor,
+        {
+            "grant_id": directive["grant_id"],
+            "grant_revision": directive["grant_revision"],
+            "source_binding_id": directive["source_binding_id"],
+            "directive_digest": directive["directive_digest"],
+            "canonical_resource_id": directive["canonical_resource_id"],
+            "canonical_view_id": directive["canonical_view_id"],
+            "canonical_view_revision": directive[
+                "canonical_view_revision"
+            ],
+            "artifact_view_id": directive["artifact_view_id"],
+            "artifact_view_revision": directive[
+                "expected_artifact_view_revision"
+            ],
+            "route_scope": directive["route_scope"],
+            "governed_scope_ref": directive["governed_scope_ref"],
+            "effect": "installed",
+            "local_effect": local_effect,
+        },
+    )
+
+
 def test_central_keeps_one_canonical_base_with_private_and_project_views(
     tmp_path: Path,
 ) -> None:
@@ -335,6 +404,11 @@ def test_central_keeps_one_canonical_base_with_private_and_project_views(
         route_scope="project_context_assets",
         view_scope_ref="project:project-a",
         visibility="project",
+    )
+    _acknowledge_publish_grant(
+        registry,
+        owner,
+        project["canonical_view_id"],
     )
     private = _publish(
         registry,

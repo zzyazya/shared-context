@@ -6,22 +6,23 @@ import json
 import os
 from pathlib import Path
 import time
-from typing import Any
+from typing import Any, Mapping
 
 from ..contracts.audit import AuditLog
 from ..contracts.http_client import post_json
+from ..contracts.governance import GovernedScopeDirectory
 from ..contracts.identity import validate_user_id
 from ..contracts.models import (
     ContextEvent,
     Identity,
     LocalPolicies,
-    MaintenanceJob,
     ProjectRecord,
     ReadResult,
     ResourceManifest,
 )
 from ..contracts.paths import ContextPaths
 from ..contracts.policy import PolicyError, PolicyGate, can_discover, can_read
+from ..contracts.query import validate_search_query
 from ..contracts.resource_planes import (
     ARTIFACT_REGISTRY_REQUIRED_REASON,
     GENERATED_ASSET_EXACT_READ_REQUIRED_REASON,
@@ -32,10 +33,16 @@ from ..contracts.resource_planes import (
     is_generated_asset_projection,
     is_generated_asset_resource_id,
 )
+from ..contracts.selectors import (
+    exact_resource_selector,
+    exact_selector_matches_manifest,
+    validate_exact_resource_selector,
+)
 from ..contracts.risk import blocks_full_read_for_risks, blocks_snapshot_for_risks, central_risk_flags, risk_reason
 from ..contracts.storage import JsonStore
 from ..contracts.utils import make_id, now_iso, to_plain
 from .registry import CentralRegistry, split_ids, string_list
+from .project_service import CentralProjectScopeService
 
 
 OWNER_READ_CAPABILITY_SCHEMA = "owner_read_capability.v3"
@@ -61,38 +68,67 @@ class TeamBroker:
         self.paths.ensure()
         self.store = JsonStore(self.paths)
         self.registry = CentralRegistry(self.store)
-        self.ensure_defaults()
-
-    def ensure_defaults(self) -> None:
-        self.registry.ensure_defaults()
+        self.scope_directory = GovernedScopeDirectory(self.paths)
+        self.project_service = CentralProjectScopeService(
+            self.registry,
+            self.scope_directory,
+            team_admin_user_ids=self.team_admin_user_ids,
+        )
+        self.project_service.rebuild()
 
     def register_owner_endpoint(
         self,
         endpoint_id: str,
         owner_user_id: str,
         status: str = "online",
-        url: str = "",
-        token: str = "",
+        url: str | None = None,
+        token: str | None = None,
     ) -> None:
-        data = self.store.read_json(self.paths.owner_endpoints, {"endpoints": {}})
-        endpoints = data.get("endpoints", {})
-        endpoints[endpoint_id] = {
-            "endpoint_id": endpoint_id,
-            "owner_user_id": owner_user_id,
-            "url": url.rstrip("/"),
-            "token": token,
-            "status": status,
-            "updated_at": now_iso(),
-        }
-        self.store.write_json(self.paths.owner_endpoints, {"endpoints": endpoints})
+        # This record is the live read-through directory for every endpoint,
+        # so distinct PCs registering at the same time must not overwrite one
+        # another's read/modify/write cycle.
+        with self.store.lock():
+            data = self.store.read_json(
+                self.paths.owner_endpoints,
+                {"endpoints": {}},
+            )
+            endpoints = data.get("endpoints", {})
+            current = dict(endpoints.get(endpoint_id, {}))
+            endpoints[endpoint_id] = {
+                "endpoint_id": endpoint_id,
+                "owner_user_id": owner_user_id,
+                "url": (
+                    str(current.get("url", ""))
+                    if url is None
+                    else url.rstrip("/")
+                ),
+                "token": (
+                    str(current.get("token", ""))
+                    if token is None
+                    else token
+                ),
+                "status": status,
+                "updated_at": now_iso(),
+            }
+            self.store.write_json(
+                self.paths.owner_endpoints,
+                {"endpoints": endpoints},
+            )
 
     def set_owner_endpoint_status(self, endpoint_id: str, status: str) -> None:
-        data = self.store.read_json(self.paths.owner_endpoints, {"endpoints": {}})
-        endpoints = data.get("endpoints", {})
-        if endpoint_id in endpoints:
-            endpoints[endpoint_id]["status"] = status
-            endpoints[endpoint_id]["updated_at"] = now_iso()
-        self.store.write_json(self.paths.owner_endpoints, {"endpoints": endpoints})
+        with self.store.lock():
+            data = self.store.read_json(
+                self.paths.owner_endpoints,
+                {"endpoints": {}},
+            )
+            endpoints = data.get("endpoints", {})
+            if endpoint_id in endpoints:
+                endpoints[endpoint_id]["status"] = status
+                endpoints[endpoint_id]["updated_at"] = now_iso()
+            self.store.write_json(
+                self.paths.owner_endpoints,
+                {"endpoints": endpoints},
+            )
 
     def publish_resource(self, resource: ResourceManifest, actor: Identity) -> dict[str, Any]:
         if is_artifact_registry_resource(resource):
@@ -133,6 +169,21 @@ class TeamBroker:
                 "status": "rejected",
                 "resource_id": resource.resource_id,
                 "reason": GENERATED_ASSET_PROPOSAL_REQUIRED_REASON,
+            }
+        try:
+            exact_resource_selector(resource)
+        except ValueError as exc:
+            self._audit(
+                "publish",
+                actor.user_id,
+                resource.resource_id,
+                "deny",
+                str(exc),
+            )
+            return {
+                "status": "rejected",
+                "resource_id": resource.resource_id,
+                "reason": str(exc),
             }
         gate = PolicyGate(LocalPolicies())
         gate.require(
@@ -269,7 +320,14 @@ class TeamBroker:
     def find_resource(self, resource_id: str) -> ResourceManifest | None:
         return self.registry.find_resource(resource_id)
 
-    def get_visible_resource(self, resource_id: str, identity: Identity, workspace=None) -> dict[str, Any]:
+    def get_resource_result(
+        self,
+        resource_id: str,
+        identity: Identity,
+        workspace=None,
+        *,
+        exact_selector: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if is_artifact_registry_resource_id(resource_id):
             return {
                 "status": "forbidden",
@@ -299,7 +357,18 @@ class TeamBroker:
             }
         if not can_discover(identity, resource, workspace):
             return {"status": "not_found", "resource_id": resource_id}
-        return {"status": "ok", "resource": to_plain(resource)}
+        selector_error = generic_selector_error(
+            resource,
+            exact_selector,
+            resource_id=resource_id,
+        )
+        if selector_error is not None:
+            return selector_error
+        return {
+            "status": "ok",
+            "resource": to_plain(resource),
+            "exact_selector": dict(exact_selector or {}),
+        }
 
     def search_resources(
         self,
@@ -310,6 +379,7 @@ class TeamBroker:
         limit: int = 10,
         rerank: str = "auto",
     ) -> dict[str, Any]:
+        query_contract = validate_search_query(query)
         result = self.registry.search_resources(identity, workspace, query=query, scope=scope, limit=limit, rerank=rerank)
         visible_generic: list[dict[str, Any]] = []
         removed_generated = 0
@@ -334,7 +404,12 @@ class TeamBroker:
             "central_search",
             "allow",
             "central_search_completed",
-            {"query": query, "scope": scope, "count": len(result.get("resources", [])), "rerank": result.get("rerank", {})},
+            {
+                **query_contract.audit_fields(),
+                "scope": scope,
+                "count": len(result.get("resources", [])),
+                "rerank": result.get("rerank", {}),
+            },
         )
         return result
 
@@ -376,28 +451,18 @@ class TeamBroker:
         return result
 
     def upsert_project(self, project: ProjectRecord, actor: Identity) -> dict[str, Any]:
-        existing = self.registry.find_project(project.project_id)
-        try:
-            PolicyGate(LocalPolicies()).require(
-                ContextEvent(
-                    actor.user_id,
-                    "manage_project_view",
-                    "team_broker",
-                    payload={
-                        "confirmed_by_user": True,
-                        "maintainer_user_ids": [item.user_id for item in project.maintainers],
-                    },
-                ),
-                identity=actor,
-                project=existing,
-            )
-        except PolicyError as exc:
-            self._audit("upsert_project", actor.user_id, project.project_id, "deny", str(exc))
-            return {"status": "forbidden", "project_id": project.project_id, "reason": str(exc)}
-        self.registry.upsert_user(actor)
-        saved = self.registry.upsert_project(project)
-        self._audit("upsert_project", actor.user_id, saved.project_id, "allow", "project_upserted")
-        return {"status": "ok", "project": to_plain(saved)}
+        result = self.project_service.upsert_explicit(project, actor)
+        allowed = result.get("status") == "ok"
+        self._audit(
+            "upsert_project",
+            actor.user_id,
+            project.project_id,
+            "allow" if allowed else "deny",
+            "project_and_scope_upserted"
+            if allowed
+            else str(result.get("reason", "project_upsert_denied")),
+        )
+        return result
 
     def list_projects(self) -> list[ProjectRecord]:
         return self.registry.list_projects()
@@ -410,60 +475,28 @@ class TeamBroker:
         display_name: str = "",
         create_if_missing: bool = False,
     ) -> dict[str, Any]:
-        if not project_id:
-            return {"status": "forbidden", "reason": "project_id_required"}
-        try:
-            normalized_ids = [validate_user_id(item) for item in maintainer_user_ids]
-        except ValueError as exc:
-            return {"status": "forbidden", "project_id": project_id, "reason": str(exc)}
-        if not normalized_ids:
-            return {"status": "forbidden", "project_id": project_id, "reason": "maintainer_required"}
-        existing = self.registry.find_project(project_id)
-        admin_ids = self.team_admin_user_ids()
-        try:
-            PolicyGate(LocalPolicies()).require(
-                ContextEvent(
-                    actor.user_id,
-                    "manage_project_maintainers",
-                    "team_broker",
-                    payload={
-                        "team_admin_user_ids": admin_ids,
-                        "maintainer_user_ids": normalized_ids,
-                        "allow_bootstrap_without_admins": existing is None and create_if_missing and not admin_ids,
-                    },
-                ),
-                identity=actor,
-                project=existing,
-            )
-        except PolicyError as exc:
-            self._audit(
-                "set_project_maintainers",
-                actor.user_id,
-                project_id,
-                "deny",
-                str(exc),
-                {"maintainer_user_ids": normalized_ids, "create_if_missing": create_if_missing},
-            )
-            return {"status": "forbidden", "project_id": project_id, "reason": str(exc)}
-        try:
-            project = self.registry.set_project_maintainers(
-                project_id,
-                normalized_ids,
-                actor_user_id=actor.user_id,
-                display_name=display_name,
-                create_if_missing=create_if_missing,
-            )
-        except KeyError as exc:
-            return {"status": "not_found", "project_id": project_id, "reason": str(exc)}
+        result = self.project_service.set_maintainers(
+            project_id,
+            maintainer_user_ids,
+            actor,
+            display_name=display_name,
+            create_if_missing=create_if_missing,
+        )
+        allowed = result.get("status") == "ok"
         self._audit(
             "set_project_maintainers",
             actor.user_id,
             project_id,
-            "allow",
-            "project_maintainers_set",
-            {"maintainer_user_ids": normalized_ids, "create_if_missing": create_if_missing},
+            "allow" if allowed else "deny",
+            "project_maintainers_and_scope_set"
+            if allowed
+            else str(result.get("reason", "project_maintainers_denied")),
+            {
+                "maintainer_user_ids": maintainer_user_ids,
+                "create_if_missing": create_if_missing,
+            },
         )
-        return {"status": "ok", "project": to_plain(project)}
+        return result
 
     def set_project_members(
         self,
@@ -471,46 +504,23 @@ class TeamBroker:
         member_user_ids: list[str],
         actor: Identity,
     ) -> dict[str, Any]:
-        if not project_id:
-            return {"status": "forbidden", "reason": "project_id_required"}
-        try:
-            normalized_ids = sorted({validate_user_id(item) for item in member_user_ids})
-        except ValueError as exc:
-            return {"status": "forbidden", "project_id": project_id, "reason": str(exc)}
-        project = self.registry.find_project(project_id)
-        if project is None:
-            return {"status": "not_found", "project_id": project_id, "reason": "project_not_found"}
-        try:
-            PolicyGate(LocalPolicies()).require(
-                ContextEvent(
-                    actor.user_id,
-                    "manage_project_members",
-                    "team_broker",
-                    payload={"team_admin_user_ids": self.team_admin_user_ids()},
-                ),
-                identity=actor,
-                project=project,
-            )
-        except PolicyError as exc:
-            self._audit(
-                "set_project_members",
-                actor.user_id,
-                project_id,
-                "deny",
-                str(exc),
-                {"member_user_ids": normalized_ids},
-            )
-            return {"status": "forbidden", "project_id": project_id, "reason": str(exc)}
-        saved = self.registry.set_project_members(project_id, normalized_ids)
+        result = self.project_service.set_members(
+            project_id,
+            member_user_ids,
+            actor,
+        )
+        allowed = result.get("status") == "ok"
         self._audit(
             "set_project_members",
             actor.user_id,
             project_id,
-            "allow",
-            "project_members_set",
-            {"member_user_ids": normalized_ids},
+            "allow" if allowed else "deny",
+            "project_members_and_scope_set"
+            if allowed
+            else str(result.get("reason", "project_members_denied")),
+            {"member_user_ids": member_user_ids},
         )
-        return {"status": "ok", "project": to_plain(saved)}
+        return result
 
     def team_admin_user_ids(self) -> list[str]:
         raw_ids: list[str] = []
@@ -527,50 +537,39 @@ class TeamBroker:
         return sorted(set(normalized))
 
     def add_project_official_resource(self, project_id: str, resource_id: str, actor: Identity) -> dict[str, Any]:
-        if self.find_resource(resource_id) is None:
-            return {"status": "not_found", "resource_id": resource_id, "project_id": project_id}
-        project_record = self.registry.find_project(project_id)
-        try:
-            PolicyGate(LocalPolicies()).require(
-                ContextEvent(actor.user_id, "manage_official_resource", "team_broker", resource_id=resource_id),
-                identity=actor,
-                project=project_record,
-            )
-        except PolicyError as exc:
-            self._audit("add_official_resource", actor.user_id, resource_id, "deny", str(exc), {"project_id": project_id})
-            return {"status": "forbidden", "resource_id": resource_id, "project_id": project_id, "reason": str(exc)}
-        project = self.registry.add_official_resource(project_id, resource_id, actor)
-        self._audit("add_official_resource", actor.user_id, resource_id, "allow", "project_official_resource_added", {"project_id": project_id})
-        return {"status": "ok", "project": to_plain(project)}
+        result = self.project_service.add_official_resource(
+            project_id,
+            resource_id,
+            actor,
+        )
+        allowed = result.get("status") == "ok"
+        self._audit(
+            "add_official_resource",
+            actor.user_id,
+            resource_id,
+            "allow" if allowed else "deny",
+            "project_official_resource_and_scope_updated"
+            if allowed
+            else str(result.get("reason", "official_resource_denied")),
+            {"project_id": project_id},
+        )
+        return result
 
-    def enqueue_maintenance_job(self, job: MaintenanceJob, actor_user_id: str = "") -> dict[str, Any]:
-        actor = actor_user_id or job.created_by or "central_steward"
-        identity = Identity(user_id=actor, local_device_id="maintenance") if actor != "central_steward" else None
-        try:
-            PolicyGate(LocalPolicies()).require(
-                ContextEvent(actor, "enqueue_maintenance_job", "team_broker", payload={"job_type": job.job_type}),
-                identity=identity,
-            )
-        except PolicyError as exc:
-            self._audit("enqueue_maintenance_job", actor, job.job_id, "deny", str(exc), {"job_type": job.job_type})
-            return {"status": "forbidden", "job_id": job.job_id, "reason": str(exc)}
-        saved = self.registry.enqueue_maintenance_job(job)
-        self._audit("enqueue_maintenance_job", actor, saved.job_id, "allow", "maintenance_job_queued", {"job_type": saved.job_type})
-        return {"status": "ok", "job": to_plain(saved)}
+    def process_internal_maintenance_jobs(self, limit: int = 20) -> dict[str, Any]:
+        """Broker-worker-only Generic maintenance entry point."""
 
-    def run_maintenance_jobs(self, limit: int = 20, actor_user_id: str = "central_steward") -> dict[str, Any]:
-        actor = actor_user_id or "central_steward"
-        identity = Identity(user_id=actor, local_device_id="maintenance") if actor != "central_steward" else None
-        try:
-            PolicyGate(LocalPolicies()).require(
-                ContextEvent(actor, "enqueue_maintenance_job", "team_broker", payload={"job_type": "run_maintenance_jobs"}),
-                identity=identity,
-            )
-        except PolicyError as exc:
-            self._audit("run_maintenance_jobs", actor, "maintenance", "deny", str(exc), {"limit": limit})
-            return {"status": "forbidden", "reason": str(exc)}
         result = self.registry.run_maintenance_jobs(limit=limit)
-        self._audit("run_maintenance_jobs", actor, "maintenance", "allow", "maintenance_jobs_processed", {"limit": limit, "processed": len(result.get("processed", []))})
+        self._audit(
+            "run_maintenance_jobs",
+            "central_worker",
+            "maintenance",
+            "allow",
+            "internal_maintenance_jobs_processed",
+            {
+                "limit": limit,
+                "processed": len(result.get("processed", [])),
+            },
+        )
         return result
 
     def read_authorized_artifact_binding(
@@ -585,6 +584,12 @@ class TeamBroker:
         max_results: int = 20,
         nonce: str = "",
     ) -> dict[str, Any]:
+        if operation == "search":
+            validate_search_query(
+                query,
+                allow_empty=False,
+                reason_prefix="artifact_read_query",
+            )
         if not binding.get("allowed"):
             return {
                 "status": "needs_permission",
@@ -735,6 +740,7 @@ class TeamBroker:
         load_mode: str = "full_text",
         workspace=None,
         nonce: str | None = None,
+        exact_selector: Mapping[str, Any] | None = None,
     ) -> ReadResult:
         load_mode = str(load_mode or "").strip().lower()
         if load_mode not in {"summary", "full_text"}:
@@ -777,18 +783,30 @@ class TeamBroker:
                 reason=ARTIFACT_REGISTRY_REQUIRED_REASON,
                 loaded_mode=load_mode,
             )
+        if (
+            resource.status == "revoked"
+            or resource.access.publish_state == "revoked"
+            or not can_read(requester, resource, workspace)
+        ):
+            return ReadResult(
+                "needs_permission",
+                resource_id,
+                reason="needs_permission",
+                loaded_mode=load_mode,
+            )
+        selector_error = generic_selector_error(
+            resource,
+            exact_selector,
+            resource_id=resource_id,
+        )
+        if selector_error is not None:
+            return ReadResult(
+                selector_error["status"],  # type: ignore[arg-type]
+                resource_id,
+                reason=str(selector_error["reason"]),
+                loaded_mode=load_mode,
+            )
         if resource.content_strategy.mode == "reference_only":
-            if (
-                resource.status == "revoked"
-                or resource.access.publish_state == "revoked"
-                or not can_read(requester, resource, workspace)
-            ):
-                return ReadResult(
-                    "needs_permission",
-                    resource_id,
-                    reason="needs_permission",
-                    loaded_mode=load_mode,
-                )
             return snapshot_fallback(resource, "reference_only", load_mode)
         gate = PolicyGate(LocalPolicies())
         try:
@@ -819,8 +837,15 @@ class TeamBroker:
         max_results: int = 20,
         workspace=None,
         nonce: str | None = None,
+        exact_selector: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         operation = str(operation or "").strip().lower()
+        if operation == "search":
+            validate_search_query(
+                query,
+                allow_empty=False,
+                reason_prefix="resource_read_query",
+            )
         if operation not in OWNER_READ_OPERATIONS:
             return {
                 "status": "forbidden",
@@ -866,18 +891,25 @@ class TeamBroker:
                 "operation": operation,
                 "reason": ARTIFACT_REGISTRY_REQUIRED_REASON,
             }
+        if (
+            resource.status == "revoked"
+            or resource.access.publish_state == "revoked"
+            or not can_read(requester, resource, workspace)
+        ):
+            return {
+                "status": "needs_permission",
+                "resource_id": resource_id,
+                "operation": operation,
+                "reason": "needs_permission",
+            }
+        selector_error = generic_selector_error(
+            resource,
+            exact_selector,
+            resource_id=resource_id,
+        )
+        if selector_error is not None:
+            return {**selector_error, "operation": operation}
         if resource.content_strategy.mode == "reference_only":
-            if (
-                resource.status == "revoked"
-                or resource.access.publish_state == "revoked"
-                or not can_read(requester, resource, workspace)
-            ):
-                return {
-                    "status": "needs_permission",
-                    "resource_id": resource_id,
-                    "operation": operation,
-                    "reason": "needs_permission",
-                }
             return snapshot_slice_fallback(
                 resource,
                 "reference_only",
@@ -1071,6 +1103,44 @@ def sign_owner_read_capability(capability: dict[str, Any], token: str) -> str:
     ).encode("utf-8")
     return "hmac-sha256:" + hmac.new(token.encode("utf-8"), encoded, hashlib.sha256).hexdigest()
 
+
+
+def generic_selector_error(
+    resource: ResourceManifest,
+    selector: Mapping[str, Any] | None,
+    *,
+    resource_id: str,
+) -> dict[str, Any] | None:
+    if selector is None:
+        return {
+            "status": "invalid_request",
+            "resource_id": resource_id,
+            "reason": "generic_exact_resource_selector_required",
+        }
+    try:
+        validated = validate_exact_resource_selector(
+            selector,
+            expected_resource_id=resource_id,
+        )
+    except (TypeError, ValueError) as exc:
+        return {
+            "status": "invalid_request",
+            "resource_id": resource_id,
+            "reason": str(exc),
+        }
+    if validated.get("plane") != "generic":
+        return {
+            "status": "invalid_request",
+            "resource_id": resource_id,
+            "reason": "generic_exact_resource_selector_plane_required",
+        }
+    if not exact_selector_matches_manifest(validated, resource):
+        return {
+            "status": "stale",
+            "resource_id": resource_id,
+            "reason": "generic_exact_resource_selector_stale",
+        }
+    return None
 
 
 def snapshot_fallback(resource: ResourceManifest, reason: str, load_mode: str) -> ReadResult:

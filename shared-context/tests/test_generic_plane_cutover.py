@@ -77,6 +77,39 @@ def test_legacy_file_manifest_commands_and_writers_are_removed(capsys) -> None:
     capsys.readouterr()
 
 
+def test_cli_progressive_read_commands_accept_exact_selector_json(
+    capsys,
+) -> None:
+    parser = build_parser()
+    selector = (
+        '{"selector_version":"exact_resource_selector.v1",'
+        '"plane":"generic","resource_id":"res_exact",'
+        '"manifest_digest":"sha256:' + "a" * 64 + '",'
+        '"content_digest":"sha256:' + "b" * 64 + '"}'
+    )
+
+    inspected = parser.parse_args(
+        ["inspect", "res_exact", "--exact-selector", selector]
+    )
+    packed = parser.parse_args(
+        [
+            "pack",
+            "res_exact",
+            "--exact-selector",
+            selector,
+        ]
+    )
+
+    assert inspected.exact_selector["resource_id"] == "res_exact"
+    assert packed.exact_selectors == [inspected.exact_selector]
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(
+            ["read-resource", "res_exact", "--exact-selector", "[]"]
+        )
+    assert exc.value.code == 2
+    capsys.readouterr()
+
+
 def test_design_generated_projection_is_read_only_in_local_generic_catalog(
     tmp_path: Path,
 ) -> None:
@@ -179,7 +212,6 @@ def test_team_broker_generic_ingress_rejects_every_generated_identity_shape(
     source_type: str,
     metadata: dict[str, str],
 ) -> None:
-    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH", "0")
     broker = TeamBroker(tmp_path / "team")
     owner = Identity("gz1001", "endpoint-owner", team_id="weiguang")
     resource = generated_projection(

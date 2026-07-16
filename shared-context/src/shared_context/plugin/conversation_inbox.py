@@ -11,6 +11,7 @@ from ..contracts.models import Identity, WorkspaceRecord
 from ..contracts.utils import now_iso, sha256_text, stable_id
 from .artifact_provenance import transcript_artifact_observations
 from .conversation_attribution import is_quoted_or_forwarded_text
+from .conversation_identity import native_transcript_ref_id
 from .state import LocalState
 
 
@@ -58,6 +59,12 @@ class ConversationInbox:
             raise ValueError("authenticated_conversation_attribution_required")
         window_id_hash = str(safe_refs.get("window_id_hash", ""))
         session_id_hash = str(safe_refs.get("session_id_hash", ""))
+        window_identity_reliable = bool(
+            safe_refs.get("window_identity_reliable", False)
+        )
+        session_identity_reliable = bool(
+            safe_refs.get("session_identity_reliable", False)
+        )
         inbox_ref_id = self.ref_id(workspace.workspace_id, agent_name, window_id_hash, session_id_hash)
         now_epoch = int(time.time())
         self.prune_expired(inbox_ref_id=inbox_ref_id, now_epoch=now_epoch)
@@ -118,6 +125,8 @@ class ConversationInbox:
                 "agent_name": normalize_agent(agent_name),
                 "window_id_hash": window_id_hash,
                 "session_id_hash": session_id_hash,
+                "window_identity_reliable": window_identity_reliable,
+                "session_identity_reliable": session_identity_reliable,
                 "cursor": cursor,
                 "role": role,
                 "speaker_role": role,
@@ -150,6 +159,8 @@ class ConversationInbox:
                     "agent_name": normalize_agent(agent_name),
                     "window_id_hash": window_id_hash,
                     "session_id_hash": session_id_hash,
+                    "window_identity_reliable": window_identity_reliable,
+                    "session_identity_reliable": session_identity_reliable,
                     "high_watermark": cursor,
                     "first_observed_at": str(current.get("first_observed_at") or observed_at),
                     "last_observed_at": observed_at,
@@ -362,6 +373,12 @@ class ConversationInbox:
         key = "".join(ch for ch in str(native_hook_event).lower() if ch.isalnum())
         window_id_hash = str(safe_refs.get("window_id_hash", ""))
         session_id_hash = str(safe_refs.get("session_id_hash", ""))
+        window_identity_reliable = bool(
+            safe_refs.get("window_identity_reliable", False)
+        )
+        session_identity_reliable = bool(
+            safe_refs.get("session_identity_reliable", False)
+        )
         inbox_ref_id = self.ref_id(workspace.workspace_id, agent, window_id_hash, session_id_hash)
         end_offset = path.stat().st_size
         if key in {"sessionstart", "userpromptsubmit", "beforesubmitprompt", "afteragentresponse", "messagedisplay"}:
@@ -371,6 +388,8 @@ class ConversationInbox:
                 agent,
                 window_id_hash,
                 session_id_hash,
+                window_identity_reliable,
+                session_identity_reliable,
                 path,
                 end_offset,
             )
@@ -393,6 +412,8 @@ class ConversationInbox:
                 agent,
                 window_id_hash,
                 session_id_hash,
+                window_identity_reliable,
+                session_identity_reliable,
                 path,
                 end_offset,
             )
@@ -415,6 +436,8 @@ class ConversationInbox:
             agent,
             window_id_hash,
             session_id_hash,
+            window_identity_reliable,
+            session_identity_reliable,
             path,
             end_offset,
         )
@@ -463,6 +486,8 @@ class ConversationInbox:
         agent: str,
         window_id_hash: str,
         session_id_hash: str,
+        window_identity_reliable: bool,
+        session_identity_reliable: bool,
         path: Path,
         offset: int,
     ) -> None:
@@ -478,8 +503,13 @@ class ConversationInbox:
                     "agent_name": agent,
                     "window_id_hash": window_id_hash,
                     "session_id_hash": session_id_hash,
+                    "window_identity_reliable": bool(window_identity_reliable),
+                    "session_identity_reliable": bool(session_identity_reliable),
                     "high_watermark": int(current.get("high_watermark", 0) or 0),
-                    "native_transcript_ref_id": stable_id("transcript", f"{agent}:{path}"),
+                    "native_transcript_ref_id": native_transcript_ref_id(
+                        agent,
+                        path,
+                    ),
                     "native_transcript_offset": int(offset),
                     "native_transcript_size": int(offset),
                     "retention_days": INBOX_RETENTION_DAYS,

@@ -1,11 +1,11 @@
 from __future__ import annotations
 
+import json
 import threading
 import time
 from pathlib import Path
 
 from helpers import (
-    issue_test_endpoint_enrollment,
     make_project,
     start_broker,
     stop_server,
@@ -18,7 +18,7 @@ from shared_context.contracts.models import ContextEvent
 from shared_context.plugin.extraction.engine import ProjectContextAssetExtractionEngine
 from shared_context.plugin.http_server import make_sidecar_server
 from shared_context.plugin.plugin_llm import LocalExtractionHints
-from shared_context.plugin.sidecar import LocalSidecar
+from shared_context.plugin.sidecar import LocalSidecar, context_pack_load_state
 from shared_context.plugin.user_distillation.adapters import (
     UserArtifactRegistryAdapter,
 )
@@ -26,9 +26,12 @@ from shared_context.plugin.user_distillation.adapters import (
 
 def deterministic_hints(**_kwargs) -> LocalExtractionHints:
     return LocalExtractionHints(
-        summary="Project rules for the shared runtime integration test.",
+        summary="这个项目开发时要遵守共享上下文集成规则。",
         tags=["project-rule", "integration-token"],
-        intents=["follow shared project rules"],
+        intents=[
+            "这个项目开发时要遵守什么规则",
+            "follow shared project rules",
+        ],
         examples=["How should this project be changed?"],
         project_context_role="project_rule",
         project_binding_evidence=["root AGENTS.md"],
@@ -59,6 +62,24 @@ def test_real_http_scope_artifact_search_read_and_handbook_component(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
+    def central_user_decision(
+        payload,
+        _timeout=None,
+        *,
+        max_completion_tokens,
+    ):
+        assert max_completion_tokens > 0
+        return {
+            "decision": "new",
+            "candidate_canonical_resource_id": "",
+            "canonical_content": payload["proposal"]["proposed_content_body"],
+            "reason": "closed test steward decision",
+        }
+
+    monkeypatch.setattr(
+        "shared_context.central.user_knowledge.central_user_knowledge_json",
+        central_user_decision,
+    )
     monkeypatch.setattr(
         "shared_context.plugin.extraction.materials.build_local_extraction_hints",
         deterministic_hints,
@@ -84,16 +105,10 @@ def test_real_http_scope_artifact_search_read_and_handbook_component(
         broker_url,
         owner_url=f"http://127.0.0.1:{owner_http.server_port}",
         owner_token="owner-endpoint-token",
-        enrollment_credential=issue_test_endpoint_enrollment(
-            central_team, owner_home, "gz1001", "team-a"
-        ),
     )
     write_runtime_config(
         member_home,
         broker_url,
-        enrollment_credential=issue_test_endpoint_enrollment(
-            central_team, member_home, "gz1002", "team-a"
-        ),
     )
     owner_project = make_project(tmp_path, "owner-project")
     member_project = make_project(tmp_path, "member-project")
@@ -149,7 +164,7 @@ def test_real_http_scope_artifact_search_read_and_handbook_component(
 
         member.governance_sync.sync_scopes(member_identity)
         hidden = member.recommend_context_resources(
-            query="integration-token",
+            query="这个项目开发时要遵守什么规则？",
             workspace_path=str(member_project),
         )
         assert canonical_id not in {
@@ -178,7 +193,7 @@ def test_real_http_scope_artifact_search_read_and_handbook_component(
         full_digest = str(final_record["source_version"]["full_content_digest"])
 
         visible = member.recommend_context_resources(
-            query="integration-token",
+            query="这个项目开发时要遵守什么规则？",
             workspace_path=str(member_project),
         )
         visible_view = next(
@@ -207,10 +222,15 @@ def test_real_http_scope_artifact_search_read_and_handbook_component(
             [canonical_view_id],
             task="Verify canonical Artifact read-through",
             workspace_path=str(member_project),
+            exact_selectors=[dict(visible_view["exact_selector"])],
         )
         assert pack["loaded_resources"], pack["skipped_resources"]
         assert pack["loaded_resources"][0]["resource_id"] == canonical_view_id
         assert "UNIQUE_FULL_BODY_SHOULD_LOAD_ONLY_IN_PACK" in pack["pack"]
+        load_state = context_pack_load_state(pack)
+        assert load_state["load_status"] == "loaded_remote"
+        assert load_state["remote_content_loaded"] is True
+        assert load_state["local_read_required"] is False
 
         # Route 1 and User share the same physical/canonical Artifact base, but
         # User must publish its own owner-private exact view.  A method card is
@@ -397,6 +417,11 @@ def test_real_http_scope_artifact_search_read_and_handbook_component(
             },
         )
         assert component_grant["outcome"] == "completed", component_grant
+        maintained = seed.process_once(limit_per_route=4)
+        assert maintained["user_handbook_index"]["status"] in {
+            "rebuilt",
+            "current",
+        }
 
         search = member.search_user_handbook(
             owner_principal.user_id,
@@ -405,15 +430,16 @@ def test_real_http_scope_artifact_search_read_and_handbook_component(
             terms=["shared project method"],
             component_roles=["project_rule_reference"],
         )
-        assert search["status"] == "ok"
+        assert search["status"] == "ok", json.dumps(
+            search, ensure_ascii=False, sort_keys=True
+        )
+        handbook_selector = dict(
+            search["results"][0]["handbook_read_selector"]
+        )
         resolved = member.resolve_user_handbook_step_components(
-            playbook_id,
-            exact_revision=playbook_revision,
-            expected_content_hash=playbook_hash,
+            handbook_selector,
             step_key="apply-rules",
             operation="full_text",
-            scope_ref=project_scope.scope_ref,
-            grant_id=grant_id,
         )
         resolved_component = resolved["components"][0]
         assert resolved_component["availability_state"] == "available", (

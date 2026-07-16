@@ -5,11 +5,18 @@ import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 from urllib import request
+
+from ..contracts.query import validate_search_query
 
 CENTRAL_STEWARD_SCHEMA_VERSION = "central_steward.v2"
 DEFAULT_CENTRAL_STEWARD_MAX_COMPLETION_TOKENS = 4_000
+DEFAULT_DESIGN_CANONICAL_MAX_COMPLETION_TOKENS = 32_000
+DEFAULT_USER_KNOWLEDGE_MAX_COMPLETION_TOKENS = 32_000
+USER_KNOWLEDGE_CANONICAL_CONTRACT = (
+    "user_knowledge_canonical_maintenance.v2"
+)
 
 CENTRAL_STEWARD_SYSTEM_PROMPT = (
     "你是 shared-context 的 Central Steward（中央仓库管理员）。"
@@ -254,6 +261,10 @@ def llm_doctor(check_connection: bool = False, timeout: float | None = None) -> 
             "maintenance_action",
             "project_match",
             "capability_promotion",
+            "artifact_manifest_governance",
+            "design_canonical_merge",
+            "user_knowledge_canonical_merge",
+            "user_handbook_bounded_rerank",
         ],
         "note": "Central Steward LLM 是中央服必需能力。工程层只校验 schema、权限边界、落盘和审计；缺 key 或调用失败时资源挂起等待重试，不走关键词规则分类。",
     }
@@ -390,6 +401,7 @@ def central_steward_input_upper_bound(
 
 
 def central_search_rerank_json(query: str, query_plan: dict[str, Any], candidates: list[dict[str, Any]], timeout: float = 6.0) -> dict[str, Any]:
+    validate_search_query(query)
     config = load_llm_config()
     if not config.has_api_key:
         raise CentralStewardLLMUnavailable(f"api_key_missing:{config.api_key_env}")
@@ -447,6 +459,58 @@ def central_search_rerank_json(query: str, query_plan: dict[str, Any], candidate
     return parsed
 
 
+def central_handbook_rerank(
+    query: Mapping[str, Any],
+    candidates: list[dict[str, Any]],
+) -> list[str]:
+    """Bounded User Handbook adapter for the central compact reranker."""
+
+    query_text = str(query.get("text", "")).strip() or " ".join(
+        str(item) for item in query.get("terms", []) if str(item).strip()
+    )
+    compact = [
+        {
+            "resource_id": str(item.get("candidate_ref_id", "")),
+            "title": str(item.get("title", "")),
+            "resource_type": str(item.get("resource_type", "")),
+            "summary": str(item.get("summary", "")),
+            "tags": [str(value) for value in item.get("domain_tags", [])][:12],
+            "intents": [
+                *[str(value) for value in item.get("question_types", [])][:8],
+                *[str(value) for value in item.get("future_use_questions", [])][:8],
+            ],
+            "examples": [],
+            "score": int(item.get("rank_score", 0) or 0),
+            "risk_flags": [],
+        }
+        for item in candidates[:8]
+        if str(item.get("candidate_ref_id", ""))
+    ]
+    result = central_search_rerank_json(
+        query_text,
+        {
+            "question_type": str(query.get("question_type", "")),
+            "resource_types": [
+                str(item) for item in query.get("resource_types", [])
+            ][:8],
+            "work_domains": [
+                str(item) for item in query.get("work_domains", [])
+            ][:8],
+            "problem_types": [
+                str(item) for item in query.get("problem_types", [])
+            ][:8],
+        },
+        compact,
+        timeout=6.0,
+    )
+    allowed = {item["resource_id"] for item in compact}
+    return [
+        str(item)
+        for item in result.get("resource_ids", [])
+        if str(item) in allowed
+    ]
+
+
 def central_design_search_json(
     query: str,
     query_plan: dict[str, Any],
@@ -454,6 +518,7 @@ def central_design_search_json(
     timeout: float = 8.0,
 ) -> dict[str, Any]:
     """Judge design queries using only prefiltered Artifact/Note candidates and bounded excerpts."""
+    validate_search_query(query)
     config = load_llm_config()
     if not config.has_api_key:
         raise CentralStewardLLMUnavailable(f"api_key_missing:{config.api_key_env}")
@@ -512,6 +577,244 @@ def central_design_search_json(
     if parsed is None:
         raise CentralStewardLLMInvalidResponse("design_search_json_object_required")
     return parsed
+
+
+def central_design_canonical_json(
+    payload: dict[str, Any],
+    timeout: float | None = None,
+    *,
+    max_completion_tokens: int = DEFAULT_DESIGN_CANONICAL_MAX_COMPLETION_TOKENS,
+) -> dict[str, Any]:
+    """Make one Design canonical decision after engineering ACL isolation."""
+
+    config = load_llm_config()
+    if not config.has_api_key:
+        raise CentralStewardLLMUnavailable(
+            f"api_key_missing:{config.api_key_env}"
+        )
+    completion_limit = int(max_completion_tokens)
+    if completion_limit <= 0:
+        raise ValueError("design_canonical_completion_token_limit_required")
+    request_timeout = (
+        timeout if timeout is not None else central_llm_timeout_seconds(90.0)
+    )
+    body = {
+        "model": config.model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "你是 shared-context 的 Design Canonical Steward。工程层已经完成 ACL 隔离、候选上限、"
+                    "精确 revision 读取和身份校验。你负责判断新建、演进、重复、冲突或取代，并在需要"
+                    "创建 revision 时输出完整 canonical Markdown。不能加入候选列表外的 ID，不能改变"
+                    "owner、ACL、governed scope、route scope、resource type 或 canonical identity。"
+                    "只有 content_complete=true 的 target 才能用于 evolve/supersede；合并必须保留提案和"
+                    "现有正文中仍有价值且不冲突的信息，无法安全合并就输出 conflict。duplicate 只绑定"
+                    "现有候选，不创建正文。不要输出推理过程，严格输出 JSON。"
+                ),
+            },
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "task": "design_canonical_decision.v1",
+                        "allowed_schema": {
+                            "decision": (
+                                "new|evolve|duplicate|conflict|supersede"
+                            ),
+                            "target_candidate_id": "string",
+                            "merged_content": "complete markdown string",
+                            "normalized": {
+                                "title": "string",
+                                "description": "string",
+                                "summary": "string",
+                                "tags": ["string"],
+                                "intents": ["string"],
+                                "object_aliases": ["string"],
+                                "module_terms": ["string"],
+                                "evolution_excerpt": "string",
+                            },
+                            "search_projection": {
+                                "subject": "string",
+                                "summary": "string",
+                                "evolution_excerpt": "string",
+                                "module_terms": ["string"],
+                                "tags": ["string"],
+                                "intents": ["string"],
+                                "question_types": ["string"],
+                            },
+                            "stale_base_action": "conflict|rebase|review",
+                            "reason": "string",
+                        },
+                        "engineering_rules": {
+                            "target_must_be_current_or_candidate": True,
+                            "new_and_conflict_target_must_be_empty": True,
+                            "evolve_and_supersede_require_complete_merged_content": True,
+                            "duplicate_does_not_create_revision": True,
+                            "identity_acl_and_scope_are_engineering_owned": True,
+                            "raw_chat_is_not_available": True,
+                        },
+                        "payload": payload,
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        ],
+        "temperature": 0.1,
+        "response_format": {"type": "json_object"},
+        "max_completion_tokens": completion_limit,
+    }
+    req = request.Request(
+        chat_completions_url(config.endpoint.rstrip("/")),
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {config.api_key}",
+        },
+        method="POST",
+    )
+    try:
+        with request.urlopen(req, timeout=request_timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        content = (
+            data.get("choices", [{}])[0]
+            .get("message", {})
+            .get("content", "")
+        )
+    except Exception as exc:
+        raise CentralStewardLLMUnavailable(
+            f"design_canonical_failed:{type(exc).__name__}"
+        ) from exc
+    parsed = parse_json_content(content)
+    if parsed is None:
+        raise CentralStewardLLMInvalidResponse(
+            "design_canonical_json_object_required"
+        )
+    return parsed
+
+
+def central_user_knowledge_messages(
+    payload: dict[str, Any],
+) -> list[dict[str, str]]:
+    """Build the exact provider input for User canonical maintenance."""
+
+    return [
+        {
+            "role": "system",
+            "content": (
+                "你是 shared-context 的 User Knowledge Canonical Steward。工程层已经完成同 owner ACL "
+                "隔离、候选上限、exact revision 读取、工作知识准入和敏感信息收窄。你只负责维护专业工作"
+                "知识卡的语义连续性：判断新义、演进、重复、冲突或 owner 明确修正，并在创建 revision 时"
+                "输出完整 canonical Markdown。不能加入候选列表外的 ID，不能改变 owner、ACL、governed "
+                "scope、card type、confirmation state 或 canonical identity。不能生成性格、心理、能力排名、"
+                "生活画像、模仿口吻或替用户发言。只有 content_complete=true 的候选才能用于 "
+                "evolve/supersede；合并必须保留现有卡和提案中仍有效且不冲突的内容，不能安全合并就输出 "
+                "conflict。duplicate 只绑定既有候选，不创建正文。new_sense 表示与相似候选同名不同义。"
+                "不要输出推理过程，严格输出 JSON。"
+            ),
+        },
+        {
+            "role": "user",
+            "content": json.dumps(
+                {
+                    "task": USER_KNOWLEDGE_CANONICAL_CONTRACT,
+                    "allowed_schema": {
+                        "decision": (
+                            "new|evolve|duplicate|new_sense|conflict|supersede"
+                        ),
+                        "candidate_canonical_resource_id": "string",
+                        "canonical_content": "complete markdown string",
+                        "reason": "short string",
+                    },
+                    "engineering_rules": {
+                        "candidate_id_must_come_from_input": True,
+                        "new_and_new_sense_candidate_must_be_empty": True,
+                        "duplicate_requires_candidate_and_empty_content": True,
+                        "conflict_requires_review_candidate": True,
+                        "evolve_and_supersede_require_complete_target": True,
+                        "evolve_and_supersede_require_complete_merged_content": True,
+                        "identity_acl_scope_and_confirmation_are_engineering_owned": True,
+                        "raw_chat_and_component_content_are_not_available": True,
+                    },
+                    "payload": payload,
+                },
+                ensure_ascii=False,
+            ),
+        },
+    ]
+
+
+def central_user_knowledge_json(
+    payload: dict[str, Any],
+    timeout: float | None = None,
+    *,
+    max_completion_tokens: int = DEFAULT_USER_KNOWLEDGE_MAX_COMPLETION_TOKENS,
+) -> dict[str, Any]:
+    """Make one User canonical decision after engineering ACL isolation."""
+
+    config = load_llm_config()
+    if not config.has_api_key:
+        raise CentralStewardLLMUnavailable(
+            f"api_key_missing:{config.api_key_env}"
+        )
+    completion_limit = int(max_completion_tokens)
+    if completion_limit <= 0:
+        raise ValueError("user_knowledge_completion_token_limit_required")
+    request_timeout = (
+        timeout if timeout is not None else central_llm_timeout_seconds(90.0)
+    )
+    body = {
+        "model": config.model,
+        "messages": central_user_knowledge_messages(payload),
+        "temperature": 0.1,
+        "response_format": {"type": "json_object"},
+        "max_completion_tokens": completion_limit,
+    }
+    req = request.Request(
+        chat_completions_url(config.endpoint.rstrip("/")),
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {config.api_key}",
+        },
+        method="POST",
+    )
+    try:
+        with request.urlopen(req, timeout=request_timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        content = (
+            data.get("choices", [{}])[0]
+            .get("message", {})
+            .get("content", "")
+        )
+    except Exception as exc:
+        raise CentralStewardLLMUnavailable(
+            f"user_knowledge_canonical_failed:{type(exc).__name__}"
+        ) from exc
+    parsed = parse_json_content(content)
+    if parsed is None:
+        raise CentralStewardLLMInvalidResponse(
+            "user_knowledge_canonical_json_object_required"
+        )
+    return parsed
+
+
+def central_user_knowledge_input_upper_bound(
+    payload: dict[str, Any],
+) -> int:
+    """Conservative budget units from the exact User dispatch messages."""
+
+    return max(
+        1,
+        len(
+            json.dumps(
+                central_user_knowledge_messages(payload),
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ),
+    )
 
 
 def parse_json_content(content: str) -> dict[str, Any] | None:

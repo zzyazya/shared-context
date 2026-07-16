@@ -21,7 +21,7 @@ from shared_context.contracts.paths import ContextPaths
 from shared_context.contracts.utils import sha256_text
 from shared_context.plugin.generated_assets.proposals import proposal_payload_hash
 from shared_context.plugin.artifact_registry import artifact_route_view_id
-from shared_context.plugin.user_distillation.components import (
+from shared_context.contracts.user_components import (
     canonical_component_contract_hash,
 )
 

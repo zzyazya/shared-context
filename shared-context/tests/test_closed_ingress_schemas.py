@@ -35,7 +35,7 @@ from shared_context.contracts.models import (
     ResourceSource,
 )
 from shared_context.plugin.artifact_registry import artifact_route_view_id
-from shared_context.plugin.design_thinking.generated_strategy import (
+from shared_context.central.design_strategy import (
     DesignGeneratedRouteStrategy,
 )
 from shared_context.plugin.generated_assets import proposal_payload_hash
@@ -74,6 +74,10 @@ def design_proposal(
     content = "# Team workflow\n\nA governed design evolution.\n"
     content_hash = sha256_text(content)
     scope_ref = f"owner:{owner_user_id}"
+    local_artifact_id = "lart_workflow"
+    artifact_view_id = "aview_" + sha256_text(
+        f"{local_artifact_id}:design_thinking:{scope_ref}"
+    ).removeprefix("sha256:")[:32]
     evidence_hash = sha256_text("bound-evidence")
     design_object = {
         "design_domain": "technology",
@@ -115,12 +119,17 @@ def design_proposal(
         "artifact_refs": ["docs/workflow.md"],
         "artifact_members": [
             {
-                "relative_path": "docs/workflow.md",
-                "content_hash": sha256_text("artifact"),
+                "artifact_ref": {
+                    "identity_kind": "local_artifact",
+                    "artifact_id": local_artifact_id,
+                    "artifact_view_id": artifact_view_id,
+                },
+                "full_version_digest": sha256_text("artifact"),
+                "governed_scope_ref": scope_ref,
+                "binding_display": "docs/workflow.md",
                 "title": "Workflow",
                 "document_role": "primary",
                 "module_terms": ["workflow"],
-                "parent_object_key": "",
             }
         ],
         "module_terms": ["workflow"],
@@ -196,6 +205,32 @@ def test_design_closed_schema_rejects_unknown_fields_before_pending(
 
     pending = paths.team_root / "proposals" / "design_thinking" / "pending"
     assert not list(pending.glob("*.json")) if pending.exists() else True
+
+
+def test_design_product_is_domain_not_a_governed_scope_type(
+    tmp_path: Path,
+) -> None:
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    engine = GeneratedProposalEngine(
+        CentralGeneratedAssetRepository(paths),
+        {"design_thinking": DesignGeneratedRouteStrategy()},
+    )
+    proposal = design_proposal()
+    proposal["route_payload"]["design_object"][
+        "governed_scope_type"
+    ] = "product"
+    proposal["route_payload"]["manifest"][
+        "governed_scope_type"
+    ] = "product"
+    proposal["proposal_payload_hash"] = proposal_payload_hash(proposal)
+
+    with pytest.raises(
+        GeneratedAssetValidationError,
+        match="design_proposal_scope_type_invalid",
+    ):
+        engine.submit(
+            AuthenticatedPrincipal("u1", "e1", "team"), proposal
+        )
 
 
 def artifact_payload() -> dict:
@@ -350,6 +385,117 @@ def test_fresh_design_canonical_is_searchable_and_exactly_readable(
     )["resources"] == []
 
 
+def test_generated_design_chinese_sentence_search_and_read_are_bounded(
+    tmp_path: Path,
+) -> None:
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    repository = CentralGeneratedAssetRepository(paths)
+    principal = AuthenticatedPrincipal("u1", "e1", "team")
+    proposal = design_proposal()
+    content = (
+        "# 战斗系统\n\n"
+        "## 当前摘要\n\n战斗系统采用事件驱动架构，因为要隔离状态写入。\n\n"
+        "## 演进过程\n\n伤害结算模块改成流水线，因为要避免状态交叉写入。\n"
+    )
+    content_hash = sha256_text(content)
+    proposal["proposed_content_body"] = content
+    proposal["local_content_hash"] = content_hash
+    proposal["route_payload"]["manifest"]["title"] = "战斗系统"
+    proposal["route_payload"]["manifest"]["summary"] = (
+        "战斗系统采用事件驱动架构，因为要隔离状态写入。"
+    )
+    proposal["route_payload"]["manifest"]["revision_ref"] = {
+        "local_revision": 1,
+        "local_content_hash": content_hash,
+    }
+    proposal["proposal_payload_hash"] = proposal_payload_hash(proposal)
+    receipt = repository.commit_revision(
+        principal,
+        proposal,
+        GeneratedRouteDecision(
+            route_decision_code="new",
+            content=content,
+            manifest=dict(proposal["route_payload"]["manifest"]),
+            search_projection={
+                "subject": "战斗系统",
+                "summary": "战斗系统采用事件驱动架构，因为要隔离状态写入。",
+                "evolution_excerpt": (
+                    "伤害结算模块改成流水线，因为要避免状态交叉写入。"
+                ),
+                "module_terms": ["伤害结算"],
+                "tags": ["战斗"],
+                "intents": ["模块改动原因"],
+                "question_types": ["module_change_reason"],
+            },
+        ),
+    )
+
+    searched = repository.search_resources(
+        principal,
+        query="当前战斗系统的伤害结算模块为什么改动",
+        route_scopes=("design_thinking",),
+    )
+
+    assert searched["index_kind"] == "generated_route_search.v6"
+    assert [item["resource_id"] for item in searched["resources"]] == [
+        receipt["canonical_resource_id"]
+    ]
+    for soul_question in (
+        "当前战斗系统方案是怎么样的",
+        "当前战斗系统方案为什么这么设计",
+        "当前战斗系统中伤害结算模块为什么改动",
+    ):
+        answer_candidates = repository.search_resources(
+            principal,
+            query=soul_question,
+            route_scopes=("design_thinking",),
+        )
+        assert [
+            item["resource_id"]
+            for item in answer_candidates["resources"]
+        ] == [receipt["canonical_resource_id"]]
+    result = searched["resources"][0]
+    assert result["exact_selector"] == {
+        "selector_version": "exact_resource_selector.v1",
+        "plane": "generated",
+        "resource_id": receipt["canonical_resource_id"],
+        "canonical_resource_id": receipt["canonical_resource_id"],
+        "canonical_revision": receipt["accepted_canonical_revision"],
+        "content_digest": receipt["accepted_canonical_content_hash"],
+        "scope_ref": "",
+        "grant_id": "",
+    }
+    visible = repository.get_visible_resource(
+        principal,
+        receipt["canonical_resource_id"],
+    )
+    assert visible is not None
+    assert "exact_selector" not in visible
+    read = repository.read(
+        principal,
+        receipt["canonical_resource_id"],
+        exact_revision=receipt["accepted_canonical_revision"],
+        operation="search",
+        query="战斗系统的伤害结算模块为什么改动",
+    )
+    assert "伤害结算模块改成流水线" in read["content"]
+    current_summary = repository.read(
+        principal,
+        receipt["canonical_resource_id"],
+        exact_revision=receipt["accepted_canonical_revision"],
+        operation="summary",
+    )
+    rationale = repository.read(
+        principal,
+        receipt["canonical_resource_id"],
+        exact_revision=receipt["accepted_canonical_revision"],
+        operation="search",
+        query="战斗系统方案为什么这么设计",
+    )
+    assert "事件驱动架构" in current_summary["content"]
+    assert "隔离状态写入" in rationale["content"]
+
+
 def test_sidecar_reads_generated_search_result_by_exact_revision(
     tmp_path: Path,
 ) -> None:
@@ -372,11 +518,13 @@ def test_sidecar_reads_generated_search_result_by_exact_revision(
             },
         ),
     )
-    projection = repository.get_visible_resource(
+    searched = repository.search_resources(
         principal,
-        receipt["canonical_resource_id"],
+        query="workflow",
+        route_scopes=("design_thinking",),
     )
-    assert projection is not None
+    projection = searched["resources"][0]
+    selector = dict(projection["exact_selector"])
 
     class GeneratedReader:
         def read_generated_asset(self, request: dict) -> dict:
@@ -394,7 +542,12 @@ def test_sidecar_reads_generated_search_result_by_exact_revision(
 
     sidecar = LocalSidecar(tmp_path / "sidecar", tmp_path / "unused-team")
     sidecar.team = GeneratedReader()  # type: ignore[assignment]
-    resource = manifest_from_dict(projection)
+    visible = repository.get_visible_resource(
+        principal,
+        receipt["canonical_resource_id"],
+    )
+    assert visible is not None
+    resource = manifest_from_dict(visible)
     result = sidecar._read_resource_slice(
         resource,
         Identity("u1", "e1", team_id="team"),
@@ -404,6 +557,7 @@ def test_sidecar_reads_generated_search_result_by_exact_revision(
         start_line=1,
         line_count=80,
         max_results=20,
+        exact_selector=selector,
     )
 
     assert result["status"] == "readable_now"
@@ -419,8 +573,9 @@ def test_sidecar_reads_generated_search_result_by_exact_revision(
         start_line=1,
         line_count=80,
         max_results=20,
+        exact_selector=selector,
     )
-    assert stale["status"] != "readable_now"
+    assert stale["status"] == "stale"
 
     resource.source.metadata["exact_canonical_revision"] = 1
 
@@ -451,6 +606,7 @@ def test_sidecar_reads_generated_search_result_by_exact_revision(
         ("scope_ref", "project:wrong"),
         ("grant_id", "grant_wrong"),
         ("operation", "summary"),
+        ("unexpected_body", "GENERATED_BODY_SMUGGLE_TOKEN"),
     ):
         sidecar.team = TamperedGeneratedReader(field, value)  # type: ignore[assignment]
         rejected = sidecar._read_resource_slice(
@@ -462,21 +618,42 @@ def test_sidecar_reads_generated_search_result_by_exact_revision(
             start_line=1,
             line_count=80,
             max_results=20,
+            exact_selector=selector,
         )
-        assert rejected["status"] == "needs_permission"
+        assert rejected["status"] == "stale"
         assert rejected["reason"] == (
             "canonical_generated_exact_selector_mismatch"
         )
+        assert "GENERATED_BODY_SMUGGLE_TOKEN" not in str(rejected)
+
+    class DeniedGeneratedReader:
+        def read_generated_asset(self, _request: dict) -> dict:
+            return {
+                "status": "needs_permission",
+                "reason": "permission_required",
+                "content": "DENIED_GENERATED_BODY_TOKEN",
+            }
+
+    sidecar.team = DeniedGeneratedReader()  # type: ignore[assignment]
+    denied = sidecar._read_resource_slice(
+        resource,
+        Identity("u1", "e1", team_id="team"),
+        None,
+        operation="full_text",
+        query="",
+        start_line=1,
+        line_count=80,
+        max_results=20,
+        exact_selector=selector,
+    )
+    assert denied["status"] == "stale"
+    assert "DENIED_GENERATED_BODY_TOKEN" not in str(denied)
 
 
 def test_fresh_generated_design_flows_through_main_http_search_and_exact_read(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv(
-        "SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH",
-        "0",
-    )
     team = tmp_path / "team"
     server = make_broker_server(
         "127.0.0.1",
@@ -493,11 +670,6 @@ def test_fresh_generated_design_flows_through_main_http_search_and_exact_read(
     team_id = "team-a"
     try:
         governance = server.governance_control_plane  # type: ignore[attr-defined]
-        enrollment = governance.endpoint_credentials.issue_enrollment_credential(
-            endpoint_id=endpoint_id,
-            user_id=owner_user_id,
-            team_id=team_id,
-        )["enrollment_credential"]
         registered = post_json(
             base_url + "/owner-endpoints/register",
             {
@@ -506,7 +678,6 @@ def test_fresh_generated_design_flows_through_main_http_search_and_exact_read(
                 "team_id": team_id,
                 "token": endpoint_secret,
                 "status": "online",
-                "enrollment_credential": enrollment,
             },
             bearer="broker-token",
         )
@@ -632,6 +803,7 @@ def test_fresh_generated_design_flows_through_main_http_search_and_exact_read(
                     "team_id": team_id,
                 },
                 "workspace": None,
+                "exact_selector": result["exact_selector"],
             },
             **auth,
         )

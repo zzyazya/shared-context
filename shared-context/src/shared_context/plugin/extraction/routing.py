@@ -73,7 +73,7 @@ class ProjectContextRouteRuleSet:
                     signal,
                     "enqueue_artifact_registry_command",
                     signal.confidence,
-                    {"visibility": "project"},
+                    {},
                 )
             )
         if route == "project_view":
@@ -106,6 +106,8 @@ def should_publish_to_central(signal: ContextSignal, context: ExtractionContext)
     if not (policies.upload_enabled and policies.share_enabled and policies.team_broker_enabled and policies.owner_read_through_enabled):
         return False
     if signal.confidence < 0.75:
+        return False
+    if context.governed_project_scope is None:
         return False
     role = str(signal.evidence.get("project_context_role", ""))
     if role in {"", "uncertain_project_context", "project_identity_hint"}:

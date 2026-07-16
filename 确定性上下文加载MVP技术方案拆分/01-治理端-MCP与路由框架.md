@@ -20,22 +20,41 @@
 | `run_context_trigger_tool` | 运行显式刷新或服务恢复补偿；观察型事件走通用事件入口 | 否 |
 | `recommend_context_resources_tool` | 通用 Context Resource 与 Design Generated 的使用端搜索入口；根据自然语言任务调用中央服 `/resources/search` 推荐候选，并合并当前工作区本机候选；不召回 User Knowledge Card | 否 |
 | `list_context_resources_tool` | 搜索式浏览入口；复用中央搜索和本地候选合并，不拉全量可见 manifest | 否 |
-| `search_user_handbook_tool` | User Knowledge Card 唯一发现入口；按 owner、工作问题、卡片类型、domain、confirmation、maintenance 与 scope/grant 过滤 | 否 |
-| `read_user_handbook_card_tool` | 读取 Handbook 搜索返回的 exact canonical revision/hash；队友卡片还必须回传同一 scope/grant | 是 |
-| `resolve_user_handbook_step_components_tool` | 对选中的 exact Method Playbook 只解析一个步骤；组件正文继续独立鉴权 | 按组件授权返回 |
-| `inspect_context_resource_tool` | 查看单个资源详情、适用场景和限制 | 否 |
-| `check_context_access_tool` | 检查资源是否可读 | 否 |
-| `read_context_resource_tool` | 按 `resource_id` 渐进读取 summary / search / line_range / full_text；当前工作区本机文件返回本地工具指引，同事资源不暴露远端路径 | 按资源位置返回 |
-| `get_context_pack_tool` | 打包远端 / 授权摘要资源；当前工作区本机文件只返回 `local_file_references` | 按资源位置返回 |
+| `search_user_handbook_tool` | User Knowledge Card 唯一发现入口；当前 owner 合并本机 v2 与中央 v5 Handbook，其他 owner 只返回中央授权卡片；任一来源异常显式返回 partial | 否 |
+| `read_user_handbook_card_tool` | 原样消费搜索返回的 `user_handbook_read_selector.v1`；分别读取 exact local 或 central revision/hash | 是 |
+| `resolve_user_handbook_step_components_tool` | 原样消费 Handbook selector，只解析选中 Playbook 的一个步骤；组件正文继续独立鉴权 | 按组件授权返回 |
+| `inspect_context_resource_tool` | 查看单个资源详情、适用场景和限制；中央候选必须原样回传搜索结果的 `exact_selector` | 否 |
+| `check_context_access_tool` | 检查资源是否可读；中央候选缺 selector 或 selector stale 时 fail-closed | 否 |
+| `read_context_resource_tool` | 按 `resource_id + exact_selector` 渐进读取 summary / search / line_range / full_text；当前工作区本机文件返回本地工具指引，同事资源不暴露远端路径 | 按资源位置返回 |
+| `get_context_pack_tool` | 打包远端 / 授权摘要资源；每个中央 resource id 必须有 matching `exact_selectors[]`，当前工作区本机文件只返回 `local_file_references` | 按资源位置返回 |
 | `request_context_access_tool` | 对不可读资源发起授权请求 | 否 |
 | `submit_context_resource_tool` | 提交或发布资源 manifest；中央服先走发布快路径，是否进入项目 / 用户 / 能力视图由 Central Steward 维护队列治理 | 否 |
 | `create_public_project_view_tool` | 负责人显式建立或提升当前 workspace 为 public project view | 否 |
 | `set_project_maintainers_tool` | 设置 public project 负责人列表 | 否 |
-| `run_central_maintenance_tool` | 请求中央服处理 pending LLM 重试、非破坏性 merge proposal、official resource candidate 等维护任务 | 否 |
 | `revoke_context_resource_tool` | owner 撤回已发布资源 | 否 |
 | `doctor_context_tool` | 诊断 Sidecar、Broker、权限、队列、版本 | 否 |
 
 当前 JSON-RPC `tools/list` 返回的 `inputSchema.additionalProperties=false`。Agent 必须使用工具 schema 中声明的字段；不要使用旧示例中的 `intent`、`resource_types`、`include_sources` 等未注册字段。
+
+`route_shared_context_command_tool` 对项目规则有两个闭合产品动作：
+
+```text
+“刷新当前项目规则”
+  -> endpoint registration / ensure owner-only private project / sync scopes
+  -> emit index_workspace
+  -> 只有 project_context_assets 订阅并执行 Route 1
+  -> command / receipt governance sync
+  -> 返回 index / sync 结果，不运行 Design / User，不自动加载正文
+
+“加载当前项目规则”
+  -> 同一前置收敛与 Route 1 index
+  -> command / receipt governance sync
+  -> recommend_context_resources(scope=workspace, query=当前项目规则/规范/约束)
+  -> 把结果中的 exact_selectors 原样交给 get_context_pack
+  -> 返回 loaded / local_file_references / skipped
+```
+
+因此“刷新”不是全 Route maintenance，“加载”也不是只查旧缓存；它必须先让 Route 1 与中央 binding 收敛，再按 workspace 搜索和 pack。当前 workspace 文件正文仍由 Agent 原生文件工具读取。
 
 不暴露的能力：
 
@@ -76,6 +95,13 @@
   "resources": [
     {
       "resource_id": "res_demo_workflow",
+      "exact_selector": {
+        "selector_version": "exact_resource_selector.v1",
+        "plane": "generic",
+        "resource_id": "res_demo_workflow",
+        "manifest_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "content_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      },
       "title": "Demo 制作工作流",
       "resource_type": "workflow",
       "owner_user_id": "gz1270",
@@ -100,7 +126,10 @@
 - 不返回未授权绝对路径。
 - 不返回超过 limit 的大量候选。
 - 每个候选必须有推荐原因和访问状态。
+- 每个中央候选必须带闭合 `exact_resource_selector.v1`；Agent 后续不得自行重建、删字段或只传裸 ID。
 - scope 必须显式，跨用户和团队资源必须经过权限过滤。
+- MCP、Sidecar、Broker、Generic、Artifact、Design、Handbook 与渐进读取共用 `SEARCH_QUERY_MAX_CHARS=2000`、`SEARCH_QUERY_MAX_TERMS=24`；超限在进入任何搜索或读取实现前拒绝。
+- durable audit / diagnostic 只保存 `query_hash`（`sha256:` + 64 位十六进制）、`query_length`、`term_count`，不保存 raw query、搜索词文本或命中片段。
 
 `list_context_resources_tool` 可复用相同 schema，但定位是浏览和诊断，不应该在用户提出具体任务时替代 recommend。
 
@@ -111,6 +140,15 @@
 ```json
 {
   "resource_ids": ["res_rule_global", "res_workflow_plan"],
+  "exact_selectors": [
+    {
+      "selector_version": "exact_resource_selector.v1",
+      "plane": "generic",
+      "resource_id": "res_workflow_plan",
+      "manifest_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "content_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ],
   "task": "整理正式技术方案",
   "load_mode": "full_text",
   "scope": "workspace",
@@ -162,6 +200,7 @@
 - share / 同事 / 未授权资源路径不能由 Agent 自行读取，必须继续走 shared-context 授权入口。
 - 超出 token 上限时按优先级裁剪，并说明裁剪原因。
 - 不可读资源不能伪装成已读，只能返回摘要、权限原因或申请方式。
+- `exact_selectors[]` 只为中央资源提供；当前 workspace 普通本机文件不需要。缺失或 stale 的中央 selector 必须留在 `skipped_resources` 并说明 `exact_resource_selector_required / stale`，不能静默加载最新版本。
 
 ---
 
@@ -200,7 +239,8 @@ Git/SVN 只作为辅助识别和指纹来源，不决定强制边界。不能因
 
 ```text
 projects/ 代表项目维度。
-private project view 可以由 Central Steward LLM 根据 workspace / repo fingerprint 自动建立。
+普通 workspace setup 在中央可用时确定性建立 owner-only private project。
+Central Steward 只能把资源归入已存在且 caller 有权的 project。
 public project 是负责人显式确认后的治理状态。
 ```
 
@@ -208,10 +248,10 @@ public project 是负责人显式确认后的治理状态。
 
 | 动作 | 触发人 | 行为 |
 |---|---|---|
-| 启用当前工作区 | 任意用户 | 创建本机 workspace、本机 manifest、本机索引和路由输入。 |
-| LLM 判定资源服务某项目 | Central Steward LLM | 如果能拿到 workspace / repo fingerprint，创建或更新 private project view，并把资源写入 `indexes/search/by_project`。 |
+| 启用当前工作区 | 任意用户 | 创建本机 workspace；endpoint ready 时确保仅该 owner 为 maintainer/member 的 private project 与 scope，再同步 scope、索引和回执。 |
+| LLM 判定资源服务某项目 | Central Steward LLM | 只能在工程已建立且当前 principal 有权的 project 中分流资源，不能创建项目身份、成员或 ACL。 |
 | 提升当前项目为公共项目 | 项目负责人 | 沿用当前 workspace / private project view，更新 project visibility 为 public，允许维护 official resource index 和公共项目资源视图；独立 route config 待后续补齐。 |
-| 普通用户先启用但公共项目不存在 | 任意用户 | 按普通工作区处理；发布后若 LLM 判定项目相关，可进入 private project view，但不自动变成 public project。 |
+| 普通用户先启用但公共项目不存在 | 任意用户 | 使用 owner-only private project；不会自动变成 public，也不会让其他成员发现。 |
 | 后续负责人建立公共项目视图 | 项目负责人 | Team Broker 可基于 repo fingerprint、relative path、hash 和 route hint 生成吸收建议，不直接把历史资源全部公开。 |
 
 ---
@@ -270,8 +310,8 @@ flowchart TD
 | `ExtractionRouteRule` | 根据信号、材料类型、权限、风险、置信度生成处理计划。 |
 | `ExtractionPlan` | 要执行的计划，例如建 manifest、写 route hint、生成摘要快照、更新索引。 |
 | `ExtractionAbility` | 执行具体处理，输出 ContextEffect，不直接写库。 |
-| `ContextEffect` | 唯一允许表达落库、写 queue、写 cache、更新索引的动作。 |
-| `EffectApplier` | 统一负责 file lock、tmp 写入、atomic rename、敏感信息扫描和审计日志。 |
+| `ContextEffect` | Route 的声明式副作用计划；只引用已验证事实和固定 payload，不携带 LLM 的隐式写入。 |
+| `EffectApplier` | Route 本机写入的唯一执行者；按目标 store 使用 WAL / lock / atomic replace / processing-unit receipt，并在完整 receipt set 后推进 cursor。中央 Command / Proposal 由其各自状态机提交，不由本机 Effect 越权直写。 |
 
 ### 3.2 路由文档分层
 
@@ -295,6 +335,8 @@ flowchart TD
 不把多个 route 的特殊逻辑写回通用框架。
 不把材料来源、中央服 LLM 维护流程或项目治理动作误定义为产品 Route。
 ```
+
+Route 可以选择实现 `drain_due_work(identity, workspace, policies, execution_guard)`，让公共维护循环恢复已经准入且 retry_at 到期的 durable task。该接口由 `RouteRegistry.durable_work_routes()` 发现，不是 ContextEvent 订阅；公共 dispatcher 不伪造 `service_reconcile` / 长静默事件，不运行 history discovery、不写 event marker，并在 Window activity、policy、lease 与共享 300 秒 deadline 下执行。当前 Design 与 User 实现，Route 1 不需要。新增 Route 若没有 durable retry stage，不应为了“统一”空实现计时轮询。
 
 ### 3.3 SourceRef 与 MaterialBundle
 
@@ -474,25 +516,27 @@ Ability 执行计划，输出 Effect。
 
 | Ability 类型 | 输入 | 输出 Effect |
 |---|---|---|
-| Manifest 写入类 | route signal + plan | `UpsertLocalResourceManifest` / `UpsertCentralResourceManifest` |
+| Manifest / Registry 类 | route signal + plan | `UpsertLocalResourceProjection` / `EnqueueArtifactRegistryCommand` / `EnqueueGeneratedRouteProposal` |
 | Route hint 类 | route signal + plan | `AppendRouteHint` |
-| 中央治理类 | manifest / view slice | `ApplyStewardAction` / `UpdateViewIndex` / `WriteStewardAudit` |
+| 中央治理类 | 已固定的 command / proposal envelope | `EnqueueArtifactRegistryCommand` / `EnqueueGeneratedRouteProposal`；只入 durable outbox，不能直接改中央 head / grant / index |
 | 缓存类 | 可重建摘要、feature 或 negative cache | `UpsertMaterialCache` / `UpsertSummaryCache` / `WriteNegativeCache` |
 | runtime 类 | detector / route / ability 运行态变更 | `UpdateDetectorRuntime` / `UpdatePolicyRuntime` / `UpdateAbilityRuntime` |
 | 日志类 | event、signal、plan、effect 摘要 | `AppendEventLog` |
 
-Effect 由统一 `EffectApplier` 写入：
+Effect 由统一 `EffectApplier` 应用：
 
 ```text
 Ability 不直接写文件。
-EffectApplier 负责 file lock、tmp 写入、atomic rename、敏感信息扫描和日志。
+EffectApplier 负责 schema / 权限复核、目标 store 事务、幂等 receipt 和审计。
+跨 store 时每个目标先写 processing_unit receipt，公共 control DB 收齐后才推进 stage cursor。
+搜索、读取、health 和 maintenance rebuild 不是 Route Effect，不得混入该提交链。
 ```
 
 治理端可以产出中央治理类 Effect，但不在本机路由里执行 Central Steward LLM。中央服的分类、分流、去重和维护逻辑见 `02-中央服-目录资源与LLM治理.md`。
 
 ```text
 Local Route / Ability
-  -> UpsertCentralResourceManifest / AppendRouteHint / WriteStewardHint
+  -> EnqueueArtifactRegistryCommand / EnqueueGeneratedRouteProposal / AppendRouteHint
   -> Team Broker
   -> Central Steward LLM 在中央服侧治理
 ```
@@ -565,59 +609,17 @@ SHARED_CONTEXT_PLUGIN_LLM_TIMEOUT_SECONDS=8
 
 ## 5. 聊天记录策略
 
-P0-A 不因为“未来可能有用”就挂钩子持续记录所有聊天。
+聊天材料统一进入 `conversation_governance.v5`，不是每条 Route 自建 parser / scheduler：
 
-正确判断顺序：
-
-```text
-先看当前启用的 Detector / RouteRule 是否真的需要 chat_history_window。
-如果需要，优先通过 ChatHistoryProvider 读取本机已有历史候选。
-只有当本机历史不可读、不完整，且 route 明确需要实时捕获时，才评估 hook。
-```
-
-也就是说：
-
-```text
-hook 不是默认能力。
-聊天历史也不是默认全量材料。
-聊天历史只是某些 route 需要时才读取的 Material。
-```
-
-`ChatHistoryProvider` 只负责两件事：
-
-| 能力 | 说明 |
+| 来源 | 当前边界 |
 |---|---|
-| `discover` | 只返回候选会话元数据，例如工具类型、时间、可能的 workspace、标题、消息数量、置信度。 |
-| `read` | 在用户确认后读取选中的会话窗口，转成 `chat_history_window` Material。 |
+| Native transcript Resolver | 只发现能用 workspace root、记录 cwd、repo fingerprint 或 Agent project binding 可靠归属的候选；每页最多 200 个，按 Route policy 限制 30 天 / 14 天窗口。 |
+| Conversation Inbox | 通用 Hook 在事件节流前捕获 user、assistant final 和 compact summary；排除 reasoning、tool、patch 和过程播报，正文 14 天 retention。 |
+| Route consumer | 每条 Route 有独立 adoption、projection profile、cursor、processing unit 和 outcome；共享 Source identity 不共享语义结论。 |
 
-项目相关性判断信号：
+同一真实会话可能同时出现在 native history 和 Hook Inbox。公共 Runtime 必须先依据 `logical_conversation_identity_refs` 中可信的 opaque `native_transcript / session / window` ref，把这两种 surface 折叠成一个逻辑会话 cluster；source metadata 固定写入 `logical_conversation_cluster_ref`、`logical_conversation_cluster_basis`、`logical_conversation_cross_surface_verified` 与 `logical_conversation_cluster_alias_refs`。User projection / evidence 的 `cluster_id` 只取 opaque canonical cluster，并携带 `cluster_alias_refs`；“独立语境 / 两窗口”门槛只能按该 cluster 计数。可靠关联晚于 Evidence 时，公共 Runtime 产生 owner + workspace + Route 隔离的 durable repair，User Store 原子重映射 alias cluster、重算卡片门槛并幂等完成。这个去重只折叠同一会话的跨 surface 表示，不做全局 content dedupe：相同表达在两个独立任务中再次出现仍是两次真实观察。
 
-| 信号 | 说明 |
-|---|---|
-| workspace path / cwd | 历史会话记录过当前项目路径。 |
-| Git remote / SVN URL | 与 enabled workspace 指纹匹配。 |
-| 文件路径引用 | 聊天中多次提到当前项目文件。 |
-| 时间窗口 | 项目最近活跃时间附近。 |
-| 标题 / prompt | 包含项目名、模块名、任务名。 |
-
-P0-A route 判断：
-
-| Route 类型 | 是否需要聊天历史 | 是否需要所有聊天 | P0-A 口径 |
-|---|---:|---:|---|
-| 项目公共规则识别 | 否 | 否 | 读项目文件。 |
-| 个人 asset / skill 识别 | 否 | 否 | 读配置目录。 |
-| 用户方案 / 设计看法 | 可能 | 否 | 优先读最终 artifact；必要时读相关聊天窗口。 |
-| 首次项目初始化补上下文 | 可能 | 否 | 只发现当前项目相关历史候选。 |
-| 个人方法论蒸馏 | 是 | 接近需要长期样本 | P1/P2，高风险，不能作为 P0-A hook 理由。 |
-| 工作进度统计 | 可能 | 否 | 已有进度统计 Route 方案；不靠全量聊天，不做人效统计。 |
-
-只有当未来某个 P1/P2 route 明确声明：
-
-```text
-requires_global_chat_corpus = true
-```
-
-才单独评估 hook、长期采集和额外授权。这个能力不能污染 P0-A 主链路。
+缺少可信 actor、endpoint、speaker 或 workspace attribution 的记录不进入自动 User claim；读取失败不推进 cursor。Route 1 不读取聊天；Design 与 User 只消费各自授权窗口，不枚举全局聊天 corpus。原始聊天不会进入 ContextEvent、audit、diagnostic、Proposal 或中央服。
 
 ---
 
@@ -669,8 +671,8 @@ Cursor 可在用户级 `~/.cursor/mcp.json` 中配置：
 | 首次身份 | Agent 首次触发时提示，必要时弹 Windows 输入框 |
 | 工作区启用 | 首次真实交互时询问，不在用户只是打开目录时打扰 |
 | 更新 | 一键更新脚本或后台提示，展示当前版本和目标版本 |
-| 清理 | CLI 一键清理身份、工作区、缓存、队列、本机中央服文件状态和 shared-context MCP 注册；设置页后续再补 |
-| 诊断 | doctor 输出 Sidecar、MCP、Team Broker、权限、队列、版本 |
+| 清理 | 普通 reset 只清可重建派生状态，保留 Identity、Device、Workspace、LocalPolicies、配置、认证和业务工作区；disposable 中央清理需显式参数 |
+| 诊断 | doctor 校验 Sidecar / Broker service、build、package 和完整 schema map；旧进程即使端口可连通也返回 `restart_required` |
 
 ---
 
@@ -682,7 +684,7 @@ CLI 保留，但不作为日常上下文推荐入口。
 |---|---|
 | `ctx register` | 注册用户身份 |
 | `ctx enable` | 启用当前工作区 |
-| `ctx index` | 手动刷新资源索引或登记 artifact |
+| `ctx index` | 手动触发当前已启用 workspace 的 Route 1 索引刷新；不提供按路径直接登记 Artifact 的旧入口 |
 | `ctx ready` | 检查 identity / workspace 是否就绪 |
 | `ctx setup` | 注册身份、启用 workspace |
 | `ctx shared-context` | 本地调试 shared-context 命令路由 |
@@ -691,6 +693,10 @@ CLI 保留，但不作为日常上下文推荐入口。
 | `ctx service start/stop/status` | 后台启动、停止和查看中央 Broker / 本机 Sidecar |
 | `ctx mcp status` | 检查 MCP 是否可用 |
 | `ctx doctor` | 检查 Sidecar、Broker、路径、权限、队列、hash |
+| `ctx inspect / check-access / read-resource --exact-selector <JSON\|@path>` | 调试搜索后的 exact 选择链；JSON 可直接传，`@path` 可从文件读取。中央资源不允许省略 selector。 |
+| `ctx pack ... --exact-selector <JSON\|@path>` | 每个中央资源重复一次 selector；stale item 保留 skipped reason。 |
+| `ctx config llm-budget unlimited` | 默认模式；继续记账和执行 deadline，但不按累计 calls / tokens 拒绝。 |
+| `ctx config llm-budget limit ...` | 实时启用并设置 endpoint / workspace / explicit reserve 额度，无需删除预算代码或重启。 |
 | `ctx dev reset` | 测试清理本机状态；带 `--all --remove-mcp` 时用于全量重测，不修改业务工作区 |
 
 日常推荐和加载应由 Agent 通过 MCP 调用，而不是要求用户记住长命令。

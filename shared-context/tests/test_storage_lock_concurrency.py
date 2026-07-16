@@ -59,6 +59,42 @@ def test_json_store_reaps_lock_owned_by_dead_process(tmp_path: Path) -> None:
     assert not paths.lock_path.exists()
 
 
+def test_jsonl_append_discards_interrupted_tail_before_next_record(tmp_path: Path) -> None:
+    paths = ContextPaths(tmp_path / "home", tmp_path / "team")
+    store = JsonStore(paths)
+    target = paths.runtime / "events.jsonl"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b'{"sequence":1}\n{"sequence":2')
+
+    with store.lock():
+        store.append_jsonl(target, {"sequence": 3, "text": "完整记录"})
+
+    lines = target.read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line) for line in lines] == [
+        {"sequence": 1},
+        {"sequence": 3, "text": "完整记录"},
+    ]
+
+
+def test_jsonl_append_discards_newline_terminated_corrupt_tail(
+    tmp_path: Path,
+) -> None:
+    paths = ContextPaths(tmp_path / "home", tmp_path / "team")
+    store = JsonStore(paths)
+    target = paths.runtime / "events.jsonl"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b'{"sequence":1}\n{"sequence":2 broken}\n')
+
+    with store.lock():
+        store.append_jsonl(target, {"sequence": 3})
+
+    lines = target.read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line) for line in lines] == [
+        {"sequence": 1},
+        {"sequence": 3},
+    ]
+
+
 def test_concurrent_workspace_enable_preserves_every_workspace(tmp_path: Path) -> None:
     count = 24
     home = tmp_path / "home"

@@ -12,23 +12,46 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from ..contracts.auth import AuthManager
+from ..contracts.broker_runtime import (
+    BROKER_LLM_DOCTOR_CONTRACT,
+    BROKER_LLM_DOCTOR_PROVIDER_TIMEOUT_SECONDS,
+    broker_build_contract_payload,
+)
 from ..contracts.governance import (
     AuthenticatedPrincipal,
     EndpointCredentialError,
     EndpointCredentialRegistry,
+    GovernanceAuthorizationError,
+    GovernanceConflictError,
     USER_OWNER_SYNC_CONTRACT,
 )
 from ..contracts.http_server import JsonHandler
 from ..contracts.paths import ContextPaths
-from ..contracts.serde import identity_from_dict, maintenance_job_from_dict, manifest_from_dict, project_from_dict, workspace_from_dict
+from ..contracts.models import Identity, WorkspaceRecord
+from ..contracts.policy import GovernedWorkspaceContext
+from ..contracts.query import validate_search_query
+from ..contracts.serde import identity_from_dict, manifest_from_dict, project_from_dict, workspace_from_dict
+from ..contracts.selectors import (
+    exact_selector_matches_manifest,
+    validate_exact_resource_selector,
+)
 from ..contracts.utils import now_iso, sha256_text, to_plain
 from .broker import TeamBroker, is_artifact_registry_resource_id
 from .control_plane import CentralGovernanceControlPlane
+from .generated_assets import (
+    GeneratedAssetAuthorizationError,
+    GeneratedAssetConflictError,
+)
 from .steward_llm import (
     CentralStewardLLMError,
     central_design_search_json,
+    llm_doctor,
 )
-from .user_handbook import HandbookQuery
+from .user_handbook import (
+    HandbookQuery,
+    UserHandbookAuthorizationError,
+    UserHandbookConflictError,
+)
 
 
 class BrokerHTTPServer(ThreadingHTTPServer):
@@ -63,6 +86,101 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
         "runs_in_broker_worker": True,
     }
 
+    def identity_for_principal(principal: AuthenticatedPrincipal) -> Identity:
+        return Identity(
+            user_id=principal.user_id,
+            local_device_id=principal.endpoint_id,
+            team_id=principal.team_id,
+        )
+
+    def governed_generic_context(
+        principal: AuthenticatedPrincipal,
+        raw_workspace: Any,
+    ) -> GovernedWorkspaceContext:
+        hint: WorkspaceRecord | None = None
+        if raw_workspace:
+            supplied = workspace_from_dict(raw_workspace)
+            # The body contributes ranking only. Paths/repository claims are
+            # deliberately discarded at the central trust boundary.
+            hint = WorkspaceRecord(
+                workspace_id=supplied.workspace_id,
+                root_path="",
+                display_name=supplied.display_name,
+                enabled=supplied.enabled,
+                enabled_as=supplied.enabled_as,
+            )
+        workspace_ids: set[str] = set()
+        project_ids: set[str] = set()
+        snapshot = (
+            governance.scope_directory.collect_authorized_governed_scopes(
+                principal,
+                "read",
+            )
+        )
+        for item in snapshot.get("items", []):
+            if item.get("scope_type") != "project":
+                continue
+            project_id = str(item.get("subject_id", "")).strip()
+            if project_id:
+                project_ids.add(project_id)
+            for fact in item.get("identity_fact_refs", []):
+                value = str(fact)
+                if value.startswith("workspace:") and value != "workspace:":
+                    workspace_ids.add(value.removeprefix("workspace:"))
+        return GovernedWorkspaceContext(
+            ranking_hint=hint,
+            authorized_workspace_ids=frozenset(workspace_ids),
+            authorized_project_ids=frozenset(project_ids),
+        )
+
+    def governed_search_context(
+        principal: AuthenticatedPrincipal,
+        raw_workspace: Any,
+        requested_scope: str,
+    ) -> tuple[GovernedWorkspaceContext, tuple[str, ...] | None]:
+        """Resolve a window hint to one centrally authorized project.
+
+        For an all/personal/team search the hint remains ranking-only and all
+        authorized central projects stay available.  A workspace/project
+        search is different: it must map to exactly one active GovernedScope;
+        missing, forged, unauthorized, or ambiguous hints produce an empty
+        project authorization set and an explicit empty exact-scope filter.
+        """
+
+        context = governed_generic_context(principal, raw_workspace)
+        normalized_scope = str(requested_scope or "all").casefold()
+        if normalized_scope not in {"workspace", "project"}:
+            return context, None
+        workspace_id = str(context.workspace_id).strip()
+        empty = GovernedWorkspaceContext(
+            ranking_hint=context.ranking_hint,
+            authorized_workspace_ids=frozenset(),
+            authorized_project_ids=frozenset(),
+        )
+        if not workspace_id:
+            return empty, ()
+        try:
+            project_scope = (
+                governance.scope_directory.resolve_workspace_project_scope(
+                    principal,
+                    workspace_id,
+                )
+            )
+        except (GovernanceAuthorizationError, GovernanceConflictError):
+            return empty, ()
+        if project_scope.subject_id not in context.authorized_project_ids:
+            return empty, ()
+        return (
+            GovernedWorkspaceContext(
+                ranking_hint=context.ranking_hint,
+                authorized_workspace_ids=frozenset({workspace_id}),
+                authorized_project_ids=frozenset(
+                    {project_scope.subject_id}
+                ),
+            ),
+            (project_scope.scope_ref,),
+        )
+
     def run_maintenance_worker() -> None:
         poll = central_maintenance_poll_seconds()
         while not server.maintenance_stop_event.wait(poll):
@@ -81,25 +199,37 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
 
     def route_get(path: str, _payload: dict[str, Any]) -> dict[str, Any]:
         if path == "/health":
+            maintenance_status = str(
+                maintenance_state.get("status", "pending")
+            )
             return {
-                "status": "ok",
-                "service": "shared-context-broker",
+                "status": (
+                    maintenance_status
+                    if maintenance_status in {"partial", "error"}
+                    else "ok"
+                ),
+                **broker_build_contract_payload(),
                 "team_home": str(broker.paths.team_root),
                 "background_maintenance": dict(maintenance_state),
+                "storage_planes": {
+                    "artifact": governance.artifact_registry.storage_status(),
+                    "generated": governance.generated_repository.storage_status(),
+                    "generic": broker.registry.generic_storage_status(),
+                },
             }
         return {"status": "not_found", "path": path}
 
     def route_post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
         if path == "/owner-endpoints/register":
-            enrolled_principal = endpoint_credentials.enroll(
+            require_closed_endpoint_registration_payload(payload)
+            registered_principal = endpoint_credentials.register(
                 endpoint_id=payload["endpoint_id"],
                 user_id=payload["owner_user_id"],
                 team_id=payload["team_id"],
                 endpoint_secret=payload["token"],
-                enrollment_credential=payload.get("enrollment_credential", ""),
             )
             owner_scope = governance.scope_directory.resolve_owner_private_scope(
-                enrolled_principal
+                registered_principal
             )
             broker.register_owner_endpoint(
                 endpoint_id=payload["endpoint_id"],
@@ -125,15 +255,51 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             if identity_field in payload:
                 payload[identity_field] = principal_identity
         payload["actor_user_id"] = principal.user_id
+        if path == "/doctor/llm":
+            require_closed_broker_llm_doctor_payload(payload)
+            check_connection = payload["check_connection"]
+            doctor = llm_doctor(
+                check_connection=check_connection,
+                timeout=(
+                    BROKER_LLM_DOCTOR_PROVIDER_TIMEOUT_SECONDS
+                    if check_connection
+                    else None
+                ),
+            )
+            return {
+                "status": (
+                    "ok" if doctor.get("status") == "ready" else "warning"
+                ),
+                "service_contract": broker_build_contract_payload()[
+                    "service_contract"
+                ],
+                "build_contract": broker_build_contract_payload()[
+                    "build_contract"
+                ],
+                "doctor_contract": BROKER_LLM_DOCTOR_CONTRACT,
+                "execution": "broker_process",
+                "check_connection": check_connection,
+                "doctor": doctor,
+            }
         if path == "/owner-endpoints/status":
+            require_closed_endpoint_status_payload(payload)
             broker.register_owner_endpoint(
                 endpoint_id=principal.endpoint_id,
                 owner_user_id=principal.user_id,
-                status=payload.get("status", "offline"),
-                url=payload.get("url", ""),
-                token=payload.get("token", ""),
+                status=payload["status"],
+                url=payload["url"] if "url" in payload else None,
+                token=payload["token"] if "token" in payload else None,
             )
-            return {"status": "ok", "endpoint_id": principal.endpoint_id}
+            # Echo only the authenticated binding.  The Sidecar compares this
+            # closed response with its immutable local Identity before it can
+            # treat the endpoint as registered.  Request-body owner/team
+            # claims are deliberately absent from this authenticated route.
+            return {
+                "status": "ok",
+                "endpoint_id": principal.endpoint_id,
+                "owner_user_id": principal.user_id,
+                "team_id": principal.team_id,
+            }
         if path == "/generated/proposals/submit":
             return governance.proposal_engine.submit(principal, payload["proposal"])
         if path == "/governed-scopes/catalog":
@@ -240,6 +406,14 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             return result
         if path == "/generated/read":
             canonical_resource_id = str(payload["canonical_resource_id"])
+            generated_operation = str(payload.get("operation", "full_text"))
+            generated_query = payload.get("query", "")
+            if generated_operation == "search":
+                validate_search_query(
+                    generated_query,
+                    allow_empty=False,
+                    reason_prefix="generated_read_query",
+                )
             generated_manifest = governance.generated_repository.get_manifest(
                 canonical_resource_id
             )
@@ -254,12 +428,67 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 canonical_resource_id,
                 requested_head=str(payload.get("requested_head", "")),
                 exact_revision=int(exact) if exact is not None else None,
-                operation=str(payload.get("operation", "full_text")),
+                operation=generated_operation,
                 scope_ref=str(payload.get("scope_ref", "")),
                 grant_id=str(payload.get("grant_id", "")),
                 start_line=int(payload.get("start_line", 1) or 1),
                 line_count=int(payload.get("line_count", 80) or 80),
-                query=str(payload.get("query", "")),
+                query=str(generated_query),
+            )
+        if path == "/generated/design-member/resolve":
+            operation_value = payload.get("operation")
+            if not isinstance(operation_value, str):
+                raise ValueError("design_member_operation_required")
+            operation = operation_value
+            operation_fields: set[str] = set()
+            if operation == "search":
+                operation_fields = {"query", "max_results"}
+            elif operation == "line_range":
+                operation_fields = {"start_line", "line_count"}
+            require_closed_design_member_http_payload(
+                payload,
+                allowed_fields={
+                    "parent_exact_selector",
+                    "member_canonical_view_id",
+                    "operation",
+                    *operation_fields,
+                },
+            )
+            if governance.design_member_resolver is None:
+                raise RuntimeError("design_member_resolver_not_configured")
+            parent_selector = payload.get("parent_exact_selector")
+            if not isinstance(parent_selector, Mapping):
+                raise ValueError(
+                    "design_member_parent_exact_selector_object_required"
+                )
+            member_canonical_view_id = payload.get(
+                "member_canonical_view_id"
+            )
+            if (
+                not isinstance(member_canonical_view_id, str)
+                or not member_canonical_view_id.startswith("cview_")
+            ):
+                raise ValueError(
+                    "design_member_canonical_view_id_required"
+                )
+            query_value = payload.get("query", "")
+            if not isinstance(query_value, str):
+                raise ValueError("design_member_query_string_required")
+            if operation == "search":
+                validate_search_query(
+                    query_value,
+                    allow_empty=False,
+                    reason_prefix="design_member_query",
+                )
+            return governance.design_member_resolver.resolve(
+                principal,
+                parent_exact_selector=parent_selector,
+                member_canonical_view_id=member_canonical_view_id,
+                operation=operation,
+                query=query_value,
+                start_line=payload.get("start_line", 1),
+                line_count=payload.get("line_count", 80),
+                max_results=payload.get("max_results", 20),
             )
         if path == "/user-handbook/search":
             require_closed_handbook_http_payload(
@@ -267,9 +496,11 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 allowed_fields={"query", "limit"},
                 operation="search",
             )
+            handbook_query = handbook_query_from_payload(payload.get("query"))
+            handbook_query.validate()
             return governance.user_handbook.search(
                 principal,
-                handbook_query_from_payload(payload.get("query")),
+                handbook_query,
                 limit=handbook_positive_int_from_payload(payload, "limit", 8),
             )
         if path == "/user-handbook/read-exact":
@@ -288,18 +519,43 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 },
                 operation="read_exact",
             )
-            return governance.user_handbook.read_exact(
-                principal,
-                str(payload["canonical_resource_id"]),
-                exact_revision=handbook_positive_int_from_payload(payload, "exact_revision"),
-                operation=str(payload.get("operation", "full_text")),
-                expected_content_hash=handbook_content_hash_from_payload(payload),
-                scope_ref=str(payload.get("scope_ref", "")),
-                grant_id=str(payload.get("grant_id", "")),
-                start_line=handbook_positive_int_from_payload(payload, "start_line", 1),
-                line_count=handbook_positive_int_from_payload(payload, "line_count", 80),
-                query=str(payload.get("query", "")),
-            )
+            handbook_read_operation = str(payload.get("operation", "full_text"))
+            handbook_read_query = payload.get("query", "")
+            if handbook_read_operation == "search":
+                validate_search_query(
+                    handbook_read_query,
+                    allow_empty=False,
+                    reason_prefix="handbook_query",
+                )
+            try:
+                return governance.user_handbook.read_exact(
+                    principal,
+                    str(payload["canonical_resource_id"]),
+                    exact_revision=handbook_positive_int_from_payload(payload, "exact_revision"),
+                    operation=handbook_read_operation,
+                    expected_content_hash=handbook_content_hash_from_payload(payload),
+                    scope_ref=str(payload.get("scope_ref", "")),
+                    grant_id=str(payload.get("grant_id", "")),
+                    start_line=handbook_positive_int_from_payload(payload, "start_line", 1),
+                    line_count=handbook_positive_int_from_payload(payload, "line_count", 80),
+                    query=str(handbook_read_query),
+                )
+            except (
+                UserHandbookAuthorizationError,
+                GeneratedAssetAuthorizationError,
+                GovernanceAuthorizationError,
+            ) as exc:
+                return handbook_read_failure_payload(
+                    "needs_permission", exc
+                )
+            except (
+                UserHandbookConflictError,
+                GeneratedAssetConflictError,
+                GovernanceConflictError,
+            ) as exc:
+                return handbook_read_failure_payload("stale", exc)
+            except FileNotFoundError as exc:
+                return handbook_read_failure_payload("not_found", exc)
         if path == "/user-handbook/resolve-step-components":
             component_operation = payload.get("operation")
             if not isinstance(component_operation, str) or component_operation not in {
@@ -330,8 +586,12 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 operation="resolve_step_components",
             )
             component_query = str(payload.get("query", ""))
-            if component_operation == "search" and not component_query.strip():
-                raise ValueError("handbook_component_query_required")
+            if component_operation == "search":
+                validate_search_query(
+                    component_query,
+                    allow_empty=False,
+                    reason_prefix="handbook_component_query",
+                )
             component_start_line = (
                 handbook_positive_int_from_payload(payload, "start_line")
                 if component_operation == "line_range"
@@ -410,24 +670,66 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 payload["acknowledgement"],
             )
         if path == "/artifacts/commands/submit":
+            require_closed_artifact_command_http_payload(payload, "submit")
             command = dict(payload["command"])
             return governance.artifact_registry.submit_command(
                 str(command["command_id"]),
                 str(command["command_payload_hash"]),
                 str(command["operation"]),
                 dict(command["payload"]),
-                governance.artifact_principal(principal),
+                governance.artifact_command_principal(
+                    principal,
+                    str(command["operation"]),
+                ),
             )
         if path == "/artifacts/commands/status":
+            require_closed_artifact_command_http_payload(payload, "status")
             return governance.artifact_registry.get_status(
                 str(payload["command_id"]),
                 governance.artifact_principal(principal),
             )
+        if path == "/artifacts/commands/list":
+            require_closed_artifact_command_http_payload(payload, "list")
+            return governance.list_pending_artifact_commands(
+                principal,
+                cursor=int(payload.get("cursor", 0) or 0),
+                limit=int(payload.get("limit", 100) or 100),
+            )
         if path == "/artifacts/commands/receipt":
+            require_closed_artifact_command_http_payload(payload, "receipt")
             return governance.artifact_registry.get_terminal_receipt(
                 str(payload["command_id"]),
                 governance.artifact_principal(principal),
-            ) or {"status": "not_found"}
+            ) or {"status": "not_ready"}
+        if path == "/artifacts/commands/withdraw":
+            require_closed_artifact_command_http_payload(payload, "withdraw")
+            return governance.withdraw_artifact_command(
+                principal,
+                str(payload["command_id"]),
+                int(payload["expected_status_cursor"]),
+            )
+        if path == "/artifacts/commands/cancel":
+            require_closed_artifact_command_http_payload(payload, "cancel")
+            return governance.cancel_artifact_command(
+                principal,
+                str(payload["command_id"]),
+                int(payload["expected_status_cursor"]),
+            )
+        if path == "/artifacts/reviews/list":
+            require_closed_artifact_command_http_payload(payload, "reviews_list")
+            return governance.list_artifact_reviews(
+                principal,
+                cursor=int(payload.get("cursor", 0) or 0),
+                limit=int(payload.get("limit", 100) or 100),
+            )
+        if path == "/artifacts/reviews/resolve":
+            require_closed_artifact_command_http_payload(payload, "resolve")
+            return governance.resolve_artifact_review(
+                principal,
+                str(payload["command_id"]),
+                str(payload["decision"]),
+                int(payload["expected_status_cursor"]),
+            )
         if path == "/artifacts/grants/directives":
             return {
                 "items": governance.artifact_registry.pending_read_grant_directives(
@@ -444,7 +746,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             )
         if path == "/artifacts/catalog":
             return governance.artifact_registry.catalog_reconcile(
-                governance.artifact_principal(principal),
+                governance.artifact_principal(principal, "discover"),
                 cursor=str(payload.get("cursor", "")),
                 limit=int(payload.get("limit", 100) or 100),
                 reconciliation_high_watermark=(
@@ -456,7 +758,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             )
         if path == "/artifacts/changes":
             return governance.artifact_registry.list_change_feed(
-                governance.artifact_principal(principal),
+                governance.artifact_principal(principal, "discover"),
                 after_cursor=int(payload.get("cursor", 0) or 0),
                 limit=int(payload.get("limit", 100) or 100),
             )
@@ -475,10 +777,18 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             )
         if path == "/artifacts/read-through":
             canonical_view_id = str(payload["canonical_view_id"])
+            artifact_operation = str(payload.get("operation", "full_text"))
+            artifact_query = payload.get("query", "")
+            if artifact_operation == "search":
+                validate_search_query(
+                    artifact_query,
+                    allow_empty=False,
+                    reason_prefix="artifact_read_query",
+                )
             decision = governance.artifact_registry.select_read_binding(
                 canonical_view_id,
                 governance.artifact_principal(principal),
-                str(payload.get("operation", "full_text")),
+                artifact_operation,
                 str(payload["expected_full_content_digest"]),
                 acl_version=str(payload["acl_version"]),
                 expected_canonical_view_revision=int(
@@ -494,54 +804,92 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                         "team_id": principal.team_id,
                     }
                 ),
-                operation=str(payload.get("operation", "full_text")),
-                query=str(payload.get("query", "")),
+                operation=artifact_operation,
+                query=str(artifact_query),
                 start_line=int(payload.get("start_line", 1) or 1),
                 line_count=int(payload.get("line_count", 80) or 80),
                 max_results=int(payload.get("max_results", 20) or 20),
                 nonce=str(payload.get("nonce", "")),
             )
         if path == "/resources/publish":
-            return broker.publish_resource(manifest_from_dict(payload["resource"]), identity_from_dict(payload["actor"]))
+            return broker.publish_resource(
+                manifest_from_dict(payload["resource"]),
+                identity_for_principal(principal),
+            )
         if path == "/resources/revoke":
-            return broker.revoke_resource(payload["resource_id"], identity_from_dict(payload["actor"]))
+            return broker.revoke_resource(
+                payload["resource_id"],
+                identity_for_principal(principal),
+            )
         if path == "/resources/search":
-            identity = identity_from_dict(payload["identity"])
-            workspace = workspace_from_dict(payload["workspace"]) if payload.get("workspace") else None
-            page_limit = int(payload.get("limit", 10) or 10)
-            manifest_catalog = broker.search_resources(
-                identity,
-                workspace,
-                query=payload.get("query", ""),
-                scope=payload.get("scope", "all"),
-                limit=page_limit,
-                rerank=payload.get("rerank", "auto"),
-            )
-            artifacts = governance.artifact_registry.search_resources(
-                governance.artifact_principal(principal),
-                query=str(payload.get("query", "")),
-                scope=str(payload.get("scope", "all")),
-                limit=page_limit,
-            )
-            generated = governance.generated_repository.search_resources(
+            query_value = payload.get("query", "")
+            validate_search_query(query_value)
+            identity = identity_for_principal(principal)
+            requested_scope = str(payload.get("scope", "all"))
+            workspace, required_project_scope_refs = governed_search_context(
                 principal,
-                query=str(payload.get("query", "")),
-                scope=str(payload.get("scope", "all")),
-                limit=page_limit,
-                route_scopes=("design_thinking",),
+                payload.get("workspace"),
+                requested_scope,
             )
+            page_limit = int(payload.get("limit", 10) or 10)
+            try:
+                manifest_catalog = broker.search_resources(
+                    identity,
+                    workspace,
+                    query=query_value,
+                    scope=requested_scope,
+                    limit=page_limit,
+                    rerank=payload.get("rerank", "auto"),
+                )
+            except Exception as exc:
+                manifest_catalog = search_plane_failure_payload(
+                    "generic", exc
+                )
+            try:
+                artifacts = governance.artifact_registry.search_resources(
+                    governance.artifact_principal(principal, "search"),
+                    query=query_value,
+                    scope=requested_scope,
+                    limit=page_limit,
+                    required_governed_scope_refs=(
+                        required_project_scope_refs
+                    ),
+                )
+            except Exception as exc:
+                artifacts = search_plane_failure_payload("artifact", exc)
+            try:
+                generated = governance.generated_repository.search_resources(
+                    principal,
+                    query=query_value,
+                    scope=requested_scope,
+                    limit=page_limit,
+                    route_scopes=("design_thinking",),
+                    required_governed_scope_refs=(
+                        required_project_scope_refs
+                    ),
+                )
+            except Exception as exc:
+                generated = search_plane_failure_payload("generated", exc)
             # A generic record must never shadow any canonical Generated id,
             # including an asset that is not visible through this endpoint
             # (for example a User Handbook card).  Keep the planes disjoint at
             # the merge boundary instead of hydrating an untrusted fallback.
-            generic_resources = [
-                item
-                for item in manifest_catalog.get("resources", [])
-                if governance.generated_repository.get_manifest(
-                    str(item.get("resource_id", ""))
-                )
-                is None
-            ]
+            generic_resources: list[dict[str, Any]] = []
+            for item in manifest_catalog.get("resources", []):
+                try:
+                    generated_shadow = (
+                        governance.generated_repository.get_manifest(
+                            str(item.get("resource_id", ""))
+                        )
+                        is not None
+                    )
+                except Exception:
+                    # A broken Generated authority cannot authorize a same-id
+                    # Generic fallback.  Drop only the ambiguous candidate;
+                    # other healthy Generic results remain available.
+                    generated_shadow = True
+                if not generated_shadow:
+                    generic_resources.append(dict(item))
             combined = {
                 str(item.get("resource_id", "")): dict(item)
                 for item in [
@@ -560,7 +908,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 ),
             )
             ranked_resources, design_judgment = apply_design_search_judgment(
-                query=str(payload.get("query", "")),
+                query=query_value,
                 query_plan=dict(manifest_catalog.get("query_plan", {})),
                 resources=ranked_resources,
                 rerank=str(payload.get("rerank", "auto")),
@@ -583,8 +931,22 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 artifacts,
                 generated,
             )
+            partial_reasons = search_plane_partial_reasons(
+                source_statistics
+            )
             return {
-                "status": "ok",
+                "status": "partial" if partial_reasons else "ok",
+                "reason": (
+                    "central_search_planes_partial"
+                    if partial_reasons
+                    else ""
+                ),
+                "retryable": any(
+                    bool(item.get("retryable", False))
+                    for item in source_statistics.values()
+                    if item.get("status") != "ok"
+                ),
+                "partial_reasons": partial_reasons,
                 "resources": resources,
                 "query_plan": dict(manifest_catalog.get("query_plan", {})),
                 "does_not_return_raw_text": True,
@@ -606,17 +968,28 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 "design_evolution_judgment": design_judgment,
             }
         if path == "/resources/get":
-            identity = identity_from_dict(payload["identity"])
-            workspace = workspace_from_dict(payload["workspace"]) if payload.get("workspace") else None
+            identity = identity_for_principal(principal)
+            workspace = governed_generic_context(
+                principal,
+                payload.get("workspace"),
+            )
             resource_id = str(payload["resource_id"])
             if is_artifact_registry_resource_id(resource_id):
-                artifact_principal = governance.artifact_principal(principal)
+                artifact_principal = governance.artifact_principal(
+                    principal,
+                    "discover",
+                )
                 artifact = governance.artifact_registry.get_visible_resource(
                     resource_id,
                     artifact_principal,
                 )
                 if artifact is not None:
-                    return {"status": "ok", "resource": artifact}
+                    return exact_selected_resource_payload(
+                        resource_id,
+                        artifact,
+                        payload.get("exact_selector"),
+                        expected_plane="artifact",
+                    )
                 reason = (
                     "artifact_discovery_not_granted"
                     if resource_id.startswith("cview_")
@@ -629,102 +1002,499 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 generated = governance.generated_repository.get_visible_resource(
                     principal,
                     resource_id,
+                    exact_selector=payload.get("exact_selector"),
                 )
                 if generated is not None:
-                    return {"status": "ok", "resource": generated}
+                    return exact_selected_resource_payload(
+                        resource_id,
+                        generated,
+                        payload.get("exact_selector"),
+                        expected_plane="generated",
+                    )
                 if governance.generated_repository.get_manifest(resource_id) is not None:
                     # A canonical Generated id must never fall through to a
                     # same-named generic shadow.
                     return {"status": "not_found", "resource_id": resource_id}
-            return broker.get_visible_resource(resource_id, identity, workspace)
+            return broker.get_resource_result(
+                resource_id,
+                identity,
+                workspace,
+                exact_selector=payload.get("exact_selector"),
+            )
         if path == "/resources/search-meta":
-            identity = identity_from_dict(payload["identity"])
-            workspace = workspace_from_dict(payload["workspace"]) if payload.get("workspace") else None
-            manifest_catalog = broker.search_meta(identity, workspace)
-            artifacts = governance.artifact_registry.search_meta(
-                governance.artifact_principal(principal)
-            )
-            generated = governance.generated_repository.search_meta(
+            identity = identity_for_principal(principal)
+            workspace = governed_generic_context(
                 principal,
-                route_scopes=("design_thinking",),
+                payload.get("workspace"),
             )
+            try:
+                manifest_catalog = broker.search_meta(identity, workspace)
+            except Exception as exc:
+                manifest_catalog = search_meta_plane_failure_payload(
+                    "generic", exc
+                )
+            try:
+                artifacts = governance.artifact_registry.search_meta(
+                    governance.artifact_principal(principal, "search")
+                )
+            except Exception as exc:
+                artifacts = search_meta_plane_failure_payload(
+                    "artifact", exc
+                )
+            try:
+                generated = governance.generated_repository.search_meta(
+                    principal,
+                    route_scopes=("design_thinking",),
+                )
+            except Exception as exc:
+                generated = search_meta_plane_failure_payload(
+                    "generated", exc
+                )
+            source_meta = {
+                "generic": search_meta_plane_payload(manifest_catalog),
+                "artifact": search_meta_plane_payload(artifacts),
+                "generated": search_meta_plane_payload(generated),
+            }
+            partial_reasons = search_plane_partial_reasons(source_meta)
             return {
                 **manifest_catalog,
-                "status": "ok",
+                "status": "partial" if partial_reasons else "ok",
+                "reason": (
+                    "central_search_meta_planes_partial"
+                    if partial_reasons
+                    else ""
+                ),
+                "retryable": any(
+                    bool(item.get("retryable", False))
+                    for item in source_meta.values()
+                    if item.get("status") != "ok"
+                ),
+                "partial_reasons": partial_reasons,
+                "planes": source_meta,
                 "catalog_version": (
                     f"{manifest_catalog.get('catalog_version', '')}|"
-                    f"{artifacts['catalog_version']}|"
-                    f"{generated['catalog_version']}"
+                    f"{artifacts.get('catalog_version', '')}|"
+                    f"{generated.get('catalog_version', '')}"
                 ),
                 "permission_version": (
                     f"{manifest_catalog.get('permission_version', '')}|"
-                    f"{artifacts['permission_version']}|"
-                    f"{generated['permission_version']}"
+                    f"{artifacts.get('permission_version', '')}|"
+                    f"{generated.get('permission_version', '')}"
                 ),
             }
         if path == "/users/inspect":
-            identity = identity_from_dict(payload["identity"])
-            workspace = workspace_from_dict(payload["workspace"]) if payload.get("workspace") else None
-            return broker.inspect_user_context(
-                payload.get("target_user_id", ""),
-                identity,
-                workspace=workspace,
-                limit=int(payload.get("limit", 20) or 20),
+            identity = identity_for_principal(principal)
+            workspace = governed_generic_context(
+                principal,
+                payload.get("workspace"),
+            )
+            target_user_id = str(payload.get("target_user_id", ""))
+            limit = int(payload.get("limit", 20) or 20)
+            try:
+                generic = broker.inspect_user_context(
+                    target_user_id,
+                    identity,
+                    workspace=workspace,
+                    limit=limit,
+                )
+            except Exception as exc:
+                generic = inspect_plane_failure_payload("generic", exc)
+            if generic.get("status") == "invalid_request":
+                return generic
+            artifact_principal = governance.artifact_principal(
+                principal,
+                "search",
+            )
+            try:
+                artifacts = (
+                    governance.artifact_registry.inspect_user_contributions(
+                        artifact_principal,
+                        target_user_id,
+                        limit=limit,
+                    )
+                )
+            except Exception as exc:
+                artifacts = inspect_plane_failure_payload("artifact", exc)
+            try:
+                design = (
+                    governance.generated_repository.inspect_user_contributions(
+                        principal,
+                        target_user_id,
+                        limit=limit,
+                    )
+                )
+            except Exception as exc:
+                design = inspect_plane_failure_payload("design", exc)
+            try:
+                handbook = governance.user_handbook.search(
+                    principal,
+                    HandbookQuery(owner_user_id=target_user_id.casefold()),
+                    limit=limit,
+                )
+            except Exception as exc:
+                handbook = inspect_plane_failure_payload("handbook", exc)
+            artifact_resources = list(artifacts.get("resources", []))
+            design_resources = list(design.get("resources", []))
+            handbook_cards: list[dict[str, Any]] = []
+            for raw_card in handbook.get("results", []):
+                card = dict(raw_card)
+                canonical_id = str(
+                    card.get("canonical_resource_id", "")
+                )
+                card["resource_id"] = canonical_id
+                handbook_cards.append(card)
+            result = dict(generic)
+            project_summaries = {
+                str(item.get("project_id", "")): dict(item)
+                for item in result.get("projects", [])
+                if item.get("project_id")
+            }
+            generic_project_ids = set(project_summaries)
+            artifact_project_ids: set[str] = set()
+            design_project_ids: set[str] = set()
+            handbook_project_ids: set[str] = set()
+
+            def merge_scoped_contributions(
+                resources: list[dict[str, Any]],
+                *,
+                relation: str,
+                count_field: str,
+                sample_field: str,
+                project_ids: set[str],
+            ) -> None:
+                for item in resources:
+                    selector = dict(
+                        item.get("exact_selector")
+                        or item.get("handbook_read_selector")
+                        or {}
+                    )
+                    scope_ref = str(selector.get("scope_ref", ""))
+                    if scope_ref not in artifact_principal.scope_grants:
+                        # A resource may be individually readable without
+                        # granting discovery of its source project identity.
+                        continue
+                    scope_record = (
+                        governance.scope_directory.get_governed_scope(
+                            scope_ref
+                        )
+                    )
+                    if (
+                        scope_record is None
+                        or scope_record.scope_type != "project"
+                        or scope_record.lifecycle_status != "active"
+                    ):
+                        continue
+                    project_id = scope_record.subject_id
+                    project = broker.registry.find_project(project_id)
+                    if project is None or project.status != "active":
+                        continue
+                    project_ids.add(project_id)
+                    summary = project_summaries.setdefault(
+                        project_id,
+                        {
+                            "project_id": project_id,
+                            "display_name": project.display_name,
+                            "visibility": project.visibility,
+                            "workspace_ids": list(project.workspace_ids),
+                            "relations": [],
+                            "visible_resource_count": 0,
+                            "visible_capability_count": 0,
+                            "resource_type_counts": {},
+                            "sample_resources": [],
+                            "updated_at": project.updated_at,
+                        },
+                    )
+                    relations = list(summary.get("relations", []))
+                    if relation not in relations:
+                        relations.append(relation)
+                    summary["relations"] = relations
+                    summary[count_field] = int(
+                        summary.get(count_field, 0) or 0
+                    ) + 1
+                    samples = list(summary.get(sample_field, []))
+                    if len(samples) < 5:
+                        samples.append(
+                            {
+                                "resource_id": item.get(
+                                    "resource_id", ""
+                                ),
+                                "title": item.get("title", ""),
+                                "resource_type": item.get(
+                                    "resource_type", ""
+                                ),
+                                "read_selector": selector,
+                            }
+                        )
+                    summary[sample_field] = samples
+
+            merge_scoped_contributions(
+                artifact_resources,
+                relation="artifact_contributor",
+                count_field="visible_artifact_resource_count",
+                sample_field="sample_artifact_resources",
+                project_ids=artifact_project_ids,
+            )
+            merge_scoped_contributions(
+                design_resources,
+                relation="design_contributor",
+                count_field="visible_design_resource_count",
+                sample_field="sample_design_resources",
+                project_ids=design_project_ids,
+            )
+            merge_scoped_contributions(
+                handbook_cards,
+                relation="handbook_author",
+                count_field="visible_handbook_card_count",
+                sample_field="sample_handbook_cards",
+                project_ids=handbook_project_ids,
+            )
+
+            for summary in project_summaries.values():
+                summary["visible_resource_count_total"] = sum(
+                    int(summary.get(field_name, 0) or 0)
+                    for field_name in (
+                        "visible_resource_count",
+                        "visible_artifact_resource_count",
+                        "visible_design_resource_count",
+                        "visible_handbook_card_count",
+                    )
+                )
+            ordered_projects = sorted(
+                project_summaries.values(),
+                key=lambda item: (
+                    int(item.get("visible_resource_count_total", 0) or 0),
+                    str(item.get("updated_at", "")),
+                ),
+                reverse=True,
+            )
+            page_limit = max(1, min(limit, 50))
+            result["projects"] = ordered_projects[:page_limit]
+            result["artifact_project_contributions"] = [
+                item
+                for item in ordered_projects
+                if item.get("project_id") in artifact_project_ids
+            ][:page_limit]
+            result["design_project_contributions"] = [
+                item
+                for item in ordered_projects
+                if item.get("project_id") in design_project_ids
+            ][:page_limit]
+            result["handbook_project_contributions"] = [
+                item
+                for item in ordered_projects
+                if item.get("project_id") in handbook_project_ids
+            ][:page_limit]
+
+            counts = dict(result.get("counts", {}))
+            visible_generic = len(result.get("resources", []))
+            visible_artifacts = len(artifact_resources)
+            visible_design = len(design_resources)
+            visible_handbook = len(handbook_cards)
+            counts.update(
+                {
+                    "visible_generic_projects": len(
+                        generic_project_ids
+                    ),
+                    "visible_artifact_projects": len(
+                        artifact_project_ids
+                    ),
+                    "visible_design_projects": len(design_project_ids),
+                    "visible_handbook_projects": len(
+                        handbook_project_ids
+                    ),
+                    "visible_projects_total": len(project_summaries),
+                    "visible_projects": len(project_summaries),
+                    "visible_generic_resources": visible_generic,
+                    "visible_artifact_resources": visible_artifacts,
+                    "visible_design_resources": visible_design,
+                    "visible_handbook_cards": visible_handbook,
+                    "visible_resources_total": (
+                        visible_generic
+                        + visible_artifacts
+                        + visible_design
+                        + visible_handbook
+                    ),
+                }
+            )
+            result["counts"] = counts
+            result["artifact_resources"] = artifact_resources
+            result["design_resources"] = design_resources
+            result["handbook_cards"] = handbook_cards
+
+            def plane_payload(
+                plane_name: str,
+                source: Mapping[str, Any],
+                items: list[dict[str, Any]],
+                item_key: str,
+            ) -> dict[str, Any]:
+                status = str(source.get("status", "not_found"))
+                reason = str(source.get("reason", ""))
+                index_unavailable = bool(
+                    status in {"partial", "index_unavailable"}
+                    and source.get("index_state")
+                    == "maintenance_rebuild_required"
+                )
+                if index_unavailable and not reason:
+                    reason = f"{plane_name}_inspect_index_unavailable"
+                return {
+                    "status": status,
+                    "reason": reason,
+                    "retryable": bool(
+                        source.get("retryable", index_unavailable)
+                    ),
+                    "count": len(items),
+                    item_key: items,
+                    "candidate_scan_budget": int(
+                        source.get("candidate_scan_budget", 0) or 0
+                    ),
+                    "candidate_scanned": int(
+                        source.get("candidate_scanned", 0) or 0
+                    ),
+                    "truncated": bool(source.get("truncated", False)),
+                    "catalog_version": str(
+                        source.get("catalog_version", "")
+                    ),
+                    "index_kind": str(source.get("index_kind", "")),
+                    "does_not_return_raw_text": True,
+                }
+
+            generic_resources = list(result.get("resources", []))
+            planes = {
+                "generic": plane_payload(
+                    "generic",
+                    generic,
+                    generic_resources,
+                    "resources",
+                ),
+                "artifact": plane_payload(
+                    "artifact",
+                    artifacts,
+                    artifact_resources,
+                    "resources",
+                ),
+                "design": plane_payload(
+                    "design",
+                    design,
+                    design_resources,
+                    "resources",
+                ),
+                "handbook": plane_payload(
+                    "handbook",
+                    handbook,
+                    handbook_cards,
+                    "cards",
+                ),
+            }
+            result["planes"] = planes
+            result["resource_sources"] = {
+                name: {
+                    "status": str(plane["status"]),
+                    "reason": str(plane["reason"]),
+                    "retryable": bool(plane["retryable"]),
+                    "visible_resource_count": int(plane["count"]),
+                    "candidate_scan_budget": int(
+                        plane["candidate_scan_budget"]
+                    ),
+                    "candidate_scanned": int(
+                        plane["candidate_scanned"]
+                    ),
+                    "truncated": bool(plane["truncated"]),
+                    "catalog_version": str(plane["catalog_version"]),
+                    "index_kind": str(plane["index_kind"]),
+                }
+                for name, plane in planes.items()
+            }
+            any_visible = bool(
+                project_summaries
+                or visible_generic
+                or visible_artifacts
+                or visible_design
+                or visible_handbook
+                or dict(result.get("target_user", {})).get("exists")
+            )
+            if any_visible:
+                target = dict(result.get("target_user", {}))
+                target.update(
+                    {
+                        "user_id": target_user_id.casefold(),
+                        "exists": True,
+                    }
+                )
+                result["target_user"] = target
+            partial_reasons = inspect_plane_partial_reasons(planes)
+            if partial_reasons:
+                result["status"] = "partial"
+                result["reason"] = "user_inspect_planes_partial"
+                result["retryable"] = any(
+                    bool(plane.get("retryable", False))
+                    for plane in planes.values()
+                    if inspect_plane_is_unavailable(plane)
+                )
+            else:
+                result["status"] = "ok" if any_visible else "not_found"
+                result["reason"] = "" if any_visible else "user_not_found"
+                result["retryable"] = False
+            result["partial_reasons"] = partial_reasons
+            result["truncated"] = bool(
+                len(project_summaries) > page_limit
+                or any(
+                    bool(plane.get("truncated", False))
+                    for plane in planes.values()
+                )
+            )
+            result["permission_note"] = (
+                "Generic、Artifact、Design、Handbook 四数据面分源返回；"
+                "每个候选先在权限分区内有界召回，再以当前权威事实复核。"
+                "不返回正文，也不返回不可见资源或项目的数量、标题或摘要。"
+            )
+            result["does_not_return_raw_text"] = True
+            return result
+        if path == "/projects/ensure-private-workspace":
+            return broker.project_service.ensure_owner_private_workspace(
+                principal,
+                workspace_id=str(payload.get("workspace_id", "")),
+                display_name=str(payload.get("display_name", "")),
+                aliases=payload.get("aliases", []),
+                repo_fingerprints=payload.get("repo_fingerprints", []),
             )
         if path == "/projects/upsert":
-            result = broker.upsert_project(
+            return broker.upsert_project(
                 project_from_dict(payload["project"]),
-                identity_from_dict(payload["actor"]),
+                identity_for_principal(principal),
             )
-            if result.get("status") == "ok":
-                governance.scope_projector.project_project_record(
-                    project_from_dict(result["project"])
-                )
-            return result
         if path == "/projects/list":
-            return {"status": "ok", "projects": [to_plain(item) for item in broker.list_projects()]}
+            return {
+                "status": "ok",
+                "projects": [
+                    to_plain(item)
+                    for item in broker.project_service.list_authorized(principal)
+                ],
+            }
         if path == "/projects/maintainers/set":
-            result = broker.set_project_maintainers(
+            return broker.set_project_maintainers(
                 payload["project_id"],
                 payload.get("maintainer_user_ids", []),
-                identity_from_dict(payload["actor"]),
+                identity_for_principal(principal),
                 display_name=payload.get("display_name", ""),
                 create_if_missing=bool(payload.get("create_if_missing", False)),
             )
-            if result.get("status") == "ok":
-                governance.scope_projector.project_project_record(
-                    project_from_dict(result["project"])
-                )
-            return result
         if path == "/projects/members/set":
-            result = broker.set_project_members(
+            return broker.set_project_members(
                 payload["project_id"],
                 payload.get("member_user_ids", []),
-                identity_from_dict(payload["actor"]),
+                identity_for_principal(principal),
             )
-            if result.get("status") == "ok":
-                governance.scope_projector.project_project_record(
-                    project_from_dict(result["project"])
-                )
-            return result
         if path == "/projects/official-resources/add":
             return broker.add_project_official_resource(
                 payload["project_id"],
                 payload["resource_id"],
-                identity_from_dict(payload["actor"]),
-            )
-        if path == "/maintenance/enqueue":
-            return broker.enqueue_maintenance_job(
-                maintenance_job_from_dict(payload["job"]),
-                actor_user_id=payload.get("actor_user_id", ""),
-            )
-        if path == "/maintenance/run":
-            return broker.run_maintenance_jobs(
-                limit=int(payload.get("limit", 20) or 20),
-                actor_user_id=payload.get("actor_user_id", "central_steward"),
+                identity_for_principal(principal),
             )
         if path == "/read-through":
-            workspace = workspace_from_dict(payload["workspace"]) if payload.get("workspace") else None
+            workspace = governed_generic_context(
+                principal,
+                payload.get("workspace"),
+            )
             resource_id = str(payload["resource_id"])
             if is_artifact_registry_resource_id(resource_id):
                 if not resource_id.startswith("cview_"):
@@ -761,17 +1531,29 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 )
             result = broker.read_through(
                 resource_id,
-                identity_from_dict(payload["requester"]),
+                identity_for_principal(principal),
                 load_mode=payload.get("load_mode", "full_text"),
                 workspace=workspace,
                 nonce=payload.get("nonce", ""),
+                exact_selector=payload.get("exact_selector"),
             )
             return to_plain(result)
         if path == "/read-through-slice":
-            workspace = workspace_from_dict(payload["workspace"]) if payload.get("workspace") else None
+            slice_operation = str(payload.get("operation", "summary"))
+            slice_query = payload.get("query", "")
+            if slice_operation == "search":
+                validate_search_query(
+                    slice_query,
+                    allow_empty=False,
+                    reason_prefix="resource_read_query",
+                )
+            workspace = governed_generic_context(
+                principal,
+                payload.get("workspace"),
+            )
             resource_id = str(payload["resource_id"])
             if is_artifact_registry_resource_id(resource_id):
-                operation = str(payload.get("operation", "summary"))
+                operation = slice_operation
                 if not resource_id.startswith("cview_"):
                     return artifact_read_denied_payload(
                         resource_id,
@@ -802,7 +1584,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                     to_plain(decision),
                     identity_from_dict(payload["requester"]),
                     operation=operation,
-                    query=str(payload.get("query", "")),
+                    query=str(slice_query),
                     start_line=int(payload.get("start_line", 1) or 1),
                     line_count=int(payload.get("line_count", 80) or 80),
                     max_results=int(payload.get("max_results", 20) or 20),
@@ -810,14 +1592,15 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 )
             return broker.read_through_slice(
                 resource_id,
-                identity_from_dict(payload["requester"]),
-                operation=payload.get("operation", "summary"),
-                query=payload.get("query", ""),
+                identity_for_principal(principal),
+                operation=slice_operation,
+                query=str(slice_query),
                 start_line=int(payload.get("start_line", 1) or 1),
                 line_count=int(payload.get("line_count", 80) or 80),
                 max_results=int(payload.get("max_results", 20) or 20),
                 workspace=workspace,
                 nonce=payload.get("nonce", ""),
+                exact_selector=payload.get("exact_selector"),
             )
         return {"status": "not_found", "path": path}
 
@@ -833,6 +1616,145 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
     )  # type: ignore[attr-defined]
     threading.Thread(target=run_maintenance_worker, name="shared-context-central-maintenance", daemon=True).start()
     return server
+
+
+def exact_selected_resource_payload(
+    resource_id: str,
+    resource: Mapping[str, Any],
+    selector: Any,
+    *,
+    expected_plane: str,
+) -> dict[str, Any]:
+    if not isinstance(selector, Mapping):
+        return {
+            "status": "invalid_request",
+            "resource_id": resource_id,
+            "reason": "exact_resource_selector_required",
+        }
+    try:
+        validated = validate_exact_resource_selector(
+            selector,
+            expected_resource_id=resource_id,
+        )
+        manifest = manifest_from_dict(dict(resource))
+    except (TypeError, ValueError) as exc:
+        return {
+            "status": "invalid_request",
+            "resource_id": resource_id,
+            "reason": str(exc),
+        }
+    if validated["plane"] != expected_plane:
+        return {
+            "status": "invalid_request",
+            "resource_id": resource_id,
+            "reason": "exact_resource_selector_plane_mismatch",
+        }
+    if not exact_selector_matches_manifest(validated, manifest):
+        return {
+            "status": "stale",
+            "resource_id": resource_id,
+            "reason": "exact_resource_selector_stale",
+        }
+    return {"status": "ok", "resource": dict(resource)}
+
+
+def handbook_read_failure_payload(
+    status: str,
+    error: Exception,
+) -> dict[str, Any]:
+    """Return closed domain failures over HTTP 200 without body fields.
+
+    Permission, exact-revision conflict and absence are product states, not
+    transport outages.  Keeping them in the normal response channel lets the
+    Sidecar preserve their meaning while its closed response validator still
+    rejects any failure that carries content.
+    """
+
+    return {
+        "status": status,
+        "reason": str(error) or type(error).__name__,
+    }
+
+
+_SEARCH_PLANE_DEFAULTS: dict[str, tuple[int, str]] = {
+    "generic": (240, "central_search.v6"),
+    "artifact": (256, "sqlite_token_postings"),
+    "generated": (256, "generated_route_search.v6"),
+}
+
+
+def search_plane_failure_payload(
+    plane: str,
+    error: Exception,
+) -> dict[str, Any]:
+    budget, index_kind = _SEARCH_PLANE_DEFAULTS[plane]
+    payload: dict[str, Any] = {
+        "status": "index_unavailable",
+        "reason": f"{plane}_search_unavailable:{type(error).__name__}",
+        "retryable": True,
+        "resources": [],
+        "candidate_scan_budget": budget,
+        "candidate_scanned": 0,
+        "truncated": False,
+        "index_kind": index_kind,
+        "catalog_version": "",
+        "permission_version": "",
+    }
+    if plane == "generated":
+        payload["candidate_total_hint"] = 0
+    if plane == "generic":
+        payload["query_plan"] = {}
+    return payload
+
+
+def search_meta_plane_failure_payload(
+    plane: str,
+    error: Exception,
+) -> dict[str, Any]:
+    _budget, index_kind = _SEARCH_PLANE_DEFAULTS[plane]
+    return {
+        "status": "index_unavailable",
+        "reason": f"{plane}_search_meta_unavailable:{type(error).__name__}",
+        "retryable": True,
+        "catalog_version": "",
+        "permission_version": "",
+        "index_kind": index_kind,
+    }
+
+
+def inspect_plane_failure_payload(
+    plane: str,
+    error: Exception,
+) -> dict[str, Any]:
+    index_kinds = {
+        "generic": "central_user_inspect.v1",
+        "artifact": "sqlite_token_postings",
+        "design": "generated_route_search.v6",
+        "handbook": "user_collaboration_handbook_index.v5",
+    }
+    budgets = {
+        "generic": 240,
+        "artifact": 256,
+        "design": 256,
+        "handbook": 256,
+    }
+    return {
+        "status": "index_unavailable",
+        "reason": f"{plane}_inspect_unavailable:{type(error).__name__}",
+        "retryable": True,
+        "resources": [],
+        "results": [],
+        "projects": [],
+        "capabilities": [],
+        "counts": {},
+        "candidate_scan_budget": budgets[plane],
+        "candidate_scanned": 0,
+        "truncated": False,
+        "catalog_version": "",
+        "permission_version": "",
+        "index_kind": index_kinds[plane],
+        "does_not_return_raw_text": True,
+    }
 
 
 def aggregate_search_source_statistics(
@@ -866,6 +1788,9 @@ def aggregate_search_source_statistics(
         if not isinstance(index_kind, str) or not index_kind.strip():
             raise ValueError(f"{source_name}_index_kind_invalid")
         statistics[source_name] = {
+            "status": str(payload.get("status", "index_unavailable")),
+            "reason": str(payload.get("reason", "")),
+            "retryable": bool(payload.get("retryable", False)),
             "candidate_scan_budget": budget,
             "candidate_scanned": scanned,
             "truncated": truncated,
@@ -883,6 +1808,62 @@ def aggregate_search_source_statistics(
     return statistics, any(
         item["truncated"] for item in statistics.values()
     )
+
+
+def search_meta_plane_payload(
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    return {
+        "status": str(payload.get("status", "ok")),
+        "reason": str(payload.get("reason", "")),
+        "retryable": bool(payload.get("retryable", False)),
+        "catalog_version": str(payload.get("catalog_version", "")),
+        "permission_version": str(
+            payload.get("permission_version", "")
+        ),
+        "index_kind": str(
+            payload.get("index_kind")
+            or payload.get("schema_version")
+            or ""
+        ),
+    }
+
+
+def search_plane_partial_reasons(
+    planes: Mapping[str, Mapping[str, Any]],
+) -> list[str]:
+    return [
+        f"{name}:{str(payload.get('reason') or payload.get('status'))}"
+        for name, payload in planes.items()
+        if str(payload.get("status", "")) != "ok"
+    ]
+
+
+def inspect_plane_is_unavailable(payload: Mapping[str, Any]) -> bool:
+    status = str(payload.get("status", ""))
+    reason = str(payload.get("reason", ""))
+    return bool(
+        status
+        in {
+            "partial",
+            "index_unavailable",
+            "central_unavailable",
+            "broker_unavailable",
+            "error",
+        }
+        or "index_unavailable" in reason
+        or "generation_unavailable" in reason
+    )
+
+
+def inspect_plane_partial_reasons(
+    planes: Mapping[str, Mapping[str, Any]],
+) -> list[str]:
+    return [
+        f"{name}:{str(payload.get('reason') or payload.get('status'))}"
+        for name, payload in planes.items()
+        if inspect_plane_is_unavailable(payload)
+    ]
 
 
 def apply_design_search_judgment(
@@ -1204,7 +2185,7 @@ def artifact_read_denied_payload(
     if "offline" in reason:
         status = "owner_offline"
     elif "stale" in reason:
-        status = "forbidden"
+        status = "stale"
     elif "not_active" in reason:
         status = "not_found"
     else:
@@ -1228,6 +2209,130 @@ def authenticated_principal_payload(payload: dict[str, Any]) -> AuthenticatedPri
         roles=tuple(value.get("roles", [])),
         authenticated_at=str(value.get("authenticated_at", now_iso())),
     )
+
+
+def require_closed_endpoint_registration_payload(payload: Mapping[str, Any]) -> None:
+    required = {"endpoint_id", "owner_user_id", "team_id", "token"}
+    allowed = required | {"status", "url"}
+    unknown = sorted(set(payload) - allowed)
+    if unknown:
+        raise ValueError(
+            "endpoint_registration_unknown_fields:" + ",".join(unknown)
+        )
+    missing = sorted(field for field in required if field not in payload)
+    if missing:
+        raise ValueError(
+            "endpoint_registration_required_fields_missing:" + ",".join(missing)
+        )
+
+
+def require_closed_endpoint_status_payload(payload: Mapping[str, Any]) -> None:
+    supplied = set(payload).difference(
+        {"_authenticated_principal", "actor_user_id"}
+    )
+    allowed = {"status", "url", "token"}
+    unknown = sorted(supplied - allowed)
+    if unknown:
+        raise ValueError(
+            "endpoint_status_unknown_fields:" + ",".join(unknown)
+        )
+    if "status" not in supplied:
+        raise ValueError("endpoint_status_required")
+    if payload.get("status") not in {"online", "offline"}:
+        raise ValueError("endpoint_status_online_or_offline_required")
+    for field_name in ("url", "token"):
+        if field_name in supplied and not isinstance(payload.get(field_name), str):
+            raise ValueError(f"endpoint_status_{field_name}_string_required")
+
+
+def require_closed_artifact_command_http_payload(
+    payload: Mapping[str, Any],
+    operation: str,
+) -> None:
+    contracts: dict[str, tuple[set[str], set[str]]] = {
+        "submit": ({"command"}, {"command"}),
+        "status": ({"command_id"}, {"command_id"}),
+        "receipt": ({"command_id"}, {"command_id"}),
+        "list": ({"cursor", "limit"}, set()),
+        "withdraw": (
+            {"command_id", "expected_status_cursor"},
+            {"command_id", "expected_status_cursor"},
+        ),
+        "cancel": (
+            {"command_id", "expected_status_cursor"},
+            {"command_id", "expected_status_cursor"},
+        ),
+        "reviews_list": ({"cursor", "limit"}, set()),
+        "resolve": (
+            {"command_id", "decision", "expected_status_cursor"},
+            {"command_id", "decision", "expected_status_cursor"},
+        ),
+    }
+    if operation not in contracts:
+        raise ValueError("artifact_command_http_operation_invalid")
+    supplied = set(payload).difference(
+        {"_authenticated_principal", "actor_user_id"}
+    )
+    allowed, required = contracts[operation]
+    unknown = sorted(supplied - allowed)
+    if unknown:
+        raise ValueError(
+            f"artifact_{operation}_unknown_fields:" + ",".join(unknown)
+        )
+    missing = sorted(required - supplied)
+    if missing:
+        raise ValueError(
+            f"artifact_{operation}_required_fields_missing:"
+            + ",".join(missing)
+        )
+    if operation == "submit":
+        if not isinstance(payload.get("command"), dict):
+            raise ValueError("artifact_submit_command_object_required")
+        return
+    if "command_id" in supplied:
+        command_id = payload.get("command_id")
+        if (
+            not isinstance(command_id, str)
+            or not command_id
+            or len(command_id) > 192
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,191}", command_id)
+            is None
+        ):
+            raise ValueError("artifact_command_id_invalid")
+    for field_name in ("cursor", "expected_status_cursor", "limit"):
+        if field_name not in supplied:
+            continue
+        value = payload.get(field_name)
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"artifact_{field_name}_integer_required")
+        if field_name == "cursor" and value < 0:
+            raise ValueError("artifact_cursor_nonnegative_required")
+        if field_name == "expected_status_cursor" and value < 1:
+            raise ValueError("artifact_status_cursor_positive_required")
+        if field_name == "limit" and not 1 <= value <= 200:
+            raise ValueError("artifact_limit_range_invalid")
+    if operation == "resolve" and payload.get("decision") not in {
+        "accept",
+        "reject",
+    }:
+        raise ValueError("artifact_review_decision_invalid")
+
+
+def require_closed_broker_llm_doctor_payload(
+    payload: Mapping[str, Any],
+) -> None:
+    supplied = set(payload).difference(
+        {"_authenticated_principal", "actor_user_id"}
+    )
+    if supplied != {"check_connection"}:
+        unknown = sorted(supplied - {"check_connection"})
+        if unknown:
+            raise ValueError(
+                "broker_llm_doctor_unknown_fields:" + ",".join(unknown)
+            )
+        raise ValueError("broker_llm_doctor_check_connection_required")
+    if not isinstance(payload.get("check_connection"), bool):
+        raise ValueError("broker_llm_doctor_check_connection_boolean_required")
 
 
 def require_user_owner_sync_payload(
@@ -1311,6 +2416,21 @@ def require_closed_handbook_http_payload(
     if unknown:
         raise ValueError(
             f"handbook_{operation}_unknown_fields:" + ",".join(unknown)
+        )
+
+
+def require_closed_design_member_http_payload(
+    payload: Mapping[str, Any],
+    *,
+    allowed_fields: set[str],
+) -> None:
+    supplied = set(payload).difference(
+        {"_authenticated_principal", "actor_user_id"}
+    )
+    unknown = sorted(supplied - allowed_fields)
+    if unknown:
+        raise ValueError(
+            "design_member_unknown_fields:" + ",".join(unknown)
         )
 
 

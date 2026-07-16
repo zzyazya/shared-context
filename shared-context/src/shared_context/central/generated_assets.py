@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence
 
+from ..contracts.design_member import safe_design_member_binding_display
 from ..contracts.governance import (
     AuthenticatedPrincipal,
     GovernedScopeDirectory,
@@ -17,6 +18,15 @@ from ..contracts.governance import (
     GovernanceConflictError,
 )
 from ..contracts.paths import ContextPaths
+from ..contracts.query import (
+    SEARCH_QUERY_MAX_TERMS,
+    bounded_search_query_terms,
+    validate_search_query,
+)
+from ..contracts.selectors import (
+    EXACT_RESOURCE_SELECTOR_VERSION,
+    validate_exact_resource_selector,
+)
 from ..contracts.storage import JsonStore, atomic_replace
 from ..contracts.utils import now_iso, sha256_text
 from .commit_coordinator import (
@@ -33,16 +43,40 @@ from .commit_coordinator import (
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,191}$")
 _TERMINAL_OUTCOMES = {"completed", "review_required", "rejected"}
 _READ_OPERATIONS = {"summary", "search", "line_range", "full_text"}
-_GENERATED_SEARCH_INDEX_SCHEMA = "generated_route_search.v2"
+GENERATED_SEARCH_INDEX_SCHEMA = "generated_route_search.v6"
 _GENERATED_SEARCH_CANDIDATE_BUDGET = 256
-_GENERATED_SEARCH_MAX_QUERY_TERMS = 24
+_GENERATED_SEARCH_MAX_QUERY_TERMS = SEARCH_QUERY_MAX_TERMS
 _GENERATED_SEARCH_MAX_DOCUMENT_TERMS = 768
 _GENERATED_SEARCH_ROUTE_SCOPES = frozenset({"design_thinking"})
+_GENERATED_CATALOG_SNAPSHOT_TTL_SECONDS = 900
+_DESIGN_SEARCH_COMPACT_MEMBER_LIMIT = 20
+_DESIGN_SEARCH_COMPACT_MEMBER_TERM_LIMIT = 12
+_GENERATED_BINDING_RECEIPT_FIELDS = frozenset(
+    {
+        "proposal_id",
+        "proposal_payload_hash",
+        "owner_user_id",
+        "origin_endpoint_id",
+        "local_resource_id",
+        "local_revision",
+        "local_content_hash",
+        "canonical_resource_id",
+        "accepted_canonical_revision",
+        "accepted_canonical_content_hash",
+        "binding_action",
+        "receipt_cursor",
+    }
+)
 _OWNER_SYNC_RECEIPT_FIELDS = frozenset(
     {
         "proposal_id",
         "proposal_payload_hash",
         "route_scope",
+        "owner_user_id",
+        "origin_endpoint_id",
+        "local_resource_id",
+        "local_revision",
+        "local_content_hash",
         "outcome",
         "engine_action",
         "route_decision_code",
@@ -66,6 +100,10 @@ class GeneratedAssetAuthorizationError(PermissionError):
 
 class GeneratedAssetConflictError(RuntimeError):
     pass
+
+
+class GeneratedDecisionStaleError(GeneratedAssetConflictError):
+    """The canonical fact observed by a semantic decision has advanced."""
 
 
 class GeneratedAssetValidationError(ValueError):
@@ -101,6 +139,8 @@ class GeneratedRouteDecision:
     stale_base_action: str = "conflict"
     reason: str = ""
     actual_candidate_id: str = ""
+    observed_target_revision: int = 0
+    observed_target_content_hash: str = ""
     same_content_revision_required: bool = False
 
 
@@ -173,7 +213,6 @@ class CentralGeneratedAssetRepository:
         self.coordinator = coordinator or CentralCommitCoordinator(self.team_root)
         self.scope_directory = scope_directory
         self.catalog_snapshot_root = self.team_root / "runtime" / "generated-catalog-snapshots"
-        self.catalog_snapshot_root.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
     def allocate_canonical_resource_id() -> str:
@@ -195,6 +234,42 @@ class CentralGeneratedAssetRepository:
                 "latest_shared": {},
             },
         )
+
+    def storage_status(
+        self,
+        route_scopes: Sequence[str] = (
+            "design_thinking",
+            "user_distillation",
+        ),
+    ) -> dict[str, Any]:
+        routes: dict[str, Any] = {}
+        for route_scope in route_scopes:
+            self._validate_id(route_scope, "route_scope")
+            catalog = self._catalog(route_scope)
+            pending_root = (
+                self.team_root / "proposals" / route_scope / "pending"
+            )
+            routes[route_scope] = {
+                "canonical_resources": sum(
+                    1
+                    for item in catalog.get("entries", [])
+                    if item.get("lifecycle_status", "active") == "active"
+                ),
+                "catalog_high_watermark": int(
+                    catalog.get("high_watermark", 0) or 0
+                ),
+                "pending_proposals": (
+                    sum(1 for _ in pending_root.glob("*.json"))
+                    if pending_root.is_dir()
+                    else 0
+                ),
+            }
+        return {
+            "plane": "generated",
+            "authority": "sqlite_commit_control_plus_immutable_objects",
+            "control_db_path": str(self.coordinator.control_db_path),
+            "routes": routes,
+        }
 
     def get_revision_metadata(
         self,
@@ -237,6 +312,15 @@ class CentralGeneratedAssetRepository:
         self._require_principal(principal)
         if operation not in _READ_OPERATIONS:
             raise GeneratedAssetValidationError("unsupported_generated_read_operation")
+        if operation == "search":
+            try:
+                validate_search_query(
+                    query,
+                    allow_empty=False,
+                    reason_prefix="generated_exact_read_search_query",
+                )
+            except ValueError as exc:
+                raise GeneratedAssetValidationError(str(exc)) from exc
         if bool(requested_head) == bool(exact_revision is not None):
             raise GeneratedAssetValidationError("exact_revision_or_requested_head_required")
         manifest = self.get_manifest(canonical_resource_id)
@@ -292,10 +376,21 @@ class CentralGeneratedAssetRepository:
         if operation == "summary":
             selected = str(metadata.get("summary", manifest.get("summary", "")))
         elif operation == "search":
-            terms = [item.casefold() for item in query.split() if item.strip()]
             lines = content.splitlines()
-            matched = [line for line in lines if not terms or all(term in line.casefold() for term in terms)]
-            selected = "\n".join(matched[:80])
+            terms = _generated_search_lexical_terms(query)
+            scored = [
+                (
+                    sum(1 for term in terms if term in line.casefold()),
+                    index,
+                    line,
+                )
+                for index, line in enumerate(lines)
+            ]
+            matched = [item for item in scored if not terms or item[0] > 0]
+            matched.sort(key=lambda item: (-item[0], item[1]))
+            selected_rows = matched[:80]
+            selected_rows.sort(key=lambda item: item[1])
+            selected = "\n".join(item[2] for item in selected_rows)
         elif operation == "line_range":
             lines = content.splitlines()
             start = max(1, int(start_line)) - 1
@@ -376,9 +471,12 @@ class CentralGeneratedAssetRepository:
                 "principal_partition": self._principal_partition(principal),
                 "shared_only": bool(shared_only),
                 "owner_sync_only": bool(owner_sync_only),
+                "resource_type": resource_type,
+                "governed_scope_ref": governed_scope_ref,
                 "reconciliation_high_watermark": int(catalog.get("high_watermark", 0) or 0),
                 "items": items,
                 "created_at": now_iso(),
+                "created_at_epoch": time.time(),
             }
             self._write_snapshot(catalog_snapshot_id, snapshot)
         else:
@@ -391,20 +489,73 @@ class CentralGeneratedAssetRepository:
                 or bool(snapshot.get("shared_only", False)) != bool(shared_only)
                 or bool(snapshot.get("owner_sync_only", False))
                 != bool(owner_sync_only)
+                or str(snapshot.get("resource_type", "")) != resource_type
+                or str(snapshot.get("governed_scope_ref", ""))
+                != governed_scope_ref
             ):
                 raise GeneratedAssetAuthorizationError("generated_catalog_snapshot_partition_mismatch")
         items = list(snapshot.get("items", []))
         start = int(cursor)
-        page = items[start : start + page_limit]
-        next_cursor = start + len(page)
+        page: list[dict[str, Any]] = []
+        scan_cursor = start
+        while scan_cursor < len(items) and len(page) < page_limit:
+            snapshot_item = items[scan_cursor]
+            scan_cursor += 1
+            current = self._reauthorize_catalog_snapshot_projection(
+                principal,
+                snapshot_item,
+                governed_scope_ref=governed_scope_ref,
+                shared_only=shared_only,
+                owner_sync_only=owner_sync_only,
+            )
+            if current is not None:
+                page.append(current)
         return {
             "items": page,
             "cursor": start,
-            "next_cursor": next_cursor if next_cursor < len(items) else None,
+            "next_cursor": scan_cursor if scan_cursor < len(items) else None,
             "catalog_snapshot_id": catalog_snapshot_id,
             "reconciliation_high_watermark": int(snapshot.get("reconciliation_high_watermark", 0)),
             "owner_sync_only": bool(owner_sync_only),
         }
+
+    def _reauthorize_catalog_snapshot_projection(
+        self,
+        principal: AuthenticatedPrincipal,
+        snapshot_item: Any,
+        *,
+        governed_scope_ref: str,
+        shared_only: bool,
+        owner_sync_only: bool,
+    ) -> dict[str, Any] | None:
+        """Re-authorize a stable catalog projection before every page read."""
+
+        if not isinstance(snapshot_item, Mapping):
+            return None
+        canonical_id = str(snapshot_item.get("canonical_resource_id", ""))
+        try:
+            manifest = self.get_manifest(canonical_id)
+        except (GeneratedAssetValidationError, OSError, ValueError):
+            return None
+        if not isinstance(manifest, Mapping):
+            return None
+        current = self._catalog_projections_for_principal(
+            principal,
+            manifest,
+            governed_scope_ref=governed_scope_ref,
+            shared_only=shared_only,
+        )
+        if owner_sync_only:
+            current = [
+                self._owner_sync_catalog_projection(item) for item in current
+            ]
+        encoded_snapshot = _canonical_json(dict(snapshot_item))
+        exact = [
+            item
+            for item in current
+            if _canonical_json(item) == encoded_snapshot
+        ]
+        return exact[0] if len(exact) == 1 else None
 
     def search_resources(
         self,
@@ -414,6 +565,7 @@ class CentralGeneratedAssetRepository:
         scope: str = "all",
         limit: int = 10,
         route_scopes: Sequence[str] = ("design_thinking",),
+        required_governed_scope_refs: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Search committed Generated indexes and return exact read selectors.
 
@@ -426,6 +578,19 @@ class CentralGeneratedAssetRepository:
 
         self._require_principal(principal)
         page_limit = max(1, min(100, int(limit)))
+        required_scope_refs = (
+            None
+            if required_governed_scope_refs is None
+            else tuple(
+                sorted(
+                    {
+                        str(item).strip()
+                        for item in required_governed_scope_refs
+                        if str(item).strip()
+                    }
+                )
+            )
+        )
         normalized_routes = tuple(
             dict.fromkeys(str(item).strip() for item in route_scopes)
         )
@@ -442,11 +607,8 @@ class CentralGeneratedAssetRepository:
             raise GeneratedAssetValidationError(
                 "generated_search_route_scope_not_indexed"
             )
-        lexical_terms = _generated_search_lexical_terms(str(query))
-        posting_terms = _generated_search_terms(
-            str(query),
-            limit=_GENERATED_SEARCH_MAX_QUERY_TERMS,
-        )
+        lexical_terms = _generated_search_lexical_terms(query)
+        posting_terms = lexical_terms
         candidates: list[tuple[int, dict[str, Any]]] = []
         versions: list[str] = []
         candidate_ids_seen: set[str] = set()
@@ -465,8 +627,17 @@ class CentralGeneratedAssetRepository:
             if (
                 not generation_id
                 or pointer.get("index_schema_version")
-                != _GENERATED_SEARCH_INDEX_SCHEMA
+                != GENERATED_SEARCH_INDEX_SCHEMA
             ):
+                if self._generated_search_source_materialized(route_scope):
+                    return self._generated_search_unavailable_result(
+                        principal,
+                        versions,
+                        reason=(
+                            f"generated_search_generation_unavailable:"
+                            f"{route_scope}"
+                        ),
+                    )
                 continue
             remaining = max(
                 0,
@@ -483,6 +654,7 @@ class CentralGeneratedAssetRepository:
                 principal=principal,
                 posting_terms=posting_terms,
                 limit=remaining,
+                required_governed_scope_refs=required_scope_refs,
             )
             candidate_total_hint += int(
                 route_candidates.get("candidate_total_hint", 0) or 0
@@ -506,14 +678,25 @@ class CentralGeneratedAssetRepository:
                     principal,
                     entry,
                 )
+                selectors = [
+                    selector
+                    for selector in selectors
+                    if self._generated_scope_matches(
+                        scope,
+                        selector,
+                        required_governed_scope_refs=(
+                            required_scope_refs
+                        ),
+                    )
+                ]
                 # One resource id cannot carry two different grants/revisions
                 # through the generic resource API.  Specialized catalog APIs
-                # retain the full multi-scope result set.
+                # retain the full multi-scope result set.  An exact workspace
+                # scope is allowed to disambiguate before this fail-closed
+                # check.
                 if len(selectors) != 1:
                     continue
                 selector = selectors[0]
-                if not self._generated_scope_matches(scope, selector):
-                    continue
                 document = self._read_active_json(
                     self._search_document_target(
                         route_scope,
@@ -541,6 +724,16 @@ class CentralGeneratedAssetRepository:
                             "evolution_excerpt", ""
                         ),
                         "module_terms": document.get("module_terms", []),
+                        "artifact_member_terms": [
+                            value
+                            for member in document.get("artifact_members", [])
+                            if isinstance(member, Mapping)
+                            for value in (
+                                member.get("title", ""),
+                                *(member.get("module_terms", []) or []),
+                            )
+                            if isinstance(value, str)
+                        ],
                         "tags": document.get("tags", []),
                         "intents": document.get("intents", []),
                         "question_types": document.get(
@@ -572,6 +765,42 @@ class CentralGeneratedAssetRepository:
                     document,
                     selector,
                 )
+                projection["design_artifact_members"] = [
+                    _json_clone(item)
+                    for item in document.get("artifact_members", [])
+                    if isinstance(item, Mapping)
+                ]
+                projection["design_artifact_member_count"] = int(
+                    document.get("artifact_member_count", 0) or 0
+                )
+                projection["design_artifact_members_truncated"] = bool(
+                    document.get("artifact_members_truncated", False)
+                )
+                projection["exact_selector"] = (
+                    validate_exact_resource_selector(
+                        {
+                            "selector_version": (
+                                EXACT_RESOURCE_SELECTOR_VERSION
+                            ),
+                            "plane": "generated",
+                            "resource_id": canonical_id,
+                            "canonical_resource_id": canonical_id,
+                            "canonical_revision": int(
+                                selector["exact_revision"]
+                            ),
+                            "content_digest": str(
+                                selector["content_hash"]
+                            ),
+                            "scope_ref": str(
+                                selector.get("scope_ref", "")
+                            ),
+                            "grant_id": str(
+                                selector.get("grant_id", "")
+                            ),
+                        },
+                        expected_resource_id=canonical_id,
+                    )
+                )
                 projection["score"] = float(score or 1)
                 projection["recommend_reason"] = (
                     "canonical_generated_exact_revision_match"
@@ -592,13 +821,55 @@ class CentralGeneratedAssetRepository:
             "candidate_scanned": candidate_scanned,
             "candidate_total_hint": candidate_total_hint,
             "truncated": truncated,
-            "index_kind": _GENERATED_SEARCH_INDEX_SCHEMA,
+            "index_kind": GENERATED_SEARCH_INDEX_SCHEMA,
             "search_engine": "canonical_generated_route_postings_index",
             "catalog_version": "generated:" + "|".join(versions),
             "permission_version": self._principal_partition(principal),
             "rerank": {
                 "used": False,
                 "reason": "deterministic_generated_index_search",
+            },
+        }
+
+    def _generated_search_source_materialized(
+        self,
+        route_scope: str,
+    ) -> bool:
+        try:
+            catalog = self._catalog(route_scope)
+        except Exception:
+            # An unreadable source catalog is never equivalent to an empty
+            # catalog; force the caller into the retryable unavailable state.
+            return True
+        return bool(
+            int(catalog.get("high_watermark", 0) or 0) > 0
+            or catalog.get("entries", [])
+        )
+
+    def _generated_search_unavailable_result(
+        self,
+        principal: AuthenticatedPrincipal,
+        versions: Sequence[str],
+        *,
+        reason: str,
+    ) -> dict[str, Any]:
+        return {
+            "status": "index_unavailable",
+            "reason": reason,
+            "retryable": True,
+            "resources": [],
+            "candidate_pool_size": 0,
+            "candidate_scan_budget": _GENERATED_SEARCH_CANDIDATE_BUDGET,
+            "candidate_scanned": 0,
+            "candidate_total_hint": 0,
+            "truncated": False,
+            "index_kind": GENERATED_SEARCH_INDEX_SCHEMA,
+            "search_engine": "canonical_generated_route_postings_index",
+            "catalog_version": "generated:" + "|".join(versions),
+            "permission_version": self._principal_partition(principal),
+            "rerank": {
+                "used": False,
+                "reason": "generated_search_index_unavailable",
             },
         }
 
@@ -620,20 +891,263 @@ class CentralGeneratedAssetRepository:
                 self._search_pointer_target(raw_scope),
                 {},
             )
+            generation_id = str(pointer.get("generation_id", ""))
             versions.append(
                 f"{raw_scope}:{int(pointer.get('catalog_high_watermark', 0) or 0)}:"
-                f"{pointer.get('generation_id', '')}"
+                f"{generation_id}"
             )
+            if (
+                not generation_id
+                or pointer.get("index_schema_version")
+                != GENERATED_SEARCH_INDEX_SCHEMA
+            ) and self._generated_search_source_materialized(raw_scope):
+                return {
+                    "status": "index_unavailable",
+                    "reason": (
+                        "generated_search_generation_unavailable:"
+                        f"{raw_scope}"
+                    ),
+                    "retryable": True,
+                    "catalog_version": "generated:" + "|".join(versions),
+                    "permission_version": self._principal_partition(
+                        principal
+                    ),
+                    "index_kind": GENERATED_SEARCH_INDEX_SCHEMA,
+                }
         return {
             "status": "ok",
+            "reason": "",
+            "retryable": False,
             "catalog_version": "generated:" + "|".join(versions),
             "permission_version": self._principal_partition(principal),
+            "index_kind": GENERATED_SEARCH_INDEX_SCHEMA,
+        }
+
+    def inspect_user_contributions(
+        self,
+        principal: AuthenticatedPrincipal,
+        target_user_id: str,
+        *,
+        limit: int = 20,
+        required_governed_scope_refs: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Return ACL-visible Design canonicals attributed to one user.
+
+        Recall is target-specific inside immutable ACL partitions, preventing
+        unrelated Design assets from starving the contributor's candidate
+        budget.  Every hit is then rechecked against the current authoritative
+        binding receipts, head/grant, immutable document revision and scope.
+        """
+
+        self._require_principal(principal)
+        normalized_target = str(target_user_id).strip().casefold()
+        if not _SAFE_ID.fullmatch(normalized_target):
+            raise GeneratedAssetValidationError(
+                "generated_contributor_user_id_invalid"
+            )
+        page_limit = max(1, min(50, int(limit)))
+        route_scope = "design_thinking"
+        pointer = self._read_active_json(
+            self._search_pointer_target(route_scope), {}
+        )
+        generation_id = str(pointer.get("generation_id", ""))
+        catalog_version = (
+            f"generated:{route_scope}:"
+            f"{int(pointer.get('catalog_high_watermark', 0) or 0)}:"
+            f"{generation_id}"
+        )
+        if (
+            not generation_id
+            or pointer.get("index_schema_version")
+            != GENERATED_SEARCH_INDEX_SCHEMA
+        ):
+            source_materialized = self._generated_search_source_materialized(
+                route_scope
+            )
+            return {
+                "status": (
+                    "index_unavailable"
+                    if source_materialized
+                    else "not_found"
+                ),
+                "reason": (
+                    "generated_search_generation_unavailable"
+                    if source_materialized
+                    else ""
+                ),
+                "retryable": source_materialized,
+                "target_user_id": normalized_target,
+                "resources": [],
+                "count": 0,
+                "candidate_scan_budget": (
+                    _GENERATED_SEARCH_CANDIDATE_BUDGET
+                ),
+                "candidate_scanned": 0,
+                "truncated": False,
+                "index_kind": GENERATED_SEARCH_INDEX_SCHEMA,
+                "catalog_version": catalog_version,
+                "permission_version": self._principal_partition(
+                    principal
+                ),
+                "source_plane": "design",
+                "does_not_return_raw_text": True,
+            }
+        recalled = self._generated_contributor_candidate_ids(
+            route_scope=route_scope,
+            generation_id=generation_id,
+            principal=principal,
+            contributor_user_id=normalized_target,
+            limit=_GENERATED_SEARCH_CANDIDATE_BUDGET,
+            required_governed_scope_refs=(
+                required_governed_scope_refs
+            ),
+        )
+        visible: list[dict[str, Any]] = []
+        candidate_scanned = 0
+        for canonical_id in recalled["canonical_resource_ids"]:
+            candidate_scanned += 1
+            entry = self.get_manifest(canonical_id)
+            if (
+                not isinstance(entry, Mapping)
+                or entry.get("route_scope") != route_scope
+                or entry.get("lifecycle_status", "active") != "active"
+            ):
+                continue
+            try:
+                contributor_user_ids = _generated_contributor_user_ids(
+                    entry
+                )
+            except GeneratedAssetValidationError:
+                continue
+            if normalized_target not in contributor_user_ids:
+                continue
+            selectors = [
+                selector
+                for selector in self._search_selectors_for_entry(
+                    principal, entry
+                )
+                if self._generated_scope_matches(
+                    "all",
+                    selector,
+                    required_governed_scope_refs=(
+                        required_governed_scope_refs
+                    ),
+                )
+            ]
+            if not selectors:
+                continue
+            document = self._read_active_json(
+                self._search_document_target(
+                    route_scope,
+                    generation_id,
+                    canonical_id,
+                ),
+                None,
+            )
+            indexed_contributors = (
+                document.get("contributor_user_ids", [])
+                if isinstance(document, Mapping)
+                else None
+            )
+            if (
+                not isinstance(document, Mapping)
+                or document.get("canonical_resource_id")
+                != canonical_id
+                or document.get("route_scope") != route_scope
+                or not isinstance(indexed_contributors, list)
+                or any(
+                    not isinstance(value, str)
+                    for value in indexed_contributors
+                )
+                or set(indexed_contributors)
+                != set(contributor_user_ids)
+            ):
+                continue
+            for selector in selectors:
+                if (
+                    int(document.get("canonical_revision", 0) or 0)
+                    != int(selector["exact_revision"])
+                    or str(document.get("canonical_content_hash", ""))
+                    != str(selector["content_hash"])
+                ):
+                    continue
+                projection = self._generated_resource_projection(
+                    principal,
+                    entry,
+                    document,
+                    selector,
+                )
+                projection["design_artifact_members"] = [
+                    _json_clone(item)
+                    for item in document.get("artifact_members", [])
+                    if isinstance(item, Mapping)
+                ]
+                projection["design_artifact_member_count"] = int(
+                    document.get("artifact_member_count", 0) or 0
+                )
+                projection["design_artifact_members_truncated"] = bool(
+                    document.get("artifact_members_truncated", False)
+                )
+                projection["contributor_user_id"] = normalized_target
+                projection["contribution_relation"] = (
+                    "canonical_generated_binding"
+                )
+                projection["exact_selector"] = (
+                    validate_exact_resource_selector(
+                        {
+                            "selector_version": (
+                                EXACT_RESOURCE_SELECTOR_VERSION
+                            ),
+                            "plane": "generated",
+                            "resource_id": canonical_id,
+                            "canonical_resource_id": canonical_id,
+                            "canonical_revision": int(
+                                selector["exact_revision"]
+                            ),
+                            "content_digest": str(
+                                selector["content_hash"]
+                            ),
+                            "scope_ref": str(
+                                selector.get("scope_ref", "")
+                            ),
+                            "grant_id": str(
+                                selector.get("grant_id", "")
+                            ),
+                        },
+                        expected_resource_id=canonical_id,
+                    )
+                )
+                visible.append(projection)
+                if len(visible) > page_limit:
+                    break
+            if len(visible) > page_limit:
+                break
+        has_more = len(visible) > page_limit
+        resources = visible[:page_limit]
+        return {
+            "status": "ok" if resources else "not_found",
+            "target_user_id": normalized_target,
+            "resources": resources,
+            "count": len(resources),
+            "candidate_scan_budget": (
+                _GENERATED_SEARCH_CANDIDATE_BUDGET
+            ),
+            "candidate_scanned": candidate_scanned,
+            "truncated": bool(recalled.get("truncated", False))
+            or has_more,
+            "index_kind": GENERATED_SEARCH_INDEX_SCHEMA,
+            "catalog_version": catalog_version,
+            "permission_version": self._principal_partition(principal),
+            "source_plane": "design",
+            "does_not_return_raw_text": True,
         }
 
     def get_visible_resource(
         self,
         principal: AuthenticatedPrincipal,
         canonical_resource_id: str,
+        *,
+        exact_selector: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         self._require_principal(principal)
         manifest = self.get_manifest(canonical_resource_id)
@@ -647,6 +1161,29 @@ class CentralGeneratedAssetRepository:
             # User cards have a richer, explicit Handbook selector contract.
             return None
         selectors = self._search_selectors_for_entry(principal, manifest)
+        if exact_selector is not None:
+            try:
+                validated_selector = validate_exact_resource_selector(
+                    exact_selector,
+                    expected_resource_id=canonical_resource_id,
+                )
+            except (TypeError, ValueError):
+                return None
+            if validated_selector["plane"] != "generated":
+                return None
+            # Scope/grant is the authorization boundary.  If that current
+            # binding is still authorized, hydrate the current projection and
+            # let the HTTP exact-selector comparator report revision/hash
+            # drift as ``stale``.  Filtering on the stale revision here would
+            # collapse a known selected resource into ``not_found``.
+            selectors = [
+                item
+                for item in selectors
+                if str(item.get("scope_ref", ""))
+                == str(validated_selector["scope_ref"])
+                and str(item.get("grant_id", ""))
+                == str(validated_selector["grant_id"])
+            ]
         if len(selectors) != 1:
             return None
         pointer = self._read_active_json(
@@ -657,7 +1194,7 @@ class CentralGeneratedAssetRepository:
         if (
             not generation_id
             or pointer.get("index_schema_version")
-            != _GENERATED_SEARCH_INDEX_SCHEMA
+            != GENERATED_SEARCH_INDEX_SCHEMA
         ):
             return None
         document = self._read_active_json(
@@ -683,6 +1220,137 @@ class CentralGeneratedAssetRepository:
             document,
             selector,
         )
+
+    def resolve_exact_design_artifact_member(
+        self,
+        principal: AuthenticatedPrincipal,
+        *,
+        parent_exact_selector: Mapping[str, Any],
+        member_canonical_view_id: str,
+    ) -> dict[str, Any]:
+        """Resolve one member from the exact immutable parent revision.
+
+        This is deliberately narrower than a Generated read.  It rechecks the
+        current head/grant selected by search, but never reads the parent body.
+        The member must exist in that exact revision's manifest snapshot; the
+        mutable current Manifest is not allowed to supply or advance it.
+        """
+
+        self._require_principal(principal)
+        if not re.fullmatch(r"cview_[A-Za-z0-9_.-]{1,185}", member_canonical_view_id):
+            raise GeneratedAssetValidationError(
+                "design_member_canonical_view_id_invalid"
+            )
+        validated = validate_exact_resource_selector(
+            parent_exact_selector,
+            expected_resource_id=str(
+                parent_exact_selector.get("resource_id", "")
+            ),
+        )
+        if validated["plane"] != "generated":
+            raise GeneratedAssetValidationError(
+                "design_member_parent_generated_selector_required"
+            )
+        canonical_id = str(validated["canonical_resource_id"])
+        manifest = self.get_manifest(canonical_id)
+        if (
+            not isinstance(manifest, Mapping)
+            or manifest.get("lifecycle_status", "active") != "active"
+            or manifest.get("route_scope") != "design_thinking"
+            or manifest.get("resource_type") != "design_evolution"
+        ):
+            raise GeneratedAssetAuthorizationError(
+                "design_member_parent_not_available"
+            )
+
+        exact_revision = int(validated["canonical_revision"])
+        exact_hash = str(validated["content_digest"])
+        metadata = self.get_revision_metadata(canonical_id, exact_revision)
+        if (
+            not isinstance(metadata, Mapping)
+            or str(metadata.get("canonical_content_hash", "")) != exact_hash
+        ):
+            raise GeneratedAssetConflictError(
+                "design_member_parent_selector_stale"
+            )
+
+        current = self._search_selectors_for_entry(principal, manifest)
+        selected = [
+            item
+            for item in current
+            if int(item.get("exact_revision", 0) or 0) == exact_revision
+            and str(item.get("content_hash", "")) == exact_hash
+            and str(item.get("scope_ref", ""))
+            == str(validated["scope_ref"])
+            and str(item.get("grant_id", ""))
+            == str(validated["grant_id"])
+        ]
+        if len(selected) != 1:
+            if current:
+                raise GeneratedAssetConflictError(
+                    "design_member_parent_selector_stale"
+                )
+            raise GeneratedAssetAuthorizationError(
+                "design_member_parent_permission_required"
+            )
+
+        snapshot = metadata.get("revision_manifest_snapshot")
+        if (
+            not isinstance(snapshot, Mapping)
+            or snapshot.get("route_scope") != "design_thinking"
+            or snapshot.get("resource_type") != "design_evolution"
+        ):
+            raise GeneratedAssetConflictError(
+                "design_member_parent_revision_manifest_invalid"
+            )
+        raw_members = snapshot.get("artifact_members")
+        if not isinstance(raw_members, list):
+            raise GeneratedAssetConflictError(
+                "design_member_parent_revision_members_invalid"
+            )
+        matching = []
+        for raw_member in raw_members:
+            if not isinstance(raw_member, Mapping):
+                continue
+            artifact_ref = raw_member.get("artifact_ref")
+            if not isinstance(artifact_ref, Mapping):
+                continue
+            if str(artifact_ref.get("artifact_view_id", "")) == member_canonical_view_id:
+                matching.append(raw_member)
+        if len(matching) != 1:
+            raise GeneratedAssetAuthorizationError(
+                "design_member_not_in_exact_parent_revision"
+            )
+        member = matching[0]
+        artifact_ref = member.get("artifact_ref")
+        assert isinstance(artifact_ref, Mapping)
+        parent_scope_ref = str(snapshot.get("governed_scope_ref", ""))
+        digest = str(member.get("full_version_digest", ""))
+        if (
+            artifact_ref.get("identity_kind") != "canonical_artifact"
+            or not str(artifact_ref.get("artifact_id", "")).startswith("cart_")
+            or str(artifact_ref.get("artifact_view_id", ""))
+            != member_canonical_view_id
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None
+            or not parent_scope_ref
+            or str(member.get("governed_scope_ref", "")) != parent_scope_ref
+            or (
+                bool(validated["scope_ref"])
+                and str(validated["scope_ref"]) != parent_scope_ref
+            )
+        ):
+            raise GeneratedAssetConflictError(
+                "design_member_parent_revision_contract_invalid"
+            )
+        compact = _compact_design_artifact_member(member)
+        if compact is None:
+            raise GeneratedAssetConflictError(
+                "design_member_parent_revision_contract_invalid"
+            )
+        return {
+            "parent_exact_selector": dict(validated),
+            "member": compact,
+        }
 
     def read_change_feed(
         self,
@@ -817,8 +1485,20 @@ class CentralGeneratedAssetRepository:
             or self.allocate_canonical_resource_id()
         )
         self._validate_id(canonical_id, "canonical_resource_id")
-        manifest_before = self.get_manifest(canonical_id)
-        heads_before = self.get_heads(canonical_id)
+        manifest_before, manifest_before_hash = self._read_active_json_with_hash(
+            self._manifest_target(canonical_id),
+            None,
+        )
+        heads_before, heads_before_hash = self._read_active_json_with_hash(
+            self._heads_target(canonical_id),
+            {
+                "canonical_resource_id": canonical_id,
+                "generation": 0,
+                "latest_owner": None,
+                "latest_owner_confirmed": None,
+                "latest_shared": {},
+            },
+        )
         if manifest_before:
             self._validate_existing_identity(proposal_value, manifest_before)
             self._authorize_manifest(
@@ -836,6 +1516,11 @@ class CentralGeneratedAssetRepository:
         current_ref = self._write_head_ref(heads_before, head_name, grant_id)
         current_revision = int(current_ref.get("canonical_revision", 0) or 0) if current_ref else 0
         current_hash = str(current_ref.get("canonical_content_hash", "")) if current_ref else ""
+        self._require_observed_target_is_current(
+            decision_value,
+            canonical_resource_id=canonical_id,
+            current_ref=current_ref,
+        )
         input_base_revision = int(proposal_value.get("base_canonical_revision", 0) or 0)
         input_base_hash = str(proposal_value.get("base_canonical_content_hash", ""))
         base_matches = input_base_revision == current_revision and input_base_hash == current_hash
@@ -880,6 +1565,13 @@ class CentralGeneratedAssetRepository:
                 reason=decision_value.reason or "proposal_already_absorbed",
                 head_name=head_name,
                 grant_id=grant_id,
+                actual_candidate_id=decision_value.actual_candidate_id,
+                observed_target_revision=(
+                    decision_value.observed_target_revision
+                ),
+                observed_target_content_hash=(
+                    decision_value.observed_target_content_hash
+                ),
             )
             return self._commit_no_revision_receipt(
                 principal,
@@ -945,8 +1637,23 @@ class CentralGeneratedAssetRepository:
             acl_partition,
             manifest_before,
         )
-        catalog_before = self._catalog(route_scope)
-        feed_before = self._feed_state(route_scope)
+        catalog_before, catalog_before_hash = self._read_active_json_with_hash(
+            self._catalog_target(route_scope),
+            {
+                "route_scope": route_scope,
+                "catalog_revision": 0,
+                "high_watermark": 0,
+                "entries": [],
+            },
+        )
+        feed_before, feed_before_hash = self._read_active_json_with_hash(
+            self._feed_state_target(route_scope),
+            {
+                "route_scope": route_scope,
+                "retention_floor": 1,
+                "high_watermark": 0,
+            },
+        )
         change_cursor = max(
             int(catalog_before.get("high_watermark", 0) or 0),
             int(feed_before.get("high_watermark", 0) or 0),
@@ -986,6 +1693,12 @@ class CentralGeneratedAssetRepository:
         search_metadata: dict[str, Any] = {}
         search_commit_objects: list[CommitObject] = []
         if _generated_route_search_enabled(route_scope):
+            _search_pointer_before, search_pointer_before_hash = (
+                self._read_active_json_with_hash(
+                    self._search_pointer_target(route_scope),
+                    {},
+                )
+            )
             search_objects, search_metadata, search_pointer = (
                 self._build_search_generation(
                     route_scope,
@@ -996,9 +1709,10 @@ class CentralGeneratedAssetRepository:
             )
             search_commit_objects = [
                 *search_objects,
-                self._mutable_json_object(
+                self._mutable_json_object_at_hash(
                     self._search_pointer_target(route_scope),
                     search_pointer,
+                    search_pointer_before_hash,
                 ),
             ]
         objects = [
@@ -1020,14 +1734,29 @@ class CentralGeneratedAssetRepository:
                 role="timeline",
                 immutable=True,
             ),
-            self._mutable_json_object(
+            self._mutable_json_object_at_hash(
                 self._revision_access_target(canonical_id, revision_number),
                 revision_access,
+                "",
             ),
-            self._mutable_json_object(self._heads_target(canonical_id), heads_after),
-            self._mutable_json_object(self._manifest_target(canonical_id), manifest_after),
-            self._mutable_json_object(self._catalog_target(route_scope), catalog_after),
-            self._mutable_json_object(self._feed_state_target(route_scope), feed_after),
+            self._mutable_json_object_at_hash(
+                self._heads_target(canonical_id), heads_after, heads_before_hash
+            ),
+            self._mutable_json_object_at_hash(
+                self._manifest_target(canonical_id),
+                manifest_after,
+                manifest_before_hash,
+            ),
+            self._mutable_json_object_at_hash(
+                self._catalog_target(route_scope),
+                catalog_after,
+                catalog_before_hash,
+            ),
+            self._mutable_json_object_at_hash(
+                self._feed_state_target(route_scope),
+                feed_after,
+                feed_before_hash,
+            ),
             CommitObject.from_json(
                 self._feed_change_target(route_scope, change_cursor),
                 change,
@@ -1042,27 +1771,66 @@ class CentralGeneratedAssetRepository:
             ),
             *search_commit_objects,
         ]
-        commit_id = _commit_id(proposal_id, payload_hash, f"projection-{_projection_retry}")
+        canonical_base = {
+            "input_revision": input_base_revision,
+            "input_content_hash": input_base_hash,
+            "actual_revision": current_revision,
+            "actual_content_hash": current_hash,
+        }
+        head_update = {
+            "head_name": head_name,
+            "grant_id": grant_id,
+            **ref.as_dict(),
+        }
+        manifest_update = {
+            "canonical_resource_id": canonical_id,
+            "revision": revision_number,
+        }
+        plan_metadata = {
+            "route_scope": route_scope,
+            "change_cursor": change_cursor,
+        }
+        commit_id = _commit_id(
+            proposal_id,
+            payload_hash,
+            "projection-"
+            + _commit_variant_token(
+                objects,
+                receipt_payload=receipt,
+                canonical_base=canonical_base,
+                head_update=head_update,
+                manifest_update=manifest_update,
+                search_generation=search_metadata,
+                metadata=plan_metadata,
+            ),
+        )
         plan = CommitPlan(
             commit_id=commit_id,
             proposal_id=proposal_id,
             proposal_payload_hash=payload_hash,
             objects=tuple(objects),
             receipt_payload=receipt,
-            canonical_base={
-                "input_revision": input_base_revision,
-                "input_content_hash": input_base_hash,
-                "actual_revision": current_revision,
-                "actual_content_hash": current_hash,
-            },
-            head_update={"head_name": head_name, "grant_id": grant_id, **ref.as_dict()},
-            manifest_update={"canonical_resource_id": canonical_id, "revision": revision_number},
+            canonical_base=canonical_base,
+            head_update=head_update,
+            manifest_update=manifest_update,
             search_generation=search_metadata,
-            metadata={"route_scope": route_scope, "change_cursor": change_cursor},
+            metadata=plan_metadata,
         )
         try:
             journal = self.coordinator.execute(plan)
         except CommitCasConflictError as exc:
+            observed_target_controls = {
+                self._heads_target(canonical_id),
+                self._manifest_target(canonical_id),
+                self._revision_access_target(canonical_id, revision_number),
+            }
+            if (
+                self._decision_has_observed_target(decision_value)
+                and exc.target_path in observed_target_controls
+            ):
+                raise GeneratedDecisionStaleError(
+                    "generated_semantic_decision_target_advanced"
+                ) from exc
             retryable_controls = {
                 self._catalog_target(route_scope),
                 self._feed_state_target(route_scope),
@@ -1101,7 +1869,24 @@ class CentralGeneratedAssetRepository:
         _control_retry: int = 0,
     ) -> dict[str, Any]:
         route_scope = str(proposal["route_scope"])
-        manifest = self.get_manifest(canonical_resource_id) if canonical_resource_id else None
+        manifest_hash = ""
+        heads_before: dict[str, Any] = {}
+        manifest = None
+        if canonical_resource_id:
+            manifest, manifest_hash = self._read_active_json_with_hash(
+                self._manifest_target(canonical_resource_id),
+                None,
+            )
+            heads_before, _heads_before_hash = self._read_active_json_with_hash(
+                self._heads_target(canonical_resource_id),
+                {
+                    "canonical_resource_id": canonical_resource_id,
+                    "generation": 0,
+                    "latest_owner": None,
+                    "latest_owner_confirmed": None,
+                    "latest_shared": {},
+                },
+            )
         if canonical_resource_id and not manifest:
             raise FileNotFoundError("canonical_generated_asset_not_found")
         if manifest:
@@ -1111,8 +1896,38 @@ class CentralGeneratedAssetRepository:
                 "propose",
                 scope_ref=str(manifest.get("governed_scope_ref", "")),
             )
-        feed_before = self._feed_state(route_scope)
-        catalog_before = self._catalog(route_scope)
+            current_head_name, current_grant_id = self._resolve_write_head(
+                proposal,
+                decision,
+                manifest,
+            )
+            current_ref = self._write_head_ref(
+                heads_before,
+                current_head_name,
+                current_grant_id,
+            )
+        self._require_observed_target_is_current(
+            decision,
+            canonical_resource_id=canonical_resource_id,
+            current_ref=current_ref,
+        )
+        feed_before, feed_before_hash = self._read_active_json_with_hash(
+            self._feed_state_target(route_scope),
+            {
+                "route_scope": route_scope,
+                "retention_floor": 1,
+                "high_watermark": 0,
+            },
+        )
+        catalog_before, catalog_before_hash = self._read_active_json_with_hash(
+            self._catalog_target(route_scope),
+            {
+                "route_scope": route_scope,
+                "catalog_revision": 0,
+                "high_watermark": 0,
+                "entries": [],
+            },
+        )
         cursor = max(
             int(feed_before.get("high_watermark", 0) or 0),
             int(catalog_before.get("high_watermark", 0) or 0),
@@ -1161,8 +1976,42 @@ class CentralGeneratedAssetRepository:
             "high_watermark": cursor,
             "updated_at": now_iso(),
         }
+        search_commit_objects: list[CommitObject] = []
+        if (
+            manifest
+            and catalog_after is not None
+            and _generated_route_search_enabled(route_scope)
+        ):
+            _search_pointer_before, search_pointer_before_hash = (
+                self._read_active_json_with_hash(
+                    self._search_pointer_target(route_scope),
+                    {},
+                )
+            )
+            search_objects, _search_metadata, search_pointer = (
+                self._build_search_generation(
+                    route_scope,
+                    catalog_after,
+                    canonical_resource_id,
+                    dict(
+                        visible_manifest.get("search_projection", {})
+                    ),
+                )
+            )
+            search_commit_objects = [
+                *search_objects,
+                self._mutable_json_object_at_hash(
+                    self._search_pointer_target(route_scope),
+                    search_pointer,
+                    search_pointer_before_hash,
+                ),
+            ]
         objects: list[CommitObject] = [
-            self._mutable_json_object(self._feed_state_target(route_scope), feed_after),
+            self._mutable_json_object_at_hash(
+                self._feed_state_target(route_scope),
+                feed_after,
+                feed_before_hash,
+            ),
             CommitObject.from_json(
                 self._feed_change_target(route_scope, cursor),
                 change,
@@ -1175,27 +2024,47 @@ class CentralGeneratedAssetRepository:
                 role="terminal_receipt",
                 immutable=True,
             ),
+            *search_commit_objects,
         ]
         if manifest and catalog_after is not None:
             objects.extend([
-                self._mutable_json_object(self._manifest_target(canonical_resource_id), visible_manifest),
-                self._mutable_json_object(self._catalog_target(route_scope), catalog_after),
+                self._mutable_json_object_at_hash(
+                    self._manifest_target(canonical_resource_id),
+                    visible_manifest,
+                    manifest_hash,
+                ),
+                self._mutable_json_object_at_hash(
+                    self._catalog_target(route_scope),
+                    catalog_after,
+                    catalog_before_hash,
+                ),
             ])
-        plan = CommitPlan(
-            commit_id=_commit_id(
-                str(proposal["proposal_id"]),
-                str(proposal["proposal_payload_hash"]),
-                f"receipt-{_control_retry}",
+        canonical_base = {
+            "input_revision": int(
+                proposal.get("base_canonical_revision", 0) or 0
             ),
+            "actual_revision": ref.canonical_revision if ref else 0,
+        }
+        plan_metadata = {"route_scope": route_scope, "change_cursor": cursor}
+        commit_id = _commit_id(
+            str(proposal["proposal_id"]),
+            str(proposal["proposal_payload_hash"]),
+            "receipt-"
+            + _commit_variant_token(
+                objects,
+                receipt_payload=receipt,
+                canonical_base=canonical_base,
+                metadata=plan_metadata,
+            ),
+        )
+        plan = CommitPlan(
+            commit_id=commit_id,
             proposal_id=str(proposal["proposal_id"]),
             proposal_payload_hash=str(proposal["proposal_payload_hash"]),
             objects=tuple(objects),
             receipt_payload=receipt,
-            canonical_base={
-                "input_revision": int(proposal.get("base_canonical_revision", 0) or 0),
-                "actual_revision": ref.canonical_revision if ref else 0,
-            },
-            metadata={"route_scope": route_scope, "change_cursor": cursor},
+            canonical_base=canonical_base,
+            metadata=plan_metadata,
         )
         try:
             return dict(self.coordinator.execute(plan)["receipt_payload"])
@@ -1204,8 +2073,21 @@ class CentralGeneratedAssetRepository:
                 self._feed_state_target(route_scope),
                 self._catalog_target(route_scope),
             }
+            if _generated_route_search_enabled(route_scope):
+                retryable.add(
+                    self._search_pointer_target(route_scope)
+                )
             if canonical_resource_id:
                 retryable.add(self._manifest_target(canonical_resource_id))
+            if (
+                canonical_resource_id
+                and self._decision_has_observed_target(decision)
+                and exc.target_path
+                == self._manifest_target(canonical_resource_id)
+            ):
+                raise GeneratedDecisionStaleError(
+                    "generated_semantic_decision_target_advanced"
+                ) from exc
             if exc.target_path in retryable and _control_retry < 5:
                 current_heads = self.get_heads(canonical_resource_id) if canonical_resource_id else {}
                 current_manifest = self.get_manifest(canonical_resource_id) if canonical_resource_id else None
@@ -1247,7 +2129,65 @@ class CentralGeneratedAssetRepository:
         _control_retry: int = 0,
     ) -> dict[str, Any]:
         route_scope = str(proposal["route_scope"])
-        feed_before = self._feed_state(route_scope)
+        self._require_observed_target_is_current(
+            decision,
+            canonical_resource_id=canonical_resource_id,
+            current_ref=current_ref,
+        )
+        target_guard_objects: list[CommitObject] = []
+        if self._decision_has_observed_target(decision):
+            guarded_manifest, guarded_manifest_hash = (
+                self._read_active_json_with_hash(
+                    self._manifest_target(canonical_resource_id),
+                    None,
+                )
+            )
+            if not isinstance(guarded_manifest, Mapping):
+                raise GeneratedDecisionStaleError(
+                    "generated_semantic_decision_target_advanced"
+                )
+            guarded_heads, _guarded_heads_hash = (
+                self._read_active_json_with_hash(
+                    self._heads_target(canonical_resource_id),
+                    {
+                        "canonical_resource_id": canonical_resource_id,
+                        "generation": 0,
+                        "latest_owner": None,
+                        "latest_owner_confirmed": None,
+                        "latest_shared": {},
+                    },
+                )
+            )
+            guarded_head_name, guarded_grant_id = self._resolve_write_head(
+                proposal,
+                decision,
+                guarded_manifest,
+            )
+            current_ref = self._write_head_ref(
+                guarded_heads,
+                guarded_head_name,
+                guarded_grant_id,
+            )
+            self._require_observed_target_is_current(
+                decision,
+                canonical_resource_id=canonical_resource_id,
+                current_ref=current_ref,
+            )
+            target_guard_objects.append(
+                self._mutable_json_object_at_hash(
+                    self._manifest_target(canonical_resource_id),
+                    guarded_manifest,
+                    guarded_manifest_hash,
+                )
+            )
+        feed_before, feed_before_hash = self._read_active_json_with_hash(
+            self._feed_state_target(route_scope),
+            {
+                "route_scope": route_scope,
+                "retention_floor": 1,
+                "high_watermark": 0,
+            },
+        )
         cursor = int(feed_before.get("high_watermark", 0) or 0) + 1
         receipt = self._receipt(
             proposal,
@@ -1308,40 +2248,73 @@ class CentralGeneratedAssetRepository:
             "updated_at": now_iso(),
         }
         proposal_id = str(proposal["proposal_id"])
+        objects = (
+            *target_guard_objects,
+            self._mutable_json_object_at_hash(
+                self._feed_state_target(route_scope),
+                feed_after,
+                feed_before_hash,
+            ),
+            CommitObject.from_json(
+                self._feed_change_target(route_scope, cursor),
+                change,
+                role="change_feed",
+                immutable=True,
+            ),
+            self._mutable_json_object(
+                self._review_target(route_scope, proposal_id),
+                review,
+            ),
+            CommitObject.from_json(
+                self._receipt_target(route_scope, proposal_id),
+                receipt,
+                role="terminal_receipt",
+                immutable=True,
+            ),
+        )
+        canonical_base = {
+            "input_revision": int(
+                proposal.get("base_canonical_revision", 0) or 0
+            ),
+            "actual_revision": int(
+                (current_ref or {}).get("canonical_revision", 0) or 0
+            ),
+        }
+        plan_metadata = {
+            "route_scope": route_scope,
+            "change_cursor": cursor,
+            "review_required": True,
+        }
         plan = CommitPlan(
             commit_id=_commit_id(
                 proposal_id,
                 str(proposal["proposal_payload_hash"]),
-                f"review-{_control_retry}",
+                "review-"
+                + _commit_variant_token(
+                    objects,
+                    receipt_payload=receipt,
+                    canonical_base=canonical_base,
+                    metadata=plan_metadata,
+                ),
             ),
             proposal_id=proposal_id,
             proposal_payload_hash=str(proposal["proposal_payload_hash"]),
-            objects=(
-                self._mutable_json_object(self._feed_state_target(route_scope), feed_after),
-                CommitObject.from_json(
-                    self._feed_change_target(route_scope, cursor),
-                    change,
-                    role="change_feed",
-                    immutable=True,
-                ),
-                self._mutable_json_object(self._review_target(route_scope, proposal_id), review),
-                CommitObject.from_json(
-                    self._receipt_target(route_scope, proposal_id),
-                    receipt,
-                    role="terminal_receipt",
-                    immutable=True,
-                ),
-            ),
+            objects=objects,
             receipt_payload=receipt,
-            canonical_base={
-                "input_revision": int(proposal.get("base_canonical_revision", 0) or 0),
-                "actual_revision": int((current_ref or {}).get("canonical_revision", 0) or 0),
-            },
-            metadata={"route_scope": route_scope, "change_cursor": cursor, "review_required": True},
+            canonical_base=canonical_base,
+            metadata=plan_metadata,
         )
         try:
             return dict(self.coordinator.execute(plan)["receipt_payload"])
         except CommitCasConflictError as exc:
+            if (
+                self._decision_has_observed_target(decision)
+                and exc.target_path
+                == self._manifest_target(canonical_resource_id)
+            ):
+                raise GeneratedDecisionStaleError(
+                    "generated_semantic_decision_target_advanced"
+                ) from exc
             if exc.target_path == self._feed_state_target(route_scope) and _control_retry < 5:
                 return self._commit_review_receipt(
                     principal,
@@ -1687,6 +2660,9 @@ class CentralGeneratedAssetRepository:
             if not scope_ref:
                 raise GeneratedAssetValidationError("generated_share_scope_required")
             expected_acl_version = int(value.get("expected_acl_version", 0) or 0)
+            expected_scope_lifecycle_epoch = int(
+                value.get("expected_scope_lifecycle_epoch", 0) or 0
+            )
             member_user_ids = list(value.get("member_user_ids", []))
             if self.scope_directory is not None:
                 scope = self.scope_directory.authorize_governed_scope(
@@ -1694,7 +2670,7 @@ class CentralGeneratedAssetRepository:
                     scope_ref,
                     "share",
                     expected_acl_version,
-                    int(value.get("expected_scope_lifecycle_epoch", 0) or 0),
+                    expected_scope_lifecycle_epoch,
                 )
                 member_user_ids = sorted(set(scope.owner_user_ids + scope.member_user_ids))
             elif principal.user_id not in set(member_user_ids):
@@ -1704,8 +2680,8 @@ class CentralGeneratedAssetRepository:
                 metadata,
                 scope_ref=scope_ref,
                 expected_acl_version=expected_acl_version,
-                expected_scope_lifecycle_epoch=int(
-                    value.get("expected_scope_lifecycle_epoch", 0) or 0
+                expected_scope_lifecycle_epoch=(
+                    expected_scope_lifecycle_epoch
                 ),
             )
             grants_for_scope = [
@@ -1806,6 +2782,9 @@ class CentralGeneratedAssetRepository:
                 "canonical_revision": exact_revision,
                 "canonical_content_hash": exact_hash,
                 "acl_version": expected_acl_version,
+                "scope_lifecycle_epoch": (
+                    expected_scope_lifecycle_epoch
+                ),
                 "member_user_ids": sorted(set(member_user_ids)),
                 "state": "active",
             }
@@ -1818,6 +2797,9 @@ class CentralGeneratedAssetRepository:
                 "exact_revision": exact_revision,
                 "content_hash": exact_hash,
                 "acl_version": expected_acl_version,
+                "scope_lifecycle_epoch": (
+                    expected_scope_lifecycle_epoch
+                ),
                 "member_user_ids": sorted(set(member_user_ids)),
                 "state": "active",
             }
@@ -2723,6 +3705,9 @@ class CentralGeneratedAssetRepository:
                     scope_ref,
                     operation,
                     int(grant.get("acl_version", 0) or 0),
+                    int(
+                        grant.get("scope_lifecycle_epoch", 0) or 0
+                    ),
                 )
                 return
             if not any(principal.user_id in set(item.get("member_user_ids", [])) for item in grants):
@@ -2836,6 +3821,61 @@ class CentralGeneratedAssetRepository:
         grant_id = decision.grant_id or _grant_id(str(partition.get("scope_ref", "")))
         return head_name, grant_id
 
+    @staticmethod
+    def _decision_observed_target_ref(
+        decision: GeneratedRouteDecision,
+    ) -> CanonicalRevisionRef | None:
+        revision = decision.observed_target_revision
+        content_hash = decision.observed_target_content_hash
+        if isinstance(revision, bool) or not isinstance(revision, int):
+            raise GeneratedAssetValidationError(
+                "generated_decision_observed_target_revision_invalid"
+            )
+        if revision == 0 and not content_hash:
+            return None
+        if revision < 1 or re.fullmatch(
+            r"sha256:[0-9a-f]{64}",
+            str(content_hash),
+        ) is None:
+            raise GeneratedAssetValidationError(
+                "generated_decision_observed_target_ref_invalid"
+            )
+        if not decision.actual_candidate_id:
+            raise GeneratedAssetValidationError(
+                "generated_decision_observed_target_id_required"
+            )
+        return CanonicalRevisionRef(revision, str(content_hash))
+
+    @classmethod
+    def _require_observed_target_is_current(
+        cls,
+        decision: GeneratedRouteDecision,
+        *,
+        canonical_resource_id: str,
+        current_ref: Mapping[str, Any] | None,
+    ) -> None:
+        observed = cls._decision_observed_target_ref(decision)
+        if observed is None:
+            return
+        if (
+            decision.actual_candidate_id != canonical_resource_id
+            or current_ref is None
+            or int(current_ref.get("canonical_revision", 0) or 0)
+            != observed.canonical_revision
+            or str(current_ref.get("canonical_content_hash", ""))
+            != observed.canonical_content_hash
+        ):
+            raise GeneratedDecisionStaleError(
+                "generated_semantic_decision_target_advanced"
+            )
+
+    @classmethod
+    def _decision_has_observed_target(
+        cls,
+        decision: GeneratedRouteDecision,
+    ) -> bool:
+        return cls._decision_observed_target_ref(decision) is not None
+
     def _write_head_ref(
         self,
         heads: Mapping[str, Any],
@@ -2863,6 +3903,12 @@ class CentralGeneratedAssetRepository:
                 "grant_id": grant_id,
                 "scope_ref": partition.get("scope_ref", ""),
                 "acl_version": int(partition.get("acl_version", 0) or 0),
+                "scope_lifecycle_epoch": int(
+                    partition.get("lifecycle_epoch", 0) or 0
+                ),
+                "member_user_ids": list(
+                    partition.get("member_user_ids", [])
+                ),
                 "state": "active",
             }
             heads["latest_shared"] = shared
@@ -2882,6 +3928,9 @@ class CentralGeneratedAssetRepository:
             "grant_id": grant_id,
             "scope_ref": partition.get("scope_ref", ""),
             "acl_version": int(partition.get("acl_version", 0) or 0),
+            "scope_lifecycle_epoch": int(
+                partition.get("lifecycle_epoch", 0) or 0
+            ),
             "state": "active",
         }]
 
@@ -2902,6 +3951,9 @@ class CentralGeneratedAssetRepository:
                 "exact_revision": revision,
                 "content_hash": content_hash,
                 "acl_version": int(partition.get("acl_version", 0) or 0),
+                "scope_lifecycle_epoch": int(
+                    partition.get("lifecycle_epoch", 0) or 0
+                ),
                 "member_user_ids": list(partition.get("member_user_ids", [])),
                 "state": "active",
             }
@@ -3033,13 +4085,14 @@ class CentralGeneratedAssetRepository:
         receipt: Mapping[str, Any],
     ) -> list[dict[str, Any]]:
         rows = [
-            _json_clone(item)
-            for item in (previous_manifest or {}).get("binding_receipts", [])
+            item
+            for item in _generated_binding_receipts(previous_manifest or {})
             if item.get("proposal_id") != proposal.get("proposal_id")
         ]
         rows.append({
             "proposal_id": proposal.get("proposal_id", ""),
             "proposal_payload_hash": proposal.get("proposal_payload_hash", ""),
+            "owner_user_id": proposal.get("owner_user_id", ""),
             "origin_endpoint_id": proposal.get("origin_endpoint_id", ""),
             "local_resource_id": proposal.get("local_resource_id", ""),
             "local_revision": int(proposal.get("local_revision", 0) or 0),
@@ -3093,15 +4146,32 @@ class CentralGeneratedAssetRepository:
             canonical_revision = int(
                 entry.get("latest_canonical_revision", 0) or 0
             )
+            compact_members = _compact_design_artifact_members(
+                entry.get("artifact_members", [])
+            )
             document = {
                 "canonical_resource_id": resource_id,
                 "route_scope": entry.get("route_scope", ""),
                 "resource_type": entry.get("resource_type", ""),
+                "contributor_user_ids": _generated_contributor_user_ids(
+                    entry
+                ),
                 "governed_scope_ref": entry.get("governed_scope_ref", ""),
                 "subject": projection.get("subject", entry.get("title", "")),
                 "summary": projection.get("summary", entry.get("summary", "")),
                 "evolution_excerpt": projection.get("evolution_excerpt", entry.get("evolution_excerpt", "")),
                 "module_terms": projection.get("module_terms", entry.get("module_terms", [])),
+                "artifact_members": compact_members,
+                "artifact_member_count": len(
+                    entry.get("artifact_members", [])
+                    if isinstance(entry.get("artifact_members"), list)
+                    else []
+                ),
+                "artifact_members_truncated": len(
+                    entry.get("artifact_members", [])
+                    if isinstance(entry.get("artifact_members"), list)
+                    else []
+                ) > len(compact_members),
                 "tags": projection.get("tags", entry.get("tags", [])),
                 "intents": projection.get("intents", entry.get("intents", [])),
                 "question_types": projection.get("question_types", []),
@@ -3169,7 +4239,7 @@ class CentralGeneratedAssetRepository:
             CommitObject.from_json(
                 self._search_generation_target(route_scope, generation_id),
                 {
-                    "index_schema_version": _GENERATED_SEARCH_INDEX_SCHEMA,
+                    "index_schema_version": GENERATED_SEARCH_INDEX_SCHEMA,
                     "generation_id": generation_id,
                     "base_generation_id": base_generation_id,
                     "route_scope": route_scope,
@@ -3188,7 +4258,7 @@ class CentralGeneratedAssetRepository:
         }
         pointer = {
             **metadata,
-            "index_schema_version": _GENERATED_SEARCH_INDEX_SCHEMA,
+            "index_schema_version": GENERATED_SEARCH_INDEX_SCHEMA,
             "route_scope": route_scope,
             "document_count": document_count,
             "catalog_high_watermark": int(
@@ -3414,12 +4484,13 @@ class CentralGeneratedAssetRepository:
         principal: AuthenticatedPrincipal,
         posting_terms: Sequence[str],
         limit: int,
+        required_governed_scope_refs: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Read a fixed-size candidate set from one immutable generation.
 
-        The index carries only coarse owner/shared recall partitions.  Exact
-        scope membership, grant state, revision and content hash are still
-        authorized from canonical records after this method returns.
+        Central shared recall is partitioned by the exact current Scope ACL
+        version and lifecycle epoch.  A stale grant therefore cannot consume
+        the bounded candidate window before canonical re-authorization.
         """
 
         page_limit = max(
@@ -3436,7 +4507,50 @@ class CentralGeneratedAssetRepository:
                 "truncated": False,
             }
         uri = path.as_uri() + "?mode=ro&immutable=1"
-        partitions = [f"owner:{principal.user_id}", "shared"]
+        requested_scope_refs = (
+            None
+            if required_governed_scope_refs is None
+            else {
+                str(scope_ref).strip()
+                for scope_ref in required_governed_scope_refs
+                if str(scope_ref).strip()
+            }
+        )
+        if self.scope_directory is not None:
+            authorized = self.scope_directory.collect_authorized_governed_scopes(
+                principal,
+                "read",
+            )
+            partitions = (
+                [f"owner:{principal.user_id}"]
+                if requested_scope_refs is None
+                else []
+            )
+            partitions.extend(
+                _generated_authorized_scope_partitions(
+                    authorized.get("items", []),
+                    requested_scope_refs=requested_scope_refs,
+                )
+            )
+        elif requested_scope_refs is None:
+            # Standalone repositories have no central scope authority.  Their
+            # closed index uses the proposal's exact member projection rather
+            # than a global shared bucket.
+            partitions = [
+                f"owner:{principal.user_id}",
+                f"member:{principal.user_id}",
+            ]
+        else:
+            partitions = [
+                f"member-scope:{principal.user_id}:{scope_ref}"
+                for scope_ref in sorted(requested_scope_refs)
+            ]
+        if not partitions:
+            return {
+                "canonical_resource_ids": [],
+                "candidate_total_hint": 0,
+                "truncated": False,
+            }
         connection = sqlite3.connect(uri, uri=True)
         connection.row_factory = sqlite3.Row
         try:
@@ -3449,7 +4563,7 @@ class CentralGeneratedAssetRepository:
             }
             if (
                 meta.get("index_schema_version")
-                != _GENERATED_SEARCH_INDEX_SCHEMA
+                != GENERATED_SEARCH_INDEX_SCHEMA
                 or meta.get("route_scope") != route_scope
                 or meta.get("generation_id") != generation_id
                 or int(meta.get("candidate_budget", "0") or 0)
@@ -3519,13 +4633,161 @@ class CentralGeneratedAssetRepository:
         finally:
             connection.close()
 
+    def _generated_contributor_candidate_ids(
+        self,
+        *,
+        route_scope: str,
+        generation_id: str,
+        principal: AuthenticatedPrincipal,
+        contributor_user_id: str,
+        limit: int,
+        required_governed_scope_refs: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Recall one contributor inside the caller's authorized partitions."""
+
+        if not _SAFE_ID.fullmatch(contributor_user_id):
+            raise GeneratedAssetValidationError(
+                "generated_contributor_user_id_invalid"
+            )
+        page_limit = max(
+            1,
+            min(int(limit), _GENERATED_SEARCH_CANDIDATE_BUDGET),
+        )
+        target = self._search_sqlite_target(route_scope, generation_id)
+        try:
+            path = self.coordinator.resolve_committed_target(target)
+        except FileNotFoundError:
+            return {
+                "canonical_resource_ids": [],
+                "candidate_total_hint": 0,
+                "truncated": False,
+            }
+        if required_governed_scope_refs is None:
+            partitions = [f"owner:{principal.user_id}"]
+            if self.scope_directory is not None:
+                authorized = (
+                    self.scope_directory.collect_authorized_governed_scopes(
+                        principal,
+                        "read",
+                    )
+                )
+                partitions.extend(
+                    _generated_authorized_scope_partitions(
+                        authorized.get("items", []),
+                    )
+                )
+            else:
+                partitions.append(f"member:{principal.user_id}")
+        else:
+            requested_scope_refs = {
+                str(scope_ref).strip()
+                for scope_ref in required_governed_scope_refs
+                if str(scope_ref).strip()
+            }
+            if self.scope_directory is not None:
+                authorized = (
+                    self.scope_directory.collect_authorized_governed_scopes(
+                        principal,
+                        "read",
+                    )
+                )
+                partitions = _generated_authorized_scope_partitions(
+                    authorized.get("items", []),
+                    requested_scope_refs=requested_scope_refs,
+                )
+            else:
+                partitions = [
+                    f"member-scope:{principal.user_id}:{scope_ref}"
+                    for scope_ref in sorted(requested_scope_refs)
+                ]
+        partitions = list(dict.fromkeys(partitions))
+        if not partitions:
+            return {
+                "canonical_resource_ids": [],
+                "candidate_total_hint": 0,
+                "truncated": False,
+            }
+        uri = path.as_uri() + "?mode=ro&immutable=1"
+        connection = sqlite3.connect(uri, uri=True)
+        connection.row_factory = sqlite3.Row
+        try:
+            connection.execute("PRAGMA query_only = ON")
+            meta = {
+                str(row["key"]): str(row["value"])
+                for row in connection.execute(
+                    "SELECT key, value FROM search_meta"
+                )
+            }
+            if (
+                meta.get("index_schema_version")
+                != GENERATED_SEARCH_INDEX_SCHEMA
+                or meta.get("route_scope") != route_scope
+                or meta.get("generation_id") != generation_id
+                or int(meta.get("candidate_budget", "0") or 0)
+                != _GENERATED_SEARCH_CANDIDATE_BUDGET
+            ):
+                raise GeneratedAssetConflictError(
+                    "generated_search_index_metadata_invalid"
+                )
+            partition_marks = ",".join("?" for _ in partitions)
+            stats = connection.execute(
+                "SELECT COALESCE(SUM(total_count), 0) AS total_count, "
+                "COALESCE(MAX(CASE WHEN total_count > stored_count "
+                "THEN 1 ELSE 0 END), 0) AS truncated "
+                "FROM contributor_stats "
+                f"WHERE partition_key IN ({partition_marks}) "
+                "AND contributor_user_id=?",
+                [*partitions, contributor_user_id],
+            ).fetchone()
+            rows = connection.execute(
+                "SELECT resource_id, MAX(updated_at) AS newest_at, "
+                "MIN(ordinal) AS first_ordinal "
+                "FROM contributor_candidates "
+                f"WHERE partition_key IN ({partition_marks}) "
+                "AND contributor_user_id=? "
+                "GROUP BY resource_id "
+                "ORDER BY newest_at DESC, resource_id DESC "
+                "LIMIT ?",
+                [*partitions, contributor_user_id, page_limit + 1],
+            ).fetchall()
+            ids = [
+                str(row["resource_id"])
+                for row in rows[:page_limit]
+            ]
+            if any(not _SAFE_ID.fullmatch(item) for item in ids):
+                raise GeneratedAssetConflictError(
+                    "generated_search_index_resource_id_invalid"
+                )
+            return {
+                "canonical_resource_ids": ids,
+                "candidate_total_hint": int(
+                    stats["total_count"] or 0
+                ),
+                "truncated": bool(stats["truncated"])
+                or len(rows) > page_limit,
+            }
+        except (sqlite3.DatabaseError, KeyError, TypeError, ValueError) as exc:
+            raise GeneratedAssetConflictError(
+                "generated_search_index_invalid"
+            ) from exc
+        finally:
+            connection.close()
+
     @staticmethod
     def _generated_scope_matches(
         requested_scope: str,
         selector: Mapping[str, Any],
+        *,
+        required_governed_scope_refs: Sequence[str] | None = None,
     ) -> bool:
         normalized = str(requested_scope or "all").casefold()
-        shared = bool(selector.get("scope_ref"))
+        scope_ref = str(selector.get("scope_ref", ""))
+        shared = bool(scope_ref)
+        if (
+            required_governed_scope_refs is not None
+            and scope_ref not in set(required_governed_scope_refs)
+        ):
+            return False
         if normalized in {"project", "workspace", "team"}:
             return shared
         if normalized in {"personal", "private"}:
@@ -3607,6 +4869,17 @@ class CentralGeneratedAssetRepository:
                         str(item)
                         for item in document.get("module_terms", [])
                     ],
+                    "artifact_members": [
+                        _json_clone(item)
+                        for item in document.get("artifact_members", [])
+                        if isinstance(item, Mapping)
+                    ],
+                    "artifact_member_count": int(
+                        document.get("artifact_member_count", 0) or 0
+                    ),
+                    "artifact_members_truncated": bool(
+                        document.get("artifact_members_truncated", False)
+                    ),
                     "evolution_excerpt": str(
                         document.get("evolution_excerpt", "")
                     ),
@@ -3675,6 +4948,10 @@ class CentralGeneratedAssetRepository:
                             str(grant["scope_ref"]),
                             "discover",
                             int(grant.get("acl_version", 0) or 0),
+                            int(
+                                grant.get("scope_lifecycle_epoch", 0)
+                                or 0
+                            ),
                         )
                         return
                     except (GovernanceAuthorizationError, GovernanceConflictError):
@@ -3765,12 +5042,19 @@ class CentralGeneratedAssetRepository:
             )
         )
         if is_owner:
-            receipt = self.owner_sync_receipt_projection(
-                projected.get("terminal_receipt")
-            )
-            if receipt:
-                projected["terminal_receipt"] = receipt
-            else:
+            if manifest.get("route_scope") == "user_distillation":
+                receipt = self.owner_sync_receipt_projection(
+                    projected.get("terminal_receipt")
+                )
+                if receipt:
+                    projected["terminal_receipt"] = receipt
+                else:
+                    projected.pop("terminal_receipt", None)
+            elif manifest.get("origin_endpoint_id") != principal.endpoint_id:
+                # Design receipts bind an endpoint-local immutable revision.
+                # The origin endpoint needs the complete closed receipt; a
+                # second endpoint may discover the canonical Note but must not
+                # replay another machine's local binding receipt.
                 projected.pop("terminal_receipt", None)
             return projected
         manifest.pop("binding_receipts", None)
@@ -3788,6 +5072,9 @@ class CentralGeneratedAssetRepository:
                         str(grant["scope_ref"]),
                         "discover",
                         int(grant.get("acl_version", 0) or 0),
+                        int(
+                            grant.get("scope_lifecycle_epoch", 0) or 0
+                        ),
                     )
                     allowed = True
                 except (GovernanceAuthorizationError, GovernanceConflictError):
@@ -3878,6 +5165,14 @@ class CentralGeneratedAssetRepository:
     def _write_snapshot(self, snapshot_id: str, value: Mapping[str, Any]) -> None:
         self._validate_id(snapshot_id, "catalog_snapshot_id")
         path = self.catalog_snapshot_root / f"{snapshot_id}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        cutoff = time.time() - _GENERATED_CATALOG_SNAPSHOT_TTL_SECONDS
+        for stale in path.parent.glob("catalog_*.json"):
+            try:
+                if stale.stat().st_mtime < cutoff:
+                    stale.unlink()
+            except FileNotFoundError:
+                continue
         content = json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8") + b"\n"
         tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
         tmp.write_bytes(content)
@@ -3889,7 +5184,21 @@ class CentralGeneratedAssetRepository:
         if not path.is_file():
             return None
         value = json.loads(path.read_text(encoding="utf-8"))
-        return value if isinstance(value, dict) else None
+        if not isinstance(value, dict):
+            return None
+        created_at_epoch = value.get("created_at_epoch")
+        if (
+            isinstance(created_at_epoch, bool)
+            or not isinstance(created_at_epoch, (int, float))
+            or float(created_at_epoch)
+            <= time.time() - _GENERATED_CATALOG_SNAPSHOT_TTL_SECONDS
+        ):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            return None
+        return value
 
     def _receipt_partition_manifest(
         self,
@@ -4390,6 +5699,8 @@ class GeneratedProposalEngine:
             grant_id=grant_id,
             reason="owner_resolved_semantic_identity",
             actual_candidate_id=target_id,
+            observed_target_revision=target_revision,
+            observed_target_content_hash=target_hash,
         )
         return self.repository.commit_revision(principal, proposal, decision)
 
@@ -4489,6 +5800,34 @@ class GeneratedProposalEngine:
         endpoint_id = str(value.get("origin_endpoint_id", ""))
         if endpoint_id and endpoint_id != principal.endpoint_id:
             raise GeneratedAssetAuthorizationError("generated_proposal_endpoint_required")
+
+    def release_quota_deferred(self, route_scope: str) -> int:
+        """Make quota-deferred proposals runnable after limits are disabled."""
+
+        released = 0
+        status_root = self.team_root / "proposals" / route_scope / "status"
+        if not status_root.is_dir():
+            return 0
+        with self.store.lock():
+            for path in sorted(status_root.glob("*.json")):
+                status = json.loads(path.read_text(encoding="utf-8"))
+                if (
+                    status.get("phase") != "retryable"
+                    or not str(status.get("last_error", "")).startswith(
+                        "quota_deferred:"
+                    )
+                ):
+                    continue
+                status.update(
+                    {
+                        "retry_after_epoch": 0,
+                        "last_error": "",
+                        "updated_at": now_iso(),
+                    }
+                )
+                _atomic_write_json(path, status)
+                released += 1
+        return released
 
     def claim(
         self,
@@ -4684,22 +6023,71 @@ def _generated_search_entry_content_hash(
     return ""
 
 
-def _generated_search_lexical_terms(value: str) -> list[str]:
-    terms = list(
-        dict.fromkeys(
-            match
-            for match in re.findall(
-                r"[a-z0-9]+|[\u4e00-\u9fff]+",
-                str(value).casefold(),
-            )
-            if match
+def _compact_design_artifact_member(
+    value: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    artifact_ref = value.get("artifact_ref")
+    if not isinstance(artifact_ref, Mapping):
+        return None
+    canonical_resource_id = str(artifact_ref.get("artifact_id", ""))
+    canonical_view_id = str(artifact_ref.get("artifact_view_id", ""))
+    digest = str(value.get("full_version_digest", ""))
+    scope_ref = str(value.get("governed_scope_ref", ""))
+    if (
+        artifact_ref.get("identity_kind") != "canonical_artifact"
+        or not canonical_resource_id.startswith("cart_")
+        or not canonical_view_id.startswith("cview_")
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None
+        or not scope_ref
+    ):
+        return None
+    raw_terms = value.get("module_terms", [])
+    terms = raw_terms if isinstance(raw_terms, list) else []
+    return {
+        "canonical_resource_id": canonical_resource_id[:192],
+        "canonical_view_id": canonical_view_id[:192],
+        "full_version_digest": digest,
+        "governed_scope_ref": scope_ref[:512],
+        "title": str(value.get("title", ""))[:500],
+        "document_role": str(value.get("document_role", ""))[:128],
+        "binding_display": safe_design_member_binding_display(
+            value.get("binding_display", "")
+        ),
+        "module_terms": [
+            str(item)[:200]
+            for item in terms[:_DESIGN_SEARCH_COMPACT_MEMBER_TERM_LIMIT]
+            if isinstance(item, str) and item.strip()
+        ],
+    }
+def _compact_design_artifact_members(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    result: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, Mapping):
+            continue
+        compact = _compact_design_artifact_member(item)
+        if compact is None:
+            continue
+        canonical_view_id = str(compact["canonical_view_id"])
+        if canonical_view_id in seen:
+            continue
+        seen.add(canonical_view_id)
+        result.append(compact)
+        if len(result) >= _DESIGN_SEARCH_COMPACT_MEMBER_LIMIT:
+            break
+    return result
+
+
+def _generated_search_lexical_terms(value: Any) -> list[str]:
+    try:
+        return bounded_search_query_terms(
+            value,
+            reason_prefix="generated_search_query",
         )
-    )
-    if len(terms) > _GENERATED_SEARCH_MAX_QUERY_TERMS:
-        raise GeneratedAssetValidationError(
-            "generated_search_query_term_limit_exceeded"
-        )
-    return terms
+    except ValueError as exc:
+        raise GeneratedAssetValidationError(str(exc)) from exc
 
 
 def _generated_search_terms(value: str, *, limit: int) -> list[str]:
@@ -4713,20 +6101,106 @@ def _generated_search_terms(value: str, *, limit: int) -> list[str]:
         terms.append(term)
         return len(terms) >= max(1, int(limit))
 
-    for base in re.findall(
+    bases = re.findall(
         r"[a-z0-9]+|[\u4e00-\u9fff]+",
         str(value).casefold(),
-    ):
-        if append(base):
-            break
+    )
+    # Index exact English and short object/module lexical units first.
+    for base in bases:
         is_cjk = bool(re.fullmatch(r"[\u4e00-\u9fff]+", base))
-        minimum = 1 if is_cjk else 2
-        maximum = min(8, len(base))
-        for width in range(minimum, maximum + 1):
-            for start in range(0, len(base) - width + 1):
+        if (not is_cjk or len(base) <= 8) and append(base):
+            return terms
+    cjk_bases = [
+        base
+        for base in bases
+        if re.fullmatch(r"[\u4e00-\u9fff]+", base)
+    ]
+    for width in (2, 3, 4):
+        max_start = max(
+            (len(base) - width for base in cjk_bases),
+            default=-1,
+        )
+        for start in range(max_start + 1):
+            for base in cjk_bases:
+                if start + width > len(base):
+                    continue
                 if append(base[start : start + width]):
                     return terms
     return terms
+
+
+def _generated_binding_receipts(
+    manifest: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    raw = manifest.get("binding_receipts", [])
+    if not isinstance(raw, list):
+        raise GeneratedAssetValidationError(
+            "generated_binding_receipts_invalid"
+        )
+    result: list[dict[str, Any]] = []
+    for value in raw:
+        if (
+            not isinstance(value, Mapping)
+            or set(value) != _GENERATED_BINDING_RECEIPT_FIELDS
+        ):
+            raise GeneratedAssetValidationError(
+                "generated_binding_receipt_schema_invalid"
+            )
+        receipt = _json_clone(dict(value))
+        for field_name in (
+            "proposal_id",
+            "owner_user_id",
+            "origin_endpoint_id",
+            "local_resource_id",
+            "canonical_resource_id",
+        ):
+            if not _SAFE_ID.fullmatch(str(receipt.get(field_name, ""))):
+                raise GeneratedAssetValidationError(
+                    f"generated_binding_receipt_{field_name}_invalid"
+                )
+        for field_name in (
+            "proposal_payload_hash",
+            "local_content_hash",
+            "accepted_canonical_content_hash",
+        ):
+            if re.fullmatch(
+                r"sha256:[0-9a-f]{64}",
+                str(receipt.get(field_name, "")),
+            ) is None:
+                raise GeneratedAssetValidationError(
+                    f"generated_binding_receipt_{field_name}_invalid"
+                )
+        for field_name in (
+            "local_revision",
+            "accepted_canonical_revision",
+            "receipt_cursor",
+        ):
+            raw_number = receipt.get(field_name)
+            if (
+                isinstance(raw_number, bool)
+                or not isinstance(raw_number, int)
+                or raw_number < 1
+            ):
+                raise GeneratedAssetValidationError(
+                    f"generated_binding_receipt_{field_name}_invalid"
+                )
+        if receipt.get("binding_action") not in {"created", "bound"}:
+            raise GeneratedAssetValidationError(
+                "generated_binding_receipt_action_invalid"
+            )
+        result.append(receipt)
+    return result
+
+
+def _generated_contributor_user_ids(
+    manifest: Mapping[str, Any],
+) -> list[str]:
+    return sorted(
+        {
+            str(receipt["owner_user_id"])
+            for receipt in _generated_binding_receipts(manifest)
+        }
+    )
 
 
 def _generated_search_partitions(
@@ -4736,11 +6210,85 @@ def _generated_search_partitions(
     acl = dict(document.get("acl_partition", {}))
     if acl.get("kind") == "owner_private" and acl.get("owner_user_id"):
         partitions.append(f"owner:{acl['owner_user_id']}")
-    if any(
-        isinstance(grant, Mapping) and grant.get("state") == "active"
+    active_grants = [
+        grant
         for grant in dict(document.get("publication_grants", {})).values()
-    ):
-        partitions.append("shared")
+        if isinstance(grant, Mapping) and grant.get("state") == "active"
+    ]
+    if active_grants:
+        partitions.extend(
+            partition
+            for grant in active_grants
+            if (
+                partition := _generated_scope_partition(
+                    str(grant.get("scope_ref", "")).strip(),
+                    int(grant.get("acl_version", 0) or 0),
+                    int(
+                        grant.get("scope_lifecycle_epoch", 0) or 0
+                    ),
+                )
+            )
+        )
+        partitions.extend(
+            f"member:{user_id}"
+            for user_id in {
+                str(user_id).strip()
+                for grant in active_grants
+                for user_id in grant.get("member_user_ids", [])
+            }
+            if _SAFE_ID.fullmatch(user_id)
+        )
+        partitions.extend(
+            f"member-scope:{user_id}:{scope_ref}"
+            for grant in active_grants
+            for scope_ref in [str(grant.get("scope_ref", "")).strip()]
+            for user_id in {
+                str(value).strip()
+                for value in grant.get("member_user_ids", [])
+            }
+            if scope_ref and _SAFE_ID.fullmatch(user_id)
+        )
+    return list(dict.fromkeys(partitions))
+
+
+def _generated_scope_partition(
+    scope_ref: str,
+    acl_version: int,
+    lifecycle_epoch: int,
+) -> str:
+    if not scope_ref or int(acl_version) < 1 or int(lifecycle_epoch) < 1:
+        return ""
+    return (
+        f"scope:{scope_ref}:acl:{int(acl_version)}:"
+        f"lifecycle:{int(lifecycle_epoch)}"
+    )
+
+
+def _generated_authorized_scope_partitions(
+    raw_items: Any,
+    *,
+    requested_scope_refs: set[str] | None = None,
+) -> list[str]:
+    if not isinstance(raw_items, list):
+        return []
+    partitions: list[str] = []
+    for raw in raw_items:
+        if not isinstance(raw, Mapping):
+            continue
+        scope_ref = str(raw.get("scope_ref", "")).strip()
+        if (
+            not scope_ref
+            or requested_scope_refs is not None
+            and scope_ref not in requested_scope_refs
+        ):
+            continue
+        partition = _generated_scope_partition(
+            scope_ref,
+            int(raw.get("acl_version", 0) or 0),
+            int(raw.get("lifecycle_epoch", 0) or 0),
+        )
+        if partition:
+            partitions.append(partition)
     return list(dict.fromkeys(partitions))
 
 
@@ -4751,6 +6299,9 @@ def _generated_search_sqlite_bytes(
     documents: Sequence[Mapping[str, Any]],
 ) -> bytes:
     partition_resources: dict[str, set[str]] = {}
+    contributor_partition_resources: dict[
+        tuple[str, str], dict[str, str]
+    ] = {}
     postings: dict[tuple[str, str], set[str]] = {}
     for document in documents:
         resource_id = str(document.get("canonical_resource_id", ""))
@@ -4766,6 +6317,16 @@ def _generated_search_sqlite_bytes(
                     "evolution_excerpt", ""
                 ),
                 "module_terms": document.get("module_terms", []),
+                "artifact_member_terms": [
+                    value
+                    for member in document.get("artifact_members", [])
+                    if isinstance(member, Mapping)
+                    for value in (
+                        member.get("title", ""),
+                        *(member.get("module_terms", []) or []),
+                    )
+                    if isinstance(value, str)
+                ],
                 "tags": document.get("tags", []),
                 "intents": document.get("intents", []),
                 "question_types": document.get("question_types", []),
@@ -4782,8 +6343,23 @@ def _generated_search_sqlite_bytes(
             searchable,
             limit=_GENERATED_SEARCH_MAX_DOCUMENT_TERMS,
         )
+        contributor_user_ids = [
+            str(item)
+            for item in document.get("contributor_user_ids", [])
+            if _SAFE_ID.fullmatch(str(item))
+        ]
+        if len(contributor_user_ids) != len(
+            document.get("contributor_user_ids", [])
+        ):
+            raise GeneratedAssetValidationError(
+                "generated_search_contributor_user_ids_invalid"
+            )
         for partition in _generated_search_partitions(document):
             partition_resources.setdefault(partition, set()).add(resource_id)
+            for contributor_user_id in contributor_user_ids:
+                contributor_partition_resources.setdefault(
+                    (partition, contributor_user_id), {}
+                )[resource_id] = str(document.get("updated_at", ""))
             for term in terms:
                 postings.setdefault((partition, term), set()).add(
                     resource_id
@@ -4824,12 +6400,29 @@ def _generated_search_sqlite_bytes(
                 total_count INTEGER NOT NULL,
                 stored_count INTEGER NOT NULL
             ) WITHOUT ROWID;
+            CREATE TABLE contributor_candidates (
+                partition_key TEXT NOT NULL,
+                contributor_user_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                resource_id TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (
+                    partition_key, contributor_user_id, ordinal
+                )
+            ) WITHOUT ROWID;
+            CREATE TABLE contributor_stats (
+                partition_key TEXT NOT NULL,
+                contributor_user_id TEXT NOT NULL,
+                total_count INTEGER NOT NULL,
+                stored_count INTEGER NOT NULL,
+                PRIMARY KEY (partition_key, contributor_user_id)
+            ) WITHOUT ROWID;
             """
         )
         connection.executemany(
             "INSERT INTO search_meta(key, value) VALUES(?, ?)",
             [
-                ("index_schema_version", _GENERATED_SEARCH_INDEX_SCHEMA),
+                ("index_schema_version", GENERATED_SEARCH_INDEX_SCHEMA),
                 ("route_scope", route_scope),
                 ("generation_id", generation_id),
                 (
@@ -4853,6 +6446,47 @@ def _generated_search_sqlite_bytes(
                 "partition_key, ordinal, resource_id) VALUES(?, ?, ?)",
                 [
                     (partition, index, resource_id)
+                    for index, resource_id in enumerate(stored)
+                ],
+            )
+        for (
+            partition,
+            contributor_user_id,
+        ), resources_by_id in sorted(
+            contributor_partition_resources.items()
+        ):
+            ordered = sorted(
+                resources_by_id,
+                key=lambda resource_id: (
+                    resources_by_id[resource_id],
+                    resource_id,
+                ),
+                reverse=True,
+            )
+            stored = ordered[:_GENERATED_SEARCH_CANDIDATE_BUDGET]
+            connection.execute(
+                "INSERT INTO contributor_stats("
+                "partition_key, contributor_user_id, total_count, "
+                "stored_count) VALUES(?, ?, ?, ?)",
+                (
+                    partition,
+                    contributor_user_id,
+                    len(ordered),
+                    len(stored),
+                ),
+            )
+            connection.executemany(
+                "INSERT INTO contributor_candidates("
+                "partition_key, contributor_user_id, ordinal, "
+                "resource_id, updated_at) VALUES(?, ?, ?, ?, ?)",
+                [
+                    (
+                        partition,
+                        contributor_user_id,
+                        index,
+                        resource_id,
+                        resources_by_id[resource_id],
+                    )
                     for index, resource_id in enumerate(stored)
                 ],
             )
@@ -4889,6 +6523,35 @@ def _digest_token(value: str) -> str:
 def _commit_id(proposal_id: str, payload_hash: str, suffix: str = "") -> str:
     material = f"{proposal_id}:{payload_hash}:{suffix}"
     return f"generated_{_digest_token(sha256_text(material))[:32]}"
+
+
+def _commit_variant_token(
+    objects: Sequence[CommitObject],
+    *,
+    receipt_payload: Mapping[str, Any],
+    canonical_base: Mapping[str, Any],
+    head_update: Mapping[str, Any] | None = None,
+    manifest_update: Mapping[str, Any] | None = None,
+    search_generation: Mapping[str, Any] | None = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> str:
+    """Return a stable id fragment for one exact staged plan variant.
+
+    A Proposal can be semantically re-decided after a target CAS conflict.
+    Reusing the old commit id would collide with the discarded journal even
+    though the new plan correctly observes a later canonical revision.
+    """
+
+    material = {
+        "objects": [item.to_dict(include_content=False) for item in objects],
+        "receipt_payload": _json_clone(dict(receipt_payload)),
+        "canonical_base": _json_clone(dict(canonical_base)),
+        "head_update": _json_clone(dict(head_update or {})),
+        "manifest_update": _json_clone(dict(manifest_update or {})),
+        "search_generation": _json_clone(dict(search_generation or {})),
+        "metadata": _json_clone(dict(metadata or {})),
+    }
+    return _digest_token(sha256_text(_canonical_json(material)))[:24]
 
 
 def _grant_id(scope_ref: str) -> str:
@@ -4931,10 +6594,12 @@ __all__ = [
     "CentralGeneratedAssetRepository",
     "GeneratedAssetAuthorizationError",
     "GeneratedAssetConflictError",
+    "GeneratedDecisionStaleError",
     "GeneratedAssetValidationError",
     "GeneratedCatalogGapError",
     "GeneratedProposalEngine",
     "GeneratedRouteDecision",
     "GeneratedRouteStrategy",
+    "GENERATED_SEARCH_INDEX_SCHEMA",
     "generated_command_payload_hash",
 ]

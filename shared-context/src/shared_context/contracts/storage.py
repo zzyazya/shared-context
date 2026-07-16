@@ -93,9 +93,61 @@ class JsonStore:
 
     def append_jsonl(self, path: Path, value: dict[str, Any]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as handle:
-            json.dump(to_plain(value), handle, ensure_ascii=False, separators=(",", ":"))
-            handle.write("\n")
+        encoded_line = (
+            json.dumps(
+                to_plain(value),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            + "\n"
+        ).encode("utf-8")
+        mode = os.O_RDWR | os.O_CREAT | os.O_APPEND
+        if hasattr(os, "O_BINARY"):
+            mode |= os.O_BINARY
+        fd = os.open(str(path), mode)
+        try:
+            _repair_jsonl_tail(fd, os.fstat(fd).st_size)
+            written = os.write(fd, encoded_line)
+            if written != len(encoded_line):
+                raise OSError("jsonl_append_incomplete")
+        finally:
+            os.close(fd)
+
+
+def _last_complete_jsonl_offset(fd: int, size: int) -> int:
+    cursor = size
+    while cursor > 0:
+        chunk_start = max(0, cursor - 64 * 1024)
+        os.lseek(fd, chunk_start, os.SEEK_SET)
+        chunk = os.read(fd, cursor - chunk_start)
+        newline = chunk.rfind(b"\n")
+        if newline >= 0:
+            return chunk_start + newline + 1
+        cursor = chunk_start
+    return 0
+
+
+def _repair_jsonl_tail(fd: int, size: int) -> int:
+    if not size:
+        return 0
+    os.lseek(fd, size - 1, os.SEEK_SET)
+    if os.read(fd, 1) != b"\n":
+        size = _last_complete_jsonl_offset(fd, size)
+        os.ftruncate(fd, size)
+    while size:
+        line_start = _last_complete_jsonl_offset(fd, size - 1)
+        os.lseek(fd, line_start, os.SEEK_SET)
+        encoded = os.read(fd, size - line_start - 1)
+        try:
+            value = json.loads(encoded.decode("utf-8"))
+            if not isinstance(value, dict):
+                raise ValueError("jsonl_object_required")
+        except (UnicodeDecodeError, ValueError):
+            size = line_start
+            os.ftruncate(fd, size)
+            continue
+        break
+    return size
 
 
 def atomic_replace(tmp: Path, target: Path) -> None:

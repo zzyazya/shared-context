@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from ...contracts.paths import ContextPaths
+from ...contracts.generated_proposal import generated_proposal_payload_hash
 from ...contracts.storage import JsonStore
 from ...contracts.utils import now_iso, sha256_text, to_plain
 from .models import (
@@ -34,7 +35,6 @@ class GeneratedProposalOutbox:
         "leased",
         "running",
         "retryable",
-        "budget_deferred",
         "submitted",
     }
     _TERMINAL_OUTCOMES = {"completed", "review_required", "rejected"}
@@ -178,6 +178,11 @@ class GeneratedProposalOutbox:
                         {
                             "proposal_id": proposal.proposal_id,
                             "proposal_payload_hash": proposal.proposal_payload_hash,
+                            "owner_user_id": proposal.owner_user_id,
+                            "origin_endpoint_id": proposal.origin_endpoint_id,
+                            "local_resource_id": proposal.local_resource_id,
+                            "local_revision": proposal.local_revision,
+                            "local_content_hash": proposal.local_content_hash,
                             "completed_at": now_iso(),
                         }
                     )
@@ -203,6 +208,15 @@ class GeneratedProposalOutbox:
                         engine_action="no_commit",
                         route_decision_code="local_delete",
                         binding_action="unchanged",
+                        owner_user_id=str(target["owner_user_id"]),
+                        origin_endpoint_id=str(
+                            target["origin_endpoint_id"]
+                        ),
+                        local_resource_id=str(target["local_resource_id"]),
+                        local_revision=int(target["local_revision"]),
+                        local_content_hash=str(
+                            target["local_content_hash"]
+                        ),
                         reason=reason,
                         completed_at=str(target["completed_at"]),
                     ),
@@ -318,8 +332,22 @@ class GeneratedProposalOutbox:
         if candidate.outcome not in self._TERMINAL_OUTCOMES:
             raise ValueError("generated_receipt_not_terminal")
         proposal = self.get(candidate.proposal_id)
-        if proposal and proposal.proposal_payload_hash != candidate.proposal_payload_hash:
+        if proposal is None:
+            raise GeneratedProposalConflictError(
+                "generated_receipt_local_proposal_required"
+            )
+        if proposal.proposal_payload_hash != candidate.proposal_payload_hash:
             raise GeneratedProposalConflictError("generated_receipt_payload_hash_mismatch")
+        if (
+            candidate.owner_user_id != proposal.owner_user_id
+            or candidate.origin_endpoint_id != proposal.origin_endpoint_id
+            or candidate.local_resource_id != proposal.local_resource_id
+            or int(candidate.local_revision) != int(proposal.local_revision)
+            or candidate.local_content_hash != proposal.local_content_hash
+        ):
+            raise GeneratedProposalConflictError(
+                "generated_receipt_local_identity_mismatch"
+            )
         path = self._receipt_path(candidate.proposal_id)
         with self.store.lock():
             existing = self.store.read_json(path, None)
@@ -334,7 +362,7 @@ class GeneratedProposalOutbox:
                 self._status_path(candidate.proposal_id).unlink()
             except FileNotFoundError:
                 pass
-        if apply_binding and proposal:
+        if apply_binding:
             self.repository.apply_receipt_binding(proposal.local_resource_id, stored)
         return stored
 
@@ -364,7 +392,9 @@ class GeneratedProposalOutbox:
                 )
             receipt_value = change.get("terminal_receipt")
             if isinstance(receipt_value, dict) and receipt_value.get("proposal_payload_hash"):
-                self.record_receipt(receipt_value)
+                proposal_id = str(receipt_value.get("proposal_id", ""))
+                if proposal_id and self.get(proposal_id) is not None:
+                    self.record_receipt(receipt_value)
             previous_visible_cursor = change_cursor
             applied += 1
         self.store.write_json(
@@ -423,7 +453,9 @@ class GeneratedProposalOutbox:
         for item in items:
             receipt = item.get("terminal_receipt")
             if isinstance(receipt, dict):
-                self.record_receipt(receipt)
+                proposal_id = str(receipt.get("proposal_id", ""))
+                if proposal_id and self.get(proposal_id) is not None:
+                    self.record_receipt(receipt)
             for binding in item.get("binding_receipts", []):
                 if not isinstance(binding, dict):
                     continue
@@ -434,11 +466,53 @@ class GeneratedProposalOutbox:
                 proposal = self.get(proposal_id) if proposal_id else None
                 existing_receipt = self.get_receipt(proposal_id) if proposal_id else None
                 if existing_receipt is not None:
+                    expected_existing = {
+                        "proposal_id": existing_receipt.proposal_id,
+                        "proposal_payload_hash": existing_receipt.proposal_payload_hash,
+                        "owner_user_id": existing_receipt.owner_user_id,
+                        "origin_endpoint_id": existing_receipt.origin_endpoint_id,
+                        "local_resource_id": existing_receipt.local_resource_id,
+                        "local_revision": existing_receipt.local_revision,
+                        "local_content_hash": existing_receipt.local_content_hash,
+                        "canonical_resource_id": existing_receipt.canonical_resource_id,
+                        "accepted_canonical_revision": existing_receipt.accepted_canonical_revision,
+                        "accepted_canonical_content_hash": existing_receipt.accepted_canonical_content_hash,
+                        "binding_action": existing_receipt.binding_action,
+                        "receipt_cursor": existing_receipt.receipt_cursor,
+                    }
+                    if any(
+                        binding.get(key) != value
+                        for key, value in expected_existing.items()
+                    ):
+                        raise GeneratedProposalConflictError(
+                            "generated_catalog_binding_receipt_conflict"
+                        )
                     self.repository.apply_receipt_binding(
                         local_id,
                         existing_receipt,
                     )
                     continue
+                if proposal is None:
+                    # Catalog visibility is cross-endpoint, but a canonical
+                    # binding is endpoint-local.  Without this machine's
+                    # immutable Proposal (or a previously verified receipt),
+                    # a same-named asset must never consume another PC's
+                    # binding receipt.
+                    continue
+                expected_local_identity = {
+                    "owner_user_id": proposal.owner_user_id,
+                    "origin_endpoint_id": proposal.origin_endpoint_id,
+                    "local_resource_id": proposal.local_resource_id,
+                    "local_revision": proposal.local_revision,
+                    "local_content_hash": proposal.local_content_hash,
+                }
+                if any(
+                    binding.get(key) != value
+                    for key, value in expected_local_identity.items()
+                ):
+                    raise GeneratedProposalConflictError(
+                        "generated_catalog_binding_local_identity_conflict"
+                    )
                 receipt = GeneratedProposalReceipt(
                     proposal_id=proposal_id,
                     proposal_payload_hash=str(
@@ -450,6 +524,27 @@ class GeneratedProposalOutbox:
                     route_decision_code="catalog_reconcile",
                     binding_action=str(
                         binding.get("binding_action", "bound")
+                    ),
+                    owner_user_id=(
+                        proposal.owner_user_id
+                        if proposal
+                        else str(binding.get("owner_user_id", ""))
+                    ),
+                    origin_endpoint_id=(
+                        proposal.origin_endpoint_id
+                        if proposal
+                        else str(binding.get("origin_endpoint_id", ""))
+                    ),
+                    local_resource_id=local_id,
+                    local_revision=(
+                        proposal.local_revision
+                        if proposal
+                        else int(binding.get("local_revision", 0) or 0)
+                    ),
+                    local_content_hash=(
+                        proposal.local_content_hash
+                        if proposal
+                        else str(binding.get("local_content_hash", ""))
                     ),
                     canonical_resource_id=str(
                         binding.get("canonical_resource_id", "")
@@ -470,20 +565,7 @@ class GeneratedProposalOutbox:
                         binding.get("receipt_cursor", 0) or 0
                     ),
                 )
-                if proposal is not None:
-                    if (
-                        proposal.local_resource_id != local_id
-                        or proposal.local_revision
-                        != int(binding.get("local_revision", 0) or 0)
-                        or proposal.local_content_hash
-                        != str(binding.get("local_content_hash", ""))
-                    ):
-                        raise GeneratedProposalConflictError(
-                            "generated_catalog_binding_local_revision_conflict"
-                        )
-                    self.record_receipt(receipt)
-                else:
-                    self.repository.apply_receipt_binding(local_id, receipt)
+                self.record_receipt(receipt)
         complete = next_cursor is None
         cleared_local_resource_ids: list[str] = []
         if complete:
@@ -562,10 +644,7 @@ class GeneratedProposalOutbox:
 
 def proposal_payload_hash(proposal: GeneratedChangeProposal | dict[str, Any]) -> str:
     value = proposal_wire_payload(proposal)
-    value.pop("proposal_payload_hash", None)
-    value.pop("submitted_at", None)
-    serialized = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return sha256_text(serialized)
+    return generated_proposal_payload_hash(value)
 
 
 def proposal_wire_payload(

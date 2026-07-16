@@ -261,17 +261,11 @@ def test_central_review_body_is_ephemeral_and_deleted_exact_content_is_not_reviv
 ) -> None:
     paths, directory, repository, engine, _handbook = setup_handbook(tmp_path)
     credentials = EndpointCredentialRegistry(paths)
-    enrollment = credentials.issue_enrollment_credential(
-        endpoint_id="device-review",
-        user_id="gz1001",
-        team_id="team-a",
-    )["enrollment_credential"]
-    owner = credentials.enroll(
+    owner = credentials.register(
         endpoint_id="device-review",
         user_id="gz1001",
         team_id="team-a",
         endpoint_secret="review-secret",
-        enrollment_credential=enrollment,
     )
     sentinel = "CENTRAL_REVIEW_BODY_SENTINEL_8C4D"
     created = process(
@@ -325,9 +319,14 @@ def test_central_review_body_is_ephemeral_and_deleted_exact_content_is_not_reviv
     assert durable is not None
     assert "review" not in durable
     assert "review" not in control.list_commands(owner)["items"][0]
-    assert sentinel not in (
-        control.receipt_root / f"{command['command_id']}.json"
-    ).read_text(encoding="utf-8")
+    with sqlite3.connect(control.db_path) as db:
+        terminal_receipt = db.execute(
+            """SELECT terminal_receipt_json FROM commands
+               WHERE command_id=?""",
+            (command["command_id"],),
+        ).fetchone()
+    assert terminal_receipt is not None
+    assert sentinel not in str(terminal_receipt[0])
     with sqlite3.connect(control.db_path) as connection:
         row = connection.execute(
             "SELECT payload_json, terminal_receipt_json FROM commands "
@@ -387,13 +386,6 @@ def test_http_owner_command_port_uses_only_bound_transport_principal(tmp_path: P
             "gz1001",
             team_id="team-a",
             token="endpoint-secret",
-            enrollment_credential=(
-                broker.governance_control_plane.endpoint_credentials.issue_enrollment_credential(
-                    endpoint_id="device-a",
-                    user_id="gz1001",
-                    team_id="team-a",
-                )["enrollment_credential"]
-            ),
         )
         assert registered["status"] == "ok"
         assert client.register_owner_endpoint(
@@ -513,16 +505,21 @@ def test_http_owner_command_retry_reexecutes_retryable_and_enforces_origin_endpo
             owner.user_id,
             team_id=owner.team_id,
             token="endpoint-secret-a",
-            enrollment_credential=(
-                broker.governance_control_plane.endpoint_credentials.issue_enrollment_credential(
-                    endpoint_id=owner.endpoint_id,
-                    user_id=owner.user_id,
-                    team_id=owner.team_id,
-                )["enrollment_credential"]
-            ),
         )["status"] == "ok"
 
         governance = broker.governance_control_plane
+        governance.user_knowledge_strategy.analyzer = (
+            lambda payload, _max_completion_tokens: {
+                "decision": "new",
+                "candidate_canonical_resource_id": "",
+                "canonical_content": str(
+                    dict(payload["proposal"]).get(
+                        "proposed_content_body", ""
+                    )
+                ),
+                "reason": "test_central_new_http_retry_card",
+            }
+        )
         created = process(
             governance.proposal_engine,
             owner,
@@ -616,13 +613,6 @@ def test_http_owner_command_retry_reexecutes_retryable_and_enforces_origin_endpo
             other_endpoint.user_id,
             team_id=other_endpoint.team_id,
             token="endpoint-secret-b",
-            enrollment_credential=(
-                governance.endpoint_credentials.issue_enrollment_credential(
-                    endpoint_id=other_endpoint.endpoint_id,
-                    user_id=other_endpoint.user_id,
-                    team_id=other_endpoint.team_id,
-                )["enrollment_credential"]
-            ),
         )["status"] == "ok"
         with pytest.raises(HTTPError) as endpoint_error:
             other_endpoint_client.retry_owner_command(
@@ -639,13 +629,6 @@ def test_http_owner_command_retry_reexecutes_retryable_and_enforces_origin_endpo
             other_owner.user_id,
             team_id=other_owner.team_id,
             token="endpoint-secret-c",
-            enrollment_credential=(
-                governance.endpoint_credentials.issue_enrollment_credential(
-                    endpoint_id=other_owner.endpoint_id,
-                    user_id=other_owner.user_id,
-                    team_id=other_owner.team_id,
-                )["enrollment_credential"]
-            ),
         )["status"] == "ok"
         assert other_owner_client.retry_owner_command(
             other_owner,
@@ -700,17 +683,11 @@ def test_owner_retry_client_body_contains_no_identity_and_disabled_adapter_is_to
 def test_central_accepts_only_complete_verifiable_purge_ack_proof(tmp_path: Path) -> None:
     paths = ContextPaths(tmp_path / "local", tmp_path / "team")
     credentials = EndpointCredentialRegistry(paths)
-    enrollment_credential = credentials.issue_enrollment_credential(
-        endpoint_id="device-a",
-        user_id="gz1001",
-        team_id="team-a",
-    )["enrollment_credential"]
-    principal = credentials.enroll(
+    principal = credentials.register(
         endpoint_id="device-a",
         user_id="gz1001",
         team_id="team-a",
         endpoint_secret="endpoint-secret",
-        enrollment_credential=enrollment_credential,
     )
     directory = GovernedScopeDirectory(paths)
     control = UserKnowledgeControlPlane(

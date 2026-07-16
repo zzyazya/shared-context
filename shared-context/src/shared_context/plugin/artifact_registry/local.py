@@ -35,7 +35,13 @@ from .models import (
     ReadThroughDecision,
 )
 from .workspace import (
+    CENTRAL_GOVERNED_ARTIFACT_VIEW_AUTHORITY,
+    LOCAL_WORKSPACE_ARTIFACT_VIEW_AUTHORITY,
+    LOCAL_WORKSPACE_ARTIFACT_VIEW_REF_PREFIX,
     WORKSPACE_FILE_RESOLVER_KIND,
+    is_local_workspace_artifact_view,
+    is_safe_workspace_relative_path,
+    local_workspace_artifact_view_ref,
     workspace_file_namespace,
 )
 
@@ -594,8 +600,14 @@ class LocalArtifactRegistry:
         self,
         handle: ArtifactHandle,
         view: ArtifactRouteView,
+        *,
+        replace_local_workspace_view: bool = False,
     ) -> dict[str, Any]:
-        """Persist a route/scope projection without replacing sibling views."""
+        """Persist a route/scope projection without replacing sibling views.
+
+        Route 1 may atomically promote its local-only workspace view to the
+        exact central GovernedScope view.  No other sibling view is replaced.
+        """
 
         _validate_route_view(view, handle.local_artifact_id)
         now = now_iso()
@@ -605,6 +617,19 @@ class LocalArtifactRegistry:
             current_digest = str(record["full_content_digest"])
             if current_digest != handle.full_content_digest:
                 raise ArtifactRecordConflict("artifact_route_view_source_version_stale")
+            if view.scope_ref.startswith(
+                LOCAL_WORKSPACE_ARTIFACT_VIEW_REF_PREFIX
+            ):
+                source = dict(view.projection.get("source", {}))
+                if (
+                    str(view.projection.get("owner_user_id", ""))
+                    != str(record["principal_user_id"])
+                    or str(source.get("owner_endpoint_id", ""))
+                    != str(record["principal_endpoint_id"])
+                ):
+                    raise ArtifactRecordConflict(
+                        "artifact_local_workspace_view_principal_invalid"
+                    )
             binding = db.execute(
                 """SELECT binding_id FROM artifact_bindings
                    WHERE binding_id=? AND local_artifact_id=?""",
@@ -613,12 +638,125 @@ class LocalArtifactRegistry:
             if binding is None:
                 raise ArtifactRecordConflict("artifact_binding_not_found")
             claim = db.execute(
-                """SELECT route_scope FROM artifact_route_claims
+                """SELECT route_scope, claim_json FROM artifact_route_claims
                    WHERE local_artifact_id=? AND route_scope=?""",
                 (handle.local_artifact_id, view.route_scope),
             ).fetchone()
             if claim is None:
                 raise ArtifactRecordConflict("artifact_route_view_claim_required")
+            if replace_local_workspace_view:
+                if (
+                    view.route_scope != "project_context_assets"
+                    or view.scope_ref.startswith(
+                        LOCAL_WORKSPACE_ARTIFACT_VIEW_REF_PREFIX
+                    )
+                ):
+                    raise ArtifactRecordConflict(
+                        "artifact_local_workspace_view_promotion_invalid"
+                    )
+                workspace_id = str(
+                    view.projection.get("workspace_id", "")
+                ).strip()
+                if not workspace_id:
+                    raise ArtifactRecordConflict(
+                        "artifact_local_workspace_view_promotion_workspace_required"
+                    )
+                source = dict(view.projection.get("source", {}))
+                metadata = dict(source.get("metadata", {}))
+                strategy = dict(
+                    view.projection.get("content_strategy", {})
+                )
+                max_bytes = strategy.get("max_bytes")
+                grant_acl_version = metadata.get("grant_acl_version")
+                grant_lifecycle_epoch = metadata.get(
+                    "grant_scope_lifecycle_epoch"
+                )
+                claim_metadata = json.loads(str(claim["claim_json"]))
+                claim_workspace_id = str(
+                    claim_metadata.get("workspace_id", "")
+                )
+                expected_access = {
+                    "discover": [
+                        f"user:{record['principal_user_id']}",
+                        f"workspace:{workspace_id}",
+                    ],
+                    "read": [
+                        f"user:{record['principal_user_id']}",
+                        f"workspace:{workspace_id}",
+                    ],
+                    "publish_state": "shared",
+                    "permission_hint": "artifact_registry_grant_required",
+                    "expires_at": "",
+                }
+                if (
+                    not view.scope_ref.startswith("scope_")
+                    or workspace_id != claim_workspace_id
+                    or str(view.projection.get("owner_user_id", ""))
+                    != str(record["principal_user_id"])
+                    or view.projection.get("space") != "workspace"
+                    or view.projection.get("visibility") != "workspace"
+                    or view.projection.get("status") != "shared"
+                    or view.projection.get("access") != expected_access
+                    or strategy.get("mode") != "source_read"
+                    or strategy.get("snapshot_policy") != "none"
+                    or strategy.get("allowed_load_modes")
+                    != ["summary", "search", "line_range", "full_text"]
+                    or isinstance(max_bytes, bool)
+                    or not isinstance(max_bytes, int)
+                    or max_bytes < 1
+                    or max_bytes > 1_048_576
+                    or source.get("source_type") != "local_artifact"
+                    or str(source.get("owner_endpoint_id", ""))
+                    != str(record["principal_endpoint_id"])
+                    or not is_safe_workspace_relative_path(
+                        str(source.get("relative_path", "")),
+                        str(source.get("path_display", "")),
+                    )
+                    or str(source.get("locator", ""))
+                    or metadata.get("artifact_view_authority")
+                    != CENTRAL_GOVERNED_ARTIFACT_VIEW_AUTHORITY
+                    or str(metadata.get("grant_scope_ref", ""))
+                    != view.scope_ref
+                    or isinstance(grant_acl_version, bool)
+                    or not isinstance(grant_acl_version, int)
+                    or grant_acl_version < 1
+                    or isinstance(grant_lifecycle_epoch, bool)
+                    or not isinstance(grant_lifecycle_epoch, int)
+                    or grant_lifecycle_epoch < 1
+                    or "local_workspace_id" in metadata
+                    or "local_workspace_view_ref" in metadata
+                ):
+                    raise ArtifactRecordConflict(
+                        "artifact_governed_view_promotion_authority_invalid"
+                    )
+                replaced_scope_ref = local_workspace_artifact_view_ref(
+                    workspace_id
+                )
+                local_row = db.execute(
+                    """SELECT artifact_view_id, scope_ref, view_json
+                       FROM artifact_route_views
+                       WHERE local_artifact_id=? AND route_scope=?
+                         AND scope_ref=?""",
+                    (
+                        handle.local_artifact_id,
+                        view.route_scope,
+                        replaced_scope_ref,
+                    ),
+                ).fetchone()
+                if local_row is not None:
+                    projection = json.loads(str(local_row["view_json"]))
+                    if not is_local_workspace_artifact_view(
+                        str(local_row["scope_ref"]),
+                        projection,
+                    ):
+                        raise ArtifactRecordConflict(
+                            "artifact_local_workspace_view_authority_invalid"
+                        )
+                    db.execute(
+                        "DELETE FROM artifact_route_views "
+                        "WHERE artifact_view_id=?",
+                        (str(local_row["artifact_view_id"]),),
+                    )
             artifact_view_id = artifact_route_view_id(
                 handle.local_artifact_id,
                 view.route_scope,
@@ -844,65 +982,8 @@ class LocalArtifactRegistry:
             raise ArtifactRecordConflict("artifact_command_locator_forbidden")
         now = now_iso()
         with self._transaction() as db:
-            record = self._record_row(db, handle.local_artifact_id)
-            if (
-                str(record["principal_user_id"]) != principal.user_id
-                or str(record["principal_endpoint_id"]) != principal.endpoint_id
-            ):
-                raise ArtifactPermissionDenied(
-                    "artifact_command_principal_mismatch"
-                )
-            binding = db.execute(
-                """SELECT binding_id, binding_status FROM artifact_bindings
-                   WHERE binding_id=? AND local_artifact_id=?""",
-                (handle.binding_id, handle.local_artifact_id),
-            ).fetchone()
-            if binding is None:
-                raise ArtifactRecordConflict("artifact_binding_not_found")
-            lifecycle = str(record["lifecycle_status"])
-            current_revision = int(record["record_revision"])
-            full_digest = str(record["full_content_digest"])
-            if lifecycle == "active":
-                if current_revision != handle.record_revision:
-                    raise ArtifactRecordConflict(
-                        "artifact_record_revision_conflict"
-                    )
-                current_revision += 1
-                db.execute(
-                    """UPDATE artifact_records SET lifecycle_status='missing',
-                       record_revision=?, updated_at=?
-                       WHERE local_artifact_id=?""",
-                    (current_revision, now, handle.local_artifact_id),
-                )
-                db.execute(
-                    """UPDATE artifact_bindings SET binding_status='missing',
-                       updated_at=? WHERE local_artifact_id=?""",
-                    (now, handle.local_artifact_id),
-                )
-                db.execute(
-                    """UPDATE artifact_scope_grants SET state='needs_refresh',
-                       updated_at=? WHERE local_artifact_id=?""",
-                    (now, handle.local_artifact_id),
-                )
-                db.execute(
-                    """UPDATE artifact_route_views SET lifecycle_status='missing',
-                       updated_at=? WHERE local_artifact_id=?""",
-                    (now, handle.local_artifact_id),
-                )
-            elif lifecycle == "missing":
-                if handle.full_content_digest != full_digest:
-                    raise ArtifactRecordConflict(
-                        "artifact_full_digest_conflict"
-                    )
-            else:
-                raise ArtifactRecordConflict(
-                    "artifact_missing_transition_invalid"
-                )
-            missing_handle = ArtifactHandle(
-                handle.local_artifact_id,
-                current_revision,
-                handle.binding_id,
-                full_digest,
+            missing_handle = self._mark_missing_in_transaction(
+                db, handle, principal, now
             )
             command = self._enqueue_command_in_transaction(
                 db,
@@ -913,6 +994,122 @@ class LocalArtifactRegistry:
                 now,
             )
             return missing_handle, command
+
+    def ensure_missing_local_only(
+        self,
+        handle: ArtifactHandle,
+        principal: ArtifactPrincipal,
+    ) -> ArtifactHandle:
+        """Mark a local-only Artifact missing without inventing an outbox row.
+
+        A closed local-workspace Route 1 view is deleted in the same
+        transaction.  Any central/governed sibling view or any command keeps
+        the stricter unregister requirement.
+        """
+
+        now = now_iso()
+        with self._transaction() as db:
+            views = db.execute(
+                """SELECT artifact_view_id, scope_ref, view_json
+                   FROM artifact_route_views WHERE local_artifact_id=?""",
+                (handle.local_artifact_id,),
+            ).fetchall()
+            command_count = int(
+                db.execute(
+                    """SELECT COUNT(*) FROM artifact_commands
+                       WHERE local_artifact_id=?""",
+                    (handle.local_artifact_id,),
+                ).fetchone()[0]
+            )
+            if command_count:
+                raise ArtifactRecordConflict(
+                    "artifact_unregister_command_required"
+                )
+            for view in views:
+                projection = json.loads(str(view["view_json"]))
+                if not is_local_workspace_artifact_view(
+                    str(view["scope_ref"]),
+                    projection,
+                ):
+                    raise ArtifactRecordConflict(
+                        "artifact_unregister_command_required"
+                    )
+            db.execute(
+                "DELETE FROM artifact_route_views "
+                "WHERE local_artifact_id=?",
+                (handle.local_artifact_id,),
+            )
+            return self._mark_missing_in_transaction(
+                db, handle, principal, now
+            )
+
+    def _mark_missing_in_transaction(
+        self,
+        db: sqlite3.Connection,
+        handle: ArtifactHandle,
+        principal: ArtifactPrincipal,
+        now: str,
+    ) -> ArtifactHandle:
+        record = self._record_row(db, handle.local_artifact_id)
+        if (
+            str(record["principal_user_id"]) != principal.user_id
+            or str(record["principal_endpoint_id"]) != principal.endpoint_id
+        ):
+            raise ArtifactPermissionDenied(
+                "artifact_command_principal_mismatch"
+            )
+        binding = db.execute(
+            """SELECT binding_id, binding_status FROM artifact_bindings
+               WHERE binding_id=? AND local_artifact_id=?""",
+            (handle.binding_id, handle.local_artifact_id),
+        ).fetchone()
+        if binding is None:
+            raise ArtifactRecordConflict("artifact_binding_not_found")
+        lifecycle = str(record["lifecycle_status"])
+        current_revision = int(record["record_revision"])
+        full_digest = str(record["full_content_digest"])
+        if lifecycle == "active":
+            if current_revision != handle.record_revision:
+                raise ArtifactRecordConflict(
+                    "artifact_record_revision_conflict"
+                )
+            current_revision += 1
+            db.execute(
+                """UPDATE artifact_records SET lifecycle_status='missing',
+                   record_revision=?, updated_at=?
+                   WHERE local_artifact_id=?""",
+                (current_revision, now, handle.local_artifact_id),
+            )
+            db.execute(
+                """UPDATE artifact_bindings SET binding_status='missing',
+                   updated_at=? WHERE local_artifact_id=?""",
+                (now, handle.local_artifact_id),
+            )
+            db.execute(
+                """UPDATE artifact_scope_grants SET state='needs_refresh',
+                   updated_at=? WHERE local_artifact_id=?""",
+                (now, handle.local_artifact_id),
+            )
+            db.execute(
+                """UPDATE artifact_route_views SET lifecycle_status='missing',
+                   updated_at=? WHERE local_artifact_id=?""",
+                (now, handle.local_artifact_id),
+            )
+        elif lifecycle == "missing":
+            if handle.full_content_digest != full_digest:
+                raise ArtifactRecordConflict(
+                    "artifact_full_digest_conflict"
+                )
+        else:
+            raise ArtifactRecordConflict(
+                "artifact_missing_transition_invalid"
+            )
+        return ArtifactHandle(
+            handle.local_artifact_id,
+            current_revision,
+            handle.binding_id,
+            full_digest,
+        )
 
     def enqueue_command(
         self,
@@ -1363,6 +1560,42 @@ class LocalArtifactRegistry:
                         raise ArtifactRecordConflict(
                             "artifact_terminal_receipt_view_mismatch"
                         )
+                    if not local_receipt_superseded:
+                        current_route_view = db.execute(
+                            """SELECT view_revision, source_record_revision,
+                                      full_content_digest, lifecycle_status
+                               FROM artifact_route_views
+                               WHERE artifact_view_id=? AND local_artifact_id=?
+                                 AND route_scope=? AND scope_ref=?""",
+                            (
+                                artifact_view_id,
+                                str(command["local_artifact_id"]),
+                                route_scope,
+                                view_scope_ref,
+                            ),
+                        ).fetchone()
+                        if (
+                            current_route_view is not None
+                            and str(current_route_view["lifecycle_status"])
+                            == "active"
+                            and int(current_route_view["view_revision"])
+                            > artifact_view_revision
+                            and int(
+                                current_route_view[
+                                    "source_record_revision"
+                                ]
+                            )
+                            >= local_record_revision
+                            and str(
+                                current_route_view["full_content_digest"]
+                            )
+                            == str(command_payload["full_content_digest"])
+                        ):
+                            local_receipt_superseded = True
+                            local_projection_status = "skipped_superseded"
+                            local_projection_reason = (
+                                "newer_local_artifact_view_revision_preserved"
+                            )
                     if not local_receipt_superseded:
                         route_view = db.execute(
                             """SELECT * FROM artifact_route_views
@@ -2407,6 +2640,91 @@ class LocalArtifactRegistry:
                 "updated_at": str(row["updated_at"]),
             }
 
+    def get_exact_canonical_view_bindings(
+        self,
+        artifact_view_ids: list[str],
+    ) -> dict[str, dict[str, Any]]:
+        """Bulk-load canonical bindings together with their current local view.
+
+        Recommendation fusion must not issue SQLite lookups for every
+        local/central candidate pair.  The caller receives enough local view
+        state to validate the binding entirely in memory.
+        """
+
+        normalized = list(
+            dict.fromkeys(
+                str(item).strip()
+                for item in artifact_view_ids
+                if str(item).strip()
+            )
+        )
+        if not normalized:
+            return {}
+        bindings: dict[str, dict[str, Any]] = {}
+        with closing(self._connect()) as db:
+            for offset in range(0, len(normalized), 400):
+                page = normalized[offset : offset + 400]
+                placeholders = ",".join("?" for _ in page)
+                rows = db.execute(
+                    """SELECT canonical.*, route.view_revision AS local_view_revision,
+                              route.source_record_revision AS local_source_record_revision,
+                              route.full_content_digest AS local_content_digest,
+                              route.lifecycle_status AS local_view_lifecycle_status
+                       FROM artifact_canonical_views AS canonical
+                       JOIN artifact_route_views AS route
+                         ON route.artifact_view_id=canonical.artifact_view_id
+                       WHERE canonical.artifact_view_id IN ("""
+                    + placeholders
+                    + ")",
+                    tuple(page),
+                ).fetchall()
+                for row in rows:
+                    artifact_view_id = str(row["artifact_view_id"])
+                    bindings[artifact_view_id] = {
+                        "artifact_view_id": artifact_view_id,
+                        "artifact_view_revision": int(
+                            row["artifact_view_revision"]
+                        ),
+                        "local_artifact_id": str(row["local_artifact_id"]),
+                        "route_scope": str(row["route_scope"]),
+                        "view_scope_ref": str(row["view_scope_ref"]),
+                        "canonical_resource_id": str(
+                            row["canonical_resource_id"]
+                        ),
+                        "canonical_view_id": str(row["canonical_view_id"]),
+                        "canonical_record_revision": int(
+                            row["canonical_record_revision"]
+                        ),
+                        "canonical_view_revision": int(
+                            row["canonical_view_revision"]
+                        ),
+                        "canonical_content_digest": str(
+                            row["canonical_content_digest"]
+                        ),
+                        "accepted_local_record_revision": int(
+                            row["accepted_local_record_revision"]
+                        ),
+                        "source_binding_id": str(row["source_binding_id"]),
+                        "source_binding_revision": int(
+                            row["source_binding_revision"]
+                        ),
+                        "status": str(row["binding_status"]),
+                        "updated_at": str(row["updated_at"]),
+                        "local_view_revision": int(
+                            row["local_view_revision"]
+                        ),
+                        "local_source_record_revision": int(
+                            row["local_source_record_revision"]
+                        ),
+                        "local_content_digest": str(
+                            row["local_content_digest"]
+                        ),
+                        "local_view_lifecycle_status": str(
+                            row["local_view_lifecycle_status"]
+                        ),
+                    }
+        return bindings
+
     def resolve_route_view(
         self,
         local_artifact_id: str,
@@ -2823,6 +3141,27 @@ def _validate_route_view(
         or str(metadata.get("local_artifact_id", "")) != local_artifact_id
     ):
         raise ArtifactRecordConflict("artifact_route_view_identity_invalid")
+    local_prefix = view.scope_ref.startswith(
+        LOCAL_WORKSPACE_ARTIFACT_VIEW_REF_PREFIX
+    )
+    local_authority = metadata.get("artifact_view_authority") == (
+        LOCAL_WORKSPACE_ARTIFACT_VIEW_AUTHORITY
+    )
+    local_fields = bool(
+        str(metadata.get("local_workspace_id", ""))
+        or str(metadata.get("local_workspace_view_ref", ""))
+    )
+    if local_prefix or local_authority or local_fields:
+        if (
+            view.route_scope != "project_context_assets"
+            or not is_local_workspace_artifact_view(
+                view.scope_ref,
+                view.projection,
+            )
+        ):
+            raise ArtifactRecordConflict(
+                "artifact_local_workspace_view_authority_invalid"
+            )
     access = view.projection.get("access", {})
     if not isinstance(access, dict):
         raise ArtifactRecordConflict("artifact_route_view_access_required")
@@ -2852,17 +3191,22 @@ def _route_view_projection(
     source = dict(normalized.get("source", {}))
     source.pop("locator", None)
     metadata = dict(source.get("metadata", {}))
+    metadata.pop("governed_view_scope_ref", None)
+    metadata.pop("local_workspace_view_ref", None)
     metadata.update(
         {
             "identity_kind": "local_artifact",
             "local_artifact_id": local_artifact_id,
             "artifact_view_id": artifact_view_id,
             "route_scope": route_scope,
-            "governed_view_scope_ref": scope_ref,
             "artifact_record_revision": int(source_record_revision),
             "full_version_digest": full_content_digest,
         }
     )
+    if scope_ref.startswith(LOCAL_WORKSPACE_ARTIFACT_VIEW_REF_PREFIX):
+        metadata["local_workspace_view_ref"] = scope_ref
+    else:
+        metadata["governed_view_scope_ref"] = scope_ref
     source["metadata"] = metadata
     source["last_known_hash"] = full_content_digest
     normalized["source"] = source

@@ -4,7 +4,9 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import time
+from contextlib import contextmanager
 from dataclasses import fields
 from pathlib import Path
 from typing import Any
@@ -27,33 +29,54 @@ from .steward_llm import (
     central_search_rerank_json,
     central_steward_json,
 )
-from ..contracts.policy import can_discover, can_read
+from ..contracts.policy import (
+    can_discover,
+    can_read,
+    discover_principals,
+    governed_project_ids,
+)
+from ..contracts.query import (
+    SEARCH_QUERY_MAX_TERMS,
+    bounded_search_query_terms,
+    validate_search_query,
+)
 from ..contracts.risk import blocks_full_read_for_risks, central_risk_flags, requires_confirmation_for_risks, risk_score_penalty, string_list
-from ..contracts.serde import manifest_from_dict
+from ..contracts.serde import maintenance_job_from_dict, manifest_from_dict
+from ..contracts.selectors import exact_resource_selector
 from ..contracts.storage import JsonStore
-from ..contracts.utils import now_iso, safe_name, sha256_text, stable_id, to_plain
+from ..contracts.utils import (
+    now_iso,
+    safe_name,
+    sha256_file,
+    sha256_text,
+    stable_id,
+    to_plain,
+)
 
 CENTRAL_STEWARD_MIN_APPLY_CONFIDENCE = 0.45
 CENTRAL_STEWARD_SCHEMA_VERSION = "central_steward.v2"
 CENTRAL_STEWARD_MAX_RELATED_RESOURCES = 12
 CENTRAL_STEWARD_BATCH_SIZE = 3
 CENTRAL_STEWARD_MAX_LIST_ITEMS = 12
+CENTRAL_STEWARD_RETRY_BASE_SECONDS = 30
+CENTRAL_STEWARD_RETRY_MAX_SECONDS = 3600
 CENTRAL_STEWARD_RETRY_JOB_TYPE = "central_steward_retry_classification"
 CENTRAL_STEWARD_RISK_REVIEW_JOB_TYPE = "central_steward_risk_review"
 CENTRAL_STEWARD_MERGE_PROPOSAL_JOB_TYPE = "central_steward_merge_proposal"
 CENTRAL_STEWARD_OFFICIAL_CANDIDATE_JOB_TYPE = "central_steward_official_resource_candidate"
 CENTRAL_ASSET_IDENTITY_CONFLICT_JOB_TYPE = "central_asset_identity_conflict"
 CENTRAL_ASSET_IDENTITY_SCHEMA_VERSION = "central_asset_identity.v1"
-CENTRAL_SEARCH_SCHEMA_VERSION = "central_search.v4"
+CENTRAL_SEARCH_SCHEMA_VERSION = "central_search.v6"
 CENTRAL_SEARCH_RERANK_CANDIDATE_LIMIT = 30
 CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT = 240
 CENTRAL_SEARCH_INDEX_KIND = CENTRAL_SEARCH_SCHEMA_VERSION
-CENTRAL_SEARCH_LEXICAL_SHARDS = 16
-
-
-def sync_steward_on_publish() -> bool:
-    value = os.environ.get("SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH", "").strip().lower()
-    return value in {"1", "true", "yes", "on", "enabled"}
+CENTRAL_SEARCH_ACL_INDEX_FILENAME = "acl_search.sqlite3"
+CENTRAL_USER_INSPECT_SCHEMA_VERSION = "central_user_inspect.v1"
+CENTRAL_USER_INSPECT_CANDIDATE_BUDGET = 240
+CENTRAL_SEARCH_QUERY_HINTS_SCHEMA_VERSION = "central_search_query_hints.v1"
+CENTRAL_SEARCH_QUERY_HINTS_MAX_BYTES = 16 * 1024 * 1024
+CENTRAL_SEARCH_GENERATION_PRUNE_MIN_AGE_SECONDS = 3600
+CENTRAL_SEARCH_AUTHORITY_READ_LOCK_TIMEOUT_SECONDS = 0.25
 
 
 def central_steward_batch_size() -> int:
@@ -117,17 +140,40 @@ class CentralRegistry:
     def __init__(self, store: JsonStore):
         self.store = store
         self.paths = store.paths
+        self._project_service: Any | None = None
         self._search_docs_cache: dict[str, dict[str, Any]] = {}
         self._search_docs_cache_generation = ""
+        self._search_docs_cache_root: Path | None = None
+        self._search_query_context_cache_generation = ""
+        self._search_query_context_cache_root: Path | None = None
+        self._search_query_projects_cache: list[ProjectRecord] = []
+        self._search_query_user_aliases_cache: dict[str, list[str]] = {}
+        self._validated_search_generation_id = ""
+        self._validated_search_generation_digest = ""
+        self._validated_search_generation_root: Path | None = None
+        # Requests must not inspect authoritative directories just to
+        # distinguish a genuinely empty Generic plane from a missing derived
+        # generation.  Startup/maintenance owns that authority scan and
+        # publishes only this process-local control state to read paths.
+        self._generic_authority_state = "unknown"
+        self._generic_search_health: dict[str, Any] = {
+            "status": "index_unavailable",
+            "index_state": "maintenance_rebuild_required",
+            "resource_count": 0,
+            "generation_id": "",
+            "catalog_version": "",
+            "permission_version": "",
+            "reason": "generic_search_maintenance_not_run",
+        }
         self.ensure_defaults()
 
     def ensure_defaults(self) -> None:
         self.paths.ensure()
-        if not self.paths.owner_endpoints.exists():
-            self.store.write_json(self.paths.owner_endpoints, {"endpoints": {}})
-        version = self.paths.team_search_index / "version.json"
-        if not version.exists():
-            self.store.write_json(version, {"schema_version": CENTRAL_SEARCH_SCHEMA_VERSION, "generated_at": now_iso(), "resource_count": 0})
+        # Startup is a maintenance boundary.  It is the only place outside
+        # the background worker that may scan Generic authority to establish
+        # the empty/materialized control state.  The shared store lock also
+        # serializes two Broker processes starting against a missing pointer.
+        self.maintain_search_indexes()
 
     def upsert_user(self, identity: Identity) -> None:
         payload = {
@@ -145,20 +191,26 @@ class CentralRegistry:
             payload["created_at"] = now_iso()
         self.store.write_json(path, payload)
 
-    def upsert_project(self, project: ProjectRecord) -> ProjectRecord:
-        path = project_path(self.paths.team_projects, project.project_id)
-        existing = project_from_dict(self.store.read_json(path, {})) if path.exists() else None
-        if existing:
-            project.created_at = existing.created_at
-            project.aliases = merge_unique(existing.aliases, project.aliases)
-            project.workspace_ids = merge_unique(existing.workspace_ids, project.workspace_ids)
-            project.repo_fingerprints = merge_unique(existing.repo_fingerprints, project.repo_fingerprints)
-            project.official_resource_ids = merge_unique(existing.official_resource_ids, project.official_resource_ids)
-            project.maintainers = merge_maintainers(existing.maintainers, project.maintainers)
-            project.visibility = merge_project_visibility(existing.visibility, project.visibility)
+    def bind_project_service(self, service: Any) -> None:
+        if self._project_service is not None and self._project_service is not service:
+            raise RuntimeError("central_project_service_already_bound")
+        self._project_service = service
+
+    def _replace_project_record(
+        self,
+        project: ProjectRecord,
+        *,
+        rebuild_indexes: bool = True,
+    ) -> ProjectRecord:
+        """Persistence primitive; callers must use CentralProjectScopeService."""
+
         project.updated_at = now_iso()
-        self.store.write_json(path, project)
-        self.rebuild_indexes()
+        self.store.write_json(
+            project_path(self.paths.team_projects, project.project_id),
+            project,
+        )
+        if rebuild_indexes:
+            self.rebuild_indexes()
         return project
 
     def list_projects(self) -> list[ProjectRecord]:
@@ -181,81 +233,22 @@ class CentralRegistry:
     def find_project_for_resource(self, resource: ResourceManifest) -> ProjectRecord | None:
         return project_for_resource_from_projects(resource, self.list_projects())
 
-    def add_official_resource(self, project_id: str, resource_id: str, actor: Identity) -> ProjectRecord:
-        project = self.find_project(project_id)
-        if project is None:
-            raise KeyError("project_not_found")
-        project.official_resource_ids = merge_unique(project.official_resource_ids, [resource_id])
-        return self.upsert_project(project)
-
-    def set_project_maintainers(
-        self,
-        project_id: str,
-        maintainer_user_ids: list[str],
-        actor_user_id: str = "",
-        display_name: str = "",
-        create_if_missing: bool = False,
-    ) -> ProjectRecord:
-        project = self.find_project(project_id)
-        if project is None:
-            if not create_if_missing:
-                raise KeyError("project_not_found")
-            project = ProjectRecord(
-                project_id=project_id,
-                display_name=display_name or project_id,
-                created_by=actor_user_id or (maintainer_user_ids[0] if maintainer_user_ids else ""),
-            )
-        project.display_name = display_name or project.display_name or project_id
-        project.visibility = "public"
-        project.maintainers = [
-            ProjectMaintainer(user_id=user_id, role="maintainer", added_by=actor_user_id)
-            for user_id in maintainer_user_ids
-        ]
-        if not project.created_by and maintainer_user_ids:
-            project.created_by = maintainer_user_ids[0]
-        project.updated_at = now_iso()
-        self.store.write_json(project_path(self.paths.team_projects, project.project_id), project)
-        self.rebuild_indexes()
-        return project
-
-    def set_project_members(
-        self,
-        project_id: str,
-        member_user_ids: list[str],
-    ) -> ProjectRecord:
-        project = self.find_project(project_id)
-        if project is None:
-            raise KeyError("project_not_found")
-        maintainer_ids = {item.user_id for item in project.maintainers}
-        if project.created_by:
-            maintainer_ids.add(project.created_by)
-        project.member_user_ids = sorted(
-            maintainer_ids | {str(item).strip() for item in member_user_ids if str(item).strip()}
-        )
-        project.updated_at = now_iso()
-        self.store.write_json(project_path(self.paths.team_projects, project.project_id), project)
-        self.rebuild_indexes()
-        return project
-
     def upsert_resource(self, resource: ResourceManifest, actor: Identity) -> dict[str, Any]:
         with self.store.lock():
             self.upsert_user(actor)
             decision = self._prepare_resource_publish(resource, actor)
             saved = decision["resource"]
             if decision["requires_steward"]:
-                if sync_steward_on_publish():
-                    self._apply_resource_steward_effects(saved)
-                else:
-                    self._mark_steward_pending(
-                        saved,
-                        action_type="llm_deferred_to_maintenance",
-                        reason=(
-                            "Central Steward LLM 治理已转入中央维护队列；发布接口只做工程去重、"
-                            "manifest 写入和搜索索引更新，不阻塞用户启用项目。"
-                        ),
-                        before=resource_state(saved),
-                        raw_decision=None,
-                    )
+                self._mark_steward_pending(
+                    saved,
+                    action_type="llm_deferred_to_maintenance",
+                    reason=(
+                        "Central Steward LLM 治理由中央维护 worker 异步处理；发布接口只做工程去重、"
+                        "manifest 写入和搜索索引更新，不阻塞用户启用项目。"
+                    ),
+                    before=resource_state(saved),
+                    raw_decision=None,
+                )
             self.store.write_json(resource_path(self.paths.team_resources, saved.resource_id), saved)
             self._sync_capability_record(saved)
             self._write_authorized_summary_snapshot(saved)
@@ -272,13 +265,13 @@ class CentralRegistry:
         }
 
     def revoke_resource(self, resource_id: str) -> ResourceManifest | None:
-        resource = self.find_resource(resource_id)
-        if resource is None:
-            return None
-        resource.status = "revoked"
-        resource.access.publish_state = "revoked"
-        resource.updated_at = now_iso()
         with self.store.lock():
+            resource = self.find_resource(resource_id)
+            if resource is None:
+                return None
+            resource.status = "revoked"
+            resource.access.publish_state = "revoked"
+            resource.updated_at = now_iso()
             self.store.write_json(resource_path(self.paths.team_resources, resource.resource_id), resource)
             self._sync_capability_record(resource)
             self.rebuild_indexes()
@@ -289,6 +282,51 @@ class CentralRegistry:
         if include_revoked:
             return sorted(resources, key=lambda item: item.updated_at, reverse=True)
         return sorted([item for item in resources if item.status != "revoked"], key=lambda item: item.updated_at, reverse=True)
+
+    def generic_storage_status(self) -> dict[str, Any]:
+        """Return the maintained Generic search state in O(1).
+
+        ``/health`` is a service probe, not a maintenance entrypoint.  It must
+        not walk the Manifest/Project authority, validate every immutable
+        generation file, or rebuild an index.  Startup and the maintenance
+        worker publish this small snapshot only after they have established
+        the current immutable generation (or established that authority is
+        genuinely empty).
+        """
+
+        return {
+            "plane": "generic",
+            "authority": "manifest_and_projection_files",
+            **dict(self._generic_search_health),
+            "resource_count_is_generation_hint": True,
+            "health_read_path": "maintained_immutable_generation_hint",
+            "business_directories_are_lazy": True,
+        }
+
+    def _publish_generic_search_health(
+        self,
+        *,
+        status: str,
+        index_state: str,
+        resource_count: int = 0,
+        generation_id: str = "",
+        catalog_version: str = "",
+        permission_version: str = "",
+        reason: str = "",
+    ) -> None:
+        snapshot = {
+            "status": status,
+            "index_state": index_state,
+            "resource_count": max(0, int(resource_count)),
+            "generation_id": str(generation_id),
+            "catalog_version": str(catalog_version),
+            "permission_version": str(permission_version),
+        }
+        if reason:
+            snapshot["reason"] = str(reason)
+        # Replace rather than mutate so concurrent health readers see either
+        # the previous complete snapshot or the new complete snapshot.
+        self._generic_search_health = snapshot
 
     def find_resource(self, resource_id: str) -> ResourceManifest | None:
         path = resource_path(self.paths.team_resources, resource_id)
@@ -539,51 +577,25 @@ class CentralRegistry:
             reverse=True,
         )
 
-    def retry_pending_steward_resources(self, limit: int = 20) -> dict[str, Any]:
-        retried: list[dict[str, Any]] = []
-        max_items = max(0, min(100, int(limit)))
-        with self.store.lock():
-            pending = [
-                item
-                for item in self.list_resources(include_revoked=False)
-                if item.source.metadata.get("central_steward_status") == "pending"
-            ]
-            for resource in pending[:max_items]:
-                before = resource.source.metadata.get("central_view_route", "")
-                self._apply_resource_steward_effects(resource)
-                self.store.write_json(resource_path(self.paths.team_resources, resource.resource_id), resource)
-                self._sync_capability_record(resource)
-                self._write_authorized_summary_snapshot(resource)
-                retried.append(
-                    {
-                        "resource_id": resource.resource_id,
-                        "before_view_route": before,
-                        "after_view_route": resource.source.metadata.get("central_view_route", ""),
-                        "status": resource.source.metadata.get("central_steward_status", ""),
-                    }
-                )
-            self.rebuild_indexes()
-        return {
-            "status": "ok",
-            "retried": retried,
-            "limit": max_items,
-            "remaining_pending": max(0, len(pending) - len(retried)),
-        }
-
     def run_maintenance_jobs(self, limit: int = 20) -> dict[str, Any]:
         max_items = max(0, min(100, int(limit)))
         processed: list[dict[str, Any]] = []
+        claim_epoch = int(time.time())
         with self.store.lock():
             self._dedupe_retry_maintenance_jobs()
             jobs = [
                 job
                 for job in self.list_maintenance_jobs()
                 if job.status in {"queued", "retryable"}
+                and job.retry_after_epoch <= claim_epoch
             ]
             jobs.sort(key=maintenance_job_sort_key)
             jobs = jobs[:max_items]
             for job in jobs:
                 job.status = "running"
+                if job.job_type == CENTRAL_STEWARD_RETRY_JOB_TYPE:
+                    job.attempt_count += 1
+                job.retry_after_epoch = 0
                 job.payload = {**job.payload, "maintenance_started_at": now_iso()}
                 job.updated_at = now_iso()
                 self._write_maintenance_job(job)
@@ -599,44 +611,239 @@ class CentralRegistry:
                 ):
                     batch_jobs.append(jobs[index + len(batch_jobs)])
             try:
-                if len(batch_jobs) > 1:
+                if job.job_type == CENTRAL_STEWARD_RETRY_JOB_TYPE:
                     processed.extend(self._process_steward_retry_job_batch(batch_jobs))
                     index += len(batch_jobs)
                     continue
                 result = self._process_maintenance_job(job)
             except Exception as exc:
-                for failed_job in batch_jobs:
-                    failed_job.status = "retryable"
-                    failed_job.payload = {
-                        **failed_job.payload,
-                        "maintenance_error": f"{type(exc).__name__}:{exc}",
-                        "executed_at": now_iso(),
-                        "retryable": True,
-                    }
-                    failed_job.updated_at = now_iso()
-                    self._write_maintenance_job(failed_job)
-                    processed.append(
-                        {
-                            "job_id": failed_job.job_id,
-                            "job_type": failed_job.job_type,
-                            "resource_id": str(failed_job.payload.get("resource_id") or ""),
-                            "status": failed_job.status,
-                            "reason": "maintenance_exception",
+                with self.store.lock():
+                    for failed_job in batch_jobs:
+                        current_job = (
+                            self._read_maintenance_job(
+                                failed_job.job_id
+                            )
+                            or failed_job
+                        )
+                        current_job.status = "retryable"
+                        self._schedule_maintenance_retry(
+                            current_job,
+                            error=f"{type(exc).__name__}:{exc}",
+                        )
+                        current_job.payload = {
+                            **current_job.payload,
+                            "maintenance_error": (
+                                f"{type(exc).__name__}:{exc}"
+                            ),
+                            "executed_at": now_iso(),
+                            "retryable": True,
                         }
-                    )
+                        current_job.updated_at = now_iso()
+                        self._write_maintenance_job(current_job)
+                        processed.append(
+                            {
+                                "job_id": current_job.job_id,
+                                "job_type": current_job.job_type,
+                                "resource_id": str(
+                                    current_job.payload.get(
+                                        "resource_id"
+                                    )
+                                    or ""
+                                ),
+                                "status": current_job.status,
+                                "reason": "maintenance_exception",
+                            }
+                        )
                 index += len(batch_jobs)
                 continue
             processed.append(result)
             index += 1
-        with self.store.lock():
-            self.rebuild_indexes()
-        remaining_queued = len([job for job in self.list_maintenance_jobs() if job.status in {"queued", "retryable"}])
+        search_index = self.maintain_search_indexes()
+        remaining_jobs = [
+            job
+            for job in self.list_maintenance_jobs()
+            if job.status in {"queued", "retryable"}
+        ]
+        processed_retryable = sum(
+            1 for item in processed if item.get("status") == "retryable"
+        )
+        remaining_retryable = sum(
+            1 for job in remaining_jobs if job.status == "retryable"
+        )
+        retry_after_deferred = sum(
+            1
+            for job in remaining_jobs
+            if job.status == "retryable"
+            and job.retry_after_epoch > int(time.time())
+        )
+        next_retry_after_epoch = min(
+            (
+                job.retry_after_epoch
+                for job in remaining_jobs
+                if job.status == "retryable"
+                and job.retry_after_epoch > 0
+            ),
+            default=0,
+        )
         return {
-            "status": "ok",
+            "status": (
+                "partial"
+                if processed_retryable
+                or remaining_retryable
+                or search_index.get("status") == "error"
+                else "ok"
+            ),
             "processed": processed,
             "limit": max_items,
-            "remaining_queued": remaining_queued,
+            "processed_retryable": processed_retryable,
+            "remaining_queued": len(remaining_jobs),
+            "remaining_retryable": remaining_retryable,
+            "retry_after_deferred": retry_after_deferred,
+            "next_retry_after_epoch": next_retry_after_epoch,
+            "search_index": search_index,
         }
+
+    def maintain_search_indexes(self) -> dict[str, Any]:
+        """Repair Generic derived search state only from maintenance.
+
+        Search and inspect requests are latency-sensitive read paths.  They
+        must never traverse the authoritative Generic catalog or publish a
+        replacement generation.  The maintenance worker owns that recovery
+        work and skips it entirely while the active immutable generation is
+        current.
+        """
+
+        with self.store.lock():
+            return self._maintain_search_indexes_locked()
+
+    def _maintain_search_indexes_locked(self) -> dict[str, Any]:
+
+        try:
+            resources = self.list_resources(include_revoked=False)
+            projects = self.list_projects()
+            user_aliases = self._user_aliases()
+        except Exception as exc:
+            self._generic_authority_state = "unknown"
+            self._publish_generic_search_health(
+                status="index_unavailable",
+                index_state="maintenance_rebuild_required",
+                reason=(
+                    "generic_authority_unavailable:"
+                    f"{type(exc).__name__}:{exc}"
+                ),
+            )
+            return {
+                "status": "error",
+                "rebuilt": False,
+                "reason": (
+                    "generic_authority_unavailable:"
+                    f"{type(exc).__name__}:{exc}"
+                ),
+            }
+        if not resources and not projects:
+            self._generic_authority_state = "empty"
+            # First invalidate the O(1) authoritative pointer.  Old immutable
+            # roots may still be held by slow Windows readers and are retired
+            # later by age-based best-effort maintenance.
+            with generic_search_generation_lock(
+                self.paths.team_root
+                / ".generic-search-build-lock.sqlite3"
+            ):
+                self._retire_search_pointer_under_generation_lock()
+            catalog_version = self.catalog_version([], [], {})
+            permission_version = self.permission_version([], [])
+            self._publish_generic_search_health(
+                status="empty",
+                index_state="empty_unmaterialized",
+                catalog_version=catalog_version,
+                permission_version=permission_version,
+            )
+            return {
+                "status": "empty_unmaterialized",
+                "rebuilt": False,
+                "catalog_version": catalog_version,
+                "permission_version": permission_version,
+            }
+        self._generic_authority_state = "materialized"
+        expected_catalog = self.catalog_version(
+            resources,
+            projects,
+            user_aliases,
+        )
+        expected_permission = self.permission_version(resources, projects)
+        try:
+            current = self.store.read_json(self.paths.team_search_current, {})
+            generation_id = str(current.get("generation_id", ""))
+            root = self._active_search_root()
+            version = self.store.read_json(root / "version.json", {})
+            if (
+                str(version.get("catalog_version", "")) == expected_catalog
+                and str(version.get("permission_version", ""))
+                == expected_permission
+                and str(version.get("generation_id", "")) == generation_id
+                and (root / "user_inspect.sqlite3").is_file()
+                and (root / "query_hints.json").is_file()
+            ):
+                self._prune_search_generations(keep=3)
+                self._publish_generic_search_health(
+                    status="current",
+                    index_state="current",
+                    resource_count=int(version.get("resource_count", 0)),
+                    generation_id=generation_id,
+                    catalog_version=expected_catalog,
+                    permission_version=expected_permission,
+                )
+                return {
+                    "status": "current",
+                    "rebuilt": False,
+                    "catalog_version": expected_catalog,
+                    "permission_version": expected_permission,
+                    "generation_id": generation_id,
+                }
+            reason = "authority_version_changed"
+        except Exception as exc:
+            # Missing/corrupt derived state is recoverable here; this is the
+            # only path allowed to traverse authority and republish it.
+            reason = f"derived_index_unavailable:{type(exc).__name__}:{exc}"
+        try:
+            self.rebuild_indexes(rebuild_overview=False)
+            active = self._active_search_root()
+            version = self.store.read_json(active / "version.json", {})
+            self._publish_generic_search_health(
+                status="current",
+                index_state="current",
+                resource_count=int(version.get("resource_count", 0)),
+                generation_id=str(version.get("generation_id", "")),
+                catalog_version=str(version.get("catalog_version", "")),
+                permission_version=str(
+                    version.get("permission_version", "")
+                ),
+            )
+            return {
+                "status": "rebuilt",
+                "rebuilt": True,
+                "reason": reason,
+                "catalog_version": str(version.get("catalog_version", "")),
+                "permission_version": str(
+                    version.get("permission_version", "")
+                ),
+                "generation_id": str(version.get("generation_id", "")),
+            }
+        except Exception as exc:
+            self._generic_authority_state = "materialized"
+            self._publish_generic_search_health(
+                status="index_unavailable",
+                index_state="maintenance_rebuild_required",
+                reason=(
+                    "generic_search_rebuild_failed:"
+                    f"{type(exc).__name__}:{exc}"
+                ),
+            )
+            return {
+                "status": "error",
+                "rebuilt": False,
+                "reason": f"generic_search_rebuild_failed:{type(exc).__name__}:{exc}",
+            }
 
     def _dedupe_retry_maintenance_jobs(self) -> None:
         jobs_by_resource: dict[str, list[MaintenanceJob]] = {}
@@ -667,50 +874,170 @@ class CentralRegistry:
                 job.updated_at = now_iso()
                 self._write_maintenance_job(job)
 
+    def _schedule_maintenance_retry(
+        self,
+        job: MaintenanceJob,
+        *,
+        error: str,
+        now_epoch: int | None = None,
+    ) -> int:
+        """Persist a bounded retry window before the worker can reclaim it."""
+
+        delay = central_steward_retry_backoff_seconds(job.attempt_count)
+        retry_after = int(time.time()) if now_epoch is None else int(now_epoch)
+        retry_after += delay
+        job.status = "retryable"
+        job.retry_after_epoch = retry_after
+        job.payload = {
+            **job.payload,
+            "retryable": True,
+            "retry_attempt_count": int(job.attempt_count),
+            "retry_backoff_seconds": delay,
+            "retry_after_epoch": retry_after,
+            "last_retry_error": error,
+        }
+        return delay
+
     def _process_steward_retry_job_batch(self, jobs: list[MaintenanceJob]) -> list[dict[str, Any]]:
         processed: list[dict[str, Any]] = []
-        pending_items: list[tuple[MaintenanceJob, ResourceManifest, dict[str, Any], ProjectRecord | None]] = []
-        for job in jobs:
-            resource_id = str(job.payload.get("resource_id") or "")
-            resource = self.find_resource(resource_id) if resource_id else None
-            result = {
-                "job_id": job.job_id,
-                "job_type": job.job_type,
-                "resource_id": resource_id,
-                "batch": True,
-            }
-            if resource is None:
-                job.status = "failed"
-                job.payload = {**job.payload, "result": "resource_not_found", "executed_at": now_iso()}
-                job.updated_at = now_iso()
-                self._write_maintenance_job(job)
-                processed.append({**result, "status": job.status, "reason": "resource_not_found"})
-                continue
-            before_status = resource.source.metadata.get("central_steward_status", "")
-            if before_status != "pending":
-                after_status = before_status
-                job.status = "completed" if after_status == "classified" else "retryable"
-                job.payload = {
-                    **job.payload,
-                    "before_status": before_status,
-                    "after_status": after_status,
-                    "executed_at": now_iso(),
-                    "batch_result": "skipped_non_pending",
+        pending_items: list[
+            tuple[
+                MaintenanceJob,
+                ResourceManifest,
+                dict[str, Any],
+                ProjectRecord | None,
+                str,
+            ]
+        ] = []
+        with self.store.lock():
+            for job in jobs:
+                current_job = self._read_maintenance_job(job.job_id) or job
+                resource_id = str(
+                    current_job.payload.get("resource_id") or ""
+                )
+                resource = (
+                    self.find_resource(resource_id)
+                    if resource_id
+                    else None
+                )
+                result = {
+                    "job_id": current_job.job_id,
+                    "job_type": current_job.job_type,
+                    "resource_id": resource_id,
+                    "batch": True,
                 }
-                job.updated_at = now_iso()
-                self._write_maintenance_job(job)
-                processed.append({**result, "status": job.status, "before_status": before_status, "after_status": after_status})
-                continue
-            pending_items.append((job, resource, resource_state(resource), self.find_project_for_resource(resource)))
+                if resource is None:
+                    current_job.status = "failed"
+                    current_job.payload = {
+                        **current_job.payload,
+                        "result": "resource_not_found",
+                        "executed_at": now_iso(),
+                    }
+                    current_job.updated_at = now_iso()
+                    self._write_maintenance_job(current_job)
+                    processed.append(
+                        {
+                            **result,
+                            "status": current_job.status,
+                            "reason": "resource_not_found",
+                        }
+                    )
+                    continue
+                if (
+                    resource.status == "revoked"
+                    or resource.access.publish_state == "revoked"
+                ):
+                    current_job.status = "completed"
+                    current_job.payload = {
+                        **current_job.payload,
+                        "result": "resource_inactive_before_steward",
+                        "executed_at": now_iso(),
+                    }
+                    current_job.updated_at = now_iso()
+                    self._write_maintenance_job(current_job)
+                    processed.append(
+                        {
+                            **result,
+                            "status": current_job.status,
+                            "reason": "resource_inactive_before_steward",
+                        }
+                    )
+                    continue
+                before_status = resource.source.metadata.get(
+                    "central_steward_status",
+                    "",
+                )
+                if before_status != "pending":
+                    after_status = before_status
+                    current_job.status = (
+                        "completed"
+                        if after_status == "classified"
+                        else "retryable"
+                    )
+                    if current_job.status == "retryable":
+                        self._schedule_maintenance_retry(
+                            current_job,
+                            error=f"steward_status_not_pending:{after_status}",
+                        )
+                    else:
+                        current_job.retry_after_epoch = 0
+                    current_job.payload = {
+                        **current_job.payload,
+                        "before_status": before_status,
+                        "after_status": after_status,
+                        "executed_at": now_iso(),
+                        "batch_result": "skipped_non_pending",
+                    }
+                    current_job.updated_at = now_iso()
+                    self._write_maintenance_job(current_job)
+                    processed.append(
+                        {
+                            **result,
+                            "status": current_job.status,
+                            "before_status": before_status,
+                            "after_status": after_status,
+                        }
+                    )
+                    continue
+                project = self.find_project_for_resource(resource)
+                pending_items.append(
+                    (
+                        current_job,
+                        resource,
+                        resource_state(resource),
+                        project,
+                        steward_work_token(resource, project),
+                    )
+                )
 
         decisions_by_id: dict[str, dict[str, Any]] = {}
         batch_errors: list[str] = []
         unavailable_reason = ""
         if pending_items:
             try:
-                raw_batch = central_steward_json("classify_resources_batch", self._steward_batch_payload(pending_items))
-                expected_ids = {resource.resource_id for _, resource, _, _ in pending_items}
-                decisions_by_id, batch_errors = batch_decisions_by_resource_id(raw_batch, expected_ids)
+                if len(pending_items) == 1:
+                    _, resource, _, project, _ = pending_items[0]
+                    decisions_by_id[resource.resource_id] = (
+                        central_steward_json(
+                            "classify_resource",
+                            self._steward_payload(resource, project),
+                        )
+                    )
+                else:
+                    raw_batch = central_steward_json(
+                        "classify_resources_batch",
+                        self._steward_batch_payload(pending_items),
+                    )
+                    expected_ids = {
+                        resource.resource_id
+                        for _, resource, _, _, _ in pending_items
+                    }
+                    decisions_by_id, batch_errors = (
+                        batch_decisions_by_resource_id(
+                            raw_batch,
+                            expected_ids,
+                        )
+                    )
             except CentralStewardLLMError as exc:
                 if len(pending_items) > 1:
                     midpoint = max(1, len(pending_items) // 2)
@@ -723,56 +1050,168 @@ class CentralRegistry:
                     ]
                 unavailable_reason = f"Central Steward LLM 批量治理不可用：{exc}"
 
-        for job, resource, before, project in pending_items:
-            before_status = before.get("central_steward_status", "")
-            if unavailable_reason:
-                self._mark_steward_pending(
-                    resource,
-                    action_type="llm_required_but_unavailable",
-                    reason=unavailable_reason,
-                    before=before,
-                    raw_decision=None,
+        for job, resource, before, project, expected_token in pending_items:
+            with self.store.lock():
+                current = self.find_resource(resource.resource_id)
+                current_project = (
+                    self.find_project_for_resource(current)
+                    if current is not None
+                    else None
                 )
-            else:
-                raw_decision = decisions_by_id.get(resource.resource_id)
-                if raw_decision is None:
+                current_job = self._read_maintenance_job(job.job_id) or job
+                current_pending = bool(
+                    current is not None
+                    and current.status != "revoked"
+                    and current.access.publish_state != "revoked"
+                    and current.source.metadata.get("central_steward_status")
+                    == "pending"
+                )
+                if (
+                    not current_pending
+                    or current is None
+                    or steward_work_token(current, current_project)
+                    != expected_token
+                ):
+                    after_status = (
+                        str(
+                            current.source.metadata.get(
+                                "central_steward_status",
+                                "",
+                            )
+                        )
+                        if current is not None
+                        else "missing"
+                    )
+                    current_job.status = (
+                        "retryable" if current_pending else "completed"
+                    )
+                    if current_job.status == "retryable":
+                        self._schedule_maintenance_retry(
+                            current_job,
+                            error="resource_changed_during_steward",
+                        )
+                    else:
+                        current_job.retry_after_epoch = 0
+                    current_job.payload = {
+                        **current_job.payload,
+                        "before_status": before.get(
+                            "central_steward_status",
+                            "",
+                        ),
+                        "after_status": after_status,
+                        "executed_at": now_iso(),
+                        "batch_result": (
+                            "resource_changed_during_steward"
+                            if current_pending
+                            else "resource_inactive_during_steward"
+                        ),
+                        "retryable": current_pending,
+                    }
+                    current_job.updated_at = now_iso()
+                    self._write_maintenance_job(current_job)
+                    processed.append(
+                        {
+                            "job_id": current_job.job_id,
+                            "job_type": current_job.job_type,
+                            "resource_id": resource.resource_id,
+                            "status": current_job.status,
+                            "before_status": before.get(
+                                "central_steward_status",
+                                "",
+                            ),
+                            "after_status": after_status,
+                            "reason": current_job.payload["batch_result"],
+                            "batch": True,
+                            "batch_size": len(pending_items),
+                        }
+                    )
+                    continue
+
+                resource = current
+                project = current_project
+                before = resource_state(resource)
+                before_status = before.get("central_steward_status", "")
+                if unavailable_reason:
                     self._mark_steward_pending(
                         resource,
-                        action_type="llm_invalid_response",
-                        reason="Central Steward LLM 批量响应缺少该资源 decision，资源已保留在 resources 并等待重试。",
+                        action_type="llm_required_but_unavailable",
+                        reason=unavailable_reason,
                         before=before,
-                        raw_decision={},
-                        errors=[*batch_errors, f"missing_decision:{resource.resource_id}"],
+                        raw_decision=None,
                     )
                 else:
-                    self._apply_raw_resource_steward_decision(resource, raw_decision, before, project)
-            self.store.write_json(resource_path(self.paths.team_resources, resource.resource_id), resource)
-            self._sync_capability_record(resource)
-            self._write_authorized_summary_snapshot(resource)
-            after_status = resource.source.metadata.get("central_steward_status", "")
-            job.status = "completed" if after_status == "classified" else "retryable"
-            job.payload = {
-                **job.payload,
-                "before_status": before_status,
-                "after_status": after_status,
-                "executed_at": now_iso(),
-                "batch_size": len(pending_items),
-                "batch_errors": batch_errors,
-            }
-            job.updated_at = now_iso()
-            self._write_maintenance_job(job)
-            processed.append(
-                {
-                    "job_id": job.job_id,
-                    "job_type": job.job_type,
-                    "resource_id": resource.resource_id,
-                    "status": job.status,
+                    raw_decision = decisions_by_id.get(resource.resource_id)
+                    if raw_decision is None:
+                        self._mark_steward_pending(
+                            resource,
+                            action_type="llm_invalid_response",
+                            reason="Central Steward LLM 批量响应缺少该资源 decision，资源已保留在 resources 并等待重试。",
+                            before=before,
+                            raw_decision={},
+                            errors=[
+                                *batch_errors,
+                                f"missing_decision:{resource.resource_id}",
+                            ],
+                        )
+                    else:
+                        self._apply_raw_resource_steward_decision(
+                            resource,
+                            raw_decision,
+                            before,
+                            project,
+                            already_locked=True,
+                        )
+                self.store.write_json(
+                    resource_path(
+                        self.paths.team_resources,
+                        resource.resource_id,
+                    ),
+                    resource,
+                )
+                self._sync_capability_record(resource)
+                self._write_authorized_summary_snapshot(resource)
+                after_status = resource.source.metadata.get(
+                    "central_steward_status",
+                    "",
+                )
+                current_job = self._read_maintenance_job(job.job_id) or job
+                current_job.status = (
+                    "completed"
+                    if after_status == "classified"
+                    else "retryable"
+                )
+                if current_job.status == "retryable":
+                    self._schedule_maintenance_retry(
+                        current_job,
+                        error=(
+                            unavailable_reason
+                            or "central_steward_decision_not_applied"
+                        ),
+                    )
+                else:
+                    current_job.retry_after_epoch = 0
+                current_job.payload = {
+                    **current_job.payload,
                     "before_status": before_status,
                     "after_status": after_status,
-                    "batch": True,
+                    "executed_at": now_iso(),
                     "batch_size": len(pending_items),
+                    "batch_errors": batch_errors,
                 }
-            )
+                current_job.updated_at = now_iso()
+                self._write_maintenance_job(current_job)
+                processed.append(
+                    {
+                        "job_id": current_job.job_id,
+                        "job_type": current_job.job_type,
+                        "resource_id": resource.resource_id,
+                        "status": current_job.status,
+                        "before_status": before_status,
+                        "after_status": after_status,
+                        "batch": True,
+                        "batch_size": len(pending_items),
+                    }
+                )
         return processed
 
     def _process_maintenance_job(self, job: MaintenanceJob) -> dict[str, Any]:
@@ -791,23 +1230,8 @@ class CentralRegistry:
             return {**result, "status": job.status, "reason": "resource_not_found"}
 
         if job.job_type == CENTRAL_STEWARD_RETRY_JOB_TYPE:
-            before_status = resource.source.metadata.get("central_steward_status", "")
-            if before_status == "pending":
-                self._apply_resource_steward_effects(resource)
-                self.store.write_json(resource_path(self.paths.team_resources, resource.resource_id), resource)
-                self._sync_capability_record(resource)
-                self._write_authorized_summary_snapshot(resource)
-            after_status = resource.source.metadata.get("central_steward_status", "")
-            job.status = "completed" if after_status == "classified" else "retryable"
-            job.payload = {
-                **job.payload,
-                "before_status": before_status,
-                "after_status": after_status,
-                "executed_at": now_iso(),
-            }
-            job.updated_at = now_iso()
-            self._write_maintenance_job(job)
-            return {**result, "status": job.status, "before_status": before_status, "after_status": after_status}
+            processed = self._process_steward_retry_job_batch([job])
+            return processed[0]
 
         if job.job_type == CENTRAL_STEWARD_MERGE_PROPOSAL_JOB_TYPE:
             self._write_steward_action(
@@ -853,97 +1277,108 @@ class CentralRegistry:
             created_by=job.created_by or "central_steward",
         )
         if action_type == "refresh":
-            resource.source.metadata["central_refresh_requested_at"] = now_iso()
-            self.store.write_json(resource_path(self.paths.team_resources, resource.resource_id), resource)
+            with self.store.lock():
+                current = self.find_resource(resource.resource_id)
+                if (
+                    current is not None
+                    and current.status != "revoked"
+                    and current.access.publish_state != "revoked"
+                ):
+                    current.source.metadata[
+                        "central_refresh_requested_at"
+                    ] = now_iso()
+                    current.updated_at = now_iso()
+                    self.store.write_json(
+                        resource_path(
+                            self.paths.team_resources,
+                            current.resource_id,
+                        ),
+                        current,
+                    )
         job.status = action_status
         job.payload = {**job.payload, "executed_at": now_iso(), "result": f"{action_type}_{action_status}"}
         job.updated_at = now_iso()
         self._write_maintenance_job(job)
         return {**result, "status": job.status, "action_type": action_type}
 
-    def rebuild_indexes(self) -> None:
+    def rebuild_indexes(self, *, rebuild_overview: bool = True) -> None:
+        with generic_search_generation_lock(
+            self.paths.team_root / ".generic-search-build-lock.sqlite3"
+        ):
+            self._rebuild_indexes_under_generation_lock(
+                rebuild_overview=rebuild_overview
+            )
+
+    def _rebuild_indexes_under_generation_lock(
+        self,
+        *,
+        rebuild_overview: bool = True,
+    ) -> None:
         resources = self.list_resources(include_revoked=False)
         projects = self.list_projects()
+        user_aliases = self._user_aliases()
+        if not resources and not projects:
+            self._generic_authority_state = "empty"
+            self._retire_search_pointer_under_generation_lock()
+            self._publish_generic_search_health(
+                status="empty",
+                index_state="empty_unmaterialized",
+                catalog_version=self.catalog_version([], [], {}),
+                permission_version=self.permission_version([], []),
+            )
+            return
         official_resource_to_project_id = {
             resource_id: project.project_id
             for project in projects
             for resource_id in project.official_resource_ids
             if resource_id
         }
-        for directory in [
-            self.paths.team_search_docs,
-            self.paths.team_index_by_project,
-            self.paths.team_index_by_user,
-            self.paths.team_index_by_tag,
-            self.paths.team_index_by_intent,
-            self.paths.team_index_by_type,
-            self.paths.team_search_by_question_type,
-            self.paths.team_search_terms,
-            self.paths.team_search_entities,
-        ]:
-            clear_index_files(directory)
-        remove_index_tree(self.paths.team_search_index / "by_entity")
-        remove_index_tree(self.paths.team_search_index / "by_term")
-
         docs: list[dict[str, Any]] = []
-        by_project: dict[str, list[dict[str, Any]]] = {}
         by_user: dict[str, list[dict[str, Any]]] = {}
-        by_tag: dict[str, list[dict[str, Any]]] = {}
-        by_intent: dict[str, list[dict[str, Any]]] = {}
-        by_type: dict[str, list[dict[str, Any]]] = {}
-        by_question_type: dict[str, list[dict[str, Any]]] = {}
-        entity_index: dict[str, list[dict[str, Any]]] = {}
-        term_index: dict[str, list[dict[str, Any]]] = {}
 
         for resource in resources:
-            project = project_for_resource_from_projects(resource, projects)
-            project_id = project.project_id if project else ""
-            project_id = project_id or official_resource_to_project_id.get(resource.resource_id, "")
             doc = search_doc(resource, projects, official_resource_to_project_id)
             docs.append(doc)
             by_user.setdefault(resource.owner_user_id, []).append(doc)
-            if project_id:
-                by_project.setdefault(project_id, []).append(doc)
-            for project_id_item in doc.get("project_ids", []):
-                if project_id_item and project_id_item != project_id:
-                    by_project.setdefault(project_id_item, []).append(doc)
-            for tag in doc["tags"]:
-                by_tag.setdefault(tag, []).append(doc)
-            for intent in doc["intents"]:
-                by_intent.setdefault(intent, []).append(doc)
-            by_type.setdefault(doc["resource_type"], []).append(doc)
-            for question_type in doc["question_types"]:
-                by_question_type.setdefault(question_type, []).append(doc)
-            for entity in doc["entities"]:
-                entity_index.setdefault(entity, []).append(doc)
-            for term in doc["terms"]:
-                term_index.setdefault(term, []).append(doc)
 
-        write_search_docs(self.store, self.paths.team_search_docs, docs)
-        write_thin_index_group(self.store, self.paths.team_index_by_project, by_project)
-        write_thin_index_group(self.store, self.paths.team_index_by_user, by_user)
-        write_thin_index_group(self.store, self.paths.team_index_by_tag, by_tag)
-        write_thin_index_group(self.store, self.paths.team_index_by_intent, by_intent)
-        write_thin_index_group(self.store, self.paths.team_index_by_type, by_type)
-        write_thin_index_group(self.store, self.paths.team_search_by_question_type, by_question_type)
-        term_shards = write_compact_inverted_index(self.store, self.paths.team_search_terms, term_index, "terms")
-        entity_shards = write_compact_inverted_index(self.store, self.paths.team_search_entities, entity_index, "entities")
-        self.store.write_json(
-            self.paths.team_search_lexical_stats,
-            {
-                "schema_version": CENTRAL_SEARCH_SCHEMA_VERSION,
-                "generated_at": now_iso(),
-                "terms": {"key_count": len(term_index), "shards": term_shards},
-                "entities": {"key_count": len(entity_index), "shards": entity_shards},
-                "max_shards_per_index": CENTRAL_SEARCH_LEXICAL_SHARDS,
-                "does_not_store_raw_text": True,
-            },
+        catalog_version = self.catalog_version(
+            resources,
+            projects,
+            user_aliases,
         )
-        catalog_version = self.catalog_version(resources)
-        permission_version = self.permission_version(resources)
+        permission_version = self.permission_version(resources, projects)
         generation_id = f"{catalog_version}-{permission_version}"
+        safe_generation = safe_name(generation_id, "generation")
+        generations = self.paths.team_search_generations
+        staging_root = generations / (
+            f".building-{safe_generation}-{os.getpid()}-{time.time_ns()}"
+        )
+        staging_root.mkdir(parents=True, exist_ok=False)
+
+        write_search_docs(self.store, staging_root / "docs", docs)
+        (staging_root / CENTRAL_SEARCH_ACL_INDEX_FILENAME).write_bytes(
+            acl_search_sqlite_bytes(
+                generation_id=generation_id,
+                docs=docs,
+            )
+        )
+        (staging_root / "user_inspect.sqlite3").write_bytes(
+            user_inspect_sqlite_bytes(
+                generation_id=generation_id,
+                by_user=by_user,
+                projects=projects,
+            )
+        )
         self.store.write_json(
-            self.paths.team_search_index / "version.json",
+            staging_root / "query_hints.json",
+            search_query_hints_payload(
+                generation_id=generation_id,
+                projects=projects,
+                user_aliases=user_aliases,
+            ),
+        )
+        self.store.write_json(
+            staging_root / "version.json",
             {
                 "schema_version": CENTRAL_SEARCH_SCHEMA_VERSION,
                 "generated_at": now_iso(),
@@ -953,100 +1388,296 @@ class CentralRegistry:
                 "generation_id": generation_id,
                 "shards": ["shard_00.jsonl"] if docs else [],
                 "index_groups": [
-                    "by_project",
-                    "by_user",
-                    "by_type",
-                    "by_tag",
-                    "by_intent",
-                    "by_question_type",
-                    "lexical_terms",
-                    "lexical_entities",
+                    "acl_search",
+                    "user_inspect",
+                    "query_hints",
                 ],
             },
         )
-        self._publish_search_generation(generation_id)
-        self._search_docs_cache = {str(item["resource_id"]): item for item in docs}
-        self._search_docs_cache_generation = generation_id
-        self.rebuild_overview(resources)
-
-    def _publish_search_generation(self, generation_id: str) -> None:
-        safe_generation = safe_name(generation_id, "generation")
-        generations = self.paths.team_search_generations
-        final_root = generations / safe_generation
-        staging_root = generations / f".building-{safe_generation}"
-        if staging_root.exists():
-            shutil.rmtree(staging_root)
-        staging_root.mkdir(parents=True, exist_ok=True)
-        for name in [
-            "docs",
-            "by_project",
-            "by_user",
-            "by_type",
-            "by_tag",
-            "by_intent",
-            "by_question_type",
-            "lexical",
-        ]:
-            source = self.paths.team_search_index / name
-            if source.exists():
-                shutil.copytree(source, staging_root / name)
-        for name in ["version.json", "aliases.json", "stats.json"]:
-            source = self.paths.team_search_index / name
-            if source.is_file():
-                shutil.copy2(source, staging_root / name)
+        generation_digest = self._validate_search_generation(
+            staging_root,
+            expected_generation_id=generation_id,
+            expected_resource_ids={item.resource_id for item in resources},
+        )
+        # Publish each immutable build under a content-addressed directory.
+        # A repair never removes the directory referenced by current.json;
+        # Windows readers can therefore finish against the old generation
+        # while the atomic pointer switches to the replacement.
+        final_name = safe_name(
+            f"{safe_generation}-"
+            f"{generation_digest.removeprefix('sha256:')[:16]}",
+            "generation",
+        )
+        final_root = generations / final_name
         if final_root.exists():
-            shutil.rmtree(staging_root)
+            try:
+                existing_digest = self._validate_search_generation(
+                    final_root,
+                    expected_generation_id=generation_id,
+                    expected_resource_ids={item.resource_id for item in resources},
+                )
+            except RuntimeError:
+                final_name = safe_name(
+                    f"{final_name}-repair-{time.time_ns()}",
+                    "generation",
+                )
+                final_root = generations / final_name
+                publish_immutable_directory(staging_root, final_root)
+            else:
+                if existing_digest != generation_digest:
+                    final_name = safe_name(
+                        f"{final_name}-repair-{time.time_ns()}",
+                        "generation",
+                    )
+                    final_root = generations / final_name
+                    publish_immutable_directory(staging_root, final_root)
+                else:
+                    shutil.rmtree(staging_root)
+                    generation_digest = existing_digest
         else:
-            staging_root.replace(final_root)
+            publish_immutable_directory(staging_root, final_root)
         self.store.write_json(
             self.paths.team_search_current,
             {
                 "schema_version": CENTRAL_SEARCH_SCHEMA_VERSION,
                 "generation_id": generation_id,
-                "generation_dir": safe_generation,
+                "generation_dir": final_name,
+                "generation_digest": generation_digest,
                 "activated_at": now_iso(),
                 "build_complete": True,
             },
         )
-        self._prune_search_generations(keep=3)
+        self._search_docs_cache = {str(item["resource_id"]): item for item in docs}
+        self._search_docs_cache_generation = generation_id
+        self._search_docs_cache_root = final_root
+        self._search_query_context_cache_generation = generation_id
+        self._search_query_context_cache_root = final_root
+        self._search_query_projects_cache = list(projects)
+        self._search_query_user_aliases_cache = {
+            key: list(values) for key, values in user_aliases.items()
+        }
+        self._validated_search_generation_id = generation_id
+        self._validated_search_generation_digest = generation_digest
+        self._validated_search_generation_root = final_root
+        self._generic_authority_state = (
+            "materialized" if resources or projects else "empty"
+        )
+        self._publish_generic_search_health(
+            status="current",
+            index_state="current",
+            resource_count=len(docs),
+            generation_id=generation_id,
+            catalog_version=catalog_version,
+            permission_version=permission_version,
+        )
+        if rebuild_overview:
+            self.rebuild_overview(resources)
+
+    def _validate_search_generation(
+        self,
+        root: Path,
+        *,
+        expected_generation_id: str,
+        expected_resource_ids: set[str] | None = None,
+    ) -> str:
+        version_path = root / "version.json"
+        version = self.store.read_json(version_path, {})
+        if (
+            version.get("schema_version") != CENTRAL_SEARCH_SCHEMA_VERSION
+            or version.get("generation_id") != expected_generation_id
+        ):
+            raise RuntimeError("central_search_generation_version_invalid")
+        docs = read_search_docs(root / "docs")
+        doc_ids = {str(item.get("resource_id", "")) for item in docs}
+        if (
+            len(docs) != int(version.get("resource_count", -1))
+            or "" in doc_ids
+            or len(doc_ids) != len(docs)
+        ):
+            raise RuntimeError("central_search_generation_documents_invalid")
+        if expected_resource_ids is not None and doc_ids != expected_resource_ids:
+            raise RuntimeError("central_search_generation_resource_set_invalid")
+        validate_acl_search_index(
+            root / CENTRAL_SEARCH_ACL_INDEX_FILENAME,
+            expected_generation_id=expected_generation_id,
+            expected_resource_ids=doc_ids,
+        )
+        read_search_query_hints(
+            root / "query_hints.json",
+            expected_generation_id=expected_generation_id,
+        )
+        validate_user_inspect_index(
+            root / "user_inspect.sqlite3",
+            expected_generation_id=expected_generation_id,
+        )
+        file_digests = [
+            {
+                "path": path.relative_to(root).as_posix(),
+                "sha256": sha256_file(path),
+            }
+            for path in sorted(
+                (item for item in root.rglob("*") if item.is_file()),
+                key=lambda item: item.relative_to(root).as_posix(),
+            )
+        ]
+        if not file_digests:
+            raise RuntimeError("central_search_generation_files_missing")
+        return sha256_text(
+            json.dumps(
+                file_digests,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
 
     def _prune_search_generations(self, keep: int = 3) -> None:
         current = self.store.read_json(self.paths.team_search_current, {})
         active = str(current.get("generation_dir", ""))
-        candidates = sorted(
-            [item for item in self.paths.team_search_generations.iterdir() if item.is_dir() and not item.name.startswith(".building-")],
-            key=lambda item: item.stat().st_mtime_ns,
-            reverse=True,
+        if not self.paths.team_search_generations.is_dir():
+            return
+        try:
+            candidates = sorted(
+                [
+                    item
+                    for item in self.paths.team_search_generations.iterdir()
+                    if item.is_dir()
+                    and not item.name.startswith(".building-")
+                ],
+                key=lambda item: item.stat().st_mtime_ns,
+                reverse=True,
+            )
+        except OSError:
+            return
+        cutoff_ns = time.time_ns() - int(
+            CENTRAL_SEARCH_GENERATION_PRUNE_MIN_AGE_SECONDS * 1_000_000_000
         )
-        for path in candidates[max(1, keep):]:
-            if path.name != active:
+        for path in candidates[max(0, int(keep)):]:
+            if path.name == active:
+                continue
+            try:
+                if path.stat().st_mtime_ns > cutoff_ns:
+                    continue
                 shutil.rmtree(path)
+            except OSError:
+                # A slow Windows reader may still have an immutable SQLite or
+                # shard handle open.  Pruning is maintenance hygiene only and
+                # must never turn a successful pointer publication into an
+                # apparent write failure.
+                continue
+
+    def _retire_search_pointer_under_generation_lock(self) -> None:
+        """Invalidate Generic search without deleting roots under readers."""
+
+        try:
+            self.paths.team_search_current.unlink()
+        except FileNotFoundError:
+            pass
+        self._clear_search_generation_caches()
+        self._prune_search_generations(keep=0)
+
+    def _clear_search_generation_caches(self) -> None:
+        self._search_docs_cache = {}
+        self._search_docs_cache_generation = ""
+        self._search_docs_cache_root = None
+        self._search_query_context_cache_generation = ""
+        self._search_query_context_cache_root = None
+        self._search_query_projects_cache = []
+        self._search_query_user_aliases_cache = {}
+        self._validated_search_generation_id = ""
+        self._validated_search_generation_digest = ""
+        self._validated_search_generation_root = None
 
     def _active_search_root(self) -> Path:
         current = self.store.read_json(self.paths.team_search_current, {})
         generation_dir = str(current.get("generation_dir", ""))
-        if generation_dir and current.get("build_complete") is True:
-            candidate = self.paths.team_search_generations / safe_name(generation_dir, "generation")
-            if candidate.is_dir() and (candidate / "version.json").is_file():
-                return candidate
-        return self.paths.team_search_index
+        generation_id = str(current.get("generation_id", ""))
+        if (
+            current.get("schema_version") != CENTRAL_SEARCH_SCHEMA_VERSION
+            or current.get("build_complete") is not True
+            or not generation_dir
+            or safe_name(generation_dir, "generation") != generation_dir
+            or not generation_id
+        ):
+            raise RuntimeError("central_search_current_pointer_invalid")
+        candidate = self.paths.team_search_generations / generation_dir
+        if not candidate.is_dir():
+            raise RuntimeError("central_search_generation_missing")
+        expected_digest = str(current.get("generation_digest", ""))
+        if (
+            self._validated_search_generation_id == generation_id
+            and self._validated_search_generation_digest == expected_digest
+            and self._validated_search_generation_root == candidate
+        ):
+            return candidate
+        digest = self._validate_search_generation(
+            candidate,
+            expected_generation_id=generation_id,
+        )
+        if digest != expected_digest:
+            raise RuntimeError("central_search_generation_digest_mismatch")
+        self._validated_search_generation_id = generation_id
+        self._validated_search_generation_digest = digest
+        self._validated_search_generation_root = candidate
+        return candidate
 
-    def _search_docs_snapshot(self) -> dict[str, dict[str, Any]]:
-        root = self._active_search_root()
+    def _search_docs_snapshot(
+        self,
+        root: Path | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        root = root or self._active_search_root()
         version = self.store.read_json(root / "version.json", {})
         generation_id = str(version.get("generation_id") or version.get("catalog_version") or root)
-        if self._search_docs_cache_generation != generation_id:
+        if (
+            self._search_docs_cache_generation != generation_id
+            or self._search_docs_cache_root != root
+        ):
             self._search_docs_cache = {
                 str(item["resource_id"]): item
                 for item in read_search_docs(root / "docs")
                 if item.get("resource_id")
             }
             self._search_docs_cache_generation = generation_id
+            self._search_docs_cache_root = root
         return self._search_docs_cache
 
-    def catalog_version(self, resources: list[ResourceManifest] | None = None) -> str:
+    def _search_query_context(
+        self,
+        root: Path,
+    ) -> tuple[list[ProjectRecord], dict[str, list[str]]]:
+        version = self.store.read_json(root / "version.json", {})
+        generation_id = str(version.get("generation_id", ""))
+        if (
+            self._search_query_context_cache_generation != generation_id
+            or self._search_query_context_cache_root != root
+        ):
+            projects, user_aliases = read_search_query_hints(
+                root / "query_hints.json",
+                expected_generation_id=generation_id,
+            )
+            self._search_query_context_cache_generation = generation_id
+            self._search_query_context_cache_root = root
+            self._search_query_projects_cache = projects
+            self._search_query_user_aliases_cache = user_aliases
+        return (
+            self._search_query_projects_cache,
+            self._search_query_user_aliases_cache,
+        )
+
+    def catalog_version(
+        self,
+        resources: list[ResourceManifest] | None = None,
+        projects: list[ProjectRecord] | None = None,
+        user_aliases: dict[str, list[str]] | None = None,
+    ) -> str:
         resources = resources if resources is not None else self.list_resources(include_revoked=False)
-        digest_input = [
+        projects = projects if projects is not None else self.list_projects()
+        user_aliases = (
+            user_aliases
+            if user_aliases is not None
+            else self._user_aliases()
+        )
+        resource_input = [
             {
                 "resource_id": item.resource_id,
                 "updated_at": item.updated_at,
@@ -1055,11 +1686,54 @@ class CentralRegistry:
             }
             for item in sorted(resources, key=lambda value: value.resource_id)
         ]
-        return sha256_text(str(digest_input))[:16]
+        project_input = [
+            {
+                "project_id": item.project_id,
+                "display_name": item.display_name,
+                "workspace_ids": sorted(item.workspace_ids),
+                "visibility": item.visibility,
+                "status": item.status,
+                "created_by": item.created_by,
+                "official_resource_ids": sorted(
+                    item.official_resource_ids
+                ),
+                "updated_at": item.updated_at,
+            }
+            for item in sorted(projects, key=lambda value: value.project_id)
+        ]
+        user_input = [
+            {
+                "user_id": user_id,
+                "aliases": sorted(
+                    {
+                        str(alias).strip()
+                        for alias in aliases
+                        if str(alias).strip()
+                    }
+                ),
+            }
+            for user_id, aliases in sorted(user_aliases.items())
+            if user_id
+        ]
+        digest = sha256_text(
+            str(
+                {
+                    "resources": resource_input,
+                    "projects": project_input,
+                    "users": user_input,
+                }
+            )
+        )
+        return "sha256:" + digest.removeprefix("sha256:")[:16]
 
-    def permission_version(self, resources: list[ResourceManifest] | None = None) -> str:
+    def permission_version(
+        self,
+        resources: list[ResourceManifest] | None = None,
+        projects: list[ProjectRecord] | None = None,
+    ) -> str:
         resources = resources if resources is not None else self.list_resources(include_revoked=False)
-        digest_input = [
+        projects = projects if projects is not None else self.list_projects()
+        resource_input = [
             {
                 "resource_id": item.resource_id,
                 "discover": sorted(item.access.discover),
@@ -1068,7 +1742,24 @@ class CentralRegistry:
             }
             for item in sorted(resources, key=lambda value: value.resource_id)
         ]
-        return sha256_text(str(digest_input))[:16]
+        project_input = [
+            {
+                "project_id": item.project_id,
+                "visibility": item.visibility,
+                "status": item.status,
+                "created_by": item.created_by,
+                "maintainer_user_ids": sorted(
+                    value.user_id for value in item.maintainers
+                ),
+                "member_user_ids": sorted(item.member_user_ids),
+                "workspace_ids": sorted(item.workspace_ids),
+            }
+            for item in sorted(projects, key=lambda value: value.project_id)
+        ]
+        digest = sha256_text(
+            str({"resources": resource_input, "projects": project_input})
+        )
+        return "sha256:" + digest.removeprefix("sha256:")[:16]
 
     def search_resources(
         self,
@@ -1079,35 +1770,82 @@ class CentralRegistry:
         limit: int = 10,
         rerank: str = "auto",
     ) -> dict[str, Any]:
-        projects = self.list_projects()
-        docs = self._search_docs_snapshot()
-        query_plan = build_search_query_plan(query, workspace, projects, self._user_aliases())
-        candidate_ids, hit_counts = self._candidate_ids_for_query(query_plan, workspace, scope)
-        if not candidate_ids and not query.strip():
-            candidate_ids = set(project_default_candidate_ids_for_root(self._active_search_root(), query_plan))
-            hit_counts["project_defaults"] = len(candidate_ids)
+        validate_search_query(query)
+        query_plan = build_search_query_plan(
+            query,
+            workspace,
+            [],
+            {},
+        )
+        if self._generic_authority_state == "empty":
+            return self._empty_search_result(query_plan)
+        if (
+            self._generic_authority_state != "materialized"
+            or not self.paths.team_search_current.is_file()
+        ):
+            return self._search_index_unavailable_result(
+                query_plan,
+                reason="generic_search_generation_missing",
+            )
+        try:
+            root = self._active_search_root()
+            projects, user_aliases = self._search_query_context(root)
+            authorized_project_ids = governed_project_ids(workspace)
+            if authorized_project_ids is not None:
+                projects = [
+                    item
+                    for item in projects
+                    if item.project_id in authorized_project_ids
+                ]
+            query_plan = build_search_query_plan(
+                query,
+                workspace,
+                projects,
+                user_aliases,
+            )
+            candidate_ids, recall_hit_counts, index_truncated = (
+                self._candidate_ids_for_query(
+                    identity,
+                    query_plan,
+                    workspace,
+                    scope,
+                    root=root,
+                )
+            )
+            docs = self._search_docs_snapshot(root)
+        except Exception as exc:
+            return self._search_index_unavailable_result(
+                query_plan,
+                reason=(
+                    "generic_search_generation_unavailable:"
+                    f"{type(exc).__name__}:{exc}"
+                ),
+            )
         doc_scores: list[tuple[float, dict[str, Any]]] = []
         for resource_id in candidate_ids:
             doc = docs.get(resource_id)
             if doc is None or not compact_doc_discoverable(doc, identity, workspace):
+                continue
+            if query.strip() and not search_doc_matches_query(doc, query_plan):
                 continue
             score = score_search_doc(doc, query_plan, workspace)
             if score <= 0 and query.strip():
                 continue
             doc_scores.append((score, doc))
         doc_scores.sort(key=lambda item: (item[0], str(item[1].get("updated_at", ""))), reverse=True)
-        scored: list[tuple[float, dict[str, Any], ResourceManifest]] = []
-        candidate_scanned = 0
-        for score, doc in doc_scores[:CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT]:
-            candidate_scanned += 1
-            resource = self.find_resource(str(doc.get("resource_id", "")))
-            if resource is None or resource.status == "revoked":
-                continue
-            if not can_discover(identity, resource, workspace):
-                continue
-            if not resource_matches_search_scope(resource, doc, scope, workspace):
-                continue
-            scored.append((score, doc, resource))
+        try:
+            scored = self._hydrate_current_search_candidates(
+                root=root,
+                identity=identity,
+                workspace=workspace,
+                scope=scope,
+                doc_scores=doc_scores,
+            )
+        except RuntimeError as exc:
+            return self._search_index_unavailable_result(
+                query_plan,
+                reason=str(exc),
+            )
         scored.sort(key=lambda item: (item[0], item[2].updated_at), reverse=True)
         rerank_status: dict[str, Any] = {"status": "not_used", "reason": "not_needed"}
         if should_use_search_rerank(scored, rerank):
@@ -1115,11 +1853,34 @@ class CentralRegistry:
             if reranked:
                 order = {resource_id: index for index, resource_id in enumerate(reranked)}
                 scored.sort(key=lambda item: (-(order.get(item[2].resource_id, len(order) + 1)), item[0], item[2].updated_at), reverse=True)
+        try:
+            scored = self._hydrate_current_search_candidates(
+                root=root,
+                identity=identity,
+                workspace=workspace,
+                scope=scope,
+                doc_scores=[
+                    (score, doc) for score, doc, _resource in scored
+                ],
+            )
+        except RuntimeError as exc:
+            return self._search_index_unavailable_result(
+                query_plan,
+                reason=str(exc),
+            )
+        candidate_scanned = len(scored)
+        hit_counts = current_acl_index_hit_counts(
+            [doc for _score, doc, _resource in scored],
+            query_plan=query_plan,
+            workspace=workspace,
+            scope=scope,
+            requested_labels=set(recall_hit_counts),
+        )
         candidates = [
             central_candidate_payload(resource, doc, score, identity, workspace, query_plan)
             for score, doc, resource in scored[: max(0, limit)]
         ]
-        version = self.store.read_json(self._active_search_root() / "version.json", {})
+        version = self.store.read_json(root / "version.json", {})
         return {
             "status": "ok",
             "search_engine": "central_index",
@@ -1136,15 +1897,142 @@ class CentralRegistry:
             "index_hit_counts": hit_counts,
             "candidate_scan_budget": CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT,
             "candidate_scanned": candidate_scanned,
-            "truncated": len(doc_scores) > CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT,
+            "truncated": bool(
+                index_truncated
+                or len(doc_scores) > CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT
+            ),
             "index_kind": CENTRAL_SEARCH_INDEX_KIND,
             "rerank": rerank_status,
         }
 
+    def _empty_search_result(
+        self,
+        query_plan: dict[str, Any],
+    ) -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "search_engine": "central_index",
+            "resource_source": "central_search_index",
+            "query_plan": query_plan,
+            "resources": [],
+            "does_not_return_raw_text": True,
+            "catalog_version": self.catalog_version([], [], {}),
+            "permission_version": self.permission_version([], []),
+            "candidate_pool_size": 0,
+            "compact_candidate_pool_size": 0,
+            "manifest_hydrated_count": 0,
+            "candidate_first_hydration": True,
+            "index_hit_counts": {},
+            "candidate_scan_budget": CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT,
+            "candidate_scanned": 0,
+            "truncated": False,
+            "index_kind": CENTRAL_SEARCH_INDEX_KIND,
+            "index_state": "empty_unmaterialized",
+            "rerank": {
+                "status": "not_used",
+                "reason": "empty_catalog",
+            },
+        }
+
+    def _search_index_unavailable_result(
+        self,
+        query_plan: dict[str, Any],
+        *,
+        reason: str,
+    ) -> dict[str, Any]:
+        return {
+            "status": "index_unavailable",
+            "reason": reason,
+            "retryable": True,
+            "search_engine": "central_index",
+            "resource_source": "central_search_index",
+            "query_plan": query_plan,
+            "resources": [],
+            "does_not_return_raw_text": True,
+            "catalog_version": "",
+            "permission_version": "",
+            "candidate_pool_size": 0,
+            "compact_candidate_pool_size": 0,
+            "manifest_hydrated_count": 0,
+            "candidate_first_hydration": True,
+            "index_hit_counts": {},
+            "candidate_scan_budget": CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT,
+            "candidate_scanned": 0,
+            "truncated": False,
+            "index_kind": CENTRAL_SEARCH_INDEX_KIND,
+            "index_state": "maintenance_rebuild_required",
+            "rerank": {
+                "status": "not_used",
+                "reason": "search_index_unavailable",
+            },
+        }
+
     def search_meta(self, identity: Identity, workspace: WorkspaceRecord | None = None) -> dict[str, Any]:
-        docs = self._search_docs_snapshot()
-        visible_count = sum(compact_doc_discoverable(item, identity, workspace) for item in docs.values())
-        version = self.store.read_json(self._active_search_root() / "version.json", {})
+        if self._generic_authority_state == "empty":
+            return {
+                "status": "ok",
+                "search_engine": "central_index",
+                "resource_source": "central_search_index",
+                "schema_version": CENTRAL_SEARCH_SCHEMA_VERSION,
+                "generated_at": "",
+                "resource_count": 0,
+                "catalog_version": self.catalog_version([], [], {}),
+                "permission_version": self.permission_version([], []),
+                "does_not_include_raw_text": True,
+                "uses_loaded_compact_index": False,
+                "index_state": "empty_unmaterialized",
+            }
+        if (
+            self._generic_authority_state != "materialized"
+            or not self.paths.team_search_current.is_file()
+        ):
+            return {
+                "status": "index_unavailable",
+                "reason": "generic_search_generation_missing",
+                "retryable": True,
+                "search_engine": "central_index",
+                "resource_source": "central_search_index",
+                "schema_version": CENTRAL_SEARCH_SCHEMA_VERSION,
+                "resource_count": 0,
+                "catalog_version": "",
+                "permission_version": "",
+                "does_not_include_raw_text": True,
+                "uses_loaded_compact_index": False,
+                "index_state": "maintenance_rebuild_required",
+            }
+        try:
+            with self.store.lock(
+                timeout=CENTRAL_SEARCH_AUTHORITY_READ_LOCK_TIMEOUT_SECONDS
+            ):
+                root = self._active_search_root()
+                version = self.store.read_json(root / "version.json", {})
+                visible_count = count_acl_search_resources(
+                    root / CENTRAL_SEARCH_ACL_INDEX_FILENAME,
+                    expected_generation_id=str(
+                        version.get("generation_id", "")
+                    ),
+                    partitions=sorted(
+                        discover_principals(identity, workspace)
+                    ),
+                )
+        except Exception as exc:
+            return {
+                "status": "index_unavailable",
+                "reason": (
+                    "generic_search_generation_unavailable:"
+                    f"{type(exc).__name__}:{exc}"
+                ),
+                "retryable": True,
+                "search_engine": "central_index",
+                "resource_source": "central_search_index",
+                "schema_version": CENTRAL_SEARCH_SCHEMA_VERSION,
+                "resource_count": 0,
+                "catalog_version": "",
+                "permission_version": "",
+                "does_not_include_raw_text": True,
+                "uses_loaded_compact_index": False,
+                "index_state": "maintenance_rebuild_required",
+            }
         return {
             "status": "ok",
             "search_engine": "central_index",
@@ -1166,56 +2054,125 @@ class CentralRegistry:
         limit: int = 20,
     ) -> dict[str, Any]:
         limit = min(50, max(1, int(limit or 20)))
-        profile = self.store.read_json(self.paths.team_users / f"{safe_name(target_user_id, 'user')}.json", {})
-        resources = [item for item in self.list_resources(include_revoked=False) if item.owner_user_id == target_user_id]
-        visible_resources = [item for item in resources if can_discover(requester, item, workspace)]
-        projects = self.list_projects()
-        official_resource_to_project_id = {
-            resource_id: project.project_id
-            for project in projects
-            for resource_id in project.official_resource_ids
-            if resource_id
-        }
-        project_by_id = {project.project_id: project for project in projects}
+        target_user_id = str(target_user_id).strip().casefold()
+        profile = self.store.read_json(
+            self.paths.team_users
+            / f"{safe_name(target_user_id, 'user')}.json",
+            {},
+        )
+        recall = self._load_user_inspect_recall(
+            target_user_id,
+            requester,
+            workspace,
+        )
+        authorized_project_ids = governed_project_ids(workspace)
+        resource_candidates = list(recall.get("resource_candidates", []))
+        project_candidates = list(recall.get("project_candidates", []))
+        visible_resources: list[ResourceManifest] = []
+        visible_resource_project_ids: dict[str, list[str]] = {}
+        resource_candidates_scanned = 0
+        visible_resource_truncated = False
+        for candidate in resource_candidates:
+            resource_candidates_scanned += 1
+            resource_id = str(candidate.get("resource_id", ""))
+            resource = self.find_resource(resource_id)
+            if (
+                resource is None
+                or resource.status == "revoked"
+                or resource.owner_user_id != target_user_id
+                or not can_discover(requester, resource, workspace)
+            ):
+                continue
+            if len(visible_resources) >= limit:
+                visible_resource_truncated = True
+                continue
+            visible_resources.append(resource)
+            project_ids = [
+                str(project_id)
+                for project_id in candidate.get("project_ids", [])
+                if str(project_id)
+                and (
+                    authorized_project_ids is None
+                    or str(project_id) in authorized_project_ids
+                )
+            ]
+            visible_resource_project_ids[resource.resource_id] = project_ids
+
         project_summaries: dict[str, dict[str, Any]] = {}
 
-        def ensure_project(project_id: str, relation: str, project: ProjectRecord | None = None) -> dict[str, Any]:
-            actual_project = project or project_by_id.get(project_id)
+        def ensure_project(
+            project: ProjectRecord,
+            relation: str,
+        ) -> dict[str, Any]:
+            project_id = project.project_id
             summary = project_summaries.get(project_id)
             if summary is None:
                 summary = {
                     "project_id": project_id,
-                    "display_name": actual_project.display_name if actual_project else project_id,
-                    "visibility": actual_project.visibility if actual_project else "inferred_from_resource",
-                    "workspace_ids": actual_project.workspace_ids if actual_project else ([project_id] if project_id else []),
+                    "display_name": project.display_name,
+                    "visibility": project.visibility,
+                    "workspace_ids": list(project.workspace_ids),
                     "relations": [],
                     "visible_resource_count": 0,
                     "visible_capability_count": 0,
                     "resource_type_counts": {},
                     "sample_resources": [],
-                    "updated_at": actual_project.updated_at if actual_project else "",
+                    "updated_at": project.updated_at,
                 }
                 project_summaries[project_id] = summary
             if relation and relation not in summary["relations"]:
                 summary["relations"].append(relation)
             return summary
 
-        for project in projects:
-            maintainer_ids = {item.user_id for item in project.maintainers}
-            if target_user_id != project.created_by and target_user_id not in maintainer_ids:
+        project_candidates_scanned = 0
+        for candidate in project_candidates:
+            project_candidates_scanned += 1
+            project_id = str(candidate.get("project_id", ""))
+            if (
+                not project_id
+                or (
+                    authorized_project_ids is not None
+                    and project_id not in authorized_project_ids
+                )
+            ):
                 continue
-            if project.visibility != "public" and requester.user_id != target_user_id:
+            project = self.find_project(project_id)
+            if project is None or project.status != "active":
                 continue
-            ensure_project(project.project_id, "project_maintainer" if target_user_id in maintainer_ids else "project_creator", project)
+            actual_relations: list[str] = []
+            if project.created_by == target_user_id:
+                actual_relations.append("project_creator")
+            if target_user_id in {
+                item.user_id for item in project.maintainers
+            }:
+                actual_relations.append("project_maintainer")
+            if not actual_relations:
+                continue
+            if (
+                authorized_project_ids is None
+                and project.visibility != "public"
+                and requester.user_id != target_user_id
+            ):
+                continue
+            for relation in actual_relations:
+                ensure_project(project, relation)
 
         for resource in visible_resources:
-            project_ids = project_ids_for_resource(resource, projects, official_resource_to_project_id)
-            if not project_ids and resource.workspace_id:
-                project_ids = [resource.workspace_id]
-            if not project_ids:
-                project_ids = ["unassigned"]
-            for project_id in project_ids:
-                summary = ensure_project(project_id, "resource_owner")
+            for project_id in visible_resource_project_ids.get(
+                resource.resource_id, []
+            ):
+                project = self.find_project(project_id)
+                if project is None or project.status != "active":
+                    continue
+                if (
+                    authorized_project_ids is None
+                    and project.visibility != "public"
+                    and requester.user_id != target_user_id
+                ):
+                    # The resource may be team-visible while its private
+                    # source project identity remains undiscoverable.
+                    continue
+                summary = ensure_project(project, "resource_owner")
                 summary["visible_resource_count"] += 1
                 if resource.source.metadata.get("central_view_route") == "capabilities":
                     summary["visible_capability_count"] += 1
@@ -1223,10 +2180,18 @@ class CentralRegistry:
                 resource_type_counts[resource.resource_type] = resource_type_counts.get(resource.resource_type, 0) + 1
                 summary["resource_type_counts"] = resource_type_counts
                 if len(summary["sample_resources"]) < 5:
-                    summary["sample_resources"].append(compact_user_resource_entry(resource))
+                    summary["sample_resources"].append(
+                        {
+                            **compact_user_resource_entry(resource),
+                            "exact_selector": exact_resource_selector(
+                                resource
+                            ),
+                        }
+                    )
                 if resource.updated_at > str(summary.get("updated_at", "")):
                     summary["updated_at"] = resource.updated_at
 
+        self_inspection = requester.user_id == target_user_id
         endpoints = self.store.read_json(self.paths.owner_endpoints, {"endpoints": {}}).get("endpoints", {})
         owner_endpoints = [
             {
@@ -1236,24 +2201,46 @@ class CentralRegistry:
                 "updated_at": str(endpoint.get("updated_at", "")),
             }
             for endpoint in endpoints.values()
-            if endpoint.get("owner_user_id") == target_user_id
+            if self_inspection
+            and endpoint.get("owner_user_id") == target_user_id
         ]
         visible_capabilities = [
             item
             for item in visible_resources
             if item.source.metadata.get("central_view_route") == "capabilities"
         ]
-        status = "ok"
-        if not profile and not resources and not owner_endpoints:
-            status = "not_found"
+        profile_visible = bool(
+            self_inspection
+            or visible_resources
+            or project_summaries
+        )
+        index_unavailable = (
+            recall.get("index_state")
+            == "maintenance_rebuild_required"
+        )
+        status = (
+            "partial"
+            if profile_visible and index_unavailable
+            else "ok"
+            if profile_visible
+            else "index_unavailable"
+            if index_unavailable
+            else "not_found"
+        )
         return {
             "status": status,
             "target_user": {
                 "user_id": target_user_id,
-                "exists": bool(profile or resources or owner_endpoints),
-                "display_name": str(profile.get("display_name", "")),
-                "team_id": str(profile.get("team_id", "")),
-                "updated_at": str(profile.get("updated_at", "")),
+                "exists": profile_visible,
+                "display_name": str(profile.get("display_name", ""))
+                if profile_visible
+                else "",
+                "team_id": str(profile.get("team_id", ""))
+                if profile_visible
+                else "",
+                "updated_at": str(profile.get("updated_at", ""))
+                if profile_visible
+                else "",
             },
             "owner_endpoints": owner_endpoints,
             "projects": sorted(
@@ -1261,56 +2248,366 @@ class CentralRegistry:
                 key=lambda item: (int(item.get("visible_resource_count", 0)), str(item.get("updated_at", ""))),
                 reverse=True,
             )[:limit],
-            "resources": [catalog_entry(item) for item in visible_resources[:limit]],
-            "capabilities": [compact_user_resource_entry(item) for item in visible_capabilities[:limit]],
+            "resources": [
+                {
+                    **generic_user_inspect_resource_entry(item),
+                    "exact_selector": exact_resource_selector(item),
+                }
+                for item in visible_resources[:limit]
+            ],
+            "capabilities": [
+                {
+                    **compact_user_resource_entry(item),
+                    "exact_selector": exact_resource_selector(item),
+                }
+                for item in visible_capabilities[:limit]
+            ],
             "counts": {
                 "visible_projects": len(project_summaries),
                 "visible_resources": len(visible_resources),
                 "visible_capabilities": len(visible_capabilities),
-                "not_visible_resource_count": max(0, len(resources) - len(visible_resources)),
-                "known_owned_resource_count": len(resources) if requester.user_id == target_user_id else len(visible_resources),
+                # Hidden cardinalities are intentionally not computed.  The
+                # explicit zeros distinguish "not disclosed" from an omitted
+                # field that older callers might misinterpret as unknown.
+                "not_visible_project_count": 0,
+                "not_visible_resource_count": 0,
             },
-            "permission_note": "资源明细只包含当前请求者可发现的资源；不可见资源只返回聚合计数，不返回标题、摘要或路径。",
+            "candidate_scan_budget": CENTRAL_USER_INSPECT_CANDIDATE_BUDGET,
+            "candidate_scanned": resource_candidates_scanned,
+            "project_candidate_scan_budget": (
+                CENTRAL_USER_INSPECT_CANDIDATE_BUDGET
+            ),
+            "project_candidate_scanned": project_candidates_scanned,
+            "truncated": bool(
+                recall.get("resource_candidates_truncated", False)
+                or recall.get("project_candidates_truncated", False)
+                or visible_resource_truncated
+                or len(project_summaries) > limit
+            ),
+            "catalog_version": str(recall.get("catalog_version", "")),
+            "permission_version": str(
+                recall.get("permission_version", "")
+            ),
+            "index_kind": CENTRAL_USER_INSPECT_SCHEMA_VERSION,
+            "index_state": str(recall.get("index_state", "")),
+            "permission_note": "资源与项目只从有界候选中定点读取，并在当前 ACL 下复核；不返回不可见资源的数量、标题、摘要或路径。",
             "does_not_return_raw_text": True,
         }
 
-    def _candidate_ids_for_query(self, query_plan: dict[str, Any], workspace: WorkspaceRecord | None, scope: str) -> tuple[set[str], dict[str, int]]:
-        candidate_ids: set[str] = set()
-        hit_counts: dict[str, int] = {}
-        root = self._active_search_root()
+    def _load_user_inspect_recall(
+        self,
+        target_user_id: str,
+        requester: Identity,
+        workspace: WorkspaceRecord | None,
+    ) -> dict[str, Any]:
+        """Read one ACL-partitioned v5 slice without scanning a catalog."""
 
-        def add_from_index(directory: Path, key: str, label: str) -> None:
-            if not key:
-                return
-            ids = read_index_resource_ids(directory, key)
-            if ids:
-                candidate_ids.update(ids)
-                hit_counts[label] = hit_counts.get(label, 0) + len(ids)
+        empty = {
+            "schema_version": CENTRAL_USER_INSPECT_SCHEMA_VERSION,
+            "index_state": "maintenance_rebuild_required",
+            "generation_id": "",
+            "catalog_version": "",
+            "permission_version": "",
+            "target_user_id": target_user_id,
+            "candidate_scan_budget": (
+                CENTRAL_USER_INSPECT_CANDIDATE_BUDGET
+            ),
+            "resource_candidates": [],
+            "resource_candidates_truncated": False,
+            "project_candidates": [],
+            "project_candidates_truncated": False,
+        }
+        if self._generic_authority_state == "empty":
+            return {
+                **empty,
+                "index_state": "empty_unmaterialized",
+            }
+        if (
+            self._generic_authority_state != "materialized"
+            or not self.paths.team_search_current.is_file()
+        ):
+            return empty
+        partitions = sorted(discover_principals(requester, workspace))
+        encoded_partitions = json.dumps(
+            partitions,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        connection: sqlite3.Connection | None = None
+        try:
+            # This is the same digest-closed immutable root used by Generic
+            # search.  Inspect must not trust a plausible SQLite file merely
+            # because current.json points at it.
+            root = self._active_search_root()
+            version = self.store.read_json(root / "version.json", {})
+            generation_id = str(version.get("generation_id", ""))
+            index_path = root / "user_inspect.sqlite3"
+            uri = index_path.resolve().as_uri() + "?mode=ro&immutable=1"
+            connection = sqlite3.connect(uri, uri=True)
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only = ON")
+            meta = {
+                str(row["key"]): str(row["value"])
+                for row in connection.execute(
+                    "SELECT key, value FROM inspect_meta"
+                )
+            }
+            if set(meta) != {
+                "schema_version",
+                "generation_id",
+                "candidate_budget",
+            } or (
+                meta.get("schema_version")
+                != CENTRAL_USER_INSPECT_SCHEMA_VERSION
+                or meta.get("generation_id") != generation_id
+                or int(meta.get("candidate_budget", "0") or 0)
+                != CENTRAL_USER_INSPECT_CANDIDATE_BUDGET
+            ):
+                raise RuntimeError(
+                    "central_user_inspect_index_metadata_invalid"
+                )
+            resource_rows = connection.execute(
+                "SELECT resource_id, MAX(updated_at) AS updated_at, "
+                "MAX(project_ids_json) AS project_ids_json "
+                "FROM resource_candidates "
+                "WHERE target_user_id=? AND partition_key IN "
+                "(SELECT value FROM json_each(?)) "
+                "GROUP BY resource_id "
+                "ORDER BY updated_at DESC, resource_id DESC LIMIT ?",
+                (
+                    target_user_id,
+                    encoded_partitions,
+                    CENTRAL_USER_INSPECT_CANDIDATE_BUDGET + 1,
+                ),
+            ).fetchall()
+            project_rows = connection.execute(
+                "SELECT project_id, MAX(updated_at) AS updated_at, "
+                "MAX(relations_json) AS relations_json "
+                "FROM project_candidates "
+                "WHERE target_user_id=? AND partition_key IN "
+                "(SELECT value FROM json_each(?)) "
+                "GROUP BY project_id "
+                "ORDER BY updated_at DESC, project_id DESC LIMIT ?",
+                (
+                    target_user_id,
+                    encoded_partitions,
+                    CENTRAL_USER_INSPECT_CANDIDATE_BUDGET + 1,
+                ),
+            ).fetchall()
+            resource_candidates: list[dict[str, Any]] = []
+            for row in resource_rows[:CENTRAL_USER_INSPECT_CANDIDATE_BUDGET]:
+                resource_id = str(row["resource_id"])
+                project_ids = json.loads(str(row["project_ids_json"]))
+                if (
+                    not resource_id
+                    or len(resource_id) > 256
+                    or not isinstance(project_ids, list)
+                    or len(project_ids) > 64
+                    or any(
+                        not isinstance(value, str)
+                        or not value
+                        or len(value) > 256
+                        for value in project_ids
+                    )
+                ):
+                    raise RuntimeError(
+                        "central_user_inspect_resource_candidate_invalid"
+                    )
+                resource_candidates.append(
+                    {
+                        "resource_id": resource_id,
+                        "project_ids": project_ids,
+                        "updated_at": str(row["updated_at"]),
+                    }
+                )
+            project_candidates: list[dict[str, Any]] = []
+            for row in project_rows[:CENTRAL_USER_INSPECT_CANDIDATE_BUDGET]:
+                project_id = str(row["project_id"])
+                relations = json.loads(str(row["relations_json"]))
+                if (
+                    not project_id
+                    or len(project_id) > 256
+                    or not isinstance(relations, list)
+                    or not set(relations).issubset(
+                        {"project_creator", "project_maintainer"}
+                    )
+                ):
+                    raise RuntimeError(
+                        "central_user_inspect_project_candidate_invalid"
+                    )
+                project_candidates.append(
+                    {
+                        "project_id": project_id,
+                        "relations": relations,
+                        "updated_at": str(row["updated_at"]),
+                    }
+                )
+            return {
+                "schema_version": CENTRAL_USER_INSPECT_SCHEMA_VERSION,
+                "index_state": "current",
+                "generation_id": generation_id,
+                "catalog_version": str(version.get("catalog_version", "")),
+                "permission_version": str(
+                    version.get("permission_version", "")
+                ),
+                "target_user_id": target_user_id,
+                "candidate_scan_budget": (
+                    CENTRAL_USER_INSPECT_CANDIDATE_BUDGET
+                ),
+                "resource_candidates": resource_candidates,
+                "resource_candidates_truncated": len(resource_rows)
+                > CENTRAL_USER_INSPECT_CANDIDATE_BUDGET,
+                "project_candidates": project_candidates,
+                "project_candidates_truncated": len(project_rows)
+                > CENTRAL_USER_INSPECT_CANDIDATE_BUDGET,
+            }
+        except (
+            OSError,
+            json.JSONDecodeError,
+            sqlite3.DatabaseError,
+            KeyError,
+            TypeError,
+            ValueError,
+            RuntimeError,
+        ):
+            return empty
+        finally:
+            if connection is not None:
+                connection.close()
 
-        def add_from_compact_index(directory: Path, key: str, label: str) -> None:
-            if not key:
-                return
-            ids = read_compact_index_resource_ids(directory, key)
-            if ids:
-                candidate_ids.update(ids)
-                hit_counts[label] = hit_counts.get(label, 0) + len(ids)
-
+    def _candidate_ids_for_query(
+        self,
+        identity: Identity,
+        query_plan: dict[str, Any],
+        workspace: WorkspaceRecord | None,
+        scope: str,
+        *,
+        root: Path | None = None,
+    ) -> tuple[list[str], dict[str, int], bool]:
+        root = root or self._active_search_root()
+        signals: list[tuple[str, str, str]] = []
         for question_type in query_plan["question_types"]:
-            add_from_index(root / "by_question_type", question_type, "question_type")
+            signals.append(("question_type", question_type, "question_type"))
         for project_id in query_plan["project_hints"]:
-            add_from_index(root / "by_project", project_id, "project")
+            signals.append(("project", project_id, "project"))
         for user_id in query_plan["user_hints"]:
-            add_from_index(root / "by_user", user_id, "user")
+            signals.append(("user", user_id, "user"))
         for resource_type in query_plan["type_hints"]:
-            add_from_index(root / "by_type", resource_type, "type")
+            signals.append(("type", resource_type, "type"))
         for term in query_plan["terms"]:
-            add_from_index(root / "by_tag", term, "tag")
-            add_from_index(root / "by_intent", term, "intent")
-            add_from_compact_index(root / "lexical" / "entities", term, "entity")
-            add_from_compact_index(root / "lexical" / "terms", term, "term")
+            signals.extend(
+                [
+                    ("tag", term, "tag"),
+                    ("intent", term, "intent"),
+                    ("entity", term, "entity"),
+                    ("term", term, "term"),
+                ]
+            )
+        required_project_ids: list[str] = []
+        if scope in {"project", "workspace"} and workspace is None:
+            return [], {}, False
         if scope in {"project", "workspace"} and workspace:
-            add_from_index(root / "by_project", workspace.workspace_id, "scope_project")
-        return candidate_ids, hit_counts
+            authorized_project_ids = governed_project_ids(workspace)
+            if authorized_project_ids is not None:
+                required_project_ids = sorted(authorized_project_ids)
+                if not required_project_ids:
+                    return [], {}, False
+            else:
+                required_project_ids = [workspace.workspace_id]
+            if not str(query_plan.get("query", "")).strip():
+                signals.extend(
+                    ("project", project_id, "scope_project")
+                    for project_id in required_project_ids
+                    if project_id
+                )
+        version = self.store.read_json(root / "version.json", {})
+        generation_id = str(version.get("generation_id", ""))
+        candidate_ids, hit_counts, truncated = read_acl_search_candidates(
+            root / CENTRAL_SEARCH_ACL_INDEX_FILENAME,
+            expected_generation_id=generation_id,
+            partitions=sorted(discover_principals(identity, workspace)),
+            signals=signals,
+            required_project_ids=required_project_ids,
+            candidate_budget=CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT,
+        )
+        if candidate_ids or str(query_plan.get("query", "")).strip():
+            return candidate_ids, hit_counts, truncated
+        default_signals = [
+            ("type", resource_type, "project_defaults")
+            for resource_type in [
+                "project_rule",
+                "cursor_rule",
+                "workflow",
+                "cursor_skill",
+                "codex_skill",
+            ]
+        ]
+        return read_acl_search_candidates(
+            root / CENTRAL_SEARCH_ACL_INDEX_FILENAME,
+            expected_generation_id=generation_id,
+            partitions=sorted(discover_principals(identity, workspace)),
+            signals=default_signals,
+            required_project_ids=required_project_ids,
+            candidate_budget=CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT,
+        )
+
+    def _hydrate_current_search_candidates(
+        self,
+        *,
+        root: Path,
+        identity: Identity,
+        workspace: WorkspaceRecord | None,
+        scope: str,
+        doc_scores: list[tuple[float, dict[str, Any]]],
+    ) -> list[tuple[float, dict[str, Any], ResourceManifest]]:
+        """Fence bounded index candidates to one current authority snapshot.
+
+        Generic authority mutations hold ``JsonStore.lock`` until the new
+        immutable generation pointer is published.  Search only holds that
+        lock for bounded Manifest hydration, never while an LLM reranker runs.
+        A concurrent mutation therefore yields a retryable unavailable result
+        instead of mixing an old posting set with new ACL facts.
+        """
+
+        try:
+            with self.store.lock(
+                timeout=CENTRAL_SEARCH_AUTHORITY_READ_LOCK_TIMEOUT_SECONDS
+            ):
+                if self._active_search_root() != root:
+                    raise RuntimeError(
+                        "central_search_authority_generation_changed"
+                    )
+                hydrated: list[
+                    tuple[float, dict[str, Any], ResourceManifest]
+                ] = []
+                for score, doc in doc_scores[
+                    :CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT
+                ]:
+                    resource = self.find_resource(
+                        str(doc.get("resource_id", ""))
+                    )
+                    if resource is None or not search_doc_authority_is_current(
+                        doc,
+                        resource,
+                    ):
+                        raise RuntimeError(
+                            "central_search_generation_authority_stale"
+                        )
+                    if not can_discover(identity, resource, workspace):
+                        continue
+                    if not resource_matches_search_scope(
+                        resource,
+                        doc,
+                        scope,
+                        workspace,
+                    ):
+                        continue
+                    hydrated.append((score, doc, resource))
+                return hydrated
+        except TimeoutError as exc:
+            raise RuntimeError(
+                "central_search_authority_update_in_progress"
+            ) from exc
 
     def _user_aliases(self) -> dict[str, list[str]]:
         aliases: dict[str, list[str]] = {}
@@ -1335,8 +2632,8 @@ class CentralRegistry:
             self.paths.team_overview_root / "index.json",
             {
                 "generated_at": generated_at,
-                "catalog_version": self.catalog_version(resources),
-                "permission_version": self.permission_version(resources),
+                "catalog_version": self.catalog_version(resources, projects),
+                "permission_version": self.permission_version(resources, projects),
                 "counts": {
                     "resources": len(resources),
                     "projects": len(projects),
@@ -1382,29 +2679,14 @@ class CentralRegistry:
             },
         )
 
-    def _apply_resource_steward_effects(self, resource: ResourceManifest) -> None:
-        before = resource_state(resource)
-        project = self.find_project_for_resource(resource)
-        try:
-            raw_decision = central_steward_json("classify_resource", self._steward_payload(resource, project))
-        except CentralStewardLLMError as exc:
-            self._mark_steward_pending(
-                resource,
-                action_type="llm_required_but_unavailable",
-                reason=f"Central Steward LLM 是必需治理能力，但本次不可用：{exc}",
-                before=before,
-                raw_decision=None,
-            )
-            return
-
-        self._apply_raw_resource_steward_decision(resource, raw_decision, before, project)
-
     def _apply_raw_resource_steward_decision(
         self,
         resource: ResourceManifest,
         raw_decision: dict[str, Any],
         before: dict[str, Any],
         project: ProjectRecord | None,
+        *,
+        already_locked: bool = False,
     ) -> None:
         decision, errors = validate_steward_decision(raw_decision)
         if errors:
@@ -1447,7 +2729,10 @@ class CentralRegistry:
             decision["view_route"] = preferred_route
 
         if decision["view_route"] == "projects" and project is None:
-            project = self._ensure_private_project_for_resource(resource)
+            project = self._ensure_private_project_for_resource(
+                resource,
+                already_locked=already_locked,
+            )
 
         guard = route_guard(decision["view_route"], project)
         if guard:
@@ -1456,6 +2741,35 @@ class CentralRegistry:
             decision["reason"] = f"{decision['reason']}；{guard['reason']}"
 
         original_confidence = float(resource.quality.confidence)
+        existing_source_index = resource.source.metadata.get(
+            "central_source_content_index"
+        )
+        if (
+            resource.source.metadata.get("central_steward_status")
+            != "classified"
+            or not isinstance(existing_source_index, dict)
+        ):
+            # Steward output is a governed projection, not a replacement for
+            # producer evidence.  Preserve the bounded source index so later
+            # semantic normalization cannot erase the terms that originally
+            # made this resource discoverable.
+            resource.source.metadata["central_source_content_index"] = {
+                "summary": compact_search_text(
+                    resource.content_index.summary,
+                    1000,
+                ),
+                "tags": normalized_search_values(
+                    resource.content_index.tags
+                ),
+                "intents": normalized_search_values(
+                    resource.content_index.intents
+                ),
+                "examples": [
+                    compact_search_text(item, 240)
+                    for item in resource.content_index.examples[:3]
+                    if item
+                ],
+            }
         resource.content_index.summary = decision["summary"]
         resource.content_index.tags = decision["tags"]
         resource.content_index.intents = decision["intents"]
@@ -1689,14 +3003,24 @@ class CentralRegistry:
         job_id = stable_id("job", fingerprint)
         path = self.paths.team_maintenance_jobs / f"{safe_name(job_id, 'job')}.json"
         existing = maintenance_job_from_dict(self.store.read_json(path, {})) if path.exists() else None
+        preserve_active_attempt = bool(
+            existing
+            and existing.status in {"queued", "running", "retryable"}
+        )
         job = MaintenanceJob(
             job_id=job_id,
             job_type=job_type,
-            status=existing.status if existing and existing.status not in {"queued", "retryable"} else "queued",
+            status=(existing.status if preserve_active_attempt else "queued"),
             reason=reason,
             payload=job_payload,
             created_by=created_by,
             created_at=existing.created_at if existing else now_iso(),
+            attempt_count=(
+                existing.attempt_count if preserve_active_attempt else 0
+            ),
+            retry_after_epoch=(
+                existing.retry_after_epoch if preserve_active_attempt else 0
+            ),
         )
         job.updated_at = now_iso()
         self.store.write_json(path, job)
@@ -1747,13 +3071,26 @@ class CentralRegistry:
 
     def _steward_batch_payload(
         self,
-        pending_items: list[tuple[MaintenanceJob, ResourceManifest, dict[str, Any], ProjectRecord | None]],
+        pending_items: list[
+            tuple[
+                MaintenanceJob,
+                ResourceManifest,
+                dict[str, Any],
+                ProjectRecord | None,
+                str,
+            ]
+        ],
     ) -> dict[str, Any]:
-        resources = [resource for _, resource, _, _ in pending_items]
+        resources = [resource for _, resource, _, _, _ in pending_items]
         projects = [project_entry(item) for item in self.list_projects()]
         related_resources = [
             steward_related_entry(item)
-            for item in self._related_resources_for_steward_batch([(resource, project) for _, resource, _, project in pending_items])
+            for item in self._related_resources_for_steward_batch(
+                [
+                    (resource, project)
+                    for _, resource, _, project, _ in pending_items
+                ]
+            )
         ]
         return {
             "schema_version": CENTRAL_STEWARD_SCHEMA_VERSION,
@@ -1763,7 +3100,7 @@ class CentralRegistry:
                     "matched_project": project_entry(project) if project else None,
                     "engineering_route_preference": engineering_view_route_preference(resource, "users"),
                 }
-                for _, resource, _, project in pending_items
+                for _, resource, _, project, _ in pending_items
             ],
             "known_projects": projects,
             "related_resources": related_resources,
@@ -1866,31 +3203,18 @@ class CentralRegistry:
         scored.sort(key=lambda pair: (pair[0], pair[1].updated_at), reverse=True)
         return [item for score, item in scored][:CENTRAL_STEWARD_MAX_RELATED_RESOURCES]
 
-    def _ensure_private_project_for_resource(self, resource: ResourceManifest) -> ProjectRecord | None:
-        project_id = resource.workspace_id
-        if not project_id and resource.source.repo_fingerprint:
-            project_id = stable_id("project", resource.source.repo_fingerprint)
-        if not project_id:
-            return None
-        project = self.find_project(project_id)
-        if project is None and resource.source.repo_fingerprint:
-            project = project_for_repo_from_projects(resource.source.repo_fingerprint, self.list_projects())
-        if project:
-            return project
-        display_name = (
-            clean_string(resource.source.metadata.get("display_name"))
-            or clean_string(resource.source.metadata.get("workspace_display_name"))
-            or project_id
+    def _ensure_private_project_for_resource(
+        self,
+        resource: ResourceManifest,
+        *,
+        already_locked: bool = False,
+    ) -> ProjectRecord | None:
+        if self._project_service is None:
+            raise RuntimeError("central_project_service_required")
+        return self._project_service.ensure_private_for_resource(
+            resource,
+            _already_locked=already_locked,
         )
-        project = ProjectRecord(
-            project_id=project_id,
-            display_name=display_name,
-            workspace_ids=[resource.workspace_id] if resource.workspace_id else [],
-            repo_fingerprints=[resource.source.repo_fingerprint] if resource.source.repo_fingerprint else [],
-            visibility="private",
-            created_by=resource.owner_user_id,
-        )
-        return self.upsert_project(project)
 
     def _mark_steward_pending(
         self,
@@ -1902,7 +3226,10 @@ class CentralRegistry:
         errors: list[str] | None = None,
     ) -> None:
         fallback_route = engineering_pending_view_route(resource)
-        if fallback_route == "projects" and self._ensure_private_project_for_resource(resource) is None:
+        if (
+            fallback_route == "projects"
+            and self.find_project_for_resource(resource) is None
+        ):
             fallback_route = "users"
         resource.source.metadata["central_steward_status"] = "pending"
         resource.source.metadata["central_steward_source"] = "central_steward_llm_required"
@@ -1968,6 +3295,17 @@ class CentralRegistry:
 
     def _write_maintenance_job(self, job: MaintenanceJob) -> None:
         self.store.write_json(self.paths.team_maintenance_jobs / f"{safe_name(job.job_id, 'job')}.json", job)
+
+    def _read_maintenance_job(
+        self,
+        job_id: str,
+    ) -> MaintenanceJob | None:
+        path = self.paths.team_maintenance_jobs / (
+            f"{safe_name(job_id, 'job')}.json"
+        )
+        if not path.is_file():
+            return None
+        return maintenance_job_from_dict(self.store.read_json(path, {}))
 
     def _write_authorized_summary_snapshot(self, resource: ResourceManifest) -> None:
         if resource.content_strategy.snapshot_policy not in {"summary_only", "approved_excerpt", "full_snapshot"}:
@@ -2057,6 +3395,58 @@ def project_path(directory: Path, project_id: str) -> Path:
     return directory / f"{safe_name(project_id, 'project')}.json"
 
 
+@contextmanager
+def generic_search_generation_lock(
+    path: Path,
+    *,
+    timeout_seconds: float = 30.0,
+):
+    """Serialize immutable generation publication across threads/processes.
+
+    The lock database lives outside the replaceable search directory, so an
+    empty-authority maintenance pass can safely retire that directory on
+    Windows while still excluding a concurrent builder.
+    """
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(
+        path,
+        timeout=max(0.1, float(timeout_seconds)),
+        isolation_level=None,
+    )
+    try:
+        connection.execute(
+            f"PRAGMA busy_timeout={max(100, int(timeout_seconds * 1000))}"
+        )
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            connection.execute("ROLLBACK")
+            raise
+        else:
+            connection.execute("COMMIT")
+    finally:
+        connection.close()
+
+
+def publish_immutable_directory(staging: Path, target: Path) -> None:
+    """Publish an absent immutable directory with bounded Windows retries."""
+
+    for attempt in range(80):
+        try:
+            os.replace(staging, target)
+            return
+        except PermissionError:
+            if target.exists():
+                raise FileExistsError(
+                    f"central_search_generation_target_exists:{target.name}"
+                )
+            if attempt >= 79:
+                raise
+            time.sleep(min(0.05, 0.001 * (attempt + 1)))
+
+
 def write_search_docs(store: JsonStore, directory: Path, docs: list[dict[str, Any]]) -> None:
     if not docs:
         return
@@ -2082,56 +3472,726 @@ def read_search_docs(directory: Path) -> list[dict[str, Any]]:
     return docs
 
 
-def write_thin_index_group(store: JsonStore, directory: Path, grouped: dict[str, list[dict[str, Any]]]) -> None:
-    for key, docs in grouped.items():
-        entries = [thin_index_entry(item) for item in sorted_unique_docs(docs)]
-        store.write_json(
-            directory / f"{safe_name(key, 'index')}.json",
-            {
-                "index_key": key,
-                "generated_at": now_iso(),
-                "resource_ids": [item["resource_id"] for item in entries],
-                "entries": entries,
-            },
+def search_query_hints_payload(
+    *,
+    generation_id: str,
+    projects: list[ProjectRecord],
+    user_aliases: dict[str, list[str]],
+) -> dict[str, Any]:
+    def unique_strings(values: list[str]) -> list[str]:
+        return list(
+            dict.fromkeys(
+                str(item).strip()
+                for item in values
+                if str(item).strip()
+            )
         )
 
+    return {
+        "schema_version": CENTRAL_SEARCH_QUERY_HINTS_SCHEMA_VERSION,
+        "generation_id": generation_id,
+        "projects": [
+            {
+                "project_id": project.project_id,
+                "display_name": project.display_name,
+                "aliases": unique_strings(project.aliases),
+                "workspace_ids": unique_strings(project.workspace_ids),
+                "repo_fingerprints": unique_strings(
+                    project.repo_fingerprints
+                ),
+            }
+            for project in sorted(projects, key=lambda item: item.project_id)
+            if project.project_id
+        ],
+        "user_aliases": [
+            {
+                "user_id": user_id,
+                "aliases": unique_strings(aliases),
+            }
+            for user_id, aliases in sorted(user_aliases.items())
+            if user_id
+        ],
+    }
 
-def write_compact_inverted_index(store: JsonStore, directory: Path, grouped: dict[str, list[dict[str, Any]]], index_name: str) -> list[str]:
-    buckets: dict[str, dict[str, dict[str, Any]]] = {}
-    for key, docs in grouped.items():
-        normalized_key = str(key).strip()
-        if not normalized_key:
-            continue
-        entries = [thin_index_entry(item) for item in sorted_unique_docs(docs)]
-        if not entries:
-            continue
-        bucket = compact_index_bucket(normalized_key)
-        buckets.setdefault(bucket, {})[normalized_key] = {
-            "resource_ids": [item["resource_id"] for item in entries],
-            "entries": entries,
+
+def read_search_query_hints(
+    path: Path,
+    *,
+    expected_generation_id: str,
+) -> tuple[list[ProjectRecord], dict[str, list[str]]]:
+    if not path.is_file():
+        raise RuntimeError("central_search_query_hints_missing")
+    if path.stat().st_size > CENTRAL_SEARCH_QUERY_HINTS_MAX_BYTES:
+        raise RuntimeError("central_search_query_hints_oversized")
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("central_search_query_hints_invalid") from exc
+    if not isinstance(payload, dict) or set(payload) != {
+        "schema_version",
+        "generation_id",
+        "projects",
+        "user_aliases",
+    }:
+        raise RuntimeError("central_search_query_hints_schema_invalid")
+    if (
+        payload.get("schema_version")
+        != CENTRAL_SEARCH_QUERY_HINTS_SCHEMA_VERSION
+        or payload.get("generation_id") != expected_generation_id
+        or not isinstance(payload.get("projects"), list)
+        or not isinstance(payload.get("user_aliases"), list)
+    ):
+        raise RuntimeError("central_search_query_hints_metadata_invalid")
+
+    def closed_strings(value: Any, *, limit: int = 128) -> list[str]:
+        if (
+            not isinstance(value, list)
+            or len(value) > limit
+            or any(
+                not isinstance(item, str)
+                or not item.strip()
+                or len(item) > 512
+                for item in value
+            )
+        ):
+            raise RuntimeError("central_search_query_hints_strings_invalid")
+        normalized = [item.strip() for item in value]
+        if len(set(normalized)) != len(normalized):
+            raise RuntimeError("central_search_query_hints_strings_duplicate")
+        return normalized
+
+    projects: list[ProjectRecord] = []
+    seen_project_ids: set[str] = set()
+    for raw in payload["projects"]:
+        if not isinstance(raw, dict) or set(raw) != {
+            "project_id",
+            "display_name",
+            "aliases",
+            "workspace_ids",
+            "repo_fingerprints",
+        }:
+            raise RuntimeError("central_search_query_project_invalid")
+        project_id = str(raw.get("project_id", "")).strip()
+        display_name = str(raw.get("display_name", "")).strip()
+        if (
+            not project_id
+            or len(project_id) > 256
+            or len(display_name) > 512
+            or project_id in seen_project_ids
+        ):
+            raise RuntimeError("central_search_query_project_identity_invalid")
+        seen_project_ids.add(project_id)
+        projects.append(
+            ProjectRecord(
+                project_id=project_id,
+                display_name=display_name,
+                aliases=closed_strings(raw["aliases"]),
+                workspace_ids=closed_strings(raw["workspace_ids"]),
+                repo_fingerprints=closed_strings(raw["repo_fingerprints"]),
+            )
+        )
+
+    user_aliases: dict[str, list[str]] = {}
+    for raw in payload["user_aliases"]:
+        if not isinstance(raw, dict) or set(raw) != {"user_id", "aliases"}:
+            raise RuntimeError("central_search_query_user_invalid")
+        user_id = str(raw.get("user_id", "")).strip()
+        if not user_id or len(user_id) > 256 or user_id in user_aliases:
+            raise RuntimeError("central_search_query_user_identity_invalid")
+        user_aliases[user_id] = closed_strings(raw["aliases"], limit=16)
+    return projects, user_aliases
+
+
+def acl_search_sqlite_bytes(
+    *,
+    generation_id: str,
+    docs: list[dict[str, Any]],
+) -> bytes:
+    """Build the Generic search plane as ACL-partitioned postings.
+
+    A request can only enter partitions derived from its authenticated
+    principal.  Consequently hidden resources never consume the fixed
+    candidate budget and cannot influence hit counters.
+    """
+
+    rows: list[tuple[str, str, str, float, str, str]] = []
+    for doc in docs:
+        resource_id = str(doc.get("resource_id", "")).strip()
+        owner_user_id = str(doc.get("owner_user_id", "")).strip()
+        if not resource_id or not owner_user_id:
+            raise RuntimeError("central_acl_search_document_identity_invalid")
+        partitions = {
+            str(value).strip()
+            for value in doc.get("discover_principals", [])
+            if str(value).strip()
         }
-    written: list[str] = []
-    for bucket, keys in sorted(buckets.items()):
-        file_name = f"shard_{bucket}.json"
-        store.write_json(
-            directory / file_name,
-            {
-                "schema_version": CENTRAL_SEARCH_SCHEMA_VERSION,
-                "index_name": index_name,
-                "bucket": bucket,
-                "generated_at": now_iso(),
-                "key_count": len(keys),
-                "keys": dict(sorted(keys.items())),
-            },
+        partitions.add(f"user:{owner_user_id}")
+        signals = acl_search_doc_signals(doc)
+        if not partitions or not signals:
+            raise RuntimeError("central_acl_search_document_unindexable")
+        quality = float(doc.get("quality", 0.0) or 0.0)
+        updated_at = str(doc.get("updated_at", ""))
+        for partition_key in sorted(partitions):
+            for signal_kind, signal_key in signals:
+                rows.append(
+                    (
+                        partition_key,
+                        signal_kind,
+                        signal_key,
+                        quality,
+                        updated_at,
+                        resource_id,
+                    )
+                )
+
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.executescript(
+            """
+            PRAGMA journal_mode = OFF;
+            PRAGMA synchronous = OFF;
+            PRAGMA temp_store = MEMORY;
+            CREATE TABLE search_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TABLE search_postings (
+                partition_key TEXT NOT NULL,
+                signal_kind TEXT NOT NULL,
+                signal_key TEXT NOT NULL,
+                quality REAL NOT NULL,
+                updated_at TEXT NOT NULL,
+                resource_id TEXT NOT NULL,
+                PRIMARY KEY (
+                    partition_key, signal_kind, signal_key, resource_id
+                )
+            ) WITHOUT ROWID;
+            CREATE INDEX posting_lookup_ranked
+                ON search_postings(
+                    partition_key, signal_kind, signal_key,
+                    quality DESC, updated_at DESC, resource_id DESC
+                );
+            CREATE INDEX posting_resource_scope
+                ON search_postings(
+                    resource_id, signal_kind, signal_key, partition_key
+                );
+            """
         )
-        written.append(file_name)
-    return written
+        connection.executemany(
+            "INSERT INTO search_meta(key, value) VALUES(?, ?)",
+            [
+                ("schema_version", CENTRAL_SEARCH_SCHEMA_VERSION),
+                ("generation_id", generation_id),
+                (
+                    "candidate_budget",
+                    str(CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT),
+                ),
+                ("resource_count", str(len(docs))),
+            ],
+        )
+        connection.executemany(
+            "INSERT INTO search_postings("
+            "partition_key, signal_kind, signal_key, quality, updated_at, "
+            "resource_id) VALUES(?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        connection.commit()
+        return bytes(connection.serialize())
+    finally:
+        connection.close()
 
 
-def compact_index_bucket(key: str) -> str:
-    digest = sha256_text(key).removeprefix("sha256:")
-    value = int(digest[:2], 16) % CENTRAL_SEARCH_LEXICAL_SHARDS
-    return format(value, "x")
+def acl_search_doc_signals(
+    doc: dict[str, Any],
+) -> list[tuple[str, str]]:
+    grouped = {
+        "project": doc.get("project_ids", []),
+        "user": [doc.get("owner_user_id", "")],
+        "type": [doc.get("resource_type", "")],
+        "tag": doc.get("tags", []),
+        "intent": doc.get("intents", []),
+        "question_type": doc.get("question_types", []),
+        "entity": doc.get("entities", []),
+        "term": doc.get("terms", []),
+    }
+    signals = {
+        (str(kind), str(value).strip().casefold())
+        for kind, values in grouped.items()
+        for value in values
+        if str(value).strip()
+    }
+    return sorted(signals)
+
+
+def validate_acl_search_index(
+    path: Path,
+    *,
+    expected_generation_id: str,
+    expected_resource_ids: set[str],
+) -> None:
+    if not path.is_file():
+        raise RuntimeError("central_acl_search_index_missing")
+    connection: sqlite3.Connection | None = None
+    try:
+        uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
+        connection = sqlite3.connect(uri, uri=True)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA query_only = ON")
+        quick_check = connection.execute("PRAGMA quick_check").fetchone()
+        if quick_check is None or str(quick_check[0]) != "ok":
+            raise RuntimeError("central_acl_search_index_integrity_invalid")
+        meta = {
+            str(row["key"]): str(row["value"])
+            for row in connection.execute("SELECT key, value FROM search_meta")
+        }
+        if set(meta) != {
+            "schema_version",
+            "generation_id",
+            "candidate_budget",
+            "resource_count",
+        } or (
+            meta.get("schema_version") != CENTRAL_SEARCH_SCHEMA_VERSION
+            or meta.get("generation_id") != expected_generation_id
+            or int(meta.get("candidate_budget", "0") or 0)
+            != CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT
+            or int(meta.get("resource_count", "-1") or -1)
+            != len(expected_resource_ids)
+        ):
+            raise RuntimeError("central_acl_search_index_metadata_invalid")
+        indexed_resource_ids = {
+            str(row["resource_id"])
+            for row in connection.execute(
+                "SELECT DISTINCT resource_id FROM search_postings"
+            )
+        }
+        if indexed_resource_ids != expected_resource_ids:
+            raise RuntimeError("central_acl_search_index_resource_set_invalid")
+    except (sqlite3.DatabaseError, TypeError, ValueError) as exc:
+        raise RuntimeError("central_acl_search_index_invalid") from exc
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def read_acl_search_candidates(
+    path: Path,
+    *,
+    expected_generation_id: str,
+    partitions: list[str],
+    signals: list[tuple[str, str, str]],
+    required_project_ids: list[str],
+    candidate_budget: int,
+) -> tuple[list[str], dict[str, int], bool]:
+    if not path.is_file():
+        raise RuntimeError("central_acl_search_index_missing")
+    normalized_partitions = sorted(
+        {
+            str(value).strip()
+            for value in partitions
+            if str(value).strip()
+        }
+    )
+    normalized_signals = sorted(
+        {
+            (
+                str(kind).strip(),
+                str(key).strip().casefold(),
+                str(label).strip(),
+            )
+            for kind, key, label in signals
+            if str(kind).strip()
+            and str(key).strip()
+            and str(label).strip()
+        }
+    )
+    normalized_project_ids = sorted(
+        {
+            str(value).strip().casefold()
+            for value in required_project_ids
+            if str(value).strip()
+        }
+    )
+    budget = max(0, min(CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT, int(candidate_budget)))
+    if not normalized_partitions or not normalized_signals or budget <= 0:
+        return [], {}, False
+    encoded_partitions = json.dumps(
+        normalized_partitions,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    encoded_signals = json.dumps(
+        [
+            {"kind": kind, "key": key, "label": label}
+            for kind, key, label in normalized_signals
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    encoded_project_ids = json.dumps(
+        normalized_project_ids,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    connection: sqlite3.Connection | None = None
+    try:
+        uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
+        connection = sqlite3.connect(uri, uri=True)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA query_only = ON")
+        meta = {
+            str(row["key"]): str(row["value"])
+            for row in connection.execute("SELECT key, value FROM search_meta")
+        }
+        if (
+            set(meta)
+            != {
+                "schema_version",
+                "generation_id",
+                "candidate_budget",
+                "resource_count",
+            }
+            or meta.get("schema_version") != CENTRAL_SEARCH_SCHEMA_VERSION
+            or meta.get("generation_id") != expected_generation_id
+            or int(meta.get("candidate_budget", "0") or 0)
+            != CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT
+        ):
+            raise RuntimeError("central_acl_search_index_metadata_invalid")
+        candidate_rows = connection.execute(
+            "WITH authorized(partition_key) AS ("
+            "  SELECT CAST(value AS TEXT) FROM json_each(?)"
+            "), requested(signal_kind, signal_key, hit_label) AS ("
+            "  SELECT CAST(json_extract(value, '$.kind') AS TEXT), "
+            "         CAST(json_extract(value, '$.key') AS TEXT), "
+            "         CAST(json_extract(value, '$.label') AS TEXT) "
+            "  FROM json_each(?)"
+            "), matched AS ("
+            "  SELECT p.resource_id AS resource_id, "
+            "         MAX(p.quality) AS quality, "
+            "         MAX(p.updated_at) AS updated_at "
+            "  FROM search_postings p "
+            "  JOIN authorized a ON a.partition_key=p.partition_key "
+            "  JOIN requested r "
+            "    ON r.signal_kind=p.signal_kind "
+            "   AND r.signal_key=p.signal_key "
+            "  WHERE (?=0 OR EXISTS ("
+            "    SELECT 1 FROM search_postings scoped "
+            "    JOIN authorized scoped_a "
+            "      ON scoped_a.partition_key=scoped.partition_key "
+            "    JOIN json_each(?) required_project "
+            "      ON CAST(required_project.value AS TEXT)=scoped.signal_key "
+            "    WHERE scoped.resource_id=p.resource_id "
+            "      AND scoped.signal_kind='project'"
+            "  )) "
+            "  GROUP BY p.resource_id "
+            "  ORDER BY quality DESC, updated_at DESC, resource_id DESC "
+            "  LIMIT ?"
+            ") SELECT resource_id FROM matched",
+            (
+                encoded_partitions,
+                encoded_signals,
+                1 if normalized_project_ids else 0,
+                encoded_project_ids,
+                budget + 1,
+            ),
+        ).fetchall()
+        candidate_ids = [
+            str(row["resource_id"])
+            for row in candidate_rows[:budget]
+            if str(row["resource_id"])
+        ]
+        if not candidate_ids:
+            return [], {}, False
+        encoded_candidates = json.dumps(
+            candidate_ids,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        count_rows = connection.execute(
+            "WITH authorized(partition_key) AS ("
+            "  SELECT CAST(value AS TEXT) FROM json_each(?)"
+            "), requested(signal_kind, signal_key, hit_label) AS ("
+            "  SELECT CAST(json_extract(value, '$.kind') AS TEXT), "
+            "         CAST(json_extract(value, '$.key') AS TEXT), "
+            "         CAST(json_extract(value, '$.label') AS TEXT) "
+            "  FROM json_each(?)"
+            "), selected(resource_id) AS ("
+            "  SELECT CAST(value AS TEXT) FROM json_each(?)"
+            ") SELECT r.hit_label AS hit_label, "
+            "         COUNT(DISTINCT p.resource_id) AS hit_count "
+            "FROM search_postings p "
+            "JOIN authorized a ON a.partition_key=p.partition_key "
+            "JOIN requested r "
+            "  ON r.signal_kind=p.signal_kind "
+            " AND r.signal_key=p.signal_key "
+            "JOIN selected s ON s.resource_id=p.resource_id "
+            "GROUP BY r.hit_label",
+            (encoded_partitions, encoded_signals, encoded_candidates),
+        ).fetchall()
+        hit_counts = {
+            str(row["hit_label"]): int(row["hit_count"])
+            for row in count_rows
+            if str(row["hit_label"])
+        }
+        return candidate_ids, hit_counts, len(candidate_rows) > budget
+    except (sqlite3.DatabaseError, TypeError, ValueError) as exc:
+        raise RuntimeError("central_acl_search_index_invalid") from exc
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def count_acl_search_resources(
+    path: Path,
+    *,
+    expected_generation_id: str,
+    partitions: list[str],
+) -> int:
+    normalized_partitions = sorted(
+        {
+            str(value).strip()
+            for value in partitions
+            if str(value).strip()
+        }
+    )
+    if not path.is_file() or not normalized_partitions:
+        return 0
+    encoded_partitions = json.dumps(
+        normalized_partitions,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    connection: sqlite3.Connection | None = None
+    try:
+        uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
+        connection = sqlite3.connect(uri, uri=True)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA query_only = ON")
+        meta = {
+            str(row["key"]): str(row["value"])
+            for row in connection.execute("SELECT key, value FROM search_meta")
+        }
+        if (
+            meta.get("schema_version") != CENTRAL_SEARCH_SCHEMA_VERSION
+            or meta.get("generation_id") != expected_generation_id
+        ):
+            raise RuntimeError("central_acl_search_index_metadata_invalid")
+        row = connection.execute(
+            "SELECT COUNT(DISTINCT p.resource_id) AS visible_count "
+            "FROM search_postings p "
+            "WHERE p.partition_key IN ("
+            "  SELECT CAST(value AS TEXT) FROM json_each(?)"
+            ")",
+            (encoded_partitions,),
+        ).fetchone()
+        return max(0, int(row["visible_count"] if row else 0))
+    except (sqlite3.DatabaseError, TypeError, ValueError) as exc:
+        raise RuntimeError("central_acl_search_index_invalid") from exc
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def user_inspect_sqlite_bytes(
+    *,
+    generation_id: str,
+    by_user: dict[str, list[dict[str, Any]]],
+    projects: list[ProjectRecord],
+) -> bytes:
+    """Build permission-partitioned, target-specific Generic recall."""
+
+    known_project_ids = {
+        project.project_id for project in projects if project.project_id
+    }
+    resource_rows: list[tuple[str, str, str, str, str]] = []
+    for raw_user_id, docs in by_user.items():
+        user_id = str(raw_user_id).strip().casefold()
+        if not user_id:
+            continue
+        for doc in sorted_unique_docs(docs):
+            resource_id = str(doc.get("resource_id", ""))
+            if not resource_id:
+                continue
+            project_ids = [
+                str(project_id)
+                for project_id in doc.get("project_ids", [])
+                if str(project_id) in known_project_ids
+            ]
+            encoded_project_ids = json.dumps(
+                project_ids,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            partitions = {
+                str(value).strip()
+                for value in doc.get("discover_principals", [])
+                if str(value).strip()
+            }
+            partitions.add(f"user:{user_id}")
+            for partition in sorted(partitions):
+                resource_rows.append(
+                    (
+                        user_id,
+                        partition,
+                        str(doc.get("updated_at", "")),
+                        resource_id,
+                        encoded_project_ids,
+                    )
+                )
+
+    project_relations: dict[str, dict[str, set[str]]] = {}
+    for project in projects:
+        if project.created_by:
+            project_relations.setdefault(
+                project.created_by.casefold(), {}
+            ).setdefault(project.project_id, set()).add(
+                "project_creator"
+            )
+        for maintainer in project.maintainers:
+            if maintainer.user_id:
+                project_relations.setdefault(
+                    maintainer.user_id.casefold(), {}
+                ).setdefault(project.project_id, set()).add(
+                    "project_maintainer"
+                )
+    project_by_id = {
+        project.project_id: project
+        for project in projects
+        if project.project_id
+    }
+    project_rows: list[tuple[str, str, str, str, str]] = []
+    for user_id, relations_by_project in project_relations.items():
+        for project_id, relations in relations_by_project.items():
+            project = project_by_id[project_id]
+            partitions = {f"project:{project_id}", f"user:{user_id}"}
+            if project.visibility == "public":
+                partitions.add("public")
+            encoded_relations = json.dumps(
+                sorted(relations),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            for partition in sorted(partitions):
+                project_rows.append(
+                    (
+                        user_id,
+                        partition,
+                        str(project.updated_at),
+                        project_id,
+                        encoded_relations,
+                    )
+                )
+
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.executescript(
+            """
+            PRAGMA journal_mode = OFF;
+            PRAGMA synchronous = OFF;
+            PRAGMA temp_store = MEMORY;
+            CREATE TABLE inspect_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TABLE resource_candidates (
+                target_user_id TEXT NOT NULL,
+                partition_key TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                resource_id TEXT NOT NULL,
+                project_ids_json TEXT NOT NULL,
+                PRIMARY KEY (
+                    target_user_id, partition_key, resource_id
+                )
+            ) WITHOUT ROWID;
+            CREATE INDEX resource_target_partition_updated
+                ON resource_candidates(
+                    target_user_id, partition_key,
+                    updated_at DESC, resource_id DESC
+                );
+            CREATE TABLE project_candidates (
+                target_user_id TEXT NOT NULL,
+                partition_key TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                relations_json TEXT NOT NULL,
+                PRIMARY KEY (
+                    target_user_id, partition_key, project_id
+                )
+            ) WITHOUT ROWID;
+            CREATE INDEX project_target_partition_updated
+                ON project_candidates(
+                    target_user_id, partition_key,
+                    updated_at DESC, project_id DESC
+                );
+            """
+        )
+        connection.executemany(
+            "INSERT INTO inspect_meta(key, value) VALUES(?, ?)",
+            [
+                ("schema_version", CENTRAL_USER_INSPECT_SCHEMA_VERSION),
+                ("generation_id", generation_id),
+                (
+                    "candidate_budget",
+                    str(CENTRAL_USER_INSPECT_CANDIDATE_BUDGET),
+                ),
+            ],
+        )
+        connection.executemany(
+            "INSERT INTO resource_candidates("
+            "target_user_id, partition_key, updated_at, resource_id, "
+            "project_ids_json) VALUES(?, ?, ?, ?, ?)",
+            resource_rows,
+        )
+        connection.executemany(
+            "INSERT INTO project_candidates("
+            "target_user_id, partition_key, updated_at, project_id, "
+            "relations_json) VALUES(?, ?, ?, ?, ?)",
+            project_rows,
+        )
+        connection.commit()
+        return bytes(connection.serialize())
+    finally:
+        connection.close()
+
+
+def validate_user_inspect_index(
+    path: Path,
+    *,
+    expected_generation_id: str,
+) -> None:
+    if not path.is_file():
+        raise RuntimeError("central_user_inspect_index_missing")
+    connection: sqlite3.Connection | None = None
+    try:
+        uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
+        connection = sqlite3.connect(uri, uri=True)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA query_only = ON")
+        quick_check = connection.execute("PRAGMA quick_check").fetchone()
+        if quick_check is None or str(quick_check[0]) != "ok":
+            raise RuntimeError("central_user_inspect_index_integrity_invalid")
+        meta = {
+            str(row["key"]): str(row["value"])
+            for row in connection.execute(
+                "SELECT key, value FROM inspect_meta"
+            )
+        }
+        if set(meta) != {
+            "schema_version",
+            "generation_id",
+            "candidate_budget",
+        } or (
+            meta.get("schema_version")
+            != CENTRAL_USER_INSPECT_SCHEMA_VERSION
+            or meta.get("generation_id") != expected_generation_id
+            or int(meta.get("candidate_budget", "0") or 0)
+            != CENTRAL_USER_INSPECT_CANDIDATE_BUDGET
+        ):
+            raise RuntimeError("central_user_inspect_index_metadata_invalid")
+    except (sqlite3.DatabaseError, TypeError, ValueError) as exc:
+        raise RuntimeError("central_user_inspect_index_invalid") from exc
+    finally:
+        if connection is not None:
+            connection.close()
 
 
 def sorted_unique_docs(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2139,43 +4199,6 @@ def sorted_unique_docs(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for doc in docs:
         unique[str(doc.get("resource_id", ""))] = doc
     return sorted(unique.values(), key=lambda item: (float(item.get("quality", 0)), str(item.get("updated_at", ""))), reverse=True)
-
-
-def thin_index_entry(doc: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "resource_id": doc["resource_id"],
-        "title": doc.get("title", ""),
-        "resource_type": doc.get("resource_type", ""),
-        "view_route": doc.get("view_route", ""),
-        "quality": doc.get("quality", 0.0),
-        "updated_at": doc.get("updated_at", ""),
-    }
-
-
-def read_index_resource_ids(directory: Path, key: str) -> list[str]:
-    path = directory / f"{safe_name(key, 'index')}.json"
-    if not path.exists():
-        return []
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return []
-    return [str(item) for item in data.get("resource_ids", []) if str(item)]
-
-
-def read_compact_index_resource_ids(directory: Path, key: str) -> list[str]:
-    normalized_key = str(key).strip()
-    if not normalized_key:
-        return []
-    path = directory / f"shard_{compact_index_bucket(normalized_key)}.json"
-    if not path.exists():
-        return []
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return []
-    entry = data.get("keys", {}).get(normalized_key, {})
-    return [str(item) for item in entry.get("resource_ids", []) if str(item)]
 
 
 def catalog_entry(resource: ResourceManifest) -> dict[str, Any]:
@@ -2216,6 +4239,51 @@ def compact_user_resource_entry(resource: ResourceManifest) -> dict[str, Any]:
     }
 
 
+def generic_user_inspect_resource_entry(
+    resource: ResourceManifest,
+) -> dict[str, Any]:
+    """User-inspect disclosure without an implicit project identifier.
+
+    A Generic resource can be team-visible while its source project remains
+    private.  Project identity is disclosed separately only after the current
+    governed scope has authorized that project.
+    """
+
+    return {
+        "resource_id": resource.resource_id,
+        "title": resource.title,
+        "resource_type": resource.resource_type,
+        "owner_user_id": resource.owner_user_id,
+        "space": resource.space,
+        "visibility": resource.visibility,
+        "status": resource.status,
+        "summary": resource.content_index.summary,
+        "tags": list(resource.content_index.tags),
+        "intents": list(resource.content_index.intents),
+        "examples": list(resource.content_index.examples),
+        "quality": resource.quality.confidence,
+        "central_view_route": resource.source.metadata.get(
+            "central_view_route", ""
+        ),
+        "central_steward_status": resource.source.metadata.get(
+            "central_steward_status", ""
+        ),
+        "central_recommend_reason": resource.source.metadata.get(
+            "central_recommend_reason", ""
+        ),
+        "central_applicability": resource.source.metadata.get(
+            "central_applicability", []
+        ),
+        "central_anti_applicability": resource.source.metadata.get(
+            "central_anti_applicability", []
+        ),
+        "central_risk_flags": resource.source.metadata.get(
+            "central_risk_flags", []
+        ),
+        "updated_at": resource.updated_at,
+    }
+
+
 def steward_related_entry(resource: ResourceManifest) -> dict[str, Any]:
     return {
         "resource_id": resource.resource_id,
@@ -2233,9 +4301,38 @@ def steward_related_entry(resource: ResourceManifest) -> dict[str, Any]:
 def search_doc(resource: ResourceManifest, projects: list[ProjectRecord], official_resource_to_project_id: dict[str, str]) -> dict[str, Any]:
     project_ids = project_ids_for_resource(resource, projects, official_resource_to_project_id)
     summary = compact_search_text(resource.content_index.summary, 360)
-    tags = normalized_search_values(resource.content_index.tags)
-    intents = normalized_search_values(resource.content_index.intents)
-    examples = [compact_search_text(item, 120) for item in resource.content_index.examples[:3] if item]
+    raw_source_index = resource.source.metadata.get(
+        "central_source_content_index"
+    )
+    source_index = (
+        dict(raw_source_index)
+        if isinstance(raw_source_index, dict)
+        else {}
+    )
+    source_summary = compact_search_text(
+        str(source_index.get("summary", "")),
+        360,
+    )
+    tags = normalized_search_values(
+        [
+            *resource.content_index.tags,
+            *string_list(source_index.get("tags")),
+        ]
+    )
+    intents = normalized_search_values(
+        [
+            *resource.content_index.intents,
+            *string_list(source_index.get("intents")),
+        ]
+    )
+    examples = [
+        compact_search_text(item, 120)
+        for item in [
+            *resource.content_index.examples[:3],
+            *string_list(source_index.get("examples"))[:3],
+        ]
+        if item
+    ][:6]
     evolution_excerpt = compact_search_text(str(resource.source.metadata.get("evolution_excerpt", "")), 480)
     module_terms = normalized_search_values(string_list(resource.source.metadata.get("module_terms")))
     design_domain = str(resource.source.metadata.get("design_domain", ""))
@@ -2260,6 +4357,7 @@ def search_doc(resource: ResourceManifest, projects: list[ProjectRecord], offici
         resource.title,
         resource.description,
         summary,
+        source_summary,
         " ".join(tags),
         " ".join(intents),
         " ".join(examples),
@@ -2298,6 +4396,7 @@ def search_doc(resource: ResourceManifest, projects: list[ProjectRecord], offici
         "discover_principals": resource.access.discover,
         "read_principals": resource.access.read,
         "summary_short": summary,
+        "source_summary_short": source_summary,
         "subject": resource.title,
         "evolution_excerpt": evolution_excerpt,
         "module_terms": module_terms,
@@ -2679,15 +4778,30 @@ def build_search_query_plan(
     projects: list[ProjectRecord],
     user_aliases: dict[str, list[str]],
 ) -> dict[str, Any]:
-    normalized = query.strip().lower()
-    terms = search_terms(normalized)
+    contract = validate_search_query(query)
+    normalized = contract.normalized.casefold()
+    lexical_terms = [
+        item
+        for item in contract.terms
+        if is_search_term(item) and item not in QUERY_STOP_TERMS
+    ]
+    for keyword in SEARCH_KEYWORDS:
+        if keyword in normalized and keyword not in lexical_terms:
+            lexical_terms.append(keyword)
+    alias_terms: list[str] = []
     type_hints: set[str] = set()
     question_types: set[str] = set()
     for alias_name, alias in SEARCH_ALIASES.items():
         if any(phrase in normalized for phrase in alias["phrases"]):
-            terms.add(alias_name)
-            terms.update(alias["phrases"])
+            alias_terms.extend([alias_name, *alias["phrases"]])
             type_hints.update(alias["types"])
+    terms = set(
+        list(
+            dict.fromkeys(
+                [*alias_terms, *lexical_terms]
+            )
+        )[:SEARCH_QUERY_MAX_TERMS]
+    )
     if terms & {"规则", "规范", "代码风格", "工作约束", "rule", "rules"}:
         question_types.add("project_norms")
     if terms & {"demo", "演示", "示例", "样例", "原型"} and (terms & {"workflow", "工作流", "流程", "checklist", "清单"}):
@@ -2752,28 +4866,186 @@ def user_hints_for_query(normalized_query: str, user_aliases: dict[str, list[str
     return hints
 
 
-def project_default_candidate_ids(paths: Any, query_plan: dict[str, Any]) -> list[str]:
-    return project_default_candidate_ids_for_root(paths.team_search_index, query_plan)
-
-
-def project_default_candidate_ids_for_root(root: Path, query_plan: dict[str, Any]) -> list[str]:
-    ids: list[str] = []
-    for project_id in query_plan.get("project_hints", []):
-        ids.extend(read_index_resource_ids(root / "by_project", project_id))
-    if not ids:
-        for resource_type in ["project_rule", "cursor_rule", "workflow", "cursor_skill", "codex_skill"]:
-            ids.extend(read_index_resource_ids(root / "by_type", resource_type))
-    return ids
-
-
 def compact_doc_discoverable(doc: dict[str, Any], identity: Identity, workspace: WorkspaceRecord | None) -> bool:
     if str(doc.get("owner_user_id", "")) == identity.user_id:
         return True
     principals = string_list(doc.get("discover_principals"))
-    allowed = {"public", "*", f"user:{identity.user_id}", f"team:{identity.team_id}"}
-    if workspace:
-        allowed.update({f"workspace:{workspace.workspace_id}", f"project:{workspace.workspace_id}"})
+    allowed = discover_principals(identity, workspace)
     return bool(set(principals).intersection(allowed))
+
+
+def search_doc_authority_is_current(
+    doc: dict[str, Any],
+    resource: ResourceManifest,
+) -> bool:
+    if (
+        str(doc.get("resource_id", "")) != resource.resource_id
+        or str(doc.get("owner_user_id", "")) != resource.owner_user_id
+        or str(doc.get("status", "")) != resource.status
+        or resource.status == "revoked"
+        or resource.access.publish_state == "revoked"
+    ):
+        return False
+    indexed_principals = sorted(
+        {
+            str(value).strip()
+            for value in doc.get("discover_principals", [])
+            if str(value).strip()
+        }
+    )
+    current_principals = sorted(
+        {
+            str(value).strip()
+            for value in resource.access.discover
+            if str(value).strip()
+        }
+    )
+    return indexed_principals == current_principals
+
+
+def current_acl_index_hit_counts(
+    docs: list[dict[str, Any]],
+    *,
+    query_plan: dict[str, Any],
+    workspace: WorkspaceRecord | None,
+    scope: str,
+    requested_labels: set[str],
+) -> dict[str, int]:
+    """Count only bounded candidates that passed current Manifest ACL.
+
+    The immutable postings generation can briefly race an ACL update.  It may
+    nominate a stale candidate, but response diagnostics must not disclose
+    that candidate after the authoritative Manifest check rejected it.
+    """
+
+    counts: dict[str, int] = {}
+    query_terms = {
+        str(value).strip().casefold()
+        for value in query_plan.get("terms", [])
+        if str(value).strip()
+    }
+    project_hints = {
+        str(value).strip().casefold()
+        for value in query_plan.get("project_hints", [])
+        if str(value).strip()
+    }
+    user_hints = {
+        str(value).strip().casefold()
+        for value in query_plan.get("user_hints", [])
+        if str(value).strip()
+    }
+    type_hints = {
+        str(value).strip().casefold()
+        for value in query_plan.get("type_hints", [])
+        if str(value).strip()
+    }
+    question_types = {
+        str(value).strip().casefold()
+        for value in query_plan.get("question_types", [])
+        if str(value).strip()
+    }
+    scoped_project_ids: set[str] = set()
+    if scope in {"project", "workspace"} and workspace:
+        authorized = governed_project_ids(workspace)
+        if authorized is not None:
+            scoped_project_ids = {
+                str(value).strip().casefold()
+                for value in authorized
+                if str(value).strip()
+            }
+        elif workspace.workspace_id:
+            scoped_project_ids = {workspace.workspace_id.casefold()}
+    default_types = {
+        "project_rule",
+        "cursor_rule",
+        "workflow",
+        "cursor_skill",
+        "codex_skill",
+    }
+    for doc in docs:
+        matched: set[str] = set()
+        doc_projects = {
+            str(value).strip().casefold()
+            for value in doc.get("project_ids", [])
+            if str(value).strip()
+        }
+        doc_questions = {
+            str(value).strip().casefold()
+            for value in doc.get("question_types", [])
+            if str(value).strip()
+        }
+        resource_type = str(doc.get("resource_type", "")).casefold()
+        if question_types.intersection(doc_questions):
+            matched.add("question_type")
+        if project_hints.intersection(doc_projects):
+            matched.add("project")
+        if str(doc.get("owner_user_id", "")).casefold() in user_hints:
+            matched.add("user")
+        if resource_type in type_hints:
+            matched.add("type")
+        for label, field in (
+            ("tag", "tags"),
+            ("intent", "intents"),
+            ("entity", "entities"),
+            ("term", "terms"),
+        ):
+            indexed_values = {
+                str(value).strip().casefold()
+                for value in doc.get(field, [])
+                if str(value).strip()
+            }
+            if query_terms.intersection(indexed_values):
+                matched.add(label)
+        if scoped_project_ids.intersection(doc_projects):
+            matched.add("scope_project")
+        if resource_type in default_types:
+            matched.add("project_defaults")
+        for label in matched.intersection(requested_labels):
+            counts[label] = counts.get(label, 0) + 1
+    return dict(sorted(counts.items()))
+
+
+def search_doc_matches_query(
+    doc: dict[str, Any],
+    query_plan: dict[str, Any],
+) -> bool:
+    """A non-empty query needs evidence beyond base quality/default scope."""
+
+    haystack = " ".join(
+        [
+            str(doc.get("title", "")),
+            str(doc.get("summary_short", "")),
+            " ".join(string_list(doc.get("tags"))),
+            " ".join(string_list(doc.get("intents"))),
+            " ".join(string_list(doc.get("examples"))),
+            " ".join(string_list(doc.get("entities"))),
+            str(doc.get("evolution_excerpt", "")),
+            " ".join(string_list(doc.get("module_terms"))),
+            str(doc.get("resource_type", "")),
+        ]
+    ).casefold()
+    if any(
+        str(term).casefold() in haystack
+        for term in query_plan.get("terms", [])
+        if str(term)
+    ):
+        return True
+    if doc.get("resource_type") in set(query_plan.get("type_hints", [])):
+        return True
+    specific_question_types = set(
+        query_plan.get("question_types", [])
+    ).difference({"general_context"})
+    if specific_question_types.intersection(
+        set(doc.get("question_types", []))
+    ):
+        return True
+    if set(doc.get("project_ids", [])).intersection(
+        set(query_plan.get("project_hints", []))
+    ):
+        return True
+    if doc.get("owner_user_id") in set(query_plan.get("user_hints", [])):
+        return True
+    return False
 
 
 def score_search_doc(doc: dict[str, Any], query_plan: dict[str, Any], workspace: WorkspaceRecord | None) -> float:
@@ -2833,7 +5105,22 @@ def resource_matches_search_scope(
 ) -> bool:
     if scope in {"", "all", "local"}:
         return True
+    if scope == "team":
+        return (
+            resource.status == "shared"
+            and resource.space != "personal"
+            and resource.visibility not in {"private", "personal"}
+        )
     if scope in {"workspace", "project"} and workspace:
+        authorized_project_ids = governed_project_ids(workspace)
+        if authorized_project_ids is not None:
+            if not authorized_project_ids:
+                return False
+            return bool(
+                set(string_list(doc.get("project_ids"))).intersection(
+                    authorized_project_ids
+                )
+            )
         workspace_id = workspace.workspace_id
         if workspace_id and (doc.get("workspace_id") == workspace_id or workspace_id in set(string_list(doc.get("project_ids")))):
             return True
@@ -2902,6 +5189,7 @@ def central_candidate_payload(
     risks = central_risk_flags(resource)
     return {
         "resource_id": resource.resource_id,
+        "exact_selector": exact_resource_selector(resource),
         "title": resource.title,
         "resource_type": resource.resource_type,
         "owner_user_id": resource.owner_user_id,
@@ -3304,6 +5592,14 @@ def central_route_signal_text(resource: ResourceManifest) -> str:
     return " ".join(values).lower()
 
 
+def central_steward_retry_backoff_seconds(attempt_count: int) -> int:
+    exponent = max(0, min(20, int(attempt_count) - 1))
+    return min(
+        CENTRAL_STEWARD_RETRY_MAX_SECONDS,
+        CENTRAL_STEWARD_RETRY_BASE_SECONDS * (2**exponent),
+    )
+
+
 def maintenance_job_sort_key(job: MaintenanceJob) -> tuple[int, int, str, str]:
     type_rank = 0 if job.job_type == CENTRAL_STEWARD_RETRY_JOB_TYPE else 1
     priority_rank = {"high": 0, "normal": 1, "low": 2}.get(str(job.payload.get("priority", "normal")), 1)
@@ -3468,6 +5764,25 @@ def resource_state(resource: ResourceManifest) -> dict[str, Any]:
         "central_view_route": resource.source.metadata.get("central_view_route", ""),
         "central_steward_status": resource.source.metadata.get("central_steward_status", ""),
     }
+
+
+def steward_work_token(
+    resource: ResourceManifest,
+    project: ProjectRecord | None,
+) -> str:
+    """Fence an asynchronous LLM decision to its exact authority inputs."""
+
+    return sha256_text(
+        json.dumps(
+            {
+                "resource": to_plain(resource),
+                "matched_project": to_plain(project) if project else None,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    )
 
 
 def publish_decision(
@@ -3678,13 +5993,3 @@ def maintainer_from_dict(data: dict[str, Any]) -> ProjectMaintainer:
             f"ProjectMaintainer_unknown_fields:{','.join(unknown)}"
         )
     return ProjectMaintainer(**data)
-
-
-def maintenance_job_from_dict(data: dict[str, Any]) -> MaintenanceJob:
-    allowed = {field.name for field in fields(MaintenanceJob)}
-    unknown = sorted(set(data) - allowed)
-    if unknown:
-        raise ValueError(
-            f"MaintenanceJob_unknown_fields:{','.join(unknown)}"
-        )
-    return MaintenanceJob(**data)

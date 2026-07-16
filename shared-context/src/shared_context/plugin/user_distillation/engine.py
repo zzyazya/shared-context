@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import asdict
@@ -11,19 +12,30 @@ from ...contracts.governance import (
     GovernedScopeDirectory,
     GovernanceAuthorizationError,
 )
+from ...contracts.config import llm_budget_config, load_runtime_config
+from ...contracts.paths import ContextPaths
 from ...contracts.models import ContextEvent, Identity, LocalPolicies, WorkspaceRecord
 from ...contracts.utils import make_id, now_iso, sha256_text, stable_id, to_plain
 from ..plugin_llm import PluginLLMError
+from ..conversation_identity import LOGICAL_CONVERSATION_CLUSTER_PREFIX
+from ..conversation_runtime import USER_WORK_ANCHOR_PROFILE
 from ..event_definitions import is_hook_observation_event
-from ..llm_budget import LLMBudgetExceeded, charge_active_llm_call
+from ..llm_budget import (
+    LLMDeadlineExceeded,
+    LLMQuotaExceeded,
+    charge_active_llm_call,
+)
 from ..lease_heartbeat import LeaseLostError
 from ..generated_assets.proposals import proposal_payload_hash
 from ..state import LocalState
 from .admission import (
+    MAX_ADMISSION_OUTPUT_CHARS,
     MAX_CARD_BODY_CHARS,
     MAX_DEEP_CARDS,
+    build_admission_alias_request,
     deterministic_candidate_identity,
     deterministic_rejection_reason,
+    restore_admission_output_aliases,
     validate_admission_batch,
     validate_deep_cards_batch,
     validate_user_llm_output_limits,
@@ -34,7 +46,15 @@ from .llm import (
     deep_schema,
     user_distillation_input_token_upper_bound,
 )
-from .models import AdmissionDecision, EvidenceClaim, KnowledgeCardDraft, ScopeApplication, evidence_threshold
+from .models import (
+    ADMISSION_EVIDENCE_GAPS,
+    AdmissionDecision,
+    EvidenceClaim,
+    KnowledgeCardDraft,
+    ScopeApplication,
+    WORK_DOMAINS,
+    evidence_threshold,
+)
 from .storage import (
     UserDistillationBudgetExceeded,
     UserDistillationConflict,
@@ -65,6 +85,17 @@ USER_DISTILLATION_SUBSCRIPTIONS = frozenset(
         "service_reconcile",
         "explicit_refresh",
     }
+)
+USER_DISTILLATION_RETRYABLE_ERRORS = (
+    LLMDeadlineExceeded,
+    LLMQuotaExceeded,
+    PluginLLMError,
+    UserDistillationBudgetExceeded,
+    UserDistillationSecretUnavailable,
+    GovernanceAuthorizationError,
+    TimeoutError,
+    TypeError,
+    ValueError,
 )
 
 
@@ -115,6 +146,45 @@ class ConversationGovernancePort(Protocol):
         workspace_id: str,
         limit: int,
     ) -> list[dict[str, Any]]: ...
+
+    def validate_claimed_projection(
+        self,
+        projection: Mapping[str, Any],
+        *,
+        route_scope: str,
+        owner_user_id: str,
+        workspace_id: str,
+        endpoint_id: str,
+        projection_version: str,
+    ) -> Any: ...
+
+    def due_projection_work(
+        self,
+        *,
+        route_scope: str,
+        owner_user_id: str,
+        workspace_id: str,
+    ) -> dict[str, Any]: ...
+
+    def pending_logical_cluster_repairs(
+        self,
+        *,
+        route_scope: str,
+        owner_user_id: str,
+        workspace_id: str,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]: ...
+
+    def complete_logical_cluster_repair(
+        self,
+        *,
+        route_scope: str,
+        owner_user_id: str,
+        workspace_id: str,
+        repair_id: str,
+        canonical_cluster_ref: str,
+        alias_cluster_ref: str,
+    ) -> None: ...
 
     def projection_batch_lease(
         self,
@@ -211,7 +281,10 @@ class UserDistillationRouteEngine:
         self.store = UserDistillationStore(state.paths)
         self.conversation_runtime = conversation_runtime
         self.generated_assets = generated_assets
-        self.scope_directory = scope_directory or GovernedScopeDirectory(state.paths)
+        self.scope_directory = scope_directory or GovernedScopeDirectory(
+            state.paths,
+            storage_plane="local_replica",
+        )
         self.artifact_registry = artifact_registry
         self.llm = llm or UserDistillationLLM()
 
@@ -268,7 +341,11 @@ class UserDistillationRouteEngine:
                 execution_guard=guard,
             )
             if event.action in {"service_reconcile", "agent_window_long_silence_observed"}
-            else {"admissions": 0, "candidates": 0}
+            else {
+                "admissions": 0,
+                "candidates": 0,
+                "knowledge_candidates": 0,
+            }
         )
         guard()
         adoption = self.conversation_runtime.ensure_adoption(
@@ -317,6 +394,12 @@ class UserDistillationRouteEngine:
             execution_guard=guard,
         )
         guard()
+        cluster_repairs = self._drain_logical_cluster_repairs(
+            principal,
+            workspace,
+            execution_guard=guard,
+        )
+        guard()
         evidence_retention = self.store.reconcile_evidence_source_availability(
             principal.user_id,
             self.conversation_runtime.source_availability,
@@ -331,6 +414,7 @@ class UserDistillationRouteEngine:
             **retention,
             "evidence_sources": evidence_retention,
             "hmac_rotation": hmac_rotation,
+            "logical_cluster_repairs": cluster_repairs,
         }
         guard()
         adoption = {**adoption, "reconcile": reconciliation}
@@ -340,19 +424,136 @@ class UserDistillationRouteEngine:
             workspace_id=workspace.workspace_id,
             limit=cycle_batch_limit(),
         )
-        claimed_count = len(batch)
         guard()
+        drained = self._process_claimed_projection_batch(
+            batch,
+            principal=principal,
+            workspace=workspace,
+            policies=policies,
+            cycle_id=cycle_id,
+            execution_guard=guard,
+        )
+        guard()
+        return {
+            "status": drained["status"],
+            "route_scope": self.route_scope,
+            "route_action": "process_pending_user_knowledge",
+            "adoption": adoption,
+            "marker": marker,
+            "retention": retention,
+            "reconcile": reconciliation,
+            "processed": drained["processed"],
+            "deferred": drained["deferred"],
+            "failed": drained["failed"],
+            "runtime_summary": {
+                "processed": len(drained["processed"]),
+                "deferred": len(drained["deferred"]),
+                "failed": len(drained["failed"]),
+                "claimed": len(batch),
+                "llm_cycle_id": cycle_id,
+            },
+        }
+
+    def drain_due_work(
+        self,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        policies: LocalPolicies,
+        *,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Drain only already-durable due work; never discover history."""
+
+        guard = execution_guard or (lambda: None)
+        guard()
+        if not policies.route_enabled or not policies.distill_enabled:
+            return {
+                "status": "disabled",
+                "route_scope": self.route_scope,
+                "due": {"due_count": 0, "pending_count": 0},
+                "processed": [],
+                "deferred": [],
+                "failed": [],
+            }
+        cluster_repairs = self._drain_logical_cluster_repairs(
+            AuthenticatedPrincipal.from_identity(identity),
+            workspace,
+            execution_guard=guard,
+        )
+        guard()
+        due_inspector = getattr(
+            self.conversation_runtime,
+            "due_projection_work",
+            None,
+        )
+        if due_inspector is None:
+            raise RuntimeError("conversation_due_work_interface_required")
+        due = due_inspector(
+            route_scope=self.route_scope,
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+        )
+        guard()
+        if int(due.get("due_count", 0)) <= 0:
+            return {
+                "status": "idle",
+                "route_scope": self.route_scope,
+                "due": due,
+                "logical_cluster_repairs": cluster_repairs,
+                "processed": [],
+                "deferred": [],
+                "failed": [],
+            }
+        batch = self.conversation_runtime.claim_projection_batch(
+            route_scope=self.route_scope,
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+            limit=cycle_batch_limit(),
+        )
+        guard()
+        drained = self._process_claimed_projection_batch(
+            batch,
+            principal=AuthenticatedPrincipal.from_identity(identity),
+            workspace=workspace,
+            policies=policies,
+            cycle_id=stable_id(
+                "user-due-cycle",
+                f"{identity.user_id}:{workspace.workspace_id}:{now_iso()}",
+            ),
+            execution_guard=guard,
+        )
+        return {
+            **drained,
+            "route_scope": self.route_scope,
+            "due": due,
+            "claimed": len(batch),
+            "logical_cluster_repairs": cluster_repairs,
+        }
+
+    def _process_claimed_projection_batch(
+        self,
+        batch: list[dict[str, Any]],
+        *,
+        principal: AuthenticatedPrincipal,
+        workspace: WorkspaceRecord,
+        policies: LocalPolicies,
+        cycle_id: str,
+        execution_guard: Callable[[], None],
+    ) -> dict[str, Any]:
+        guard = execution_guard
         processed: list[dict[str, Any]] = []
         deferred: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
         prepared: dict[str, list[AdmissionDecision]] = {}
-        if batch:
+        active_batch = list(batch)
+        if active_batch:
             try:
                 with self.conversation_runtime.projection_batch_lease(
-                    batch,
+                    active_batch,
                     execution_guard=guard,
                 ) as admission_guard:
                     prepared = self._prepare_batch_admissions(
-                        batch,
+                        active_batch,
                         principal=principal,
                         workspace=workspace,
                         cycle_id=cycle_id,
@@ -360,59 +561,48 @@ class UserDistillationRouteEngine:
                     )
             except LeaseLostError:
                 raise
-            except (
-                PluginLLMError,
-                UserDistillationBudgetExceeded,
-                UserDistillationSecretUnavailable,
-                GovernanceAuthorizationError,
-                ValueError,
-            ) as exc:
-                reason = f"{type(exc).__name__}:{exc}"
-                retry_at = (datetime.now(timezone.utc) + timedelta(minutes=15)).astimezone().isoformat(timespec="seconds")
-                for projection in batch:
-                    self.conversation_runtime.defer_processing_unit(
-                        route_scope=self.route_scope,
-                        processing_unit_id=str(projection.get("processing_unit_id", "")),
-                        lease_token=str(projection.get("lease_token", "")),
-                        reason=reason,
-                        retry_at=retry_at,
+            except USER_DISTILLATION_RETRYABLE_ERRORS as exc:
+                for projection in active_batch:
+                    deferred.append(
+                        self._defer_projection(
+                            projection,
+                            principal=principal,
+                            error=exc,
+                        )
                     )
-                    deferred.append({"processing_unit_id": projection.get("processing_unit_id", ""), "reason": reason})
-                batch = []
-        if batch:
+                active_batch = []
+            except UserDistillationConflict:
+                for projection in active_batch:
+                    failed.append(
+                        self._defer_projection(
+                            projection,
+                            principal=principal,
+                            failure_class="internal",
+                            failure_code="durable_state_conflict",
+                        )
+                    )
+                active_batch = []
+        if active_batch:
             ready_batch: list[dict[str, Any]] = []
-            retry_at = (
-                datetime.now(timezone.utc) + timedelta(minutes=15)
-            ).astimezone().isoformat(timespec="seconds")
-            for projection in batch:
+            for projection in active_batch:
                 digest = str(projection.get("projection_digest", ""))
                 if digest in prepared:
                     ready_batch.append(projection)
                     continue
-                processing_unit_id = str(
-                    projection.get("processing_unit_id", "")
-                )
-                reason = "admission_subunits_pending"
-                self.conversation_runtime.defer_processing_unit(
-                    route_scope=self.route_scope,
-                    processing_unit_id=processing_unit_id,
-                    lease_token=str(projection.get("lease_token", "")),
-                    reason=reason,
-                    retry_at=retry_at,
-                )
                 deferred.append(
-                    {
-                        "processing_unit_id": processing_unit_id,
-                        "reason": reason,
-                    }
+                    self._defer_projection(
+                        projection,
+                        principal=principal,
+                        failure_class="quota",
+                        failure_code="llm_quota_exceeded",
+                    )
                 )
-            batch = ready_batch
-        for index, projection in enumerate(batch):
+            active_batch = ready_batch
+        for index, projection in enumerate(active_batch):
             guard()
             try:
-                remaining_batch = batch[index:]
                 with self.conversation_runtime.projection_batch_lease(
-                    remaining_batch,
+                    active_batch[index:],
                     execution_guard=guard,
                 ) as projection_guard:
                     processed.append(
@@ -435,40 +625,137 @@ class UserDistillationRouteEngine:
                     )
             except LeaseLostError:
                 raise
-            except (
-                PluginLLMError,
-                UserDistillationBudgetExceeded,
-                UserDistillationSecretUnavailable,
-                GovernanceAuthorizationError,
-            ) as exc:
-                processing_unit_id = str(projection.get("processing_unit_id", ""))
-                reason = f"{type(exc).__name__}:{exc}"
-                retry_at = (datetime.now(timezone.utc) + timedelta(minutes=15)).astimezone().isoformat(timespec="seconds")
-                self.conversation_runtime.defer_processing_unit(
-                    route_scope=self.route_scope,
-                    processing_unit_id=processing_unit_id,
-                    lease_token=str(projection.get("lease_token", "")),
-                    reason=reason,
-                    retry_at=retry_at,
+            except USER_DISTILLATION_RETRYABLE_ERRORS as exc:
+                deferred.append(
+                    self._defer_projection(
+                        projection,
+                        principal=principal,
+                        error=exc,
+                    )
                 )
-                deferred.append({"processing_unit_id": processing_unit_id, "reason": reason})
-        guard()
+            except UserDistillationConflict:
+                failed.append(
+                    self._defer_projection(
+                        projection,
+                        principal=principal,
+                        failure_class="internal",
+                        failure_code="durable_state_conflict",
+                    )
+                )
+        status = (
+            "failed"
+            if failed
+            else "deferred"
+            if deferred
+            else "ok"
+        )
         return {
-            "status": "ok",
-            "route_scope": self.route_scope,
-            "route_action": "process_pending_user_knowledge",
-            "adoption": adoption,
-            "marker": marker,
-            "retention": retention,
-            "reconcile": reconciliation,
+            "status": status,
             "processed": processed,
             "deferred": deferred,
-            "runtime_summary": {
+            "failed": failed,
+            "summary": {
+                "due": len(batch),
                 "processed": len(processed),
                 "deferred": len(deferred),
-                "claimed": claimed_count,
-                "llm_cycle_id": cycle_id,
+                "failed": len(failed),
             },
+        }
+
+    def _drain_logical_cluster_repairs(
+        self,
+        principal: AuthenticatedPrincipal,
+        workspace: WorkspaceRecord,
+        *,
+        execution_guard: Callable[[], None],
+    ) -> dict[str, Any]:
+        execution_guard()
+        repairs = self.conversation_runtime.pending_logical_cluster_repairs(
+            route_scope=self.route_scope,
+            owner_user_id=principal.user_id,
+            workspace_id=workspace.workspace_id,
+            limit=100,
+        )
+        remapped_claim_ids: set[str] = set()
+        cards_needing_refresh: set[str] = set()
+        for repair in repairs:
+            execution_guard()
+            canonical_ref = str(repair["canonical_cluster_ref"])
+            alias_ref = str(repair["alias_cluster_ref"])
+            canonical_subject = self.store.evidence_subject_ref(
+                owner_user_id=principal.user_id,
+                subject_kind="evidence_cluster",
+                semantic_value=canonical_ref,
+            )
+            alias_subject = self.store.evidence_subject_ref(
+                owner_user_id=principal.user_id,
+                subject_kind="evidence_cluster",
+                semantic_value=alias_ref,
+            )
+            result = self.store.remap_evidence_clusters(
+                owner_user_id=principal.user_id,
+                canonical_cluster_id=canonical_subject,
+                alias_cluster_ids=[alias_subject],
+            )
+            execution_guard()
+            self.conversation_runtime.complete_logical_cluster_repair(
+                route_scope=self.route_scope,
+                owner_user_id=principal.user_id,
+                workspace_id=workspace.workspace_id,
+                repair_id=str(repair["repair_id"]),
+                canonical_cluster_ref=canonical_ref,
+                alias_cluster_ref=alias_ref,
+            )
+            remapped_claim_ids.update(result["remapped_claim_ids"])
+            cards_needing_refresh.update(result["cards_needing_refresh"])
+        return {
+            "status": "repaired" if repairs else "unchanged",
+            "repair_count": len(repairs),
+            "remapped_claim_ids": sorted(remapped_claim_ids),
+            "cards_needing_refresh": sorted(cards_needing_refresh),
+        }
+
+    def _defer_projection(
+        self,
+        projection: dict[str, Any],
+        *,
+        principal: AuthenticatedPrincipal,
+        error: Exception | None = None,
+        failure_class: str = "",
+        failure_code: str = "",
+    ) -> dict[str, Any]:
+        processing_unit_id = str(
+            projection.get("processing_unit_id", "")
+        )
+        if error is not None:
+            failure_class, failure_code = classify_user_route_failure(error)
+        retry_at = (
+            datetime.now(timezone.utc) + timedelta(minutes=15)
+        ).astimezone().isoformat(timespec="seconds")
+        if self.store.get_processing_unit(processing_unit_id) is None:
+            self.store.begin_processing_unit(
+                processing_unit_id,
+                owner_user_id=principal.user_id,
+                projection_digest=str(projection.get("projection_digest", "")),
+            )
+        self.store.mark_processing_deferred(
+            processing_unit_id,
+            failure_class=failure_class,
+            failure_code=failure_code,
+            retry_at=retry_at,
+        )
+        self.conversation_runtime.defer_processing_unit(
+            route_scope=self.route_scope,
+            processing_unit_id=processing_unit_id,
+            lease_token=str(projection.get("lease_token", "")),
+            reason=f"{failure_class}:{failure_code}",
+            retry_at=retry_at,
+        )
+        return {
+            "processing_unit_id": processing_unit_id,
+            "failure_class": failure_class,
+            "failure_code": failure_code,
+            "retry_at": retry_at,
         }
 
     def process_projection(
@@ -505,7 +792,8 @@ class UserDistillationRouteEngine:
     ) -> dict[str, Any]:
         guard = execution_guard or (lambda: None)
         guard()
-        self._validate_projection(projection, principal)
+        self._validate_projection(projection, principal, workspace)
+        self._remap_projection_cluster_aliases(projection, principal)
         processing_unit_id = str(projection["processing_unit_id"])
         lease_token = str(projection.get("lease_token", ""))
         source_digest = str(projection["projection_digest"])
@@ -550,6 +838,10 @@ class UserDistillationRouteEngine:
                 execution_guard=guard,
             )
             return result
+        processing = self.store.start_processing_attempt(
+            processing_unit_id,
+            owner_user_id=principal.user_id,
+        )
 
         previous = [
             admission_from_dict(item)
@@ -590,8 +882,18 @@ class UserDistillationRouteEngine:
             "admission_recorded",
             {"admission_ids": [item.admission_id for item in decisions]},
         )
-        admitted = [item for item in decisions if item.status == "admitted_work_candidate"]
-        if not admitted:
+        work_candidates = [
+            item
+            for item in decisions
+            if item.status != "rejected"
+            and item.candidate_anchor
+            and item.knowledge_candidate_ref
+            and item.candidate_label
+            and item.work_domain in WORK_DOMAINS
+            and item.card_types
+            and item.scope_applications
+        ]
+        if not work_candidates:
             return self._complete_projection(
                 processing_unit_id,
                 lease_token,
@@ -612,7 +914,7 @@ class UserDistillationRouteEngine:
         evidence_by_key: dict[tuple[str, str], list[EvidenceClaim]] = {}
         material_by_anchor: dict[str, dict[str, Any]] = {}
         new_claim_ids: list[str] = []
-        for decision in admitted:
+        for decision in work_candidates:
             guard()
             safe_slice = safe_slices.get(decision.anchor_id)
             if safe_slice is None or str(safe_slice.get("slice_ref", "")) != decision.safe_slice_ref:
@@ -656,7 +958,19 @@ class UserDistillationRouteEngine:
                     card_type,
                 )
                 evidence_by_key[(decision.anchor_id, card_type)] = ledger
-                if evidence_threshold(card_type, ledger):
+                threshold_met = evidence_threshold(card_type, ledger)
+                gaps_closed_by_repetition = (
+                    decision.status == "unbound_work_candidate"
+                    and bool(decision.missing_evidence)
+                    and set(decision.missing_evidence).issubset(
+                        {"owner_specific", "reuse_horizon"}
+                    )
+                    and threshold_met
+                )
+                if threshold_met and (
+                    decision.status == "admitted_work_candidate"
+                    or gaps_closed_by_repetition
+                ):
                     eligible_types.append(card_type)
                     continue
                 candidate_identity = deterministic_candidate_identity(
@@ -682,8 +996,86 @@ class UserDistillationRouteEngine:
                     processing_unit_id=processing_unit_id,
                 )
                 guard()
+            existing_knowledge_candidate = (
+                self.store.get_knowledge_candidate(
+                    decision.knowledge_candidate_ref,
+                    owner_user_id=principal.user_id,
+                )
+                or {}
+            )
+            all_candidate_evidence = sorted(
+                {
+                    claim.claim_id
+                    for card_type in decision.card_types
+                    for claim in evidence_by_key.get(
+                        (decision.anchor_id, card_type),
+                        [],
+                    )
+                    if claim.ledger_state != "discarded"
+                }
+            )
+            effective_missing = list(decision.missing_evidence)
+            if eligible_types and set(effective_missing).issubset(
+                {"owner_specific", "reuse_horizon"}
+            ):
+                effective_missing = []
+            self.store.upsert_knowledge_candidate(
+                {
+                    **existing_knowledge_candidate,
+                    "candidate_ref": decision.knowledge_candidate_ref,
+                    "owner_user_id": principal.user_id,
+                    "candidate_anchor": decision.candidate_anchor,
+                    "candidate_label": str(
+                        existing_knowledge_candidate.get("candidate_label")
+                        or decision.candidate_label
+                    ),
+                    "work_domain": decision.work_domain,
+                    "card_types": sorted(
+                        {
+                            *[
+                                str(item)
+                                for item in existing_knowledge_candidate.get(
+                                    "card_types", []
+                                )
+                            ],
+                            *decision.card_types,
+                        }
+                    ),
+                    "missing_evidence": effective_missing,
+                    "state": (
+                        "ready_for_extraction"
+                        if eligible_types
+                        else "unbound_work_candidate"
+                        if decision.status == "unbound_work_candidate"
+                        else "insufficient_evidence"
+                    ),
+                    "evidence_refs": sorted(
+                        {
+                            *[
+                                str(item)
+                                for item in existing_knowledge_candidate.get(
+                                    "evidence_refs", []
+                                )
+                                if str(item)
+                            ],
+                            *all_candidate_evidence,
+                        }
+                    ),
+                    "expires_at": (
+                        decision.expires_at
+                        if decision.status == "unbound_work_candidate"
+                        else ""
+                    ),
+                },
+                processing_unit_id=processing_unit_id,
+            )
             if eligible_types:
-                eligible.append(AdmissionDecisionCopy.with_card_types(decision, eligible_types))
+                eligible.append(
+                    AdmissionDecisionCopy.as_admitted(
+                        decision,
+                        eligible_types,
+                    )
+                )
         guard()
         self.store.advance_processing_unit(
             processing_unit_id,
@@ -698,7 +1090,7 @@ class UserDistillationRouteEngine:
                 {
                     "processing_unit_id": processing_unit_id,
                     "status": "candidates_accumulated",
-                    "anchors": [item.anchor_id for item in admitted],
+                    "anchors": [item.anchor_id for item in work_candidates],
                     "receipts": receipts,
                 },
                 execution_guard=guard,
@@ -889,7 +1281,6 @@ class UserDistillationRouteEngine:
                 self._charge_active_llm_or_defer(
                     task="user_knowledge_deep_extraction.v1",
                     reservation_id=reservation_id,
-                    processing_unit_ids=[processing_unit_id],
                 )
                 self.store.mark_budget_inflight(reservation_id)
                 guard()
@@ -1010,7 +1401,7 @@ class UserDistillationRouteEngine:
     ]:
         selected: list[AdmissionDecision] = []
         selected_evidence: list[EvidenceClaim] = []
-        input_limit = cycle_budget_limits()["max_input_tokens"]
+        input_limit = cycle_budget_limits(self.store.paths)["max_input_tokens"]
         selected_card_count = 0
         for admission in admissions:
             admission_card_count = len(admission.card_types)
@@ -1162,16 +1553,16 @@ class UserDistillationRouteEngine:
                     cycle_id,
                     estimated_input_tokens=input_tokens,
                     estimated_output_tokens=output_tokens,
-                    max_calls_per_cycle=cycle_budget_limits()[
+                    max_calls_per_cycle=cycle_budget_limits(self.store.paths)[
                         "max_deep_calls"
                     ],
-                    max_input_tokens_per_cycle=cycle_budget_limits()[
+                    max_input_tokens_per_cycle=cycle_budget_limits(self.store.paths)[
                         "max_input_tokens"
                     ],
-                    max_output_tokens_per_cycle=cycle_budget_limits()[
+                    max_output_tokens_per_cycle=cycle_budget_limits(self.store.paths)[
                         "max_output_tokens"
                     ],
-                    **daily_budget_limits(),
+                    **daily_budget_limits(self.store.paths),
                 )
                 return reservation_id, llm_payload, input_tokens
             if existing["state"] == "reserved":
@@ -1348,6 +1739,33 @@ class UserDistillationRouteEngine:
             generated = dict(committed["generated"])
             local_revision = int(generated["local_revision"])
             receipts.append(generated)
+            knowledge_candidate = (
+                self.store.find_knowledge_candidate_for_evidence(
+                    principal.user_id,
+                    card.evidence_refs,
+                )
+            )
+            if knowledge_candidate is not None:
+                self.store.upsert_knowledge_candidate(
+                    {
+                        **knowledge_candidate,
+                        "state": "formalized",
+                        "missing_evidence": [],
+                        "evidence_refs": sorted(
+                            {
+                                *[
+                                    str(item)
+                                    for item in knowledge_candidate.get(
+                                        "evidence_refs", []
+                                    )
+                                    if str(item)
+                                ],
+                                *card.evidence_refs,
+                            }
+                        ),
+                    },
+                    processing_unit_id=processing_unit_id,
+                )
             if not (policies.upload_enabled and policies.team_broker_enabled):
                 continue
             for scope in card.scope_applications:
@@ -1449,54 +1867,35 @@ class UserDistillationRouteEngine:
             self._compact_admission_effect(operation_key, owner_user_id)
             return [*replayed, *deterministic]
         output_tokens = min(3000, 600 + 400 * len(safe["safe_slices"]))
-        reservation_id, llm_payload, input_tokens = self._reserve_admission_attempt(
+        existing_candidate_values = self._existing_knowledge_candidates(
+            owner_user_id
+        )
+        existing_candidate_map = {
+            str(item["candidate_ref"]): item
+            for item in existing_candidate_values
+        }
+        aliased_request, aliases = build_admission_alias_request(
+            [safe],
+            scope_candidates={source_digest: scopes},
+            existing_candidates=existing_candidate_values,
+        )
+        (
+            decisions,
+            reservation_id,
+            input_tokens,
+            completion_limit,
+        ) = self._run_admission_with_one_schema_repair(
             owner_user_id=owner_user_id,
             operation_key=operation_key,
             cycle_id=cycle_id,
             output_tokens=output_tokens,
-            payload={
-                "projections": [safe],
-                "scope_candidates": {
-                    source_digest: [scope_payload(scope) for scope in scopes]
-                },
-            },
+            aliased_request=aliased_request,
+            aliases=aliases,
+            projections=[safe],
+            scope_candidates={source_digest: scopes},
+            existing_candidates=existing_candidate_map,
+            execution_guard=guard,
         )
-        try:
-            guard()
-            completion_limit = self._reserved_completion_limit(reservation_id)
-            self._charge_active_llm_or_defer(
-                task="user_work_knowledge_admission_batch.v1",
-                reservation_id=reservation_id,
-                processing_unit_ids=[processing_unit_id],
-            )
-            self.store.mark_budget_inflight(reservation_id)
-            guard()
-            raw = self.llm.admission_batch(
-                llm_payload,
-                max_completion_tokens=completion_limit,
-            )
-            guard()
-            decisions = validate_admission_batch(
-                raw,
-                projections=[safe],
-                scope_candidates={source_digest: scopes},
-            )
-            decisions = self._sanitize_admission_decisions(
-                decisions,
-                owner_user_id,
-            )
-        except Exception:
-            reservation = self.store.get_budget_reservation(reservation_id)
-            if reservation and reservation["state"] == "inflight":
-                self.store.settle_budget(
-                    reservation_id,
-                    input_tokens,
-                    output_tokens,
-                    state="unknown",
-                )
-            elif reservation and reservation["state"] == "reserved":
-                self.store.settle_budget(reservation_id, 0, 0, state="cancelled")
-            raise
         guard()
         self.store.record_llm_effect(
             operation_key=operation_key,
@@ -1539,7 +1938,8 @@ class UserDistillationRouteEngine:
         scopes = self._scope_candidates(principal, workspace)
         for projection in projections:
             guard()
-            self._validate_projection(projection, principal)
+            self._validate_projection(projection, principal, workspace)
+            self._remap_projection_cluster_aliases(projection, principal)
             digest = str(projection["projection_digest"])
             processing = self.store.begin_processing_unit(
                 str(projection["processing_unit_id"]),
@@ -1552,6 +1952,10 @@ class UserDistillationRouteEngine:
                 # an unfinished admission shard by the Route scheduler.
                 decisions[digest] = []
                 continue
+            self.store.start_processing_attempt(
+                str(projection["processing_unit_id"]),
+                owner_user_id=principal.user_id,
+            )
             previous = [
                 admission_from_dict(item)
                 for item in self.store.find_admissions_by_source_projection(
@@ -1648,6 +2052,9 @@ class UserDistillationRouteEngine:
             )
             return decisions
 
+        existing_candidate_values = self._existing_knowledge_candidates(
+            principal.user_id
+        )
         (
             admission_windows,
             window_scope_map,
@@ -1659,61 +2066,39 @@ class UserDistillationRouteEngine:
             processing_by_digest=processing_by_digest,
             replayed_by_digest=replayed_by_digest,
             owner_user_id=principal.user_id,
+            existing_candidates=existing_candidate_values,
         )
         anchor_count = sum(
             len(item.get("safe_slices", []))
             for item in admission_windows
         )
         output_tokens = min(4000, 600 + 400 * anchor_count)
-        reservation_id, llm_payload, input_tokens = self._reserve_admission_attempt(
+        existing_candidate_map = {
+            str(item["candidate_ref"]): item
+            for item in existing_candidate_values
+        }
+        aliased_request, aliases = build_admission_alias_request(
+            admission_windows,
+            scope_candidates=window_scope_map,
+            existing_candidates=existing_candidate_values,
+        )
+        (
+            validated,
+            reservation_id,
+            input_tokens,
+            completion_limit,
+        ) = self._run_admission_with_one_schema_repair(
             owner_user_id=principal.user_id,
             operation_key=operation_key,
             cycle_id=cycle_id,
             output_tokens=output_tokens,
-            payload={
-                "projections": admission_windows,
-                "scope_candidates": {
-                    digest: [scope_payload(scope) for scope in values]
-                    for digest, values in window_scope_map.items()
-                },
-            },
+            aliased_request=aliased_request,
+            aliases=aliases,
+            projections=admission_windows,
+            scope_candidates=window_scope_map,
+            existing_candidates=existing_candidate_map,
+            execution_guard=guard,
         )
-        try:
-            guard()
-            completion_limit = self._reserved_completion_limit(reservation_id)
-            self._charge_active_llm_or_defer(
-                task="user_work_knowledge_admission_batch.v1",
-                reservation_id=reservation_id,
-                processing_unit_ids=selected_processing_ids,
-            )
-            self.store.mark_budget_inflight(reservation_id)
-            guard()
-            raw = self.llm.admission_batch(
-                llm_payload,
-                max_completion_tokens=completion_limit,
-            )
-            guard()
-            validated = validate_admission_batch(
-                raw,
-                projections=admission_windows,
-                scope_candidates=window_scope_map,
-            )
-            validated = self._sanitize_admission_decisions(
-                validated,
-                principal.user_id,
-            )
-        except Exception:
-            reservation = self.store.get_budget_reservation(reservation_id)
-            if reservation and reservation["state"] == "inflight":
-                self.store.settle_budget(
-                    reservation_id,
-                    input_tokens,
-                    output_tokens,
-                    state="unknown",
-                )
-            elif reservation and reservation["state"] == "reserved":
-                self.store.settle_budget(reservation_id, 0, 0, state="cancelled")
-            raise
         guard()
         self.store.record_llm_effect(
             operation_key=operation_key,
@@ -1769,6 +2154,7 @@ class UserDistillationRouteEngine:
         processing_by_digest: Mapping[str, str],
         replayed_by_digest: Mapping[str, list[AdmissionDecision]],
         owner_user_id: str,
+        existing_candidates: list[dict[str, Any]],
     ) -> tuple[
         list[dict[str, Any]],
         dict[str, list[ScopeApplication]],
@@ -1800,7 +2186,7 @@ class UserDistillationRouteEngine:
         selected: dict[str, list[dict[str, Any]]] = {
             digest: [] for digest in projection_by_digest
         }
-        input_limit = cycle_budget_limits()["max_input_tokens"]
+        input_limit = cycle_budget_limits(self.store.paths)["max_input_tokens"]
         selected_count = 0
         while selected_count < ADMISSION_MAX_ANCHORS_PER_CALL:
             progressed = False
@@ -1833,15 +2219,16 @@ class UserDistillationRouteEngine:
                     "budget",
                     f"{candidate_key}:0",
                 )
+                aliased_request, _aliases = build_admission_alias_request(
+                    candidate_windows,
+                    scope_candidates=candidate_scopes,
+                    existing_candidates=existing_candidates,
+                )
                 input_tokens = user_distillation_input_token_upper_bound(
                     "user_work_knowledge_admission_batch.v1",
                     {
                         "operation_id": reservation_id,
-                        "projections": candidate_windows,
-                        "scope_candidates": {
-                            key: [scope_payload(scope) for scope in values]
-                            for key, values in candidate_scopes.items()
-                        },
+                        **aliased_request,
                     },
                     admission_schema(),
                 )
@@ -2043,16 +2430,16 @@ class UserDistillationRouteEngine:
                     cycle_id,
                     estimated_input_tokens=input_tokens,
                     estimated_output_tokens=output_tokens,
-                    max_calls_per_cycle=cycle_budget_limits()[
+                    max_calls_per_cycle=cycle_budget_limits(self.store.paths)[
                         "max_triage_calls"
                     ],
-                    max_input_tokens_per_cycle=cycle_budget_limits()[
+                    max_input_tokens_per_cycle=cycle_budget_limits(self.store.paths)[
                         "max_input_tokens"
                     ],
-                    max_output_tokens_per_cycle=cycle_budget_limits()[
+                    max_output_tokens_per_cycle=cycle_budget_limits(self.store.paths)[
                         "max_output_tokens"
                     ],
-                    **daily_budget_limits(),
+                    **daily_budget_limits(self.store.paths),
                 )
                 return reservation_id, llm_payload, input_tokens
             if existing["state"] == "reserved":
@@ -2121,6 +2508,206 @@ class UserDistillationRouteEngine:
             expected_result_hash=str(effect["result_hash"]),
         )
 
+    def _run_admission_with_one_schema_repair(
+        self,
+        *,
+        owner_user_id: str,
+        operation_key: str,
+        cycle_id: str,
+        output_tokens: int,
+        aliased_request: dict[str, Any],
+        aliases: dict[str, Any],
+        projections: list[dict[str, Any]],
+        scope_candidates: dict[str, list[ScopeApplication]],
+        existing_candidates: dict[str, dict[str, Any]],
+        execution_guard: Callable[[], None],
+    ) -> tuple[list[AdmissionDecision], str, int, int]:
+        """Run admission and, only for bounded contract errors, one repair."""
+
+        guard = execution_guard
+        reservation_id, llm_payload, input_tokens = (
+            self._reserve_admission_attempt(
+                owner_user_id=owner_user_id,
+                operation_key=operation_key,
+                cycle_id=cycle_id,
+                output_tokens=output_tokens,
+                payload=aliased_request,
+            )
+        )
+        completion_limit = self._reserved_completion_limit(reservation_id)
+        try:
+            guard()
+            self._charge_active_llm_or_defer(
+                task="user_work_knowledge_admission_batch.v1",
+                reservation_id=reservation_id,
+            )
+            self.store.mark_budget_inflight(reservation_id)
+            guard()
+            raw = self.llm.admission_batch(
+                llm_payload,
+                max_completion_tokens=completion_limit,
+            )
+            guard()
+        except Exception:
+            self._settle_failed_llm_attempt(
+                reservation_id,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+            )
+            raise
+
+        try:
+            decisions = self._validate_aliased_admission_result(
+                raw,
+                aliases=aliases,
+                projections=projections,
+                scope_candidates=scope_candidates,
+                existing_candidates=existing_candidates,
+            )
+            decisions = self._sanitize_admission_decisions(
+                decisions,
+                owner_user_id,
+            )
+            return (
+                decisions,
+                reservation_id,
+                input_tokens,
+                completion_limit,
+            )
+        except ValueError as schema_error:
+            encoded = json.dumps(
+                raw,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            if len(encoded) > MAX_ADMISSION_OUTPUT_CHARS:
+                self._settle_failed_llm_attempt(
+                    reservation_id,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                )
+                raise
+            error_code = admission_schema_error_code(schema_error)
+            self._settle_failed_llm_attempt(
+                reservation_id,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+            )
+
+        repair_request = {
+            "schema_repair": {
+                "error_code": error_code,
+                "invalid_output": raw,
+                "allowed_reference_aliases": aliased_request[
+                    "allowed_reference_aliases"
+                ],
+                "max_attempts": 1,
+                "instruction": (
+                    "Return the complete corrected JSON using only the "
+                    "issued short aliases already present in this repair "
+                    "contract. Do not guess or emit real refs."
+                ),
+            },
+        }
+        repair_operation_key = f"{operation_key}:schema-repair"
+        (
+            repair_reservation_id,
+            repair_payload,
+            repair_input_tokens,
+        ) = self._reserve_admission_attempt(
+            owner_user_id=owner_user_id,
+            operation_key=repair_operation_key,
+            cycle_id=cycle_id,
+            output_tokens=output_tokens,
+            payload=repair_request,
+        )
+        repair_completion_limit = self._reserved_completion_limit(
+            repair_reservation_id
+        )
+        try:
+            guard()
+            self._charge_active_llm_or_defer(
+                task="user_work_knowledge_admission_schema_repair.v1",
+                reservation_id=repair_reservation_id,
+            )
+            self.store.mark_budget_inflight(repair_reservation_id)
+            guard()
+            repaired_raw = self.llm.repair_admission_batch(
+                repair_payload,
+                max_completion_tokens=repair_completion_limit,
+            )
+            guard()
+            decisions = self._validate_aliased_admission_result(
+                repaired_raw,
+                aliases=aliases,
+                projections=projections,
+                scope_candidates=scope_candidates,
+                existing_candidates=existing_candidates,
+            )
+            decisions = self._sanitize_admission_decisions(
+                decisions,
+                owner_user_id,
+            )
+        except Exception as repair_error:
+            self._settle_failed_llm_attempt(
+                repair_reservation_id,
+                input_tokens=repair_input_tokens,
+                output_tokens=output_tokens,
+            )
+            if isinstance(repair_error, ValueError):
+                raise ValueError(
+                    "admission_schema_repair_exhausted:"
+                    + admission_schema_error_code(repair_error)
+                ) from repair_error
+            raise
+        return (
+            decisions,
+            repair_reservation_id,
+            repair_input_tokens,
+            repair_completion_limit,
+        )
+
+    @staticmethod
+    def _validate_aliased_admission_result(
+        raw: dict[str, Any],
+        *,
+        aliases: dict[str, Any],
+        projections: list[dict[str, Any]],
+        scope_candidates: dict[str, list[ScopeApplication]],
+        existing_candidates: dict[str, dict[str, Any]],
+    ) -> list[AdmissionDecision]:
+        restored = restore_admission_output_aliases(raw, aliases)
+        return validate_admission_batch(
+            restored,
+            projections=projections,
+            scope_candidates=scope_candidates,
+            existing_candidates=existing_candidates,
+        )
+
+    def _settle_failed_llm_attempt(
+        self,
+        reservation_id: str,
+        *,
+        input_tokens: int,
+        output_tokens: int,
+    ) -> None:
+        reservation = self.store.get_budget_reservation(reservation_id)
+        if reservation and reservation["state"] == "inflight":
+            self.store.settle_budget(
+                reservation_id,
+                input_tokens,
+                output_tokens,
+                state="unknown",
+            )
+        elif reservation and reservation["state"] == "reserved":
+            self.store.settle_budget(
+                reservation_id,
+                0,
+                0,
+                state="cancelled",
+            )
+
     def _reserved_completion_limit(self, reservation_id: str) -> int:
         reservation = self.store.get_budget_reservation(reservation_id)
         if reservation is None or reservation["state"] != "reserved":
@@ -2139,14 +2726,13 @@ class UserDistillationRouteEngine:
         *,
         task: str,
         reservation_id: str,
-        processing_unit_ids: list[str],
     ) -> None:
         try:
             charge_active_llm_call(
                 task,
                 operation_id=reservation_id,
             )
-        except LLMBudgetExceeded as exc:
+        except (LLMQuotaExceeded, LLMDeadlineExceeded):
             reservation = self.store.get_budget_reservation(reservation_id)
             if reservation and reservation["state"] == "reserved":
                 self.store.settle_budget(
@@ -2155,24 +2741,7 @@ class UserDistillationRouteEngine:
                     0,
                     state="cancelled",
                 )
-            for processing_unit_id in processing_unit_ids:
-                if not processing_unit_id:
-                    continue
-                processing = self.store.get_processing_unit(processing_unit_id)
-                if processing is None:
-                    continue
-                self.store.advance_processing_unit(
-                    processing_unit_id,
-                    str(processing["stage"]),
-                    {
-                        "budget_deferred": True,
-                        "budget_deferred_reason": str(exc),
-                        "budget_reservation_id": reservation_id,
-                    },
-                )
-            raise UserDistillationBudgetExceeded(
-                f"global_llm_budget_deferred:{exc}"
-            ) from exc
+            raise
 
     def _commit_evidence(
         self,
@@ -2206,10 +2775,7 @@ class UserDistillationRouteEngine:
         cluster_id = self.store.evidence_subject_ref(
             owner_user_id=principal.user_id,
             subject_kind="evidence_cluster",
-            semantic_value=str(
-                projection.get("cluster_id")
-                or stable_id("cluster", str(projection["source_ref_id"]))
-            ),
+            semantic_value=str(projection["cluster_id"]),
         )
         source_cursor_from, source_cursor_to = parse_cursor_range(
             str(projection.get("cursor_range", ""))
@@ -2270,20 +2836,22 @@ class UserDistillationRouteEngine:
         principal: AuthenticatedPrincipal,
         workspace: WorkspaceRecord,
     ) -> list[ScopeApplication]:
-        # Owner-private is the card's storage/ACL partition, not a work-scope
-        # fact. Automatic evidence may only select the project scope projected
-        # for this workspace. Without that fact the candidate stays unbound.
-        project = self.scope_directory.resolve_workspace_project_scope(
-            principal,
-            workspace.workspace_id,
-        )
+        try:
+            scope = self.scope_directory.resolve_workspace_project_scope(
+                principal,
+                workspace.workspace_id,
+            )
+        except GovernanceAuthorizationError as exc:
+            if str(exc) != "workspace_project_scope_not_projected":
+                raise
+            scope = self.scope_directory.resolve_owner_private_scope(principal)
         return [
             ScopeApplication(
-                scope_ref=project.scope_ref,
+                scope_ref=scope.scope_ref,
                 scope_role="primary",
                 transfer_basis="current_work_application",
-                expected_acl_version=project.acl_version,
-                observed_scope_lifecycle_epoch=project.lifecycle_epoch,
+                expected_acl_version=scope.acl_version,
+                observed_scope_lifecycle_epoch=scope.lifecycle_epoch,
             ),
         ]
 
@@ -2292,51 +2860,152 @@ class UserDistillationRouteEngine:
         decisions: list[AdmissionDecision],
         owner_user_id: str,
     ) -> list[AdmissionDecision]:
-        allowed_missing = {
-            "work_scope",
-            "owner_specific",
-            "future_use",
-            "reuse_horizon",
-            "actionability",
-            "transfer_safety",
-            "governed_scope",
-            "owner_specificity_or_repeated_evidence",
-            "work_domain",
-            "candidate_anchor",
-        }
         for decision in decisions:
-            if decision.candidate_anchor:
+            if decision.status == "rejected":
+                decision.knowledge_candidate_ref = ""
+                decision.candidate_label = ""
+                decision.candidate_anchor = ""
+                decision.missing_evidence = []
+                decision.validate()
+                continue
+            existing = None
+            if decision.knowledge_candidate_ref and not (
+                decision.knowledge_candidate_ref.startswith("new-kcand_")
+            ):
+                existing = self.store.get_knowledge_candidate(
+                    decision.knowledge_candidate_ref,
+                    owner_user_id=owner_user_id,
+                )
+                if existing is None:
+                    raise ValueError(
+                        "admission_existing_candidate_not_found"
+                    )
+                if str(existing.get("work_domain", "")) != (
+                    decision.work_domain
+                ):
+                    raise ValueError(
+                        "admission_existing_candidate_domain_conflict"
+                    )
+                decision.candidate_anchor = str(
+                    existing["candidate_anchor"]
+                )
+                decision.candidate_label = str(
+                    existing["candidate_label"]
+                )
+            else:
+                candidate_label = str(
+                    decision.candidate_label or decision.candidate_anchor
+                ).strip()
+                if not candidate_label:
+                    raise ValueError("admission_candidate_label_required")
+                rejection = deterministic_rejection_reason(candidate_label)
+                if rejection:
+                    raise ValueError(
+                        "admission_candidate_label_safety_rejected"
+                    )
+                decision.candidate_label = candidate_label[:160]
                 decision.candidate_anchor = self.store.evidence_subject_ref(
                     owner_user_id=owner_user_id,
                     subject_kind="candidate_anchor",
-                    semantic_value=decision.candidate_anchor,
+                    semantic_value=decision.candidate_label,
                 )
-            if decision.status != "rejected":
-                decision.reason = "bounded_work_knowledge_admission"
-                decision.future_use_questions = categorical_future_use_questions(
-                    decision.card_types,
-                    decision.work_domain,
+                decision.knowledge_candidate_ref = stable_id(
+                    "knowledge-candidate",
+                    f"{owner_user_id}:{decision.candidate_anchor}",
                 )
-                decision.missing_evidence = [
-                    item
-                    for item in decision.missing_evidence
-                    if item in allowed_missing
-                ]
+            decision.reason = "bounded_work_knowledge_admission"
+            decision.future_use_questions = categorical_future_use_questions(
+                decision.card_types,
+                decision.work_domain,
+            )
+            if set(decision.missing_evidence) - ADMISSION_EVIDENCE_GAPS:
+                raise ValueError("admission_missing_evidence_invalid")
+            decision.validate()
         return decisions
 
-    def _validate_projection(self, projection: dict[str, Any], principal: AuthenticatedPrincipal) -> None:
-        required = {
-            "processing_unit_id",
-            "source_ref_id",
-            "projection_digest",
-            "projection_version",
-            "text",
-        }
-        missing = required - set(projection)
-        if missing:
-            raise ValueError(f"projection_fields_missing:{','.join(sorted(missing))}")
-        if projection.get("projection_version") != "user-work-anchor.v2":
-            raise ValueError("user_work_anchor_projection_version_required")
+    def _existing_knowledge_candidates(
+        self,
+        owner_user_id: str,
+    ) -> list[dict[str, Any]]:
+        values = self.store.list_knowledge_candidates(
+            owner_user_id,
+            limit=40,
+        )
+        result: list[dict[str, Any]] = []
+        for value in values:
+            label = str(value.get("candidate_label", "")).strip()[:160]
+            work_domain = str(value.get("work_domain", ""))
+            candidate_ref = str(value.get("candidate_ref", ""))
+            card_types = [
+                str(item)
+                for item in value.get("card_types", [])
+                if str(item)
+            ][:4]
+            missing = [
+                str(item)
+                for item in value.get("missing_evidence", [])
+                if str(item) in ADMISSION_EVIDENCE_GAPS
+            ][:7]
+            if (
+                not candidate_ref
+                or not label
+                or work_domain not in WORK_DOMAINS
+                or not card_types
+                or deterministic_rejection_reason(label)
+            ):
+                continue
+            result.append(
+                {
+                    "candidate_ref": candidate_ref,
+                    "candidate_label": label,
+                    "work_domain": work_domain,
+                    "card_types": card_types,
+                    "missing_evidence": missing,
+                    "state": str(value.get("state", "")),
+                    "evidence_count": len(
+                        {
+                            str(item)
+                            for item in value.get("evidence_refs", [])
+                            if str(item)
+                        }
+                    ),
+                }
+            )
+        return result
+
+    def _validate_projection(
+        self,
+        projection: dict[str, Any],
+        principal: AuthenticatedPrincipal,
+        workspace: WorkspaceRecord,
+    ) -> None:
+        self.conversation_runtime.validate_claimed_projection(
+            projection,
+            route_scope=self.route_scope,
+            owner_user_id=principal.user_id,
+            workspace_id=workspace.workspace_id,
+            endpoint_id=principal.endpoint_id,
+            projection_version=USER_WORK_ANCHOR_PROFILE.profile_id,
+        )
+        if not str(projection.get("cluster_id", "")).startswith(
+            f"{LOGICAL_CONVERSATION_CLUSTER_PREFIX}_"
+        ):
+            raise ValueError("logical_conversation_cluster_ref_required")
+        raw_aliases = projection.get("cluster_alias_refs")
+        if not isinstance(raw_aliases, list) or len(raw_aliases) > 64:
+            raise ValueError("logical_conversation_cluster_aliases_invalid")
+        aliases = [str(item) for item in raw_aliases]
+        if (
+            len(aliases) != len(set(aliases))
+            or str(projection["cluster_id"]) in aliases
+            or any(
+                not item.startswith(
+                    f"{LOGICAL_CONVERSATION_CLUSTER_PREFIX}_"
+                )
+                for item in aliases
+            )
+        ):
+            raise ValueError("logical_conversation_cluster_aliases_invalid")
         if projection.get("actor_user_id") != principal.user_id:
             raise GovernanceAuthorizationError("projection_actor_not_owner")
         if projection.get("speaker_role") != "user":
@@ -2350,6 +3019,41 @@ class UserDistillationRouteEngine:
             raise ValueError("projection_text_empty")
         if len(projection_text) > 64_000:
             raise ValueError("projection_text_size_limit_exceeded")
+
+    def _remap_projection_cluster_aliases(
+        self,
+        projection: dict[str, Any],
+        principal: AuthenticatedPrincipal,
+    ) -> dict[str, Any]:
+        aliases = [
+            str(item)
+            for item in projection.get("cluster_alias_refs", [])
+        ]
+        if not aliases:
+            return {
+                "status": "unchanged",
+                "remapped_claim_ids": [],
+                "affected_local_resource_ids": [],
+                "cards_needing_refresh": [],
+            }
+        canonical_subject = self.store.evidence_subject_ref(
+            owner_user_id=principal.user_id,
+            subject_kind="evidence_cluster",
+            semantic_value=str(projection["cluster_id"]),
+        )
+        alias_subjects = [
+            self.store.evidence_subject_ref(
+                owner_user_id=principal.user_id,
+                subject_kind="evidence_cluster",
+                semantic_value=item,
+            )
+            for item in aliases
+        ]
+        return self.store.remap_evidence_clusters(
+            owner_user_id=principal.user_id,
+            canonical_cluster_id=canonical_subject,
+            alias_cluster_ids=alias_subjects,
+        )
 
     def _existing_card_candidates(
         self,
@@ -2472,11 +3176,22 @@ class UserDistillationRouteEngine:
 
 class AdmissionDecisionCopy:
     @staticmethod
-    def with_card_types(decision: Any, card_types: list[str]) -> Any:
-        from .models import AdmissionDecision
-
-        copied = AdmissionDecision(**{**asdict(decision), "scope_applications": decision.scope_applications})
-        copied.card_types = list(card_types)
+    def as_admitted(
+        decision: AdmissionDecision,
+        card_types: list[str],
+    ) -> AdmissionDecision:
+        copied = AdmissionDecision(
+            **{
+                **asdict(decision),
+                "scope_applications": decision.scope_applications,
+                "status": "admitted_work_candidate",
+                "reason": "candidate_evidence_threshold_satisfied",
+                "missing_evidence": [],
+                "card_types": list(card_types),
+                "expires_at": "",
+            }
+        )
+        copied.validate()
         return copied
 
 
@@ -2635,9 +3350,11 @@ def admission_projection_payload(
 def parse_cursor_range(value: str) -> tuple[int, int]:
     match = re.fullmatch(r"(\d+):(\d+)", str(value).strip())
     if not match:
-        return 0, 0
+        raise ValueError("user_projection_cursor_range_invalid")
     start, end = int(match.group(1)), int(match.group(2))
-    return (start, end) if end >= start else (0, 0)
+    if start < 1 or end < start:
+        raise ValueError("user_projection_cursor_range_invalid")
+    return start, end
 
 
 def safe_work_projection_text(text: str) -> str:
@@ -2761,17 +3478,69 @@ def engineering_safe_work_slices(text: str) -> list[dict[str, str]]:
 
 
 def engineering_projection_clauses(text: str) -> list[tuple[int, str]]:
+    parts: list[str] = []
+    for line in str(text or "").splitlines() or [str(text or "")]:
+        if is_codex_transport_wrapper_clause(line):
+            continue
+        parts.extend(
+            re.split(r"(?<=[。！？!?；;])", line)
+        )
     values = [
         (index, item.strip())
-        for index, item in enumerate(
-            part
-            for part in re.split(r"(?<=[。！？!?；;])|\n+", str(text or ""))
-            if part.strip()
-        )
+        for index, item in enumerate(parts)
+        if item.strip()
+        if not is_codex_transport_wrapper_clause(item)
     ]
     if len(values) > 512:
         raise ValueError("projection_clause_limit_exceeded")
     return values
+
+
+def is_codex_transport_wrapper_clause(value: str) -> bool:
+    """Reject Codex rendering envelopes that contain no authored meaning."""
+
+    text = str(value or "").strip()
+    if not text:
+        return True
+    heading_text = re.sub(r"^#{1,6}\s*", "", text).strip().lower()
+    if heading_text.rstrip(":：") in {
+        "files mentioned by the user",
+        "files mentioned",
+        "my request for codex",
+        "attachments",
+        "attached files",
+        "用户提到的文件",
+        "附件",
+        "给 codex 的请求",
+    }:
+        return True
+    if re.fullmatch(
+        r"#{1,6}\s+[^\r\n:：]+\s*[:：]\s*(?:[a-zA-Z]:[\\/]|/).+",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        return True
+    if re.fullmatch(r"!\[[^\]]*\]\([^)]+\)", text):
+        return True
+    if re.fullmatch(
+        r"(?:<<\s*)?(?:<\s*)?(?:image|img|image[_ -]?displayed|图片|图像)(?:\s+[^>]*)?(?:\s*/?>)?(?:\s*>>)?",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        return True
+    if re.fullmatch(
+        r"\[(?:image|img|图片|图像)(?:\s*#?\d+)?\]",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        return True
+    if re.fullmatch(
+        r"\{\s*\"type\"\s*:\s*\"(?:image|image_url|input_image)\"[^{}]*\}",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        return True
+    return False
 
 
 def deterministic_projection_rejections(projection: dict[str, Any]) -> list[AdmissionDecision]:
@@ -2819,6 +3588,8 @@ def safe_admission_payload(decision: Any) -> dict[str, Any]:
         "future_use_questions": decision.future_use_questions,
         "card_types": decision.card_types,
         "candidate_anchor": decision.candidate_anchor,
+        "knowledge_candidate_ref": decision.knowledge_candidate_ref,
+        "candidate_label": decision.candidate_label,
         "scope_refs": [scope.scope_ref for scope in decision.scope_applications],
     }
 
@@ -3108,16 +3879,6 @@ def central_card_manifest(card: KnowledgeCardDraft) -> dict[str, Any]:
     }
 
 
-def scope_payload(scope: ScopeApplication) -> dict[str, Any]:
-    return {
-        "scope_ref": scope.scope_ref,
-        "scope_role": scope.scope_role,
-        "transfer_basis": scope.transfer_basis,
-        "expected_acl_version": scope.expected_acl_version,
-        "observed_scope_lifecycle_epoch": scope.observed_scope_lifecycle_epoch,
-    }
-
-
 def policy_epoch(policies: LocalPolicies, workspace: WorkspaceRecord) -> str:
     return sha256_text(
         canonical_json(
@@ -3135,28 +3896,67 @@ def cycle_batch_limit() -> int:
     return max(1, min(int(os.environ.get("SHARED_CONTEXT_USER_DISTILLATION_CYCLE_BATCH", "3")), 20))
 
 
-def cycle_budget_limits() -> dict[str, int]:
+def admission_schema_error_code(error: ValueError) -> str:
+    """Collapse validator details into the only codes exposed to repair."""
+
+    value = str(error).split(":", 1)[0]
+    if "alias" in value or "reference" in value or "_ref_" in value:
+        return "reference_alias_invalid"
+    if "missing_evidence" in value or "evidence_gap" in value:
+        return "missing_gap_enum_invalid"
+    if "scope" in value:
+        return "scope_selection_invalid"
+    if "count" in value or "size" in value or "length" in value:
+        return "bounded_shape_limit_invalid"
+    if "omitted" in value or "incomplete" in value:
+        return "required_output_incomplete"
+    if (
+        "array" in value
+        or "object" in value
+        or "field" in value
+        or "nesting" in value
+    ):
+        return "json_shape_invalid"
+    if "candidate" in value or "admission" in value or "gate" in value:
+        return "admission_enum_or_gate_invalid"
+    return "admission_contract_invalid"
+
+
+def classify_user_route_failure(error: Exception) -> tuple[str, str]:
+    value = str(error).lower()
+    if isinstance(error, LLMDeadlineExceeded) or isinstance(
+        error, TimeoutError
+    ) or any(
+        item in value
+        for item in {"timeout", "timed_out", "deadline", "timeouterror"}
+    ):
+        return "deadline", "llm_deadline_exceeded"
+    if isinstance(error, LLMQuotaExceeded):
+        return "quota", "llm_quota_exceeded"
+    if isinstance(error, PluginLLMError):
+        return "provider", "llm_provider_unavailable"
+    if isinstance(error, UserDistillationBudgetExceeded):
+        return "quota", "llm_quota_exceeded"
+    if isinstance(error, UserDistillationSecretUnavailable):
+        return "secret", "local_secret_unavailable"
+    if isinstance(error, GovernanceAuthorizationError):
+        return "authorization", "governed_scope_unavailable"
+    if isinstance(error, (TypeError, ValueError)):
+        if "admission" in value:
+            return "schema", "admission_schema_invalid"
+        if "deep" in value or "card" in value:
+            return "schema", "deep_schema_invalid"
+        return "schema", "projection_schema_invalid"
+    return "provider", "llm_provider_unavailable"
+
+
+def cycle_budget_limits(paths: ContextPaths) -> dict[str, int]:
+    budget = llm_budget_config(load_runtime_config(paths))
     return {
-        "max_triage_calls": bounded_positive_env(
-            "SHARED_CONTEXT_USER_DISTILLATION_TRIAGE_CALLS_PER_CYCLE",
-            2,
-            20,
-        ),
-        "max_deep_calls": bounded_positive_env(
-            "SHARED_CONTEXT_USER_DISTILLATION_DEEP_CALLS_PER_CYCLE",
-            2,
-            20,
-        ),
-        "max_input_tokens": bounded_positive_env(
-            "SHARED_CONTEXT_USER_DISTILLATION_INPUT_TOKENS_PER_CYCLE",
-            48_000,
-            1_000_000,
-        ),
-        "max_output_tokens": bounded_positive_env(
-            "SHARED_CONTEXT_USER_DISTILLATION_OUTPUT_TOKENS_PER_CYCLE",
-            12_000,
-            200_000,
-        ),
+        "max_triage_calls": int(budget["user_triage_calls_per_cycle"]),
+        "max_deep_calls": int(budget["user_deep_calls_per_cycle"]),
+        "max_input_tokens": int(budget["user_input_tokens_per_cycle"]),
+        "max_output_tokens": int(budget["user_output_tokens_per_cycle"]),
     }
 
 
@@ -3195,13 +3995,10 @@ def deep_output_token_limit() -> int:
     )
 
 
-def daily_budget_limits() -> dict[str, int]:
+def daily_budget_limits(paths: ContextPaths) -> dict[str, int]:
+    budget = llm_budget_config(load_runtime_config(paths))
     return {
-        "max_calls_per_day": max(1, int(os.environ.get("SHARED_CONTEXT_USER_DISTILLATION_DAILY_CALLS", "32"))),
-        "max_input_tokens_per_day": max(
-            1000, int(os.environ.get("SHARED_CONTEXT_USER_DISTILLATION_DAILY_INPUT_TOKENS", "320000"))
-        ),
-        "max_output_tokens_per_day": max(
-            1000, int(os.environ.get("SHARED_CONTEXT_USER_DISTILLATION_DAILY_OUTPUT_TOKENS", "80000"))
-        ),
+        "max_calls_per_day": int(budget["user_daily_calls"]),
+        "max_input_tokens_per_day": int(budget["user_daily_input_tokens"]),
+        "max_output_tokens_per_day": int(budget["user_daily_output_tokens"]),
     }

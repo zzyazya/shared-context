@@ -4,7 +4,7 @@ import json
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, ContextManager, Protocol
+from typing import Any, Callable, ContextManager, Mapping, Protocol
 
 from ...contracts.models import (
     AccessPolicy,
@@ -36,7 +36,11 @@ from ..generated_assets import (
 )
 from ..lease_heartbeat import LeaseLostError
 from ..state import LocalState, repo_fingerprint_for_path
-from .llm import DesignThinkingLLM, DesignThinkingLLMError
+from .llm import (
+    DesignThinkingLLM,
+    DesignThinkingLLMError,
+    design_llm_defer_reason,
+)
 from .models import (
     DesignDetection,
     DesignEffect,
@@ -45,7 +49,11 @@ from .models import (
     DesignObjectCandidate,
     DesignPlan,
 )
-from .artifacts import DesignArtifactIndexer
+from .artifacts import (
+    DESIGN_ARTIFACT_MEMBERS_SCHEMA_VERSION,
+    DesignArtifactIndexer,
+    require_design_artifact_members_schema,
+)
 
 
 DESIGN_SUBSCRIPTIONS = frozenset(
@@ -106,6 +114,17 @@ class ConversationGovernancePort(Protocol):
         limit: int,
     ) -> list[dict[str, Any]]: ...
 
+    def validate_claimed_projection(
+        self,
+        projection: Mapping[str, Any],
+        *,
+        route_scope: str,
+        owner_user_id: str,
+        workspace_id: str,
+        endpoint_id: str,
+        projection_version: str,
+    ) -> Any: ...
+
     def projection_batch_lease(
         self,
         projections: list[dict[str, Any]],
@@ -135,6 +154,15 @@ class ConversationGovernancePort(Protocol):
     ) -> None: ...
 
     def pending_count(self, route_scope: str, owner_user_id: str, workspace_id: str) -> int: ...
+
+    def due_projection_work(
+        self,
+        *,
+        route_scope: str,
+        owner_user_id: str,
+        workspace_id: str,
+        now_epoch: int | None = None,
+    ) -> dict[str, Any]: ...
 
 
 def merge_artifact_processing(*results: dict[str, Any]) -> dict[str, Any]:
@@ -313,6 +341,7 @@ class DesignThinkingRouteEngine:
                 )
                 if not batch:
                     break
+                batch_deferred = False
                 for index, projection in enumerate(batch):
                     guard()
                     try:
@@ -333,7 +362,7 @@ class DesignThinkingRouteEngine:
                     except LeaseLostError:
                         raise
                     except Exception as exc:
-                        reason = f"{type(exc).__name__}:{exc}"
+                        reason = design_llm_defer_reason(exc)
                         retry_at = (
                             datetime.now(timezone.utc) + timedelta(minutes=15)
                         ).astimezone().isoformat(timespec="seconds")
@@ -350,7 +379,17 @@ class DesignThinkingRouteEngine:
                                 "reason": reason,
                             }
                         )
+                        batch_deferred = True
                 if len(processed) + len(deferred) >= self.task_batch_size:
+                    break
+                # In unlimited-budget mode an old quota retry is deliberately
+                # runnable immediately.  A unit deferred during this same
+                # event must still be attempted at most once; otherwise the
+                # refill loop can reclaim it repeatedly until the batch limit
+                # is exhausted.  Other units already claimed in this batch
+                # were processed above, and later chunks can resume on the
+                # next maintenance opportunity.
+                if batch_deferred:
                     break
                 reconciliation.append(
                     self.conversation_runtime.reconcile(
@@ -418,6 +457,223 @@ class DesignThinkingRouteEngine:
                 "artifact_commands_queued": len(artifact_processing.get("artifact_command_ids", [])),
                 "artifact_pending_tasks": artifact_pending,
             },
+        }
+
+    def drain_due_work(
+        self,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        policies: LocalPolicies,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Resume only already-durable work whose retry time is due.
+
+        This entry point deliberately does not adopt/reconcile conversation
+        sources, discover history, capture an event marker, prune candidates,
+        or synthesize a ContextEvent.  It is safe for the shared maintenance
+        scheduler to call independently of Route event admission throttles.
+        """
+
+        outer_guard = execution_guard or (lambda: None)
+        policy_baseline = to_plain(policies)
+
+        def guard() -> None:
+            outer_guard()
+            current_workspace = self.state.find_workspace(
+                workspace_id=workspace.workspace_id
+            )
+            if current_workspace is None or not current_workspace.enabled:
+                raise LeaseLostError("workspace_disabled_during_due_drain")
+            if to_plain(self.state.get_policies()) != policy_baseline:
+                raise LeaseLostError("route_policy_changed_during_due_drain")
+
+        guard()
+        if not policies.route_enabled:
+            return {
+                "status": "forbidden",
+                "route_scope": self.route_scope,
+                "reason": "route_disabled",
+                "due_count": 0,
+                "processed_count": 0,
+                "deferred_count": 0,
+                "failed_count": 0,
+            }
+        if not policies.workspace_index_enabled:
+            return {
+                "status": "forbidden",
+                "route_scope": self.route_scope,
+                "reason": "workspace_index_disabled",
+                "due_count": 0,
+                "processed_count": 0,
+                "deferred_count": 0,
+                "failed_count": 0,
+            }
+
+        projection_due = self.conversation_runtime.due_projection_work(
+            route_scope=self.route_scope,
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+        )
+        artifact_due = (
+            self.artifact_indexer.inbox.runnable_count(
+                workspace.workspace_id
+            )
+            if policies.artifact_index_enabled
+            else 0
+        )
+        initial_projection_due = int(
+            projection_due.get("due_count", 0) or 0
+        )
+        due_count = initial_projection_due + artifact_due
+        if due_count == 0:
+            return {
+                "status": "idle",
+                "route_scope": self.route_scope,
+                "due_count": 0,
+                "processed_count": 0,
+                "deferred_count": 0,
+                "failed_count": 0,
+                "due": {
+                    "projections": projection_due,
+                    "artifact_tasks": artifact_due,
+                },
+                "discovery_ran": False,
+                "event_marker_written": False,
+            }
+
+        processed: list[dict[str, Any]] = []
+        deferred: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+        remaining = min(self.task_batch_size, initial_projection_due)
+        while remaining > 0:
+            guard()
+            batch = self.conversation_runtime.claim_projection_batch(
+                route_scope=self.route_scope,
+                owner_user_id=identity.user_id,
+                workspace_id=workspace.workspace_id,
+                limit=remaining,
+            )
+            if not batch:
+                break
+            for index, projection in enumerate(batch):
+                guard()
+                try:
+                    with self.conversation_runtime.projection_batch_lease(
+                        batch[index:],
+                        execution_guard=guard,
+                    ) as projection_guard:
+                        processed.append(
+                            self.process_projection(
+                                projection,
+                                identity=identity,
+                                workspace=workspace,
+                                policies=policies,
+                                execution_guard=projection_guard,
+                            )
+                        )
+                except LeaseLostError:
+                    raise
+                except Exception as exc:
+                    reason = design_llm_defer_reason(exc)
+                    retry_at = (
+                        datetime.now(timezone.utc) + timedelta(minutes=15)
+                    ).astimezone().isoformat(timespec="seconds")
+                    try:
+                        self.conversation_runtime.defer_processing_unit(
+                            route_scope=self.route_scope,
+                            processing_unit_id=str(
+                                projection.get("processing_unit_id", "")
+                            ),
+                            lease_token=str(
+                                projection.get("lease_token", "")
+                            ),
+                            reason=reason,
+                            retry_at=retry_at,
+                        )
+                        deferred.append(
+                            {
+                                "processing_unit_id": projection.get(
+                                    "processing_unit_id", ""
+                                ),
+                                "reason": reason,
+                            }
+                        )
+                    except Exception as defer_exc:
+                        failed.append(
+                            {
+                                "processing_unit_id": projection.get(
+                                    "processing_unit_id", ""
+                                ),
+                                "reason": (
+                                    f"{reason};defer_failed:"
+                                    f"{type(defer_exc).__name__}:{defer_exc}"
+                                ),
+                            }
+                        )
+            remaining -= len(batch)
+
+        artifact_result: dict[str, Any] = {
+            "status": "not_run",
+            "processed": [],
+        }
+        if artifact_due:
+            guard()
+            artifact_result = self._process_artifacts(
+                identity,
+                workspace,
+                policies,
+                execution_guard=guard,
+            )
+        artifact_items = list(artifact_result.get("processed", []))
+        artifact_processed = [
+            item for item in artifact_items if item.get("status") == "ok"
+        ]
+        artifact_deferred = [
+            item
+            for item in artifact_items
+            if item.get("status") == "retryable"
+        ]
+        artifact_failed = [
+            item
+            for item in artifact_items
+            if item.get("status") not in {"ok", "retryable"}
+        ]
+        processed_count = len(processed) + len(artifact_processed)
+        deferred_count = len(deferred) + len(artifact_deferred)
+        failed_count = len(failed) + len(artifact_failed)
+        return {
+            "status": "ok" if failed_count == 0 else "partial",
+            "route_scope": self.route_scope,
+            "due_count": due_count,
+            "processed_count": processed_count,
+            "deferred_count": deferred_count,
+            "failed_count": failed_count,
+            "due": {
+                "projections": projection_due,
+                "artifact_tasks": artifact_due,
+            },
+            "processed": {
+                "projections": processed,
+                "artifact_tasks": artifact_processed,
+            },
+            "deferred": {
+                "projections": deferred,
+                "artifact_tasks": artifact_deferred,
+            },
+            "failed": {
+                "projections": failed,
+                "artifact_tasks": artifact_failed,
+            },
+            "pending_projections": self.conversation_runtime.pending_count(
+                self.route_scope,
+                identity.user_id,
+                workspace.workspace_id,
+            ),
+            "artifact_pending_tasks": int(
+                artifact_result.get("pending_count", 0) or 0
+            ),
+            "discovery_ran": False,
+            "event_marker_written": False,
         }
 
     def _process_artifacts(
@@ -511,16 +767,21 @@ class DesignThinkingRouteEngine:
         identity: Identity,
         workspace: WorkspaceRecord,
     ) -> None:
-        required = {"processing_unit_id", "lease_token", "projection_digest", "source_ref_id", "text"}
-        if any(not str(projection.get(key, "")) for key in required):
-            raise ValueError("design_projection_contract_incomplete")
-        if str(projection.get("actor_user_id", "")) != identity.user_id:
-            raise ValueError("design_projection_owner_mismatch")
-        coverage = dict(projection.get("coverage", {}))
-        if str(coverage.get("workspace_id", "")) != workspace.workspace_id:
-            raise ValueError("design_projection_workspace_mismatch")
-        if not coverage.get("opaque_source_only") or not coverage.get("source_ref_is_opaque"):
-            raise ValueError("design_projection_must_use_opaque_source")
+        self.conversation_runtime.validate_claimed_projection(
+            projection,
+            route_scope=self.route_scope,
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+            endpoint_id=identity.local_device_id,
+            projection_version=DESIGN_OWNER_DIALOGUE_PROFILE.profile_id,
+        )
+        if projection.get("speaker_role") != "conversation":
+            raise ValueError("design_projection_speaker_role_invalid")
+        if projection.get("attribution_status") != "verified_local_source":
+            raise ValueError("design_projection_attribution_invalid")
+        projected_messages = projection.get("projected_messages")
+        if not isinstance(projected_messages, list) or not projected_messages:
+            raise ValueError("design_projection_messages_required")
 
     def _governed_scope_candidates(
         self,
@@ -539,13 +800,15 @@ class DesignThinkingRouteEngine:
             pass
         owner = self.scope_directory.resolve_owner_private_scope(principal)
         records[owner.scope_ref] = to_plain(owner)
-        page = self.scope_directory.list_authorized_governed_scopes(
+        page = self.scope_directory.collect_authorized_governed_scopes(
             principal,
             "propose",
-            limit=100,
         )
         for raw in page.get("items", []):
-            if raw.get("scope_type") in {"project", "product", "owner_private_professional"}:
+            if raw.get("scope_type") in {
+                "project",
+                "owner_private_professional",
+            }:
                 records[str(raw["scope_ref"])] = dict(raw)
         result: list[dict[str, Any]] = []
         current_workspace_ref = f"workspace:{workspace.workspace_id}"
@@ -648,6 +911,11 @@ class DesignThinkingRouteEngine:
         fence.force()
         guard = fence.checkpoint
         applied_bindings = 0
+        pending = self.generated_proposals.list_pending()
+        pending_local_resource_ids = {
+            proposal.local_resource_id for proposal in pending
+        }
+        fence.force()
         resources = self.state.list_resources()
         fence.force()
         for resource in resources:
@@ -665,7 +933,13 @@ class DesignThinkingRouteEngine:
                 continue
             binding = self.generated_assets.get_canonical_binding(self.route_scope, resource.resource_id)
             guard()
+            proposal_state = (
+                "queued"
+                if resource.resource_id in pending_local_resource_ids
+                else design_terminal_proposal_state(binding.binding_status)
+            )
             expected = {
+                "proposal_state": proposal_state,
                 "canonical_binding_status": binding.binding_status,
                 "canonical_resource_id": binding.canonical_resource_id,
                 "accepted_canonical_revision": binding.accepted_canonical_revision,
@@ -680,13 +954,25 @@ class DesignThinkingRouteEngine:
                 fence.force()
                 applied_bindings += 1
         fence.force()
-        pending = self.generated_proposals.list_pending()
-        fence.force()
         return {
             "status": "ok",
             "pending_proposal_count": len(pending),
             "applied_binding_count": applied_bindings,
         }
+
+
+def design_terminal_proposal_state(binding_status: str) -> str:
+    states = {
+        "local_only": "local_only",
+        "bound": "completed",
+        "review_required": "review_required",
+        "rejected": "rejected",
+        "withdrawn": "withdrawn",
+    }
+    status = str(binding_status)
+    if status not in states:
+        raise ValueError("design_canonical_binding_status_invalid")
+    return states[status]
 
 
 class DesignSourceCollector:
@@ -782,8 +1068,12 @@ class DesignSourceCollector:
             )
         member_data = self.state.store.read_json(
             self.state.paths.runtime_design_thinking / "artifact-members.json",
-            {"members": {}},
+            {
+                "schema_version": DESIGN_ARTIFACT_MEMBERS_SCHEMA_VERSION,
+                "members": {},
+            },
         )
+        require_design_artifact_members_schema(member_data)
         for member in member_data.get("members", {}).values():
             if member.get("workspace_id") != workspace.workspace_id or member.get("status") != "active":
                 continue
@@ -1142,7 +1432,6 @@ class DesignEffectApplier:
             or not candidate.get("object_key")
             or candidate.get("governed_scope_type") not in {
                 "project",
-                "product",
                 "owner_private_professional",
             }
             or not candidate.get("governed_scope_id")
@@ -1218,7 +1507,7 @@ class DesignEffectApplier:
         principals = [f"user:{identity.user_id}"]
         shared = bool(
             policies.share_enabled
-            and governed_scope_type in {"project", "product"}
+            and governed_scope_type == "project"
             and not scope_attestation.get("owner_private")
         )
         if shared:
@@ -1243,7 +1532,11 @@ class DesignEffectApplier:
             ],
             50,
         )
-        artifact_members = self._artifact_members_for_refs(artifact_list, workspace.workspace_id)
+        artifact_members = self._artifact_members_for_refs(
+            artifact_list,
+            workspace.workspace_id,
+            governed_scope_ref,
+        )
         source_window_hashes = dedupe_strings(
             [
                 *(list(existing.source.metadata.get("source_window_hashes", [])) if existing else []),
@@ -1474,23 +1767,40 @@ class DesignEffectApplier:
             "proposal_id": proposal_id,
         }
 
-    def _artifact_members_for_refs(self, refs: list[str], workspace_id: str) -> list[dict[str, Any]]:
+    def _artifact_members_for_refs(
+        self,
+        refs: list[str],
+        workspace_id: str,
+        governed_scope_ref: str,
+    ) -> list[dict[str, Any]]:
         by_path: dict[str, dict[str, Any]] = {}
         data = self.state.store.read_json(
             self.state.paths.runtime_design_thinking / "artifact-members.json",
-            {"members": {}},
+            {
+                "schema_version": DESIGN_ARTIFACT_MEMBERS_SCHEMA_VERSION,
+                "members": {},
+            },
         )
+        require_design_artifact_members_schema(data)
         for member in data.get("members", {}).values():
             relative = str(member.get("binding_display", ""))
-            if member.get("workspace_id") != workspace_id or member.get("status") != "active" or relative not in refs:
+            if (
+                member.get("workspace_id") != workspace_id
+                or member.get("governed_scope_ref") != governed_scope_ref
+                or member.get("status") != "active"
+                or relative not in refs
+            ):
                 continue
             by_path[relative] = {
-                "relative_path": relative,
-                "content_hash": member.get("full_version_digest", ""),
+                "artifact_ref": dict(member.get("artifact_ref", {})),
+                "full_version_digest": member.get(
+                    "full_version_digest", ""
+                ),
+                "governed_scope_ref": governed_scope_ref,
+                "binding_display": relative,
                 "title": member.get("title", ""),
                 "document_role": member.get("document_role", "unknown"),
                 "module_terms": member.get("module_terms", []),
-                "parent_object_key": member.get("parent_object_key", ""),
             }
         for resource in self.state.list_artifact_views(
             route_scope="design_thinking"
@@ -1501,15 +1811,28 @@ class DesignEffectApplier:
                 or resource.workspace_id != workspace_id
                 or resource.status == "revoked"
                 or relative not in refs
+                or resource.source.metadata.get("governed_view_scope_ref")
+                != governed_scope_ref
             ):
                 continue
             by_path[relative] = {
-                "relative_path": relative,
-                "content_hash": resource.source.last_known_hash,
+                "artifact_ref": {
+                    "identity_kind": "local_artifact",
+                    "artifact_id": str(
+                        resource.source.metadata.get(
+                            "local_artifact_id", resource.resource_id
+                        )
+                    ),
+                    "artifact_view_id": str(
+                        resource.source.metadata.get("artifact_view_id", "")
+                    ),
+                },
+                "full_version_digest": resource.source.last_known_hash,
+                "governed_scope_ref": governed_scope_ref,
+                "binding_display": relative,
                 "title": resource.title,
                 "document_role": resource.source.metadata.get("document_role", "unknown"),
                 "module_terms": resource.source.metadata.get("module_terms", []),
-                "parent_object_key": resource.source.metadata.get("parent_object_key", ""),
             }
         return [by_path[key] for key in sorted(by_path)][:50]
 
@@ -1676,7 +1999,7 @@ def projection_as_chunk(projection: dict[str, Any], workspace_id: str) -> Transc
 def projection_cursor_bounds(value: str) -> tuple[int, int]:
     match = re.fullmatch(r"(\d+):(\d+)", value.strip())
     if match is None:
-        return (0, 1)
+        raise ValueError("design_projection_cursor_range_invalid")
     first = int(match.group(1))
     last = int(match.group(2))
     if first < 1 or last < first:

@@ -158,12 +158,29 @@ def test_artifact_member_persists_stable_ref_and_full_digest(tmp_path: Path) -> 
     assert member["artifact_ref"] == {
         "identity_kind": "local_artifact",
         "artifact_id": result["local_artifact_id"],
+        "artifact_view_id": member["artifact_ref"]["artifact_view_id"],
     }
+    assert member["artifact_ref"]["artifact_view_id"].startswith("aview_")
+    assert member["governed_scope_ref"]
     assert member["full_version_digest"].startswith("sha256:")
     assert member["binding_display"] == "damage.md"
     assert "relative_path" not in member
     assert "content_hash" not in member
     assert record["route_claims"]["design_thinking"]["claim_type"] == "artifact_member"
+    assert result["artifact_command_id"]
+    command = LocalArtifactRegistry(tmp_path / "home").get_command(
+        result["artifact_command_id"]
+    )
+    assert command is not None
+    assert command["payload"]["artifact_view_id"] == member[
+        "artifact_ref"
+    ]["artifact_view_id"]
+    assert command["payload"]["view_scope_ref"] == member[
+        "governed_scope_ref"
+    ]
+    assert command["payload"]["manifest"]["resource_type"] == (
+        "design_artifact_member"
+    )
 
 
 def test_design_view_persistence_requires_exact_governed_scope(

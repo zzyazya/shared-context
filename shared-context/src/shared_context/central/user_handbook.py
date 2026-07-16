@@ -17,10 +17,16 @@ from ..contracts.governance import (
     GovernedScopeDirectory,
 )
 from ..contracts.identity import validate_user_id
+from ..contracts.handbook import USER_HANDBOOK_READ_SELECTOR_VERSION
 from ..contracts.paths import ContextPaths
+from ..contracts.query import (
+    SEARCH_QUERY_MAX_CHARS,
+    SEARCH_QUERY_MAX_TERMS,
+    validate_search_query,
+)
 from ..contracts.storage import JsonStore, atomic_replace
 from ..contracts.utils import now_iso, sha256_bytes, sha256_text
-from ..plugin.user_distillation.models import (
+from ..contracts.user_knowledge import (
     CARD_TYPES,
     MAINTENANCE_STATES,
     WORK_DOMAINS,
@@ -34,12 +40,12 @@ from .commit_coordinator import CommitRecoveryError
 from .user_knowledge import USER_ROUTE_SCOPE
 
 
-HANDBOOK_INDEX_SCHEMA = "user_collaboration_handbook_index.v3"
+HANDBOOK_INDEX_SCHEMA = "user_collaboration_handbook_index.v5"
 HANDBOOK_QUERY_LIMIT = 20
 HANDBOOK_SEARCH_CANDIDATE_BUDGET = 256
-HANDBOOK_SEARCH_MAX_QUERY_TERMS = 24
+HANDBOOK_SEARCH_MAX_QUERY_TERMS = SEARCH_QUERY_MAX_TERMS
 HANDBOOK_SEARCH_MAX_DOCUMENT_TERMS = 768
-HANDBOOK_QUERY_MAX_TEXT_CHARS = 2_000
+HANDBOOK_QUERY_MAX_TEXT_CHARS = SEARCH_QUERY_MAX_CHARS
 HANDBOOK_QUERY_MAX_TEXT_BYTES = 8_000
 HANDBOOK_QUERY_MAX_VALUES = 24
 HANDBOOK_QUERY_MAX_TOTAL_VALUES = 64
@@ -70,6 +76,7 @@ _PUBLICATION_GRANT_FIELDS = frozenset(
         "exact_revision",
         "content_hash",
         "acl_version",
+        "scope_lifecycle_epoch",
         "member_user_ids",
         "state",
         "superseded_by_revision",
@@ -183,11 +190,10 @@ class HandbookQuery:
             raise ValueError("handbook_work_domain_invalid")
         if set(self.maintenance_states) - MAINTENANCE_STATES:
             raise ValueError("handbook_maintenance_state_invalid")
-        raw_lexical_tokens = _handbook_base_terms(
-            " ".join((self.text, *self.terms))
+        validate_search_query(
+            " ".join((self.text, *self.terms)),
+            reason_prefix="handbook_query",
         )
-        if len(raw_lexical_tokens) > HANDBOOK_SEARCH_MAX_QUERY_TERMS:
-            raise ValueError("handbook_query_term_limit_exceeded")
 
 
 @dataclass(frozen=True)
@@ -243,6 +249,12 @@ class UserCollaborationHandbook:
         with self.store.lock():
             catalog = self.repository._catalog(USER_ROUTE_SCOPE)
             high_watermark = int(catalog.get("high_watermark", 0) or 0)
+            feed_high_watermark = int(
+                self.repository._feed_state(USER_ROUTE_SCOPE).get(
+                    "high_watermark", 0
+                )
+                or 0
+            )
             documents: list[dict[str, Any]] = []
             indexed_owners: set[str] = set()
             skipped_resource_count = 0
@@ -427,6 +439,7 @@ class UserCollaborationHandbook:
                     "schema_version": HANDBOOK_INDEX_SCHEMA,
                     "generation_id": generation_id,
                     "source_high_watermark": high_watermark,
+                    "source_feed_high_watermark": feed_high_watermark,
                     "owner_count": len(indexed_owners),
                     "document_count": len(documents),
                     "skipped_resource_count": skipped_resource_count,
@@ -442,6 +455,7 @@ class UserCollaborationHandbook:
             "status": "rebuilt",
             "generation_id": generation_id,
             "source_high_watermark": high_watermark,
+            "source_feed_high_watermark": feed_high_watermark,
             "owner_count": len(indexed_owners),
             "document_count": len(documents),
             "skipped_resource_count": skipped_resource_count,
@@ -509,9 +523,27 @@ class UserCollaborationHandbook:
                 raise ValueError("handbook_shared_head_invalid")
             if grant.get("state") != "active":
                 continue
+            scope_ref = str(grant.get("scope_ref", "")).strip()
+            acl_version = int(grant.get("acl_version", 0) or 0)
+            lifecycle_epoch = int(
+                grant.get("scope_lifecycle_epoch", 0) or 0
+            )
+            shared_partition = _handbook_shared_scope_partition(
+                scope_ref,
+                acl_version,
+                lifecycle_epoch,
+            )
+            owner_partition = _handbook_shared_scope_partition(
+                scope_ref,
+                acl_version,
+                lifecycle_epoch,
+                owner_user_id=owner_user_id,
+            )
+            if not shared_partition or not owner_partition:
+                continue
             add(
                 grant,
-                {f"shared-owner:{owner_user_id}", "shared"},
+                {owner_partition, shared_partition},
             )
         return references
 
@@ -546,7 +578,14 @@ class UserCollaborationHandbook:
         # Recall is a fixed-size, coarse partition lookup.  Every recalled id
         # is then re-read from canonical facts and authorized against current
         # heads, revision access, publication grant and governed scope state.
-        recalled = self._handbook_candidates(principal, query)
+        try:
+            recalled = self._handbook_candidates(principal, query)
+        except UserHandbookConflictError:
+            return self._unknown(
+                query,
+                "handbook_search_index_unavailable",
+                search_metrics=self._empty_search_metrics(),
+            )
         metrics = {
             key: recalled[key]
             for key in (
@@ -555,6 +594,7 @@ class UserCollaborationHandbook:
                 "candidate_total_hint",
                 "truncated",
                 "index_kind",
+                "catalog_version",
             )
         }
         if not recalled["entries"]:
@@ -653,8 +693,11 @@ class UserCollaborationHandbook:
         ranked.sort(key=lambda item: item.score, reverse=True)
         ranked = ranked[:page_limit]
         compact = [self._compact_card(item) for item in ranked]
-        rerank_status = "not_configured"
-        if self.reranker is not None and compact:
+        rerank_status = "not_needed"
+        rerank_needed = self._rerank_needed(query, ranked)
+        if rerank_needed and self.reranker is None:
+            rerank_status = "not_configured"
+        elif rerank_needed and self.reranker is not None:
             allowed = {item["candidate_ref_id"]: item for item in compact}
             try:
                 requested_order = list(self.reranker(self._query_payload(query), compact))
@@ -677,6 +720,8 @@ class UserCollaborationHandbook:
             "results": compact,
             "count": len(compact),
             "rerank_status": rerank_status,
+            "reranker_invoked": rerank_needed and self.reranker is not None,
+            "semantic_judgment_completed": rerank_status == "applied",
             "acl_filtered_before_ranking": True,
             "exact_revision_results": True,
             "evidence_content_read": False,
@@ -698,6 +743,12 @@ class UserCollaborationHandbook:
         query: str = "",
     ) -> dict[str, Any]:
         self._require_principal(principal)
+        if operation == "search":
+            validate_search_query(
+                query,
+                allow_empty=False,
+                reason_prefix="handbook_query",
+            )
         if int(exact_revision) < 1:
             raise ValueError("handbook_exact_revision_required")
         manifest = self.repository.get_manifest(canonical_resource_id)
@@ -727,28 +778,41 @@ class UserCollaborationHandbook:
             if (
                 not head_grant
                 or head_grant.get("scope_ref") != scope_ref
-                or int(head_grant.get("canonical_revision", 0) or 0)
-                != int(exact_revision)
-                or str(head_grant.get("canonical_content_hash", "")) != content_hash
-                or head_grant.get("state") not in {"active", "needs_refresh"}
             ):
                 raise UserHandbookAuthorizationError(
                     "handbook_current_shared_head_required"
+                )
+            if (
+                int(head_grant.get("canonical_revision", 0) or 0)
+                != int(exact_revision)
+                or str(head_grant.get("canonical_content_hash", ""))
+                != content_hash
+            ):
+                raise UserHandbookConflictError(
+                    "handbook_current_shared_head_stale"
+                )
+            if head_grant.get("state") not in {"active", "needs_refresh"}:
+                raise UserHandbookAuthorizationError(
+                    "handbook_current_shared_head_inactive"
                 )
             grant = dict(access.get("publication_grants", {})).get(grant_id, {})
             self._require_closed_publication_grant(grant)
             if (
                 not grant
                 or grant.get("scope_ref") != scope_ref
-                or int(grant.get("exact_revision", 0) or 0)
-                != int(exact_revision)
-                or str(grant.get("content_hash", ""))
-                != content_hash
             ):
                 raise UserHandbookAuthorizationError("handbook_exact_publication_grant_required")
+            if (
+                int(grant.get("exact_revision", 0) or 0)
+                != int(exact_revision)
+                or str(grant.get("content_hash", "")) != content_hash
+            ):
+                raise UserHandbookConflictError(
+                    "handbook_exact_publication_grant_stale"
+                )
             grant_state = str(head_grant.get("state", ""))
             if str(grant.get("state", "")) != grant_state:
-                raise UserHandbookAuthorizationError(
+                raise UserHandbookConflictError(
                     "handbook_publication_grant_state_conflict"
                 )
             if grant_state == "withdrawn" or grant_state not in {"active", "needs_refresh"}:
@@ -844,8 +908,12 @@ class UserCollaborationHandbook:
             "full_text",
         }:
             raise ValueError("handbook_component_operation_invalid")
-        if operation == "search" and not query.strip():
-            raise ValueError("handbook_component_query_required")
+        if operation == "search":
+            validate_search_query(
+                query,
+                allow_empty=False,
+                reason_prefix="handbook_component_query",
+            )
         if operation == "line_range" and (
             isinstance(start_line, bool)
             or not isinstance(start_line, int)
@@ -913,6 +981,10 @@ class UserCollaborationHandbook:
             "status": "ok",
             "canonical_resource_id": canonical_resource_id,
             "exact_revision": exact_revision,
+            "expected_content_hash": expected_content_hash,
+            "owner_user_id": str(card.get("owner_user_id", "")),
+            "scope_ref": scope_ref,
+            "grant_id": grant_id,
             "step_key": step_key,
             "operation": operation,
             "components": resolved,
@@ -926,11 +998,50 @@ class UserCollaborationHandbook:
         principal: AuthenticatedPrincipal,
         query: HandbookQuery,
     ) -> dict[str, Any]:
-        state = self._load_current_index_state()
+        try:
+            state = self._load_current_index_state()
+        except UserHandbookConflictError:
+            try:
+                feed = self.repository._feed_state(USER_ROUTE_SCOPE)
+                catalog = self.repository._catalog(USER_ROUTE_SCOPE)
+            except Exception as exc:
+                raise UserHandbookConflictError(
+                    "handbook_search_index_unavailable"
+                ) from exc
+            if (
+                int(feed.get("high_watermark", 0) or 0) == 0
+                and int(catalog.get("high_watermark", 0) or 0) == 0
+                and not catalog.get("entries", [])
+            ):
+                return {
+                    "entries": [],
+                    "candidate_scan_budget": (
+                        HANDBOOK_SEARCH_CANDIDATE_BUDGET
+                    ),
+                    "candidate_scanned": 0,
+                    "candidate_total_hint": 0,
+                    "truncated": False,
+                    "index_kind": HANDBOOK_INDEX_SCHEMA,
+                    "catalog_version": "user-handbook:0:empty",
+                }
+            raise
         generation_id = str(state.get("generation_id", ""))
         path = self._search_sqlite_path(generation_id)
         partitions = self._query_partitions(principal, query)
         groups = self._query_posting_groups(query)
+        if not partitions:
+            return {
+                "entries": [],
+                "candidate_scan_budget": HANDBOOK_SEARCH_CANDIDATE_BUDGET,
+                "candidate_scanned": 0,
+                "candidate_total_hint": 0,
+                "truncated": False,
+                "index_kind": HANDBOOK_INDEX_SCHEMA,
+                "catalog_version": (
+                    f"user-handbook:{int(state.get('source_high_watermark', 0) or 0)}:"
+                    f"{generation_id}"
+                ),
+            }
         uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
         connection = sqlite3.connect(uri, uri=True)
         connection.row_factory = sqlite3.Row
@@ -1085,6 +1196,10 @@ class UserCollaborationHandbook:
                 "candidate_total_hint": candidate_total_hint,
                 "truncated": bool(truncated),
                 "index_kind": HANDBOOK_INDEX_SCHEMA,
+                "catalog_version": (
+                    f"user-handbook:{int(state.get('source_high_watermark', 0) or 0)}:"
+                    f"{generation_id}"
+                ),
             }
         except UserHandbookConflictError:
             raise
@@ -1096,37 +1211,102 @@ class UserCollaborationHandbook:
             connection.close()
 
     def _load_current_index_state(self) -> dict[str, Any]:
-        for _attempt in range(2):
-            catalog = self.repository._catalog(USER_ROUTE_SCOPE)
-            high_watermark = int(catalog.get("high_watermark", 0) or 0)
-            state = self.store.read_json(self.index_state_path, {})
-            generation_id = str(state.get("generation_id", ""))
-            if (
-                state.get("schema_version") == HANDBOOK_INDEX_SCHEMA
-                and int(state.get("source_high_watermark", -1))
-                == high_watermark
-                and int(state.get("candidate_scan_budget", 0) or 0)
-                == HANDBOOK_SEARCH_CANDIDATE_BUDGET
-                and bool(generation_id)
-                and self._search_sqlite_path(generation_id).is_file()
-            ):
-                return state
-            self.rebuild_index()
+        feed = self.repository._feed_state(USER_ROUTE_SCOPE)
+        feed_high_watermark = int(feed.get("high_watermark", 0) or 0)
+        state = self.store.read_json(self.index_state_path, {})
+        generation_id = str(state.get("generation_id", ""))
+        if (
+            state.get("schema_version") == HANDBOOK_INDEX_SCHEMA
+            and int(state.get("source_feed_high_watermark", -1))
+            == feed_high_watermark
+            and int(state.get("candidate_scan_budget", 0) or 0)
+            == HANDBOOK_SEARCH_CANDIDATE_BUDGET
+            and bool(generation_id)
+            and self._search_sqlite_path(generation_id).is_file()
+            and self._index_file_metadata_valid(generation_id)
+        ):
+            return state
         raise UserHandbookConflictError("handbook_search_index_unavailable")
+
+    def maintenance_rebuild_if_needed(self) -> dict[str, Any]:
+        try:
+            state = self._load_current_index_state()
+            return {
+                "status": "current",
+                "generation_id": str(state.get("generation_id", "")),
+                "source_feed_high_watermark": int(
+                    state.get("source_feed_high_watermark", 0) or 0
+                ),
+            }
+        except UserHandbookConflictError:
+            return self.rebuild_index()
+
+    def _index_file_metadata_valid(self, generation_id: str) -> bool:
+        try:
+            uri = self._search_sqlite_path(generation_id).resolve().as_uri()
+            connection = sqlite3.connect(
+                uri + "?mode=ro&immutable=1", uri=True
+            )
+            try:
+                connection.execute("PRAGMA query_only = ON")
+                meta = {
+                    str(key): str(value)
+                    for key, value in connection.execute(
+                        "SELECT key, value FROM search_meta"
+                    )
+                }
+            finally:
+                connection.close()
+        except (OSError, sqlite3.DatabaseError, TypeError, ValueError):
+            return False
+        try:
+            return bool(
+                meta.get("index_schema_version")
+                == HANDBOOK_INDEX_SCHEMA
+                and meta.get("generation_id") == generation_id
+                and int(meta.get("candidate_budget", "0") or 0)
+                == HANDBOOK_SEARCH_CANDIDATE_BUDGET
+            )
+        except ValueError:
+            return False
 
     def _query_partitions(
         self,
         principal: AuthenticatedPrincipal,
         query: HandbookQuery,
     ) -> list[str]:
-        if not query.owner_user_id:
-            return ["shared"]
         if (
             principal.user_id == query.owner_user_id
             and not query.governed_scope_ref
         ):
             return [f"owner:{query.owner_user_id}"]
-        return [f"shared-owner:{query.owner_user_id}"]
+        authorized = self.scope_directory.collect_authorized_governed_scopes(
+            principal,
+            "read",
+        )
+        items = authorized.get("items", [])
+        if not isinstance(items, list):
+            return []
+        partitions: list[str] = []
+        for raw in items:
+            if not isinstance(raw, Mapping):
+                continue
+            scope_ref = str(raw.get("scope_ref", "")).strip()
+            if (
+                not scope_ref
+                or query.governed_scope_ref
+                and scope_ref != query.governed_scope_ref
+            ):
+                continue
+            partition = _handbook_shared_scope_partition(
+                scope_ref,
+                int(raw.get("acl_version", 0) or 0),
+                int(raw.get("lifecycle_epoch", 0) or 0),
+                owner_user_id=query.owner_user_id,
+            )
+            if partition:
+                partitions.append(partition)
+        return sorted(set(partitions))
 
     def _query_posting_groups(
         self,
@@ -1332,7 +1512,12 @@ class UserCollaborationHandbook:
         if domains and work_domain not in domains:
             return None
         lexical = set(str(value) for value in revision.get("lexical_terms", []))
-        lexical.update(self._tokens(revision.get("title", ""), revision.get("summary", "")))
+        lexical.update(
+            self._score_tokens(
+                revision.get("title", ""),
+                revision.get("summary", ""),
+            )
+        )
         terms = {self._normalize(value) for value in query.terms if self._normalize(value)}
         if terms and not any(self._term_matches(term, lexical) for term in terms):
             return None
@@ -1351,7 +1536,7 @@ class UserCollaborationHandbook:
         requested_roles = set(query.component_roles)
         if requested_roles and not requested_roles.intersection(component_roles):
             return None
-        text_tokens = self._tokens(query.text)
+        text_tokens = self._score_tokens(query.text)
         text_matches = sum(1 for token in text_tokens if self._term_matches(token, lexical))
         if text_tokens and text_matches == 0 and not (
             terms or requested_problems or requested_questions or requested_roles
@@ -1402,6 +1587,16 @@ class UserCollaborationHandbook:
             "scope_ref": card.scope_ref,
             "grant_id": card.grant_id,
             "grant_state": card.grant_state,
+            "handbook_read_selector": {
+                "selector_version": USER_HANDBOOK_READ_SELECTOR_VERSION,
+                "source": "central",
+                "owner_user_id": card.owner_user_id,
+                "canonical_resource_id": card.canonical_resource_id,
+                "exact_revision": card.resolved_revision,
+                "expected_content_hash": card.content_hash,
+                "scope_ref": card.scope_ref,
+                "grant_id": card.grant_id,
+            },
             "inferred": card.confirmation_state != "owner_confirmed",
             "inferred_notice": (
                 "owner_private_inferred_not_owner_confirmed"
@@ -1411,7 +1606,42 @@ class UserCollaborationHandbook:
             "method_components": components,
             "updated_at": revision.get("updated_at", ""),
             "raw_evidence_read": False,
+            "rank_score": int(card.score),
         }
+
+    @staticmethod
+    def _rerank_needed(
+        query: HandbookQuery,
+        ranked: list[_VisibleCard],
+    ) -> bool:
+        """Use Central LLM only when deterministic ranking is ambiguous."""
+
+        if len(ranked) < 2:
+            return False
+        if not any(
+            (
+                query.text.strip(),
+                query.terms,
+                query.problem_types,
+                query.question_types,
+                query.component_roles,
+                query.resource_types,
+                query.work_domains,
+                query.question_type,
+            )
+        ):
+            # Owner inspection is deterministic recent-card browsing, not a
+            # semantic question, and must never spend a Central LLM call.
+            return False
+        top = int(ranked[0].score)
+        second = int(ranked[1].score)
+        margin = top - second
+        # Explicit terms/question type with a strong lexical winner do not
+        # need an LLM call.  Multi-candidate, low-margin natural-language
+        # questions do.
+        if (query.terms or query.question_type) and top >= 10 and margin >= 6:
+            return False
+        return True
 
     def _resolve_component(
         self,
@@ -1611,6 +1841,7 @@ class UserCollaborationHandbook:
             "candidate_total_hint": 0,
             "truncated": False,
             "index_kind": HANDBOOK_INDEX_SCHEMA,
+            "catalog_version": "",
         }
 
     def _authorize_scope(
@@ -1626,9 +1857,12 @@ class UserCollaborationHandbook:
                 scope_ref,
                 operation,
                 int(grant.get("acl_version", 0) or 0),
+                int(grant.get("scope_lifecycle_epoch", 0) or 0),
             )
-        except (GovernanceAuthorizationError, GovernanceConflictError) as exc:
+        except GovernanceAuthorizationError as exc:
             raise UserHandbookAuthorizationError(str(exc)) from exc
+        except GovernanceConflictError as exc:
+            raise UserHandbookConflictError(str(exc)) from exc
 
     @staticmethod
     def _is_closed_publication_grant(grant: Mapping[str, Any]) -> bool:
@@ -1857,6 +2091,8 @@ class UserCollaborationHandbook:
         return {
             "status": "unknown",
             "reason": reason,
+            "retryable": reason
+            == "handbook_search_index_unavailable",
             "owner_user_id": query.owner_user_id,
             "results": [],
             "clarification_questions": self._clarification_questions(query),
@@ -1926,6 +2162,23 @@ class UserCollaborationHandbook:
                     result.add(normalized)
                 if len(result) >= 1000:
                     return result
+        return result
+
+    @classmethod
+    def _score_tokens(cls, *values: Any) -> set[str]:
+        """Bounded CJK phrase tokens used only for in-memory relevance."""
+
+        result = cls._tokens(*values)
+        for value in values:
+            for match in _TOKEN.finditer(str(value).casefold()):
+                compact = cls._normalize(match.group(0)).replace(" ", "")
+                if not re.search(r"[\u4e00-\u9fff]", compact):
+                    continue
+                for width in range(2, min(4, len(compact)) + 1):
+                    for start in range(0, len(compact) - width + 1):
+                        result.add(compact[start : start + width])
+                        if len(result) >= 1000:
+                            return result
         return result
 
     @staticmethod
@@ -2109,6 +2362,26 @@ def _handbook_revision_posting_terms(
             [*dimensions, *lexical]
         )
     )[:HANDBOOK_SEARCH_MAX_DOCUMENT_TERMS]
+
+
+def _handbook_shared_scope_partition(
+    scope_ref: str,
+    acl_version: int,
+    lifecycle_epoch: int,
+    *,
+    owner_user_id: str = "",
+) -> str:
+    if not scope_ref or int(acl_version) < 1 or int(lifecycle_epoch) < 1:
+        return ""
+    prefix = (
+        f"shared-owner-scope:{owner_user_id}"
+        if owner_user_id
+        else "shared-scope"
+    )
+    return (
+        f"{prefix}:{scope_ref}:acl:{int(acl_version)}:"
+        f"lifecycle:{int(lifecycle_epoch)}"
+    )
 
 
 def _handbook_search_sqlite_bytes(

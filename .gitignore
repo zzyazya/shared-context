@@ -24,6 +24,13 @@ venv/
 .coverage
 htmlcov/
 
+# Disposable shared-context test/debug roots; never commit local test state.
+shared-context/.audit_tmp_*/
+shared-context/.codex-debug-scope/
+shared-context/.codex-test-tmp-*/
+shared-context/.t/
+shared-context/.t-design-soul/
+
 # OS / IDE
 .DS_Store
 Thumbs.db

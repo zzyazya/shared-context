@@ -11,10 +11,10 @@ from uuid import uuid4
 import pytest
 import shared_context.central.user_handbook as handbook_module
 
-from helpers import issue_test_endpoint_enrollment
 
 from shared_context.central.control_plane import CentralGovernanceControlPlane
 from shared_context.central.http_server import make_broker_server
+from shared_context.central.steward_llm import central_handbook_rerank
 from shared_context.central.registry import project_path
 from shared_context.central.generated_assets import (
     CentralGeneratedAssetRepository,
@@ -28,8 +28,10 @@ from shared_context.central.user_handbook import (
     HandbookQuery,
     UserCollaborationHandbook,
     UserHandbookAuthorizationError,
+    UserHandbookConflictError,
     _handbook_document_id,
     _handbook_search_sqlite_bytes,
+    _handbook_shared_scope_partition,
     purge_user_handbook_index,
 )
 from shared_context.central.user_knowledge import UserKnowledgeGeneratedStrategy
@@ -470,6 +472,7 @@ def test_handbook_rejects_removed_publication_grant_revision_aliases(
         "get_revision_access",
         revision_access_with_removed_alias,
     )
+    handbook.maintenance_rebuild_if_needed()
 
     search_result = handbook.search(
         teammate,
@@ -545,6 +548,25 @@ def test_principal_first_filters_private_cards_before_reranker_and_marks_owner_i
             question_types=["apply_method"],
         ),
     )
+    process(
+        engine,
+        owner,
+        user_proposal(
+            directory,
+            proposal_id="lexicon-b",
+            owner=owner,
+            local_id="local-lexicon-b",
+            resource_type="user_lexicon_entry",
+            title="心流",
+            summary="判断当前工作是否仍处在低摩擦心流节奏。",
+            content="# 心流\n\n观察切换和阻塞。",
+            anchor="另一种心流语境",
+            work_domain="production_collaboration",
+            problem_types=["communication_friction"],
+            question_types=["explain_term"],
+        ),
+    )
+    handbook.maintenance_rebuild_if_needed()
 
     owner_result = handbook.search(
         owner,
@@ -575,6 +597,7 @@ def test_principal_first_filters_private_cards_before_reranker_and_marks_owner_i
     revision = lexicon["accepted_canonical_revision"]
     control(repository, owner, canonical_id, "confirm", exact_revision=revision)
     shared = control(repository, owner, canonical_id, "share", exact_revision=revision, scope=scope)
+    handbook.maintenance_rebuild_if_needed()
     teammate_after_share = handbook.search(
         teammate,
         HandbookQuery(
@@ -591,10 +614,12 @@ def test_principal_first_filters_private_cards_before_reranker_and_marks_owner_i
     assert card["confirmation_state"] == "owner_confirmed"
     assert card["grant_id"] == shared["grant_id"]
     assert card["grant_state"] == "active"
-    assert all(item["canonical_resource_id"] == canonical_id for item in spy.calls[-1])
+    # A single exact authorized result does not spend another Central LLM call.
+    assert len(spy.calls) == 1
 
     calls_before_revoke = len(spy.calls)
     control(repository, owner, canonical_id, "revoke")
+    handbook.maintenance_rebuild_if_needed()
     revoked = handbook.search(
         teammate,
         HandbookQuery(
@@ -672,6 +697,7 @@ def test_shared_search_never_uses_owner_draft_and_grant_state_matrix_is_exact(tm
         retain_from_cursor=feed_high + 1,
     )
     handbook.invalidate_owner(owner.user_id)
+    handbook.maintenance_rebuild_if_needed()
 
     teammate_old = handbook.search(
         teammate,
@@ -713,6 +739,7 @@ def test_shared_search_never_uses_owner_draft_and_grant_state_matrix_is_exact(tm
         grant_id=shared["grant_id"],
     )
     calls_before_stale_search = len(spy.calls)
+    handbook.maintenance_rebuild_if_needed()
     default_stale = handbook.search(
         teammate,
         HandbookQuery(
@@ -753,6 +780,18 @@ def test_shared_search_never_uses_owner_draft_and_grant_state_matrix_is_exact(tm
             scope_ref=scope.scope_ref,
             grant_id=shared["grant_id"],
         )
+    handbook.maintenance_rebuild_if_needed()
+    withdrawn_search = handbook.search(
+        teammate,
+        HandbookQuery(
+            owner_user_id=owner.user_id,
+            terms=("old_confirmed_method",),
+            governed_scope_ref=scope.scope_ref,
+        ),
+    )
+    assert withdrawn_search["status"] == "unknown"
+    assert withdrawn_search["candidate_scanned"] == 0
+    assert withdrawn_search["candidate_total_hint"] == 0
 
     # A withdrawn grant is a permanent historical fact.  Sharing the same
     # revision to the same scope again must allocate a fresh grant rather than
@@ -889,13 +928,14 @@ def test_reusing_scope_grant_moves_exact_head_and_withdraws_old_revision_access(
         scope=scope,
         grant_id=shared_one["grant_id"],
     )
+    handbook.maintenance_rebuild_if_needed()
 
     assert shared_two["grant_id"] == shared_one["grant_id"]
     old_access = repository.get_revision_access(canonical_id, revision_one)
     assert old_access["publication_grants"][shared_one["grant_id"]]["state"] == "withdrawn"
     with pytest.raises(
-        UserHandbookAuthorizationError,
-        match="current_shared_head_required",
+        UserHandbookConflictError,
+        match="current_shared_head_stale",
     ):
         handbook.read_exact(
             teammate,
@@ -980,6 +1020,7 @@ def test_grant_maintenance_isolated_per_scope(tmp_path: Path) -> None:
         scope=scope_alpha,
         grant_id=grant_alpha["grant_id"],
     )
+    handbook.maintenance_rebuild_if_needed()
 
     alpha_search = handbook.search(
         teammate,
@@ -1171,6 +1212,7 @@ def test_dimension_top_k_index_rebuild_and_lazy_component_resolution(tmp_path: P
         question_types=("apply_method",),
         component_roles=("learning_plan_template",),
     )
+    handbook.maintenance_rebuild_if_needed()
 
     result = handbook.search(owner, query, limit=1)
 
@@ -1197,6 +1239,9 @@ def test_dimension_top_k_index_rebuild_and_lazy_component_resolution(tmp_path: P
     invalidated = handbook.invalidate_owner(owner.user_id)
     assert invalidated["removed"] is True
     assert not state_path.exists()
+    rebuilt_search = handbook.search(owner, query)
+    assert rebuilt_search["status"] == "unknown"
+    handbook.maintenance_rebuild_if_needed()
     rebuilt_search = handbook.search(owner, query)
     assert rebuilt_search["status"] == "ok"
     assert state_path.exists()
@@ -1368,6 +1413,7 @@ def test_same_body_component_upgrade_creates_exact_handbook_revision(
         upgraded_value
     )
     upgraded = process(engine, owner, upgraded_value)
+    handbook.maintenance_rebuild_if_needed()
 
     assert upgraded["accepted_canonical_revision"] == 2
     assert upgraded["accepted_canonical_content_hash"] == first_hash
@@ -1564,6 +1610,7 @@ def test_handbook_search_has_fixed_candidate_budget_and_prunes_old_generations(
             "schema_version": HANDBOOK_INDEX_SCHEMA,
             "generation_id": generation_id,
             "source_high_watermark": 0,
+            "source_feed_high_watermark": 0,
             "candidate_scan_budget": HANDBOOK_SEARCH_CANDIDATE_BUDGET,
         },
     )
@@ -1590,6 +1637,227 @@ def test_handbook_search_has_fixed_candidate_budget_and_prunes_old_generations(
     ]
     assert len(generations) <= 3
     assert (generation_root / active / "postings.sqlite3").is_file()
+
+
+def test_handbook_cross_owner_recall_ignores_hidden_scope_candidates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths, _, _, _, handbook = setup_handbook(tmp_path)
+    documents: list[dict[str, Any]] = []
+    for index in range(HANDBOOK_SEARCH_CANDIDATE_BUDGET + 1):
+        resource_id = f"hidden-card-{index:04d}"
+        content_hash = sha256_text(resource_id)
+        documents.append(
+            {
+                "document_id": _handbook_document_id(resource_id, 1),
+                "canonical_resource_id": resource_id,
+                "owner_user_id": "hidden-owner",
+                "resource_type": "user_lexicon_entry",
+                "indexed_revision": 1,
+                "indexed_content_hash": content_hash,
+                "partition_keys": [
+                    _handbook_shared_scope_partition(
+                        "hidden-scope", 1, 1
+                    )
+                ],
+                "revision": {
+                    "canonical_revision": 1,
+                    "canonical_content_hash": content_hash,
+                    "summary": "bounded candidate",
+                    "title": "bounded candidate",
+                    "work_domain": "technology",
+                    "domain_tags": ["technology"],
+                    "surface_terms": ["bounded_token"],
+                    "problem_types": [],
+                    "question_types": ["explain_term"],
+                    "future_use_questions": [],
+                    "method_component_refs": [],
+                    "lexical_terms": ["bounded_token"],
+                },
+            }
+        )
+    visible_id = "zz-visible-card"
+    visible_hash = sha256_text(visible_id)
+    visible_document_id = _handbook_document_id(visible_id, 1)
+    documents.append(
+        {
+            "document_id": visible_document_id,
+            "canonical_resource_id": visible_id,
+            "owner_user_id": "visible-owner",
+            "resource_type": "user_lexicon_entry",
+            "indexed_revision": 1,
+            "indexed_content_hash": visible_hash,
+            "partition_keys": [
+                _handbook_shared_scope_partition(
+                    "visible-scope", 1, 1
+                )
+            ],
+            "revision": {
+                "canonical_revision": 1,
+                "canonical_content_hash": visible_hash,
+                "summary": "bounded candidate",
+                "title": "bounded candidate",
+                "work_domain": "technology",
+                "domain_tags": ["technology"],
+                "surface_terms": ["bounded_token"],
+                "problem_types": [],
+                "question_types": ["explain_term"],
+                "future_use_questions": [],
+                "method_component_refs": [],
+                "lexical_terms": ["bounded_token"],
+            },
+        }
+    )
+    generation_id = "handbook_" + "b" * 32
+    sqlite_path = (
+        paths.team_root
+        / "indexes"
+        / "user-handbook"
+        / "generations"
+        / generation_id
+        / "postings.sqlite3"
+    )
+    sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+    sqlite_path.write_bytes(
+        _handbook_search_sqlite_bytes(
+            generation_id=generation_id,
+            documents=documents,
+        )
+    )
+    JsonStore(paths).write_json(
+        paths.team_root / "indexes" / "user-handbook" / "state.json",
+        {
+            "schema_version": HANDBOOK_INDEX_SCHEMA,
+            "generation_id": generation_id,
+            "source_high_watermark": 0,
+            "source_feed_high_watermark": 0,
+            "candidate_scan_budget": HANDBOOK_SEARCH_CANDIDATE_BUDGET,
+        },
+    )
+    monkeypatch.setattr(
+        handbook.scope_directory,
+        "collect_authorized_governed_scopes",
+        lambda *_args, **_kwargs: {
+            "items": [
+                {
+                    "scope_ref": "visible-scope",
+                    "acl_version": 1,
+                    "lifecycle_epoch": 1,
+                }
+            ]
+        },
+    )
+
+    recalled = handbook._handbook_candidates(
+        principal("requester", "endpoint-requester"),
+        HandbookQuery(owner_user_id="", terms=("bounded_token",)),
+    )
+
+    assert [item["document_id"] for item in recalled["entries"]] == [
+        visible_document_id
+    ]
+    assert recalled["candidate_scanned"] == 1
+    assert recalled["candidate_total_hint"] == 1
+    assert recalled["truncated"] is False
+
+
+def test_handbook_current_scope_version_excludes_stale_candidates_before_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths, _, _, _, handbook = setup_handbook(tmp_path)
+
+    def document(resource_id: str, partition: str) -> dict[str, Any]:
+        content_hash = sha256_text(resource_id)
+        return {
+            "document_id": _handbook_document_id(resource_id, 1),
+            "canonical_resource_id": resource_id,
+            "owner_user_id": "owner",
+            "resource_type": "user_lexicon_entry",
+            "indexed_revision": 1,
+            "indexed_content_hash": content_hash,
+            "partition_keys": [partition],
+            "revision": {
+                "canonical_revision": 1,
+                "canonical_content_hash": content_hash,
+                "summary": "versioned scope candidate",
+                "title": "versioned scope candidate",
+                "work_domain": "technology",
+                "domain_tags": ["technology"],
+                "surface_terms": ["versioned_token"],
+                "problem_types": [],
+                "question_types": ["explain_term"],
+                "future_use_questions": [],
+                "method_component_refs": [],
+                "lexical_terms": ["versioned_token"],
+            },
+        }
+
+    stale_partition = _handbook_shared_scope_partition(
+        "scope-a", 1, 1
+    )
+    current_partition = _handbook_shared_scope_partition(
+        "scope-a", 2, 3
+    )
+    documents = [
+        document(f"stale-card-{index:04d}", stale_partition)
+        for index in range(HANDBOOK_SEARCH_CANDIDATE_BUDGET + 1)
+    ]
+    current_id = "zz-current-card"
+    current_document = document(current_id, current_partition)
+    documents.append(current_document)
+    generation_id = "handbook_" + "c" * 32
+    sqlite_path = (
+        paths.team_root
+        / "indexes"
+        / "user-handbook"
+        / "generations"
+        / generation_id
+        / "postings.sqlite3"
+    )
+    sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+    sqlite_path.write_bytes(
+        _handbook_search_sqlite_bytes(
+            generation_id=generation_id,
+            documents=documents,
+        )
+    )
+    JsonStore(paths).write_json(
+        handbook.index_state_path,
+        {
+            "schema_version": HANDBOOK_INDEX_SCHEMA,
+            "generation_id": generation_id,
+            "source_high_watermark": 0,
+            "source_feed_high_watermark": 0,
+            "candidate_scan_budget": HANDBOOK_SEARCH_CANDIDATE_BUDGET,
+        },
+    )
+    monkeypatch.setattr(
+        handbook.scope_directory,
+        "collect_authorized_governed_scopes",
+        lambda *_args, **_kwargs: {
+            "items": [
+                {
+                    "scope_ref": "scope-a",
+                    "acl_version": 2,
+                    "lifecycle_epoch": 3,
+                }
+            ]
+        },
+    )
+
+    recalled = handbook._handbook_candidates(
+        principal("requester", "endpoint-requester"),
+        HandbookQuery(owner_user_id="", terms=("versioned_token",)),
+    )
+
+    assert [item["document_id"] for item in recalled["entries"]] == [
+        current_document["document_id"]
+    ]
+    assert recalled["candidate_scanned"] == 1
+    assert recalled["candidate_total_hint"] == 1
+    assert recalled["truncated"] is False
 
 
 def test_handbook_rebuild_isolates_bad_and_oversized_current_revisions(
@@ -1764,6 +2032,100 @@ def test_handbook_query_cost_fields_are_strictly_bounded() -> None:
         ).validate()
 
 
+def test_handbook_search_never_rebuilds_and_worker_recovers_missing_stale_and_corrupt_index(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    paths, directory, _repository, engine, handbook = setup_handbook(tmp_path)
+    owner = principal("gz1001", "owner-a")
+    process(
+        engine,
+        owner,
+        user_proposal(
+            directory,
+            proposal_id="async-index-v1",
+            owner=owner,
+            local_id="local-async-index-v1",
+            resource_type="user_method_playbook",
+            title="Async index method",
+            summary="Worker-only index maintenance.",
+            content="# Async index\n\nASYNC_INDEX_TOKEN \u6b65\u9aa4 \u8d28\u91cf\u95e8",
+            anchor="async index method",
+            work_domain="technology",
+            problem_types=["index_maintenance"],
+            question_types=["apply_method"],
+        ),
+    )
+    query = HandbookQuery(
+        owner_user_id=owner.user_id,
+        terms=("async_index_token",),
+    )
+    rebuild_calls = 0
+
+    def forbidden_search_rebuild():
+        nonlocal rebuild_calls
+        rebuild_calls += 1
+        raise AssertionError("search-time handbook rebuild")
+
+    monkeypatch.setattr(handbook, "rebuild_index", forbidden_search_rebuild)
+    missing = handbook.search(owner, query)
+    assert missing["status"] == "unknown"
+    assert missing["reason"] == "handbook_search_index_unavailable"
+    assert rebuild_calls == 0
+
+    control_plane = CentralGovernanceControlPlane(paths)
+    maintained = control_plane.process_once(limit_per_route=4)
+    assert maintained["user_handbook_index"]["status"] in {
+        "current",
+        "rebuilt",
+    }
+    assert handbook.search(owner, query)["status"] == "ok"
+    assert rebuild_calls == 0
+
+    state = JsonStore(paths).read_json(handbook.index_state_path, {})
+    generation_id = str(state["generation_id"])
+    postings = (
+        handbook.index_state_path.parent
+        / "generations"
+        / generation_id
+        / "postings.sqlite3"
+    )
+    postings.write_bytes(b"not-a-sqlite-index")
+    corrupt = handbook.search(owner, query)
+    assert corrupt["status"] == "unknown"
+    assert corrupt["reason"] == "handbook_search_index_unavailable"
+    assert rebuild_calls == 0
+    repaired = control_plane.process_once(limit_per_route=4)
+    assert repaired["user_handbook_index"]["status"] == "rebuilt"
+    assert handbook.search(owner, query)["status"] == "ok"
+
+    process(
+        engine,
+        owner,
+        user_proposal(
+            directory,
+            proposal_id="async-index-v2",
+            owner=owner,
+            local_id="local-async-index-v2",
+            resource_type="user_method_playbook",
+            title="New async card",
+            summary="Makes the maintained index stale.",
+            content="# New async card\n\nASYNC_STALE_TOKEN \u6b65\u9aa4 \u8d28\u91cf\u95e8",
+            anchor="new async card",
+            work_domain="technology",
+            problem_types=["index_maintenance"],
+            question_types=["apply_method"],
+        ),
+    )
+    stale = handbook.search(owner, query)
+    assert stale["status"] == "unknown"
+    assert stale["reason"] == "handbook_search_index_unavailable"
+    assert rebuild_calls == 0
+    refreshed = control_plane.process_once(limit_per_route=4)
+    assert refreshed["user_handbook_index"]["status"] == "rebuilt"
+    assert handbook.search(owner, query)["status"] == "ok"
+
+
 def test_unknown_has_clarification_and_control_plane_only_constructs_domain_service(tmp_path: Path) -> None:
     _, _, _, _, handbook = setup_handbook(tmp_path)
     caller = principal("gz1002", "member-a")
@@ -1780,9 +2142,13 @@ def test_unknown_has_clarification_and_control_plane_only_constructs_domain_serv
     assert missing_owner["status"] == "unknown"
     assert 1 <= len(missing_owner["clarification_questions"]) <= 3
     assert no_evidence["status"] == "unknown"
+    assert no_evidence["reason"] == "insufficient_owner_specific_evidence"
+    assert no_evidence.get("retryable", False) is False
+    assert no_evidence["catalog_version"] == "user-handbook:0:empty"
     assert 1 <= len(no_evidence["clarification_questions"]) <= 3
     assert no_evidence["reranker_invoked"] is False
     assert isinstance(control_plane.user_handbook, UserCollaborationHandbook)
+    assert control_plane.user_handbook.reranker is central_handbook_rerank
 
 
 def test_http_handbook_uses_transport_principal_and_never_leaks_owner_draft(tmp_path: Path) -> None:
@@ -1797,7 +2163,7 @@ def test_http_handbook_uses_transport_principal_and_never_leaks_owner_draft(tmp_
             ProjectMaintainer(user_id=teammate.user_id),
         ],
     )
-    paths, directory, repository, engine, _ = setup_handbook(tmp_path)
+    paths, directory, repository, engine, handbook = setup_handbook(tmp_path)
     scope = project_scope(directory, owner, teammate)
     first = process(
         engine,
@@ -1844,6 +2210,7 @@ def test_http_handbook_uses_transport_principal_and_never_leaks_owner_draft(tmp_
         ),
     )
     JsonStore(paths).write_json(project_path(paths.team_projects, project.project_id), project)
+    handbook.maintenance_rebuild_if_needed()
 
     server = make_broker_server("127.0.0.1", 0, paths.team_root, token="broker-token")
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1857,26 +2224,12 @@ def test_http_handbook_uses_transport_principal_and_never_leaks_owner_draft(tmp_
             owner.user_id,
             owner.team_id,
             token="owner-secret",
-            enrollment_credential=(
-                server.governance_control_plane.endpoint_credentials.issue_enrollment_credential(
-                    endpoint_id="http-owner",
-                    user_id=owner.user_id,
-                    team_id=owner.team_id,
-                )["enrollment_credential"]
-            ),
         )["status"] == "ok"
         assert teammate_client.register_owner_endpoint(
             "http-member",
             teammate.user_id,
             teammate.team_id,
             token="member-secret",
-            enrollment_credential=(
-                server.governance_control_plane.endpoint_credentials.issue_enrollment_credential(
-                    endpoint_id="http-member",
-                    user_id=teammate.user_id,
-                    team_id=teammate.team_id,
-                )["enrollment_credential"]
-            ),
         )["status"] == "ok"
 
         owner_draft = owner_client.search_user_handbook(
@@ -2030,6 +2383,36 @@ def test_http_handbook_uses_transport_principal_and_never_leaks_owner_draft(tmp_
                 "grant_id": selected["grant_id"],
             }
         )
+        stale_hash = teammate_client.read_user_handbook_card(
+            {
+                "canonical_resource_id": selected["canonical_resource_id"],
+                "exact_revision": selected["resolved_revision"],
+                "expected_content_hash": "sha256:" + "f" * 64,
+                "operation": "full_text",
+                "scope_ref": selected["scope_ref"],
+                "grant_id": selected["grant_id"],
+            }
+        )
+        needs_permission = teammate_client.read_user_handbook_card(
+            {
+                "canonical_resource_id": selected["canonical_resource_id"],
+                "exact_revision": selected["resolved_revision"],
+                "expected_content_hash": selected["content_hash"],
+                "operation": "full_text",
+                "scope_ref": selected["scope_ref"],
+                "grant_id": "missing-grant",
+            }
+        )
+        not_found = teammate_client.read_user_handbook_card(
+            {
+                "canonical_resource_id": "missing-handbook-card",
+                "exact_revision": 1,
+                "expected_content_hash": "sha256:" + "f" * 64,
+                "operation": "full_text",
+                "scope_ref": selected["scope_ref"],
+                "grant_id": selected["grant_id"],
+            }
+        )
         with pytest.raises(HTTPError) as invalid_hash_error:
             teammate_client.read_user_handbook_card(
                 {
@@ -2058,6 +2441,9 @@ def test_http_handbook_uses_transport_principal_and_never_leaks_owner_draft(tmp_
     assert exact["content_hash"] == selected["content_hash"]
     assert exact["scope_ref"] == selected["scope_ref"]
     assert exact["grant_id"] == selected["grant_id"]
+    assert stale_hash["status"] == "stale"
+    assert needs_permission["status"] == "needs_permission"
+    assert not_found["status"] == "not_found"
     assert invalid_hash_error.value.code == 400
     assert "HTTP_SHARED_HEART_V1" in exact["content"]
     assert "HTTP_OWNER_DRAFT_SECRET_V2" not in exact["content"]
@@ -2085,13 +2471,6 @@ def test_handbook_http_unknown_fields_fail_before_domain_side_effects(
             caller.user_id,
             caller.team_id,
             token="closed-handbook-secret",
-            enrollment_credential=(
-                server.governance_control_plane.endpoint_credentials.issue_enrollment_credential(
-                    endpoint_id="closed-handbook-endpoint",
-                    user_id=caller.user_id,
-                    team_id=caller.team_id,
-                )["enrollment_credential"]
-            ),
         )["status"] == "ok"
 
         calls = {"search": 0, "read": 0, "resolve": 0}
@@ -2174,7 +2553,7 @@ def test_sidecar_and_mcp_query_real_handbook_questions_and_one_method_step(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    paths, directory, _, engine, _ = setup_handbook(tmp_path)
+    paths, directory, _, engine, handbook = setup_handbook(tmp_path)
     owner = principal("gz1001", "seed-owner")
     process(
         engine,
@@ -2231,6 +2610,70 @@ def test_sidecar_and_mcp_query_real_handbook_questions_and_one_method_step(
             components=method_components(),
         ),
     )
+    process(
+        engine,
+        owner,
+        user_proposal(
+            directory,
+            proposal_id="real-art-tone",
+            owner=owner,
+            local_id="local-art-tone",
+            resource_type="user_lexicon_entry",
+            title="舒适的美术调性",
+            summary="低饱和色彩、克制动效和清晰层级。",
+            content=(
+                "# 舒适的美术调性\n\n"
+                "观察低饱和色彩、克制动效、清晰层级和适中的信息密度。"
+            ),
+            anchor="舒适的美术调性",
+            work_domain="art",
+            problem_types=["align_art_direction"],
+            question_types=["explain_term"],
+        ),
+    )
+    process(
+        engine,
+        owner,
+        user_proposal(
+            directory,
+            proposal_id="real-research",
+            owner=owner,
+            local_id="local-research",
+            resource_type="user_method_playbook",
+            title="横向与纵向调研方法",
+            summary="横向比较候选方案，纵向检查历史演进与约束。",
+            content=(
+                "# 横向与纵向调研方法\n\n"
+                "先横向比较候选方案，再纵向检查历史演进、约束和失败原因。"
+            ),
+            anchor="horizontal vertical research",
+            work_domain="technology",
+            problem_types=["research_new_feature"],
+            question_types=["apply_method"],
+        ),
+    )
+    process(
+        engine,
+        owner,
+        user_proposal(
+            directory,
+            proposal_id="real-collaboration",
+            owner=owner,
+            local_id="local-collaboration",
+            resource_type="user_collaboration_protocol",
+            title="协作评审方式",
+            summary="先给目标、约束和证据，再集中确认分歧与完成标准。",
+            content=(
+                "# 协作评审方式\n\n"
+                "先说明目标、约束和证据，再集中确认分歧、风险与完成标准。"
+            ),
+            anchor="collaboration review protocol",
+            work_domain="production_collaboration",
+            problem_types=["review_with_owner"],
+            question_types=["collaborate_with"],
+        ),
+    )
+    handbook.maintenance_rebuild_if_needed()
 
     server = make_broker_server("127.0.0.1", 0, paths.team_root, token="broker-token")
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -2240,15 +2683,6 @@ def test_sidecar_and_mcp_query_real_handbook_questions_and_one_method_step(
     monkeypatch.setenv("SHARED_CONTEXT_BROKER_TOKEN", "broker-token")
     monkeypatch.setenv("SHARED_CONTEXT_HOME", str(owner_home))
     monkeypatch.setenv("SHARED_CONTEXT_TEAM_HOME", str(paths.team_root))
-    monkeypatch.setenv(
-        "SHARED_CONTEXT_OWNER_ENROLLMENT_CREDENTIAL",
-        issue_test_endpoint_enrollment(
-            paths.team_root,
-            owner_home,
-            owner.user_id,
-            owner.team_id,
-        ),
-    )
     try:
         setup = LocalSidecar(owner_home, paths.team_root).setup_identity(
             owner.user_id,
@@ -2299,6 +2733,30 @@ def test_sidecar_and_mcp_query_real_handbook_questions_and_one_method_step(
                 "problem_types": ["learn_new_framework"],
             },
         )
+        art_tone = call(
+            "search_user_handbook_tool",
+            {
+                "owner_user_id": owner.user_id,
+                "question_type": "explain_term",
+                "text": "他说舒适的美术调性，具体看什么？",
+            },
+        )
+        research = call(
+            "search_user_handbook_tool",
+            {
+                "owner_user_id": owner.user_id,
+                "question_type": "apply_method",
+                "text": "他做功能前怎样进行横向和纵向调研？",
+            },
+        )
+        collaboration = call(
+            "search_user_handbook_tool",
+            {
+                "owner_user_id": owner.user_id,
+                "question_type": "collaborate_with",
+                "text": "和他做方案评审时怎样沟通和确认？",
+            },
+        )
         learning_card = next(
             item
             for item in learning_search["results"]
@@ -2307,18 +2765,18 @@ def test_sidecar_and_mcp_query_real_handbook_questions_and_one_method_step(
         exact = call(
             "read_user_handbook_card_tool",
             {
-                "canonical_resource_id": learning_card["canonical_resource_id"],
-                "exact_revision": learning_card["resolved_revision"],
-                "expected_content_hash": learning_card["content_hash"],
+                "handbook_read_selector": learning_card[
+                    "handbook_read_selector"
+                ],
                 "operation": "full_text",
             },
         )
         plan = call(
             "resolve_user_handbook_step_components_tool",
             {
-                "canonical_resource_id": learning_card["canonical_resource_id"],
-                "exact_revision": learning_card["resolved_revision"],
-                "expected_content_hash": learning_card["content_hash"],
+                "handbook_read_selector": learning_card[
+                    "handbook_read_selector"
+                ],
                 "step_key": "plan",
                 "operation": "availability",
             },
@@ -2331,6 +2789,14 @@ def test_sidecar_and_mcp_query_real_handbook_questions_and_one_method_step(
     assert heart["results"][0]["resource_type"] == "user_lexicon_entry"
     assert unity["status"] == "ok"
     assert unity["results"][0]["resource_type"] == "user_method_playbook"
+    assert art_tone["status"] == "ok"
+    assert art_tone["results"][0]["title"] == "舒适的美术调性"
+    assert research["status"] == "ok"
+    assert research["results"][0]["title"] == "横向与纵向调研方法"
+    assert collaboration["status"] == "ok"
+    assert collaboration["results"][0]["resource_type"] == (
+        "user_collaboration_protocol"
+    )
     assert exact["status"] == "readable_now"
     assert "制定学习计划" in exact["content"]
     assert plan["status"] == "ok"
@@ -2372,6 +2838,7 @@ def test_sidecar_handbook_exact_read_rejects_every_selector_echo_mismatch(
                 "scope_ref": request["scope_ref"],
                 "grant_id": request["grant_id"],
                 "operation": request["operation"],
+                "owner_user_id": "gz1001",
                 "content": "FORGED_CONTENT_MUST_NOT_ESCAPE",
             }
             result[field] = wrong_value
@@ -2382,16 +2849,149 @@ def test_sidecar_handbook_exact_read_rejects_every_selector_echo_mismatch(
     sidecar.team = ForgedHandbookClient()
 
     result = sidecar.read_user_handbook_card(
-        canonical_id,
-        exact_revision=1,
-        expected_content_hash=content_hash,
-        scope_ref=scope_ref,
-        grant_id=grant_id,
+        {
+            "selector_version": "user_handbook_read_selector.v1",
+            "source": "central",
+            "owner_user_id": "gz1001",
+            "canonical_resource_id": canonical_id,
+            "exact_revision": 1,
+            "expected_content_hash": content_hash,
+            "scope_ref": scope_ref,
+            "grant_id": grant_id,
+        },
     )
 
     assert result["status"] == "needs_permission"
     assert result["reason"] == "handbook_exact_selector_mismatch"
     assert "content" not in result
+
+
+def test_sidecar_handbook_keeps_local_results_and_marks_central_freshness_partial(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.state.register_identity("gz1001", team_id="team-a")
+    content_hash = "sha256:" + "d" * 64
+    selector = {
+        "selector_version": "user_handbook_read_selector.v1",
+        "source": "local",
+        "owner_user_id": "gz1001",
+        "local_resource_id": "local-method",
+        "local_revision": 2,
+        "local_content_hash": content_hash,
+    }
+    monkeypatch.setattr(
+        sidecar.local_user_handbook,
+        "search",
+        lambda *_args, **_kwargs: {
+            "status": "ok",
+            "reason": "",
+            "retryable": False,
+            "results": [
+                {
+                    "candidate_ref_id": "local:local-method:2",
+                    "owner_user_id": "gz1001",
+                    "resource_type": "user_method_playbook",
+                    "title": "Local Method",
+                    "summary": "A locally current method.",
+                    "local_resource_id": "local-method",
+                    "local_revision": 2,
+                    "local_content_hash": content_hash,
+                    "binding_status": "bound",
+                    "maintenance_state": "clean",
+                    "canonical_base": {
+                        "canonical_resource_id": "canonical-method",
+                        "exact_revision": 2,
+                        "expected_content_hash": content_hash,
+                    },
+                    "handbook_read_selector": selector,
+                    "rank_score": 10,
+                }
+            ],
+            "count": 1,
+            "candidate_scan_budget": 256,
+            "candidate_scanned": 1,
+            "truncated": False,
+            "index_kind": "local_user_handbook_index.v2",
+            "catalog_version": "local-v2",
+        },
+    )
+
+    class OfflineCentral:
+        @staticmethod
+        def search_user_handbook(*_args, **_kwargs):
+            return {
+                "status": "broker_unavailable",
+                "reason": "central_transport_unavailable",
+                "retryable": True,
+                "results": [],
+                "count": 0,
+                "candidate_scan_budget": 0,
+                "candidate_scanned": 0,
+                "truncated": False,
+                "index_kind": "",
+                "catalog_version": "",
+            }
+
+    sidecar.team = OfflineCentral()
+    result = sidecar.search_user_handbook(
+        "gz1001",
+        text="how is this method used",
+    )
+
+    assert result["status"] == "partial"
+    assert result["retryable"] is True
+    assert result["partial_reasons"] == [
+        "central_transport_unavailable"
+    ]
+    assert result["sources"]["local"]["status"] == "ok"
+    assert result["sources"]["central"]["status"] == "broker_unavailable"
+    assert result["count"] == 1
+    candidate = result["results"][0]
+    assert candidate["local_resource_id"] == "local-method"
+    assert candidate["central_freshness_unverified"] is True
+    assert candidate["canonical_freshness_unverified"] is True
+    assert candidate["central_freshness_reason"] == (
+        "central_transport_unavailable"
+    )
+
+
+@pytest.mark.parametrize(
+    "domain_status",
+    ["needs_permission", "stale", "not_found"],
+)
+def test_sidecar_handbook_preserves_central_domain_read_failures(
+    tmp_path: Path,
+    domain_status: str,
+) -> None:
+    class DomainCentral:
+        @staticmethod
+        def read_user_handbook_card(_request):
+            return {
+                "status": domain_status,
+                "reason": f"handbook_{domain_status}",
+            }
+
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.state.register_identity("gz1001", team_id="team-a")
+    sidecar.team = DomainCentral()
+    result = sidecar.read_user_handbook_card(
+        {
+            "selector_version": "user_handbook_read_selector.v1",
+            "source": "central",
+            "owner_user_id": "gz1002",
+            "canonical_resource_id": "canonical-handbook",
+            "exact_revision": 1,
+            "expected_content_hash": "sha256:" + "e" * 64,
+            "scope_ref": "project:alpha",
+            "grant_id": "grant-alpha",
+        }
+    )
+
+    assert result["status"] == domain_status
+    assert result["reason"] == f"handbook_{domain_status}"
+    assert result["handbook_read_selector"]["source"] == "central"
 
 
 @pytest.mark.parametrize(
@@ -2404,11 +3004,19 @@ def test_sidecar_handbook_exact_read_requires_scope_grant_pair(
     grant_id: str,
 ) -> None:
     sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
-    with pytest.raises(ValueError, match="handbook_scope_and_grant_pair_required"):
+    with pytest.raises(
+        ValueError,
+        match="user_handbook_read_selector_scope_grant_invalid",
+    ):
         sidecar.read_user_handbook_card(
-            "canonical_handbook",
-            exact_revision=1,
-            expected_content_hash="sha256:" + "a" * 64,
-            scope_ref=scope_ref,
-            grant_id=grant_id,
+            {
+                "selector_version": "user_handbook_read_selector.v1",
+                "source": "central",
+                "owner_user_id": "gz1001",
+                "canonical_resource_id": "canonical_handbook",
+                "exact_revision": 1,
+                "expected_content_hash": "sha256:" + "a" * 64,
+                "scope_ref": scope_ref,
+                "grant_id": grant_id,
+            },
         )

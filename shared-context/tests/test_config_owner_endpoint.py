@@ -37,19 +37,17 @@ def test_owner_advertise_host_allows_explicit_host() -> None:
     )
 
 
-def test_public_config_redacts_endpoint_secret_and_enrollment_credential() -> None:
+def test_public_config_redacts_endpoint_secret() -> None:
     assert public_config(
         {
             "central": {"token": "broker-secret"},
             "owner_endpoint": {
                 "token": "endpoint-secret",
-                "enrollment_credential": "one-time-secret",
             },
         }
     ) == {
         "central": {"token": "***"},
         "owner_endpoint": {
             "token": "***",
-            "enrollment_credential": "***",
         },
     }

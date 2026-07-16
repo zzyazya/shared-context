@@ -10,12 +10,22 @@ from shared_context.central.artifact_registry import (
     AuthenticatedArtifactPrincipal,
     CentralArtifactRegistry,
 )
-from shared_context.contracts.governance import GovernedScopeDirectory, GovernedScopeProjector
+from shared_context.contracts.governance import (
+    AuthenticatedPrincipal,
+    GovernedScopeDirectory,
+    GovernedScopeProjector,
+)
 from shared_context.contracts.models import ContextEvent, LocalPolicies, ProjectMaintainer, ProjectRecord
 from shared_context.plugin.artifact_registry import (
     ArtifactHandle,
     ArtifactPrincipal,
+    ArtifactRecordConflict,
+    ArtifactRouteView,
+    CENTRAL_GOVERNED_ARTIFACT_VIEW_AUTHORITY,
+    LOCAL_WORKSPACE_ARTIFACT_VIEW_AUTHORITY,
+    LOCAL_WORKSPACE_ARTIFACT_VIEW_REF_PREFIX,
     LocalArtifactRegistry,
+    local_workspace_artifact_view_ref,
 )
 from shared_context.plugin.extraction.effects import EffectApplier
 from shared_context.plugin.extraction.engine import ProjectContextAssetExtractionEngine
@@ -33,6 +43,94 @@ def deterministic_hints(**_kwargs) -> LocalExtractionHints:
         examples=["How should this project be changed?"],
         project_context_role="project_rule",
         project_binding_evidence=["root AGENTS.md"],
+    )
+
+
+def install_pending_artifact_grant(
+    central: CentralArtifactRegistry,
+    local: LocalArtifactRegistry,
+    actor: AuthenticatedArtifactPrincipal,
+    local_artifact_id: str,
+) -> dict:
+    directive = next(
+        item
+        for item in central.pending_read_grant_directives(actor)
+        if item["action"] == "install"
+        and item["local_artifact_id"] == local_artifact_id
+    )
+    record = local.get_record(local_artifact_id)
+    assert record is not None
+    handle = ArtifactHandle(
+        local_artifact_id,
+        int(record["record_revision"]),
+        str(directive["local_binding_id"]),
+        str(record["source_version"]["full_content_digest"]),
+    )
+    local.install_scope_read_grant(
+        handle,
+        grant_id=str(directive["grant_id"]),
+        grant_revision=int(directive["grant_revision"]),
+        canonical_resource_id=str(directive["canonical_resource_id"]),
+        canonical_view_id=str(directive["canonical_view_id"]),
+        canonical_view_revision=int(directive["canonical_view_revision"]),
+        artifact_view_id=str(directive["artifact_view_id"]),
+        artifact_view_revision=int(
+            directive["expected_artifact_view_revision"]
+        ),
+        route_scope=str(directive["route_scope"]),
+        governed_scope_ref=str(directive["governed_scope_ref"]),
+        source_binding_id=str(directive["source_binding_id"]),
+        source_binding_revision=int(
+            directive["expected_source_binding_revision"]
+        ),
+        scope_ref=str(directive["scope_ref"]),
+        acl_version=int(directive["acl_version"]),
+        scope_lifecycle_epoch=int(
+            directive["scope_lifecycle_epoch"]
+        ),
+        operations=[str(item) for item in directive["operations"]],
+        directive_digest=str(directive["directive_digest"]),
+        command_id="test-artifact-grant-install",
+        command_payload_hash=str(directive["directive_digest"]),
+        workspace_index_enabled=True,
+        artifact_index_enabled=True,
+        owner_read_through_enabled=True,
+    )
+    local_effect = local.activate_scope_read_grant(
+        grant_id=str(directive["grant_id"]),
+        grant_revision=int(directive["grant_revision"]),
+        canonical_resource_id=str(directive["canonical_resource_id"]),
+        canonical_view_id=str(directive["canonical_view_id"]),
+        canonical_view_revision=int(directive["canonical_view_revision"]),
+        artifact_view_id=str(directive["artifact_view_id"]),
+        artifact_view_revision=int(
+            directive["expected_artifact_view_revision"]
+        ),
+        route_scope=str(directive["route_scope"]),
+        governed_scope_ref=str(directive["governed_scope_ref"]),
+        directive_digest=str(directive["directive_digest"]),
+    )
+    return central.acknowledge_read_grant_directive(
+        actor,
+        {
+            "grant_id": directive["grant_id"],
+            "grant_revision": directive["grant_revision"],
+            "canonical_resource_id": directive["canonical_resource_id"],
+            "canonical_view_id": directive["canonical_view_id"],
+            "canonical_view_revision": directive[
+                "canonical_view_revision"
+            ],
+            "artifact_view_id": directive["artifact_view_id"],
+            "artifact_view_revision": directive[
+                "expected_artifact_view_revision"
+            ],
+            "route_scope": directive["route_scope"],
+            "governed_scope_ref": directive["governed_scope_ref"],
+            "source_binding_id": directive["source_binding_id"],
+            "directive_digest": directive["directive_digest"],
+            "effect": "installed",
+            "local_effect": local_effect,
+        },
     )
 
 
@@ -106,6 +204,337 @@ def test_route1_uses_registry_command_and_never_calls_generic_publish(monkeypatc
     repeated = engine.run_event(event, identity, workspace, LocalPolicies())
     assert repeated["local_artifact_ids"] == [artifact_id]
     assert repeated["artifact_command_ids"] == [command_id]
+
+
+def test_route1_without_project_scope_keeps_base_and_local_workspace_view(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(
+        "shared_context.plugin.extraction.materials.build_local_extraction_hints",
+        deterministic_hints,
+    )
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "AGENTS.md").write_text(
+        "# Rules\nAlways test.",
+        encoding="utf-8",
+    )
+    state = LocalState(tmp_path / "home", tmp_path / "local-team")
+    identity = state.register_identity("gz1270")
+    workspace = state.enable_workspace(project)
+    directory = GovernedScopeDirectory(state.paths)
+    engine = ProjectContextAssetExtractionEngine(
+        state,
+        scope_directory=directory,
+    )
+
+    result = engine.run_event(
+        ContextEvent(
+            identity.user_id,
+            "workspace_enabled",
+            "test",
+            workspace_path=str(project),
+        ),
+        identity,
+        workspace,
+        LocalPolicies(),
+    )
+
+    registry = LocalArtifactRegistry(state.paths.root)
+    record = registry.get_record(result["local_artifact_ids"][0])
+
+    assert result["artifact_command_ids"] == []
+    assert result["project_scope_required"] is True
+    assert result["publication_status"] == "project_scope_required"
+    assert result["effects_applied"]["project_scope_required_count"] == 1
+    assert registry.list_commands() == []
+    assert record is not None
+    assert record["canonical_binding"]["status"] == "unbound"
+    assert len(record["route_views"]) == 1
+    local_view = next(iter(record["route_views"].values()))
+    local_metadata = local_view["projection"]["source"]["metadata"]
+    assert local_view["scope_ref"].startswith(
+        LOCAL_WORKSPACE_ARTIFACT_VIEW_REF_PREFIX
+    )
+    assert local_metadata["artifact_view_authority"] == (
+        LOCAL_WORKSPACE_ARTIFACT_VIEW_AUTHORITY
+    )
+    assert local_metadata["local_workspace_id"] == workspace.workspace_id
+    assert local_metadata["grant_scope_ref"] == ""
+    assert local_metadata["grant_acl_version"] == 0
+    assert local_metadata["grant_scope_lifecycle_epoch"] == 0
+    assert local_view["projection"]["access"] == {
+        "discover": [f"user:{identity.user_id}"],
+        "read": [f"user:{identity.user_id}"],
+        "publish_state": "private",
+        "permission_hint": "local_workspace_owner_only",
+        "expires_at": "",
+    }
+    forged_projection = json.loads(
+        json.dumps(local_view["projection"])
+    )
+    forged_projection["access"]["discover"] = ["team:default-team"]
+    with pytest.raises(
+        ArtifactRecordConflict,
+        match="artifact_local_workspace_view_authority_invalid",
+    ):
+        registry.upsert_route_view(
+            ArtifactHandle(
+                record["local_artifact_id"],
+                record["record_revision"],
+                record["bindings"][0]["binding_id"],
+                record["source_version"]["full_content_digest"],
+            ),
+            ArtifactRouteView(
+                route_scope="project_context_assets",
+                scope_ref=local_view["scope_ref"],
+                projection=forged_projection,
+            ),
+        )
+    forged_endpoint_projection = json.loads(
+        json.dumps(local_view["projection"])
+    )
+    forged_endpoint_projection["source"]["owner_endpoint_id"] = (
+        "endpoint-forged"
+    )
+    with pytest.raises(
+        ArtifactRecordConflict,
+        match="artifact_local_workspace_view_principal_invalid",
+    ):
+        registry.upsert_route_view(
+            ArtifactHandle(
+                record["local_artifact_id"],
+                record["record_revision"],
+                record["bindings"][0]["binding_id"],
+                record["source_version"]["full_content_digest"],
+            ),
+            ArtifactRouteView(
+                route_scope="project_context_assets",
+                scope_ref=local_view["scope_ref"],
+                projection=forged_endpoint_projection,
+            ),
+        )
+    with pytest.raises(
+        ArtifactRecordConflict,
+        match="artifact_local_workspace_view_authority_invalid",
+    ):
+        registry.upsert_route_view(
+            ArtifactHandle(
+                record["local_artifact_id"],
+                record["record_revision"],
+                record["bindings"][0]["binding_id"],
+                record["source_version"]["full_content_digest"],
+            ),
+            ArtifactRouteView(
+                route_scope="project_context_assets",
+                scope_ref="scope_forged_governed",
+                projection=local_view["projection"],
+            ),
+        )
+    base = state.find_resource(record["local_artifact_id"])
+    assert base is not None
+    assert base.resource_id.startswith("lart_")
+    assert base.visibility == "private"
+
+
+def test_unpublished_base_becomes_missing_without_central_unregister(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(
+        "shared_context.plugin.extraction.materials.build_local_extraction_hints",
+        deterministic_hints,
+    )
+    monkeypatch.setenv(
+        "SHARED_CONTEXT_ROUTE_OPPORTUNITY_COALESCE_SECONDS",
+        "0",
+    )
+    project = tmp_path / "project"
+    project.mkdir()
+    source = project / "AGENTS.md"
+    source.write_text("# Rules\nAlways test.", encoding="utf-8")
+    state = LocalState(tmp_path / "home", tmp_path / "local-team")
+    identity = state.register_identity("gz1270")
+    workspace = state.enable_workspace(project)
+    engine = ProjectContextAssetExtractionEngine(
+        state,
+        scope_directory=GovernedScopeDirectory(state.paths),
+    )
+    first = engine.run_event(
+        ContextEvent(
+            identity.user_id,
+            "index_workspace",
+            "test",
+            workspace_path=str(project),
+        ),
+        identity,
+        workspace,
+        LocalPolicies(),
+    )
+    artifact_id = first["local_artifact_ids"][0]
+    source.unlink()
+
+    missing = engine.run_event(
+        ContextEvent(
+            identity.user_id,
+            "explicit_refresh",
+            "test",
+            workspace_path=str(project),
+            payload={"forced": True},
+        ),
+        identity,
+        workspace,
+        LocalPolicies(),
+    )
+    registry = LocalArtifactRegistry(state.paths.root)
+    record = registry.get_record(artifact_id)
+
+    assert missing["inventory_reconciliation"]["missing_count"] == 1
+    assert missing["inventory_reconciliation"]["artifact_command_ids"] == []
+    assert registry.list_commands() == []
+    assert record is not None
+    assert record["lifecycle_status"] == "missing"
+    assert record["route_views"] == {}
+    fingerprint_payload = json.loads(
+        (
+            tmp_path
+            / "home"
+            / "cache"
+            / "hashes"
+            / "source_fingerprints.json"
+        ).read_text(encoding="utf-8")
+    )
+    missing_operations = {
+        item["last_operation"]
+        for item in fingerprint_payload["items"].values()
+        if item.get("access_status") == "missing"
+    }
+    assert missing_operations == {"local_missing_view_deleted"}
+
+
+def test_governed_promotion_replaces_only_matching_local_workspace_view(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(
+        "shared_context.plugin.extraction.materials.build_local_extraction_hints",
+        deterministic_hints,
+    )
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "AGENTS.md").write_text(
+        "# Rules\nAlways test.",
+        encoding="utf-8",
+    )
+    state = LocalState(tmp_path / "home", tmp_path / "team")
+    identity = state.register_identity("gz1270")
+    workspace = state.enable_workspace(project, workspace_id="workspace-a")
+    engine = ProjectContextAssetExtractionEngine(
+        state,
+        scope_directory=GovernedScopeDirectory(state.paths),
+    )
+    result = engine.run_event(
+        ContextEvent(
+            identity.user_id,
+            "workspace_enabled",
+            "test",
+            workspace_path=str(project),
+        ),
+        identity,
+        workspace,
+        LocalPolicies(),
+    )
+    registry = LocalArtifactRegistry(state.paths.root)
+    record = registry.get_record(result["local_artifact_ids"][0])
+    assert record is not None
+    local_a = next(iter(record["route_views"].values()))
+    handle = ArtifactHandle(
+        record["local_artifact_id"],
+        record["record_revision"],
+        record["bindings"][0]["binding_id"],
+        record["source_version"]["full_content_digest"],
+    )
+
+    local_b_projection = json.loads(json.dumps(local_a["projection"]))
+    local_b_projection["workspace_id"] = "workspace-b"
+    local_b_metadata = local_b_projection["source"]["metadata"]
+    local_b_metadata["local_workspace_id"] = "workspace-b"
+    local_b_metadata["local_workspace_view_ref"] = (
+        local_workspace_artifact_view_ref("workspace-b")
+    )
+    registry.upsert_route_view(
+        handle,
+        ArtifactRouteView(
+            route_scope="project_context_assets",
+            scope_ref=local_workspace_artifact_view_ref("workspace-b"),
+            projection=local_b_projection,
+        ),
+    )
+
+    governed_projection = json.loads(json.dumps(local_a["projection"]))
+    governed_projection["visibility"] = "workspace"
+    governed_projection["status"] = "shared"
+    governed_projection["access"] = {
+        "discover": [f"user:{identity.user_id}", "workspace:workspace-a"],
+        "read": [f"user:{identity.user_id}", "workspace:workspace-a"],
+        "publish_state": "shared",
+        "permission_hint": "artifact_registry_grant_required",
+        "expires_at": "",
+    }
+    governed_metadata = governed_projection["source"]["metadata"]
+    governed_metadata["artifact_view_authority"] = (
+        CENTRAL_GOVERNED_ARTIFACT_VIEW_AUTHORITY
+    )
+    governed_metadata.pop("local_workspace_id", None)
+    governed_metadata.pop("local_workspace_view_ref", None)
+    governed_metadata["grant_scope_ref"] = "scope_project_a"
+    governed_metadata["grant_acl_version"] = 1
+    governed_metadata["grant_scope_lifecycle_epoch"] = 1
+    forged_governed = json.loads(json.dumps(governed_projection))
+    forged_governed["source"]["metadata"][
+        "artifact_view_authority"
+    ] = "forged_governed_view"
+    with pytest.raises(
+        ArtifactRecordConflict,
+        match="artifact_governed_view_promotion_authority_invalid",
+    ):
+        registry.upsert_route_view(
+            handle,
+            ArtifactRouteView(
+                route_scope="project_context_assets",
+                scope_ref="scope_project_a",
+                projection=forged_governed,
+            ),
+            replace_local_workspace_view=True,
+        )
+    before_promotion = registry.get_record(record["local_artifact_id"])
+    assert before_promotion is not None
+    assert {
+        item["scope_ref"]
+        for item in before_promotion["route_views"].values()
+    } == {
+        local_workspace_artifact_view_ref("workspace-a"),
+        local_workspace_artifact_view_ref("workspace-b"),
+    }
+    registry.upsert_route_view(
+        handle,
+        ArtifactRouteView(
+            route_scope="project_context_assets",
+            scope_ref="scope_project_a",
+            projection=governed_projection,
+        ),
+        replace_local_workspace_view=True,
+    )
+
+    promoted = registry.get_record(record["local_artifact_id"])
+    assert promoted is not None
+    assert {
+        item["scope_ref"] for item in promoted["route_views"].values()
+    } == {
+        "scope_project_a",
+        local_workspace_artifact_view_ref("workspace-b"),
+    }
 
 
 def test_route1_keeps_identity_when_full_version_changes(monkeypatch, tmp_path: Path) -> None:
@@ -219,9 +648,17 @@ def test_route1_rename_converges_through_pending_publish_move_and_republish(
                 command["command_id"],
                 "accept",
                 actor,
+                actor,
             )
         applied = local.apply_terminal_receipt(receipt)
         projections.append(str(applied["local_projection_status"]))
+
+    install_pending_artifact_grant(
+        central,
+        local,
+        actor,
+        artifact_id,
+    )
 
     catalog = central.catalog_reconcile(actor)["items"]
     local_record = local.get_record(artifact_id)

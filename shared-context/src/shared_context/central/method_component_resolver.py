@@ -5,6 +5,7 @@ from typing import Any
 
 from ..contracts.governance import AuthenticatedPrincipal
 from ..contracts.models import Identity
+from ..contracts.query import validate_search_query
 from ..contracts.utils import to_plain
 from .artifact_registry import AuthenticatedArtifactPrincipal, CentralArtifactRegistry
 from .broker import TeamBroker
@@ -44,8 +45,12 @@ class CentralMethodComponentResolver:
     ) -> Mapping[str, Any]:
         if operation not in COMPONENT_RESOLUTION_OPERATIONS:
             raise ValueError("component_resolution_operation_invalid")
-        if operation == "search" and not query.strip():
-            raise ValueError("component_resolution_query_required")
+        if operation == "search":
+            validate_search_query(
+                query,
+                allow_empty=False,
+                reason_prefix="component_resolution_query",
+            )
         if operation == "line_range" and (
             isinstance(start_line, bool)
             or not isinstance(start_line, int)

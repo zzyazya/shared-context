@@ -13,6 +13,11 @@ from ..contracts.utils import sha256_text, stable_id
 from .artifact_provenance import normalize_observation_path, record_artifact_observations
 from .conversation_attribution import is_quoted_or_forwarded_text
 from .conversation_inbox import INBOX_SCHEMA_VERSION
+from .conversation_identity import (
+    native_transcript_ref_id,
+    session_ref_id,
+    window_ref_id,
+)
 from .conversation_models import ResolverCoverage, SourceInventory, TranscriptChunk, TranscriptMessage, TranscriptSource
 from .execution_fence import ExecutionFence, noop_execution_guard
 
@@ -203,6 +208,15 @@ class JsonlAgentResolver:
                 if self.agent_name in {"codex", "claude-code"}
                 else []
             )
+            conversation_identity_refs = (
+                native_conversation_identity_refs(
+                    path,
+                    self.agent_name,
+                    execution_guard=guard,
+                )
+                if self.agent_name in {"codex", "claude-code"}
+                else {}
+            )
             guard()
             sources.append(
                 TranscriptSource(
@@ -230,6 +244,9 @@ class JsonlAgentResolver:
                         "runtime_injected_content_excluded": True,
                         "artifact_observations": artifact_observations,
                         "artifact_observation_mode": "transcript_tool_headers_only",
+                        "logical_conversation_identity_refs": (
+                            conversation_identity_refs
+                        ),
                     },
                 )
             )
@@ -334,6 +351,15 @@ class JsonlAgentResolver:
             if self.agent_name in {"codex", "claude-code"}
             else []
         )
+        conversation_identity_refs = (
+            native_conversation_identity_refs(
+                path,
+                self.agent_name,
+                execution_guard=guard,
+            )
+            if self.agent_name in {"codex", "claude-code"}
+            else {}
+        )
         fence.force()
         return TranscriptSource(
             source_id=source.source_id,
@@ -361,6 +387,9 @@ class JsonlAgentResolver:
                 "runtime_injected_content_excluded": True,
                 "artifact_observations": artifact_observations,
                 "artifact_observation_mode": "transcript_tool_headers_only",
+                "logical_conversation_identity_refs": (
+                    conversation_identity_refs
+                ),
             },
         )
 
@@ -919,6 +948,10 @@ class HookInboxResolver:
                 int(source_stat.st_mtime_ns) if source_stat is not None else 0
             )
             sources.append(
+                # A Hook source may be correlated only through opaque refs
+                # attested by the agent hook or a validated native transcript
+                # locator.  Raw text and content hashes are never correlation
+                # inputs.
                 TranscriptSource(
                     source_id=self.source_id(str(inbox_ref_id)),
                     agent_name=self.agent_name,
@@ -944,6 +977,18 @@ class HookInboxResolver:
                         "original_agent_name": str(item.get("agent_name", "unknown")),
                         "window_id_hash": str(item.get("window_id_hash", "")),
                         "session_id_hash": str(item.get("session_id_hash", "")),
+                        "session_identity_reliable": bool(
+                            item.get("session_identity_reliable", False)
+                        ),
+                        "window_identity_reliable": bool(
+                            item.get("window_identity_reliable", False)
+                        ),
+                        "native_transcript_ref_id": str(
+                            item.get("native_transcript_ref_id", "")
+                        ),
+                        "logical_conversation_identity_refs": (
+                            hook_conversation_identity_refs(item)
+                        ),
                         "evidence_window_start": str(item.get("first_observed_at", "")),
                         "evidence_window_end": str(item.get("last_observed_at", "")),
                         "retention_days": int(item.get("retention_days", 14) or 14),
@@ -1381,6 +1426,105 @@ def iter_jsonl(
                 if limit and yielded >= limit:
                     break
     guard()
+
+
+def native_conversation_identity_refs(
+    path: Path,
+    agent_name: str,
+    *,
+    execution_guard: Callable[[], None] | None = None,
+) -> dict[str, str]:
+    """Extract closed opaque identities that can be verified across surfaces.
+
+    The transcript path is already inside the resolver's trusted root.  Native
+    session/window ids are accepted only when the file presents one consistent
+    value; ambiguous files fail closed to the transcript-only identity.
+    """
+
+    guard = execution_guard or noop_execution_guard
+    guard()
+    refs = {
+        "native_transcript": native_transcript_ref_id(agent_name, path),
+    }
+    session_values: set[str] = set()
+    window_values: set[str] = set()
+    normalized_agent = str(agent_name).strip().lower()
+    for record in iter_jsonl(path, limit=100, execution_guard=guard):
+        guard()
+        record_type = str(record.get("type", "")).lower()
+        containers: list[dict[str, Any]] = [record]
+        if normalized_agent == "codex" and record_type == "session_meta":
+            payload = (
+                record.get("payload")
+                if isinstance(record.get("payload"), dict)
+                else {}
+            )
+            containers.insert(0, payload)
+        for container in containers:
+            guard()
+            session_value = first_identity_scalar(
+                container,
+                (
+                    "session_id",
+                    "sessionId",
+                    "conversation_id",
+                    "conversationId",
+                    *(('id',) if record_type == "session_meta" else ()),
+                ),
+            )
+            if session_value:
+                session_values.add(session_value)
+            window_value = first_identity_scalar(
+                container,
+                ("window_id", "windowId", "conversation_id", "conversationId"),
+            )
+            if window_value:
+                window_values.add(window_value)
+        if len(session_values) > 1 and len(window_values) > 1:
+            break
+    guard()
+    if len(session_values) == 1:
+        refs["session"] = session_ref_id(
+            agent_name,
+            next(iter(session_values)),
+        )
+    if len(window_values) == 1:
+        refs["window"] = window_ref_id(
+            agent_name,
+            next(iter(window_values)),
+        )
+    return refs
+
+
+def hook_conversation_identity_refs(item: dict[str, Any]) -> dict[str, str]:
+    """Return only hook identities whose provenance is explicitly reliable."""
+
+    refs: dict[str, str] = {}
+    transcript_ref = str(item.get("native_transcript_ref_id", ""))
+    if transcript_ref.startswith("transcript_"):
+        refs["native_transcript"] = transcript_ref
+    session_ref = str(item.get("session_id_hash", ""))
+    if bool(item.get("session_identity_reliable", False)) and session_ref.startswith(
+        "session_"
+    ):
+        refs["session"] = session_ref
+    window_ref = str(item.get("window_id_hash", ""))
+    if bool(item.get("window_identity_reliable", False)) and window_ref.startswith(
+        "window_"
+    ):
+        refs["window"] = window_ref
+    return refs
+
+
+def first_identity_scalar(
+    value: dict[str, Any],
+    keys: tuple[str, ...],
+) -> str:
+    for key in keys:
+        candidate = value.get(key)
+        if isinstance(candidate, (str, int)) and str(candidate).strip():
+            return str(candidate)
+    return ""
 
 
 def _guarded_source_sort_key(

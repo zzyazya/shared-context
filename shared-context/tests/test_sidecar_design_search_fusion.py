@@ -1,0 +1,342 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from shared_context.plugin.sidecar import (
+    LocalSidecar,
+    context_pack_load_state,
+    exact_local_canonical_pack_suppressions,
+    merge_candidate_payloads,
+)
+
+
+def test_context_pack_load_state_never_conflates_remote_body_and_local_path() -> None:
+    local = context_pack_load_state(
+        {
+            "loaded_resources": [],
+            "local_file_references": [{"resource_id": "aview_local"}],
+            "skipped_resources": [],
+        }
+    )
+    assert local == {
+        "load_status": "local_read_required",
+        "remote_content_loaded_count": 0,
+        "local_file_read_required_count": 1,
+        "skipped_resource_count": 0,
+        "remote_content_loaded": False,
+        "local_read_required": True,
+    }
+
+    remote = context_pack_load_state(
+        {
+            "loaded_resources": [{"resource_id": "cview_remote"}],
+            "local_file_references": [],
+            "skipped_resources": [],
+        }
+    )
+    assert remote == {
+        "load_status": "loaded_remote",
+        "remote_content_loaded_count": 1,
+        "local_file_read_required_count": 0,
+        "skipped_resource_count": 0,
+        "remote_content_loaded": True,
+        "local_read_required": False,
+    }
+
+
+def test_rank_fusion_preserves_central_order_without_confidence() -> None:
+    central = [
+        {"resource_id": "canonical_a", "title": "A"},
+        {"resource_id": "canonical_b", "title": "B"},
+    ]
+    local = [
+        {
+            "resource_id": "local_c",
+            "title": "C",
+            "confidence": 99.0,
+        }
+    ]
+
+    merged = merge_candidate_payloads(local, central, 10)
+
+    ids = [item["resource_id"] for item in merged]
+    assert ids.index("canonical_a") < ids.index("canonical_b")
+    assert all(item["rank_score"] > 0 for item in merged)
+    assert merged[0]["rank_sources"] == [
+        {"source": "central", "rank": 1}
+    ]
+
+
+class ExactArtifactRegistry:
+    def __init__(self, *, digest: str = "sha256:exact") -> None:
+        self.digest = digest
+        self.bulk_calls = 0
+
+    def get_canonical_view_binding(self, artifact_view_id: str):
+        assert artifact_view_id == "aview_exact"
+        return {
+            "artifact_view_id": "aview_exact",
+            "artifact_view_revision": 3,
+            "accepted_local_record_revision": 5,
+            "canonical_resource_id": "cart_exact",
+            "canonical_view_id": "cview_exact",
+            "canonical_record_revision": 7,
+            "canonical_view_revision": 9,
+            "canonical_content_digest": self.digest,
+            "view_scope_ref": "project:workspace-a",
+            "status": "bound",
+        }
+
+    def get_route_view(self, artifact_view_id: str):
+        assert artifact_view_id == "aview_exact"
+        return {
+            "artifact_view_id": "aview_exact",
+            "view_revision": 3,
+            "source_record_revision": 5,
+            "full_content_digest": self.digest,
+            "lifecycle_status": "active",
+        }
+
+    def get_exact_canonical_view_bindings(self, artifact_view_ids: list[str]):
+        self.bulk_calls += 1
+        if "aview_exact" not in artifact_view_ids:
+            return {}
+        binding = self.get_canonical_view_binding("aview_exact")
+        binding.update(
+            {
+                "local_view_revision": 3,
+                "local_source_record_revision": 5,
+                "local_content_digest": self.digest,
+                "local_view_lifecycle_status": "active",
+            }
+        )
+        return {"aview_exact": binding}
+
+
+def test_exact_route1_local_and_canonical_candidates_fuse_to_local_primary() -> None:
+    local = [
+        {
+            "resource_id": "aview_exact",
+            "artifact_view_id": "aview_exact",
+            "local_artifact_id": "lart_exact",
+            "title": "Local title",
+            "summary": "local summary",
+            "risk_flags": [],
+        }
+    ]
+    central = [
+        {
+            "resource_id": "cview_exact",
+            "title": "Central title",
+            "recommend_reason": "central steward match",
+            "source": {
+                "metadata": {
+                    "central_directory_class": "project-rules",
+                    "central_risk_flags": ["contains_commands"],
+                    "central_applicability": ["workspace-a"],
+                    "central_anti_applicability": ["other workspace"],
+                }
+            },
+            "content_index": {
+                "summary": "central governed summary",
+                "tags": ["governed"],
+                "intents": ["load rules"],
+            },
+            "exact_selector": {
+                "selector_version": "exact_resource_selector.v1",
+                "plane": "artifact",
+                "resource_id": "cview_exact",
+                "canonical_resource_id": "cart_exact",
+                "canonical_view_id": "cview_exact",
+                "canonical_record_revision": 7,
+                "canonical_view_revision": 9,
+                "content_digest": "sha256:exact",
+                "scope_ref": "project:workspace-a",
+            },
+        }
+    ]
+
+    registry = ExactArtifactRegistry()
+    merged = merge_candidate_payloads(
+        local,
+        central,
+        10,
+        local_artifact_registry=registry,  # type: ignore[arg-type]
+    )
+
+    assert len(merged) == 1
+    candidate = merged[0]
+    assert candidate["resource_id"] == "aview_exact"
+    assert candidate["summary"] == "central governed summary"
+    assert candidate["candidate_identity"] == (
+        "exact_local_artifact_with_canonical_governance"
+    )
+    assert candidate["central_read_fallback"]["resource_id"] == "cview_exact"
+    assert candidate["central_read_fallback"]["exact_selector"]["plane"] == (
+        "artifact"
+    )
+    assert "exact_selector" not in candidate
+    assert candidate["rank_sources"] == [
+        {"source": "central", "rank": 1},
+        {"source": "local", "rank": 1},
+    ]
+    assert registry.bulk_calls == 1
+
+
+def test_stale_route1_binding_does_not_fuse_candidates() -> None:
+    local = [
+        {
+            "resource_id": "aview_exact",
+            "artifact_view_id": "aview_exact",
+        }
+    ]
+    central = [
+        {
+            "resource_id": "cview_exact",
+            "exact_selector": {
+                "plane": "artifact",
+                "resource_id": "cview_exact",
+                "canonical_resource_id": "cart_exact",
+                "canonical_view_id": "cview_exact",
+                "canonical_record_revision": 7,
+                "canonical_view_revision": 9,
+                "content_digest": "sha256:newer",
+                "scope_ref": "project:workspace-a",
+            },
+        }
+    ]
+
+    merged = merge_candidate_payloads(
+        local,
+        central,
+        10,
+        local_artifact_registry=ExactArtifactRegistry(),  # type: ignore[arg-type]
+    )
+
+    assert {item["resource_id"] for item in merged} == {
+        "aview_exact",
+        "cview_exact",
+    }
+
+
+def test_context_pack_suppresses_exact_canonical_duplicate_in_any_input_order() -> None:
+    selector = {
+        "selector_version": "exact_resource_selector.v1",
+        "plane": "artifact",
+        "resource_id": "cview_exact",
+        "canonical_resource_id": "cart_exact",
+        "canonical_view_id": "cview_exact",
+        "canonical_record_revision": 7,
+        "canonical_view_revision": 9,
+        "content_digest": "sha256:exact",
+        "scope_ref": "project:workspace-a",
+    }
+
+    for resource_ids in (
+        ["cview_exact", "aview_exact"],
+        ["aview_exact", "cview_exact"],
+    ):
+        assert exact_local_canonical_pack_suppressions(
+            resource_ids,
+            {"cview_exact": selector},
+            ExactArtifactRegistry(),  # type: ignore[arg-type]
+        ) == {"cview_exact": "aview_exact"}
+
+
+def test_candidate_fusion_bulk_loads_bindings_once_for_large_lists() -> None:
+    registry = ExactArtifactRegistry()
+    local = [
+        {
+            "resource_id": "aview_exact" if index == 0 else f"aview_{index}",
+            "artifact_view_id": (
+                "aview_exact" if index == 0 else f"aview_{index}"
+            ),
+        }
+        for index in range(100)
+    ]
+    central = [
+        {
+            "resource_id": "cview_exact" if index == 0 else f"cview_{index}",
+            "exact_selector": (
+                {
+                    "plane": "artifact",
+                    "resource_id": "cview_exact",
+                    "canonical_resource_id": "cart_exact",
+                    "canonical_view_id": "cview_exact",
+                    "canonical_record_revision": 7,
+                    "canonical_view_revision": 9,
+                    "content_digest": "sha256:exact",
+                    "scope_ref": "project:workspace-a",
+                }
+                if index == 0
+                else {}
+            ),
+        }
+        for index in range(100)
+    ]
+
+    merged = merge_candidate_payloads(
+        local,
+        central,
+        250,
+        local_artifact_registry=registry,  # type: ignore[arg-type]
+    )
+
+    assert registry.bulk_calls == 1
+    assert len(merged) == 199
+
+
+def test_sidecar_transparently_returns_design_judgment_degradation(
+    tmp_path: Path,
+) -> None:
+    workspace_root = tmp_path / "project"
+    workspace_root.mkdir()
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.state.register_identity("gz1001", team_id="team")
+    sidecar.state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    sidecar.recommender.recommend = lambda *_args, **_kwargs: []  # type: ignore[method-assign]
+    judgment = {
+        "status": "skipped",
+        "reason": "central_design_llm_unavailable",
+        "semantic_judgment_completed": False,
+        "candidate_count": 2,
+    }
+    central_result = {
+        "status": "ok",
+        "resources": [
+            {"resource_id": "canonical_a", "title": "A"},
+            {"resource_id": "canonical_b", "title": "B"},
+        ],
+        "catalog_version": "generated:1",
+        "permission_version": "permission:1",
+        "search_engine": "central",
+        "query_plan": {"question_types": ["design_rationale"]},
+        "source_statistics": {
+            "generic": {},
+            "artifact": {},
+            "generated": {},
+        },
+        "truncated": False,
+        "design_evolution_judgment": judgment,
+    }
+    sidecar._central_search_resources = (  # type: ignore[method-assign]
+        lambda *_args, **_kwargs: (
+            central_result,
+            {"status": "refreshed"},
+        )
+    )
+
+    result = sidecar.recommend_context_resources(
+        query="为什么这样设计",
+        workspace_path=str(workspace_root),
+    )
+
+    assert result["design_evolution_judgment"] == judgment
+    assert result["central_search"]["design_evolution_judgment"] == judgment
+    assert [item["resource_id"] for item in result["resources"]] == [
+        "canonical_a",
+        "canonical_b",
+    ]

@@ -7,6 +7,12 @@ from ...contracts.governance import (
     GovernedScopeDirectory,
 )
 from ...contracts.utils import sha256_text, stable_id
+from ...contracts.user_components import (
+    apply_canonical_binding_to_local_components,
+    bind_canonical_component,
+    canonical_component_contract_hash,
+    replace_method_component_section,
+)
 from ..generated_assets import (
     GeneratedChangeProposal,
     GeneratedProposalOutbox,
@@ -17,13 +23,7 @@ from .adapters import (
     UserArtifactRegistryAdapter,
     artifact_candidate_ref,
 )
-from .components import (
-    apply_canonical_binding_to_local_components,
-    bind_canonical_component,
-    canonical_component_contract_hash,
-    knowledge_card_from_local_asset,
-    replace_method_component_section,
-)
+from .components import knowledge_card_from_local_asset
 from .engine import (
     build_proposal,
     canonical_safe_method_component_refs,

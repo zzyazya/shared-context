@@ -19,7 +19,13 @@ from ...contracts.artifact_access import (
 )
 from ...contracts.models import LocalPolicies
 from ...contracts.paths import ContextPaths
+from ...contracts.config import llm_budget_config, load_runtime_config
 from ...contracts.utils import now_iso, sha256_text, stable_id
+from ...contracts.user_components import (
+    apply_canonical_binding_to_local_components,
+    bind_canonical_component,
+    replace_method_component_section,
+)
 from ..generated_assets import (
     GeneratedAssetConflictError,
     GeneratedAssetNotFoundError,
@@ -46,12 +52,7 @@ from .admission import (
     sanitize_relations,
     string_list,
 )
-from .components import (
-    apply_canonical_binding_to_local_components,
-    bind_canonical_component,
-    knowledge_card_from_local_asset,
-    replace_method_component_section,
-)
+from .components import knowledge_card_from_local_asset
 from .engine import (
     build_proposal,
     canonical_safe_method_component_refs,
@@ -3368,6 +3369,13 @@ class UserKnowledgeCommandService:
                     generated["route_decision_code"]
                 ),
                 binding_action=str(generated["binding_action"]),
+                owner_user_id=str(generated["owner_user_id"]),
+                origin_endpoint_id=str(
+                    generated["origin_endpoint_id"]
+                ),
+                local_resource_id=str(generated["local_resource_id"]),
+                local_revision=int(generated["local_revision"]),
+                local_content_hash=str(generated["local_content_hash"]),
                 canonical_resource_id=str(
                     generated["canonical_resource_id"]
                 ),
@@ -3755,7 +3763,7 @@ class UserKnowledgeCommandService:
             reservation_id=reservation_id,
             estimated_input_tokens=input_tokens,
             estimated_output_tokens=OWNER_DRAFT_MAX_COMPLETION_TOKENS,
-            **explicit_owner_budget_limits(),
+            **explicit_owner_budget_limits(self.store.paths),
         )
 
     def _validate_owner_llm_draft(
@@ -4649,7 +4657,15 @@ def validate_scope_expansion(
             raise ValueError("scope_expansion_requires_safe_owner_transfer")
 
 
-def reserved_explicit_owner_calls_per_day() -> int:
+def reserved_explicit_owner_calls_per_day(
+    paths: ContextPaths | None = None,
+) -> int:
+    if paths is not None:
+        return int(
+            llm_budget_config(load_runtime_config(paths))[
+                "explicit_owner_daily_calls"
+            ]
+        )
     raw = os.environ.get(
         "SHARED_CONTEXT_USER_DISTILLATION_EXPLICIT_OWNER_CALLS_PER_DAY",
         str(DEFAULT_RESERVED_EXPLICIT_OWNER_CALLS_PER_DAY),
@@ -4660,7 +4676,20 @@ def reserved_explicit_owner_calls_per_day() -> int:
         return DEFAULT_RESERVED_EXPLICIT_OWNER_CALLS_PER_DAY
 
 
-def explicit_owner_budget_limits() -> dict[str, int]:
+def explicit_owner_budget_limits(
+    paths: ContextPaths | None = None,
+) -> dict[str, int]:
+    if paths is not None:
+        budget = llm_budget_config(load_runtime_config(paths))
+        return {
+            "max_calls_per_day": int(budget["explicit_owner_daily_calls"]),
+            "max_input_tokens_per_day": int(
+                budget["explicit_owner_daily_input_tokens"]
+            ),
+            "max_output_tokens_per_day": int(
+                budget["explicit_owner_daily_output_tokens"]
+            ),
+        }
     return {
         "max_calls_per_day": reserved_explicit_owner_calls_per_day(),
         "max_input_tokens_per_day": _positive_env_limit(

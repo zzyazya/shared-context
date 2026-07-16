@@ -11,6 +11,7 @@ from typing import Any
 from ..contracts.audit import AuditLog
 from ..contracts.auth import AuthManager
 from ..contracts.models import LocalPolicies, ReadResult, ResourceManifest, WorkspaceRecord
+from ..contracts.query import validate_search_query
 from .artifact_registry import (
     ArtifactPermissionDenied,
     ArtifactRecordConflict,
@@ -483,6 +484,15 @@ class OwnerLocalSidecar:
                 for key in ("start_line", "line_count", "max_results")
             ):
                 raise OwnerReadCapabilityError("owner_read_slice_parameters_invalid")
+            if operation == "search":
+                try:
+                    validate_search_query(
+                        request.get("query"),
+                        allow_empty=False,
+                        reason_prefix="owner_read_query",
+                    )
+                except ValueError as exc:
+                    raise OwnerReadCapabilityError(str(exc)) from exc
         else:
             raise OwnerReadCapabilityError("owner_read_request_kind_invalid")
         if str(capability.get("operation", "")) != operation:

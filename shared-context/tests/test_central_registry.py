@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+import threading
+from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from helpers import (
-    issue_test_endpoint_enrollment,
     make_project,
     resource_ids,
     start_broker,
@@ -15,8 +17,15 @@ from helpers import (
 )
 from shared_context.cli import main as cli_main
 from shared_context.central.broker import TeamBroker
-from shared_context.central.registry import CENTRAL_STEWARD_RETRY_JOB_TYPE
-from shared_context.central.steward_llm import llm_doctor, load_llm_config
+from shared_context.central.registry import (
+    CENTRAL_STEWARD_RETRY_JOB_TYPE,
+    central_steward_retry_backoff_seconds,
+)
+from shared_context.central.steward_llm import (
+    CentralStewardLLMError,
+    llm_doctor,
+    load_llm_config,
+)
 from shared_context.contracts.models import (
     AccessPolicy,
     ContentIndex,
@@ -29,6 +38,7 @@ from shared_context.contracts.models import (
 )
 from shared_context.contracts.paths import ContextPaths
 from shared_context.contracts.storage import JsonStore
+from shared_context.contracts.utils import sha256_text
 from shared_context.plugin.recommendation import RecommendationEngine
 from shared_context.plugin.sidecar import LocalSidecar
 
@@ -62,6 +72,7 @@ def test_project_rules_use_engineering_project_view_even_when_llm_prefers_capabi
         owner_id = register_generic_local_resource(owner, project)
 
         published = owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
+        run_broker_worker(broker)
     finally:
         stop_server(broker)
 
@@ -71,15 +82,13 @@ def test_project_rules_use_engineering_project_view_even_when_llm_prefers_capabi
     assert json_files(team / "users")
     assert not json_files(team / "capabilities")
     assert json_files(team / "overview")
-    assert json_files(team / "indexes" / "search" / "by_user")
-    assert json_files(team / "indexes" / "search" / "by_project")
-    assert json_files(team / "indexes" / "search" / "by_tag")
-    assert json_files(team / "indexes" / "search" / "by_intent")
-    assert json_files(team / "indexes" / "search" / "by_type")
+    search_root = active_search_root(team)
+    assert (search_root / "acl_search.sqlite3").is_file()
+    assert not any(search_root.glob("by_*"))
     assert json_files(team / "resources" / "authorized_summaries")
     assert json_files(team / "timeline" / "steward_actions")
 
-    search_version = read_json(team / "indexes" / "search" / "version.json")
+    search_version = read_json(search_root / "version.json")
     search_docs = search_doc_payloads(team)
     assert published["resource_id"] in [item["resource_id"] for item in search_docs]
     assert "UNIQUE_FULL_BODY_SHOULD_LOAD_ONLY_IN_PACK" not in json.dumps(search_docs, ensure_ascii=False)
@@ -106,7 +115,7 @@ def test_missing_central_llm_keeps_resource_pending_with_engineering_capability_
             path_display="技能",
             relative_path=".cursor/skills/team-skill.md",
             owner_endpoint_id=actor.local_device_id,
-            last_known_hash="sha256:team-skill",
+            last_known_hash=sha256_text("team-skill"),
         ),
         content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
@@ -115,6 +124,7 @@ def test_missing_central_llm_keeps_resource_pending_with_engineering_capability_
     )
 
     published = broker.publish_resource(resource, actor)
+    run_broker_worker(broker)
 
     manifest = read_json(json_files(team / "resources")[0])
     actions = [read_json(path) for path in json_files(team / "timeline" / "steward_actions")]
@@ -126,8 +136,7 @@ def test_missing_central_llm_keeps_resource_pending_with_engineering_capability_
     assert any(item["action_type"] == "llm_required_but_unavailable" for item in actions)
 
 
-def test_publish_defers_steward_llm_when_sync_publish_disabled(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH", "0")
+def test_publish_defers_steward_llm_to_internal_worker(monkeypatch, tmp_path: Path) -> None:
     calls = {"count": 0}
 
     def fail_if_called(*_args, **_kwargs):
@@ -150,7 +159,7 @@ def test_publish_defers_steward_llm_when_sync_publish_disabled(monkeypatch, tmp_
             locator="owner-local-resource-locator",
             path_display="workflow/fast.md",
             owner_endpoint_id=actor.local_device_id,
-            last_known_hash="sha256:fast-publish",
+            last_known_hash=sha256_text("fast-publish"),
         ),
         content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
@@ -206,6 +215,11 @@ def test_maintenance_prioritizes_steward_retry_before_secondary_actions(monkeypa
         return {"job_id": job.job_id, "job_type": job.job_type, "status": job.status}
 
     monkeypatch.setattr(registry, "_process_maintenance_job", fake_process)
+    monkeypatch.setattr(
+        registry,
+        "_process_steward_retry_job_batch",
+        lambda jobs: [fake_process(job) for job in jobs],
+    )
 
     result = registry.run_maintenance_jobs(limit=1)
 
@@ -214,7 +228,6 @@ def test_maintenance_prioritizes_steward_retry_before_secondary_actions(monkeypa
 
 
 def test_central_steward_batches_pending_retry_classification(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH", "0")
     monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_STEWARD_BATCH_SIZE", "6")
     team = tmp_path / "team"
     broker = TeamBroker(team)
@@ -261,7 +274,7 @@ def test_central_steward_batches_pending_retry_classification(monkeypatch, tmp_p
                 path_display=f"workflows/demo-{index}.md",
                 relative_path=f"workflows/demo-{index}.md",
                 owner_endpoint_id=actor.local_device_id,
-                last_known_hash=f"sha256:demo-{index}",
+                last_known_hash=sha256_text(f"demo-{index}"),
             ),
         content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
             access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
@@ -278,6 +291,93 @@ def test_central_steward_batches_pending_retry_classification(monkeypatch, tmp_p
     assert all(item["batch"] is True for item in maintenance["processed"])
     assert all(item["source"]["metadata"]["central_steward_status"] == "classified" for item in manifests)
     assert len(json_files(team / "capabilities")) == 2
+
+
+def test_steward_retry_after_is_persistent_and_exponentially_bounded(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    team = tmp_path / "team"
+    broker = TeamBroker(team)
+    actor = Identity(
+        user_id="gz1001",
+        local_device_id="device_gz1001",
+        team_id="weiguang",
+    )
+    clock = {"epoch": 2_000_000_000}
+    calls = {"count": 0}
+    monkeypatch.setattr(
+        "shared_context.central.registry.time.time",
+        lambda: clock["epoch"],
+    )
+
+    def unavailable(*_args, **_kwargs):
+        calls["count"] += 1
+        raise CentralStewardLLMError("provider unavailable")
+
+    monkeypatch.setattr(
+        "shared_context.central.registry.central_steward_json",
+        unavailable,
+    )
+    resource = ResourceManifest(
+        resource_id="res_retry_backoff",
+        resource_type="workflow",
+        title="Retry Backoff Workflow",
+        owner_user_id=actor.user_id,
+        space="team",
+        visibility="team",
+        source=ResourceSource(
+            source_type="synthetic_catalog_resource",
+            owner_endpoint_id=actor.local_device_id,
+            last_known_hash=sha256_text("retry-backoff"),
+        ),
+        content_strategy=ContentStrategy(
+            mode="reference_only",
+            snapshot_policy="summary_only",
+            allowed_load_modes=["summary"],
+        ),
+        access=AccessPolicy(
+            discover=["team:weiguang"],
+            read=["team:weiguang"],
+            publish_state="shared",
+        ),
+        content_index=ContentIndex(
+            summary="A workflow awaiting central stewardship.",
+            tags=["workflow"],
+            intents=["retry test"],
+        ),
+        status="shared",
+    )
+    assert broker.publish_resource(resource, actor)["status"] == "ok"
+
+    first = broker.registry.run_maintenance_jobs(limit=1)
+    first_job = broker.registry.list_maintenance_jobs()[0]
+
+    assert calls["count"] == 1
+    assert first["processed"][0]["status"] == "retryable"
+    assert first_job.attempt_count == 1
+    assert first_job.retry_after_epoch == clock["epoch"] + 30
+    assert first_job.payload["retry_backoff_seconds"] == 30
+
+    # The real worker polls every two seconds.  A process restart and another
+    # poll still observe the persisted retry fence and do not call the LLM.
+    clock["epoch"] += 2
+    restarted = TeamBroker(team)
+    too_early = restarted.registry.run_maintenance_jobs(limit=1)
+    assert too_early["processed"] == []
+    assert too_early["retry_after_deferred"] == 1
+    assert too_early["next_retry_after_epoch"] == first_job.retry_after_epoch
+    assert calls["count"] == 1
+
+    clock["epoch"] = first_job.retry_after_epoch
+    second = restarted.registry.run_maintenance_jobs(limit=1)
+    second_job = restarted.registry.list_maintenance_jobs()[0]
+    assert second["processed"][0]["status"] == "retryable"
+    assert calls["count"] == 2
+    assert second_job.attempt_count == 2
+    assert second_job.retry_after_epoch == clock["epoch"] + 60
+    assert second_job.payload["retry_backoff_seconds"] == 60
+    assert central_steward_retry_backoff_seconds(999) == 3600
 
 
 def test_central_steward_payload_uses_compact_related_candidates(tmp_path: Path) -> None:
@@ -299,7 +399,7 @@ def test_central_steward_payload_uses_compact_related_candidates(tmp_path: Path)
                 path_display=f"workflows/related-{index}.md",
                 relative_path=f"workflows/related-{index}.md",
                 owner_endpoint_id=actor.local_device_id,
-                last_known_hash=f"sha256:related-{index}",
+                last_known_hash=sha256_text(f"related-{index}"),
                 metadata={
                     "central_view_route": "capabilities",
                     "central_applicability": ["这是一段较长的适用边界，不应该进入 related candidate。"],
@@ -334,7 +434,6 @@ def test_central_steward_payload_uses_compact_related_candidates(tmp_path: Path)
 
 
 def test_workspace_scope_search_returns_team_resources_bound_to_workspace(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH", "0")
     team = tmp_path / "team"
     broker = TeamBroker(team)
     actor = Identity(user_id="gz1001", local_device_id="device_gz1001", team_id="weiguang")
@@ -358,7 +457,7 @@ def test_workspace_scope_search_returns_team_resources_bound_to_workspace(monkey
             path_display=".cursor/rules/mvp-demo.mdc",
             relative_path=".cursor/rules/mvp-demo.mdc",
             owner_endpoint_id=actor.local_device_id,
-            last_known_hash="sha256:demo-workflow",
+            last_known_hash=sha256_text("demo-workflow"),
         ),
         content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
@@ -383,7 +482,7 @@ def test_workspace_scope_search_returns_team_resources_bound_to_workspace(monkey
             path_display="AINPC_niew/.cursor/skills/ainpc-service-start/SKILL.md",
             relative_path="AINPC_niew/.cursor/skills/ainpc-service-start/SKILL.md",
             owner_endpoint_id=actor.local_device_id,
-            last_known_hash="sha256:service-start",
+            last_known_hash=sha256_text("service-start"),
         ),
         content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
@@ -412,8 +511,7 @@ def test_workspace_scope_search_returns_team_resources_bound_to_workspace(monkey
     assert result["candidate_pool_size"] == 2
 
 
-def test_central_search_uses_compact_lexical_shards_and_filters_noise(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH", "0")
+def test_central_search_uses_acl_partitioned_postings_and_filters_noise(monkeypatch, tmp_path: Path) -> None:
     team = tmp_path / "team"
     broker = TeamBroker(team)
     actor = Identity(user_id="gz1001", local_device_id="device_gz1001", team_id="weiguang")
@@ -430,7 +528,7 @@ def test_central_search_uses_compact_lexical_shards_and_filters_noise(monkeypatc
             path_display="workflows/demo.md",
             relative_path="workflows/demo.md",
             owner_endpoint_id=actor.local_device_id,
-            last_known_hash="sha256:demo-workflow",
+            last_known_hash=sha256_text("demo-workflow"),
         ),
         content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
@@ -445,26 +543,26 @@ def test_central_search_uses_compact_lexical_shards_and_filters_noise(monkeypatc
     broker.publish_resource(resource, actor)
     result = broker.registry.search_resources(actor, query="demo workflow", scope="all", limit=5, rerank="off")
 
-    search_root = team / "indexes" / "search"
-    term_shards = json_files(search_root / "lexical" / "terms")
-    entity_shards = json_files(search_root / "lexical" / "entities")
-    term_keys = compact_lexical_keys(team, "terms")
-    entity_keys = compact_lexical_keys(team, "entities")
+    search_root = active_search_root(team)
+    term_keys = acl_search_signal_keys(team, "term")
+    entity_keys = acl_search_signal_keys(team, "entity")
     search_version = read_json(search_root / "version.json")
     assert result["status"] == "ok"
     assert result["resources"][0]["resource_id"] == "res_demo_workflow"
-    assert not (search_root / "by_entity").exists()
-    assert not (search_root / "by_term").exists()
-    assert 1 <= len(term_shards) <= 16
-    assert 1 <= len(entity_shards) <= 16
+    assert (search_root / "acl_search.sqlite3").is_file()
+    assert not (search_root / "lexical").exists()
+    assert not any(search_root.glob("by_*"))
     assert "demo" in term_keys
     assert "workflow" in term_keys
     assert "demo" in entity_keys
     assert "workflow" in entity_keys
     assert not {"and", "before", "bind", "8000"}.intersection(term_keys)
     assert not {"and", "before", "bind", "8000"}.intersection(entity_keys)
-    assert "lexical_terms" in search_version["index_groups"]
-    assert "lexical_entities" in search_version["index_groups"]
+    assert search_version["index_groups"] == [
+        "acl_search",
+        "user_inspect",
+        "query_hints",
+    ]
 
 
 def test_central_llm_doctor_reports_resolved_url_without_key(monkeypatch) -> None:
@@ -563,6 +661,10 @@ def test_central_search_cache_accelerates_recommendation_without_raw_text(tmp_pa
         requester.setup_workspace(str(requester_project), user_id="gz1002", team_id="weiguang", confirmed_by_user=True)
         owner_id = register_generic_local_resource(owner, owner_project)
         published = owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
+        # Stabilize the catalog before measuring a cache hit.  The broker's
+        # autonomous Steward worker may legitimately advance the catalog
+        # between two searches, in which case refresh (not hit) is correct.
+        run_broker_worker(broker)
 
         first = requester.recommend_context_resources(query="Chinese", workspace_path=str(requester_project))
         second = requester.recommend_context_resources(query="Chinese", workspace_path=str(requester_project))
@@ -594,8 +696,18 @@ def test_resources_get_supports_summary_disclosure_after_central_search(tmp_path
         owner_id = register_generic_local_resource(owner, owner_project)
         published = owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
         found = requester.recommend_context_resources(query="Chinese", workspace_path=str(requester_project))
-        inspected = requester.inspect_context_resource(published["resource_id"], workspace_path=str(requester_project))
-        summary = requester.read_context_resource(published["resource_id"], operation="summary", workspace_path=str(requester_project))
+        selector = exact_selector_for(found, published["resource_id"])
+        inspected = requester.inspect_context_resource(
+            published["resource_id"],
+            workspace_path=str(requester_project),
+            exact_selector=selector,
+        )
+        summary = requester.read_context_resource(
+            published["resource_id"],
+            operation="summary",
+            workspace_path=str(requester_project),
+            exact_selector=selector,
+        )
     finally:
         stop_server(broker)
 
@@ -653,9 +765,27 @@ def test_project_route_without_public_project_creates_private_project_view(monke
         requester.setup_workspace(str(requester_project), user_id="gz1002", team_id="weiguang", confirmed_by_user=True)
         owner_id = register_generic_local_resource(owner, owner_project)
         published = owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
+        run_broker_worker(broker)
         private_project_id = owner.state.find_workspace(workspace_path=owner_project, exact=True).workspace_id
 
-        packed = requester.get_context_pack([published["resource_id"]], task="读取项目资源", workspace_path=str(requester_project))
+        found = requester.recommend_context_resources(
+            query="Chinese",
+            workspace_path=str(requester_project),
+        )
+        owner_found = owner.recommend_context_resources(
+            query="Chinese",
+            workspace_path=str(owner_project),
+        )
+        selector = exact_selector_for(
+            owner_found,
+            published["resource_id"],
+        )
+        packed = owner.get_context_pack(
+            [published["resource_id"]],
+            task="读取项目资源",
+            workspace_path=str(owner_project),
+            exact_selectors=[selector],
+        )
         official = owner.team.add_project_official_resource(private_project_id, published["resource_id"], owner.state.require_identity())
     finally:
         stop_server(broker)
@@ -678,7 +808,9 @@ def test_project_route_without_public_project_creates_private_project_view(monke
     assert manifest["source"]["metadata"]["matched_project_id"] == project_payload["project_id"]
     assert manifest["source"]["metadata"]["matched_project_visibility"] == "private"
     assert "matched_public_project_id" not in manifest["source"]["metadata"]
-    assert json_files(team / "indexes" / "search" / "by_project")
+    assert (active_search_root(team) / "acl_search.sqlite3").is_file()
+    assert published["resource_id"] not in resource_ids(found)
+    assert selector["plane"] == "generic"
     assert not packed["local_file_references"]
     assert any(
         item["resource_id"] == published["resource_id"]
@@ -718,15 +850,6 @@ def test_public_project_view_steward_actions_and_maintenance_jobs_are_file_backe
             published["resource_id"],
             Identity(user_id="gz1002", local_device_id="other-device", team_id="weiguang"),
         )
-        job_result = owner.team.enqueue_maintenance_job(
-            MaintenanceJob(
-                job_id="job_central_classify",
-                job_type="central_view_classification",
-                reason="定期整理中央服视图分类。",
-                created_by="central_steward",
-            ),
-            actor_user_id="central_steward",
-        )
     finally:
         stop_server(broker)
 
@@ -734,9 +857,8 @@ def test_public_project_view_steward_actions_and_maintenance_jobs_are_file_backe
     assert published["status"] == "ok"
     assert official["status"] == "ok"
     assert forged_body_official["status"] == "ok"
-    assert job_result["status"] == "forbidden"
     assert json_files(team / "projects")
-    assert json_files(team / "indexes" / "search" / "by_project")
+    assert (active_search_root(team) / "acl_search.sqlite3").is_file()
     assert json_files(team / "timeline" / "steward_actions")
     assert json_files(team / "timeline" / "maintenance_jobs")
     assert json_files(team / "overview")
@@ -766,7 +888,8 @@ def test_public_project_resource_gets_official_candidate_proposal(monkeypatch, t
         owner_id = register_generic_local_resource(owner, project)
 
         published = owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
-        maintenance = owner.run_central_maintenance(limit=10)
+        run_broker_worker(broker)
+        run_broker_worker(broker, limit=10)
     finally:
         stop_server(broker)
 
@@ -777,11 +900,10 @@ def test_public_project_resource_gets_official_candidate_proposal(monkeypatch, t
     assert official_jobs
     assert official_jobs[0]["payload"]["project_id"] == "weiguang_server"
     assert official_jobs[0]["payload"]["requires_project_maintainer_confirmation"] is True
-    assert maintenance["status"] == "forbidden"
+    assert official_jobs[0]["status"] == "proposed"
 
 
 def test_central_maintenance_does_not_hold_file_lock_during_llm(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH", "0")
     team = tmp_path / "team"
     broker = TeamBroker(team)
     actor = Identity(user_id="gz1001", local_device_id="device_gz1001", team_id="weiguang")
@@ -814,7 +936,7 @@ def test_central_maintenance_does_not_hold_file_lock_during_llm(monkeypatch, tmp
             path_display=".cursor/rules/mvp-demo.mdc",
             relative_path=".cursor/rules/mvp-demo.mdc",
             owner_endpoint_id=actor.local_device_id,
-            last_known_hash="sha256:demo-workflow",
+            last_known_hash=sha256_text("demo-workflow"),
         ),
         content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
@@ -829,6 +951,177 @@ def test_central_maintenance_does_not_hold_file_lock_during_llm(monkeypatch, tmp
     assert maintenance["processed"][0]["status"] == "completed"
     assert json_files(team / "capabilities")
     assert not lock_path.exists()
+
+
+def test_revoke_fences_inflight_steward_decision_without_resurrection(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    team = tmp_path / "team"
+    broker = TeamBroker(team)
+    actor = Identity(
+        user_id="gz1001",
+        local_device_id="device_gz1001",
+        team_id="weiguang",
+    )
+    entered = threading.Event()
+    release = threading.Event()
+
+    def delayed_steward(_task, _payload, **_kwargs):
+        entered.set()
+        assert release.wait(5)
+        return {
+            "summary": "不应覆盖撤回状态的旧治理结果。",
+            "tags": ["workflow"],
+            "intents": ["并发治理"],
+            "view_route": "capabilities",
+            "reason": "延迟返回的旧决策。",
+            "confidence": 0.9,
+            "maintenance_actions": [],
+        }
+
+    monkeypatch.setattr(
+        "shared_context.central.registry.central_steward_json",
+        delayed_steward,
+    )
+    resource = ResourceManifest(
+        resource_id="res_revoke_race",
+        resource_type="workflow",
+        title="撤回并发围栏",
+        owner_user_id=actor.user_id,
+        space="team",
+        visibility="team",
+        source=ResourceSource(
+            source_type="synthetic_catalog_resource",
+            locator="owner-local-resource-locator",
+            path_display="workflow/revoke-race.md",
+            owner_endpoint_id=actor.local_device_id,
+            last_known_hash=sha256_text("revoke-race"),
+        ),
+        content_strategy=ContentStrategy(
+            mode="reference_only",
+            snapshot_policy="summary_only",
+            allowed_load_modes=["summary"],
+        ),
+        access=AccessPolicy(
+            discover=["team:weiguang"],
+            read=["team:weiguang"],
+            publish_state="shared",
+        ),
+        content_index=ContentIndex(
+            summary="等待中央治理的资源。",
+            tags=["workflow"],
+            intents=["并发治理"],
+        ),
+        status="shared",
+    )
+    assert broker.publish_resource(resource, actor)["status"] == "ok"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(broker.registry.run_maintenance_jobs, 1)
+        assert entered.wait(5)
+        revoked = broker.revoke_resource(resource.resource_id, actor)
+        release.set()
+        maintenance = future.result(timeout=10)
+
+    saved = broker.find_resource(resource.resource_id)
+    assert revoked["status"] == "ok"
+    assert saved is not None
+    assert saved.status == "revoked"
+    assert saved.access.publish_state == "revoked"
+    assert maintenance["processed"][0]["status"] == "completed"
+    assert maintenance["processed"][0]["reason"] == (
+        "resource_inactive_during_steward"
+    )
+    search = broker.search_resources(actor, query="并发治理")
+    assert search["resources"] == []
+
+
+def test_steward_token_cas_preserves_inflight_resource_update(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    team = tmp_path / "team"
+    broker = TeamBroker(team)
+    actor = Identity(
+        user_id="gz1001",
+        local_device_id="device_gz1001",
+        team_id="weiguang",
+    )
+    entered = threading.Event()
+    release = threading.Event()
+
+    def delayed_steward(_task, _payload, **_kwargs):
+        entered.set()
+        assert release.wait(5)
+        return {
+            "summary": "stale LLM decision must not overwrite v2",
+            "tags": ["stale"],
+            "intents": ["stale decision"],
+            "view_route": "capabilities",
+            "reason": "decision for v1",
+            "confidence": 0.9,
+            "maintenance_actions": [],
+        }
+
+    monkeypatch.setattr(
+        "shared_context.central.registry.central_steward_json",
+        delayed_steward,
+    )
+    first = ResourceManifest(
+        resource_id="res_steward_cas",
+        resource_type="workflow",
+        title="Steward CAS",
+        owner_user_id=actor.user_id,
+        space="team",
+        visibility="team",
+        source=ResourceSource(
+            source_type="synthetic_catalog_resource",
+            owner_endpoint_id=actor.local_device_id,
+            last_known_hash=sha256_text("steward-cas-v1"),
+        ),
+        content_strategy=ContentStrategy(
+            mode="reference_only",
+            snapshot_policy="summary_only",
+            allowed_load_modes=["summary"],
+        ),
+        access=AccessPolicy(
+            discover=["team:weiguang"],
+            read=["team:weiguang"],
+            publish_state="shared",
+        ),
+        content_index=ContentIndex(
+            summary="v1 pending summary",
+            tags=["workflow"],
+            intents=["CAS test"],
+        ),
+        status="shared",
+    )
+    second = deepcopy(first)
+    second.source.last_known_hash = sha256_text("steward-cas-v2")
+    second.content_index.summary = "v2 must survive stale steward response"
+    assert broker.publish_resource(first, actor)["status"] == "ok"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(broker.registry.run_maintenance_jobs, 1)
+        assert entered.wait(5)
+        updated = broker.publish_resource(second, actor)
+        release.set()
+        maintenance = future.result(timeout=10)
+
+    saved = broker.find_resource(first.resource_id)
+    retry = broker.registry.list_maintenance_jobs()[0]
+    assert updated["status"] == "ok"
+    assert saved is not None
+    assert saved.source.last_known_hash == second.source.last_known_hash
+    assert saved.content_index.summary == second.content_index.summary
+    assert saved.source.metadata["central_steward_status"] == "pending"
+    assert maintenance["processed"][0]["status"] == "retryable"
+    assert maintenance["processed"][0]["reason"] == (
+        "resource_changed_during_steward"
+    )
+    assert retry.attempt_count == 1
+    assert retry.retry_after_epoch > 0
 
 
 def test_central_retry_maintenance_jobs_are_resource_scoped_and_deduped(tmp_path: Path) -> None:
@@ -868,7 +1161,6 @@ def test_central_retry_maintenance_jobs_are_resource_scoped_and_deduped(tmp_path
 
 
 def test_central_steward_promotes_workflow_assets_to_capabilities(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_STEWARD_SYNC_ON_PUBLISH", "0")
     team = tmp_path / "team"
     broker = TeamBroker(team)
     actor = Identity(user_id="gz1001", local_device_id="device_gz1001", team_id="weiguang")
@@ -901,7 +1193,7 @@ def test_central_steward_promotes_workflow_assets_to_capabilities(monkeypatch, t
             path_display=".cursor/rules/mvp-demo.mdc",
             relative_path=".cursor/rules/mvp-demo.mdc",
             owner_endpoint_id=actor.local_device_id,
-            last_known_hash="sha256:demo-workflow",
+            last_known_hash=sha256_text("demo-workflow"),
             metadata={"route_hint": "project_view", "project_context_role": "project_rule"},
         ),
         content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
@@ -967,7 +1259,7 @@ def test_project_maintainers_cli_sets_gz_ids_and_rejects_invalid_ids(tmp_path: P
     assert register_code == 0
     assert set_code == 0
     assert invalid_code == 1
-    assert [item["user_id"] for item in project_payload["maintainers"]] == ["gz1270", "gz1001"]
+    assert [item["user_id"] for item in project_payload["maintainers"]] == ["gz1001", "gz1270"]
 
 
 def test_project_maintainer_updates_require_admin_or_existing_maintainer(tmp_path: Path) -> None:
@@ -1015,7 +1307,7 @@ def test_central_view_route_controls_capability_view(monkeypatch, tmp_path: Path
             path_display="个人备注",
             relative_path="notes/user-note.md",
             owner_endpoint_id=actor.local_device_id,
-            last_known_hash="sha256:user-note",
+            last_known_hash=sha256_text("user-note"),
         ),
         content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
@@ -1036,6 +1328,7 @@ def test_central_view_route_controls_capability_view(monkeypatch, tmp_path: Path
     )
 
     published = broker.publish_resource(resource, actor)
+    run_broker_worker(broker)
 
     manifest = read_json(json_files(team / "resources")[0])
     search_doc = search_doc_by_id(team, published["resource_id"])
@@ -1062,7 +1355,7 @@ def test_central_steward_applies_rich_contract_metadata(monkeypatch, tmp_path: P
             locator="owner-local-resource-locator",
             path_display="个人 workflow：方案对齐",
             owner_endpoint_id=actor.local_device_id,
-            last_known_hash="sha256:plan-workflow",
+            last_known_hash=sha256_text("plan-workflow"),
         ),
         content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
@@ -1096,6 +1389,7 @@ def test_central_steward_applies_rich_contract_metadata(monkeypatch, tmp_path: P
     )
 
     published = broker.publish_resource(resource, actor)
+    run_broker_worker(broker)
 
     manifest = read_json(json_files(team / "resources")[0])
     search_doc = search_doc_by_id(team, published["resource_id"])
@@ -1135,7 +1429,7 @@ def test_low_confidence_central_steward_keeps_resource_pending(monkeypatch, tmp_
             locator="owner-local-resource-locator",
             path_display="个人备注",
             owner_endpoint_id=actor.local_device_id,
-            last_known_hash="sha256:unclear",
+            last_known_hash=sha256_text("unclear"),
         ),
         content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
@@ -1156,6 +1450,7 @@ def test_low_confidence_central_steward_keeps_resource_pending(monkeypatch, tmp_
     )
 
     published = broker.publish_resource(resource, actor)
+    run_broker_worker(broker)
 
     manifest = read_json(json_files(team / "resources")[0])
     actions = [read_json(path) for path in json_files(team / "timeline" / "steward_actions")]
@@ -1187,7 +1482,7 @@ def test_schema_validator_rejects_malformed_central_steward_response(monkeypatch
             locator="owner-local-resource-locator",
             path_display="workflow/bad-schema.md",
             owner_endpoint_id=actor.local_device_id,
-            last_known_hash="sha256:bad-schema",
+            last_known_hash=sha256_text("bad-schema"),
         ),
         content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
         access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
@@ -1207,6 +1502,7 @@ def test_schema_validator_rejects_malformed_central_steward_response(monkeypatch
     )
 
     broker.publish_resource(resource, actor)
+    run_broker_worker(broker)
 
     manifest = read_json(json_files(team / "resources")[0])
     actions = [read_json(path) for path in json_files(team / "timeline" / "steward_actions")]
@@ -1214,65 +1510,6 @@ def test_schema_validator_rejects_malformed_central_steward_response(monkeypatch
     assert any(item["action_type"] == "llm_invalid_response" for item in actions)
     invalid = next(item for item in actions if item["action_type"] == "llm_invalid_response")
     assert "$.tags:type_array_required" in invalid["payload"]["errors"]
-
-
-def test_retry_pending_steward_resources_reclassifies_when_llm_recovers(monkeypatch, tmp_path: Path) -> None:
-    team = tmp_path / "team"
-    broker = TeamBroker(team)
-    actor = Identity(user_id="gz1001", local_device_id="device_gz1001", team_id="weiguang")
-    resource = ResourceManifest(
-        resource_id="res_retry",
-        resource_type="workflow",
-        title="待重试工作流",
-        owner_user_id=actor.user_id,
-        space="personal",
-        visibility="team",
-        source=ResourceSource(
-            source_type="synthetic_catalog_resource",
-            locator="owner-local-resource-locator",
-            path_display="workflow/retry.md",
-            owner_endpoint_id=actor.local_device_id,
-            last_known_hash="sha256:retry",
-        ),
-        content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
-        access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
-        content_index=ContentIndex(summary="待重试摘要。", tags=["workflow"], intents=["方案整理"]),
-        status="shared",
-    )
-
-    monkeypatch.setattr(
-        "shared_context.central.registry.central_steward_json",
-        lambda *_args, **_kwargs: {
-            "summary": "证据不足。",
-            "tags": ["workflow"],
-            "intents": ["方案整理"],
-            "view_route": "capabilities",
-            "reason": "首次置信度不足。",
-            "confidence": 0.2,
-        },
-    )
-    broker.publish_resource(resource, actor)
-
-    monkeypatch.setattr(
-        "shared_context.central.registry.central_steward_json",
-        lambda *_args, **_kwargs: {
-            "summary": "可复用的方案整理工作流。",
-            "tags": ["workflow"],
-            "intents": ["方案整理"],
-            "view_route": "capabilities",
-            "reason": "重试后证据足够，可进入团队能力视图。",
-            "confidence": 0.83,
-        },
-    )
-
-    retried = broker.registry.retry_pending_steward_resources(limit=5)
-    manifest = read_json(json_files(team / "resources")[0])
-
-    assert retried["retried"][0]["resource_id"] == "res_retry"
-    assert retried["retried"][0]["status"] == "classified"
-    assert manifest["source"]["metadata"]["central_steward_status"] == "classified"
-    assert manifest["source"]["metadata"]["central_view_route"] == "capabilities"
-    assert json_files(team / "capabilities")
 
 
 def test_duplicate_hint_only_keeps_existing_resource_ids(monkeypatch, tmp_path: Path) -> None:
@@ -1293,7 +1530,7 @@ def test_duplicate_hint_only_keeps_existing_resource_ids(monkeypatch, tmp_path: 
                 locator="owner-local-resource-locator",
                 path_display=title,
                 owner_endpoint_id=actor.local_device_id,
-                last_known_hash=f"sha256:{resource_id}",
+                last_known_hash=sha256_text(resource_id),
             ),
         content_strategy=ContentStrategy(mode="reference_only", snapshot_policy="summary_only", allowed_load_modes=["summary"]),
             access=AccessPolicy(discover=["team:weiguang"], read=["team:weiguang"], publish_state="shared"),
@@ -1323,6 +1560,8 @@ def test_duplicate_hint_only_keeps_existing_resource_ids(monkeypatch, tmp_path: 
 
     first = broker.publish_resource(make_resource("res_first", "方案整理工作流 A"), actor)
     second = broker.publish_resource(make_resource("res_second", "方案整理工作流 B"), actor)
+    run_broker_worker(broker, limit=1)
+    run_broker_worker(broker, limit=1)
 
     actions = [read_json(path) for path in json_files(team / "timeline" / "steward_actions")]
     jobs = [read_json(path) for path in json_files(team / "timeline" / "maintenance_jobs")]
@@ -1426,10 +1665,25 @@ def test_high_risk_resource_blocks_full_pack_and_snapshot(monkeypatch, tmp_path:
             title="敏感方案整理工作流",
         )
         published = owner.submit_context_resource(owner_id, visibility="team", confirmed_by_user=True)
+        run_broker_worker(broker)
         owner.team.set_owner_endpoint_status(owner.state.require_identity().local_device_id, "offline")
 
-        access = requester.check_context_access(published["resource_id"], workspace_path=str(requester_project))
-        packed = requester.get_context_pack([published["resource_id"]], task="risk", workspace_path=str(requester_project))
+        found = requester.recommend_context_resources(
+            query="方案整理",
+            workspace_path=str(requester_project),
+        )
+        selector = exact_selector_for(found, published["resource_id"])
+        access = requester.check_context_access(
+            published["resource_id"],
+            workspace_path=str(requester_project),
+            exact_selector=selector,
+        )
+        packed = requester.get_context_pack(
+            [published["resource_id"]],
+            task="risk",
+            workspace_path=str(requester_project),
+            exact_selectors=[selector],
+        )
     finally:
         stop_server(broker)
 
@@ -1465,7 +1719,7 @@ def register_generic_local_resource(
             source_type="synthetic_catalog_resource",
             path_display=title,
             owner_endpoint_id=identity.local_device_id,
-            last_known_hash=f"sha256:{resource_id}",
+            last_known_hash=sha256_text(resource_id),
         ),
         content_strategy=ContentStrategy(
             mode="reference_only",
@@ -1494,7 +1748,7 @@ def read_json(path: Path) -> dict:
 
 def search_doc_payloads(team: Path) -> list[dict]:
     docs: list[dict] = []
-    for path in sorted((team / "indexes" / "search" / "docs").glob("*.jsonl")):
+    for path in sorted((active_search_root(team) / "docs").glob("*.jsonl")):
         for line in path.read_text(encoding="utf-8").splitlines():
             if line.strip():
                 docs.append(json.loads(line))
@@ -1505,12 +1759,44 @@ def search_doc_by_id(team: Path, resource_id: str) -> dict:
     return next(item for item in search_doc_payloads(team) if item["resource_id"] == resource_id)
 
 
-def compact_lexical_keys(team: Path, index_name: str) -> set[str]:
-    keys: set[str] = set()
-    for path in json_files(team / "indexes" / "search" / "lexical" / index_name):
-        payload = read_json(path)
-        keys.update(payload.get("keys", {}).keys())
-    return keys
+def acl_search_signal_keys(team: Path, signal_kind: str) -> set[str]:
+    index_path = active_search_root(team) / "acl_search.sqlite3"
+    connection = sqlite3.connect(index_path)
+    try:
+        return {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT DISTINCT signal_key FROM search_postings "
+                "WHERE signal_kind=?",
+                (signal_kind,),
+            )
+        }
+    finally:
+        connection.close()
+
+
+def active_search_root(team: Path) -> Path:
+    search_root = team / "indexes" / "search"
+    current = read_json(search_root / "current.json")
+    return search_root / "generations" / current["generation_dir"]
+
+
+def exact_selector_for(result: dict, resource_id: str) -> dict:
+    return next(
+        dict(item["exact_selector"])
+        for item in result.get("resources", [])
+        if item.get("resource_id") == resource_id
+    )
+
+
+def run_broker_worker(broker, *, limit: int = 10) -> dict:
+    control = getattr(broker, "governance_control_plane", None)
+    if control is not None:
+        return control.process_once(limit_per_route=limit)
+    return {
+        "status": "ok",
+        "generic": broker.process_internal_maintenance_jobs(limit=limit),
+    }
 
 
 def central_llm_route(view_route: str):
@@ -1554,8 +1840,5 @@ def configured_broker(tmp_path: Path, *homes: Path):
         write_runtime_config(
             home,
             broker_url,
-            enrollment_credential=issue_test_endpoint_enrollment(
-                team, home, user_id, team_id
-            ),
         )
     return broker

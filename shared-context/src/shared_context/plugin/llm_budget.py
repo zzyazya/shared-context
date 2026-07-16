@@ -7,13 +7,13 @@ from datetime import datetime, timezone
 import os
 from pathlib import Path
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator, Mapping
 
 from ..contracts.sqlite_runtime import initialize_runtime_sqlite, runtime_sqlite_transaction
 from ..contracts.utils import make_id, now_iso, stable_id
 
 
-LLM_BUDGET_SCHEMA_VERSION = "endpoint_llm_budget.v2"
+LLM_BUDGET_SCHEMA_VERSION = "endpoint_llm_budget.v3"
 DEFAULT_ENDPOINT_DAILY_CALLS = 128
 DEFAULT_WORKSPACE_DAILY_CALLS = 48
 DEFAULT_ENDPOINT_EXPLICIT_RESERVED_CALLS = 16
@@ -22,8 +22,12 @@ DEFAULT_BACKGROUND_EVENT_SECONDS = 300.0
 DEFAULT_EXPLICIT_EVENT_SECONDS = 900.0
 
 
-class LLMBudgetExceeded(RuntimeError):
-    pass
+class LLMQuotaExceeded(RuntimeError):
+    """A configured call quota rejected otherwise runnable LLM work."""
+
+
+class LLMDeadlineExceeded(RuntimeError):
+    """The current execution window no longer has enough time to run LLM work."""
 
 
 class LocalLLMBudgetLedger:
@@ -33,12 +37,16 @@ class LocalLLMBudgetLedger:
         self,
         root: Path,
         *,
+        enabled: bool = False,
         endpoint_daily_calls: int | None = None,
         workspace_daily_calls: int | None = None,
         endpoint_explicit_reserved_calls: int | None = None,
         workspace_explicit_reserved_calls: int | None = None,
+        configuration_provider: Callable[[], Mapping[str, Any]] | None = None,
     ) -> None:
         self.db_path = Path(root) / "runtime" / "llm_budget.db"
+        self.enabled = bool(enabled)
+        self.configuration_provider = configuration_provider
         self.endpoint_daily_calls = positive_limit(
             endpoint_daily_calls,
             "SHARED_CONTEXT_ENDPOINT_LLM_CALLS_PER_DAY",
@@ -88,7 +96,7 @@ class LocalLLMBudgetLedger:
                     ON llm_call_charges(budget_day, workspace_id, charged_at)""",
                 """CREATE TABLE IF NOT EXISTS maintenance_fair_cursors (
                     cursor_key TEXT PRIMARY KEY,
-                    last_workspace_id TEXT NOT NULL,
+                    last_item_id TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )""",
                 """CREATE TABLE IF NOT EXISTS llm_budget_configuration (
@@ -128,7 +136,70 @@ class LocalLLMBudgetLedger:
                 int(current["endpoint_explicit_reserved_calls"]),
                 int(current["workspace_explicit_reserved_calls"]),
             ):
-                raise RuntimeError("endpoint_llm_budget_configuration_mismatch")
+                db.execute(
+                    """UPDATE llm_budget_configuration SET
+                        endpoint_daily_calls=?, workspace_daily_calls=?,
+                        endpoint_explicit_reserved_calls=?,
+                        workspace_explicit_reserved_calls=?
+                    WHERE singleton=1""",
+                    configuration,
+                )
+
+    def configuration(self) -> dict[str, Any]:
+        if self.configuration_provider is not None:
+            provided = dict(self.configuration_provider())
+            self.enabled = bool(provided.get("enabled", False))
+            self.endpoint_daily_calls = positive_limit(
+                provided.get("endpoint_daily_calls"),
+                "SHARED_CONTEXT_ENDPOINT_LLM_CALLS_PER_DAY",
+                DEFAULT_ENDPOINT_DAILY_CALLS,
+            )
+            self.workspace_daily_calls = min(
+                self.endpoint_daily_calls,
+                positive_limit(
+                    provided.get("workspace_daily_calls"),
+                    "SHARED_CONTEXT_WORKSPACE_LLM_CALLS_PER_DAY",
+                    DEFAULT_WORKSPACE_DAILY_CALLS,
+                ),
+            )
+            self.endpoint_explicit_reserved_calls = bounded_reserve(
+                provided.get("endpoint_explicit_reserved_calls"),
+                "SHARED_CONTEXT_ENDPOINT_EXPLICIT_LLM_CALLS_RESERVED_PER_DAY",
+                DEFAULT_ENDPOINT_EXPLICIT_RESERVED_CALLS,
+                self.endpoint_daily_calls,
+            )
+            self.workspace_explicit_reserved_calls = bounded_reserve(
+                provided.get("workspace_explicit_reserved_calls"),
+                "SHARED_CONTEXT_WORKSPACE_EXPLICIT_LLM_CALLS_RESERVED_PER_DAY",
+                DEFAULT_WORKSPACE_EXPLICIT_RESERVED_CALLS,
+                self.workspace_daily_calls,
+            )
+            with runtime_sqlite_transaction(self.db_path) as db:
+                db.execute(
+                    """UPDATE llm_budget_configuration SET
+                        endpoint_daily_calls=?, workspace_daily_calls=?,
+                        endpoint_explicit_reserved_calls=?,
+                        workspace_explicit_reserved_calls=?
+                    WHERE singleton=1""",
+                    (
+                        self.endpoint_daily_calls,
+                        self.workspace_daily_calls,
+                        self.endpoint_explicit_reserved_calls,
+                        self.workspace_explicit_reserved_calls,
+                    ),
+                )
+        return {
+            "enabled": self.enabled,
+            "mode": "limited" if self.enabled else "unlimited",
+            "endpoint_daily_calls": self.endpoint_daily_calls,
+            "workspace_daily_calls": self.workspace_daily_calls,
+            "endpoint_explicit_reserved_calls": (
+                self.endpoint_explicit_reserved_calls
+            ),
+            "workspace_explicit_reserved_calls": (
+                self.workspace_explicit_reserved_calls
+            ),
+        }
 
     def charge(
         self,
@@ -141,6 +212,7 @@ class LocalLLMBudgetLedger:
         operation_id: str = "",
         budget_day: str | None = None,
     ) -> dict[str, Any]:
+        configuration = self.configuration()
         day = budget_day or datetime.now(timezone.utc).date().isoformat()
         stable_operation_id = str(operation_id).strip()
         charge_id = (
@@ -168,44 +240,47 @@ class LocalLLMBudgetLedger:
             ).fetchone()
             if existing is not None:
                 return {"status": "already_charged", "charge_id": charge_id}
-            endpoint_count = int(
-                db.execute(
-                    "SELECT COUNT(*) FROM llm_call_charges WHERE budget_day=?",
-                    (day,),
-                ).fetchone()[0]
-            )
-            explicit_call = event_action == "explicit_refresh"
-            if (
-                not explicit_call
-                and self.endpoint_explicit_reserved_calls > 0
-                and endpoint_count
-                >= self.endpoint_daily_calls
-                - self.endpoint_explicit_reserved_calls
-            ):
-                raise LLMBudgetExceeded(
-                    "endpoint_background_llm_call_budget_exhausted"
+            endpoint_count = 0
+            workspace_count = 0
+            if configuration["enabled"]:
+                endpoint_count = int(
+                    db.execute(
+                        "SELECT COUNT(*) FROM llm_call_charges WHERE budget_day=?",
+                        (day,),
+                    ).fetchone()[0]
                 )
-            if endpoint_count >= self.endpoint_daily_calls:
-                raise LLMBudgetExceeded("endpoint_daily_llm_call_budget_exhausted")
-            workspace_count = int(
-                db.execute(
-                    """SELECT COUNT(*) FROM llm_call_charges
-                    WHERE budget_day=? AND workspace_id=?""",
-                    (day, workspace_id),
-                ).fetchone()[0]
-            )
-            if (
-                not explicit_call
-                and self.workspace_explicit_reserved_calls > 0
-                and workspace_count
-                >= self.workspace_daily_calls
-                - self.workspace_explicit_reserved_calls
-            ):
-                raise LLMBudgetExceeded(
-                    "workspace_background_llm_call_budget_exhausted"
+                explicit_call = event_action == "explicit_refresh"
+                if (
+                    not explicit_call
+                    and self.endpoint_explicit_reserved_calls > 0
+                    and endpoint_count
+                    >= self.endpoint_daily_calls
+                    - self.endpoint_explicit_reserved_calls
+                ):
+                    raise LLMQuotaExceeded(
+                        "endpoint_background_llm_call_quota_exhausted"
+                    )
+                if endpoint_count >= self.endpoint_daily_calls:
+                    raise LLMQuotaExceeded("endpoint_daily_llm_call_quota_exhausted")
+                workspace_count = int(
+                    db.execute(
+                        """SELECT COUNT(*) FROM llm_call_charges
+                        WHERE budget_day=? AND workspace_id=?""",
+                        (day, workspace_id),
+                    ).fetchone()[0]
                 )
-            if workspace_count >= self.workspace_daily_calls:
-                raise LLMBudgetExceeded("workspace_daily_llm_call_budget_exhausted")
+                if (
+                    not explicit_call
+                    and self.workspace_explicit_reserved_calls > 0
+                    and workspace_count
+                    >= self.workspace_daily_calls
+                    - self.workspace_explicit_reserved_calls
+                ):
+                    raise LLMQuotaExceeded(
+                        "workspace_background_llm_call_quota_exhausted"
+                    )
+                if workspace_count >= self.workspace_daily_calls:
+                    raise LLMQuotaExceeded("workspace_daily_llm_call_quota_exhausted")
             db.execute(
                 """INSERT INTO llm_call_charges(
                     charge_id, budget_day, owner_user_id, workspace_id,
@@ -226,8 +301,17 @@ class LocalLLMBudgetLedger:
             return {
                 "status": "charged",
                 "charge_id": charge_id,
-                "endpoint_remaining": self.endpoint_daily_calls - endpoint_count - 1,
-                "workspace_remaining": self.workspace_daily_calls - workspace_count - 1,
+                "budget_enabled": bool(configuration["enabled"]),
+                "endpoint_remaining": (
+                    self.endpoint_daily_calls - endpoint_count - 1
+                    if configuration["enabled"]
+                    else None
+                ),
+                "workspace_remaining": (
+                    self.workspace_daily_calls - workspace_count - 1
+                    if configuration["enabled"]
+                    else None
+                ),
             }
 
     def rotate_workspaces(
@@ -235,29 +319,45 @@ class LocalLLMBudgetLedger:
         cursor_key: str,
         workspace_ids: list[str],
     ) -> list[str]:
-        ordered = sorted({str(item) for item in workspace_ids if str(item)})
+        return self.rotate_fair_items(cursor_key, workspace_ids)
+
+    def rotate_fair_items(
+        self,
+        cursor_key: str,
+        item_ids: list[str],
+    ) -> list[str]:
+        """Rotate a stable item set after the last durably attempted item.
+
+        Separate cursor keys make workspace and workspace-internal Route
+        fairness independent without another scheduler database.
+        """
+
+        ordered = sorted({str(item) for item in item_ids if str(item)})
         if len(ordered) < 2:
             return ordered
         with runtime_sqlite_transaction(self.db_path) as db:
             row = db.execute(
-                "SELECT last_workspace_id FROM maintenance_fair_cursors WHERE cursor_key=?",
+                "SELECT last_item_id FROM maintenance_fair_cursors WHERE cursor_key=?",
                 (cursor_key,),
             ).fetchone()
-        if row is None or str(row["last_workspace_id"]) not in ordered:
+        if row is None or str(row["last_item_id"]) not in ordered:
             return ordered
-        start = ordered.index(str(row["last_workspace_id"])) + 1
+        start = ordered.index(str(row["last_item_id"])) + 1
         return ordered[start:] + ordered[:start]
 
     def advance_workspace_cursor(self, cursor_key: str, workspace_id: str) -> None:
+        self.advance_fair_cursor(cursor_key, workspace_id)
+
+    def advance_fair_cursor(self, cursor_key: str, item_id: str) -> None:
         with runtime_sqlite_transaction(self.db_path) as db:
             db.execute(
                 """INSERT INTO maintenance_fair_cursors(
-                    cursor_key, last_workspace_id, updated_at
+                    cursor_key, last_item_id, updated_at
                 ) VALUES(?, ?, ?)
                 ON CONFLICT(cursor_key) DO UPDATE SET
-                    last_workspace_id=excluded.last_workspace_id,
+                    last_item_id=excluded.last_item_id,
                     updated_at=excluded.updated_at""",
-                (cursor_key, workspace_id, now_iso()),
+                (cursor_key, item_id, now_iso()),
             )
 
 
@@ -276,7 +376,7 @@ class LLMBudgetScope:
 
 @dataclass
 class LLMBudgetRunState:
-    exhaustion_reasons: list[str] = field(default_factory=list)
+    deferral_reasons: list[str] = field(default_factory=list)
 
 
 _ACTIVE_LLM_BUDGET: ContextVar[LLMBudgetScope | None] = ContextVar(
@@ -351,8 +451,8 @@ def charge_active_llm_call(task: str, operation_id: str = "") -> dict[str, Any] 
             task=task,
             operation_id=operation_id,
         )
-    except LLMBudgetExceeded as exc:
-        mark_llm_budget_exhausted(scope, str(exc))
+    except LLMQuotaExceeded as exc:
+        mark_llm_deferral(scope, str(exc))
         raise
 
 
@@ -363,9 +463,9 @@ def active_llm_timeout(requested_seconds: float) -> float:
         return requested
     remaining = scope.deadline_monotonic - time.monotonic()
     if remaining <= 0:
-        reason = "maintenance_llm_time_budget_exhausted"
-        mark_llm_budget_exhausted(scope, reason)
-        raise LLMBudgetExceeded(reason)
+        reason = "maintenance_llm_deadline_exceeded"
+        mark_llm_deferral(scope, reason)
+        raise LLMDeadlineExceeded(reason)
     return max(0.1, min(requested, remaining))
 
 
@@ -376,25 +476,25 @@ def assert_llm_time_remaining(scope: LLMBudgetScope | None = None) -> None:
         and value.deadline_monotonic is not None
         and time.monotonic() >= value.deadline_monotonic
     ):
-        reason = "maintenance_llm_time_budget_exhausted"
-        mark_llm_budget_exhausted(value, reason)
-        raise LLMBudgetExceeded(reason)
+        reason = "maintenance_llm_deadline_exceeded"
+        mark_llm_deferral(value, reason)
+        raise LLMDeadlineExceeded(reason)
 
 
-def mark_llm_budget_exhausted(
+def mark_llm_deferral(
     scope: LLMBudgetScope | None,
     reason: str,
 ) -> None:
-    if scope is not None and reason not in scope.run_state.exhaustion_reasons:
-        scope.run_state.exhaustion_reasons.append(reason)
+    if scope is not None and reason not in scope.run_state.deferral_reasons:
+        scope.run_state.deferral_reasons.append(reason)
 
 
-def pop_active_llm_budget_exhaustion() -> str:
+def pop_active_llm_deferral() -> str:
     scope = _ACTIVE_LLM_BUDGET.get()
-    if scope is None or not scope.run_state.exhaustion_reasons:
+    if scope is None or not scope.run_state.deferral_reasons:
         return ""
-    reasons = list(scope.run_state.exhaustion_reasons)
-    scope.run_state.exhaustion_reasons.clear()
+    reasons = list(scope.run_state.deferral_reasons)
+    scope.run_state.deferral_reasons.clear()
     for prefix in ("endpoint_", "maintenance_"):
         for reason in reasons:
             if reason.startswith(prefix):
@@ -464,7 +564,8 @@ __all__ = [
     "DEFAULT_WORKSPACE_EXPLICIT_RESERVED_CALLS",
     "DEFAULT_BACKGROUND_EVENT_SECONDS",
     "DEFAULT_EXPLICIT_EVENT_SECONDS",
-    "LLMBudgetExceeded",
+    "LLMDeadlineExceeded",
+    "LLMQuotaExceeded",
     "LocalLLMBudgetLedger",
     "active_llm_timeout",
     "active_llm_deadline_monotonic",
@@ -473,5 +574,5 @@ __all__ = [
     "event_llm_time_budget_seconds",
     "llm_budget_scope",
     "llm_route_scope",
-    "pop_active_llm_budget_exhaustion",
+    "pop_active_llm_deferral",
 ]

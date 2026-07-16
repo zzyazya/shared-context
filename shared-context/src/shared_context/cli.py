@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
 from typing import Any
 
-from .contracts.config import ensure_local_config, load_local_config, public_config
-from .contracts.governance import EndpointCredentialRegistry
+from .contracts.config import (
+    ensure_local_config,
+    load_local_config,
+    public_config,
+    update_local_llm_budget_config,
+)
 from .contracts.paths import ContextPaths
 from .installer import (
     install_all_agent_mcp,
@@ -20,6 +25,7 @@ from .installer import (
     install_cursor_hooks,
     install_cursor_mcp,
     install_shared_context_config,
+    uninstall_agent_mcp_for_workspaces,
     uninstall_all_agent_mcp,
 )
 from .plugin.prompt import prompt_user_id
@@ -39,11 +45,18 @@ def main(argv: list[str] | None = None) -> int:
         result = run_dev_reset(args)
         print(json.dumps(to_plain(result), ensure_ascii=False, indent=2))
         return 0 if is_success_status(str(result.get("status", "ok"))) else 1
-    sidecar = LocalSidecar(Path(args.home) if args.home else None, Path(args.team_home) if args.team_home else None)
     try:
+        sidecar = (
+            None
+            if is_sidecar_independent_command(args)
+            else LocalSidecar(
+                Path(args.home) if args.home else None,
+                Path(args.team_home) if args.team_home else None,
+            )
+        )
         result = dispatch(args, sidecar)
-    except RuntimeError as exc:
-        result = {"status": str(exc)}
+    except (RuntimeError, ValueError) as exc:
+        result = cli_runtime_error_result(exc)
     print(json.dumps(to_plain(result), ensure_ascii=False, indent=2))
     return 0 if is_success_status(str(result.get("status", "ok"))) else 1
 
@@ -62,11 +75,46 @@ def is_success_status(status: str) -> bool:
     }
 
 
+def cli_runtime_error_result(error: Exception) -> dict[str, Any]:
+    reason = str(error)
+    if "schema_mismatch" in reason or "schema_reset_required" in reason:
+        return {
+            "status": "reset_required",
+            "reason": reason,
+            "action": "ctx dev reset --yes",
+            "preserves": [
+                "identity",
+                "device",
+                "enabled_workspaces",
+                "local_policies",
+                "runtime_config",
+                "credentials",
+                "business_workspace_files",
+            ],
+            "next_step": (
+                "Reset disposable derived local state, restart the Sidecar, "
+                "then enable the workspace once to rebuild Route data."
+            ),
+        }
+    return {"status": reason}
+
+
 def is_dev_reset_command(args: argparse.Namespace) -> bool:
     return (
         getattr(args, "command", "") == "dev"
         and getattr(args, "dev_command", "") == "reset"
     )
+
+
+def is_sidecar_independent_command(args: argparse.Namespace) -> bool:
+    """Commands that must remain usable even when Route state needs reset."""
+
+    return getattr(args, "command", "") in {
+        "config",
+        "mcp",
+        "serve",
+        "service",
+    }
 
 
 def run_dev_reset(args: argparse.Namespace) -> dict[str, Any]:
@@ -151,6 +199,29 @@ def unsafe_reset_target_reason(target: Path) -> str:
     return ""
 
 
+def exact_selector_argument(value: str) -> dict[str, Any]:
+    raw = str(value)
+    if raw.startswith("@"):
+        selector_path = Path(raw[1:]).expanduser()
+        try:
+            raw = selector_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise argparse.ArgumentTypeError(
+                f"cannot read exact selector file: {exc}"
+            ) from exc
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise argparse.ArgumentTypeError(
+            "exact selector must be a JSON object"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise argparse.ArgumentTypeError(
+            "exact selector must be a JSON object"
+        )
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ctx", description="shared-context local CLI")
     parser.add_argument("--home", default="", help="Override SHARED_CONTEXT_HOME")
@@ -161,19 +232,6 @@ def build_parser() -> argparse.ArgumentParser:
     register.add_argument("user_id")
     register.add_argument("--display-name", default="")
     register.add_argument("--team-id", default="")
-
-    enrollment = sub.add_parser(
-        "enrollment",
-        help="Central-machine administrator endpoint enrollment commands",
-    )
-    enrollment_sub = enrollment.add_subparsers(
-        dest="enrollment_command", required=True
-    )
-    enrollment_issue = enrollment_sub.add_parser("issue")
-    enrollment_issue.add_argument("--user-id", required=True)
-    enrollment_issue.add_argument("--team-id", required=True)
-    enrollment_issue.add_argument("--endpoint-id", required=True)
-    enrollment_issue.add_argument("--ttl-seconds", type=int, default=900)
 
     ready = sub.add_parser("ready")
     ready.add_argument("--workspace-path", default=".")
@@ -241,10 +299,22 @@ def build_parser() -> argparse.ArgumentParser:
     inspect = sub.add_parser("inspect")
     inspect.add_argument("resource_id")
     inspect.add_argument("--workspace-path", default=".")
+    inspect.add_argument(
+        "--exact-selector",
+        type=exact_selector_argument,
+        default=None,
+        help="Exact selector JSON from recommend; prefix a path with @ to read JSON from a file.",
+    )
 
     check = sub.add_parser("check-access")
     check.add_argument("resource_id")
     check.add_argument("--workspace-path", default=".")
+    check.add_argument(
+        "--exact-selector",
+        type=exact_selector_argument,
+        default=None,
+        help="Exact selector JSON from recommend; prefix a path with @ to read JSON from a file.",
+    )
 
     read = sub.add_parser("read-resource")
     read.add_argument("resource_id")
@@ -258,6 +328,12 @@ def build_parser() -> argparse.ArgumentParser:
     read.add_argument("--line-count", type=int, default=80)
     read.add_argument("--max-results", type=int, default=20)
     read.add_argument("--workspace-path", default=".")
+    read.add_argument(
+        "--exact-selector",
+        type=exact_selector_argument,
+        default=None,
+        help="Exact selector JSON from recommend; prefix a path with @ to read JSON from a file.",
+    )
 
     pack = sub.add_parser("pack")
     pack.add_argument("resource_ids", nargs="+")
@@ -266,6 +342,14 @@ def build_parser() -> argparse.ArgumentParser:
     pack.add_argument("--scope", default="workspace")
     pack.add_argument("--workspace-path", default=".")
     pack.add_argument("--max-tokens", type=int, default=6000)
+    pack.add_argument(
+        "--exact-selector",
+        dest="exact_selectors",
+        action="append",
+        type=exact_selector_argument,
+        default=[],
+        help="Repeat once per central resource; accepts selector JSON or @path.",
+    )
 
     request = sub.add_parser("request-access")
     request.add_argument("resource_id")
@@ -290,17 +374,19 @@ def build_parser() -> argparse.ArgumentParser:
     maintainers.add_argument("--display-name", default="")
     maintainers.add_argument("--create-if-missing", action="store_true")
 
-    maintenance = sub.add_parser("maintenance")
-    maintenance_sub = maintenance.add_subparsers(dest="maintenance_command", required=True)
-    maintenance_run = maintenance_sub.add_parser("run")
-    maintenance_run.add_argument("--limit", type=int, default=20)
-
     revoke = sub.add_parser("revoke")
     revoke.add_argument("resource_id")
 
     doctor = sub.add_parser("doctor")
     doctor.add_argument("--workspace-path", default=".")
-    doctor.add_argument("--check-llm", action="store_true", help="Call Central Steward LLM once to verify endpoint connectivity")
+    doctor.add_argument(
+        "--check-llm",
+        action="store_true",
+        help=(
+            "Run bounded live probes for the local plugin LLM and the "
+            "Broker-owned Central Steward LLM; default doctor is static"
+        ),
+    )
     sub.add_parser("health")
 
     config = sub.add_parser("config")
@@ -309,6 +395,32 @@ def build_parser() -> argparse.ArgumentParser:
     config_init.add_argument("--project-root", default="")
     config_init.add_argument("--overwrite", action="store_true")
     config_sub.add_parser("show")
+    budget = config_sub.add_parser("llm-budget")
+    budget_sub = budget.add_subparsers(dest="llm_budget_command", required=True)
+    budget_sub.add_parser("show")
+    budget_sub.add_parser("unlimited")
+    budget_limit = budget_sub.add_parser("limit")
+    for option_name in (
+        "endpoint-daily-calls",
+        "workspace-daily-calls",
+        "endpoint-explicit-reserved-calls",
+        "workspace-explicit-reserved-calls",
+        "route1-calls-per-pass",
+        "user-daily-calls",
+        "user-daily-input-tokens",
+        "user-daily-output-tokens",
+        "user-triage-calls-per-cycle",
+        "user-deep-calls-per-cycle",
+        "user-input-tokens-per-cycle",
+        "user-output-tokens-per-cycle",
+        "explicit-owner-daily-calls",
+        "explicit-owner-daily-input-tokens",
+        "explicit-owner-daily-output-tokens",
+        "central-user-daily-calls",
+        "central-user-daily-input-tokens",
+        "central-user-daily-output-tokens",
+    ):
+        budget_limit.add_argument(f"--{option_name}", type=non_negative_int)
 
     serve = sub.add_parser("serve")
     serve.add_argument("mode", choices=["sidecar", "broker"])
@@ -352,26 +464,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def dispatch(args: argparse.Namespace, sidecar: LocalSidecar) -> dict[str, Any]:
+def dispatch(
+    args: argparse.Namespace,
+    sidecar: LocalSidecar | None,
+) -> dict[str, Any]:
     command = args.command
+    if is_sidecar_independent_command(args):
+        return dispatch_sidecar_independent(
+            args,
+            paths=sidecar.paths if sidecar is not None else None,
+        )
+    if sidecar is None:
+        raise RuntimeError("local_sidecar_required_for_command")
     if command == "register":
         return sidecar.setup_identity(args.user_id, args.display_name, args.team_id)
-    if command == "enrollment":
-        if args.enrollment_command == "issue":
-            try:
-                return EndpointCredentialRegistry(
-                    sidecar.paths
-                ).issue_enrollment_credential(
-                    endpoint_id=args.endpoint_id,
-                    user_id=args.user_id,
-                    team_id=args.team_id,
-                    ttl_seconds=args.ttl_seconds,
-                )
-            except (ValueError, PermissionError) as exc:
-                return {
-                    "status": "invalid_request",
-                    "reason": str(exc),
-                }
     if command == "ready":
         return sidecar.ensure_workspace_ready(args.workspace_path, args.user_id_hint)
     if command in {"setup", "enable"}:
@@ -389,7 +495,10 @@ def dispatch(args: argparse.Namespace, sidecar: LocalSidecar) -> dict[str, Any]:
             force=getattr(args, "force", False),
         )
     if command == "index":
-        return sidecar.emit_context_event(args.workspace_path, event_name="index_workspace", source="cli")
+        return sidecar.run_explicit_route1_workflow(
+            args.workspace_path,
+            source="cli",
+        )
     if command == "trigger":
         if args.trigger_command == "run":
             min_interval = args.min_interval_seconds if args.min_interval_seconds >= 0 else None
@@ -420,9 +529,17 @@ def dispatch(args: argparse.Namespace, sidecar: LocalSidecar) -> dict[str, Any]:
     if command == "recommend":
         return sidecar.recommend_context_resources(args.query, args.scope, args.workspace_path, args.limit)
     if command == "inspect":
-        return sidecar.inspect_context_resource(args.resource_id, args.workspace_path)
+        return sidecar.inspect_context_resource(
+            args.resource_id,
+            args.workspace_path,
+            exact_selector=args.exact_selector,
+        )
     if command == "check-access":
-        return sidecar.check_context_access(args.resource_id, args.workspace_path)
+        return sidecar.check_context_access(
+            args.resource_id,
+            args.workspace_path,
+            exact_selector=args.exact_selector,
+        )
     if command == "read-resource":
         return sidecar.read_context_resource(
             args.resource_id,
@@ -432,9 +549,18 @@ def dispatch(args: argparse.Namespace, sidecar: LocalSidecar) -> dict[str, Any]:
             line_count=args.line_count,
             max_results=args.max_results,
             workspace_path=args.workspace_path,
+            exact_selector=args.exact_selector,
         )
     if command == "pack":
-        return sidecar.get_context_pack(args.resource_ids, args.task, args.load_mode, args.scope, args.workspace_path, max_tokens=args.max_tokens)
+        return sidecar.get_context_pack(
+            args.resource_ids,
+            args.task,
+            args.load_mode,
+            args.scope,
+            args.workspace_path,
+            max_tokens=args.max_tokens,
+            exact_selectors=args.exact_selectors,
+        )
     if command == "request-access":
         return sidecar.request_context_access(args.resource_id, args.reason, args.requested_by)
     if command == "publish":
@@ -449,36 +575,114 @@ def dispatch(args: argparse.Namespace, sidecar: LocalSidecar) -> dict[str, Any]:
                 args.display_name,
                 args.create_if_missing,
             )
-    if command == "maintenance":
-        if args.maintenance_command == "run":
-            return sidecar.run_central_maintenance(limit=args.limit)
     if command == "revoke":
         return sidecar.revoke_context_resource(args.resource_id)
     if command == "doctor":
         return sidecar.doctor_context(args.workspace_path, check_llm=args.check_llm)
     if command == "health":
         return sidecar.health()
+    return {"status": "unknown_command", "command": command}
+
+
+def dispatch_sidecar_independent(
+    args: argparse.Namespace,
+    *,
+    paths: ContextPaths | None = None,
+) -> dict[str, Any]:
+    """Run infrastructure/config commands without opening Route databases."""
+
+    command = args.command
+    home = Path(args.home) if args.home else None
+    team_home = Path(args.team_home) if args.team_home else None
+    paths = paths or ContextPaths(home, team_home)
+    home = paths.root
+    team_home = paths.team_root
     if command == "config":
         if args.config_command == "init":
             project_root = Path(args.project_root) if args.project_root else None
-            config = ensure_local_config(sidecar.paths, project_root=project_root, overwrite=args.overwrite)
-            return {"status": "ok", "config_path": str(sidecar.paths.config), "config": public_config(config)}
+            config = ensure_local_config(
+                paths,
+                project_root=project_root,
+                overwrite=args.overwrite,
+            )
+            return {
+                "status": "ok",
+                "config_path": str(paths.config),
+                "config": public_config(config),
+            }
         if args.config_command == "show":
-            return {"status": "ok", "config_path": str(sidecar.paths.config), "config": public_config(load_local_config(sidecar.paths))}
+            return {
+                "status": "ok",
+                "config_path": str(paths.config),
+                "config": public_config(load_local_config(paths)),
+            }
+        if args.config_command == "llm-budget":
+            if args.llm_budget_command == "show":
+                config = load_local_config(paths)
+            elif args.llm_budget_command == "unlimited":
+                config = update_local_llm_budget_config(paths, enabled=False)
+            else:
+                overrides = {
+                    field_name: value
+                    for field_name, value in vars(args).items()
+                    if field_name in config_llm_budget_fields()
+                    and value is not None
+                }
+                config = update_local_llm_budget_config(
+                    paths,
+                    enabled=True,
+                    overrides=overrides,
+                )
+            budget_config = dict(config["llm_budget"])
+            return {
+                "status": "ok",
+                "config_path": str(paths.config),
+                "llm_budget": {
+                    **budget_config,
+                    "mode": (
+                        "limited" if budget_config["enabled"] else "unlimited"
+                    ),
+                },
+                "applies_immediately": True,
+            }
     if command == "serve":
         from .central.http_server import make_broker_server
         from .plugin.http_server import make_sidecar_server
 
+        service_token = args.token or os.environ.get(
+            "SHARED_CONTEXT_SERVICE_TOKEN",
+            "",
+        )
         if args.mode == "sidecar":
-            server = make_sidecar_server(args.host, args.port, Path(args.home) if args.home else None, Path(args.team_home) if args.team_home else None, args.token)
+            server = make_sidecar_server(
+                args.host,
+                args.port,
+                home,
+                team_home,
+                service_token,
+            )
         else:
-            server = make_broker_server(args.host, args.port, Path(args.team_home) if args.team_home else None, args.token)
-        print(json.dumps({"status": "serving", "mode": args.mode, "host": args.host, "port": args.port}, ensure_ascii=False), flush=True)
+            server = make_broker_server(
+                args.host,
+                args.port,
+                team_home,
+                service_token,
+            )
+        print(
+            json.dumps(
+                {
+                    "status": "serving",
+                    "mode": args.mode,
+                    "host": args.host,
+                    "port": args.port,
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
         server.serve_forever()
         return {"status": "stopped"}
     if command == "service":
-        home = Path(args.home) if args.home else None
-        team_home = Path(args.team_home) if args.team_home else None
         if args.service_command == "start":
             auto_port = not bool(getattr(args, "no_auto_port", False))
             if args.mode == "all":
@@ -491,7 +695,11 @@ def dispatch(args: argparse.Namespace, sidecar: LocalSidecar) -> dict[str, Any]:
                     team_home=team_home,
                     auto_sidecar_port=auto_port,
                 )
-            port = args.port or (args.sidecar_port if args.mode == "sidecar" else args.broker_port)
+            port = args.port or (
+                args.sidecar_port
+                if args.mode == "sidecar"
+                else args.broker_port
+            )
             return start_service(
                 args.mode,
                 host=args.host,
@@ -511,19 +719,25 @@ def dispatch(args: argparse.Namespace, sidecar: LocalSidecar) -> dict[str, Any]:
             return service_status(args.mode, home=home, team_home=team_home)
     if command == "mcp":
         if args.mcp_command == "install":
-            config_result = install_shared_context_config(Path(args.home) if args.home else None)
+            config_result = install_shared_context_config(home)
             if args.target == "cursor":
-                result = install_cursor_mcp(Path(args.path) if args.path else None)
+                result = install_cursor_mcp(
+                    Path(args.path) if args.path else None
+                )
                 result["hooks"] = install_cursor_hooks()
                 result["config"] = config_result
                 return result
             if args.target == "codex":
-                result = install_codex_mcp_config(Path(args.path) if args.path else None)
+                result = install_codex_mcp_config(
+                    Path(args.path) if args.path else None
+                )
                 result["hooks"] = install_codex_hooks()
                 result["config"] = config_result
                 return result
             if args.target == "codex-snippet":
-                result = install_codex_mcp_snippet(Path(args.path or "shared-context-codex-mcp.toml"))
+                result = install_codex_mcp_snippet(
+                    Path(args.path or "shared-context-codex-mcp.toml")
+                )
                 result["config"] = config_result
                 return result
             if args.target == "claude-code":
@@ -535,8 +749,44 @@ def dispatch(args: argparse.Namespace, sidecar: LocalSidecar) -> dict[str, Any]:
                 return install_all_agent_mcp(Path(args.workspace_path))
         if args.mcp_command == "uninstall":
             return uninstall_all_agent_mcp(Path(args.workspace_path))
-        return {"status": "ok", "server": "shared-context", "command": "shared-context-mcp"}
+        return {
+            "status": "ok",
+            "server": "shared-context",
+            "command": "shared-context-mcp",
+        }
     return {"status": "unknown_command", "command": command}
+
+
+def non_negative_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("value must be non-negative")
+    return parsed
+
+
+def config_llm_budget_fields() -> frozenset[str]:
+    return frozenset(
+        {
+            "endpoint_daily_calls",
+            "workspace_daily_calls",
+            "endpoint_explicit_reserved_calls",
+            "workspace_explicit_reserved_calls",
+            "route1_calls_per_pass",
+            "user_daily_calls",
+            "user_daily_input_tokens",
+            "user_daily_output_tokens",
+            "user_triage_calls_per_cycle",
+            "user_deep_calls_per_cycle",
+            "user_input_tokens_per_cycle",
+            "user_output_tokens_per_cycle",
+            "explicit_owner_daily_calls",
+            "explicit_owner_daily_input_tokens",
+            "explicit_owner_daily_output_tokens",
+            "central_user_daily_calls",
+            "central_user_daily_input_tokens",
+            "central_user_daily_output_tokens",
+        }
+    )
 
 
 def reset_dev_state(paths: ContextPaths, remove_central: bool, remove_mcp: bool, workspace_path: Path) -> dict[str, Any]:
@@ -544,6 +794,8 @@ def reset_dev_state(paths: ContextPaths, remove_central: bool, remove_mcp: bool,
         reason = unsafe_reset_target_reason(target)
         if reason:
             return {"status": "safety_error", "reason": reason, "target": str(target)}
+    mcp_workspace_paths: list[Path] = []
+    mcp_workspace_discovery: dict[str, Any] = {}
     if remove_central:
         stop_result = stop_all(home=paths.root, team_home=paths.team_root)
     else:
@@ -551,6 +803,11 @@ def reset_dev_state(paths: ContextPaths, remove_central: bool, remove_mcp: bool,
             "status": "ok",
             "services": [stop_service("sidecar", home=paths.root, team_home=paths.team_root)],
         }
+    if remove_mcp:
+        mcp_workspace_paths, mcp_workspace_discovery = discover_reset_mcp_workspaces(
+            paths,
+            workspace_path,
+        )
     removed_paths = remove_local_derived_state(paths)
     if remove_central:
         central_root = paths.team_root.expanduser().resolve()
@@ -571,8 +828,77 @@ def reset_dev_state(paths: ContextPaths, remove_central: bool, remove_mcp: bool,
         "removed_central": remove_central,
     }
     if remove_mcp:
-        result["mcp"] = uninstall_all_agent_mcp(workspace_path)
+        result["mcp"] = {
+            **uninstall_agent_mcp_for_workspaces(mcp_workspace_paths),
+            "workspace_discovery": mcp_workspace_discovery,
+        }
     return result
+
+
+def discover_reset_mcp_workspaces(
+    paths: ContextPaths,
+    explicit_workspace_path: Path,
+) -> tuple[list[Path], dict[str, Any]]:
+    """Read workspace roots without constructing LocalState or LocalSidecar.
+
+    A malformed registry is treated atomically: no partially parsed root is
+    trusted, and MCP cleanup falls back to the explicit workspace only.
+    """
+
+    explicit = explicit_workspace_path.expanduser().resolve()
+    registry_path = paths.workspaces.expanduser().resolve()
+    response: dict[str, Any] = {
+        "status": "registered_workspaces_loaded",
+        "registry_path": str(registry_path),
+        "fallback_to_explicit_only": False,
+        "reason": "",
+    }
+    if not registry_path.exists():
+        response.update(
+            {
+                "status": "workspace_registry_missing",
+                "reason": "workspaces_json_not_found",
+            }
+        )
+        response["workspace_paths"] = [str(explicit)]
+        return [explicit], response
+
+    try:
+        payload = json.loads(registry_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(payload, dict) or not isinstance(payload.get("workspaces"), list):
+            raise ValueError("workspaces_registry_shape_invalid")
+        registered: list[Path] = []
+        for item in payload["workspaces"]:
+            if not isinstance(item, dict):
+                raise ValueError("workspace_record_not_object")
+            raw_root = item.get("root_path")
+            if not isinstance(raw_root, str) or not raw_root.strip():
+                raise ValueError("workspace_root_path_missing")
+            candidate = Path(raw_root.strip()).expanduser()
+            if not candidate.is_absolute():
+                raise ValueError("workspace_root_path_not_absolute")
+            registered.append(candidate.resolve())
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError, RuntimeError) as exc:
+        response.update(
+            {
+                "status": "fallback_explicit_only",
+                "fallback_to_explicit_only": True,
+                "reason": str(exc) or type(exc).__name__,
+                "workspace_paths": [str(explicit)],
+            }
+        )
+        return [explicit], response
+
+    workspaces: list[Path] = []
+    seen: set[str] = set()
+    for candidate in [explicit, *registered]:
+        key = str(candidate).casefold() if os.name == "nt" else str(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        workspaces.append(candidate)
+    response["workspace_paths"] = [str(workspace) for workspace in workspaces]
+    return workspaces, response
 
 
 def remove_local_derived_state(paths: ContextPaths) -> list[str]:

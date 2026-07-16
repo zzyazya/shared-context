@@ -96,10 +96,6 @@ class ContextPaths:
         return self.central_search_cache / "results"
 
     @property
-    def central_search_candidates_cache(self) -> Path:
-        return self.central_search_cache / "candidates"
-
-    @property
     def local_search_cache(self) -> Path:
         return self.cache / "local-search"
 
@@ -192,50 +188,6 @@ class ContextPaths:
         return self.team_search_index / "generations"
 
     @property
-    def team_search_docs(self) -> Path:
-        return self.team_search_index / "docs"
-
-    @property
-    def team_search_by_question_type(self) -> Path:
-        return self.team_search_index / "by_question_type"
-
-    @property
-    def team_search_lexical(self) -> Path:
-        return self.team_search_index / "lexical"
-
-    @property
-    def team_search_terms(self) -> Path:
-        return self.team_search_lexical / "terms"
-
-    @property
-    def team_search_entities(self) -> Path:
-        return self.team_search_lexical / "entities"
-
-    @property
-    def team_search_lexical_stats(self) -> Path:
-        return self.team_search_lexical / "stats.json"
-
-    @property
-    def team_index_by_project(self) -> Path:
-        return self.team_search_index / "by_project"
-
-    @property
-    def team_index_by_user(self) -> Path:
-        return self.team_search_index / "by_user"
-
-    @property
-    def team_index_by_tag(self) -> Path:
-        return self.team_search_index / "by_tag"
-
-    @property
-    def team_index_by_intent(self) -> Path:
-        return self.team_search_index / "by_intent"
-
-    @property
-    def team_index_by_type(self) -> Path:
-        return self.team_search_index / "by_type"
-
-    @property
     def team_index_by_asset_key(self) -> Path:
         return self.team_indexes_root / "by_asset_key"
 
@@ -259,7 +211,6 @@ class ContextPaths:
             self.cache / "hashes",
             self.cache / "features",
             self.central_search_results_cache,
-            self.central_search_candidates_cache,
             self.local_search_cache,
             self.requests_outbox,
             self.local_resources_root,
@@ -268,32 +219,5 @@ class ContextPaths:
             self.conversation_inbox_index.parent,
             self.artifact_inbox,
             self.artifact_inbox_index.parent,
-            self.team_overview_root,
-            self.team_resources,
-            self.team_projects,
-            self.team_users,
-            self.team_capabilities,
-            self.team_timeline_root,
-            self.team_steward_actions,
-            self.team_maintenance_jobs,
-            self.team_authorized_summaries,
-            self.team_indexes_root,
-            self.team_search_index,
-            self.team_search_generations,
-            self.team_search_docs,
-            self.team_index_by_project,
-            self.team_index_by_user,
-            self.team_index_by_tag,
-            self.team_index_by_intent,
-            self.team_index_by_type,
-            self.team_search_by_question_type,
-            self.team_search_lexical,
-            self.team_search_terms,
-            self.team_search_entities,
-            self.team_index_by_asset_key,
-            self.team_index_by_asset_key / "project",
-            self.team_index_by_asset_key / "owner",
-            self.team_index_by_asset_key / "resource",
-            self.team_index_by_asset_key / "conflicts",
         ]:
             path.mkdir(parents=True, exist_ok=True)

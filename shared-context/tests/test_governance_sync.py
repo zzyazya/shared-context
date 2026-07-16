@@ -3,7 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 from urllib.error import URLError
 
-from shared_context.contracts.governance import GovernedScopeDirectory
+import pytest
+
+from shared_context.contracts.governance import (
+    AuthenticatedPrincipal,
+    GovernedScopeDirectory,
+)
 from shared_context.contracts.models import Identity, LocalPolicies
 from shared_context.contracts.paths import ContextPaths
 from shared_context.plugin.artifact_registry import LocalArtifactRegistry
@@ -11,7 +16,10 @@ from shared_context.plugin.generated_assets import (
     GeneratedProposalOutbox,
     LocalGeneratedAssetRepository,
 )
-from shared_context.plugin.governance_sync import GovernanceSyncService
+from shared_context.plugin.governance_sync import (
+    GovernanceSyncService,
+    GovernanceSyncUnavailableError,
+)
 
 
 def build_sync(tmp_path: Path, central) -> tuple[GovernanceSyncService, GeneratedProposalOutbox]:
@@ -66,6 +74,169 @@ def test_sync_distinguishes_authorization_from_unavailability(tmp_path: Path) ->
 
     assert denied_result["status"] == "authorization_failed"
     assert offline_result["status"] == "central_unavailable"
+
+
+class _ArtifactReceiptCentral:
+    def __init__(self, receipt: object, status: dict | None = None):
+        self.receipt = receipt
+        self.status = status
+        self.submitted: list[dict] = []
+        self.status_queries: list[str] = []
+
+    def submit_artifact_command(self, command: dict) -> dict:
+        self.submitted.append(dict(command))
+        return {"status": "queued"}
+
+    def artifact_command_receipt(self, command_id: str) -> object:
+        assert command_id == "acmd-receipt-contract"
+        return self.receipt
+
+    def artifact_command_status(self, command_id: str) -> dict:
+        self.status_queries.append(command_id)
+        assert self.status is not None
+        return dict(self.status)
+
+    def pending_artifact_grant_directives(self) -> dict:
+        return {"items": []}
+
+    def artifact_changes(self, request: dict) -> dict:
+        return {
+            "items": [],
+            "next_cursor": int(request["cursor"]),
+            "has_more": False,
+        }
+
+
+class _ArtifactReceiptRegistry:
+    command = {
+        "command_id": "acmd-receipt-contract",
+        "command_payload_hash": "sha256:" + "a" * 64,
+        "operation": "publish_manifest",
+        "status": "queued",
+    }
+
+    def __init__(self) -> None:
+        self.status_updates: list[tuple[str, str, str]] = []
+        self.receipts: list[dict] = []
+
+    def list_commands(self, statuses) -> list[dict]:
+        assert set(statuses) == {
+            "queued",
+            "leased",
+            "retryable",
+            "review_required",
+        }
+        return [dict(self.command)]
+
+    def update_command_status(
+        self,
+        command_id: str,
+        payload_hash: str,
+        status: str,
+    ) -> None:
+        self.status_updates.append((command_id, payload_hash, status))
+
+    def apply_terminal_receipt(self, receipt: dict) -> None:
+        self.receipts.append(dict(receipt))
+
+
+def _sync_artifact_receipt_contract(
+    tmp_path: Path,
+    central: _ArtifactReceiptCentral,
+) -> tuple[dict, _ArtifactReceiptRegistry]:
+    service, _ = build_sync(tmp_path, central)
+    registry = _ArtifactReceiptRegistry()
+    service.artifact_registry = registry  # type: ignore[assignment]
+    result = service._sync_artifacts(
+        AuthenticatedPrincipal.from_identity(
+            Identity(
+                user_id="gz1270",
+                local_device_id="endpoint-a",
+                team_id="team-a",
+            )
+        )
+    )
+    return result, registry
+
+
+def test_artifact_not_ready_receipt_queries_and_tracks_current_status(
+    tmp_path: Path,
+) -> None:
+    command = _ArtifactReceiptRegistry.command
+    central = _ArtifactReceiptCentral(
+        {"status": "not_ready"},
+        {
+            "command_id": command["command_id"],
+            "command_payload_hash": command["command_payload_hash"],
+            "operation": command["operation"],
+            "status": "review_required",
+        },
+    )
+
+    result, registry = _sync_artifact_receipt_contract(tmp_path, central)
+
+    assert result["submitted"] == 1
+    assert result["receipts"] == 0
+    assert central.status_queries == [command["command_id"]]
+    assert registry.status_updates == [
+        (
+            command["command_id"],
+            command["command_payload_hash"],
+            "review_required",
+        )
+    ]
+    assert registry.receipts == []
+
+
+def test_artifact_not_ready_status_race_applies_embedded_terminal_receipt(
+    tmp_path: Path,
+) -> None:
+    command = _ArtifactReceiptRegistry.command
+    terminal = {
+        "command_id": command["command_id"],
+        "command_payload_hash": command["command_payload_hash"],
+        "terminal_status": "completed",
+    }
+    central = _ArtifactReceiptCentral(
+        {"status": "not_ready"},
+        {
+            "command_id": command["command_id"],
+            "command_payload_hash": command["command_payload_hash"],
+            "operation": command["operation"],
+            "status": "completed",
+            "terminal_receipt": terminal,
+        },
+    )
+
+    result, registry = _sync_artifact_receipt_contract(tmp_path, central)
+
+    assert result["receipts"] == 1
+    assert registry.status_updates == []
+    assert registry.receipts == [terminal]
+
+
+@pytest.mark.parametrize(
+    "malformed_receipt",
+    [
+        {},
+        {"status": "not_found"},
+        {"status": "not_ready", "legacy": True},
+        ["not_ready"],
+    ],
+)
+def test_artifact_receipt_malformed_response_fails_closed_without_status_query(
+    tmp_path: Path,
+    malformed_receipt: object,
+) -> None:
+    central = _ArtifactReceiptCentral(malformed_receipt)
+
+    with pytest.raises(
+        GovernanceSyncUnavailableError,
+        match="artifact_command_receipt_invalid",
+    ):
+        _sync_artifact_receipt_contract(tmp_path, central)
+
+    assert central.status_queries == []
 
 
 class _GrantCentral:

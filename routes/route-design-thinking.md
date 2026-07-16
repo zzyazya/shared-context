@@ -2,7 +2,7 @@
 
 > route_scope：`design_thinking`
 > 当前状态：完整实现；Conversation Runtime、Generated Repository / Proposal Engine、Artifact Registry、共享 LLM 预算和 Governed Scope Directory 均由装配根强制注入
-> 实现位置：Design Route 语义位于 `shared_context/plugin/design_thinking/`；本机 Generated Repository / Proposal Outbox 位于 `shared_context/plugin/generated_assets/`，中央 Repository / Proposal Engine 与 Commit Coordinator 位于 `shared_context/central/generated_assets.py`、`shared_context/central/commit_coordinator.py`；其它公共能力按本节落地清单收口
+> 实现位置：Design Route 本机语义位于 `shared_context/plugin/design_thinking/`；本机 Generated Repository / Proposal Outbox 位于 `shared_context/plugin/generated_assets/`；中央唯一 `DesignGeneratedRouteStrategy` 位于 `shared_context/central/design_strategy.py`，Repository / Proposal Engine 与 Commit Coordinator 位于 `shared_context/central/generated_assets.py`、`shared_context/central/commit_coordinator.py`。中央不 import plugin；其它公共能力按本节落地清单收口
 > 核心口径：治理端低心智、低感知、后台异步、最终收敛；使用端依靠中央服预构建文件视图和索引快速返回。工程层按窗口完成时间边界、原生摘要/turn 归一、增量、幂等和检索；Route 先识别有长期维护价值的产品、技术或美术设计对象，再由 AI 对已收窄材料维护自然语言设计演进摘要。
 > 事件契约：事件名、payload、节流、实现状态和订阅矩阵统一以 `../确定性上下文加载MVP技术方案拆分/07-通用触发时机与路由调度.md` 为准。
 
@@ -89,7 +89,7 @@ canonical_name
 aliases
 parent_object_key
 standalone_value: high | insufficient
-governed_scope_type: project | product
+governed_scope_type: project | owner_private_professional
 governed_scope_id
 binding_status: bound | unbound | rejected
 binding_evidence_refs
@@ -292,7 +292,7 @@ Design payload
   compact artifact_members / safe source coverage
 ```
 
-`artifact_members[]` 的最终元素固定为 `artifact_ref(identity_kind, artifact_id) + full_version_digest + title + document_role + module_terms + binding_display`。`binding_display` 可以包含经过脱敏的相对路径，但路径和 digest 都不是 Artifact identity。canonical base 只存在于公共 envelope 的 `base_canonical_*` 字段，Design payload 不重复定义 base。
+`artifact_members[]` 的最终元素固定为 `artifact_ref(identity_kind, artifact_id, artifact_view_id) + full_version_digest + governed_scope_ref + title + document_role + module_terms + binding_display`。`artifact_view_id` 必须是该 `lart` 在 `design_thinking + governed_scope_ref` 下的 exact aview；`binding_display` 可以包含经过脱敏的相对路径，但路径和 digest 都不是 Artifact identity。canonical base 只存在于公共 envelope 的 `base_canonical_*` 字段，Design payload 不重复定义 base。
 
 本机 local revision 与中央 canonical revision 是两条时间线。两台设备都可以有 `local_revision=1`；Proposal 必须声明自己基于哪个 canonical revision / hash，中央 receipt 再返回实际接受的 canonical revision。不得把 local revision、local parent hash 或 Proposal queued 时间写成 central revision / centrally persisted。
 
@@ -392,7 +392,7 @@ Agent / Hook 事件
 事件被节流也不等于 Artifact 丢失；`.md/.mdc` 路径 capture 同样先于事件节流，并按 workspace + relative path + 当前 hash 幂等。
 后台处理慢或 LLM 暂时不可用时不影响 Agent。
 Design 单次治理 LLM 请求默认最多 120 秒，可由 `SHARED_CONTEXT_DESIGN_LLM_TIMEOUT_SECONDS` 调整；它只是单请求上限，不能覆盖共享事件总预算。
-所有本机 Route 共用 endpoint 每日 128 次、workspace 每日 48 次硬上限；其中显式刷新分别预留 16/8 次，后台任务不能消耗预留。后台维护事件默认只有 300 秒总 LLM 时间并按 workspace 持久化公平轮转；显式刷新总预算默认 900 秒。
+共享额度默认关闭，即 `llm_budget.enabled=false / unlimited`；charge 与 receipt 仍登记。启用后所有本机 Route 共用 endpoint 每日 128 次、workspace 每日 48 次硬上限，其中显式刷新分别预留 16/8 次。后台维护事件 300 秒总时限、workspace 持久化公平轮转和显式刷新 900 秒总时限始终生效。
 Sidecar 重启后仍能发现未完成任务。
 workspace 启用和 Hook 请求线程都不直接执行 LLM；显式刷新、长时静默和低频 service reconcile 才提供后台消费机会。
 一次维护事件在有界批次内连续消费；处于指数退避期的 retryable 任务等待后续维护机会。
@@ -629,7 +629,7 @@ raw_text_included=false
 
 ### 4.1.5 公共 Conversation Governance Runtime
 
-跨 Agent Resolver、Source Catalog、安全 projection、adoption / backfill / catch-up、cursor、任务 lease 和崩溃恢复统一进入公共 Conversation Runtime（控制库 schema 为 `conversation_governance.v4`）；Design Route 只提供自己的 consumer policy：
+跨 Agent Resolver、Source Catalog、安全 projection、adoption / backfill / catch-up、cursor、任务 lease 和崩溃恢复统一进入公共 Conversation Runtime（控制库 schema 为 `conversation_governance.v5`）；Design Route 只提供自己的 consumer policy：
 
 ```text
 route_scope = design_thinking
@@ -802,7 +802,7 @@ WriteNegativeCache
 | 路径 | 内容 |
 |---|---|
 | `runtime/conversation-governance/source-catalog.vault` | source identity、generation、受保护 locator、owner / endpoint attribution 和 coverage；Route 只能拿 opaque ref。 |
-| `runtime/conversation-governance/control.db` | `conversation_governance.v4`；consumer binding、adoption、stage cursor、task lease、budget、processing unit 和 Effect receipt；使用 WAL / transaction。 |
+| `runtime/conversation-governance/control.db` | `conversation_governance.v5`；consumer binding、adoption、stage cursor、task lease、budget、processing unit、logical cluster alias / repair 和 Effect receipt；使用 WAL / transaction。 |
 | `runtime/routes/design-thinking/state.db` | Design checkpoint、processed outcome、negative / unbound candidate 和受影响 local resource ref；不含聊天正文。 |
 | `registry/artifacts.db`：`artifact_records` / `artifact_bindings` | owner-private `lart` base、locator vault、完整版本和 lifecycle；不承载 Design 语义或共享 ACL。 |
 | `registry/artifacts.db`：`artifact_route_views` / `artifact_canonical_views` | Design `aview` 的语义、摘要、类型、ACL、view revision，以及 terminal receipt 建立的 `cview` binding；与 Route 1 / User sibling views 隔离。 |
@@ -883,7 +883,11 @@ PolicyGate 可以新增 Route 动作名，但只能映射到以上现有权限�
 | 中央服 LLM | 当前 canonical Note、权限过滤后的同 scope proposals、compact Artifact members | 对象归并、兼容变化合并、父子关系、supersede / conflict、生成新 revision | 不能读取原始聊天、项目文件正文或改变权限 |
 | 工程层 | identity、scope、ACL、hash、revision、时间和状态 | 幂等、顺序、冲突保护、原子落盘、索引、审计 | 不能用关键词猜设计事实 |
 
-这些工程职责由公共 `Generated Route Asset Repository + Generated Proposal Engine` 承担，Design Route 只注册 `DesignGeneratedRouteStrategy`：校验 bound / domain / object level，构建同权限分区的 top K canonical candidates，运行 Design 专用 canonical decision，生成 Design Note 正文、Manifest 和搜索投影。公共引擎不能硬编码 Design 字段；Design 策略也不能直接写 revision、head、receipt 或 search generation。
+这些工程职责由公共 `Generated Route Asset Repository + Generated Proposal Engine` 承担，Design Route 只注册 `DesignGeneratedRouteStrategy`：校验 bound / domain / object level，构建同权限分区的 top K canonical candidates，运行 Design 专用 canonical decision，生成 Design Note 正文、Manifest 和搜索投影。中央装配根必须向 Strategy 注入 `CentralDesignCanonicalDecider`，不能退回 `current is None` 的确定性 new/evolve。公共引擎不能硬编码 Design 字段；Design 策略也不能直接写 revision、head、receipt 或 search generation。
+
+Decider 在调用中央 LLM 前再次用 Proposal 的 ACL partition 获取允许候选，并通过 Generated Repository 对 exact revision 做读取鉴权。当前 canonical 正文完整提供；同对象候选最多提供少量完整正文，其余候选只有有界片段并标记 `content_complete=false`。`evolve / supersede` 只能选择输入列表中 `content_complete=true` 的 target，`duplicate` 只能 bind 输入候选；`new / conflict` 不得携带 target。决策必须回显工程实际读取的 `observed_target_revision/hash`。LLM 只能输出受控的决策、完整合并正文、可归一字段、搜索投影、stale-base action 和原因，工程层保留 identity、scope、ACL、revision/hash 与证据集合的最终控制权。
+
+缺少中央 LLM key、调用失败、非法 JSON、越界 target 或不完整 merge 都不能走确定性 fallback；公共 Proposal worker 将原 Proposal 标为 retryable，保留 lease / payload hash / base，稍后以同一 Proposal 重试。这样不会阻塞 Agent 当前交互，但也不会把未经过中央治理的本地结论伪装成 canonical revision。
 
 Proposal submit 只返回 `proposal_submitted`。客户端通过 terminal receipt / route-scoped sync 获得 `canonical_resource_id / accepted_canonical_revision / accepted_canonical_content_hash / binding_action`，之后才把 accepted base 写入 `canonical-link.json`。queued、running 或 retryable 均不能标记 `centrally_persisted`。
 
@@ -944,7 +948,7 @@ proposal 明确替代旧方向：保留旧结论进入 evolution，再更新 cur
 子功能未改变父对象边界：只合并 artifact member 或拒绝，不生成 Note revision。
 ```
 
-中央并发处理必须以 Proposal 声明的 canonical base 做 compare-and-swap。Proposal 基于旧 base 时，Design 策略可以在当前 canonical head 解析出的 exact revision 上语义 rebase；不能忽略输入 base 后声称已经完成 rebase。冲突进入可查询、可解决的 review branch，worker 崩溃后的 running lease 必须可回收。
+中央并发处理同时守两道 compare-and-swap：Proposal 声明的 canonical base 防止客户端分支漂移，决策携带的 `observed_target_revision/hash` 防止 LLM 读取 target 后另一请求又推进 head。任一道失败都使当前决策 stale 并 durable retry，不能把基于旧 target 正文生成的 merged content 直接 rebase 到新 head。冲突进入可查询、可解决的 review branch，worker 崩溃后的 running lease 必须可回收。
 
 项目共享 canonical 与 owner-private canonical 属于不同权限 partition，普通 Proposal 不能跨 partition 互相作为候选。`share_enabled=false -> true` 不是改变 Proposal ACL 后静默换 identity，而是显式 publish/promotion 操作：Design 策略在目标 partition 受控执行 `new / evolve / duplicate(bind_existing)` 并记录 provenance，不产生额外的别名绑定状态。unshare 只停止该 principal 后续共享与当前 source binding，不自动删除其他 maintainer 的项目 canonical。User Knowledge Card 不复用这套 identity promotion，只移动自己的 shared head。
 
@@ -969,8 +973,9 @@ GeneratedRouteAssetManifest
   source_workspace_ids / source_window_hashes / last_checkpoint_hash
   artifact_refs[]
   artifact_members[] = {
-    artifact_ref: {identity_kind, artifact_id},
+    artifact_ref: {identity_kind, artifact_id, artifact_view_id},
     full_version_digest,
+    governed_scope_ref,
     title,
     document_role,
     module_terms,
@@ -987,17 +992,14 @@ GeneratedRouteAssetManifest
 
 本机读取使用 `local_resource_id + exact_local_revision + operation`。中央读取使用 `canonical_resource_id + requested_head | exact_canonical_revision + operation`；Broker 先按 caller、operation、scope grant 和该 revision publish record 解析成具体 revision，再返回 `resolved_head / resolved_revision / content_hash`。中央服不保存本机未绑定候选、LLM 思维链、原始聊天或完整文件 diff。
 
-### 6.4 复用现有中央目录
+### 6.4 使用隔离的中央数据面
 
-不新增 `design_decisions`、`design_principles` 等顶层目录，继续沿用：
+不新增 `design_decisions`、`design_principles` 等业务目录，也不把 Design 数据双写进 Generic Plane。中央 Broker 聚合三个隔离数据面：
 
 ```text
-resources
-projects
-users
-capabilities
-indexes
-timeline
+Generic Plane：通用 Resource 与其目录投影
+Artifact Plane：Artifact SQLite 中的 cart / cview / grant / search / steward
+Generated Plane：commit-control SQLite + 不可变 revision、Manifest、catalog 与 search generation 对象
 ```
 
 通过独立价值闸门的上层真实方案 Artifact 与 Design Evolution Note 可以是并列 Resource；父对象内部的局部文档只作为 `artifact_members`，不把每份项目文档都提升成中央 Resource，也不把项目文件正文放入 `resources/generated/`：
@@ -1051,6 +1053,7 @@ Artifact LLM 只输出唯一分类结论 `artifact_disposition = standalone_reso
 | `artifact-registry.db`：`canonical_artifacts` / `canonical_artifact_bindings` | 外部 Artifact 的 cart base、完整版本与 endpoint source bindings；不保存文件正文，也不直接作为 Design 搜索结果。 |
 | `artifact-registry.db`：`canonical_artifact_views` / grants | 外部 Design Artifact 的 cview Manifest、view revision 与 ACL；grant 另存授权 scope，并固定可回源 endpoint 的 aview/revision。搜索、推荐和读取必须选择 exact view。 |
 | `artifact-registry.db`：`artifact_search_documents` / `artifact_search_partitions` / `artifact_search_postings` | 与 cview 发布、grant 变化、更新、撤销同一事务维护的 token index；一个 cview 可投影到 inherent owner/private partition，以及与当前 cview revision、cart revision/digest exact 匹配的多个 active grant scope partition。query 最多 24 个 term，按 caller 当前 partitions 召回 view id，空查询与 term 查询都固定最多 exact 检查 256 个 candidate，返回 `truncated`。 |
+| `artifact-registry.db`：`artifact_steward_jobs` / `artifact_steward_projections` / `artifact_steward_actions` | 外部 Design Artifact cview 的 Central LLM 异步治理。投影固定到 exact view revision，归一目录、摘要、标签、适用边界、风险、重复和维护建议；不修改 Artifact identity、ACL 或原始 Manifest，也不双写 Generic Resource。 |
 | `resources/generated/{canonical_resource_id}/manifest.json` | Design Evolution Note 的 `GeneratedRouteAssetManifest`：显式 generated 判别类型、canonical ref、head refs 和 current compact metadata；不含外部文件 locator；不存在根级 Manifest 兼容读取。 |
 | `proposals/design_thinking/pending/{proposal_id}-{proposal_payload_hash}.json` | queued / leased / retryable Proposal 的完整安全 envelope；冲突进入独立 review 区。 |
 | `proposals/design_thinking/receipts/{shard}/{proposal_id}.json` | 持久终态幂等回执；含 proposal hash、engine action、Design route decision、accepted canonical revision / hash 和 binding action。 |
@@ -1064,7 +1067,7 @@ Artifact LLM 只输出唯一分类结论 `artifact_disposition = standalone_reso
 | `indexes/generated-route-search/design_thinking/current.json` | 当前不可变 search generation 指针、schema、document count、catalog high watermark 与固定 candidate budget。 |
 | `indexes/generated-route-search/design_thinking/generations/{generation}/generation.json` | generation 完成标记、base generation 与文档数。 |
 | `indexes/generated-route-search/design_thinking/generations/{generation}/docs/{canonical_resource_id}.json` | 每个 Design Evolution Note 的 compact search doc，带 exact revision/hash 和对象、模块、问题类型等安全字段。 |
-| `indexes/generated-route-search/design_thinking/generations/{generation}/postings.sqlite3` | immutable postings；按 owner/shared 粗权限 partition 和 term 召回，固定最多扫描 256 个 candidate。它不替代 Manifest/head/grant 的 exact 鉴权。 |
+| `indexes/generated-route-search/design_thinking/generations/{generation}/postings.sqlite3` | `generated_route_search.v6` immutable postings；中央共享分区固定为 `scope:<governed_scope_ref>:acl:<version>:lifecycle:<epoch>`，owner-private 与无中央 Scope Directory 时的 member 分区保持各自闭合语义，固定最多扫描 256 个 candidate。项目查询只能进入调用者当前获权且版本一致的 scope partition；隐藏或旧 ACL/lifecycle 候选不占预算、total hint 或截断统计，召回后仍复核 Manifest/head/grant/revision/hash。 |
 
 公共 Generated Repository 保存全部正式 revision 的不可变全文，并通过 named heads 定位当前视图；不写 current / backup 正文副本或 metadata-only history。Broker / HTTP / Client / Sidecar 的 `summary / search / line_range / full_text` 都必须先解析 `head | exact_revision` 并返回 `resolved_revision / resolved_head / content_hash`，不能让历史 summary 偷用当前 Manifest summary。
 
@@ -1132,14 +1135,14 @@ revision、timeline、head、Manifest、search generation 和 terminal receipt �
 用户问题
   -> 确定性 QueryPlan 提取 project / subject / module / question_type / lexical terms
   -> Artifact 分支从自己的 view index 取得有界 cview id
-  -> Generated 分支从当前 generation 的 owner/shared term postings 取得 canonical id
+  -> Generated 分支从当前 generation 的 owner-private/shared + exact governed-scope term postings 取得 canonical id
   -> 两个分支都执行固定 candidate scan budget；超限显式返回 truncated
   -> 按 candidate id 定点读取 cview 或 Generated compact doc
   -> 回到 Manifest / head / grant 做 exact ACL、revision、hash 和状态复核
   -> 确定性打分并截断为 top K
 ```
 
-Generated postings 最多接收 24 个查询 term，每个 generation 固定 256 个 candidate scan budget；空 query 也只能从 partition 的有界 browse candidates 取候选。响应回显 `candidate_scan_budget / candidate_scanned / candidate_total_hint / truncated`。compact doc 只能按 postings 返回的 canonical id 定点 hydrate；禁止每个 `/resources/search` 请求调用 `list_resources()`、遍历 route catalog 或扫描全部 docs。
+Generated postings 最多接收 24 个查询 term，每个 generation 固定 256 个 candidate scan budget；空 query 也只能从 partition 的有界 browse candidates 取候选。响应回显 `candidate_scan_budget / candidate_scanned / candidate_total_hint / truncated`。compact doc 只能按 postings 返回的 canonical id 定点 hydrate；禁止每个 `/resources/search` 请求调用 `list_resources()`、遍历 route catalog 或扫描全部 docs。每个中央候选还必须返回 `exact_resource_selector.v1`，固定 `plane + canonical_resource_id + canonical_revision + content_digest + scope_ref + grant_id`；后续 inspect / read / pack 原样传递，selector 已过期时重新搜索，不能静默读取新 head。
 
 问题类型的资源优先级：
 
@@ -1192,6 +1195,10 @@ query + query_plan + top K compact candidates
 
 当前 Route 已提供候选内的受控 `evolution_text` 片段抓取。对于“为什么这样设计”“bbb 模块为什么改动”这类问题，仅靠 360 字以内的 `summary_short` 不足时，中央 LLM 先选出少量 Note，再由工程工具返回相关演进片段完成判断。
 
+父 Note 命中具体 `artifact_member` 时，使用端不通过父正文或相对路径猜测子内容。搜索结果只披露最多 20 个 compact member；随后把父 Note 的 `exact_resource_selector.v1` 与所选 `canonical_view_id` 原样交给 `resolve_design_artifact_member_tool`。响应使用闭合 `design_member_read.v1`：`availability` 只验证 exact parent、immutable member、当前 Design cview/digest/scope/ACL 和在线 binding，结果不能出现 content / matches / lines；summary/search/line_range/full_text 只回源该 member。父 revision stale、member 已移除、撤权、owner offline 或 echo 篡改都必须 fail-closed，失败 envelope 不夹带正文。
+
+父 Note 自身的中央正文读取使用 `canonical_generated_exact_read_response.v1`。成功响应只能包含固定字段并逐项回显 canonical id、exact revision/hash、scope/grant 和 operation；多余字段、错误 echo 或 denied 响应中的 content 一律拒绝。两份读取契约都进入 Broker / Sidecar health schema map，旧进程不能只因端口可连通而被当成 ready。
+
 速度来自工程预筛后 LLM 输入很小，而不是排除 LLM。LLM 超时或不可用时可以降级为工程候选和摘要结果，但必须明确语义判断未完成，不能把降级结果包装成同等准确。
 
 中央服搜索返回的是“最近一次已完成治理并建立索引的状态”。如果后台仍有未处理增量，使用端应展示 `updated_at` / revision 和可能陈旧的边界，不能为了追求最新而同步等待治理端跑完。
@@ -1215,6 +1222,8 @@ query + query_plan + top K compact candidates
 生成 related_resource_ids、conflict_hint、superseded_hint 和新 revision。
 归一 summary、evolution、tags、intents，增强“为什么这样设计”“某模块为什么改动”的搜索召回。
 ```
+
+当前工程契约是 `design_canonical_decision.v1`：输出 `decision / target_candidate_id / merged_content / normalized / search_projection / stale_base_action / reason`。target 必须来自工程输入；`evolve / supersede` 的 `merged_content` 是将被不可变提交的完整 Markdown，不接受只返回 patch、局部摘要或“以后再合并”的中间状态。生成 revision 前，公共 Repository 仍会按 Proposal 声明的 base 与当前 named head 执行 CAS；语义 rebase 只有在 LLM 已读取当前 exact revision 并明确输出 `stale_base_action=rebase` 时才允许。
 
 它不能：
 
@@ -1378,7 +1387,7 @@ bbb 模块原本同时负责同步发布和 LLM 分类。由于分类调用会�
 | 已实现 | 30 天固定历史窗口：Design consumer 以公共 Runtime 创建 adoption 的事务时间计算 `history_window_start_at`，按消息 / turn 时间戳过滤；event.created_at 不充当精确事务边界。 |
 | 已实现 | Codex 窗口安全投影：`compacted.message`、`task_started`、`task_complete.last_agent_message`、`turn_aborted`，并去除双记录、reasoning、工具、执行过程和强签名运行时注入消息。 |
 | 已实现 | 调度隔离：当前增量 / 显式请求高于历史 backfill，历史 LLM 重试降权并指数退避。 |
-| 已实现 | Design 单次 LLM 默认最多 120 秒；所有 Route 同时受 endpoint 128 次/日、workspace 48 次/日、显式 16/8 预留、后台事件 300 秒总预算和 workspace 公平轮转约束。 |
+| 已实现 | Design 单次 LLM 默认最多 120 秒；后台事件 300 秒总时限和 workspace 公平轮转始终生效。共享 endpoint 128 次/日、workspace 48 次/日与显式 16/8 预留保留但默认关闭，可由 CLI 实时启用。 |
 | 已实现 | 首个 reconcile 处理至多 200 个历史候选后关闭 bootstrap；未读完的 durable cursor 一小时后续页，穷尽后按 24 小时周期低频 discovery 新 transcript。两次 discovery 之间只刷新已绑定 transcript delta 和 Hook inbox。 |
 | 已实现 | window/source 是发现身份；processing unit 按 cursor 默认最多 40 条安全消息、24000 字符，独立 lease / receipt / cursor commit。 |
 | 已实现 | 通用 HookCollector 在节流前幂等捕获 user / assistant final / compact summary；Cursor 从启用后开始形成当前窗口来源。 |
@@ -1386,22 +1395,23 @@ bbb 模块原本同时负责同步发布和 LLM 分类。由于分类调用会�
 | 已实现 | DesignThinkingRoute 接入现有 ContextEvent / Source / Material / Detector / Rule / Ability / Effect 框架。 |
 | 已实现 | 本机 AI 只生成 Design Change Proposal，支持一个窗口多个主题；LLM 失败不推进游标，不能把本地窗口结论直接宣布为中央 canonical state。 |
 | 已实现 | Design Proposal 使用公共 envelope 固定携带 canonical base；中央 Engine 按输入 base 执行 CAS、rebase、review/conflict、terminal receipt 和 canonical binding。 |
-| 已实现 | Design Generated 每个 immutable generation 同时发布 per-canonical compact docs 与 owner/shared partition 的 `postings.sqlite3`，`current.json` 原子切换；固定 candidate budget 为 256，超限显式 `truncated`。 |
+| 已实现 | Design Generated 每个 immutable generation 同时发布 per-canonical compact docs 与 owner/exact-scope/member ACL partition 的 `postings.sqlite3`，`current.json` 原子切换；当前 schema 为 `generated_route_search.v6`，中央 scope key 编码 ACL version 与 lifecycle epoch，固定 candidate budget 为 256，隐藏或旧授权候选不占预算或统计，授权分区超限时显式 `truncated`。 |
 | 已实现 | 精确对象 / Artifact member 查询走工程快速路径；歧义、宽泛和原因类问题才调用中央 LLM。 |
 | 已实现 | 候选内受控 evolution 片段抓取，支持准确回答设计原因和模块改动原因。 |
 | 已实现 | 关联同期 artifact hint，要求 LLM 保留模块名、变化动作和原因。 |
 | 已实现 | Agent 产物溯源：Cursor/Claude Hook、Codex/Claude transcript tool header，`.md/.mdc` 路径在事件节流前写 Artifact Inbox；不扫描 workspace。 |
 | 已实现 | Artifact 批量分类、父对象分组、negative cache、Design view detach、真实文件 missing + unregister 原子事务和命令重试均已落地；不上传文件正文、patch 或绝对路径，不把重分类误作 source 删除。 |
 | 已实现 | 只有上层 `design_artifact` 成为独立 Resource；局部文档作为父对象 `artifact_members`，当前方案可经稳定 Artifact ref 回到父对象，再解析当前授权 binding display。 |
-| 已实现 | Design Generated search schema v2、原子 generation pointer、term postings 和候选 ID 定点 hydrate；使用端不逐请求扫描 route catalog、全部 Manifest 或全部 search docs。Artifact cview 使用独立的有界 search index。 |
+| 已实现 | Design Generated search schema v6、原子 generation pointer、ACL-first term postings、versioned governed-scope partition 和候选 ID 定点 hydrate；使用端不逐请求扫描 route catalog、全部 Manifest 或全部 search docs。Artifact cview 使用独立的有界 search index。 |
 | 已实现 | 中央搜索支持按项目、用户、主题、模块和原因召回。 |
-| 已实现 | Central Steward 在同 scope 内归并跨窗口、跨 Agent、跨 endpoint 的 Proposal，维护一个 canonical Note；冲突不静默覆盖，也不提升为官方事实。 |
+| 已实现 | Central Steward 在同 scope 内归并跨窗口、跨 Agent、跨 endpoint 的 Proposal，维护一个 canonical Note；Proposal-base CAS 与 observed-target revision/hash CAS 同时保护并发，冲突不静默覆盖。 |
+| 已实现 | `design_member_read.v1` 与 `canonical_generated_exact_read_response.v1` 闭合读取响应；availability / denied / stale 不夹带正文，selector echo 不一致 fail-closed。 |
 | 已实现 | `Persistent Design Object` 独立价值闸门：只允许产品 / 主要能力、系统 / 框架 / 跨模块约束和整体风格成为中央对象。 |
 | 已实现 | Detector 按 Object Gate -> Design Value Gate -> Binding Gate 运行，显式请求也不能绕过。 |
 | 已实现 | LLM 治理拆为轻量 Admission Pass 和通过后的 Note Maintenance Pass，拒绝项与未绑定项不生成完整 Note。 |
 | 已实现 | source workspace binding 与 governed object binding 分离；canonical resource_id 基于 governed scope + domain + 上层 object key，owner 只参与 ACL 与来源，不制造同项目重复对象。 |
 | 已实现 | 本机 `unbound_design_candidate` 按稳定对象身份积累、后续重判、默认 30 天过期并可转正；未绑定候选不进入 Manifest、中央队列或搜索。 |
-| 已实现 | 中央服只接受 `binding_status=bound` 且具有设计域、对象 identity、governed scope、binding evidence hash 与 source workspace 的正式 Note；Generated search schema v2 的 compact doc 与 postings 同时写入对象字段、Artifact 角色和 lifecycle 召回词。 |
+| 已实现 | 中央服只接受 `binding_status=bound` 且具有设计域、对象 identity、governed scope、binding evidence hash 与 source workspace 的正式 Note；Generated search schema v6 的 compact doc 与 ACL-first postings 同时写入对象字段、Artifact 角色、lifecycle 召回词和带 ACL/lifecycle 版本的 governed-scope partition。 |
 
 ---
 
@@ -1465,10 +1475,10 @@ bbb 模块原本同时负责同步发布和 LLM 分类。由于分类调用会�
 | Source identity 稳定 | 同一聊天在 Design 30 天投影与 User 14 天投影中共享 `source_ref_id`，但 projection、cursor、processed outcome 和 negative cache 完全隔离。 |
 | Runtime 崩溃一致性 | worker 在 Effect 前后任一点退出都可由 lease + WAL + receipt 恢复；不重复副作用、不错误推进 cursor、不留下永久 running。 |
 | Central commit 崩溃一致性 | 在 staging、prepared journal、control DB commit、receipt 返回和 cleanup 各点注入故障；恢复后 revision、timeline、named head、GeneratedRouteAssetManifest、search generation 与 terminal receipt 要么全部不可见，要么全部指向同一 exact revision，且不重复运行 LLM 或增版。 |
-| 共享 LLM 预算与公平 | Design 的 120 秒只是单请求上限；共享 128/48 日上限、显式 16/8 预留和后台事件 300 秒总预算生效。batch scheduler 按 workspace 持久化公平续跑，并保留 adoption 同一 worker pass 领取首批 backfill。 |
+| 共享 LLM 预算与公平 | Design 的 120 秒只是单请求上限；后台事件 300 秒总时限始终生效。共享 128/48 日上限与显式 16/8 预留默认不限额、可由 CLI 启用。batch scheduler 按 workspace 持久化公平续跑，并保留 adoption 同一 worker pass 领取首批 backfill。 |
 | 不新增个人权限 | 全部行为映射到现有 LocalPolicies。 |
 | 遵循路由框架 | 使用 ContextEvent → Source → Material → Detector → Rule → Ability → Effect。 |
-| 复用中央目录 | 继续使用 resources / projects / users / capabilities / indexes / timeline。 |
+| 中央数据面隔离 | Generic、Artifact、Generated 分开落库与索引，由 Broker 聚合；Design 不靠空目录表示能力，也不向 Generic 双写。 |
 | 可回答当前方案 | 能回答“当前 aaa 方案是怎么样的”。 |
 | 可解释设计原因 | 能回答“当前 aaa 方案为什么这么设计”。 |
 | 可解释模块变化 | 能回答“当前 aaa 方案中的 bbb 模块为什么要改动”。 |

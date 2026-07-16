@@ -14,6 +14,7 @@ from ..contracts.governance import (
     GovernedScopeDirectory,
     attest_scopes,
 )
+from ..contracts.config import llm_budget_config, load_runtime_config
 from ..contracts.paths import ContextPaths
 from ..contracts.sqlite_runtime import (
     initialize_runtime_sqlite_statements,
@@ -22,16 +23,20 @@ from ..contracts.sqlite_runtime import (
     sqlite_schema_statements,
 )
 from ..contracts.utils import now_iso, sha256_text
-from ..plugin.user_distillation.models import CARD_TYPES, EVIDENCE_MODES, WORK_DOMAINS
+from ..contracts.user_knowledge import (
+    CARD_TYPES,
+    EVIDENCE_MODES,
+    USER_SCOPE_APPLICATION_LIMIT,
+    WORK_DOMAINS,
+)
 from .generated_assets import (
     CentralGeneratedAssetRepository,
     GeneratedRouteDecision,
     GeneratedRouteStrategy,
 )
 from .steward_llm import (
-    CentralStewardLLMError,
-    central_steward_input_upper_bound,
-    central_steward_json,
+    central_user_knowledge_input_upper_bound,
+    central_user_knowledge_json,
 )
 
 
@@ -174,6 +179,11 @@ USER_PROPOSAL_MAX_BYTES = 256_000
 USER_CONTENT_MAX_CHARS = 24_000
 USER_CONTENT_MAX_BYTES = 96_000
 USER_FIELD_MAX_BYTES = 4_096
+USER_CANONICAL_FULL_CANDIDATE_LIMIT = 2
+USER_CANONICAL_CANDIDATE_EXCERPT_BYTES = 6_000
+USER_CANONICAL_MIN_COMPLETION_TOKENS = 2_000
+USER_CANONICAL_MAX_COMPLETION_TOKENS = 32_000
+USER_CANONICAL_OUTPUT_ENVELOPE_TOKENS = 1_024
 USER_RELATION_TYPES = frozenset(
     {
         "lexicon_explains_lens",
@@ -189,8 +199,19 @@ USER_RELATION_TYPES = frozenset(
 SHA256_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
 
 
-def central_user_budget_limits() -> dict[str, int]:
+def central_user_budget_limits(
+    paths: ContextPaths | None = None,
+) -> dict[str, int | bool]:
+    if paths is not None:
+        budget = llm_budget_config(load_runtime_config(paths))
+        return {
+            "budget_enabled": bool(budget["enabled"]),
+            "max_calls": int(budget["central_user_daily_calls"]),
+            "max_input_tokens": int(budget["central_user_daily_input_tokens"]),
+            "max_output_tokens": int(budget["central_user_daily_output_tokens"]),
+        }
     return {
+        "budget_enabled": True,
         "max_calls": max(
             1,
             int(os.environ.get("SHARED_CONTEXT_CENTRAL_USER_DAILY_CALLS", "32")),
@@ -216,11 +237,66 @@ def central_user_budget_limits() -> dict[str, int]:
     }
 
 
-class CentralUserBudgetExceeded(RuntimeError):
+def user_knowledge_completion_token_limit(
+    proposal: Mapping[str, Any],
+    current: Mapping[str, Any] | None,
+    candidates: list[Mapping[str, Any]],
+) -> int:
+    """Reserve enough output for one complete merged card without flat 32K billing.
+
+    UTF-8 bytes are a conservative upper bound for visible output tokens.  A
+    semantic merge can contain the proposal plus one complete target, but the
+    accepted canonical body is still bounded by ``USER_CONTENT_MAX_BYTES``.
+    """
+
+    proposal_bytes = len(
+        str(proposal.get("proposed_content_body", "")).encode("utf-8")
+    )
+    complete_target_bytes = max(
+        (
+            len(str(item.get("content", "")).encode("utf-8"))
+            for item in [current, *candidates]
+            if item is not None and item.get("content_complete") is True
+        ),
+        default=0,
+    )
+    visible_output_upper_bound = min(
+        USER_CONTENT_MAX_BYTES,
+        proposal_bytes + complete_target_bytes,
+    )
+    return min(
+        USER_CANONICAL_MAX_COMPLETION_TOKENS,
+        max(
+            USER_CANONICAL_MIN_COMPLETION_TOKENS,
+            visible_output_upper_bound
+            + USER_CANONICAL_OUTPUT_ENVELOPE_TOKENS,
+        ),
+    )
+
+
+def user_analysis_operation_id(
+    proposal: Mapping[str, Any],
+    payload: Mapping[str, Any],
+) -> str:
+    """Key replay by both immutable Proposal and exact semantic input."""
+
+    semantic_input_hash = sha256_text(canonical_json(payload))
+    return sha256_text(
+        f"central-user-proposal:{proposal.get('proposal_id', '')}:"
+        f"{proposal.get('proposal_payload_hash', '')}:"
+        f"{semantic_input_hash}"
+    )
+
+
+class CentralUserBudgetStateError(RuntimeError):
     pass
 
 
-class CentralUserReplayInvalidated(CentralUserBudgetExceeded):
+class CentralUserQuotaExceeded(RuntimeError):
+    pass
+
+
+class CentralUserReplayInvalidated(CentralUserBudgetStateError):
     pass
 
 
@@ -302,6 +378,7 @@ class CentralUserBudgetLedger:
         max_calls: int = 32,
         max_input_tokens: int = 320_000,
         max_output_tokens: int = 80_000,
+        budget_enabled: bool | None = None,
         replay_relations: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         day = datetime.now(timezone.utc).date().isoformat()
@@ -322,13 +399,13 @@ class CentralUserBudgetLedger:
                     or int(existing["reserved_input_tokens"]) != max(0, int(input_tokens))
                     or int(existing["reserved_output_tokens"]) != max(0, int(output_tokens))
                 ):
-                    raise CentralUserBudgetExceeded("central_budget_reservation_conflict")
+                    raise CentralUserBudgetStateError("central_budget_reservation_conflict")
                 stored_relations = self._reservation_relations(
                     connection,
                     reservation_id,
                 )
                 if stored_relations != relations:
-                    raise CentralUserBudgetExceeded(
+                    raise CentralUserBudgetStateError(
                         "central_budget_reservation_relations_conflict"
                     )
                 return dict(existing)
@@ -349,12 +426,19 @@ class CentralUserBudgetLedger:
                 """,
                 (owner_user_id, day),
             ).fetchone()
-            if (
+            limits_enabled = (
+                bool(budget_enabled)
+                if budget_enabled is not None
+                else bool(
+                    llm_budget_config(load_runtime_config(self.paths))["enabled"]
+                )
+            )
+            if limits_enabled and (
                 int(usage["calls"]) + 1 > max_calls
                 or int(usage["input_tokens"]) + input_tokens > max_input_tokens
                 or int(usage["output_tokens"]) + output_tokens > max_output_tokens
             ):
-                raise CentralUserBudgetExceeded("central_owner_day_budget_exhausted")
+                raise CentralUserQuotaExceeded("central_owner_day_quota_exhausted")
             connection.execute(
                 """
                 INSERT INTO reservations(
@@ -405,7 +489,7 @@ class CentralUserBudgetLedger:
             if row["state"] == "inflight":
                 return
             if row["state"] != "reserved":
-                raise CentralUserBudgetExceeded(
+                raise CentralUserBudgetStateError(
                     "central_budget_reservation_already_closed"
                 )
             connection.execute(
@@ -442,7 +526,7 @@ class CentralUserBudgetLedger:
                 actual_input > int(row["reserved_input_tokens"])
                 or actual_output > int(row["reserved_output_tokens"])
             ):
-                raise CentralUserBudgetExceeded(
+                raise CentralUserBudgetStateError(
                     "central_budget_settlement_exceeds_reservation"
                 )
             if row["state"] not in {"reserved", "inflight"}:
@@ -453,7 +537,7 @@ class CentralUserBudgetLedger:
                     and str(row["result_hash"]) == result_hash
                 ):
                     return
-                raise CentralUserBudgetExceeded(
+                raise CentralUserBudgetStateError(
                     "central_budget_settlement_conflict"
                 )
             connection.execute(
@@ -490,7 +574,7 @@ class CentralUserBudgetLedger:
             if row["owner_user_id"] != owner_user_id:
                 raise PermissionError("central_budget_reservation_owner_mismatch")
             if row["state"] != "settled" or not row["result_hash"]:
-                raise CentralUserBudgetExceeded(
+                raise CentralUserBudgetStateError(
                     "central_budget_settled_result_required"
                 )
             if row["result_state"] == "replayable":
@@ -502,7 +586,7 @@ class CentralUserBudgetLedger:
                     (now_iso(), now_iso(), reservation_id),
                 )
             elif row["result_state"] != "compacted":
-                raise CentralUserBudgetExceeded(
+                raise CentralUserBudgetStateError(
                     "central_budget_result_state_invalid"
                 )
         secure_checkpoint_runtime_sqlite(self.db_path)
@@ -623,7 +707,7 @@ class CentralUserBudgetLedger:
                     (reservation_id,),
                 ).fetchone()
                 if reservation is None or reservation["owner_user_id"] != owner:
-                    raise CentralUserBudgetExceeded(
+                    raise CentralUserBudgetStateError(
                         "central_budget_replay_relation_owner_conflict"
                     )
                 had_replay_result = bool(reservation["result_json"]) or (
@@ -859,6 +943,116 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
         scored.sort(key=lambda item: (-item[0], item[1]))
         return [item[1] for item in scored[: self.top_k]]
 
+    def _refresh_candidate_snapshots(
+        self,
+        proposal: Mapping[str, Any],
+        current: Mapping[str, Any] | None,
+        candidates: list[Mapping[str, Any]],
+        principal: AuthenticatedPrincipal,
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        allowed = {
+            str(item.get("canonical_resource_id", "")): dict(item)
+            for item in self.repository.candidate_manifests(principal, proposal)
+            if item.get("canonical_resource_id")
+        }
+
+        def refresh(item: Mapping[str, Any]) -> dict[str, Any]:
+            resource_id = str(item.get("canonical_resource_id", ""))
+            if not resource_id or resource_id not in allowed:
+                raise PermissionError("user_central_candidate_partition_mismatch")
+            return dict(allowed[resource_id])
+
+        refreshed_current = refresh(current) if current is not None else None
+        refreshed_candidates: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in candidates:
+            refreshed = refresh(item)
+            resource_id = str(refreshed["canonical_resource_id"])
+            if resource_id in seen:
+                continue
+            seen.add(resource_id)
+            refreshed_candidates.append(refreshed)
+        return refreshed_current, refreshed_candidates
+
+    def _hydrate_steward_candidate(
+        self,
+        principal: AuthenticatedPrincipal,
+        manifest: Mapping[str, Any],
+        *,
+        content_complete: bool,
+    ) -> dict[str, Any]:
+        resource_id = str(manifest.get("canonical_resource_id", ""))
+        ref = dict(dict(manifest.get("heads", {})).get("latest_owner") or {})
+        revision = int(ref.get("canonical_revision", 0) or 0)
+        content_hash = str(ref.get("canonical_content_hash", ""))
+        if (
+            not resource_id
+            or revision < 1
+            or not SHA256_PATTERN.fullmatch(content_hash)
+        ):
+            raise ValueError("user_central_candidate_head_invalid")
+        read = self.repository.read(
+            principal,
+            resource_id,
+            exact_revision=revision,
+            operation="full_text",
+        )
+        if str(read.get("content_hash", "")) != content_hash:
+            raise ValueError("user_central_candidate_head_hash_mismatch")
+        content = str(read.get("content", ""))
+        hydrated = compact_candidate(manifest)
+        hydrated.update(
+            {
+                "canonical_revision": revision,
+                "canonical_content_hash": content_hash,
+                "content": (
+                    content
+                    if content_complete
+                    else utf8_prefix(
+                        content,
+                        USER_CANONICAL_CANDIDATE_EXCERPT_BYTES,
+                    )
+                ),
+                "content_complete": content_complete,
+            }
+        )
+        return hydrated
+
+    def _hydrate_steward_candidates(
+        self,
+        current: Mapping[str, Any] | None,
+        candidates: list[Mapping[str, Any]],
+        principal: AuthenticatedPrincipal,
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        hydrated_by_id: dict[str, dict[str, Any]] = {}
+        full_count = 0
+        hydrated_current: dict[str, Any] | None = None
+        if current is not None:
+            hydrated_current = self._hydrate_steward_candidate(
+                principal,
+                current,
+                content_complete=True,
+            )
+            hydrated_by_id[str(current["canonical_resource_id"])] = hydrated_current
+            full_count = 1
+
+        hydrated_candidates: list[dict[str, Any]] = []
+        for candidate in candidates:
+            resource_id = str(candidate["canonical_resource_id"])
+            hydrated = hydrated_by_id.get(resource_id)
+            if hydrated is None:
+                complete = full_count < USER_CANONICAL_FULL_CANDIDATE_LIMIT
+                hydrated = self._hydrate_steward_candidate(
+                    principal,
+                    candidate,
+                    content_complete=complete,
+                )
+                hydrated_by_id[resource_id] = hydrated
+                if complete:
+                    full_count += 1
+            hydrated_candidates.append(hydrated)
+        return hydrated_current, hydrated_candidates
+
     def decide(
         self,
         proposal: Mapping[str, Any],
@@ -866,6 +1060,12 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
         candidates: list[Mapping[str, Any]],
         principal: AuthenticatedPrincipal,
     ) -> GeneratedRouteDecision:
+        current, candidates = self._refresh_candidate_snapshots(
+            proposal,
+            current,
+            candidates,
+            principal,
+        )
         route_payload = dict(proposal.get("route_payload", {}))
         manifest = dict(route_payload.get("manifest", {}))
         proposed_hash = str(proposal.get("local_content_hash", ""))
@@ -885,8 +1085,6 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
                     candidate,
                     engine_action="bind_existing",
                 )
-        if not current and not candidates:
-            return self._decision("new", proposal, None)
         if not current and len(candidates) == 1:
             candidate = candidates[0]
             if (
@@ -896,49 +1094,74 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             ):
                 current = candidate
 
-        response = self._analyze(proposal, current, candidates, principal)
+        hydrated_current, hydrated_candidates = self._hydrate_steward_candidates(
+            current,
+            candidates,
+            principal,
+        )
+        response = self._analyze(
+            proposal,
+            hydrated_current,
+            hydrated_candidates,
+            principal,
+        )
         code = str(response.get("decision", ""))
-        if code not in USER_DECISIONS:
-            raise ValueError("user_central_decision_invalid")
-        allowed_ids = {str(item.get("canonical_resource_id", "")) for item in candidates}
+        candidate_by_id = {
+            str(item.get("canonical_resource_id", "")): item
+            for item in candidates
+        }
         if current:
-            allowed_ids.add(str(current.get("canonical_resource_id", "")))
+            candidate_by_id[str(current.get("canonical_resource_id", ""))] = current
         selected_id = str(response.get("candidate_canonical_resource_id", ""))
-        if selected_id and selected_id not in allowed_ids:
-            raise ValueError("user_central_candidate_outside_top_k")
         if code == "supersede" and not (
             route_payload.get("owner_action") == "correct"
             and route_payload.get("change_kind") == "supersede"
         ):
             raise PermissionError("user_central_supersede_not_owner_explicit")
-        content = str(response.get("canonical_content", "")) or str(proposal.get("proposed_content_body", ""))
+        content = str(response.get("canonical_content", "")) or str(
+            proposal.get("proposed_content_body", "")
+        )
+        reason = str(response.get("reason", ""))
+        if code == "new":
+            return self._decision(
+                "new",
+                proposal,
+                None,
+                content=content,
+                reason=reason,
+            )
         if code == "duplicate":
-            candidate = next((item for item in candidates if item.get("canonical_resource_id") == selected_id), current)
-            return self._decision("duplicate", proposal, candidate, engine_action="bind_existing")
-        if code in {"conflict"}:
-            candidate = next((item for item in candidates if item.get("canonical_resource_id") == selected_id), current)
-            if candidate is None:
-                return self._decision("new_sense", proposal, None, content=content)
+            return self._decision(
+                "duplicate",
+                proposal,
+                candidate_by_id[selected_id],
+                engine_action="bind_existing",
+                reason=reason,
+            )
+        if code == "conflict":
             return self._decision(
                 "conflict",
                 proposal,
-                candidate,
+                candidate_by_id[selected_id],
                 content=content,
                 stale_base_action="review",
-                reason=str(response.get("reason", "semantic_conflict_requires_owner_review")),
+                reason=reason,
             )
         if code == "new_sense":
-            return self._decision("new_sense", proposal, None, content=content)
-        candidate = next((item for item in candidates if item.get("canonical_resource_id") == selected_id), current)
-        if code in {"evolve", "supersede"} and candidate is None:
-            raise ValueError("user_central_evolve_candidate_required")
+            return self._decision(
+                "new_sense",
+                proposal,
+                None,
+                content=content,
+                reason=reason,
+            )
         return self._decision(
             code,
             proposal,
-            candidate,
+            candidate_by_id[selected_id],
             content=content,
             stale_base_action="rebase" if code in {"evolve", "supersede"} else "conflict",
-            reason=str(response.get("reason", "")),
+            reason=reason,
         )
 
     def _same_content_decision(
@@ -988,15 +1211,18 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             reason="proposal_terminal",
         )
 
-    def _analyze(
+    def _analysis_payload(
         self,
         proposal: Mapping[str, Any],
         current: Mapping[str, Any] | None,
         candidates: list[Mapping[str, Any]],
         principal: AuthenticatedPrincipal,
     ) -> dict[str, Any]:
-        compact_candidates = [compact_candidate(item) for item in candidates[: self.top_k]]
-        payload = {
+        compact_candidates = [
+            compact_candidate(item)
+            for item in candidates[: self.top_k]
+        ]
+        return {
             "task": "user_knowledge_canonical_maintenance",
             "allowed_decisions": sorted(USER_DECISIONS),
             "proposal": safe_steward_proposal(proposal),
@@ -1009,14 +1235,106 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
                 "cannot_expand_scope": True,
                 "cannot_read_component_content": True,
             },
+            "limits": {
+                "candidate_count": len(compact_candidates),
+                "full_candidate_count": sum(
+                    1
+                    for item in compact_candidates
+                    if item.get("content_complete")
+                ),
+                "canonical_content_max_chars": USER_CONTENT_MAX_CHARS,
+                "canonical_content_max_bytes": USER_CONTENT_MAX_BYTES,
+            },
         }
-        steward_task = "user_knowledge_canonical_maintenance.v1"
-        operation_id = sha256_text(
-            f"central-user-proposal:{proposal.get('proposal_id', '')}:{proposal.get('proposal_payload_hash', '')}"
+
+    def _validate_analysis_result(
+        self,
+        result: Any,
+        current: Mapping[str, Any] | None,
+        candidates: list[Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        if not isinstance(result, dict):
+            raise ValueError("user_central_json_object_required")
+        required = {
+            "decision",
+            "candidate_canonical_resource_id",
+            "canonical_content",
+            "reason",
+        }
+        if set(result) != required:
+            unknown = sorted(set(result) - required)
+            missing = sorted(required - set(result))
+            detail = unknown[0] if unknown else missing[0]
+            raise ValueError(f"user_central_decision_fields_invalid:{detail}")
+        if not all(
+            isinstance(result[field], str)
+            for field in required
+        ):
+            raise ValueError("user_central_decision_string_fields_required")
+
+        code = result["decision"]
+        if code not in USER_DECISIONS:
+            raise ValueError("user_central_decision_invalid")
+        selected_id = result["candidate_canonical_resource_id"]
+        available = {
+            str(item.get("canonical_resource_id", "")): item
+            for item in [current, *candidates]
+            if item is not None and item.get("canonical_resource_id")
+        }
+        if code in {"new", "new_sense"}:
+            if selected_id:
+                raise ValueError("user_central_new_target_forbidden")
+        elif not selected_id or selected_id not in available:
+            raise ValueError("user_central_candidate_outside_top_k")
+
+        content = result["canonical_content"]
+        if code == "duplicate" and content:
+            raise ValueError("user_central_duplicate_content_forbidden")
+        if code in {"new", "new_sense", "evolve", "supersede"} and not content:
+            raise ValueError("user_central_complete_content_required")
+        if (
+            len(content) > USER_CONTENT_MAX_CHARS
+            or len(content.encode("utf-8")) > USER_CONTENT_MAX_BYTES
+        ):
+            raise ValueError("user_central_content_limit_exceeded")
+        if code in {"evolve", "supersede"} and not bool(
+            available[selected_id].get("content_complete")
+        ):
+            raise ValueError("user_central_merge_target_content_incomplete")
+
+        reason = result["reason"].strip()
+        if not reason:
+            raise ValueError("user_central_reason_required")
+        if len(reason.encode("utf-8")) > USER_FIELD_MAX_BYTES:
+            raise ValueError("user_central_reason_limit_exceeded")
+        return {
+            "decision": code,
+            "candidate_canonical_resource_id": selected_id,
+            "canonical_content": content,
+            "reason": reason,
+        }
+
+    def _analyze(
+        self,
+        proposal: Mapping[str, Any],
+        current: Mapping[str, Any] | None,
+        candidates: list[Mapping[str, Any]],
+        principal: AuthenticatedPrincipal,
+    ) -> dict[str, Any]:
+        payload = self._analysis_payload(
+            proposal,
+            current,
+            candidates,
+            principal,
         )
-        input_tokens = central_steward_input_upper_bound(steward_task, payload)
-        output_tokens = 2_000
-        limits = central_user_budget_limits()
+        operation_id = user_analysis_operation_id(proposal, payload)
+        input_tokens = central_user_knowledge_input_upper_bound(payload)
+        output_tokens = user_knowledge_completion_token_limit(
+            proposal,
+            current,
+            candidates,
+        )
+        limits = central_user_budget_limits(self.budget.paths)
         replay_relations = user_budget_replay_relations(
             proposal,
             current,
@@ -1045,7 +1363,7 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
                 or int(existing["reserved_input_tokens"]) != input_tokens
                 or int(existing["reserved_output_tokens"]) != output_tokens
             ):
-                raise CentralUserBudgetExceeded(
+                raise CentralUserBudgetStateError(
                     "central_budget_reservation_conflict"
                 )
             if existing["state"] == "settled":
@@ -1053,13 +1371,17 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
                     attempt += 1
                     continue
                 if existing.get("result_state") != "replayable":
-                    raise CentralUserBudgetExceeded("central_budget_result_state_invalid")
+                    raise CentralUserBudgetStateError("central_budget_result_state_invalid")
                 result = json.loads(str(existing["result_json"]) or "{}")
                 if not isinstance(result, dict) or not result:
-                    raise CentralUserBudgetExceeded(
+                    raise CentralUserBudgetStateError(
                         "central_budget_settled_result_missing"
                     )
-                return result
+                return self._validate_analysis_result(
+                    result,
+                    current,
+                    candidates,
+                )
             if existing["state"] == "reserved":
                 self.budget.settle(
                     reservation_id,
@@ -1077,12 +1399,12 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             attempt += 1
         reservation = self.budget.get(reservation_id)
         if reservation is None or reservation["state"] != "reserved":
-            raise CentralUserBudgetExceeded(
+            raise CentralUserBudgetStateError(
                 "central_budget_reservation_not_dispatchable"
             )
         completion_limit = int(reservation["reserved_output_tokens"])
         if completion_limit <= 0:
-            raise CentralUserBudgetExceeded(
+            raise CentralUserBudgetStateError(
                 "central_budget_output_reservation_required"
             )
         try:
@@ -1090,14 +1412,16 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             result = (
                 self.analyzer(payload, completion_limit)
                 if self.analyzer
-                else central_steward_json(
-                    steward_task,
+                else central_user_knowledge_json(
                     payload,
                     max_completion_tokens=completion_limit,
                 )
             )
-            if not isinstance(result, dict):
-                raise ValueError("user_central_json_object_required")
+            result = self._validate_analysis_result(
+                result,
+                current,
+                candidates,
+            )
             self.budget.settle(
                 reservation_id,
                 input_tokens=input_tokens,
@@ -1138,6 +1462,27 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
     ) -> GeneratedRouteDecision:
         route_payload = dict(proposal.get("route_payload", {}))
         manifest = safe_user_manifest(route_payload.get("manifest", {}))
+        candidate_id = str((candidate or {}).get("canonical_resource_id", ""))
+        target_bearing = code in {"duplicate", "evolve", "supersede"}
+        observed_target_revision = 0
+        observed_target_content_hash = ""
+        if target_bearing:
+            if not candidate_id:
+                raise ValueError("user_central_target_candidate_required")
+            observed_ref = dict(
+                dict((candidate or {}).get("heads", {})).get("latest_owner") or {}
+            )
+            observed_target_revision = int(
+                observed_ref.get("canonical_revision", 0) or 0
+            )
+            observed_target_content_hash = str(
+                observed_ref.get("canonical_content_hash", "")
+            )
+            if (
+                observed_target_revision < 1
+                or not SHA256_PATTERN.fullmatch(observed_target_content_hash)
+            ):
+                raise ValueError("user_central_target_candidate_head_invalid")
         existing_attestations = [
             dict(item)
             for item in (candidate or {}).get("evidence_attestations", [])
@@ -1196,14 +1541,16 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
         return GeneratedRouteDecision(
             route_decision_code=code,
             engine_action=engine_action,
-            canonical_resource_id=str((candidate or {}).get("canonical_resource_id", "")),
+            canonical_resource_id=candidate_id,
             content=content or str(proposal.get("proposed_content_body", "")),
             manifest=manifest,
             search_projection=search_projection,
             head_name="latest_owner",
             stale_base_action=stale_base_action,
             reason=reason,
-            actual_candidate_id=str((candidate or {}).get("canonical_resource_id", "")),
+            actual_candidate_id=candidate_id if target_bearing else "",
+            observed_target_revision=observed_target_revision,
+            observed_target_content_hash=observed_target_content_hash,
             same_content_revision_required=same_content_revision_required,
         )
 
@@ -1339,7 +1686,7 @@ def local_resource_revision_ref(
 def compact_candidate(value: Mapping[str, Any] | None) -> dict[str, Any]:
     if not value:
         return {}
-    return {
+    compact = {
         "canonical_resource_id": value.get("canonical_resource_id", ""),
         "resource_type": value.get("resource_type", ""),
         "title": value.get("title", ""),
@@ -1351,6 +1698,25 @@ def compact_candidate(value: Mapping[str, Any] | None) -> dict[str, Any]:
         "heads": dict(value.get("heads", {})),
         "maintenance_state": value.get("maintenance_state", "clean"),
     }
+    if "canonical_revision" in value:
+        compact["canonical_revision"] = int(
+            value.get("canonical_revision", 0) or 0
+        )
+        compact["canonical_content_hash"] = str(
+            value.get("canonical_content_hash", "")
+        )
+        compact["content"] = str(value.get("content", ""))
+        compact["content_complete"] = bool(
+            value.get("content_complete", False)
+        )
+    return compact
+
+
+def utf8_prefix(value: str, byte_limit: int) -> str:
+    raw = str(value).encode("utf-8")
+    if len(raw) <= int(byte_limit):
+        return str(value)
+    return raw[: max(1, int(byte_limit))].decode("utf-8", errors="ignore")
 
 
 def validate_canonical_component_refs(values: Any) -> None:
@@ -1757,13 +2123,21 @@ def validate_user_proposal_bounds(proposal: Mapping[str, Any]) -> None:
     route_payload = raw_route_payload if isinstance(raw_route_payload, Mapping) else {}
     manifest = route_payload.get("manifest", {}) if isinstance(route_payload.get("manifest", {}), Mapping) else {}
     limits = (
-        (manifest.get("governed_scope_applications", []), 20, "manifest_scopes"),
+        (
+            manifest.get("governed_scope_applications", []),
+            USER_SCOPE_APPLICATION_LIMIT,
+            "manifest_scopes",
+        ),
         (manifest.get("domain_tags", []), 20, "manifest_domain_tags"),
         (manifest.get("problem_types", []), 20, "manifest_problem_types"),
         (manifest.get("question_types", []), 20, "manifest_question_types"),
         (manifest.get("future_use_questions", []), 10, "manifest_future_questions"),
         (manifest.get("relation_refs", []), 20, "manifest_relations"),
-        (route_payload.get("scope_application_attestations", []), 20, "scope_attestations"),
+        (
+            route_payload.get("scope_application_attestations", []),
+            USER_SCOPE_APPLICATION_LIMIT,
+            "scope_attestations",
+        ),
         (route_payload.get("relation_refs", []), 20, "relation_refs"),
         (route_payload.get("method_component_refs", []), 20, "method_components"),
         (proposal.get("source_fingerprints", []), 100, "source_fingerprints"),

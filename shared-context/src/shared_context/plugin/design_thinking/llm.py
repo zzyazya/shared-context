@@ -8,7 +8,12 @@ from urllib import request
 from urllib.error import HTTPError, URLError
 
 from ..plugin_llm import chat_completions_url, load_plugin_llm_config, parse_json_content
-from ..llm_budget import LLMBudgetExceeded, active_llm_timeout, charge_active_llm_call
+from ..llm_budget import (
+    LLMDeadlineExceeded,
+    LLMQuotaExceeded,
+    active_llm_timeout,
+    charge_active_llm_call,
+)
 from .models import (
     DesignAdmission,
     DesignDetection,
@@ -59,7 +64,7 @@ DESIGN_ADMISSION_DECISIONS = {
     "rejected",
     "mixed",
 }
-DESIGN_SCOPE_TYPES = {"project", "product", "owner_private_professional"}
+DESIGN_SCOPE_TYPES = {"project", "owner_private_professional"}
 DESIGN_SCOPE_RELATIONS = {"current_scope", "existing_scope", "cross_scope", "unspecified"}
 DESIGN_BINDING_BASES = {
     "existing_note",
@@ -142,7 +147,7 @@ def design_admission_json(payload: dict[str, Any]) -> dict[str, Any]:
                     "aliases": ["string"],
                     "persistence_reason": "why it remains useful after this task",
                     "design_value_summary": "current design/tradeoff/change value, not a full Note",
-                    "governed_scope_type": "project|product|owner_private_professional or empty",
+                    "governed_scope_type": "project|owner_private_professional or empty",
                     "governed_scope_id": "one allowed scope id or empty",
                     "scope_relation": "current_scope|existing_scope|cross_scope|unspecified",
                     "binding_basis": ["existing_note|explicit_scope_statement|governed_artifact|stable_module_identity"],
@@ -328,13 +333,10 @@ def request_design_json(
     config = load_plugin_llm_config()
     if not config.should_try:
         raise DesignThinkingLLMError("plugin_llm_disabled_or_missing_api_key")
-    try:
-        charge_active_llm_call(task, str(payload.get("operation_id", "")))
-        request_timeout = active_llm_timeout(
-            design_llm_timeout_seconds(config.timeout_seconds)
-        )
-    except LLMBudgetExceeded as exc:
-        raise DesignThinkingLLMError(str(exc)) from exc
+    charge_active_llm_call(task, str(payload.get("operation_id", "")))
+    request_timeout = active_llm_timeout(
+        design_llm_timeout_seconds(config.timeout_seconds)
+    )
     body = {
         "model": config.model,
         "messages": [
@@ -365,12 +367,24 @@ def request_design_json(
     except URLError as exc:
         reason = type(exc.reason).__name__ if getattr(exc, "reason", None) is not None else "unknown"
         raise DesignThinkingLLMError(f"design_llm_request_failed:URLError:{reason}") from exc
+    except (LLMQuotaExceeded, LLMDeadlineExceeded):
+        raise
     except Exception as exc:
         raise DesignThinkingLLMError(f"design_llm_request_failed:{type(exc).__name__}") from exc
     parsed = parse_json_content(content)
     if parsed is None:
         raise DesignThinkingLLMError(f"{task}_json_object_required")
     return parsed
+
+
+def design_llm_defer_reason(error: Exception) -> str:
+    """Return a durable, low-cardinality reason for retryable Design work."""
+
+    if isinstance(error, LLMQuotaExceeded):
+        return "llm_quota_exceeded"
+    if isinstance(error, LLMDeadlineExceeded):
+        return "llm_deadline_exceeded"
+    return f"{type(error).__name__}:{error}"
 
 
 def design_llm_timeout_seconds(plugin_timeout_seconds: float = 8.0) -> float:

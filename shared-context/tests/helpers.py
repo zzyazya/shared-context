@@ -8,10 +8,7 @@ from typing import Any, Mapping
 from shared_context.central.http_server import make_broker_server
 from shared_context.contracts.governance import (
     AuthenticatedPrincipal,
-    EndpointCredentialRegistry,
 )
-from shared_context.contracts.paths import ContextPaths
-from shared_context.contracts.utils import stable_id
 
 
 class NoArtifactOwnerControl:
@@ -83,7 +80,6 @@ def write_runtime_config(
     broker_token: str = "broker-token",
     owner_url: str = "",
     owner_token: str = "",
-    enrollment_credential: str = "",
 ) -> None:
     home.mkdir(parents=True, exist_ok=True)
     (home / "config.json").write_text(
@@ -95,7 +91,6 @@ def write_runtime_config(
                     "auto_register": True,
                     "url": owner_url,
                     "token": owner_token,
-                    "enrollment_credential": enrollment_credential,
                     "host": "127.0.0.1",
                     "port": 8765,
                     "advertise_host": "127.0.0.1",
@@ -105,24 +100,3 @@ def write_runtime_config(
         ),
         encoding="utf-8",
     )
-
-
-def issue_test_endpoint_enrollment(
-    team_home: Path,
-    home: Path,
-    user_id: str,
-    team_id: str,
-    *,
-    endpoint_id: str = "",
-) -> str:
-    exact_endpoint_id = endpoint_id or stable_id(
-        "device", user_id.strip().lower() + str(home.resolve())
-    )
-    issued = EndpointCredentialRegistry(
-        ContextPaths(team_home.parent, team_home)
-    ).issue_enrollment_credential(
-        endpoint_id=exact_endpoint_id,
-        user_id=user_id,
-        team_id=team_id,
-    )
-    return str(issued["enrollment_credential"])

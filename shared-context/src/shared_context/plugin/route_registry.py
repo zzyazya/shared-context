@@ -34,6 +34,25 @@ class ContextRoute(Protocol):
     ) -> dict[str, Any]: ...
 
 
+class DurableWorkRoute(ContextRoute, Protocol):
+    """Optional Route contract for resuming already-admitted durable work.
+
+    This is intentionally not a ContextEvent subscription.  The common
+    maintenance scheduler may ask a Route to drain work whose durable retry
+    time is due without rediscovering history or coupling a timer event to any
+    particular Route.
+    """
+
+    def drain_due_work(
+        self,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        policies: LocalPolicies,
+        *,
+        execution_guard: Callable[[], None],
+    ) -> dict[str, Any]: ...
+
+
 RouteFactory = Callable[[LocalState, RouteRuntimeServices], ContextRoute]
 
 
@@ -64,6 +83,13 @@ class RouteRegistry:
 
     def route_scopes(self) -> list[str]:
         return [route.route_scope for route in self._routes]
+
+    def durable_work_routes(self) -> tuple[DurableWorkRoute, ...]:
+        return tuple(
+            route
+            for route in self._routes
+            if callable(getattr(route, "drain_due_work", None))
+        )  # type: ignore[return-value]
 
     def is_subscribed(self, route: ContextRoute, event_name: str) -> bool:
         return event_name in route.subscriptions

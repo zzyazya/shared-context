@@ -327,9 +327,6 @@ class ProjectContextAssetExtractionEngine:
             # Discovery remains local until the central Project fact has been
             # projected and synchronized.  Route 1 never mints a replacement.
             project_scope = None
-        owner_scope = self.scope_directory.resolve_owner_private_scope(
-            AuthenticatedPrincipal.from_identity(identity)
-        )
         context = ExtractionContext(
             event=event,
             identity=identity,
@@ -337,7 +334,6 @@ class ProjectContextAssetExtractionEngine:
             policies=policies,
             materials=bundle,
             governed_project_scope=project_scope,
-            governed_owner_scope=owner_scope,
             known_resource_ids=[item.resource_id for item in self.state.list_resources()],
             runtime_state=self._runtime_state(),
         )
@@ -428,6 +424,14 @@ class ProjectContextAssetExtractionEngine:
             "indexed_resources": len(applied.local_artifact_ids),
             "local_artifact_ids": applied.local_artifact_ids,
             "artifact_command_ids": applied.artifact_command_ids,
+            "project_scope_required": bool(
+                applied.project_scope_required_count
+            ),
+            "publication_status": (
+                "project_scope_required"
+                if applied.project_scope_required_count
+                else "ready"
+            ),
             "route_hints": applied.route_hint_count,
             "negative_cache_entries": applied.negative_cache_count,
             "runtime_updates": applied.runtime_updates,

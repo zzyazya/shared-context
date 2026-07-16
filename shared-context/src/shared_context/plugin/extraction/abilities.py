@@ -50,8 +50,8 @@ class UpsertLocalResourceManifestAbility:
 
 class SubmitProjectContextArtifactCommandAbility:
     def run(self, plan: ExtractionPlan, signal: ContextSignal, context: ExtractionContext) -> list[ContextEffect]:
-        scope = context.governed_project_scope
-        if scope is None:
+        project_scope = context.governed_project_scope
+        if project_scope is None:
             return []
         payload = artifact_effect_payload(plan, signal, context)
         if payload is None:
@@ -70,12 +70,12 @@ class SubmitProjectContextArtifactCommandAbility:
             "project_context_role": manifest["project_context_role"],
             "route_scope": "project_context_assets",
         }
-        scope_ref = scope.scope_ref
+        scope_ref = project_scope.scope_ref
         payload["command"] = {
             "operation": "publish_manifest",
             "bytes_hashed": payload["source_version"]["bytes_hashed"],
             "file_size": payload["source_version"]["file_size"],
-            "visibility": str(plan.payload.get("visibility", "project")),
+            "visibility": "project",
             "scope_ref": scope_ref,
             "canonical_key": workspace_file_canonical_key(
                 str(manifest["repo_fingerprint"]),
@@ -85,8 +85,8 @@ class SubmitProjectContextArtifactCommandAbility:
             "read_operations": ["summary", "search", "line_range", "full_text"],
             "read_principals": [context.identity.user_id],
             "read_scopes": [scope_ref],
-            "acl_version": int(scope.acl_version),
-            "scope_lifecycle_epoch": int(scope.lifecycle_epoch),
+            "acl_version": int(project_scope.acl_version),
+            "scope_lifecycle_epoch": int(project_scope.lifecycle_epoch),
             "reason": "high_confidence_project_context_asset",
             "does_not_include_raw_text": True,
         }
@@ -115,7 +115,7 @@ def artifact_effect_payload(
     relative_path = signal.source_ref.source_display
     repo_fingerprint = repo_fingerprint_for_path(root)
     project_context_role = str(signal.evidence.get("project_context_role", ""))
-    grant_scope = context.governed_project_scope or context.governed_owner_scope
+    grant_scope = context.governed_project_scope
     return {
         "observation": workspace_file_observation_payload(
             principal=ArtifactPrincipal(
@@ -176,6 +176,11 @@ def artifact_effect_payload(
             "route_scope": "project_context_assets",
             "detector_key": signal.detector_key,
             "route_rule": plan.rule_key,
+            "publication_status": (
+                "ready"
+                if grant_scope is not None
+                else "project_scope_required"
+            ),
             "ability_key": plan.ability_key,
             "content_hash": material.source_version.full_content_digest,
             "source_display": relative_path,

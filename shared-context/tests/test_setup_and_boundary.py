@@ -1,17 +1,28 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from helpers import make_nested_project, make_project
+from helpers import (
+    make_nested_project,
+    make_project,
+    start_broker,
+    stop_server,
+    write_runtime_config,
+)
 from shared_context.hook_adapter import hook_diagnostic_payload, parse_stdin_json
 from shared_context.contracts.governance import GovernedScopeProjector
 from shared_context.contracts.models import ProjectMaintainer, ProjectRecord
 from shared_context.plugin.sidecar import LocalSidecar
-from shared_context.plugin.artifact_registry import LocalArtifactRegistry
+from shared_context.plugin.artifact_registry import (
+    LOCAL_WORKSPACE_ARTIFACT_VIEW_AUTHORITY,
+    LOCAL_WORKSPACE_ARTIFACT_VIEW_REF_PREFIX,
+    LocalArtifactRegistry,
+)
 
 
 def test_local_identity_owner_and_team_binding_are_immutable(tmp_path: Path) -> None:
@@ -156,12 +167,168 @@ def test_workspace_route1_writes_runtime_and_route_hints_without_raw_text(tmp_pa
     assert source_fingerprints.exists()
     assert route["effects_applied"]["source_fingerprint_cache_count"] >= 1
     assert route["effects_applied"]["local_artifact_ids"]
-    assert route["effects_applied"]["artifact_command_ids"] == []
-    assert LocalArtifactRegistry(home).list_commands() == []
+    command_ids = route["effects_applied"]["artifact_command_ids"]
+    commands = LocalArtifactRegistry(home).list_commands()
+    assert route["publication_status"] == "project_scope_required"
+    assert route["project_scope_required"] is True
+    assert route["effects_applied"]["project_scope_required_count"] >= 1
+    assert command_ids == []
+    assert commands == []
     assert "UNIQUE_FULL_BODY_SHOULD_LOAD_ONLY_IN_PACK" not in route_hint_text
     assert "UNIQUE_FULL_BODY_SHOULD_LOAD_ONLY_IN_PACK" not in source_fingerprint_text
     assert "does_not_include_raw_text" in route_hint_text
     assert "does_not_cache_raw_text" in source_fingerprint_text
+
+
+def test_reenable_workspace_rebuilds_route1_when_durable_baseline_was_reset(
+    tmp_path: Path,
+) -> None:
+    project = make_project(tmp_path)
+    home = tmp_path / "home"
+    sidecar = LocalSidecar(home, tmp_path / "team")
+    first = sidecar.setup_workspace(
+        str(project),
+        user_id="gz1270",
+        confirmed_by_user=True,
+    )
+    baseline = home / "runtime" / "route1_source_cursors.json"
+    assert first["status"] == "ready"
+    assert baseline.exists()
+
+    baseline.unlink()
+    with (project / "AGENTS.md").open("a", encoding="utf-8") as handle:
+        handle.write("\nRebuild after reset.\n")
+
+    recovered = sidecar.setup_workspace(
+        str(project),
+        user_id="gz1270",
+        confirmed_by_user=True,
+    )
+
+    assert recovered["status"] == "ready"
+    assert recovered["already_enabled"] is True
+    assert recovered["index_skipped"] is False
+    assert recovered["recovery_reindexed"] is True
+    assert recovered["index"]["event"]["action"] == "workspace_enabled"
+    recovered_route = recovered["index"]["route_results"][0]
+    assert recovered_route["artifact_command_ids"] == []
+    assert recovered_route["publication_status"] == "project_scope_required"
+    assert baseline.exists()
+
+
+def test_central_recovery_publishes_only_the_automatic_private_project_view(
+    tmp_path: Path,
+) -> None:
+    project = make_project(tmp_path)
+    home = tmp_path / "home"
+    local_team = tmp_path / "local-team"
+    central_team = tmp_path / "central-team"
+    sidecar = LocalSidecar(home, local_team)
+    first = sidecar.setup_workspace(
+        str(project),
+        user_id="gz1270",
+        team_id="team-a",
+        confirmed_by_user=True,
+    )
+    assert first["status"] == "ready"
+    assert first["capability_mode"] == "local_only"
+    first_route = first["index"]["route_results"][0]
+    assert first_route["publication_status"] == "project_scope_required"
+    assert first_route["artifact_command_ids"] == []
+    assert sidecar.local_artifact_registry.list_commands() == []
+    assert all(
+        item["canonical_binding"]["status"] == "unbound"
+        for item in sidecar.local_artifact_registry.list_records()["items"]
+    )
+    local_records = sidecar.local_artifact_registry.list_records()["items"]
+    assert all(len(item["route_views"]) == 1 for item in local_records)
+    for item in local_records:
+        local_view = next(iter(item["route_views"].values()))
+        metadata = local_view["projection"]["source"]["metadata"]
+        assert local_view["scope_ref"].startswith(
+            LOCAL_WORKSPACE_ARTIFACT_VIEW_REF_PREFIX
+        )
+        assert metadata["artifact_view_authority"] == (
+            LOCAL_WORKSPACE_ARTIFACT_VIEW_AUTHORITY
+        )
+        assert metadata["grant_scope_ref"] == ""
+        assert metadata["grant_acl_version"] == 0
+
+    broker = start_broker(central_team)
+    try:
+        write_runtime_config(
+            home,
+            f"http://127.0.0.1:{broker.server_port}",
+            owner_token="endpoint-secret-a",
+        )
+        recovered_sidecar = LocalSidecar(home, local_team)
+        recovered = recovered_sidecar.setup_workspace(
+            str(project),
+            user_id="gz1270",
+            team_id="team-a",
+            confirmed_by_user=True,
+        )
+        identity = recovered_sidecar.state.require_identity()
+        workspace = recovered_sidecar.state.find_workspace(
+            workspace_path=project,
+            exact=True,
+        )
+        assert workspace is not None
+        central = broker.governance_control_plane
+        principal = (
+            central.endpoint_credentials.principal_for_registered_endpoint(
+                identity.local_device_id
+            )
+        )
+        project_scope = (
+            central.scope_directory.resolve_workspace_project_scope(
+                principal,
+                workspace.workspace_id,
+            )
+        )
+        sync_results = []
+        for _ in range(30):
+            sync_results.append(
+                recovered_sidecar.governance_sync.sync_once(identity)
+            )
+            if all(
+                item["canonical_binding"]["status"] == "bound"
+                for item in recovered_sidecar.local_artifact_registry.list_records()[
+                    "items"
+                ]
+            ):
+                break
+            time.sleep(0.1)
+        catalog = central.artifact_registry.catalog_reconcile(
+            central.artifact_principal(principal)
+        )["items"]
+    finally:
+        stop_server(broker)
+
+    assert recovered["status"] == "ready"
+    assert recovered["already_enabled"] is True
+    assert recovered["index_skipped"] is False
+    assert recovered["recovery_reindexed"] is True
+    assert recovered["central_convergence_status"] == "converged"
+    assert {item["status"] for item in sync_results} == {"ok"}
+    commands = recovered_sidecar.local_artifact_registry.list_commands()
+    assert commands
+    assert all(item["payload"]["visibility"] == "project" for item in commands)
+    assert all(item["payload"]["scope_ref"] == project_scope.scope_ref for item in commands)
+    records = recovered_sidecar.local_artifact_registry.list_records()["items"]
+    assert all(len(item["route_views"]) == 1 for item in records)
+    assert all(
+        next(iter(item["route_views"].values()))["scope_ref"]
+        == project_scope.scope_ref
+        for item in records
+    )
+    assert catalog
+    assert all(len(item["views"]) == 1 for item in catalog)
+    assert all(item["views"][0]["visibility"] == "project" for item in catalog)
+    assert all(
+        item["views"][0]["governed_scope_ref"] == project_scope.scope_ref
+        for item in catalog
+    )
 
 
 def test_workspace_route1_route_hints_are_deduped_on_reindex(tmp_path: Path) -> None:
@@ -179,6 +346,40 @@ def test_workspace_route1_route_hints_are_deduped_on_reindex(tmp_path: Path) -> 
     assert len(route_hint_ids) == len(set(route_hint_ids))
 
 
+def test_doctor_reports_artifacts_separately_from_generic_search(
+    tmp_path: Path,
+) -> None:
+    class DoctorTeam:
+        def search_meta(self, *_args, **_kwargs):
+            return {"status": "ok", "resource_count": 0}
+
+        def artifact_catalog(self, *_args, **_kwargs):
+            return {
+                "items": [
+                    {"canonical_resource_id": "cart-a", "views": [{"id": "cview-a"}]},
+                    {"canonical_resource_id": "cart-b", "views": [{"id": "cview-b"}]},
+                ],
+                "has_more": False,
+            }
+
+    project = make_project(tmp_path)
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.setup_workspace(str(project), user_id="gz1270")
+    sidecar.team = DoctorTeam()  # type: ignore[assignment]
+
+    result = sidecar.doctor_context(str(project))
+    checks = {item["name"]: item for item in result["checks"]}
+
+    assert checks["central_search_registry"]["detail"] == (
+        "0 visible generic search resources"
+    )
+    assert checks["central_artifact_registry"] == {
+        "name": "central_artifact_registry",
+        "status": "ok",
+        "detail": "2 visible canonical artifacts / 2 views",
+    }
+
+
 def test_explicit_refresh_trigger_runs_project_context_route(tmp_path: Path) -> None:
     project = make_project(tmp_path)
     home = tmp_path / "home"
@@ -186,18 +387,188 @@ def test_explicit_refresh_trigger_runs_project_context_route(tmp_path: Path) -> 
     sidecar.setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
 
     result = sidecar.route_shared_context_command("@shared-context 刷新当前项目上下文", str(project))
-    runtime = json.loads((home / "runtime" / "context_triggers.json").read_text(encoding="utf-8"))
 
     assert result["status"] == "ok"
-    assert result["trigger_name"] == "explicit_refresh"
-    assert result["routes_executed"] == 2
-    assert result["results"][0]["event_name"] == "explicit_refresh"
-    assert result["results"][0]["dispatch_result"]["event"]["action"] == "explicit_refresh"
-    assert result["results"][0]["dispatch_result"]["route_results"][0]["source_event"]["action"] == "explicit_refresh"
-    assert result["results"][0]["dispatch_result"]["route_results"][0]["route_action"] == "refresh_project_context_assets"
-    assert result["results"][0]["dispatch_result"]["route_results"][1]["route_scope"] == "design_thinking"
-    assert runtime["schema_version"] == "context_triggers.v1"
-    assert runtime["does_not_cache_raw_text"] is True
+    assert result["trigger_intent"] == "refresh_project_context"
+    assert result["event_name"] == "index_workspace"
+    assert result["routes_executed"] == 1
+    assert result["index"]["event"]["action"] == "index_workspace"
+    assert result["index"]["route_results"][0]["source_event"]["action"] == (
+        "index_workspace"
+    )
+    assert result["index"]["route_results"][0]["route_action"] == (
+        "index_workspace"
+    )
+    assert result["index"]["route_results"][0]["route_scope"] == (
+        "project_context_assets"
+    )
+    assert {
+        item["route_scope"] for item in result["index"]["skipped_routes"]
+    } == {"design_thinking", "user_distillation"}
+
+
+def test_explicit_route1_workflow_uses_single_convergence_order(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    project = make_project(tmp_path)
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    identity = sidecar.state.register_identity("gz1270")
+    sidecar.state.enable_workspace(project, workspace_id="project")
+    calls: list[str] = []
+
+    monkeypatch.setattr(
+        sidecar,
+        "_register_owner_endpoint",
+        lambda observed: (
+            calls.append("registration")
+            or {"status": "ok", "user_id": observed.user_id}
+        ),
+    )
+    monkeypatch.setattr(
+        sidecar,
+        "_ensure_private_project_scope",
+        lambda observed, workspace, *, central_ready: (
+            calls.append("private_project")
+            or {
+                "status": "ok",
+                "user_id": observed.user_id,
+                "workspace_id": workspace.workspace_id,
+                "central_ready": central_ready,
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        sidecar,
+        "_sync_scopes_after_registration",
+        lambda observed, *, central_ready: (
+            calls.append("scope_sync")
+            or {
+                "status": "ok",
+                "user_id": observed.user_id,
+                "central_ready": central_ready,
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        sidecar,
+        "emit_context_event",
+        lambda *_args, **_kwargs: (
+            calls.append("route1_index")
+            or {"status": "ok", "routes_executed": 1}
+        ),
+    )
+    monkeypatch.setattr(
+        sidecar,
+        "_sync_after_route_execution",
+        lambda observed, *, central_ready, route_work_ran: (
+            calls.append("governance_sync")
+            or {
+                "status": "ok",
+                "user_id": observed.user_id,
+                "central_ready": central_ready,
+                "route_work_ran": route_work_ran,
+            }
+        ),
+    )
+
+    result = sidecar.run_explicit_route1_workflow(
+        str(project),
+        source="test",
+    )
+
+    assert identity.user_id == "gz1270"
+    assert result["status"] == "ok"
+    assert calls == [
+        "registration",
+        "private_project",
+        "scope_sync",
+        "route1_index",
+        "governance_sync",
+    ]
+
+
+def test_explicit_route1_reports_local_success_and_central_degradation(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    project = make_project(tmp_path)
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.state.register_identity("gz1270")
+    sidecar.state.enable_workspace(project, workspace_id="project")
+    sidecar.team = object()  # type: ignore[assignment]
+    monkeypatch.setattr(
+        sidecar,
+        "_prepare_governance_prerequisites",
+        lambda *_args, **_kwargs: {
+            "central_registration": {
+                "status": "broker_unavailable",
+                "reason": "offline",
+            },
+            "central_ready": False,
+            "private_project_scopes": [
+                {
+                    "workspace_id": "project",
+                    "result": {
+                        "status": "not_run",
+                        "reason": "central_endpoint_not_ready",
+                    },
+                }
+            ],
+            "scope_sync": None,
+        },
+    )
+    monkeypatch.setattr(
+        sidecar,
+        "emit_context_event",
+        lambda *_args, **_kwargs: {
+            "status": "ok",
+            "routes_executed": 1,
+        },
+    )
+    monkeypatch.setattr(
+        sidecar,
+        "_sync_after_route_execution",
+        lambda *_args, **_kwargs: {
+            "status": "not_run",
+            "reason": "central_endpoint_not_ready",
+        },
+    )
+
+    result = sidecar.run_explicit_route1_workflow(str(project))
+
+    assert result["status"] == "partial"
+    assert result["local_index_completed"] is True
+    assert result["central_convergence_status"] == "registration_failed"
+    assert result["capability_mode"] == "team_degraded"
+    assert result["retry_required"] is True
+
+
+def test_design_command_targets_design_route_without_running_other_routes(
+    tmp_path: Path,
+) -> None:
+    project = make_project(tmp_path)
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.setup_workspace(
+        str(project),
+        user_id="gz1270",
+        confirmed_by_user=True,
+    )
+
+    result = sidecar.route_shared_context_command(
+        "@shared-context 记录这次方案调整",
+        str(project),
+    )
+
+    assert result["trigger_intent"] == "record_design_change"
+    assert result["target_route_scopes"] == ["design_thinking"]
+    dispatch = result["results"][0]["dispatch_result"]
+    assert dispatch["routes_considered"] == ["design_thinking"]
+    assert dispatch["route_selection_is_out_of_band"] is True
+    assert {
+        item["route_scope"] for item in dispatch["route_results"]
+    } == {"design_thinking"}
+    assert "route_scope" not in dispatch["event"]["payload"]
 
 
 def test_window_long_silence_event_runs_project_context_route(
@@ -209,6 +580,9 @@ def test_window_long_silence_event_runs_project_context_route(
     project = make_project(tmp_path)
     sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
     sidecar.setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
+    added = project / ".agents" / "silence-context.md"
+    added.parent.mkdir(parents=True, exist_ok=True)
+    added.write_text("# Context copied after setup", encoding="utf-8")
     workspace = sidecar.state.find_workspace(
         workspace_path=project,
         exact=True,
@@ -245,6 +619,210 @@ def test_window_long_silence_event_runs_project_context_route(
     assert result["routes_executed"] == 2
     assert result["route_results"][0]["source_event"]["action"] == "agent_window_long_silence_observed"
     assert result["route_results"][0]["route_action"] == "refresh_project_context_assets"
+    records = LocalArtifactRegistry(tmp_path / "home").list_records()[
+        "items"
+    ]
+    assert any(
+        item["bindings"][0]["binding_display"]
+        == ".agents/silence-context.md"
+        for item in records
+    )
+
+
+def test_window_long_silence_runs_prerequisites_route_then_sync(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("SHARED_CONTEXT_LONG_SILENCE_SECONDS", "60")
+    project = make_project(tmp_path)
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.setup_workspace(str(project), user_id="gz1270")
+    workspace = sidecar.state.find_workspace(workspace_path=project, exact=True)
+    assert workspace is not None
+    base_epoch = 2_000_000_000
+    sidecar._record_window_activity(
+        workspace,
+        {
+            "window_id_hash": "sha256:ordered-window",
+            "window_identity_reliable": True,
+            "session_id_hash": "sha256:ordered-session",
+            "session_identity_reliable": True,
+            "agent_name": "codex",
+            "native_hook_event": "Stop",
+            "observed_at": datetime.fromtimestamp(
+                base_epoch,
+                timezone.utc,
+            ).isoformat(),
+        },
+    )
+    monkeypatch.setattr(
+        "shared_context.plugin.sidecar.time.time",
+        lambda: base_epoch + 60,
+    )
+    sidecar.team = object()  # type: ignore[assignment]
+    calls: list[str] = []
+
+    def prepare(_identity, workspaces):
+        calls.append("prerequisites")
+        return {
+            "central_registration": {"status": "ok"},
+            "central_ready": True,
+            "private_project_scopes": [
+                {
+                    "workspace_id": item.workspace_id,
+                    "result": {"status": "ok"},
+                }
+                for item in workspaces
+            ],
+            "scope_sync": {"status": "ok"},
+        }
+
+    monkeypatch.setattr(sidecar, "_prepare_governance_prerequisites", prepare)
+    monkeypatch.setattr(
+        sidecar,
+        "_dispatch_context_event",
+        lambda *_args, **_kwargs: calls.append("route")
+        or {
+            "status": "ok",
+            "route_results": [{"route_scope": "project_context_assets"}],
+        },
+    )
+    monkeypatch.setattr(
+        sidecar.governance_sync,
+        "sync_once",
+        lambda _identity: calls.append("sync") or {"status": "ok"},
+    )
+
+    emitted = sidecar._emit_long_silence_events(
+        sidecar.state.require_identity()
+    )
+
+    assert calls == ["prerequisites", "route", "sync"]
+    assert emitted[0]["central_convergence_status"] == "converged"
+    assert emitted[0]["governance_sync"]["status"] == "ok"
+
+
+def test_durable_route_work_runs_prerequisites_before_route_and_sync_after(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    project = make_project(tmp_path)
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.setup_workspace(str(project), user_id="gz1270")
+    sidecar.team = object()  # type: ignore[assignment]
+    calls: list[str] = []
+
+    class DurableRoute:
+        route_scope = "project_context_assets"
+
+        def drain_due_work(self, *_args, **_kwargs):
+            calls.append("route")
+            return {"status": "ok", "processed_count": 1}
+
+    monkeypatch.setattr(
+        sidecar.route_registry,
+        "durable_work_routes",
+        lambda: [DurableRoute()],
+    )
+    monkeypatch.setattr(
+        sidecar.window_activity,
+        "background_admission",
+        lambda _workspace_id: {"allowed": True, "reason": "idle"},
+    )
+
+    def prepare(_identity, workspaces):
+        calls.append("prerequisites")
+        return {
+            "central_registration": {"status": "ok"},
+            "central_ready": True,
+            "private_project_scopes": [
+                {
+                    "workspace_id": item.workspace_id,
+                    "result": {"status": "ok"},
+                }
+                for item in workspaces
+            ],
+            "scope_sync": {"status": "ok"},
+        }
+
+    monkeypatch.setattr(sidecar, "_prepare_governance_prerequisites", prepare)
+    monkeypatch.setattr(
+        sidecar.governance_sync,
+        "sync_once",
+        lambda _identity: calls.append("sync") or {"status": "ok"},
+    )
+
+    result = sidecar._drain_due_route_work(
+        sidecar.state.require_identity(),
+        maintenance_deadline=time.monotonic() + 30,
+    )
+
+    assert calls == ["prerequisites", "route", "sync"]
+    assert result["status"] == "ok"
+    assert result["central_convergence_status"] == "converged"
+
+
+def test_design_only_trigger_syncs_proposals_after_route(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    project = make_project(tmp_path)
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.setup_workspace(str(project), user_id="gz1270")
+    sidecar.team = object()  # type: ignore[assignment]
+    calls: list[str] = []
+
+    def prepare(_identity, workspaces):
+        calls.append("prerequisites")
+        return {
+            "central_registration": {"status": "ok"},
+            "central_ready": True,
+            "private_project_scopes": [
+                {
+                    "workspace_id": item.workspace_id,
+                    "result": {"status": "ok"},
+                }
+                for item in workspaces
+            ],
+            "scope_sync": {"status": "ok"},
+        }
+
+    monkeypatch.setattr(sidecar, "_prepare_governance_prerequisites", prepare)
+
+    def run_route(*_args, target_route_scopes, **_kwargs):
+        calls.append("design_route")
+        assert target_route_scopes == frozenset({"design_thinking"})
+        return {
+            "status": "ok",
+            "dispatch_result": {
+                "status": "ok",
+                "routes_executed": 1,
+                "route_results": [
+                    {
+                        "route_scope": "design_thinking",
+                        "generated_proposal_ids": ["proposal-a"],
+                    }
+                ],
+            },
+        }
+
+    monkeypatch.setattr(sidecar, "_run_context_trigger_for_workspace", run_route)
+    monkeypatch.setattr(
+        sidecar.governance_sync,
+        "sync_once",
+        lambda _identity: calls.append("proposal_sync") or {"status": "ok"},
+    )
+
+    result = sidecar.run_context_triggers(
+        workspace_path=str(project),
+        trigger_name="explicit_refresh",
+        force=True,
+        target_route_scopes=frozenset({"design_thinking"}),
+    )
+
+    assert calls == ["prerequisites", "design_route", "proposal_sync"]
+    assert result["status"] == "ok"
+    assert result["governance_sync"]["status"] == "ok"
 
 
 def test_workspace_opened_rescans_route1_without_running_llm(
@@ -592,6 +1170,24 @@ def test_hook_diagnostic_payload_does_not_include_raw_text() -> None:
     assert "SECRET_RAW_PROMPT" not in text
 
 
+def test_hook_diagnostic_payload_keeps_adapter_error_reason() -> None:
+    diagnostic = hook_diagnostic_payload(
+        "codex",
+        "UserPromptSubmit",
+        "",
+        "{}",
+        {},
+        {
+            "status": "hook_adapter_error",
+            "error_type": "ValueError",
+            "error": "conversation_projection_contains_locator",
+        },
+    )
+
+    assert diagnostic["result_reason"] == "conversation_projection_contains_locator"
+    assert diagnostic["error_type"] == "ValueError"
+
+
 def test_hook_adapter_parses_cursor_windows_temp_file_payload(tmp_path: Path) -> None:
     temp_payload = tmp_path / "cursor-hook-input.json"
     temp_payload.write_text(
@@ -810,6 +1406,22 @@ def test_background_maintenance_runs_local_jobs_when_owner_control_fails(
         "sync_once",
         lambda _identity: {"status": "ok"},
     )
+    monkeypatch.setattr(
+        sidecar,
+        "_prepare_governance_prerequisites",
+        lambda _identity, workspaces: {
+            "central_registration": {"status": "ok"},
+            "central_ready": True,
+            "private_project_scopes": [
+                {
+                    "workspace_id": workspace.workspace_id,
+                    "result": {"status": "ok"},
+                }
+                for workspace in workspaces
+            ],
+            "scope_sync": {"status": "ok"},
+        },
+    )
 
     def broken_owner_control(_principal):
         raise RuntimeError("bad_durable_owner_command")
@@ -949,7 +1561,7 @@ def test_context_trigger_rejects_old_aliases_instead_of_normalizing_them(tmp_pat
     assert result["reason"] == "unknown_context_trigger"
 
 
-def test_route1_never_calls_generic_publish_or_enqueues_without_scope_grant(tmp_path: Path) -> None:
+def test_new_setup_reports_configured_central_failure_and_keeps_route1_unpublished(tmp_path: Path) -> None:
     class HealthUnavailableTeam:
         publish_calls = 0
 
@@ -977,8 +1589,65 @@ def test_route1_never_calls_generic_publish_or_enqueues_without_scope_grant(tmp_
     assert "central_publish" not in route
     assert fake_team.publish_calls == 0
     command_ids = route["effects_applied"]["artifact_command_ids"]
+    commands = LocalArtifactRegistry(tmp_path / "home").list_commands()
+    assert result["status"] == "partial"
+    assert result["capability_mode"] == "team_degraded"
+    assert result["central_convergence_status"] == "registration_failed"
+    assert result["retry_required"] is True
+    assert result["local_index_completed"] is True
+    assert route["publication_status"] == "project_scope_required"
     assert command_ids == []
-    assert LocalArtifactRegistry(tmp_path / "home").list_commands() == []
+    assert commands == []
+
+
+def test_already_enabled_setup_reports_configured_central_failure_as_degraded(
+    tmp_path: Path,
+) -> None:
+    class ConfiguredUnavailableTeam:
+        def register_owner_endpoint(self, *_args, **_kwargs):
+            return {
+                "status": "endpoint_registration_failed",
+                "reason": "configured_broker_unavailable",
+            }
+
+    project = make_project(tmp_path)
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    first = sidecar.setup_workspace(str(project), user_id="gz1270")
+    assert first["status"] == "ready"
+    assert first["capability_mode"] == "local_only"
+    sidecar.team = ConfiguredUnavailableTeam()  # type: ignore[assignment]
+
+    result = sidecar.setup_workspace(str(project), user_id="gz1270")
+
+    assert result["status"] == "partial"
+    assert result["already_enabled"] is True
+    assert result["index_skipped"] is True
+    assert result["local_index_completed"] is True
+    assert result["capability_mode"] == "team_degraded"
+    assert result["central_convergence_status"] == "registration_failed"
+    assert result["retry_required"] is True
+
+
+def test_identity_setup_reports_configured_central_failure_as_degraded(
+    tmp_path: Path,
+) -> None:
+    class ConfiguredUnavailableTeam:
+        def register_owner_endpoint(self, *_args, **_kwargs):
+            return {
+                "status": "endpoint_registration_failed",
+                "reason": "configured_broker_unavailable",
+            }
+
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.team = ConfiguredUnavailableTeam()  # type: ignore[assignment]
+
+    result = sidecar.setup_identity("gz1270", team_id="team-a")
+
+    assert result["status"] == "partial"
+    assert result["workspace"]["enabled"] is False
+    assert result["capability_mode"] == "team_degraded"
+    assert result["central_convergence_status"] == "registration_failed"
+    assert result["retry_required"] is True
 
 
 def test_route1_does_not_write_obsolete_auto_publish_command_or_metadata(tmp_path: Path) -> None:
@@ -1005,8 +1674,14 @@ def test_route1_does_not_write_obsolete_auto_publish_command_or_metadata(tmp_pat
     resource = sidecar.state.find_resource(resource_id)
 
     assert "central_publish" not in route
-    assert route["effects_applied"]["artifact_command_ids"] == []
-    assert LocalArtifactRegistry(tmp_path / "home").list_commands() == []
+    command_ids = route["effects_applied"]["artifact_command_ids"]
+    commands = LocalArtifactRegistry(tmp_path / "home").list_commands()
+    assert result["status"] == "partial"
+    assert result["capability_mode"] == "team_degraded"
+    assert result["retry_required"] is True
+    assert route["publication_status"] == "project_scope_required"
+    assert command_ids == []
+    assert commands == []
     assert resource is not None
     assert "route_auto_publish_status" not in resource.source.metadata
     assert "route_auto_published_hash" not in resource.source.metadata

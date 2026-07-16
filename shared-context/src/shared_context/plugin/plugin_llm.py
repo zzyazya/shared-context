@@ -11,7 +11,12 @@ from typing import Any
 from urllib import request
 
 from ..contracts.utils import text_summary
-from .llm_budget import LLMBudgetExceeded, active_llm_timeout, charge_active_llm_call
+from .llm_budget import (
+    LLMDeadlineExceeded,
+    LLMQuotaExceeded,
+    active_llm_timeout,
+    charge_active_llm_call,
+)
 
 CLIENT_EXTRACTION_SCHEMA_VERSION = "client_extraction.v1"
 CLIENT_EXTRACTION_PROMPT_REVISION = "local_context_asset_enrichment.prompt.v2"
@@ -261,7 +266,7 @@ def plugin_extraction_json(task: str, payload: dict[str, Any], timeout: float | 
     try:
         charge_active_llm_call(task, str(payload.get("operation_id", "")))
         request_timeout = active_llm_timeout(timeout or config.timeout_seconds)
-    except LLMBudgetExceeded as exc:
+    except (LLMQuotaExceeded, LLMDeadlineExceeded) as exc:
         raise PluginLLMError(str(exc)) from exc
     body = {
         "model": config.model,

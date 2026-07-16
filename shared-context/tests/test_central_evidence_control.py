@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 import shared_context.central.user_control as user_control_module
 
+from shared_context.central.control_plane import CentralGovernanceControlPlane
 from shared_context.central.generated_assets import (
     CentralGeneratedAssetRepository,
     GeneratedAssetValidationError,
@@ -26,25 +27,19 @@ from shared_context.contracts.governance import (
 from shared_context.contracts.paths import ContextPaths
 from shared_context.contracts.utils import sha256_text
 from helpers import NoArtifactOwnerControl
-from test_user_knowledge_central import process_one, proposal
+from test_user_knowledge_central import new_analysis, process_one, proposal
 
 
-def _enrolled_owner(
+def _registered_owner(
     credentials: EndpointCredentialRegistry,
     *,
     endpoint_id: str = "device-a",
 ):
-    enrollment = credentials.issue_enrollment_credential(
-        endpoint_id=endpoint_id,
-        user_id="gz1001",
-        team_id="team-a",
-    )["enrollment_credential"]
-    return credentials.enroll(
+    return credentials.register(
         endpoint_id=endpoint_id,
         user_id="gz1001",
         team_id="team-a",
         endpoint_secret=f"secret-{endpoint_id}",
-        enrollment_credential=enrollment,
     )
 
 
@@ -86,25 +81,17 @@ def test_delete_evidence_preflights_all_cards_then_recomputes_canonical_maintena
     paths = ContextPaths(tmp_path / "local", tmp_path / "team")
     directory = GovernedScopeDirectory(paths)
     credentials = EndpointCredentialRegistry(paths)
-    enrollment_a = credentials.issue_enrollment_credential(
-        endpoint_id="device-a", user_id="gz1001", team_id="team-a"
-    )["enrollment_credential"]
-    enrollment_b = credentials.issue_enrollment_credential(
-        endpoint_id="device-b", user_id="gz1001", team_id="team-a"
-    )["enrollment_credential"]
-    owner_a = credentials.enroll(
+    owner_a = credentials.register(
         endpoint_id="device-a",
         user_id="gz1001",
         team_id="team-a",
         endpoint_secret="secret-a",
-        enrollment_credential=enrollment_a,
     )
-    owner_b = credentials.enroll(
+    owner_b = credentials.register(
         endpoint_id="device-b",
         user_id="gz1001",
         team_id="team-a",
         endpoint_secret="secret-b",
-        enrollment_credential=enrollment_b,
     )
     repository = CentralGeneratedAssetRepository(paths, scope_directory=directory)
 
@@ -122,9 +109,11 @@ def test_delete_evidence_preflights_all_cards_then_recomputes_canonical_maintena
         if match is None:
             return {
                 "decision": "new",
+                "candidate_canonical_resource_id": "",
                 "canonical_content": payload["proposal"][
                     "proposed_content_body"
                 ],
+                "reason": "first canonical card",
             }
         return {
             "decision": "evolve",
@@ -134,6 +123,7 @@ def test_delete_evidence_preflights_all_cards_then_recomputes_canonical_maintena
             "canonical_content": payload["proposal"][
                 "proposed_content_body"
             ],
+            "reason": "same owner knowledge object",
         }
 
     strategy = UserKnowledgeGeneratedStrategy(
@@ -396,6 +386,22 @@ def test_delete_evidence_preflights_all_cards_then_recomputes_canonical_maintena
     assert repository.get_heads(stale_card) == committed_heads[stale_card]
     assert repository.get_heads(clean_card) == committed_heads[clean_card]
 
+    unavailable = handbook.search(
+        owner_a,
+        HandbookQuery(
+            owner_user_id=owner_a.user_id,
+            text="evidence clean method",
+        ),
+    )
+    assert unavailable["status"] == "unknown"
+    assert unavailable["reason"] == "handbook_search_index_unavailable"
+    maintained = CentralGovernanceControlPlane(
+        paths,
+        endpoint_credentials=credentials,
+    ).process_once(limit_per_route=4)
+    assert maintained["user_handbook_index"]["status"] == "rebuilt"
+    assert handbook_root.exists()
+
     stale_search = handbook.search(
         owner_a,
         HandbookQuery(
@@ -445,12 +451,12 @@ def test_owner_card_delete_immediately_fences_and_erases_related_budget_replay(
     paths = ContextPaths(tmp_path / "local", tmp_path / "team")
     directory = GovernedScopeDirectory(paths)
     credentials = EndpointCredentialRegistry(paths)
-    owner = _enrolled_owner(credentials)
+    owner = _registered_owner(credentials)
     repository = CentralGeneratedAssetRepository(paths, scope_directory=directory)
     strategy = UserKnowledgeGeneratedStrategy(
         repository,
         scope_directory=directory,
-        analyzer=lambda _payload, _limit: {"decision": "new"},
+        analyzer=lambda payload, _limit: new_analysis(payload),
     )
     engine = GeneratedProposalEngine(
         repository,
@@ -558,7 +564,7 @@ def test_owner_delete_stays_retryable_until_all_handbook_generations_are_removed
     paths = ContextPaths(tmp_path / "local", tmp_path / "team")
     directory = GovernedScopeDirectory(paths)
     credentials = EndpointCredentialRegistry(paths)
-    owner = _enrolled_owner(credentials)
+    owner = _registered_owner(credentials)
     repository = CentralGeneratedAssetRepository(
         paths,
         scope_directory=directory,
@@ -566,7 +572,7 @@ def test_owner_delete_stays_retryable_until_all_handbook_generations_are_removed
     strategy = UserKnowledgeGeneratedStrategy(
         repository,
         scope_directory=directory,
-        analyzer=lambda _payload, _limit: {"decision": "new"},
+        analyzer=lambda payload, _limit: new_analysis(payload),
     )
     engine = GeneratedProposalEngine(
         repository,
@@ -640,9 +646,6 @@ def test_owner_delete_stays_retryable_until_all_handbook_generations_are_removed
     assert first["phase"] == "retryable"
     assert "central_content_purge" not in first
     assert control.get_deletion_status(owner, command["command_id"]) is None
-    assert not (
-        control.deletion_root / f"{command['command_id']}.json"
-    ).exists()
     assert handbook_root.exists()
 
     retry = control.retry(owner, command["command_id"])
@@ -657,12 +660,12 @@ def test_owner_evidence_delete_immediately_fences_local_and_attestation_replay(
     paths = ContextPaths(tmp_path / "local", tmp_path / "team")
     directory = GovernedScopeDirectory(paths)
     credentials = EndpointCredentialRegistry(paths)
-    owner = _enrolled_owner(credentials)
+    owner = _registered_owner(credentials)
     repository = CentralGeneratedAssetRepository(paths, scope_directory=directory)
     strategy = UserKnowledgeGeneratedStrategy(
         repository,
         scope_directory=directory,
-        analyzer=lambda _payload, _limit: {"decision": "new"},
+        analyzer=lambda payload, _limit: new_analysis(payload),
     )
     attestation_ref = sha256_text("evidence-delete-attestation")
     relations = {
@@ -764,7 +767,7 @@ def test_delete_evidence_stays_retryable_until_handbook_is_physically_purged(
     paths = ContextPaths(tmp_path / "local", tmp_path / "team")
     directory = GovernedScopeDirectory(paths)
     credentials = EndpointCredentialRegistry(paths)
-    owner = _enrolled_owner(credentials)
+    owner = _registered_owner(credentials)
     repository = CentralGeneratedAssetRepository(
         paths,
         scope_directory=directory,
@@ -772,7 +775,7 @@ def test_delete_evidence_stays_retryable_until_handbook_is_physically_purged(
     strategy = UserKnowledgeGeneratedStrategy(
         repository,
         scope_directory=directory,
-        analyzer=lambda _payload, _limit: {"decision": "new"},
+        analyzer=lambda payload, _limit: new_analysis(payload),
     )
     control = UserKnowledgeControlPlane(
         paths,

@@ -1,0 +1,596 @@
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from ..contracts.governance import AuthenticatedPrincipal
+from .generated_assets import (
+    CentralGeneratedAssetRepository,
+    GeneratedAssetAuthorizationError,
+    GeneratedAssetValidationError,
+    GeneratedRouteDecision,
+)
+from .steward_llm import central_design_canonical_json
+
+
+DESIGN_CANONICAL_CONTENT_MAX_BYTES = 262_144
+DESIGN_CANONICAL_FULL_CANDIDATE_LIMIT = 2
+DESIGN_CANONICAL_CANDIDATE_EXCERPT_BYTES = 6_000
+_DECISIONS = {"new", "evolve", "duplicate", "conflict", "supersede"}
+_STALE_ACTIONS = {"conflict", "rebase", "review"}
+_NORMALIZED_FIELDS = {
+    "title",
+    "description",
+    "summary",
+    "tags",
+    "intents",
+    "object_aliases",
+    "module_terms",
+    "evolution_excerpt",
+}
+_SEARCH_FIELDS = {
+    "subject",
+    "summary",
+    "evolution_excerpt",
+    "module_terms",
+    "tags",
+    "intents",
+    "question_types",
+}
+_ROUTE_MANIFEST_FIELDS = {
+    "title",
+    "description",
+    "summary",
+    "tags",
+    "intents",
+    "governed_scope_type",
+    "governed_scope_id",
+    "governed_scope_ref",
+    "scope_acl_version",
+    "scope_lifecycle_epoch",
+    "design_domain",
+    "object_kind",
+    "design_object_key",
+    "canonical_name",
+    "object_aliases",
+    "binding_evidence_hashes",
+    "source_workspace_ids",
+    "source_window_hashes",
+    "artifact_refs",
+    "artifact_members",
+    "module_terms",
+    "evolution_excerpt",
+    "allowed_load_modes",
+    "discover_principals",
+    "read_principals",
+}
+_EVIDENCE_LIST_FIELDS = {
+    "object_aliases",
+    "binding_evidence_hashes",
+    "source_workspace_ids",
+    "source_window_hashes",
+    "artifact_refs",
+    "module_terms",
+}
+
+
+class CentralDesignCanonicalDecider:
+    """Central LLM decision boundary for Design generated proposals.
+
+    Candidate and content reads are re-authorized here.  The model receives no
+    source locators or raw chat and cannot choose an identity outside the
+    engineering-supplied ACL partition.
+    """
+
+    def __init__(
+        self,
+        repository: CentralGeneratedAssetRepository,
+        *,
+        full_candidate_limit: int = DESIGN_CANONICAL_FULL_CANDIDATE_LIMIT,
+    ) -> None:
+        self.repository = repository
+        self.full_candidate_limit = max(
+            1,
+            min(4, int(full_candidate_limit)),
+        )
+
+    def __call__(self, value: dict[str, Any]) -> GeneratedRouteDecision:
+        proposal = _mapping(value.get("proposal"), "design_decider_proposal")
+        principal_value = _mapping(
+            value.get("principal"),
+            "design_decider_principal",
+        )
+        principal = AuthenticatedPrincipal(
+            user_id=_required_string(principal_value, "user_id"),
+            endpoint_id=_required_string(principal_value, "endpoint_id"),
+            team_id=_required_string(principal_value, "team_id"),
+        )
+        current_value = value.get("current")
+        current = (
+            dict(_mapping(current_value, "design_decider_current"))
+            if current_value is not None
+            else None
+        )
+        raw_candidates = value.get("candidates")
+        if not isinstance(raw_candidates, list):
+            raise GeneratedAssetValidationError(
+                "design_decider_candidates_array_required"
+            )
+        candidates = [
+            dict(_mapping(item, "design_decider_candidate"))
+            for item in raw_candidates
+        ]
+
+        allowed = {
+            str(item.get("canonical_resource_id", "")): item
+            for item in self.repository.candidate_manifests(
+                principal,
+                proposal,
+            )
+            if item.get("canonical_resource_id")
+        }
+        supplied = [
+            item for item in [current, *candidates] if item is not None
+        ]
+        for item in supplied:
+            resource_id = str(item.get("canonical_resource_id", ""))
+            if not resource_id or resource_id not in allowed:
+                raise GeneratedAssetAuthorizationError(
+                    "design_canonical_candidate_partition_mismatch"
+                )
+        # Candidate ids arrive from an earlier engine snapshot.  Rehydrate the
+        # current authoritative manifests after the ACL partition check so the
+        # model never knowingly reasons over a revision that had already
+        # advanced before this decision started.
+        current = (
+            dict(allowed[str(current["canonical_resource_id"])])
+            if current is not None
+            else None
+        )
+        candidates = [
+            dict(allowed[str(item["canonical_resource_id"])])
+            for item in candidates
+        ]
+
+        design_object = dict(
+            dict(proposal.get("route_payload", {})).get(
+                "design_object",
+                {},
+            )
+        )
+        object_key = str(design_object.get("design_object_key", ""))
+        hydrated_by_id: dict[str, dict[str, Any]] = {}
+        current_payload: dict[str, Any] | None = None
+        if current is not None:
+            current_payload = self._hydrate_candidate(
+                principal,
+                current,
+                content_complete=True,
+            )
+            hydrated_by_id[str(current["canonical_resource_id"])] = (
+                current_payload
+            )
+
+        complete_count = 0
+        candidate_payloads: list[dict[str, Any]] = []
+        for item in candidates:
+            resource_id = str(item["canonical_resource_id"])
+            if resource_id in hydrated_by_id:
+                candidate_payloads.append(hydrated_by_id[resource_id])
+                continue
+            exact_object = (
+                str(item.get("design_object_key", "")) == object_key
+            )
+            complete = (
+                complete_count < self.full_candidate_limit
+                and exact_object
+            )
+            hydrated = self._hydrate_candidate(
+                principal,
+                item,
+                content_complete=complete,
+            )
+            if complete:
+                complete_count += 1
+            hydrated_by_id[resource_id] = hydrated
+            candidate_payloads.append(hydrated)
+
+        proposal_manifest = dict(
+            dict(proposal.get("route_payload", {})).get("manifest", {})
+        )
+        llm_payload = {
+            "proposal": {
+                "proposal_id": str(proposal.get("proposal_id", "")),
+                "change_kind": str(
+                    dict(proposal.get("route_payload", {})).get(
+                        "change_kind",
+                        "",
+                    )
+                ),
+                "proposed_content": str(
+                    proposal.get("proposed_content_body", "")
+                ),
+                "manifest": proposal_manifest,
+                "design_object": design_object,
+                "base_canonical_revision": int(
+                    proposal.get("base_canonical_revision", 0) or 0
+                ),
+                "base_canonical_content_hash": str(
+                    proposal.get("base_canonical_content_hash", "")
+                ),
+            },
+            "current": current_payload,
+            "candidates": candidate_payloads,
+            "limits": {
+                "candidate_count": len(candidate_payloads),
+                "full_candidate_count": sum(
+                    1
+                    for item in candidate_payloads
+                    if item["content_complete"]
+                ),
+                "merged_content_max_bytes": DESIGN_CANONICAL_CONTENT_MAX_BYTES,
+            },
+        }
+        raw = central_design_canonical_json(llm_payload)
+        return self._validated_result(
+            raw,
+            proposal,
+            proposal_manifest,
+            hydrated_by_id,
+        )
+
+    def _hydrate_candidate(
+        self,
+        principal: AuthenticatedPrincipal,
+        manifest: Mapping[str, Any],
+        *,
+        content_complete: bool,
+    ) -> dict[str, Any]:
+        resource_id = str(manifest.get("canonical_resource_id", ""))
+        revision = int(manifest.get("latest_canonical_revision", 0) or 0)
+        if not resource_id or revision < 1:
+            raise GeneratedAssetValidationError(
+                "design_canonical_candidate_revision_required"
+            )
+        partition = dict(manifest.get("acl_partition", {}))
+        scope_ref = ""
+        grant_id = ""
+        if partition.get("kind") == "project":
+            scope_ref = str(partition.get("scope_ref", ""))
+            for candidate_grant_id, head in sorted(
+                dict(dict(manifest.get("heads", {})).get(
+                    "latest_shared",
+                    {},
+                )).items()
+            ):
+                if (
+                    isinstance(head, Mapping)
+                    and int(head.get("canonical_revision", 0) or 0)
+                    == revision
+                    and str(head.get("scope_ref", "")) == scope_ref
+                    and str(head.get("state", "active")) == "active"
+                ):
+                    grant_id = str(candidate_grant_id)
+                    break
+            if not grant_id:
+                raise GeneratedAssetAuthorizationError(
+                    "design_canonical_candidate_active_grant_required"
+                )
+        read = self.repository.read(
+            principal,
+            resource_id,
+            exact_revision=revision,
+            operation="full_text",
+            scope_ref=scope_ref,
+            grant_id=grant_id,
+        )
+        content = str(read["content"])
+        if content_complete:
+            selected = content
+        else:
+            selected = _utf8_prefix(
+                content,
+                DESIGN_CANONICAL_CANDIDATE_EXCERPT_BYTES,
+            )
+        return {
+            "canonical_resource_id": resource_id,
+            "canonical_revision": revision,
+            "canonical_content_hash": str(read["content_hash"]),
+            "content": selected,
+            "content_complete": content_complete,
+            "manifest": {
+                key: item
+                for key, item in manifest.items()
+                if key in _ROUTE_MANIFEST_FIELDS
+                or key in {
+                    "resource_type",
+                    "route_scope",
+                    "search_projection",
+                }
+            },
+        }
+
+    def _validated_result(
+        self,
+        raw: Any,
+        proposal: Mapping[str, Any],
+        proposal_manifest: Mapping[str, Any],
+        candidates: Mapping[str, Mapping[str, Any]],
+    ) -> GeneratedRouteDecision:
+        decision = dict(_mapping(raw, "design_canonical_decision"))
+        allowed_root = {
+            "decision",
+            "target_candidate_id",
+            "merged_content",
+            "normalized",
+            "search_projection",
+            "stale_base_action",
+            "reason",
+        }
+        unknown = sorted(set(decision) - allowed_root)
+        if unknown:
+            raise GeneratedAssetValidationError(
+                "design_canonical_decision_unknown_field:"
+                + str(unknown[0])
+            )
+        code = str(decision.get("decision", ""))
+        if code not in _DECISIONS:
+            raise GeneratedAssetValidationError(
+                "design_canonical_decision_invalid"
+            )
+        target_id = str(decision.get("target_candidate_id", ""))
+        if code in {"new", "conflict"}:
+            if target_id:
+                raise GeneratedAssetValidationError(
+                    "design_canonical_target_forbidden"
+                )
+        elif not target_id or target_id not in candidates:
+            raise GeneratedAssetValidationError(
+                "design_canonical_target_not_in_candidates"
+            )
+        merged_content = str(decision.get("merged_content", ""))
+        if code in {"evolve", "supersede"}:
+            if not candidates[target_id].get("content_complete"):
+                raise GeneratedAssetValidationError(
+                    "design_canonical_merge_target_content_incomplete"
+                )
+            if not merged_content:
+                raise GeneratedAssetValidationError(
+                    "design_canonical_merged_content_required"
+                )
+        if code == "new" and not merged_content:
+            merged_content = str(proposal.get("proposed_content_body", ""))
+        if len(merged_content.encode("utf-8")) > DESIGN_CANONICAL_CONTENT_MAX_BYTES:
+            raise GeneratedAssetValidationError(
+                "design_canonical_merged_content_size_exceeded"
+            )
+        reason = str(decision.get("reason", "")).strip()
+        if not reason:
+            raise GeneratedAssetValidationError(
+                "design_canonical_reason_required"
+            )
+        stale_action = str(
+            decision.get("stale_base_action", "conflict")
+        )
+        if stale_action not in _STALE_ACTIONS:
+            raise GeneratedAssetValidationError(
+                "design_canonical_stale_base_action_invalid"
+            )
+
+        normalized = _closed_string_projection(
+            decision.get("normalized", {}),
+            _NORMALIZED_FIELDS,
+            "design_canonical_normalized",
+        )
+        target_manifest = (
+            dict(candidates[target_id]["manifest"])
+            if target_id
+            else {}
+        )
+        manifest = _merge_route_manifest(
+            target_manifest,
+            proposal_manifest,
+            normalized,
+        )
+        search = _closed_string_projection(
+            decision.get("search_projection", {}),
+            _SEARCH_FIELDS,
+            "design_canonical_search_projection",
+        )
+        if not search:
+            search = {
+                "subject": str(manifest.get("title", "")),
+                "summary": str(manifest.get("summary", "")),
+                "evolution_excerpt": str(
+                    manifest.get("evolution_excerpt", "")
+                ),
+                "module_terms": list(manifest.get("module_terms", [])),
+                "tags": list(manifest.get("tags", [])),
+                "intents": list(manifest.get("intents", [])),
+                "question_types": [
+                    "current_solution",
+                    "design_rationale",
+                    "module_change_reason",
+                ],
+            }
+        member_module_terms = [
+            str(value)
+            for member in manifest.get("artifact_members", [])
+            if isinstance(member, Mapping)
+            for value in (
+                member.get("title", ""),
+                *(
+                    member.get("module_terms", [])
+                    if isinstance(member.get("module_terms"), list)
+                    else []
+                ),
+            )
+            if isinstance(value, str) and value.strip()
+        ]
+        search["module_terms"] = _unique_strings(
+            search.get("module_terms", []),
+            manifest.get("module_terms", []),
+            member_module_terms,
+        )[:100]
+
+        if code == "duplicate":
+            engine_action = "bind_existing"
+        elif code == "conflict":
+            engine_action = "no_commit"
+        else:
+            engine_action = "create_revision"
+        observed_target = dict(candidates.get(target_id, {})) if target_id else {}
+        return GeneratedRouteDecision(
+            route_decision_code=code,
+            engine_action=engine_action,
+            canonical_resource_id=target_id,
+            content=merged_content,
+            manifest=manifest,
+            search_projection=search,
+            stale_base_action=stale_action,
+            reason=reason[:1000],
+            actual_candidate_id=target_id,
+            observed_target_revision=int(
+                observed_target.get("canonical_revision", 0) or 0
+            ),
+            observed_target_content_hash=str(
+                observed_target.get("canonical_content_hash", "")
+            ),
+        )
+
+
+def _merge_route_manifest(
+    target: Mapping[str, Any],
+    proposal: Mapping[str, Any],
+    normalized: Mapping[str, Any],
+) -> dict[str, Any]:
+    base = target or proposal
+    merged = {
+        key: _clone(item)
+        for key, item in base.items()
+        if key in _ROUTE_MANIFEST_FIELDS
+    }
+    for field in _EVIDENCE_LIST_FIELDS:
+        merged[field] = _unique_strings(
+            target.get(field, []),
+            proposal.get(field, []),
+        )
+    merged["artifact_members"] = _unique_artifact_members(
+        target.get("artifact_members", []),
+        proposal.get("artifact_members", []),
+    )
+    for key, item in normalized.items():
+        merged[key] = _clone(item)
+    return merged
+
+
+def _closed_string_projection(
+    value: Any,
+    allowed: set[str],
+    path: str,
+) -> dict[str, Any]:
+    if value in (None, {}):
+        return {}
+    raw = dict(_mapping(value, path))
+    unknown = sorted(set(raw) - allowed)
+    if unknown:
+        raise GeneratedAssetValidationError(
+            f"{path}_unknown_field:{unknown[0]}"
+        )
+    result: dict[str, Any] = {}
+    for key, item in raw.items():
+        if key in {
+            "tags",
+            "intents",
+            "object_aliases",
+            "module_terms",
+            "question_types",
+        }:
+            if not isinstance(item, list) or any(
+                not isinstance(member, str) for member in item
+            ):
+                raise GeneratedAssetValidationError(
+                    f"{path}_{key}_string_array_required"
+                )
+            result[key] = _unique_strings(item)[:20]
+        else:
+            if not isinstance(item, str):
+                raise GeneratedAssetValidationError(
+                    f"{path}_{key}_string_required"
+                )
+            result[key] = item[:8_000]
+    return result
+
+
+def _unique_strings(*values: Any) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+            continue
+        for item in value:
+            if not isinstance(item, str):
+                continue
+            normalized = item.strip()
+            if not normalized or normalized.casefold() in seen:
+                continue
+            seen.add(normalized.casefold())
+            result.append(normalized)
+    return result[:100]
+
+
+def _unique_artifact_members(*values: Any) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for value in values:
+        if not isinstance(value, list):
+            continue
+        for item in value:
+            if not isinstance(item, Mapping):
+                continue
+            artifact_ref = item.get("artifact_ref", {})
+            if not isinstance(artifact_ref, Mapping):
+                continue
+            key = (
+                str(artifact_ref.get("artifact_id", "")),
+                str(artifact_ref.get("artifact_view_id", "")),
+                str(item.get("full_version_digest", "")),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(dict(item))
+    return result[:50]
+
+
+def _mapping(value: Any, path: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise GeneratedAssetValidationError(f"{path}_object_required")
+    return value
+
+
+def _required_string(value: Mapping[str, Any], key: str) -> str:
+    result = value.get(key)
+    if not isinstance(result, str) or not result:
+        raise GeneratedAssetValidationError(
+            f"design_decider_principal_{key}_required"
+        )
+    return result
+
+
+def _utf8_prefix(value: str, max_bytes: int) -> str:
+    encoded = value.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return value
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _clone(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(key): _clone(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clone(item) for item in value]
+    return value
+
+
+__all__ = ["CentralDesignCanonicalDecider"]

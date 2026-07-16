@@ -19,6 +19,7 @@ from shared_context.contracts.governance import (
     GovernedScopeProjector,
 )
 from shared_context.contracts.models import Identity, ProjectMaintainer, ProjectRecord, WorkspaceRecord
+from shared_context.contracts.user_knowledge import USER_SCOPE_APPLICATION_LIMIT
 from shared_context.contracts.paths import ContextPaths
 from shared_context.contracts.utils import make_id, sha256_text
 from shared_context.plugin.user_distillation.admission import (
@@ -41,6 +42,7 @@ from shared_context.plugin.user_distillation.models import (
     PublicationGrant,
     ScopeApplication,
     evidence_threshold,
+    normalize_scope_applications,
 )
 from shared_context.plugin.user_distillation.storage import (
     UserDistillationBudgetExceeded,
@@ -77,6 +79,27 @@ def test_durable_evidence_summary_never_copies_source_project_details() -> None:
 
 def principal() -> AuthenticatedPrincipal:
     return AuthenticatedPrincipal.from_identity(identity())
+
+
+def test_scope_applications_have_one_shared_limit_and_unique_identity() -> None:
+    values = [
+        ScopeApplication(
+            scope_ref=f"project:{index}",
+            scope_role="primary" if index == 0 else "applicable",
+            transfer_basis=(
+                "current_work_application"
+                if index == 0
+                else "explicit_owner_transfer"
+            ),
+            expected_acl_version=1,
+            observed_scope_lifecycle_epoch=1,
+        )
+        for index in range(USER_SCOPE_APPLICATION_LIMIT + 1)
+    ]
+    with pytest.raises(ValueError, match="scope_application_limit_exceeded"):
+        normalize_scope_applications(values)
+    with pytest.raises(ValueError, match="duplicate_scope_application"):
+        normalize_scope_applications([values[0], values[0]])
 
 
 def replay_test_scope() -> ScopeApplication:
@@ -270,34 +293,22 @@ def test_governed_scope_directory_is_principal_first_and_cas_versioned(tmp_path:
 
 def test_endpoint_credential_registry_prevents_identity_rebinding(tmp_path: Path) -> None:
     registry = EndpointCredentialRegistry(ContextPaths(tmp_path / "local", tmp_path / "team"))
-    enrollment = registry.issue_enrollment_credential(
-        endpoint_id="device-a",
-        user_id="gz1001",
-        team_id="team-a",
-    )["enrollment_credential"]
-    enrolled = registry.enroll(
+    registered = registry.register(
         endpoint_id="device-a",
         user_id="gz1001",
         team_id="team-a",
         endpoint_secret="strong-owner-endpoint-token",
-        enrollment_credential=enrollment,
     )
-    assert enrolled.user_id == "gz1001"
+    assert registered.user_id == "gz1001"
     assert registry.authenticate("device-a", "strong-owner-endpoint-token").endpoint_id == "device-a"
     with pytest.raises(EndpointCredentialError):
         registry.authenticate("device-a", "wrong-token")
-    conflicting_enrollment = registry.issue_enrollment_credential(
-        endpoint_id="device-a",
-        user_id="gz1002",
-        team_id="team-a",
-    )["enrollment_credential"]
-    with pytest.raises(EndpointCredentialError, match="already_enrolled"):
-        registry.enroll(
+    with pytest.raises(EndpointCredentialError, match="registration_conflict"):
+        registry.register(
             endpoint_id="device-a",
             user_id="gz1002",
             team_id="team-a",
             endpoint_secret="different-owner-token",
-            enrollment_credential=conflicting_enrollment,
         )
 
 
@@ -377,6 +388,67 @@ def test_admitted_candidate_requires_all_six_product_gates(tmp_path: Path) -> No
     )[0]
     assert decision.status == "unbound_work_candidate"
     assert "transfer_safety" in decision.missing_evidence
+
+
+def test_admission_missing_gap_is_a_closed_enum(tmp_path: Path) -> None:
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    scope = scope_application(GovernedScopeDirectory(paths), tmp_path)
+    raw = {
+        "windows": [
+            {
+                "projection_ref_id": "projection-a",
+                "anchors": [
+                    {
+                        "anchor_id": "anchor-a",
+                        "safe_slice_ref": "slice-a",
+                        "admission_status": "unbound_work_candidate",
+                        "work_domain": "technology",
+                        "candidate_anchor": "unity quality workflow",
+                        "likely_card_types": ["user_method_playbook"],
+                        "scope_application_candidates": [
+                            {
+                                "scope_ref": scope.scope_ref,
+                                "scope_role": scope.scope_role,
+                                "transfer_basis": scope.transfer_basis,
+                            }
+                        ],
+                        "missing_admission_evidence": [
+                            "model_invented_gap"
+                        ],
+                        "gate_results": {
+                            "work_scope": True,
+                            "owner_specific": False,
+                            "future_use": True,
+                            "reuse_horizon": True,
+                            "actionability": True,
+                            "transfer_safety": True,
+                        },
+                    }
+                ],
+            }
+        ]
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="admission_missing_evidence_invalid",
+    ):
+        validate_admission_batch(
+            raw,
+            projections=[
+                {
+                    "projection_ref_id": "projection-a",
+                    "safe_slices": [
+                        {
+                            "anchor_id": "anchor-a",
+                            "slice_ref": "slice-a",
+                            "text": "Unity 架构方法",
+                        }
+                    ],
+                }
+            ],
+            scope_candidates={"projection-a": [scope]},
+        )
 
 
 def test_admission_window_keeps_original_projection_identity_across_shards(
@@ -988,6 +1060,7 @@ def test_budget_reservation_is_atomic_under_concurrency(tmp_path: Path) -> None:
                 max_calls_per_cycle=3,
                 max_input_tokens_per_cycle=300,
                 max_output_tokens_per_cycle=150,
+                budget_enabled=True,
             )
             return "reserved"
         except UserDistillationBudgetExceeded:

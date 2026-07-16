@@ -13,6 +13,7 @@ from shared_context.central.generated_assets import (
     GeneratedAssetAuthorizationError,
     GeneratedAssetConflictError,
     GeneratedAssetValidationError,
+    GeneratedDecisionStaleError,
     GeneratedProposalEngine,
     GeneratedRouteDecision,
     generated_command_payload_hash,
@@ -23,12 +24,13 @@ from shared_context.contracts.utils import sha256_text
 from shared_context.plugin.generated_assets import (
     GeneratedAssetConflictError as LocalGeneratedAssetConflictError,
     GeneratedChangeProposal,
+    GeneratedProposalConflictError,
     GeneratedProposalOutbox,
     GeneratedProposalReceipt,
     LocalGeneratedAssetRepository,
     proposal_payload_hash,
 )
-from shared_context.plugin.design_thinking.generated_strategy import (
+from shared_context.central.design_strategy import (
     DesignGeneratedRouteStrategy,
 )
 
@@ -243,6 +245,11 @@ def test_proposal_outbox_separates_status_terminal_receipt_and_binding(tmp_path:
         engine_action="create_revision",
         route_decision_code="new",
         binding_action="created",
+        owner_user_id=proposal.owner_user_id,
+        origin_endpoint_id=proposal.origin_endpoint_id,
+        local_resource_id=proposal.local_resource_id,
+        local_revision=proposal.local_revision,
+        local_content_hash=proposal.local_content_hash,
         canonical_resource_id="canonical_a",
         accepted_canonical_revision=1,
         accepted_canonical_content_hash=proposal.local_content_hash,
@@ -291,6 +298,183 @@ def test_generated_local_models_reject_unknown_and_route_excluded_fields(
             repository=repository,
         ).enqueue(user_value)
 
+    outbox.enqueue(proposal)
+    receipt = GeneratedProposalReceipt(
+        proposal_id=proposal.proposal_id,
+        proposal_payload_hash=proposal.proposal_payload_hash,
+        route_scope=proposal.route_scope,
+        outcome="completed",
+        engine_action="create_revision",
+        route_decision_code="new",
+        binding_action="created",
+        owner_user_id=proposal.owner_user_id,
+        origin_endpoint_id=proposal.origin_endpoint_id,
+        local_resource_id=proposal.local_resource_id,
+        local_revision=proposal.local_revision,
+        local_content_hash=proposal.local_content_hash,
+        canonical_resource_id="canonical_a",
+        accepted_canonical_revision=1,
+        accepted_canonical_content_hash=proposal.local_content_hash,
+        receipt_cursor=1,
+    )
+    missing_identity = asdict(receipt)
+    missing_identity.pop("local_content_hash")
+    with pytest.raises(
+        ValueError,
+        match=(
+            "generated_model_missing_fields:GeneratedProposalReceipt:"
+            "local_content_hash"
+        ),
+    ):
+        outbox.record_receipt(missing_identity)
+    wrong_identity = asdict(receipt)
+    wrong_identity["origin_endpoint_id"] = "other-endpoint"
+    with pytest.raises(
+        GeneratedProposalConflictError,
+        match="generated_receipt_local_identity_mismatch",
+    ):
+        outbox.record_receipt(wrong_identity)
+
+
+def test_catalog_never_binds_a_foreign_endpoint_receipt_to_same_local_id(
+    tmp_path: Path,
+) -> None:
+    paths = local_paths(tmp_path)
+    repository = LocalGeneratedAssetRepository(paths)
+    local_id = "local_cross_pc_collision"
+    repository.create_asset(
+        "user_distillation",
+        "user_method_playbook",
+        "u1",
+        local_resource_id=local_id,
+    )
+    local_revision = repository.append_local_revision(
+        "user_distillation",
+        local_id,
+        "# Local owner method\n",
+        processing_unit_id="local-owner-method",
+    )
+    outbox = GeneratedProposalOutbox(
+        paths,
+        "user_distillation",
+        repository=repository,
+    )
+    foreign_binding = {
+        "proposal_id": "proposal_from_other_pc",
+        "proposal_payload_hash": sha256_text("foreign-proposal"),
+        "owner_user_id": "u1",
+        "origin_endpoint_id": "foreign-endpoint",
+        "local_resource_id": local_id,
+        "local_revision": local_revision.local_revision + 10,
+        "local_content_hash": sha256_text("foreign-local-body"),
+        "canonical_resource_id": "canonical_foreign",
+        "accepted_canonical_revision": 7,
+        "accepted_canonical_content_hash": sha256_text("foreign-canonical"),
+        "binding_action": "bound",
+        "receipt_cursor": 9,
+    }
+
+    outbox.apply_catalog_page(
+        catalog_snapshot_id="foreign-catalog",
+        page_cursor=0,
+        items=[
+            {
+                "canonical_resource_id": "canonical_foreign",
+                "binding_receipts": [foreign_binding],
+            }
+        ],
+        next_cursor=None,
+        reconciliation_high_watermark=9,
+    )
+
+    binding = repository.get_canonical_binding(
+        "user_distillation",
+        local_id,
+    )
+    assert binding.binding_status == "local_only"
+    assert binding.canonical_resource_id == ""
+    assert outbox.get_receipt("proposal_from_other_pc") is None
+
+    forged_receipt = GeneratedProposalReceipt(
+        proposal_id="proposal_from_other_pc",
+        proposal_payload_hash=sha256_text("foreign-proposal"),
+        route_scope="user_distillation",
+        outcome="completed",
+        engine_action="bind_existing",
+        route_decision_code="catalog_reconcile",
+        binding_action="bound",
+        owner_user_id="u1",
+        origin_endpoint_id="foreign-endpoint",
+        local_resource_id=local_id,
+        local_revision=local_revision.local_revision + 10,
+        local_content_hash=sha256_text("foreign-local-body"),
+        canonical_resource_id="canonical_foreign",
+        accepted_canonical_revision=7,
+        accepted_canonical_content_hash=sha256_text("foreign-canonical"),
+        receipt_cursor=9,
+    )
+    with pytest.raises(
+        GeneratedProposalConflictError,
+        match="generated_receipt_local_proposal_required",
+    ):
+        outbox.record_receipt(forged_receipt)
+    with pytest.raises(
+        LocalGeneratedAssetConflictError,
+        match="generated_receipt_local_asset_identity_mismatch",
+    ):
+        repository.apply_receipt_binding(local_id, forged_receipt)
+
+
+def test_catalog_binding_must_match_the_local_immutable_proposal_identity(
+    tmp_path: Path,
+) -> None:
+    paths = local_paths(tmp_path)
+    repository = LocalGeneratedAssetRepository(paths)
+    proposal = local_proposal(repository)
+    outbox = GeneratedProposalOutbox(
+        paths,
+        "design_thinking",
+        repository=repository,
+    )
+    proposal = outbox.enqueue(proposal)
+    forged = {
+        "proposal_id": proposal.proposal_id,
+        "proposal_payload_hash": proposal.proposal_payload_hash,
+        "owner_user_id": proposal.owner_user_id,
+        "origin_endpoint_id": "foreign-endpoint",
+        "local_resource_id": proposal.local_resource_id,
+        "local_revision": proposal.local_revision,
+        "local_content_hash": proposal.local_content_hash,
+        "canonical_resource_id": "canonical_foreign",
+        "accepted_canonical_revision": 1,
+        "accepted_canonical_content_hash": proposal.local_content_hash,
+        "binding_action": "bound",
+        "receipt_cursor": 1,
+    }
+
+    with pytest.raises(
+        GeneratedProposalConflictError,
+        match="generated_catalog_binding_local_identity_conflict",
+    ):
+        outbox.apply_catalog_page(
+            catalog_snapshot_id="forged-local-proposal",
+            page_cursor=0,
+            items=[
+                {
+                    "canonical_resource_id": "canonical_foreign",
+                    "binding_receipts": [forged],
+                }
+            ],
+            next_cursor=None,
+            reconciliation_high_watermark=1,
+        )
+    binding = repository.get_canonical_binding(
+        proposal.route_scope,
+        proposal.local_resource_id,
+    )
+    assert binding.binding_status == "local_only"
+    assert binding.canonical_resource_id == ""
+
 
 def test_completed_catalog_snapshot_clears_only_bindings_at_or_before_high_watermark(tmp_path: Path) -> None:
     paths = local_paths(tmp_path)
@@ -307,6 +491,11 @@ def test_completed_catalog_snapshot_clears_only_bindings_at_or_before_high_water
             engine_action="create_revision",
             route_decision_code="new",
             binding_action="created",
+            owner_user_id=proposal.owner_user_id,
+            origin_endpoint_id=proposal.origin_endpoint_id,
+            local_resource_id=proposal.local_resource_id,
+            local_revision=proposal.local_revision,
+            local_content_hash=proposal.local_content_hash,
             canonical_resource_id="canonical_removed",
             accepted_canonical_revision=1,
             accepted_canonical_content_hash=proposal.local_content_hash,
@@ -667,6 +856,91 @@ def test_review_resolution_executes_a_real_terminal_effect_and_purges_payload(
     assert engine.resolve_review(principal, command) == resolved
 
 
+def test_review_bind_existing_rejects_target_head_advance_before_commit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = CentralGeneratedAssetRepository(
+        local_paths(tmp_path, "review-bind-race")
+    )
+    principal = AuthenticatedPrincipal("u1", "e1", "t1")
+    engine = GeneratedProposalEngine(
+        repository,
+        {"design_thinking": _ReviewStrategy()},
+    )
+    canonical_id, second, conflict, review = _open_review(
+        repository,
+        principal,
+    )
+    command = {
+        "review_command_id": "resolve_bind_existing_race",
+        "route_scope": "design_thinking",
+        "proposal_id": "p3",
+        "proposal_payload_hash": conflict["proposal_payload_hash"],
+        "expected_receipt_cursor": review["receipt_cursor"],
+        "action": "bind_existing",
+        "target_canonical_resource_id": canonical_id,
+        "target_canonical_revision": second["accepted_canonical_revision"],
+        "target_canonical_content_hash": second[
+            "accepted_canonical_content_hash"
+        ],
+        "target_head_name": "latest_owner",
+    }
+    original_commit = repository.commit_revision
+    injected = False
+
+    def commit_with_target_race(
+        commit_principal,
+        proposal_value,
+        decision_value,
+        **kwargs,
+    ):
+        nonlocal injected
+        if (
+            not injected
+            and isinstance(decision_value, GeneratedRouteDecision)
+            and decision_value.route_decision_code
+            == "owner_review_bind_existing"
+        ):
+            injected = True
+            concurrent = central_proposal(
+                "p4",
+                "three",
+                canonical_resource_id=canonical_id,
+                base_revision=second["accepted_canonical_revision"],
+                base_hash=second["accepted_canonical_content_hash"],
+            )
+            original_commit(
+                principal,
+                concurrent,
+                decision("three"),
+            )
+        return original_commit(
+            commit_principal,
+            proposal_value,
+            decision_value,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(repository, "commit_revision", commit_with_target_race)
+
+    with pytest.raises(
+        GeneratedDecisionStaleError,
+        match="generated_semantic_decision_target_advanced",
+    ):
+        engine.resolve_review(principal, command)
+
+    assert injected is True
+    assert repository.get_heads(canonical_id)["latest_owner"][
+        "canonical_revision"
+    ] == 3
+    stored_review = repository._read_active_json(
+        repository._review_target("design_thinking", "p3"),
+        None,
+    )
+    assert stored_review["status"] == "open"
+
+
 def test_revision_acl_and_grant_scoped_head_do_not_leak(tmp_path: Path) -> None:
     repository = CentralGeneratedAssetRepository(local_paths(tmp_path))
     owner = AuthenticatedPrincipal("u1", "e1", "t1")
@@ -716,6 +990,174 @@ def test_revision_acl_and_grant_scoped_head_do_not_leak(tmp_path: Path) -> None:
             scope_ref="project:p1",
             grant_id=grant_id,
         )
+
+
+def test_generated_workspace_search_uses_exact_governed_scope_partition(
+    tmp_path: Path,
+) -> None:
+    repository = CentralGeneratedAssetRepository(local_paths(tmp_path))
+    owner = AuthenticatedPrincipal("u1", "e1", "t1")
+    teammate = AuthenticatedPrincipal("u2", "e2", "t1")
+
+    def publish(label: str, scope_ref: str) -> str:
+        content = f"workspace exact token {label}"
+        receipt = repository.commit_revision(
+            owner,
+            central_proposal(label, content),
+            decision(content),
+        )
+        canonical_id = str(receipt["canonical_resource_id"])
+        content_hash = str(receipt["accepted_canonical_content_hash"])
+
+        def control(
+            operation: str,
+            generation: int,
+            **extra,
+        ) -> dict:
+            command = {
+                "command_id": f"{label}-{operation}",
+                "route_scope": "design_thinking",
+                "canonical_resource_id": canonical_id,
+                "operation": operation,
+                "expected_head_generation": generation,
+                "expected_lifecycle_epoch": 1,
+                "exact_canonical_revision": 1,
+                "exact_canonical_content_hash": content_hash,
+                **extra,
+            }
+            command["command_payload_hash"] = (
+                generated_command_payload_hash(command)
+            )
+            return repository.apply_control_transition(owner, command)
+
+        confirmed = control("confirm", 1)
+        shared = control(
+            "share",
+            confirmed["head_generation"],
+            scope_ref=scope_ref,
+            expected_acl_version=1,
+            member_user_ids=[owner.user_id, teammate.user_id],
+        )
+        assert shared["grant_id"]
+        return canonical_id
+
+    project_a = publish("PROJECT_A", "project:p1")
+    publish("PROJECT_B_SECRET", "project:p2")
+
+    result = repository.search_resources(
+        teammate,
+        query="workspace exact token",
+        scope="workspace",
+        limit=20,
+        required_governed_scope_refs=("project:p1",),
+    )
+
+    assert [item["resource_id"] for item in result["resources"]] == [
+        project_a
+    ]
+    assert result["resources"][0]["exact_selector"]["scope_ref"] == (
+        "project:p1"
+    )
+
+
+def test_generated_multi_scope_asset_is_disambiguated_by_exact_workspace_scope(
+    tmp_path: Path,
+) -> None:
+    repository = CentralGeneratedAssetRepository(local_paths(tmp_path))
+    owner = AuthenticatedPrincipal("u1", "e1", "t1")
+    teammate = AuthenticatedPrincipal("u2", "e2", "t1")
+    content = "multi scope exact token"
+    receipt = repository.commit_revision(
+        owner,
+        central_proposal("MULTI_SCOPE", content),
+        decision(content),
+    )
+    canonical_id = str(receipt["canonical_resource_id"])
+    content_hash = str(receipt["accepted_canonical_content_hash"])
+
+    def apply(operation: str, generation: int, **extra) -> dict:
+        command = {
+            "command_id": (
+                f"multi-{operation}-{generation}-"
+                f"{str(extra.get('scope_ref', '')).replace(':', '-')}"
+            ),
+            "route_scope": "design_thinking",
+            "canonical_resource_id": canonical_id,
+            "operation": operation,
+            "expected_head_generation": generation,
+            "expected_lifecycle_epoch": 1,
+            "exact_canonical_revision": 1,
+            "exact_canonical_content_hash": content_hash,
+            **extra,
+        }
+        command["command_payload_hash"] = generated_command_payload_hash(
+            command
+        )
+        return repository.apply_control_transition(owner, command)
+
+    confirmed = apply("confirm", 1)
+    project_one = apply(
+        "share",
+        confirmed["head_generation"],
+        scope_ref="project:p1",
+        expected_acl_version=1,
+        member_user_ids=[owner.user_id, teammate.user_id],
+    )
+    project_two = apply(
+        "share",
+        project_one["head_generation"],
+        scope_ref="project:p2",
+        expected_acl_version=1,
+        member_user_ids=[owner.user_id, teammate.user_id],
+    )
+    assert project_one["grant_id"] != project_two["grant_id"]
+
+    ambiguous = repository.search_resources(
+        teammate,
+        query="multi scope exact token",
+        scope="all",
+    )
+    assert ambiguous["resources"] == []
+    assert repository.get_visible_resource(teammate, canonical_id) is None
+    contributions = repository.inspect_user_contributions(
+        teammate,
+        owner.user_id,
+        limit=20,
+    )
+    assert {
+        (
+            item["exact_selector"]["scope_ref"],
+            item["exact_selector"]["grant_id"],
+        )
+        for item in contributions["resources"]
+    } == {
+        ("project:p1", project_one["grant_id"]),
+        ("project:p2", project_two["grant_id"]),
+    }
+
+    for scope_ref, grant_id in (
+        ("project:p1", project_one["grant_id"]),
+        ("project:p2", project_two["grant_id"]),
+    ):
+        scoped = repository.search_resources(
+            teammate,
+            query="multi scope exact token",
+            scope="workspace",
+            required_governed_scope_refs=(scope_ref,),
+        )
+        assert [item["resource_id"] for item in scoped["resources"]] == [
+            canonical_id
+        ]
+        selector = scoped["resources"][0]["exact_selector"]
+        assert selector["scope_ref"] == scope_ref
+        assert selector["grant_id"] == grant_id
+        visible = repository.get_visible_resource(
+            teammate,
+            canonical_id,
+            exact_selector=selector,
+        )
+        assert visible is not None
+        assert visible["source"]["metadata"]["grant_id"] == grant_id
 
 
 def test_owner_private_confirm_share_refresh_and_withdraw_read_matrix(tmp_path: Path) -> None:
@@ -863,6 +1305,14 @@ def test_owner_private_confirm_share_refresh_and_withdraw_read_matrix(tmp_path: 
             scope_ref="project:p1",
             grant_id=grant_id,
         )
+    replayed_snapshot = repository.list_generated_route_assets(
+        teammate,
+        route_scope="design_thinking",
+        governed_scope_ref="project:p1",
+        cursor=0,
+        catalog_snapshot_id=shared_catalog["catalog_snapshot_id"],
+    )
+    assert replayed_snapshot["items"] == []
     assert withdrawn["operation"] == "unshare"
 
 
