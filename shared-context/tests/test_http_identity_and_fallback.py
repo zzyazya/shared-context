@@ -33,7 +33,10 @@ from shared_context.contracts.sidecar_runtime import (
     SIDECAR_SCHEMA_VERSIONS,
     sidecar_build_contract_payload,
 )
-from shared_context.plugin.http_server import make_sidecar_server
+from shared_context.plugin.http_server import (
+    background_maintenance_next_delay_seconds,
+    make_sidecar_server,
+)
 from shared_context.plugin.design_thinking.artifacts import (
     DESIGN_ARTIFACT_MEMBERS_SCHEMA_VERSION,
 )
@@ -77,14 +80,16 @@ def test_http_sidecar_requires_token(tmp_path: Path) -> None:
         } == expected
         assert SIDECAR_SCHEMA_VERSIONS == {
             "local_artifact_registry": "local_artifact_registry.v11",
-            "conversation_governance": "conversation_governance.v5",
-            "conversation_inbox": "conversation_inbox.v2",
+            "conversation_governance": "conversation_governance.v6",
+            "conversation_inbox": "conversation_inbox.v3",
             "user_distillation": "user_distillation.v13",
             "user_handbook_read_selector": (
                 USER_HANDBOOK_READ_SELECTOR_VERSION
             ),
             "local_user_handbook": LOCAL_USER_HANDBOOK_INDEX_VERSION,
             "context_events": "context_events.v1",
+            "context_event_outbox": "context_event_outbox.v1",
+            "workspace_record": "workspace_record.v2",
             "window_activity": "window_activity.v9",
             "exact_resource_selector": "exact_resource_selector.v1",
             "design_member_read": DESIGN_MEMBER_READ_CONTRACT_VERSION,
@@ -146,6 +151,18 @@ def test_sidecar_health_propagates_background_partial(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_background_maintenance_cadence_subtracts_run_time() -> None:
+    assert background_maintenance_next_delay_seconds(300, 240) == 60
+    assert background_maintenance_next_delay_seconds(300, 30) == 270
+    assert background_maintenance_next_delay_seconds(300, 400) == 60
+    assert background_maintenance_next_delay_seconds(0.01, 0) == 0.01
+    assert background_maintenance_next_delay_seconds(
+        300,
+        240,
+        continuous_drain_recommended=True,
+    ) == 2
 
 
 def test_fast_artifact_sync_does_not_run_routes_llm_or_full_sync(

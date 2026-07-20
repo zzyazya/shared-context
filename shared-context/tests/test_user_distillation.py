@@ -139,12 +139,13 @@ def replay_test_claim(
         source_range_class="message_cursor_range",
         source_hmac_digest=digest,
         hmac_key_id=key_id,
-        projection_version="user-work-anchor.v2",
+        projection_version="user-work-anchor.v3",
         occurred_at="2026-07-14T10:00:00+08:00",
         scope_applications=[replay_test_scope()],
         source_cursor_from=1,
         source_cursor_to=2,
         source_projection_digest=f"projection-{claim_id}",
+        structure_complete=True,
     )
 
 
@@ -249,6 +250,7 @@ def scope_application(directory: GovernedScopeDirectory, tmp_path: Path) -> Scop
             workspace_ids=[current_workspace.workspace_id],
             created_by=principal().user_id,
             maintainers=[ProjectMaintainer(user_id=principal().user_id)],
+            access_principals=[f"team:{principal().team_id}"],
         )
     )
     record = directory.resolve_workspace_project_scope(
@@ -273,6 +275,7 @@ def test_governed_scope_directory_is_principal_first_and_cas_versioned(tmp_path:
             workspace_ids=[current_workspace.workspace_id],
             created_by=principal().user_id,
             maintainers=[ProjectMaintainer(user_id=principal().user_id)],
+            access_principals=[f"team:{principal().team_id}"],
         )
     )
     record = directory.resolve_workspace_project_scope(
@@ -335,6 +338,22 @@ def test_user_admission_rejects_profile_private_and_one_off_content(tmp_path: Pa
     assert infer_work_domain("我喜欢周末散步和做饭") == ""
 
 
+def test_user_admission_allows_explicit_profile_and_performance_safety_boundaries() -> None:
+    for text in [
+        "共享上下文不默认用于绩效监控。",
+        "不要建立人格画像，也不得进行能力排名。",
+        "User knowledge must not be used for a performance score.",
+    ]:
+        assert deterministic_rejection_reason(text) == ""
+
+    assert deterministic_rejection_reason(
+        "不要建立人格画像，但仍然给团队做能力排名。"
+    ) == "profile_or_performance_inference_risk"
+    assert deterministic_rejection_reason(
+        "不可否认他的人格很适合带团队。"
+    ) == "profile_or_performance_inference_risk"
+
+
 def test_admitted_candidate_requires_all_six_product_gates(tmp_path: Path) -> None:
     paths = ContextPaths(tmp_path / "local", tmp_path / "team")
     scope = scope_application(GovernedScopeDirectory(paths), tmp_path)
@@ -352,6 +371,7 @@ def test_admitted_candidate_requires_all_six_product_gates(tmp_path: Path) -> No
                         "work_domain": "technology",
                         "future_use_questions": ["他怎样设计 Unity 架构来降低 Bug？"],
                         "likely_card_types": ["user_method_playbook"],
+                        "complete_card_types": ["user_method_playbook"],
                         "candidate_anchor": "unity low bug architecture",
                         "scope_application_candidates": [
                             {
@@ -405,6 +425,7 @@ def test_admission_missing_gap_is_a_closed_enum(tmp_path: Path) -> None:
                         "work_domain": "technology",
                         "candidate_anchor": "unity quality workflow",
                         "likely_card_types": ["user_method_playbook"],
+                        "complete_card_types": ["user_method_playbook"],
                         "scope_application_candidates": [
                             {
                                 "scope_ref": scope.scope_ref,
@@ -449,6 +470,97 @@ def test_admission_missing_gap_is_a_closed_enum(tmp_path: Path) -> None:
             ],
             scope_candidates={"projection-a": [scope]},
         )
+
+
+def test_owner_confirmation_requires_bounded_assistant_context(
+    tmp_path: Path,
+) -> None:
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    scope = scope_application(GovernedScopeDirectory(paths), tmp_path)
+    projection = {
+        "projection_ref_id": "projection-a",
+        "safe_slices": [
+            {
+                "anchor_id": "anchor-a",
+                "slice_ref": "slice-a",
+                "text": "OWNER_EVIDENCE: 对，我就是先比较方案再实现。",
+            }
+        ],
+        "projected_messages": [],
+    }
+    raw = {
+        "windows": [
+            {
+                "projection_ref_id": "projection-a",
+                "anchors": [
+                    {
+                        "anchor_id": "anchor-a",
+                        "safe_slice_ref": "slice-a",
+                        "admission_status": "admitted_work_candidate",
+                        "work_domain": "technology",
+                        "candidate_anchor": "先比较方案再实现",
+                        "claim_basis": "owner_confirmation",
+                        "future_use_questions": ["他实现前如何选方案？"],
+                        "likely_card_types": ["user_method_playbook"],
+                        "complete_card_types": ["user_method_playbook"],
+                        "scope_application_candidates": [
+                            {
+                                "scope_ref": scope.scope_ref,
+                                "scope_role": scope.scope_role,
+                                "transfer_basis": scope.transfer_basis,
+                            }
+                        ],
+                        "missing_admission_evidence": [],
+                        "gate_results": {
+                            "work_scope": True,
+                            "owner_specific": True,
+                            "future_use": True,
+                            "reuse_horizon": True,
+                            "actionability": True,
+                            "transfer_safety": True,
+                        },
+                    }
+                ],
+            }
+        ]
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="owner_confirmation_context_required",
+    ):
+        validate_admission_batch(
+            raw,
+            projections=[projection],
+            scope_candidates={"projection-a": [scope]},
+        )
+
+    projection["projected_messages"] = [
+        {
+            "role": "assistant",
+            "evidence_role": "context_only",
+            "text": "你的意思是先横向比较再开始实现吗？",
+        }
+    ]
+    projection["safe_slices"][0]["text"] = (
+        "CONTEXT_ONLY_ASSISTANT: 你的意思是先横向比较再开始实现吗？\n"
+        "OWNER_EVIDENCE: 对，我就是先比较方案再实现。"
+    )
+    decision = validate_admission_batch(
+        raw,
+        projections=[projection],
+        scope_candidates={"projection-a": [scope]},
+    )[0]
+    assert decision.claim_basis == "owner_confirmation"
+
+    raw["windows"][0]["anchors"][0]["complete_card_types"] = []
+    incomplete = validate_admission_batch(
+        raw,
+        projections=[projection],
+        scope_candidates={"projection-a": [scope]},
+    )[0]
+    assert incomplete.status == "unbound_work_candidate"
+    assert "actionability" in incomplete.missing_evidence
 
 
 def test_admission_window_keeps_original_projection_identity_across_shards(
@@ -894,7 +1006,7 @@ def test_hmac_rotation_rehashes_readable_evidence_and_preserves_pruned_digest(
             source_range_class="message_cursor_range",
             source_hmac_digest=digest,
             hmac_key_id=old_key_id,
-            projection_version="user-work-anchor.v2",
+            projection_version="user-work-anchor.v3",
             occurred_at="2026-07-14T10:00:00+08:00",
             scope_applications=[scope],
             source_availability=availability,
@@ -1033,6 +1145,7 @@ def test_evidence_threshold_requires_independent_clusters_except_explicit_owner(
             projection_version="v1",
             occurred_at="2026-07-14T10:00:00+08:00",
             scope_applications=[scope],
+            structure_complete=(mode == "explicit_owner_statement"),
         )
 
     assert not evidence_threshold("user_lexicon_entry", [claim("1", "a", "repeated_usage")])
@@ -1040,6 +1153,9 @@ def test_evidence_threshold_requires_independent_clusters_except_explicit_owner(
         "user_lexicon_entry", [claim("1", "a", "repeated_usage"), claim("2", "b", "repeated_usage")]
     )
     assert evidence_threshold("user_lexicon_entry", [claim("3", "a", "explicit_owner_statement")])
+    incomplete = claim("4", "a", "explicit_owner_statement")
+    incomplete.structure_complete = False
+    assert not evidence_threshold("user_lexicon_entry", [incomplete])
 
 
 def test_budget_reservation_is_atomic_under_concurrency(tmp_path: Path) -> None:

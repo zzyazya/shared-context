@@ -15,10 +15,19 @@ from .conversation_identity import native_transcript_ref_id
 from .state import LocalState
 
 
-INBOX_SCHEMA_VERSION = "conversation_inbox.v2"
+INBOX_SCHEMA_VERSION = "conversation_inbox.v3"
 INBOX_RETENTION_DAYS = 14
 INBOX_TEXT_LIMIT = 12000
 INBOX_RETENTION_SECONDS = INBOX_RETENTION_DAYS * 24 * 60 * 60
+HOOK_INPUT_ORIGINS = frozenset(
+    {
+        "user_authored",
+        "product_internal",
+        "system_injected",
+        "connector_generated",
+        "agent_generated",
+    }
+)
 
 
 class ConversationInbox:
@@ -72,6 +81,22 @@ class ConversationInbox:
         if not role or not text:
             return {
                 "status": "no_supported_text",
+                "inbox_ref_id": inbox_ref_id,
+                "inbox_high_watermark": self.high_watermark(inbox_ref_id),
+                "captured_count": 0,
+                "raw_text_in_event": False,
+            }
+
+        input_origin = hook_input_origin(
+            native_hook_event,
+            raw_input,
+            role,
+            text,
+        )
+        if role == "user" and input_origin != "user_authored":
+            return {
+                "status": "unsupported_input_origin",
+                "reason": input_origin,
                 "inbox_ref_id": inbox_ref_id,
                 "inbox_high_watermark": self.high_watermark(inbox_ref_id),
                 "captured_count": 0,
@@ -135,6 +160,7 @@ class ConversationInbox:
                 "authenticated_endpoint_id": identity.local_device_id,
                 "authenticated_team_id": identity.team_id,
                 "attribution_status": "authenticated_owner" if role == "user" else "authenticated_non_owner",
+                "input_origin": input_origin,
                 "quoted_or_forwarded": is_quoted_or_forwarded_text(cleaned),
                 "text": cleaned,
                 "content_hash": content_hash,
@@ -555,6 +581,70 @@ def hook_message(native_hook_event: str, payload: dict[str, Any]) -> tuple[str, 
     if key == "postcompact":
         return "summary", first_text(payload, ["compact_summary", "summary"])
     return "", ""
+
+
+def hook_input_origin(
+    native_hook_event: str,
+    payload: dict[str, Any],
+    role: str,
+    text: str,
+) -> str:
+    if role in {"assistant", "summary"}:
+        return "agent_generated"
+    if role != "user":
+        return "system_injected"
+
+    explicit = first_scalar(
+        payload,
+        ["input_origin", "prompt_origin", "message_origin"],
+    ).strip().casefold().replace("-", "_")
+    aliases = {
+        "user": "user_authored",
+        "human": "user_authored",
+        "interactive": "user_authored",
+        "user_authored": "user_authored",
+        "product": "product_internal",
+        "product_internal": "product_internal",
+        "system": "system_injected",
+        "system_injected": "system_injected",
+        "connector": "connector_generated",
+        "connector_generated": "connector_generated",
+        "agent": "agent_generated",
+        "agent_generated": "agent_generated",
+    }
+    if explicit:
+        resolved = aliases.get(explicit, "system_injected")
+        return (
+            resolved
+            if resolved in HOOK_INPUT_ORIGINS
+            else "system_injected"
+        )
+    if is_known_product_internal_prompt(native_hook_event, text):
+        return "product_internal"
+    return "user_authored"
+
+
+def is_known_product_internal_prompt(
+    native_hook_event: str,
+    text: str,
+) -> bool:
+    key = "".join(
+        character
+        for character in str(native_hook_event).casefold()
+        if character.isalnum()
+    )
+    if key not in {"userpromptsubmit", "beforesubmitprompt"}:
+        return False
+    normalized = str(text or "").strip()
+    if len(normalized) < 2000 or not normalized.startswith("# Overview"):
+        return False
+    signatures = (
+        "Generate 0 to 3 hyperpersonalized suggestions for what this user can do with Codex",
+        "Get an understanding of the user's intent and goals by deeply viewing their connected apps.",
+        "Your job is to predict what this user specifically needs to get done.",
+        "Return 0 to 3 fresh suggestions.",
+    )
+    return all(signature in normalized for signature in signatures)
 
 
 def first_text(payload: dict[str, Any], keys: list[str]) -> str:

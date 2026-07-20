@@ -38,13 +38,54 @@ _OWNER_READ_RAW_BASE_FIELDS = frozenset(
         "does_not_expose_path",
     }
 )
+_OWNER_READ_PROGRESSIVE_BASE_FIELDS = frozenset(
+    {
+        "truncated",
+        "source_complete",
+        "content_complete",
+        "at_source_end",
+        "total_lines",
+        "next_start_line",
+        "returned_bytes",
+        "source_total_bytes",
+    }
+)
 _OWNER_READ_RAW_FIELDS = {
     "summary": _OWNER_READ_RAW_BASE_FIELDS,
-    "full_text": _OWNER_READ_RAW_BASE_FIELDS,
+    "full_text": _OWNER_READ_RAW_BASE_FIELDS
+    | _OWNER_READ_PROGRESSIVE_BASE_FIELDS
+    | frozenset(
+        {
+            "start_line",
+            "end_line",
+            "continuation_required",
+            "must_not_infer_source_end",
+        }
+    ),
     "search": _OWNER_READ_RAW_BASE_FIELDS
-    | frozenset({"query", "matches", "match_count"}),
+    | _OWNER_READ_PROGRESSIVE_BASE_FIELDS
+    | frozenset(
+        {
+            "query",
+            "matches",
+            "match_count",
+            "total_match_count",
+            "search_complete",
+            "must_not_infer_no_more_matches",
+        }
+    ),
     "line_range": _OWNER_READ_RAW_BASE_FIELDS
-    | frozenset({"start_line", "end_line", "line_count", "lines"}),
+    | _OWNER_READ_PROGRESSIVE_BASE_FIELDS
+    | frozenset(
+        {
+            "start_line",
+            "end_line",
+            "line_count",
+            "lines",
+            "range_complete",
+            "must_not_infer_source_end",
+        }
+    ),
 }
 _OWNER_READ_BODY_FIELDS = frozenset(
     {"content", "query", "matches", "lines"}
@@ -88,7 +129,7 @@ class CentralDesignMemberResolver:
                 allow_empty=False,
                 reason_prefix="design_member_query",
             )
-        if operation == "line_range" and (
+        if operation in {"line_range", "full_text"} and (
             isinstance(start_line, bool)
             or not isinstance(start_line, int)
             or start_line < 1
@@ -294,6 +335,7 @@ class CentralDesignMemberResolver:
             start_line=start_line,
             line_count=line_count,
             max_results=max_results,
+            progressive=True,
         )
         raw_result = dict(raw)
         result = self._closed_owner_read_result(
@@ -408,12 +450,24 @@ class CentralDesignMemberResolver:
             "source_boundary": raw.get("source_boundary"),
             "content_loaded": True,
         }
+        if operation != "summary":
+            candidate.update(
+                {
+                    key: raw.get(key)
+                    for key in _OWNER_READ_PROGRESSIVE_BASE_FIELDS
+                }
+            )
         if operation == "search":
             candidate.update(
                 {
                     "query": raw.get("query"),
                     "matches": raw.get("matches"),
                     "match_count": raw.get("match_count"),
+                    "total_match_count": raw.get("total_match_count"),
+                    "search_complete": raw.get("search_complete"),
+                    "must_not_infer_no_more_matches": raw.get(
+                        "must_not_infer_no_more_matches"
+                    ),
                 }
             )
         elif operation == "line_range":
@@ -423,6 +477,23 @@ class CentralDesignMemberResolver:
                     "end_line": raw.get("end_line"),
                     "line_count": raw.get("line_count"),
                     "lines": raw.get("lines"),
+                    "range_complete": raw.get("range_complete"),
+                    "must_not_infer_source_end": raw.get(
+                        "must_not_infer_source_end"
+                    ),
+                }
+            )
+        elif operation == "full_text":
+            candidate.update(
+                {
+                    "start_line": raw.get("start_line"),
+                    "end_line": raw.get("end_line"),
+                    "continuation_required": raw.get(
+                        "continuation_required"
+                    ),
+                    "must_not_infer_source_end": raw.get(
+                        "must_not_infer_source_end"
+                    ),
                 }
             )
         if not validate_design_member_read_result(

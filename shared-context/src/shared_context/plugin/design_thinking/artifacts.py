@@ -35,8 +35,10 @@ from ..artifact_registry import (
     workspace_file_canonical_key,
 )
 from ..artifact_inbox import ArtifactInbox
+from ..execution_fence import ExecutionFence
 from ..plugin_llm import LocalExtractionHints
 from ..lease_heartbeat import LeaseLostError
+from ..llm_budget import LLMStartWindowInsufficient
 from ..source_reader import contains_secret, read_text_limited, title_for_path
 from ..state import repo_fingerprint_for_path
 from ..state import LocalState
@@ -67,6 +69,81 @@ def require_design_artifact_members_schema(
     if not isinstance(value.get("members"), dict):
         raise RuntimeError("design_artifact_members_index_invalid")
     return value
+
+
+class DesignArtifactInboxObserver:
+    """Admits document changes found in governed conversation history.
+
+    The observer deliberately returns only opaque inbox references. File paths
+    stay in the local Artifact Inbox and are never copied into conversation
+    projections or the conversation governance control plane.
+    """
+
+    route_scope = "design_thinking"
+
+    def __init__(self, state: LocalState, inbox: ArtifactInbox) -> None:
+        self.state = state
+        self.inbox = inbox
+
+    def observe_document_changes(
+        self,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        source_ref_id: str,
+        observations: list[dict[str, Any]],
+        *,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> list[dict[str, Any]]:
+        fence = ExecutionFence.coerce(execution_guard)
+        fence.force()
+        current_identity = self.state.require_identity()
+        if (
+            not source_ref_id
+            or identity.user_id != current_identity.user_id
+            or identity.local_device_id != current_identity.local_device_id
+        ):
+            return []
+        policies = self.state.get_policies()
+        fence.force()
+        if (
+            not policies.route_enabled
+            or not policies.workspace_index_enabled
+            or not policies.artifact_index_enabled
+        ):
+            return []
+
+        safe_observations: list[dict[str, Any]] = []
+        for value in observations:
+            fence.checkpoint()
+            if isinstance(value, dict):
+                safe_observations.append(value)
+        capture = self.inbox.capture_observations(
+            workspace,
+            safe_observations,
+            default_agent_name="unknown",
+            default_provenance="governed_conversation_history",
+            coverage="history_backfill",
+        )
+        fence.force()
+
+        candidate_refs: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for result in capture.get("results", []):
+            fence.checkpoint()
+            if result.get("status") not in {"captured", "duplicate"}:
+                continue
+            observation_id = str(result.get("observation_id", ""))
+            if not observation_id or observation_id in seen:
+                continue
+            seen.add(observation_id)
+            candidate_refs.append(
+                {
+                    "artifact_candidate_ref": observation_id,
+                    "display_role": "design_document_candidate",
+                }
+            )
+        fence.force()
+        return candidate_refs
 
 
 class DesignArtifactIndexer:
@@ -163,12 +240,20 @@ class DesignArtifactIndexer:
             needs_classification = bool(observation.get("file_exists")) and observation.get("change_kind") != "deleted"
             item_error = classification_errors.get(observation_id, "")
             if item_error and needs_classification:
-                self.inbox.retry(observation, item_error)
-                processed.append({"observation_id": observation_id, "status": "retryable", "reason": item_error})
+                if item_error == "llm_start_window_insufficient":
+                    self.inbox.continue_later(observation)
+                    processed.append({"observation_id": observation_id, "status": "continued", "reason": item_error})
+                else:
+                    self.inbox.retry(observation, item_error)
+                    processed.append({"observation_id": observation_id, "status": "retryable", "reason": item_error})
                 continue
             if batch_error and needs_classification and observation_id not in precomputed:
-                self.inbox.retry(observation, batch_error)
-                processed.append({"observation_id": observation_id, "status": "retryable", "reason": batch_error})
+                if batch_error == "llm_start_window_insufficient":
+                    self.inbox.continue_later(observation)
+                    processed.append({"observation_id": observation_id, "status": "continued", "reason": batch_error})
+                else:
+                    self.inbox.retry(observation, batch_error)
+                    processed.append({"observation_id": observation_id, "status": "retryable", "reason": batch_error})
                 continue
             try:
                 result = self._process_one(
@@ -188,6 +273,16 @@ class DesignArtifactIndexer:
                     command_ids.append(str(result["artifact_command_id"]))
             except LeaseLostError:
                 raise
+            except LLMStartWindowInsufficient as exc:
+                reason = design_llm_defer_reason(exc)
+                self.inbox.continue_later(observation)
+                processed.append(
+                    {
+                        "observation_id": observation.get("observation_id", ""),
+                        "status": "continued",
+                        "reason": reason,
+                    }
+                )
             except DesignThinkingLLMError as exc:
                 self.inbox.retry(observation, str(exc))
                 processed.append(
@@ -333,6 +428,10 @@ class DesignArtifactIndexer:
                     precomputed[observation_id] = validate_artifact_classification(repaired)
                 except DesignThinkingLLMError as repair_exc:
                     classification_errors[observation_id] = str(repair_exc)
+                except LLMStartWindowInsufficient:
+                    classification_errors[observation_id] = (
+                        "llm_start_window_insufficient"
+                    )
                 except Exception as repair_exc:
                     classification_errors[observation_id] = f"{type(repair_exc).__name__}:{repair_exc}"
         for observation_id in expected - seen:
@@ -512,6 +611,7 @@ class DesignArtifactIndexer:
                 relative,
                 classification,
                 source_version,
+                source_observed_at=str(observation.get("observed_at", "")),
                 artifact_role="design_artifact_member",
             )
             self._record_negative(relative, classification, observation)
@@ -663,6 +763,7 @@ class DesignArtifactIndexer:
             relative,
             classification,
             source_version,
+            source_observed_at=str(observation.get("observed_at", "")),
             artifact_role="design_artifact",
         )
         return {
@@ -742,6 +843,7 @@ class DesignArtifactIndexer:
         classification: dict[str, Any],
         source_version: ArtifactVersion,
         *,
+        source_observed_at: str,
         artifact_role: str,
     ) -> ArtifactCommandHandle | None:
         if not (policies.upload_enabled and policies.team_broker_enabled):
@@ -783,6 +885,7 @@ class DesignArtifactIndexer:
             "document_role": classification.get("document_role", "unknown"),
             "lifecycle_state": classification.get("lifecycle_state", "unknown"),
             "full_version_digest": source_version.full_content_digest,
+            "source_observed_at": source_observed_at,
             "does_not_include_raw_text": True,
         }
         payload = {
@@ -966,54 +1069,6 @@ class DesignArtifactIndexer:
                 path,
                 {"schema_version": DESIGN_ARTIFACT_MEMBERS_SCHEMA_VERSION, "updated_at": now_iso(), "members": members},
             )
-        for resource in self.state.list_artifact_views(
-            route_scope="design_thinking"
-        ):
-            if (
-                resource.resource_type != "design_artifact"
-                or resource.workspace_id != workspace.workspace_id
-                or resource.status == "revoked"
-                or resource.source.metadata.get("design_object_key") != classification.get("parent_object_key")
-            ):
-                continue
-            resource.source.metadata["artifact_members"] = self._members_for_parent(
-                workspace.workspace_id,
-                str(classification.get("parent_object_key", "")),
-            )
-            resource.updated_at = now_iso()
-            self._persist_design_view(resource)
-
-    def _persist_design_view(self, resource: ResourceManifest) -> None:
-        record = self.artifacts.get_record(resource.resource_id)
-        if record is None:
-            raise KeyError("design_artifact_registry_record_missing")
-        binding_id = str(resource.source.metadata.get("binding_id", ""))
-        binding = next(
-            (
-                item
-                for item in record.get("bindings", [])
-                if str(item.get("binding_id", "")) == binding_id
-            ),
-            None,
-        )
-        if binding is None:
-            raise KeyError("design_artifact_binding_missing")
-        scope_ref = str(
-            resource.source.metadata.get("governed_view_scope_ref", "")
-        )
-        if not scope_ref:
-            raise KeyError("design_artifact_governed_view_scope_ref_missing")
-        self.state.upsert_artifact_view(
-            ArtifactHandle(
-                resource.resource_id,
-                int(record["record_revision"]),
-                binding_id,
-                str(record["source_version"]["full_content_digest"]),
-            ),
-            route_scope="design_thinking",
-            scope_ref=scope_ref,
-            resource=resource,
-        )
 
     def _members_for_parent(self, workspace_id: str, parent_object_key: str) -> list[dict[str, Any]]:
         data = self.state.store.read_json(

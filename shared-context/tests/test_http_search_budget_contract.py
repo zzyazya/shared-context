@@ -6,7 +6,10 @@ from pathlib import Path
 import pytest
 
 from shared_context.central.broker import TeamBroker
-from shared_context.central.http_server import make_broker_server
+from shared_context.central.http_server import (
+    apply_design_search_judgment,
+    make_broker_server,
+)
 from shared_context.central.registry import (
     CENTRAL_SEARCH_INDEX_KIND,
     CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT,
@@ -24,6 +27,97 @@ from shared_context.contracts.models import (
 from shared_context.contracts.paths import ContextPaths
 from shared_context.contracts.storage import JsonStore
 from shared_context.contracts.utils import sha256_text
+
+
+def test_exact_current_design_query_ignores_intent_ngrams_and_skips_llm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_llm(*_args, **_kwargs):
+        raise AssertionError("exact current design lookup must not call LLM")
+
+    monkeypatch.setattr(
+        "shared_context.central.http_server.central_design_search_json",
+        unexpected_llm,
+    )
+    resources = [
+        {
+            "resource_id": "cview_aimc2",
+            "resource_type": "design_artifact",
+            "title": "AIMC2 局面态势与能力路由框架",
+            "score": 3.0,
+            "updated_at": "2026-07-17T18:19:27+08:00",
+            "source": {
+                "metadata": {
+                    "canonical_name": "AIMC2 局面态势与能力路由框架",
+                    "design_object_key": (
+                        "aimc2-situation-ability-routing-framework"
+                    ),
+                    "module_terms": ["StagePack", "AbilityPlan"],
+                }
+            },
+        },
+        {
+            "resource_id": "cview_multiplayer",
+            "resource_type": "design_artifact",
+            "title": "多人小局 AI 应用系统",
+            "score": 2.0,
+            "updated_at": "2026-07-17T18:17:41+08:00",
+            "source": {
+                "metadata": {
+                    "canonical_name": "多人小局 AI 应用系统",
+                    "design_object_key": (
+                        "multiplayer-round-ai-application-system"
+                    ),
+                    "module_terms": ["AIMC", "AIHOST"],
+                }
+            },
+        },
+    ]
+    query_plan = {
+        "terms": [
+            "aimc2",
+            "plan",
+            "为什么",
+            "决策",
+            "前设",
+            "前设计",
+            "前设计方",
+            "当前设",
+            "当前设计",
+            "当前设计方案",
+            "方案",
+            "规划",
+            "计划",
+            "计方",
+            "计方案",
+            "设计",
+            "设计方",
+            "设计方案",
+        ],
+        "question_types": ["current_solution"],
+    }
+
+    ranked, judgment = apply_design_search_judgment(
+        query="AIMC2 当前设计方案",
+        query_plan=query_plan,
+        resources=resources,
+        rerank="auto",
+        permission_version="permission-v1",
+        cache_root=tmp_path / "cache",
+        cache_store=object(),
+    )
+
+    assert [item["resource_id"] for item in ranked] == [
+        "cview_aimc2",
+        "cview_multiplayer",
+    ]
+    assert judgment == {
+        "status": "skipped",
+        "reason": "engineering_exact_design_object_match",
+        "semantic_judgment_completed": False,
+        "candidate_count": 2,
+    }
 
 
 def _generic_manifest(resource_id: str, owner: Identity) -> ResourceManifest:
@@ -211,7 +305,7 @@ def test_http_search_reports_per_source_statistics_without_fake_totals(
             "candidate_scan_budget": 240,
             "candidate_scanned": 11,
             "truncated": False,
-            "index_kind": "central_search.v8",
+            "index_kind": "central_search.v9",
             "catalog_version": "generic-catalog",
             "permission_version": "generic-permission",
         }
@@ -232,7 +326,7 @@ def test_http_search_reports_per_source_statistics_without_fake_totals(
             "candidate_scanned": 19,
             "candidate_total_hint": 23,
             "truncated": False,
-            "index_kind": "generated_route_search.v8",
+            "index_kind": "generated_route_search.v9",
             "catalog_version": "generated-catalog",
             "permission_version": "generated-permission",
         }
@@ -293,7 +387,7 @@ def test_http_search_reports_per_source_statistics_without_fake_totals(
                         "candidate_scan_budget": 240,
                     "candidate_scanned": 11,
                     "truncated": truncated_source == "generic",
-                    "index_kind": "central_search.v8",
+                    "index_kind": "central_search.v9",
                 },
                     "artifact": {
                         "status": "ok",
@@ -311,7 +405,7 @@ def test_http_search_reports_per_source_statistics_without_fake_totals(
                     "candidate_scan_budget": 256,
                     "candidate_scanned": 19,
                     "truncated": truncated_source == "generated",
-                        "index_kind": "generated_route_search.v8",
+                        "index_kind": "generated_route_search.v9",
                     "candidate_total_hint": 23,
                 },
             }
@@ -381,7 +475,7 @@ def test_http_search_reports_per_source_statistics_without_fake_totals(
             "candidate_scan_budget": 256,
             "candidate_scanned": 0,
             "truncated": False,
-            "index_kind": "generated_route_search.v8",
+            "index_kind": "generated_route_search.v9",
             "candidate_total_hint": 0,
         }
 
@@ -394,7 +488,7 @@ def test_http_search_reports_per_source_statistics_without_fake_totals(
                 "retryable": False,
                 "catalog_version": "generic-meta",
                 "permission_version": "generic-permission",
-                "schema_version": "central_search.v8",
+                "schema_version": "central_search.v9",
             },
         )
 
@@ -415,7 +509,7 @@ def test_http_search_reports_per_source_statistics_without_fake_totals(
                 "retryable": False,
                 "catalog_version": "generated-meta",
                 "permission_version": "generated-permission",
-                "index_kind": "generated_route_search.v8",
+                "index_kind": "generated_route_search.v9",
             },
         )
         meta = post_json(

@@ -278,15 +278,21 @@ def test_workspace_enabled_fact_reaches_all_subscribed_routes(tmp_path) -> None:
     project = make_project(tmp_path)
     sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
 
-    result = sidecar.setup_workspace(
+    setup = sidecar.setup_workspace(
         str(project),
         user_id="gz1270",
     )
+    delivery = sidecar.drain_context_event_outbox_once(
+        respect_background_admission=False,
+        include_route_details=True,
+    )
+    result = delivery["results"][0]["dispatch_result"]
 
-    assert result["status"] == "ready"
-    assert result["index"]["event"]["action"] == "workspace_enabled"
-    assert result["index"]["routes_executed"] == 2
-    by_scope = {item["route_scope"]: item for item in result["index"]["route_results"]}
+    assert setup["status"] == "ready"
+    assert setup["route_results"] is None
+    assert result["event"]["action"] == "workspace_enabled"
+    assert result["routes_executed"] == 2
+    by_scope = {item["route_scope"]: item for item in result["route_results"]}
     assert by_scope["project_context_assets"]["status"] == "ok"
     assert by_scope["design_thinking"]["status"] == "ok"
     assert by_scope["design_thinking"]["adoption"]["status"] in {"created", "current"}

@@ -25,6 +25,15 @@ ADMISSION_EVIDENCE_GAPS = frozenset(
         "governed_scope",
     }
 )
+CLAIM_BASES = frozenset(
+    {
+        "explicit_owner_statement",
+        "owner_confirmation",
+        "owner_authored_material",
+        "demonstrated_workflow",
+        "observed_pattern",
+    }
+)
 CONFIRMATION_STATES = frozenset({"inferred", "owner_confirmed"})
 LIFECYCLE_STATES = frozenset({"active", "superseded", "revoked", "deleted_tombstone"})
 GRANT_STATES = frozenset({"active", "needs_refresh", "withdrawn"})
@@ -107,6 +116,8 @@ class AdmissionDecision:
     candidate_label: str = ""
     scope_applications: list[ScopeApplication] = field(default_factory=list)
     missing_evidence: list[str] = field(default_factory=list)
+    complete_card_types: list[str] = field(default_factory=list)
+    claim_basis: str = "observed_pattern"
     expires_at: str = ""
     created_at: str = field(default_factory=now_iso)
 
@@ -147,11 +158,30 @@ class AdmissionDecision:
             )
         if len(self.missing_evidence) != len(set(self.missing_evidence)):
             raise ValueError("duplicate_admission_evidence_gap")
+        if self.claim_basis not in CLAIM_BASES:
+            raise ValueError("invalid_claim_basis")
         unknown_types = set(self.card_types) - CARD_TYPES
         if unknown_types:
             raise ValueError(f"invalid_card_type:{','.join(sorted(unknown_types))}")
         if len(self.card_types) != len(set(self.card_types)):
             raise ValueError("duplicate_card_type")
+        unknown_complete_types = set(self.complete_card_types) - set(
+            self.card_types
+        )
+        if unknown_complete_types:
+            raise ValueError(
+                "complete_card_type_outside_candidates:"
+                + ",".join(sorted(unknown_complete_types))
+            )
+        if len(self.complete_card_types) != len(
+            set(self.complete_card_types)
+        ):
+            raise ValueError("duplicate_complete_card_type")
+        if (
+            self.status == "admitted_work_candidate"
+            and set(self.complete_card_types) != set(self.card_types)
+        ):
+            raise ValueError("admitted_card_structure_incomplete")
 
 
 @dataclass
@@ -181,6 +211,7 @@ class EvidenceClaim:
     source_cursor_from: int = 0
     source_cursor_to: int = 0
     source_projection_digest: str = ""
+    structure_complete: bool = False
     created_at: str = field(default_factory=now_iso)
     updated_at: str = field(default_factory=now_iso)
 
@@ -196,6 +227,8 @@ class EvidenceClaim:
             raise ValueError("invalid_ledger_state")
         if self.source_availability not in {"readable", "pruned", "missing", "permission_lost"}:
             raise ValueError("invalid_source_availability")
+        if not isinstance(self.structure_complete, bool):
+            raise ValueError("evidence_structure_complete_boolean_required")
         if not self.safe_summary or not self.source_hmac_digest or not self.cluster_id:
             raise ValueError("evidence_contract_incomplete")
         for scope in self.scope_applications:
@@ -605,7 +638,14 @@ def validate_card_shape(card: KnowledgeCardDraft) -> None:
 
 def evidence_threshold(card_type: str, evidence: list[EvidenceClaim]) -> bool:
     matching = [item for item in evidence if item.card_type == card_type and item.ledger_state != "discarded"]
-    if any(item.evidence_mode in {"explicit_owner_statement", "owner_authored_material", "owner_correction"} for item in matching):
+    if any(item.evidence_mode == "owner_correction" for item in matching):
+        return True
+    if any(
+        item.evidence_mode
+        in {"explicit_owner_statement", "owner_authored_material"}
+        and item.structure_complete
+        for item in matching
+    ):
         return True
     clusters = {item.cluster_id for item in matching if item.cluster_id}
     if card_type == "user_lexicon_entry":

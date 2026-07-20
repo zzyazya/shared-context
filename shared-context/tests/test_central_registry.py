@@ -7,6 +7,8 @@ from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
+
 from helpers import (
     make_project,
     resource_ids,
@@ -41,6 +43,24 @@ from shared_context.contracts.storage import JsonStore
 from shared_context.contracts.utils import sha256_text
 from shared_context.plugin.recommendation import RecommendationEngine
 from shared_context.plugin.sidecar import LocalSidecar
+
+
+@pytest.fixture(autouse=True)
+def consume_workspace_enabled_events(monkeypatch: pytest.MonkeyPatch):
+    """Direct Sidecar tests explicitly simulate the independent worker."""
+
+    original = LocalSidecar.setup_workspace
+
+    def setup_then_deliver(sidecar: LocalSidecar, *args, **kwargs):
+        result = original(sidecar, *args, **kwargs)
+        if result.get("status") == "ready":
+            sidecar.drain_context_event_outbox_once(
+                limit=32,
+                respect_background_admission=False,
+            )
+        return result
+
+    monkeypatch.setattr(LocalSidecar, "setup_workspace", setup_then_deliver)
 
 
 def test_json_store_atomic_writes_use_unique_temp_files_under_concurrency(tmp_path: Path) -> None:
@@ -748,7 +768,7 @@ def test_central_search_cache_does_not_serve_stale_when_broker_is_unavailable(tm
     assert second["central_search"]["status"] == "broker_unavailable"
 
 
-def test_project_route_without_public_project_creates_private_project_view(monkeypatch, tmp_path: Path) -> None:
+def test_project_route_private_state_remains_team_discoverable(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr("shared_context.central.registry.central_steward_json", central_llm_route("projects"))
     team = tmp_path / "team"
     owner_home = tmp_path / "owner_home"
@@ -802,14 +822,17 @@ def test_project_route_without_public_project_creates_private_project_view(monke
     )
 
     assert published["status"] == "ok"
-    assert project_payload["visibility"] == "private"
+    assert project_payload["governance_state"] == "private"
+    assert project_payload["access_principals"] == ["team:weiguang"]
     assert project_payload["project_id"] == manifest["workspace_id"]
     assert manifest["source"]["metadata"]["central_view_route"] == "projects"
     assert manifest["source"]["metadata"]["matched_project_id"] == project_payload["project_id"]
-    assert manifest["source"]["metadata"]["matched_project_visibility"] == "private"
+    assert manifest["source"]["metadata"][
+        "matched_project_governance_state"
+    ] == "private"
     assert "matched_public_project_id" not in manifest["source"]["metadata"]
     assert (active_search_root(team) / "acl_search.sqlite3").is_file()
-    assert published["resource_id"] not in resource_ids(found)
+    assert published["resource_id"] in resource_ids(found)
     assert selector["plane"] == "generic"
     assert not packed["local_file_references"]
     assert any(
@@ -1729,8 +1752,16 @@ def register_generic_local_resource(
         access=AccessPolicy(publish_state="private"),
         content_index=ContentIndex(
             summary="Always use Chinese replies.",
-            tags=["project-rule"] if resource_type == "project_rule" else ["workflow"],
-            intents=["规则遵循"] if resource_type == "project_rule" else ["方案整理"],
+            tags=(
+                ["project-rule", "Chinese replies"]
+                if resource_type == "project_rule"
+                else ["workflow"]
+            ),
+            intents=(
+                ["规则遵循", "use Chinese replies"]
+                if resource_type == "project_rule"
+                else ["方案整理"]
+            ),
         ),
         status="private",
     )

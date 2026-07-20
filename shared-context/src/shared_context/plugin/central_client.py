@@ -329,7 +329,7 @@ class HttpTeamBrokerClient:
         except Exception as exc:
             return {"status": "broker_unavailable", "reason": f"{type(exc).__name__}:{exc}", "project_id": project.project_id}
 
-    def ensure_private_workspace_project(
+    def ensure_workspace_project(
         self,
         *,
         workspace_id: str,
@@ -339,7 +339,7 @@ class HttpTeamBrokerClient:
     ) -> dict[str, Any]:
         try:
             return self._authenticated_post(
-                self.base_url + "/projects/ensure-private-workspace",
+                self.base_url + "/projects/ensure-workspace",
                 {
                     "workspace_id": workspace_id,
                     "display_name": display_name,
@@ -408,6 +408,32 @@ class HttpTeamBrokerClient:
                 "project_id": project_id,
             }
 
+    def set_project_access(
+        self,
+        project_id: str,
+        *,
+        access_mode: str,
+        allowed_user_ids: list[str],
+        actor: Identity,
+    ) -> dict[str, Any]:
+        try:
+            return self._authenticated_post(
+                self.base_url + "/projects/access/set",
+                {
+                    "project_id": project_id,
+                    "access_mode": access_mode,
+                    "allowed_user_ids": allowed_user_ids,
+                    "actor": to_plain(actor),
+                },
+                token=self.token,
+            )
+        except Exception as exc:
+            return {
+                "status": "broker_unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "project_id": project_id,
+            }
+
     def add_project_official_resource(self, project_id: str, resource_id: str, actor: Identity) -> dict[str, Any]:
         try:
             return self._authenticated_post(
@@ -464,6 +490,37 @@ class HttpTeamBrokerClient:
             )
         except Exception as exc:
             return ReadResult("owner_offline", resource_id, reason=f"broker_http_unavailable:{type(exc).__name__}", loaded_mode=load_mode)
+        if (
+            set(payload)
+            == {
+                "status",
+                "resource_id",
+                "operation",
+                "reason",
+                "retryable",
+                "retry_after_seconds",
+                "indexed_summary_available",
+                "next_action",
+            }
+            and payload.get("status") == "stale"
+            and payload.get("resource_id") == resource_id
+            and payload.get("operation") == load_mode
+            and payload.get("reason")
+            == "artifact_source_version_synchronizing"
+            and payload.get("retryable") is True
+            and isinstance(payload.get("retry_after_seconds"), int)
+            and not isinstance(payload.get("retry_after_seconds"), bool)
+            and 0 < int(payload["retry_after_seconds"]) <= 60
+            and payload.get("indexed_summary_available") is True
+            and payload.get("next_action") == "refresh_resource_search"
+        ):
+            return ReadResult(
+                "stale",
+                resource_id,
+                reason="artifact_source_version_synchronizing",
+                loaded_mode=load_mode,
+                source_boundary="indexed_summary_while_source_syncs",
+            )
         try:
             return read_result_from_dict(
                 payload,
@@ -908,7 +965,7 @@ class DisabledTeamClient:
     def upsert_project(self, project: ProjectRecord, _actor: Identity) -> dict[str, Any]:
         return {"status": "central_not_configured", "reason": "central_broker_url_required", "project_id": project.project_id}
 
-    def ensure_private_workspace_project(
+    def ensure_workspace_project(
         self,
         *,
         workspace_id: str,
@@ -927,6 +984,7 @@ class DisabledTeamClient:
         return {"status": "central_not_configured", "reason": "central_broker_url_required", "project_id": project_id}
 
     set_project_members = set_project_maintainers
+    set_project_access = set_project_maintainers
 
     def add_project_official_resource(self, project_id: str, resource_id: str, _actor: Identity) -> dict[str, Any]:
         return {"status": "central_not_configured", "reason": "central_broker_url_required", "project_id": project_id, "resource_id": resource_id}

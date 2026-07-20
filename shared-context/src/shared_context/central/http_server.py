@@ -502,7 +502,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             operation_fields: set[str] = set()
             if operation == "search":
                 operation_fields = {"query", "max_results"}
-            elif operation == "line_range":
+            elif operation in {"line_range", "full_text"}:
                 operation_fields = {"start_line", "line_count"}
             require_closed_design_member_http_payload(
                 payload,
@@ -628,7 +628,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             operation_fields: set[str] = set()
             if component_operation == "search":
                 operation_fields = {"query", "max_results"}
-            elif component_operation == "line_range":
+            elif component_operation in {"line_range", "full_text"}:
                 operation_fields = {"start_line", "line_count"}
             require_closed_handbook_http_payload(
                 payload,
@@ -653,12 +653,12 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 )
             component_start_line = (
                 handbook_positive_int_from_payload(payload, "start_line")
-                if component_operation == "line_range"
+                if component_operation in {"line_range", "full_text"}
                 else 1
             )
             component_line_count = (
                 handbook_positive_int_from_payload(payload, "line_count")
-                if component_operation == "line_range"
+                if component_operation in {"line_range", "full_text"}
                 else 80
             )
             if component_line_count > 500:
@@ -869,6 +869,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 line_count=int(payload.get("line_count", 80) or 80),
                 max_results=int(payload.get("max_results", 20) or 20),
                 nonce=str(payload.get("nonce", "")),
+                progressive=True,
             )
         if path == "/resources/publish":
             return broker.publish_resource(
@@ -1253,7 +1254,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                         {
                             "project_id": project_id,
                             "display_name": project.display_name,
-                            "visibility": project.visibility,
+                            "governance_state": project.governance_state,
                             "workspace_ids": list(project.workspace_ids),
                             "relations": [],
                             "visible_resource_count": 0,
@@ -1508,8 +1509,8 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             )
             result["does_not_return_raw_text"] = True
             return result
-        if path == "/projects/ensure-private-workspace":
-            return broker.project_service.ensure_owner_private_workspace(
+        if path == "/projects/ensure-workspace":
+            return broker.project_service.ensure_workspace_project(
                 principal,
                 workspace_id=str(payload.get("workspace_id", "")),
                 display_name=str(payload.get("display_name", "")),
@@ -1542,6 +1543,13 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 payload["project_id"],
                 payload.get("member_user_ids", []),
                 identity_for_principal(principal),
+            )
+        if path == "/projects/access/set":
+            return broker.set_project_access(
+                payload["project_id"],
+                access_mode=str(payload.get("access_mode", "")),
+                allowed_user_ids=payload.get("allowed_user_ids", []),
+                actor=identity_for_principal(principal),
             )
         if path == "/projects/official-resources/add":
             return broker.add_project_official_resource(
@@ -1648,6 +1656,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                     line_count=int(payload.get("line_count", 80) or 80),
                     max_results=int(payload.get("max_results", 20) or 20),
                     nonce=str(payload.get("nonce", "")),
+                    progressive=True,
                 )
             return broker.read_through_slice(
                 resource_id,
@@ -1686,6 +1695,18 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
     return server
 
 
+_RESOURCE_DISCOVERY_EXTENSION_FIELDS = frozenset(
+    {
+        "design_artifact_members",
+        "design_artifact_member_count",
+        "design_artifact_members_truncated",
+        "design_object_bundle",
+        "source_observed_at",
+        "central_indexed_at",
+    }
+)
+
+
 def exact_selected_resource_payload(
     resource_id: str,
     resource: Mapping[str, Any],
@@ -1704,7 +1725,15 @@ def exact_selected_resource_payload(
             selector,
             expected_resource_id=resource_id,
         )
-        manifest = manifest_from_dict(dict(resource))
+        # Search projections may carry bounded discovery-only extensions.
+        # They are not ResourceManifest fields and must not leak into the
+        # exact get/read transport, whose schema remains closed.
+        manifest_payload = {
+            key: value
+            for key, value in resource.items()
+            if key not in _RESOURCE_DISCOVERY_EXTENSION_FIELDS
+        }
+        manifest = manifest_from_dict(manifest_payload)
     except (TypeError, ValueError) as exc:
         return {
             "status": "invalid_request",
@@ -1723,7 +1752,7 @@ def exact_selected_resource_payload(
             "resource_id": resource_id,
             "reason": "exact_resource_selector_stale",
         }
-    return {"status": "ok", "resource": dict(resource)}
+    return {"status": "ok", "resource": manifest_payload}
 
 
 def handbook_read_failure_payload(
@@ -1745,9 +1774,9 @@ def handbook_read_failure_payload(
 
 
 _SEARCH_PLANE_DEFAULTS: dict[str, tuple[int, str]] = {
-    "generic": (240, "central_search.v8"),
+    "generic": (240, "central_search.v9"),
     "artifact": (256, "sqlite_sparse_token_postings.v1"),
-    "generated": (256, "generated_route_search.v8"),
+    "generated": (256, "generated_route_search.v9"),
 }
 
 
@@ -1797,8 +1826,8 @@ def inspect_plane_failure_payload(
     index_kinds = {
         "generic": "central_user_inspect.v1",
         "artifact": "sqlite_sparse_token_postings.v1",
-        "design": "generated_route_search.v8",
-        "handbook": "user_collaboration_handbook_index.v7",
+        "design": "generated_route_search.v9",
+        "handbook": "user_collaboration_handbook_index.v8",
     }
     budgets = {
         "generic": 240,
@@ -1998,17 +2027,7 @@ def apply_design_search_judgment(
         str(item).strip().casefold()
         for item in query_plan.get("terms", [])
         if len(str(item).strip()) >= 2
-        and str(item).strip().casefold()
-        not in {
-            "plan",
-            "方案",
-            "设计",
-            "当前",
-            "现在",
-            "实际",
-            "规划",
-            "计划",
-        }
+        and not _is_design_query_intent_term(str(item))
     }
     exact_hits = []
     for item in design_resources:
@@ -2182,6 +2201,50 @@ def apply_design_search_judgment(
         "semantic_cache": "miss",
         "candidate_count": len(candidates),
     }
+
+
+_DESIGN_QUERY_INTENT_PHRASES = (
+    "当前设计方案",
+    "当前方案",
+    "设计方案",
+    "为什么这样设计",
+    "为什么",
+    "为何",
+    "怎么迭代",
+    "如何迭代",
+    "设计原因",
+    "决策",
+    "规划",
+    "计划",
+    "方案",
+    "设计",
+    "现在",
+    "实际",
+    "current design",
+    "current solution",
+    "design plan",
+    "design rationale",
+    "plan",
+)
+
+
+def _is_design_query_intent_term(value: str) -> bool:
+    """Remove query-intent n-grams from exact object-name matching.
+
+    QueryPlan intentionally emits bounded 2/3/4-grams. A phrase such as
+    ``当前设计方案`` therefore also produces ``前设`` and ``计方案``. Those
+    fragments describe the question type, not the requested design object;
+    requiring every fragment to appear in a title forced exact AIMC2 lookups
+    through an unnecessary central LLM rerank.
+    """
+
+    term = str(value).strip().casefold()
+    if not term:
+        return True
+    return any(
+        term == phrase or (len(term) >= 2 and term in phrase)
+        for phrase in _DESIGN_QUERY_INTENT_PHRASES
+    )
 
 
 def _enforce_design_fact_order(

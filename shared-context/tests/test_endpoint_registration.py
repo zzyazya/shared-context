@@ -449,7 +449,7 @@ def test_setup_automatically_registers_current_identity(tmp_path: Path) -> None:
     assert list(state["endpoints"].values())[0]["user_id"] == "gz1001"
 
 
-def test_workspace_setup_automatically_projects_private_project_scope(
+def test_workspace_setup_automatically_projects_team_access_project_scope(
     tmp_path: Path,
 ) -> None:
     team = tmp_path / "team"
@@ -490,6 +490,9 @@ def test_workspace_setup_automatically_projects_private_project_scope(
             user_id="gz1001",
             team_id="team-a",
         )
+        delivery = sidecar.drain_context_event_outbox_once(
+            respect_background_admission=False,
+        )
         identity = sidecar.state.require_identity()
         workspace = sidecar.state.find_workspace(
             workspace_path=workspace_root,
@@ -515,12 +518,17 @@ def test_workspace_setup_automatically_projects_private_project_scope(
         server.server_close()
 
     assert setup["status"] == "ready"
-    assert setup["private_project_scope"]["status"] == "ok"
-    assert setup["private_project_scope"]["project"]["visibility"] == "private"
-    assert setup["scope_sync"]["status"] in {"updated", "unchanged"}
-    assert setup["central_convergence_status"] == "converged"
+    delivered = delivery["results"][0]
+    project_scope_result = delivered["project_scopes"][0]["result"]
+    assert setup["central_convergence_status"] == "pending_background"
+    assert project_scope_result["status"] == "ok"
+    assert project_scope_result["project"]["governance_state"] == "private"
+    assert project_scope_result["project"]["access_principals"] == [
+        "team:team-a"
+    ]
+    assert delivered["scope_sync"]["status"] in {"updated", "unchanged"}
     assert setup["retry_required"] is False
     assert central_scope.scope_ref == local_scope.scope_ref
     assert central_scope.subject_id == workspace.workspace_id
     assert central_scope.owner_user_ids == ["gz1001"]
-    assert central_scope.member_user_ids == ["gz1001"]
+    assert central_scope.access_principals == ["team:team-a"]

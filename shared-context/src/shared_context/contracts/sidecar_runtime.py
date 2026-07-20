@@ -22,12 +22,14 @@ SIDECAR_BUILD_CONTRACT = "shared_context_clean_cutover.v2"
 # read the current, clean-cutover local data planes.
 SIDECAR_SCHEMA_VERSIONS: dict[str, str] = {
     "local_artifact_registry": "local_artifact_registry.v11",
-    "conversation_governance": "conversation_governance.v5",
-    "conversation_inbox": "conversation_inbox.v2",
+    "conversation_governance": "conversation_governance.v6",
+    "conversation_inbox": "conversation_inbox.v3",
     "user_distillation": "user_distillation.v13",
     "user_handbook_read_selector": USER_HANDBOOK_READ_SELECTOR_VERSION,
     "local_user_handbook": LOCAL_USER_HANDBOOK_INDEX_VERSION,
     "context_events": "context_events.v1",
+    "context_event_outbox": "context_event_outbox.v1",
+    "workspace_record": "workspace_record.v2",
     "window_activity": "window_activity.v9",
     "exact_resource_selector": "exact_resource_selector.v1",
     "design_member_read": DESIGN_MEMBER_READ_CONTRACT_VERSION,

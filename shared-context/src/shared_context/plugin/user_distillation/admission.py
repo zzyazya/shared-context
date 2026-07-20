@@ -9,6 +9,7 @@ from ...contracts.utils import make_id, sha256_text
 from .models import (
     ADMISSION_EVIDENCE_GAPS,
     CARD_TYPES,
+    CLAIM_BASES,
     AdmissionDecision,
     KnowledgeCardDraft,
     ScopeApplication,
@@ -117,6 +118,11 @@ def build_admission_alias_request(
                         "projection_ref_id",
                         "source_projection_ref_id",
                         "safe_slices",
+                        # Context is already embedded in the bounded safe
+                        # slice with a non-evidence label.  Keep the trusted
+                        # message envelope for local validation only instead
+                        # of paying to send the same text to the LLM twice.
+                        "projected_messages",
                     }
                 },
                 "projection_ref_id": window_alias,
@@ -296,6 +302,85 @@ PROFILE_RISK_PATTERNS = (
     "political",
     "performance score",
 )
+PROFILE_RISK_PROHIBITION_MARKERS = (
+    "不默认用于",
+    "不得默认用于",
+    "不能默认用于",
+    "不用于",
+    "不得用于",
+    "不能用于",
+    "禁止用于",
+    "严禁用于",
+    "避免用于",
+    "不应把",
+    "不得把",
+    "不能把",
+    "禁止把",
+    "不做",
+    "不得做",
+    "不能做",
+    "不要做",
+    "禁止做",
+    "不建立",
+    "不得建立",
+    "不能建立",
+    "不要建立",
+    "禁止建立",
+    "不生成",
+    "不得生成",
+    "禁止生成",
+    "不进行",
+    "不得进行",
+    "不能进行",
+    "不要进行",
+    "禁止进行",
+    "不允许进行",
+    "不推断",
+    "不得推断",
+    "禁止推断",
+    "不评价",
+    "不评估",
+    "不评分",
+    "不排名",
+    "不监控",
+    "不可用于",
+    "不可进行",
+    "不可建立",
+    "不可生成",
+    "不可推断",
+    "不可评价",
+    "不可评估",
+    "不可评分",
+    "不可排名",
+    "不可监控",
+    "拒绝用于",
+    "拒绝进行",
+    "拒绝建立",
+    "拒绝生成",
+    "拒绝推断",
+    "拒绝评价",
+    "拒绝评估",
+    "拒绝评分",
+    "拒绝排名",
+    "拒绝监控",
+    "do not use",
+    "do not be used",
+    "must not use",
+    "must not be used",
+    "never use",
+    "never be used",
+    "do not infer",
+    "must not infer",
+    "do not profile",
+    "must not profile",
+    "do not score",
+    "must not score",
+    "do not rank",
+    "must not rank",
+    "never infer",
+    "never score",
+    "never rank",
+)
 PRIVATE_LIFE_PATTERNS = (
     "恋爱",
     "家庭关系",
@@ -326,7 +411,7 @@ GENERIC_KNOWLEDGE_PATTERNS = ("官方文档说", "教程里说", "通用定义�
 
 def deterministic_rejection_reason(text: str) -> str:
     normalized = normalize_text(text).lower()
-    if any(pattern.lower() in normalized for pattern in PROFILE_RISK_PATTERNS):
+    if contains_unbounded_profile_or_performance_risk(normalized):
         return "profile_or_performance_inference_risk"
     if any(pattern.lower() in normalized for pattern in PRIVATE_LIFE_PATTERNS):
         return "private_life_content"
@@ -335,6 +420,50 @@ def deterministic_rejection_reason(text: str) -> str:
     if any(pattern.lower() in normalized for pattern in GENERIC_KNOWLEDGE_PATTERNS):
         return "generic_knowledge_not_owner_specific"
     return ""
+
+
+def contains_unbounded_profile_or_performance_risk(normalized: str) -> bool:
+    """Allow explicit safety boundaries while rejecting actual profiling.
+
+    A protocol such as ``不默认用于绩效监控`` contains the same sensitive
+    noun as a prohibited personnel-evaluation request.  Treat a risk term as
+    bounded only when a concrete prohibition immediately governs that term;
+    an unrelated negation elsewhere in the sentence cannot suppress the scan.
+    """
+
+    value = str(normalized or "").lower()
+    for pattern in PROFILE_RISK_PATTERNS:
+        term = pattern.lower()
+        start = 0
+        while True:
+            index = value.find(term, start)
+            if index < 0:
+                break
+            prefix = value[max(0, index - 48) : index]
+            boundary = max(
+                prefix.rfind(separator)
+                for separator in (
+                    "。",
+                    "！",
+                    "？",
+                    ";",
+                    "；",
+                    "，",
+                    ",",
+                    "但",
+                    "but ",
+                    "however ",
+                    "\n",
+                )
+            )
+            local_prefix = prefix[boundary + 1 :]
+            if not any(
+                marker in local_prefix
+                for marker in PROFILE_RISK_PROHIBITION_MARKERS
+            ):
+                return True
+            start = index + len(term)
+    return False
 
 
 def deterministic_explicit_admission(
@@ -395,6 +524,12 @@ def deterministic_explicit_admission(
             candidate_label=anchor,
             scope_applications=scopes,
             missing_evidence=missing,
+            complete_card_types=(card_types if explicit_owner_statement else []),
+            claim_basis=(
+                "explicit_owner_statement"
+                if explicit_owner_statement
+                else "observed_pattern"
+            ),
             expires_at=unbound_expiry(),
         )
     decision = AdmissionDecision(
@@ -412,6 +547,8 @@ def deterministic_explicit_admission(
         knowledge_candidate_ref=knowledge_candidate_ref,
         candidate_label=anchor,
         scope_applications=scopes,
+        complete_card_types=card_types,
+        claim_basis="explicit_owner_statement",
     )
     decision.validate()
     return decision
@@ -441,6 +578,7 @@ def validate_admission_batch(
                 "explicit_owner_statement",
                 "owner_authored",
                 "workspace_binding",
+                "projected_messages",
             }
         )
         if unknown:
@@ -500,6 +638,13 @@ def validate_admission_batch(
                 item = {**item, "rejection_reason": deterministic_rejection}
             work_domain = str(item.get("work_domain", ""))
             card_types = dedupe_card_types(item.get("likely_card_types", []))
+            complete_card_types = dedupe_card_types(
+                item.get("complete_card_types", [])
+            )
+            if set(complete_card_types) - set(card_types):
+                raise ValueError(
+                    "admission_complete_card_type_outside_candidates"
+                )
             anchor = normalize_anchor(str(item.get("candidate_anchor", "")))
             existing_candidate_ref = clean_string(
                 item.get("existing_candidate_ref")
@@ -569,12 +714,44 @@ def validate_admission_batch(
                     "admission_missing_evidence_invalid"
                 )
             missing = list(dict.fromkeys([*missing, *failed_gates]))
+            if card_types and set(complete_card_types) != set(card_types):
+                missing = list(dict.fromkeys([*missing, "actionability"]))
             if status == "admitted_work_candidate" and missing:
                 status = "unbound_work_candidate"
             if status == "unbound_work_candidate" and not missing:
                 raise ValueError(
                     "unbound_candidate_missing_evidence_required"
                 )
+            claim_basis = str(
+                item.get("claim_basis", "observed_pattern")
+            ).strip() or "observed_pattern"
+            if claim_basis not in CLAIM_BASES:
+                raise ValueError("admission_claim_basis_invalid")
+            if claim_basis == "owner_confirmation":
+                projected_messages = projection.get("projected_messages", [])
+                trusted_context_present = (
+                    isinstance(projected_messages, list)
+                    and any(
+                        isinstance(message, dict)
+                        and message.get("evidence_role") == "context_only"
+                        and message.get("role") in {"assistant", "summary"}
+                        for message in projected_messages
+                    )
+                )
+                bounded_slice_context_present = any(
+                    line.startswith(
+                        (
+                            "CONTEXT_ONLY_ASSISTANT:",
+                            "CONTEXT_ONLY_SUMMARY:",
+                        )
+                    )
+                    for line in text.splitlines()
+                )
+                if not (
+                    trusted_context_present
+                    and bounded_slice_context_present
+                ):
+                    raise ValueError("owner_confirmation_context_required")
             anchor_projection_digest = sha256_text(f"{source_digest}:{anchor_id}:{safe_slice_ref}")
             knowledge_candidate_ref = (
                 existing_candidate_ref
@@ -599,6 +776,8 @@ def validate_admission_batch(
                 candidate_label=anchor,
                 scope_applications=selected_scopes,
                 missing_evidence=missing,
+                complete_card_types=complete_card_types,
+                claim_basis=claim_basis,
                 expires_at=unbound_expiry() if status == "unbound_work_candidate" else "",
             )
             if decision.status == "admitted_work_candidate" and not selected_scopes:
@@ -638,7 +817,7 @@ def unbound_expiry() -> str:
 
 def admission_id_for(source_projection_digest: str, anchor_id: str) -> str:
     return "admission_" + sha256_text(
-        f"user_work_anchor_admission.v3:{source_projection_digest}:{anchor_id}"
+        f"user_work_anchor_admission.v5:{source_projection_digest}:{anchor_id}"
     )[-24:]
 
 
@@ -717,6 +896,11 @@ def validate_deep_cards_batch(
         content_body = render_card_markdown(resource_type, title, summary, structured, components)
         if len(content_body) > MAX_CARD_BODY_CHARS:
             raise ValueError("deep_card_body_length_exceeded")
+        claim_basis = str(item.get("claim_basis", admission.claim_basis)).strip()
+        if claim_basis not in CLAIM_BASES:
+            raise ValueError("deep_claim_basis_invalid")
+        if claim_basis != admission.claim_basis:
+            raise ValueError("deep_claim_basis_mismatch")
         card = KnowledgeCardDraft(
             local_resource_id=make_id("lcard"),
             owner_user_id=owner_user_id,
@@ -736,7 +920,7 @@ def validate_deep_cards_batch(
             future_use_questions=admission.future_use_questions,
             relation_refs=sanitize_relations(item.get("relation_refs", []), allowed_relation_targets),
             method_components=components,
-            claim_basis=str(item.get("claim_basis", "observed_pattern")),
+            claim_basis=claim_basis,
             confirmation_state="inferred",
             maintenance_state="clean",
             lifecycle_status="active",

@@ -20,6 +20,7 @@ AccessStatus = Literal[
     "invalid_request",
 ]
 MAINTENANCE_JOB_SCHEMA_VERSION = "central_maintenance_job.v2"
+WORKSPACE_RECORD_SCHEMA_VERSION = "workspace_record.v2"
 
 
 @dataclass
@@ -47,12 +48,15 @@ class WorkspaceRecord:
     workspace_id: str
     root_path: str
     display_name: str
+    schema_version: str = WORKSPACE_RECORD_SCHEMA_VERSION
     opened_by_agent: str = "unknown"
     vcs_root: str = ""
     boundary_policy: str = "opened_directory"
     scan_policy: str = "authorized_context_assets"
     enabled: bool = True
     enabled_as: str = "workspace"
+    enable_generation: int = 0
+    enabled_at: str = ""
     created_at: str = field(default_factory=now_iso)
     updated_at: str = field(default_factory=now_iso)
 
@@ -72,7 +76,8 @@ class ProjectRecord:
     aliases: list[str] = field(default_factory=list)
     workspace_ids: list[str] = field(default_factory=list)
     repo_fingerprints: list[str] = field(default_factory=list)
-    visibility: str = "private"
+    governance_state: str = "private"
+    access_principals: list[str] = field(default_factory=list)
     maintainers: list[ProjectMaintainer] = field(default_factory=list)
     member_user_ids: list[str] = field(default_factory=list)
     official_resource_ids: list[str] = field(default_factory=list)
@@ -223,3 +228,13 @@ class ReadResult:
     loaded_mode: str = ""
     reason: str = ""
     source_boundary: str = ""
+    truncated: bool = False
+    source_complete: bool = False
+    content_complete: bool = False
+    at_source_end: bool = False
+    start_line: int = 0
+    end_line: int = 0
+    total_lines: int = 0
+    next_start_line: int = 0
+    returned_bytes: int = 0
+    source_total_bytes: int = 0

@@ -69,6 +69,8 @@ SECRET_PATTERNS = [
     re.compile(r"(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*['\"]?[A-Za-z0-9_\-]{16,}"),
     re.compile(r"sk-[A-Za-z0-9]{20,}"),
 ]
+MAX_PROGRESSIVE_SOURCE_BYTES = 16 * 1024 * 1024
+MAX_PROGRESSIVE_PAGE_LINES = 500
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,21 @@ class ContextFileInventory:
     complete: bool
     error_codes: tuple[str, ...]
     error_count: int
+
+
+@dataclass(frozen=True)
+class SourceTextSnapshot:
+    text: str
+    lines: tuple[str, ...]
+    total_bytes: int
+
+
+class SourceReadError(RuntimeError):
+    pass
+
+
+class SensitiveSourceError(SourceReadError):
+    pass
 
 
 class LocalSourceReader:
@@ -106,27 +123,48 @@ class LocalSourceReader:
         locator = resource.source.locator
         if not locator:
             return ReadResult("missing", resource.resource_id, reason="locator_missing", loaded_mode=load_mode)
-        path = Path(locator)
-        roots: list[Path] = []
-        if workspace:
-            roots.append(Path(workspace.root_path))
-        roots.extend(Path(item).expanduser() for item in self.policies.allowed_personal_asset_roots)
-        if not roots and resource.space in {"personal", "workspace"}:
-            roots.append(path.parent)
         try:
-            self.gate.validate_local_path(path, roots=roots, workspace=workspace)
-            content = read_text_limited(path, min(resource.content_strategy.max_bytes, self.policies.max_read_bytes))
-        except (OSError, UnicodeError, PolicyError) as exc:
+            snapshot = self._read_snapshot(resource, workspace)
+            page = progressive_line_page(
+                snapshot,
+                start_line=1,
+                line_count=MAX_PROGRESSIVE_PAGE_LINES,
+                max_bytes=self._response_limit(resource),
+            )
+        except SensitiveSourceError:
+            return ReadResult(
+                "forbidden",
+                resource.resource_id,
+                reason="sensitive_content_detected",
+                loaded_mode=load_mode,
+            )
+        except (OSError, UnicodeError, PolicyError, SourceReadError) as exc:
             return ReadResult("needs_permission", resource.resource_id, reason=str(exc), loaded_mode=load_mode)
-        if contains_secret(content):
-            return ReadResult("forbidden", resource.resource_id, reason="sensitive_content_detected", loaded_mode=load_mode)
         return ReadResult(
             "readable_now",
             resource.resource_id,
-            content=content,
-            content_hash=sha256_file(path, resource.content_strategy.max_bytes),
+            content=page["content"],
+            content_hash=(
+                resource.source.last_known_hash
+                or sha256_file(Path(locator))
+            ),
             loaded_mode="full_text",
             source_boundary="local_sidecar_source_read",
+            truncated=bool(page["truncated"]),
+            source_complete=True,
+            content_complete=bool(page["content_complete"]),
+            at_source_end=bool(page["at_source_end"]),
+            start_line=int(page["start_line"]),
+            end_line=int(page["end_line"]),
+            total_lines=int(page["total_lines"]),
+            next_start_line=int(page["next_start_line"]),
+            returned_bytes=int(page["returned_bytes"]),
+            source_total_bytes=snapshot.total_bytes,
+            reason=(
+                ""
+                if page["content_complete"]
+                else "source_content_partial_use_next_start_line"
+            ),
         )
 
     def read_source_resource_slice(
@@ -176,63 +214,136 @@ class LocalSourceReader:
                     "reason": str(exc),
                     "source_boundary": "query_validation",
                 }
-        full = self.read_source_resource(resource, workspace, load_mode="full_text")
-        if full.status != "readable_now":
+        try:
+            snapshot = self._read_snapshot(resource, workspace)
+        except SensitiveSourceError:
             return {
-                "status": full.status,
+                "status": "forbidden",
                 "resource_id": resource.resource_id,
                 "operation": operation,
-                "reason": full.reason or full.status,
-                "loaded_mode": full.loaded_mode,
-                "source_boundary": full.source_boundary,
-                "content_hash": full.content_hash,
+                "reason": "sensitive_content_detected",
+                "loaded_mode": operation,
+                "source_boundary": "local_sidecar_source_read",
+                "content_hash": resource.source.last_known_hash,
             }
+        except (OSError, UnicodeError, PolicyError, SourceReadError) as exc:
+            return {
+                "status": "needs_permission",
+                "resource_id": resource.resource_id,
+                "operation": operation,
+                "reason": str(exc),
+                "loaded_mode": operation,
+                "source_boundary": "local_sidecar_source_read",
+                "content_hash": resource.source.last_known_hash,
+            }
+        content_hash = (
+            resource.source.last_known_hash
+            or sha256_file(Path(resource.source.locator))
+        )
         if operation == "full_text":
+            page = progressive_line_page(
+                snapshot,
+                start_line=start_line,
+                line_count=line_count,
+                max_bytes=self._response_limit(resource),
+            )
             return {
                 "status": "readable_now",
                 "resource_id": resource.resource_id,
                 "operation": operation,
-                "loaded_mode": full.loaded_mode,
-                "content": full.content,
-                "content_hash": full.content_hash,
-                "source_boundary": full.source_boundary,
+                "loaded_mode": "full_text",
+                "content": page["content"],
+                "content_hash": content_hash,
+                "source_boundary": "local_sidecar_source_read",
                 "does_not_expose_path": True,
+                **page,
+                "source_complete": True,
+                "source_total_bytes": snapshot.total_bytes,
+                "must_not_infer_source_end": not bool(
+                    page["at_source_end"]
+                ),
             }
-        lines = full.content.splitlines()
         if operation == "line_range":
-            start = max(1, int(start_line or 1))
-            count = min(500, max(1, int(line_count or 80)))
-            end = min(len(lines), start + count - 1)
+            page = progressive_line_page(
+                snapshot,
+                start_line=start_line,
+                line_count=line_count,
+                max_bytes=self._response_limit(resource),
+            )
             selected = [
-                {"line_number": line_number, "text": lines[line_number - 1]}
-                for line_number in range(start, end + 1)
+                {
+                    "line_number": line_number,
+                    "text": snapshot.lines[line_number - 1],
+                }
+                for line_number in range(
+                    int(page["start_line"]),
+                    int(page["end_line"]) + 1,
+                )
             ]
             return {
                 "status": "readable_now",
                 "resource_id": resource.resource_id,
                 "operation": operation,
                 "loaded_mode": "line_range",
-                "start_line": start,
-                "end_line": end,
+                "start_line": page["start_line"],
+                "end_line": page["end_line"],
                 "line_count": len(selected),
                 "lines": selected,
                 "content": "\n".join(f"{item['line_number']}: {item['text']}" for item in selected),
-                "content_hash": full.content_hash,
-                "source_boundary": full.source_boundary,
+                "content_hash": content_hash,
+                "source_boundary": "local_sidecar_source_read",
                 "does_not_expose_path": True,
+                "truncated": page["truncated"],
+                "source_complete": True,
+                "content_complete": page["content_complete"],
+                "at_source_end": page["at_source_end"],
+                "total_lines": page["total_lines"],
+                "next_start_line": page["next_start_line"],
+                "returned_bytes": len(
+                    "\n".join(
+                        f"{item['line_number']}: {item['text']}"
+                        for item in selected
+                    ).encode("utf-8")
+                ),
+                "source_total_bytes": snapshot.total_bytes,
+                "range_complete": page["range_complete"],
+                "must_not_infer_source_end": not bool(
+                    page["at_source_end"]
+                ),
             }
         assert query_contract is not None
         max_hits = min(50, max(1, int(max_results or 20)))
-        matches: list[dict[str, str | int]] = []
-        for index, line in enumerate(lines, start=1):
+        all_matches: list[dict[str, str | int]] = []
+        for index, line in enumerate(snapshot.lines, start=1):
             folded = line.casefold()
             score = sum(
                 1 for term in query_contract.terms if term in folded
             )
             if score:
-                matches.append({"line_number": index, "text": line})
-                if len(matches) >= max_hits:
-                    break
+                all_matches.append(
+                    {"line_number": index, "text": line, "score": score}
+                )
+        all_matches.sort(
+            key=lambda item: (-int(item["score"]), int(item["line_number"]))
+        )
+        matches: list[dict[str, str | int]] = []
+        response_bytes = 0
+        response_limit = self._response_limit(resource)
+        for raw in all_matches[:max_hits]:
+            item = {
+                "line_number": int(raw["line_number"]),
+                "text": str(raw["text"]),
+            }
+            rendered = f"{item['line_number']}: {item['text']}"
+            item_bytes = len(rendered.encode("utf-8")) + (
+                1 if matches else 0
+            )
+            if response_bytes + item_bytes > response_limit:
+                break
+            matches.append(item)
+            response_bytes += item_bytes
+        matches.sort(key=lambda item: int(item["line_number"]))
+        truncated = len(matches) < len(all_matches)
         return {
             "status": "readable_now",
             "resource_id": resource.resource_id,
@@ -241,11 +352,68 @@ class LocalSourceReader:
             "query": query_contract.normalized,
             "matches": matches,
             "match_count": len(matches),
+            "total_match_count": len(all_matches),
             "content": "\n".join(f"{item['line_number']}: {item['text']}" for item in matches),
-            "content_hash": full.content_hash,
-            "source_boundary": full.source_boundary,
+            "content_hash": content_hash,
+            "source_boundary": "local_sidecar_source_read",
             "does_not_expose_path": True,
+            "truncated": truncated,
+            "source_complete": True,
+            "content_complete": not truncated,
+            "at_source_end": True,
+            "total_lines": len(snapshot.lines),
+            "next_start_line": 0,
+            "returned_bytes": response_bytes,
+            "source_total_bytes": snapshot.total_bytes,
+            "search_complete": True,
+            "must_not_infer_no_more_matches": truncated,
         }
+
+    def _read_snapshot(
+        self,
+        resource: ResourceManifest,
+        workspace: WorkspaceRecord | None,
+    ) -> SourceTextSnapshot:
+        locator = resource.source.locator
+        if not locator:
+            raise SourceReadError("locator_missing")
+        path = Path(locator)
+        roots: list[Path] = []
+        if workspace:
+            roots.append(Path(workspace.root_path))
+        roots.extend(
+            Path(item).expanduser()
+            for item in self.policies.allowed_personal_asset_roots
+        )
+        if not roots and resource.space in {"personal", "workspace"}:
+            roots.append(path.parent)
+        self.gate.validate_local_path(
+            path,
+            roots=roots,
+            workspace=workspace,
+        )
+        total_bytes = path.stat().st_size
+        if total_bytes > MAX_PROGRESSIVE_SOURCE_BYTES:
+            raise SourceReadError(
+                "source_exceeds_progressive_read_limit"
+            )
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if contains_secret(text):
+            raise SensitiveSourceError("sensitive_content_detected")
+        return SourceTextSnapshot(
+            text=text,
+            lines=tuple(text.splitlines()),
+            total_bytes=total_bytes,
+        )
+
+    def _response_limit(self, resource: ResourceManifest) -> int:
+        return max(
+            1,
+            min(
+                int(resource.content_strategy.max_bytes or 1),
+                int(self.policies.max_read_bytes or 1),
+            ),
+        )
 
 
 def discover_context_inventory(
@@ -399,6 +567,59 @@ def intents_for_resource(resource_type: str) -> list[str]:
 def read_text_limited(path: Path, max_bytes: int) -> str:
     data = path.read_bytes()[:max_bytes]
     return data.decode("utf-8", errors="replace")
+
+
+def progressive_line_page(
+    snapshot: SourceTextSnapshot,
+    *,
+    start_line: int,
+    line_count: int,
+    max_bytes: int,
+) -> dict[str, object]:
+    """Return one bounded whole-line page from a fully addressable source."""
+
+    start = max(1, int(start_line or 1))
+    count = min(
+        MAX_PROGRESSIVE_PAGE_LINES,
+        max(1, int(line_count or MAX_PROGRESSIVE_PAGE_LINES)),
+    )
+    total_lines = len(snapshot.lines)
+    requested_end = min(total_lines, start + count - 1)
+    selected: list[str] = []
+    returned_bytes = 0
+    if start <= total_lines:
+        for line_number in range(start, requested_end + 1):
+            line = snapshot.lines[line_number - 1]
+            encoded_bytes = len(line.encode("utf-8")) + (
+                1 if selected else 0
+            )
+            if returned_bytes + encoded_bytes > max_bytes:
+                if not selected:
+                    raise SourceReadError(
+                        "source_line_exceeds_read_chunk_limit"
+                    )
+                break
+            selected.append(line)
+            returned_bytes += encoded_bytes
+    end = start + len(selected) - 1 if selected else min(
+        total_lines,
+        start - 1,
+    )
+    at_source_end = total_lines == 0 or end >= total_lines
+    next_start_line = 0 if at_source_end else end + 1
+    return {
+        "content": "\n".join(selected),
+        "truncated": not at_source_end,
+        "content_complete": start == 1 and at_source_end,
+        "at_source_end": at_source_end,
+        "start_line": start,
+        "end_line": end,
+        "total_lines": total_lines,
+        "next_start_line": next_start_line,
+        "returned_bytes": returned_bytes,
+        "range_complete": end >= requested_end,
+        "continuation_required": not at_source_end,
+    }
 
 
 def contains_secret(text: str) -> bool:

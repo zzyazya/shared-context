@@ -951,7 +951,7 @@ def test_revision_acl_and_grant_scoped_head_do_not_leak(tmp_path: Path) -> None:
         "scope_ref": "project:p1",
         "acl_version": 1,
         "lifecycle_epoch": 1,
-        "member_user_ids": ["u1", "u2"],
+        "access_principals": ["user:u1", "user:u2"],
     }
     receipt = repository.commit_revision(
         owner,
@@ -1036,7 +1036,10 @@ def test_generated_workspace_search_uses_exact_governed_scope_partition(
             confirmed["head_generation"],
             scope_ref=scope_ref,
             expected_acl_version=1,
-            member_user_ids=[owner.user_id, teammate.user_id],
+            access_principals=[
+                f"user:{owner.user_id}",
+                f"user:{teammate.user_id}",
+            ],
         )
         assert shared["grant_id"]
         return canonical_id
@@ -1101,14 +1104,20 @@ def test_generated_multi_scope_asset_is_disambiguated_by_exact_workspace_scope(
         confirmed["head_generation"],
         scope_ref="project:p1",
         expected_acl_version=1,
-        member_user_ids=[owner.user_id, teammate.user_id],
+        access_principals=[
+            f"user:{owner.user_id}",
+            f"user:{teammate.user_id}",
+        ],
     )
     project_two = apply(
         "share",
         project_one["head_generation"],
         scope_ref="project:p2",
         expected_acl_version=1,
-        member_user_ids=[owner.user_id, teammate.user_id],
+        access_principals=[
+            f"user:{owner.user_id}",
+            f"user:{teammate.user_id}",
+        ],
     )
     assert project_one["grant_id"] != project_two["grant_id"]
 
@@ -1230,7 +1239,7 @@ def test_owner_private_confirm_share_refresh_and_withdraw_read_matrix(tmp_path: 
         confirmed["head_generation"],
         scope_ref="project:p1",
         expected_acl_version=1,
-        member_user_ids=["u1", "u2"],
+        access_principals=["user:u1", "user:u2"],
     )
     grant_id = shared["grant_id"]
     assert repository.read(

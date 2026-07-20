@@ -78,17 +78,20 @@ def exact_canonical_control(broker, canonical_id: str) -> dict:
     }
 
 
-def canonical_correct_project_record(*, include_colleague: bool = False) -> ProjectRecord:
+def canonical_correct_project_record(*, include_explicit_access: bool = False) -> ProjectRecord:
     return ProjectRecord(
         project_id="canonical-correct-project",
         display_name="Canonical Correct Project",
         workspace_ids=["canonical-correct-workspace"],
         maintainers=[ProjectMaintainer(user_id="gz1001")],
-        member_user_ids=(
-            ["gz1001", "gz2002"] if include_colleague else ["gz1001"]
-        ),
+        member_user_ids=["gz1001"],
         created_by="gz1001",
-        visibility="private",
+        governance_state="private",
+        access_principals=(
+            ["team:team-a", "user:gz2002"]
+            if include_explicit_access
+            else ["team:team-a"]
+        ),
     )
 
 
@@ -751,7 +754,7 @@ def test_canonical_correct_rejects_invalid_scope_attestations_before_business_wr
 
         stale_sidecar, stale_scope_v1 = fresh_pc("stale")
         updated_project = canonical_correct_project_record(
-            include_colleague=True
+            include_explicit_access=True
         )
         central_scope_v2 = (
             broker.governance_control_plane.scope_projector.project_project_record(

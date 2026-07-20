@@ -68,7 +68,7 @@ CENTRAL_STEWARD_MERGE_PROPOSAL_JOB_TYPE = "central_steward_merge_proposal"
 CENTRAL_STEWARD_OFFICIAL_CANDIDATE_JOB_TYPE = "central_steward_official_resource_candidate"
 CENTRAL_ASSET_IDENTITY_CONFLICT_JOB_TYPE = "central_asset_identity_conflict"
 CENTRAL_ASSET_IDENTITY_SCHEMA_VERSION = "central_asset_identity.v1"
-CENTRAL_SEARCH_SCHEMA_VERSION = "central_search.v8"
+CENTRAL_SEARCH_SCHEMA_VERSION = "central_search.v9"
 CENTRAL_SEARCH_RERANK_CANDIDATE_LIMIT = 30
 CENTRAL_SEARCH_MANIFEST_HYDRATE_LIMIT = 240
 CENTRAL_SEARCH_INDEX_KIND = CENTRAL_SEARCH_SCHEMA_VERSION
@@ -77,7 +77,6 @@ CENTRAL_USER_INSPECT_SCHEMA_VERSION = "central_user_inspect.v1"
 CENTRAL_USER_INSPECT_CANDIDATE_BUDGET = 240
 CENTRAL_SEARCH_QUERY_HINTS_SCHEMA_VERSION = "central_search_query_hints.v1"
 CENTRAL_SEARCH_QUERY_HINTS_MAX_BYTES = 16 * 1024 * 1024
-CENTRAL_SEARCH_GENERATION_PRUNE_MIN_AGE_SECONDS = 3600
 CENTRAL_SEARCH_AUTHORITY_READ_LOCK_TIMEOUT_SECONDS = 0.25
 
 
@@ -422,7 +421,14 @@ class CentralRegistry:
 
     def _same_hash_requires_steward_refresh(self, resource: ResourceManifest) -> bool:
         project = self.find_project_for_resource(resource)
-        if project and project.visibility == "public" and resource.source.metadata.get("matched_project_visibility") != "public":
+        if (
+            project
+            and project.governance_state == "public"
+            and resource.source.metadata.get(
+                "matched_project_governance_state"
+            )
+            != "public"
+        ):
             return True
         return False
 
@@ -1472,6 +1478,7 @@ class CentralRegistry:
             catalog_version=catalog_version,
             permission_version=permission_version,
         )
+        self._prune_search_generations(keep=3)
         if rebuild_overview:
             self.rebuild_overview(resources)
 
@@ -1551,15 +1558,13 @@ class CentralRegistry:
             )
         except OSError:
             return
-        cutoff_ns = time.time_ns() - int(
-            CENTRAL_SEARCH_GENERATION_PRUNE_MIN_AGE_SECONDS * 1_000_000_000
+        inactive = [path for path in candidates if path.name != active]
+        retained_inactive = max(
+            0,
+            int(keep) - (1 if active else 0),
         )
-        for path in candidates[max(0, int(keep)):]:
-            if path.name == active:
-                continue
+        for path in inactive[retained_inactive:]:
             try:
-                if path.stat().st_mtime_ns > cutoff_ns:
-                    continue
                 shutil.rmtree(path)
             except OSError:
                 # A slow Windows reader may still have an immutable SQLite or
@@ -1692,14 +1697,18 @@ class CentralRegistry:
             {
                 "project_id": item.project_id,
                 "display_name": item.display_name,
+                "aliases": sorted(item.aliases),
                 "workspace_ids": sorted(item.workspace_ids),
-                "visibility": item.visibility,
+                "repo_fingerprints": sorted(item.repo_fingerprints),
+                "governance_state": item.governance_state,
                 "status": item.status,
                 "created_by": item.created_by,
+                "maintainer_user_ids": sorted(
+                    value.user_id for value in item.maintainers
+                ),
                 "official_resource_ids": sorted(
                     item.official_resource_ids
                 ),
-                "updated_at": item.updated_at,
             }
             for item in sorted(projects, key=lambda value: value.project_id)
         ]
@@ -1747,14 +1756,8 @@ class CentralRegistry:
         project_input = [
             {
                 "project_id": item.project_id,
-                "visibility": item.visibility,
                 "status": item.status,
-                "created_by": item.created_by,
-                "maintainer_user_ids": sorted(
-                    value.user_id for value in item.maintainers
-                ),
-                "member_user_ids": sorted(item.member_user_ids),
-                "workspace_ids": sorted(item.workspace_ids),
+                "access_principals": sorted(item.access_principals),
             }
             for item in sorted(projects, key=lambda value: value.project_id)
         ]
@@ -2112,7 +2115,7 @@ class CentralRegistry:
                 summary = {
                     "project_id": project_id,
                     "display_name": project.display_name,
-                    "visibility": project.visibility,
+                    "governance_state": project.governance_state,
                     "workspace_ids": list(project.workspace_ids),
                     "relations": [],
                     "visible_resource_count": 0,
@@ -2152,8 +2155,7 @@ class CentralRegistry:
                 continue
             if (
                 authorized_project_ids is None
-                and project.visibility != "public"
-                and requester.user_id != target_user_id
+                and not project_access_allows(requester, project)
             ):
                 continue
             for relation in actual_relations:
@@ -2168,11 +2170,9 @@ class CentralRegistry:
                     continue
                 if (
                     authorized_project_ids is None
-                    and project.visibility != "public"
-                    and requester.user_id != target_user_id
+                    and not project_access_allows(requester, project)
                 ):
-                    # The resource may be team-visible while its private
-                    # source project identity remains undiscoverable.
+                    # Resource and project permissions remain independent.
                     continue
                 summary = ensure_project(project, "resource_owner")
                 summary["visible_resource_count"] += 1
@@ -2731,7 +2731,7 @@ class CentralRegistry:
             decision["view_route"] = preferred_route
 
         if decision["view_route"] == "projects" and project is None:
-            project = self._ensure_private_project_for_resource(
+            project = self._ensure_project_for_resource(
                 resource,
                 already_locked=already_locked,
             )
@@ -2794,8 +2794,10 @@ class CentralRegistry:
             resource.source.metadata["central_risk_flags"] = decision["risk_flags"]
         if project:
             resource.source.metadata["matched_project_id"] = project.project_id
-            resource.source.metadata["matched_project_visibility"] = project.visibility
-            if project.visibility == "public":
+            resource.source.metadata[
+                "matched_project_governance_state"
+            ] = project.governance_state
+            if project.governance_state == "public":
                 resource.source.metadata["matched_public_project_id"] = project.project_id
         if decision["view_route"] == "projects":
             resource.space = "project"  # type: ignore[assignment]
@@ -2814,7 +2816,9 @@ class CentralRegistry:
             payload={
                 "resource_id": resource.resource_id,
                 "project_id": project.project_id if project else "",
-                "project_visibility": project.visibility if project else "",
+                "project_governance_state": (
+                    project.governance_state if project else ""
+                ),
                 "view_route": decision["view_route"],
                 "before": before,
                 "after": after,
@@ -2950,7 +2954,9 @@ class CentralRegistry:
                     "Central Steward LLM 判断该资源可作为公共项目官方资源候选，等待项目负责人确认。",
                     {
                         "project_id": project.project_id if project else "",
-                        "project_visibility": project.visibility if project else "",
+                        "project_governance_state": (
+                            project.governance_state if project else ""
+                        ),
                         "project_maintainers": [item.user_id for item in project.maintainers] if project else [],
                         "recommended_next_action": "add_project_official_resource_after_maintainer_confirmation",
                         "requires_project_maintainer_confirmation": True,
@@ -3205,7 +3211,7 @@ class CentralRegistry:
         scored.sort(key=lambda pair: (pair[0], pair[1].updated_at), reverse=True)
         return [item for score, item in scored][:CENTRAL_STEWARD_MAX_RELATED_RESOURCES]
 
-    def _ensure_private_project_for_resource(
+    def _ensure_project_for_resource(
         self,
         resource: ResourceManifest,
         *,
@@ -3213,7 +3219,7 @@ class CentralRegistry:
     ) -> ProjectRecord | None:
         if self._project_service is None:
             raise RuntimeError("central_project_service_required")
-        return self._project_service.ensure_private_for_resource(
+        return self._project_service.ensure_for_resource(
             resource,
             _already_locked=already_locked,
         )
@@ -4082,9 +4088,11 @@ def user_inspect_sqlite_bytes(
     for user_id, relations_by_project in project_relations.items():
         for project_id, relations in relations_by_project.items():
             project = project_by_id[project_id]
-            partitions = {f"project:{project_id}", f"user:{user_id}"}
-            if project.visibility == "public":
-                partitions.add("public")
+            partitions = {
+                f"project:{project_id}",
+                f"user:{user_id}",
+                *project.access_principals,
+            }
             encoded_relations = json.dumps(
                 sorted(relations),
                 ensure_ascii=False,
@@ -4373,7 +4381,7 @@ def search_doc(resource: ResourceManifest, projects: list[ProjectRecord], offici
         for value in [item.get("relative_path", ""), item.get("title", ""), " ".join(item.get("module_terms", []))]
         if value
     )
-    fields_for_terms = [
+    recall_fields = [
         [resource.title, canonical_name, object_aliases],
         [
             resource.resource_type,
@@ -4388,12 +4396,14 @@ def search_doc(resource: ResourceManifest, projects: list[ProjectRecord], offici
         tags,
         intents,
         [module_terms, covered_object_keys, proposal_object_keys],
-        [summary, source_summary],
-        [examples, evolution_excerpt, artifact_member_text],
-        resource.description,
     ]
     searchable_for_keywords = json.dumps(
-        fields_for_terms,
+        [
+            *recall_fields,
+            [summary, source_summary],
+            [examples, evolution_excerpt, artifact_member_text],
+            resource.description,
+        ],
         ensure_ascii=False,
         default=str,
     ).casefold()
@@ -4407,7 +4417,7 @@ def search_doc(resource: ResourceManifest, projects: list[ProjectRecord], offici
             [
                 *important_terms,
                 *sparse_search_document_terms(
-                    fields_for_terms,
+                    recall_fields,
                     max_terms=SEARCH_DOCUMENT_MAX_TERMS,
                 ),
             ]
@@ -5310,7 +5320,8 @@ def project_entry(project: ProjectRecord) -> dict[str, Any]:
         "aliases": project.aliases,
         "workspace_ids": project.workspace_ids,
         "repo_fingerprints": project.repo_fingerprints,
-        "visibility": project.visibility,
+        "governance_state": project.governance_state,
+        "access_principals": sorted(set(project.access_principals)),
         "maintainers": [item.user_id for item in project.maintainers],
         "official_resource_ids": project.official_resource_ids,
         "status": project.status,
@@ -5751,7 +5762,7 @@ def should_suggest_official_resource(
     project: ProjectRecord | None,
     decision: dict[str, Any],
 ) -> bool:
-    if project is None or project.visibility != "public":
+    if project is None or project.governance_state != "public":
         return False
     if resource.resource_id in project.official_resource_ids:
         return False
@@ -5954,14 +5965,21 @@ def merge_maintainers(left: list[ProjectMaintainer], right: list[ProjectMaintain
     return list(merged.values())
 
 
-def merge_project_visibility(left: str, right: str) -> str:
+def merge_project_governance_state(left: str, right: str) -> str:
     if "public" in {left, right}:
         return "public"
     return right or left or "private"
 
 
 def sort_projects_for_matching(projects: list[ProjectRecord]) -> list[ProjectRecord]:
-    return sorted(projects, key=lambda item: (item.visibility != "public", item.updated_at), reverse=False)
+    return sorted(
+        projects,
+        key=lambda item: (
+            item.governance_state != "public",
+            item.updated_at,
+        ),
+        reverse=False,
+    )
 
 
 def project_for_repo_from_projects(repo_fingerprint: str, projects: list[ProjectRecord]) -> ProjectRecord | None:
@@ -5997,7 +6015,7 @@ def project_for_resource_from_projects(resource: ResourceManifest, projects: lis
 
 def public_project_for_resource(resource: ResourceManifest, projects: list[ProjectRecord]) -> ProjectRecord | None:
     for project in sort_projects_for_matching(projects):
-        if project.visibility != "public":
+        if project.governance_state != "public":
             continue
         if resource.resource_id in project.official_resource_ids:
             return project
@@ -6006,6 +6024,14 @@ def public_project_for_resource(resource: ResourceManifest, projects: list[Proje
         if resource.source.repo_fingerprint and resource.source.repo_fingerprint in project.repo_fingerprints:
             return project
     return None
+
+
+def project_access_allows(identity: Identity, project: ProjectRecord) -> bool:
+    return bool(
+        discover_principals(identity).intersection(
+            set(project.access_principals)
+        )
+    )
 
 
 def project_from_dict(data: dict[str, Any]) -> ProjectRecord:

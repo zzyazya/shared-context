@@ -41,7 +41,7 @@ from .models import (
 
 
 USER_DISTILLATION_SCHEMA_VERSION = 13
-ADMISSION_VERSION = "user_work_anchor_admission.v3"
+ADMISSION_VERSION = "user_work_anchor_admission.v5"
 CARD_BINDING_STATUSES = frozenset(
     {"local_only", "pending", "bound", "conflict", "rejected"}
 )
@@ -179,6 +179,7 @@ class UserDistillationStore:
                 return processing_state_from_row(row)
             payload = json.loads(str(row["payload_json"] or "{}"))
             payload.pop("deferred", None)
+            payload.pop("continuation", None)
             payload["attempt_status"] = "running"
             payload["attempt_started_at"] = now_iso()
             connection.execute(
@@ -198,6 +199,7 @@ class UserDistillationStore:
         failure_class: str,
         failure_code: str,
         retry_at: str,
+        retry_attempts: int | None = None,
     ) -> dict[str, Any]:
         allowed_classes = {
             "schema",
@@ -218,6 +220,8 @@ class UserDistillationStore:
             "retry_at": retry_at,
             "deferred_at": now_iso(),
         }
+        if retry_attempts is not None:
+            value["retry_attempts"] = max(0, int(retry_attempts))
         processing = self.get_processing_unit(processing_unit_id)
         if processing is None:
             raise KeyError("user_processing_unit_not_found")
@@ -228,8 +232,39 @@ class UserDistillationStore:
             str(processing["stage"]),
             {
                 "attempt_status": "deferred",
+                "retry_attempts": max(0, int(retry_attempts or 0)),
                 "deferred": value,
                 "last_failure": value,
+            },
+        )
+
+    def mark_processing_continuation(
+        self,
+        processing_unit_id: str,
+        *,
+        reason: str,
+        retry_at: str,
+    ) -> dict[str, Any]:
+        """Persist bounded unfinished work without classifying it as failure."""
+
+        if not re.fullmatch(r"[a-z][a-z0-9_]{1,80}", reason):
+            raise ValueError("user_processing_continuation_reason_invalid")
+        processing = self.get_processing_unit(processing_unit_id)
+        if processing is None:
+            raise KeyError("user_processing_unit_not_found")
+        if str(processing["stage"]) in PROCESSING_TERMINAL_STAGES:
+            return processing
+        value = {
+            "reason": reason,
+            "retry_at": retry_at,
+            "continued_at": now_iso(),
+        }
+        return self.advance_processing_unit(
+            processing_unit_id,
+            str(processing["stage"]),
+            {
+                "attempt_status": "continuation_pending",
+                "continuation": value,
             },
         )
 

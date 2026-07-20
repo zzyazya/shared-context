@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import sqlite3
 import time
 
 import pytest
@@ -9,8 +10,10 @@ import pytest
 from shared_context.plugin.llm_budget import (
     LLMDeadlineExceeded,
     LLMQuotaExceeded,
+    LLMStartWindowInsufficient,
     LocalLLMBudgetLedger,
     active_llm_timeout,
+    assert_llm_start_window,
     charge_active_llm_call,
     llm_budget_scope,
 )
@@ -22,7 +25,12 @@ from shared_context.contracts.models import (
 )
 from shared_context.plugin.events import ContextEventDispatcher
 from shared_context.plugin.route_registry import RouteRegistry
-from shared_context.plugin.sidecar import LocalSidecar
+from shared_context.plugin.sidecar import (
+    LocalSidecar,
+    route_durable_minimum_start_seconds,
+    route_result_has_deferred_work,
+    route_durable_time_slice_seconds,
+)
 from shared_context.cli import build_parser, dispatch
 
 
@@ -55,6 +63,17 @@ def test_endpoint_daily_budget_is_atomic_across_workers(tmp_path: Path) -> None:
 
     assert outcomes.count("charged") == 5
     assert outcomes.count("endpoint_daily_llm_call_quota_exhausted") == 15
+
+
+def test_structured_deferred_payload_requires_real_items() -> None:
+    assert route_result_has_deferred_work(None) is False
+    assert route_result_has_deferred_work([]) is False
+    assert route_result_has_deferred_work(
+        {"projections": [], "artifact_tasks": []}
+    ) is False
+    assert route_result_has_deferred_work(
+        {"projections": [{"reason": "provider"}], "artifact_tasks": []}
+    ) is True
 
 
 def test_workspace_budget_and_operation_replay_are_durable(tmp_path: Path) -> None:
@@ -144,6 +163,28 @@ def test_expired_active_scope_rejects_before_charging(tmp_path: Path) -> None:
     ):
         with pytest.raises(LLMDeadlineExceeded, match="deadline"):
             charge_active_llm_call("enrich")
+
+
+def test_provider_start_window_rejects_before_charging(tmp_path: Path) -> None:
+    ledger = LocalLLMBudgetLedger(tmp_path)
+    with llm_budget_scope(
+        ledger,
+        owner_user_id="gz1270",
+        workspace_id="workspace-a",
+        route_scope="design_thinking",
+        event_action="service_reconcile",
+        deadline_monotonic=time.monotonic() + 30,
+    ):
+        with pytest.raises(
+            LLMStartWindowInsufficient,
+            match="start_window_insufficient",
+        ):
+            assert_llm_start_window(125)
+
+    with sqlite3.connect(ledger.db_path) as db:
+        assert db.execute(
+            "SELECT COUNT(*) FROM llm_call_charges"
+        ).fetchone()[0] == 0
 
 
 def test_maintenance_workspace_rotation_is_durable(tmp_path: Path) -> None:
@@ -244,6 +285,110 @@ def test_durable_route_dispatch_has_activity_fence_deadline_and_fair_resume(
     )
     assert attempted == []
     assert len(fenced["skipped_workspaces"]) == 2
+
+
+def test_durable_route_can_declare_a_bounded_independent_time_slice() -> None:
+    class DefaultRoute:
+        pass
+
+    class UserRoute:
+        durable_time_slice_seconds = 150.0
+        durable_minimum_start_seconds = 150.0
+
+    class OversizedRoute:
+        durable_time_slice_seconds = 900.0
+
+    assert route_durable_time_slice_seconds(DefaultRoute()) == 30.0
+    assert route_durable_time_slice_seconds(UserRoute()) == 150.0
+    assert route_durable_time_slice_seconds(OversizedRoute()) == 300.0
+    assert route_durable_minimum_start_seconds(DefaultRoute()) == 0.0
+    assert route_durable_minimum_start_seconds(UserRoute()) == 150.0
+    assert route_durable_minimum_start_seconds(OversizedRoute()) == 0.0
+
+
+def test_long_route_waits_for_full_llm_runway_without_blocking_short_route(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    identity = sidecar.state.register_identity("gz1270")
+    root = tmp_path / "workspace"
+    root.mkdir()
+    sidecar.state.enable_workspace(root, workspace_id="workspace-a")
+
+    class Clock:
+        value = 1_000.0
+
+        def monotonic(self) -> float:
+            return self.value
+
+    clock = Clock()
+    monkeypatch.setattr(
+        "shared_context.plugin.sidecar.time.monotonic",
+        clock.monotonic,
+    )
+    monkeypatch.setattr(
+        "shared_context.plugin.llm_budget.time.monotonic",
+        clock.monotonic,
+    )
+    attempted: list[str] = []
+
+    class Route:
+        subscriptions = frozenset()
+
+        def __init__(
+            self,
+            route_scope: str,
+            *,
+            time_slice: float = 30.0,
+            minimum_start: float = 0.0,
+        ) -> None:
+            self.route_scope = route_scope
+            self.durable_time_slice_seconds = time_slice
+            self.durable_minimum_start_seconds = minimum_start
+
+        def accepts(self, _event):
+            return False
+
+        def drain_due_work(
+            self,
+            _identity,
+            _workspace,
+            _policies,
+            *,
+            execution_guard,
+        ):
+            execution_guard()
+            attempted.append(self.route_scope)
+            return {"status": "ok", "processed_count": 1}
+
+    sidecar.route_registry = RouteRegistry(
+        [
+            Route(
+                "a_long",
+                time_slice=150.0,
+                minimum_start=150.0,
+            ),
+            Route("b_short"),
+        ]
+    )
+
+    result = sidecar._drain_due_route_work(
+        identity,
+        maintenance_deadline=clock.monotonic() + 60.0,
+    )
+
+    assert attempted == ["b_short"]
+    assert result["deadline_deferred_routes"] == [
+        {
+            "workspace_id": "workspace-a",
+            "route_scope": "a_long",
+            "reason": "insufficient_route_start_window",
+            "required_seconds": "150.0",
+            "remaining_seconds": "60.0",
+        }
+    ]
+    assert result["route_results"][0]["route_scope"] == "b_short"
 
 
 def test_durable_route_cursor_persists_within_workspace_after_deadline(

@@ -21,7 +21,7 @@ from ..contracts.policy import PolicyError, PolicyGate
 from ..contracts.utils import now_iso, to_plain
 from .registry import (
     CentralRegistry,
-    merge_project_visibility,
+    merge_project_governance_state,
     merge_unique,
     project_path,
     project_for_repo_from_projects,
@@ -101,8 +101,9 @@ class CentralProjectScopeService:
             # authorized operations. A view upsert cannot smuggle either.
             candidate.maintainers = list(existing.maintainers)
             candidate.member_user_ids = list(existing.member_user_ids)
-            candidate.visibility = merge_project_visibility(
-                existing.visibility, candidate.visibility
+            candidate.access_principals = list(existing.access_principals)
+            candidate.governance_state = merge_project_governance_state(
+                existing.governance_state, candidate.governance_state
             )
         else:
             candidate.created_by = actor.user_id
@@ -114,6 +115,7 @@ class CentralProjectScopeService:
                 )
             ]
             candidate.member_user_ids = [actor.user_id]
+            candidate.access_principals = [f"team:{actor.team_id}"]
         self.registry.upsert_user(actor)
         saved, scope = self._commit(candidate)
         return {
@@ -123,7 +125,7 @@ class CentralProjectScopeService:
             "governed_scope": to_plain(scope),
         }
 
-    def ensure_owner_private_workspace(
+    def ensure_workspace_project(
         self,
         principal: AuthenticatedPrincipal,
         *,
@@ -148,13 +150,12 @@ class CentralProjectScopeService:
                     break
 
         if existing is not None:
-            members = self._project_members(existing)
-            if principal.user_id not in members:
+            if not self._can_access_project(existing, principal):
                 return {
                     "status": "forbidden",
-                    "reason": "workspace_project_membership_required",
+                    "reason": "workspace_project_access_required",
                 }
-            if not self._can_refresh_private_metadata(
+            if not self._can_refresh_workspace_metadata(
                 existing,
                 principal.user_id,
             ):
@@ -185,7 +186,7 @@ class CentralProjectScopeService:
             )
             return {
                 "status": "ok",
-                "action": "owner_private_project_refreshed",
+                "action": "workspace_project_refreshed",
                 "project": to_plain(saved),
                 "governed_scope": to_plain(scope),
             }
@@ -196,7 +197,8 @@ class CentralProjectScopeService:
             aliases=self._strings(aliases),
             workspace_ids=[workspace_key],
             repo_fingerprints=fingerprints,
-            visibility="private",
+            governance_state="private",
+            access_principals=[f"team:{principal.team_id}"],
             maintainers=[
                 ProjectMaintainer(
                     user_id=principal.user_id,
@@ -213,12 +215,12 @@ class CentralProjectScopeService:
         )
         return {
             "status": "ok",
-            "action": "owner_private_project_created",
+            "action": "workspace_project_created",
             "project": to_plain(saved),
             "governed_scope": to_plain(scope),
         }
 
-    def ensure_private_for_resource(
+    def ensure_for_resource(
         self,
         resource: ResourceManifest,
         *,
@@ -237,7 +239,7 @@ class CentralProjectScopeService:
             endpoint_id=resource.source.owner_endpoint_id or "central-steward",
             team_id=str(resource.source.metadata.get("team_id") or "default-team"),
         )
-        result = self.ensure_owner_private_workspace(
+        result = self.ensure_workspace_project(
             principal,
             workspace_id=project_id,
             display_name=(
@@ -318,12 +320,13 @@ class CentralProjectScopeService:
             candidate = ProjectRecord(
                 project_id=project_id,
                 display_name=display_name or project_id,
+                access_principals=[f"team:{actor.team_id}"],
                 created_by=actor.user_id,
             )
         else:
             candidate = replace(existing)
         candidate.display_name = display_name or candidate.display_name or project_id
-        candidate.visibility = "public"
+        candidate.governance_state = "public"
         candidate.maintainers = [
             ProjectMaintainer(
                 user_id=user_id,
@@ -332,6 +335,14 @@ class CentralProjectScopeService:
             )
             for user_id in normalized_ids
         ]
+        if not any(
+            principal.startswith("team:")
+            for principal in candidate.access_principals
+        ):
+            candidate.access_principals = sorted(
+                set(candidate.access_principals)
+                | {f"user:{user_id}" for user_id in normalized_ids}
+            )
         candidate.member_user_ids = sorted(
             set(candidate.member_user_ids)
             | set(normalized_ids)
@@ -391,6 +402,73 @@ class CentralProjectScopeService:
         candidate.member_user_ids = sorted(
             set(normalized_ids) | self._project_owners(candidate)
         )
+        saved, scope = self._commit(candidate)
+        return {
+            "status": "ok",
+            "project": to_plain(saved),
+            "governed_scope": to_plain(scope),
+        }
+
+    def set_access(
+        self,
+        project_id: str,
+        *,
+        access_mode: str,
+        allowed_user_ids: list[str],
+        actor: Identity,
+    ) -> dict[str, Any]:
+        existing = self.registry.find_project(project_id)
+        if existing is None:
+            return {
+                "status": "not_found",
+                "project_id": project_id,
+                "reason": "project_not_found",
+            }
+        try:
+            PolicyGate(LocalPolicies()).require(
+                ContextEvent(
+                    actor.user_id,
+                    "manage_project_access",
+                    "team_broker",
+                    payload={
+                        "team_admin_user_ids": list(
+                            self._team_admin_user_ids()
+                        )
+                    },
+                ),
+                identity=actor,
+                project=existing,
+            )
+        except PolicyError as exc:
+            return {
+                "status": "forbidden",
+                "project_id": project_id,
+                "reason": str(exc),
+            }
+        mode = str(access_mode).strip().casefold()
+        if mode == "team":
+            principals = [f"team:{actor.team_id}"]
+        elif mode == "restricted":
+            try:
+                users = sorted(
+                    {validate_user_id(item) for item in allowed_user_ids}
+                    | self._project_owners(existing)
+                )
+            except ValueError as exc:
+                return {
+                    "status": "forbidden",
+                    "project_id": project_id,
+                    "reason": str(exc),
+                }
+            principals = [f"user:{user_id}" for user_id in users]
+        else:
+            return {
+                "status": "invalid_request",
+                "project_id": project_id,
+                "reason": "project_access_mode_invalid",
+            }
+        candidate = replace(existing)
+        candidate.access_principals = principals
         saved, scope = self._commit(candidate)
         return {
             "status": "ok",
@@ -470,8 +548,18 @@ class CentralProjectScopeService:
             with self.registry.store.lock():
                 return self._commit(project, already_locked=True)
         candidate = replace(project)
-        candidate.updated_at = now_iso()
         existing = self.registry.find_project(candidate.project_id)
+        if (
+            existing is not None
+            and self._project_payload(existing)
+            == self._project_payload(candidate)
+        ):
+            scope = self.scope_projector.project_project_record(
+                existing,
+                already_locked=True,
+            )
+            return existing, scope
+        candidate.updated_at = now_iso()
         scope_catalog_before = self.scope_directory._catalog()
         feed_existed = self.scope_directory.feed_path.exists()
         feed_size = (
@@ -529,23 +617,39 @@ class CentralProjectScopeService:
         )
 
     @staticmethod
+    def _project_payload(project: ProjectRecord) -> dict[str, Any]:
+        payload = to_plain(project)
+        payload.pop("created_at", None)
+        payload.pop("updated_at", None)
+        return payload
+
+    @staticmethod
     def _project_owners(project: ProjectRecord) -> set[str]:
         return {
             project.created_by,
             *(item.user_id for item in project.maintainers),
         } - {""}
 
-    @classmethod
-    def _project_members(cls, project: ProjectRecord) -> set[str]:
-        return cls._project_owners(project) | set(project.member_user_ids)
+    @staticmethod
+    def _can_access_project(
+        project: ProjectRecord,
+        principal: AuthenticatedPrincipal,
+    ) -> bool:
+        return bool(
+            {
+                f"user:{principal.user_id}",
+                f"team:{principal.team_id}",
+            }
+            & set(project.access_principals)
+        )
 
     @classmethod
-    def _can_refresh_private_metadata(
+    def _can_refresh_workspace_metadata(
         cls,
         project: ProjectRecord,
         user_id: str,
     ) -> bool:
         return (
-            project.visibility == "private"
+            project.governance_state == "private"
             and user_id in cls._project_owners(project)
         )

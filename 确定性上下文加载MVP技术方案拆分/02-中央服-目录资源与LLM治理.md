@@ -152,12 +152,12 @@ LLM 生成且无外部事实源的正式 Route 资产，保存完整不可变 re
 中央服先按三套权威数据面理解，而不是把所有资源塞进一棵目录或一个数据库：
 
 ```text
-Generic Plane：通用 Context Resource Manifest、项目/用户/能力视图、Generic Steward 与 central_search.v8
+Generic Plane：通用 Context Resource Manifest、项目/用户/能力视图、Generic Steward 与 central_search.v9
 Artifact Plane：artifact-registry/artifact-registry.db；central_artifact_registry.v12 的 cart/cview/grant/command/search/steward
-Generated Plane：Generated commit control + resources/generated 的不可变正文/revision/head/catalog/feed/proposal；Design 搜索为 generated_route_search.v8
+Generated Plane：Generated commit control + resources/generated 的不可变正文/revision/head/catalog/feed/proposal；Design 搜索为 generated_route_search.v9
 ```
 
-User Knowledge Card 的正文和 canonical 控制属于 Generated Plane，但产品召回只走独立 Handbook v7；它不是第四套权威资产库。Broker 仅在响应层聚合 Generic、Artifact、Design Generated 三类 `/resources/search` 候选，不能在存储层双写成同一资源。
+User Knowledge Card 的正文和 canonical 控制属于 Generated Plane，但产品召回只走独立 Handbook v8；它不是第四套权威资产库。Broker 仅在响应层聚合 Generic、Artifact、Design Generated 三类 `/resources/search` 候选，不能在存储层双写成同一资源。
 
 Generic Plane 再按总事实层和查询视图层理解：
 
@@ -188,11 +188,11 @@ team-broker/
 | `users/` | 用户 A 有哪些能力、artifact、方法论、项目贡献。 | 用户维度视图，不保存用户本机全文。 |
 | `capabilities/` | 有哪些跨项目可复用能力。 | 团队能力、按类型组织的能力索引。 |
 | `timeline/` | 最近新增、变更、维护任务和不确定分流记录是什么。 | steward action、risk hint、维护任务和按时间分片的变更视图。 |
-| `indexes/` | 系统快速召回需要哪些倒排索引和 compact search docs。 | `search/current.json` 指向 `central_search.v8` immutable generation；generation 内保存 compact docs、`acl_search.sqlite3` 稀疏 postings、独立 discover-ACL partition 关系、`user_inspect.sqlite3` 与闭合 query hints。索引只存 ID 或薄候选，不重复完整 manifest；隐藏资源不能占候选预算或进入 hit count。 |
+| `indexes/` | 系统快速召回需要哪些倒排索引和 compact search docs。 | `search/current.json` 指向 `central_search.v9` immutable generation；generation 内保存 compact docs、`acl_search.sqlite3` 稀疏 postings、独立 discover-ACL partition 关系、`user_inspect.sqlite3` 与闭合 query hints。索引只存 ID 或薄候选，不重复完整 manifest；隐藏资源不能占候选预算或进入 hit count。 |
 
 这些业务目录全部按真实写入懒创建。`ContextPaths.ensure()` 只保证 team root，不预建 `resources / projects / capabilities / overview / indexes/search / timeline`；目录不存在只表示该 Generic / Generated 数据面还没有对应数据，不表示中央搜索或 LLM 被删。Artifact、User Control、endpoint、scope 等启动即需的 SQLite / authority 文件仍可存在。
 
-普通 workspace 不是等 LLM 识别后才有项目身份。Sidecar endpoint 登记成功后调用项目服务，确定性创建或刷新仅当前 principal 为 maintainer/member 的 private ProjectRecord，并投影 project governed scope；精确重复请求幂等。该入口不能增加成员、提升 public 或挂 official resource，LLM 也不能执行这些授权动作。
+普通 workspace 不是等 LLM 识别后才有项目身份。Sidecar endpoint 登记成功后调用项目服务，确定性创建或刷新 `governance_state=private`、`access_principals=[team:<authenticated_team>]` 的 ProjectRecord，并投影 project governed scope；精确重复请求是语义 no-op，不刷新 `updated_at`、不重建 Generic generation。private/public 仅为治理状态，成员为协作角色，二者都不承担访问权限。该入口不能提升 public、修改受限 ACL 或挂 official resource，LLM 也不能执行这些治理动作。
 
 生成型资源复用 `resources/`，不新增中央顶层目录：
 
@@ -269,21 +269,23 @@ artifact-registry/artifact-registry.db
 |---|---|
 | 事实源与索引隔离 | 通用 Manifest、Generated Manifest/revision、Artifact cview 与 User Card 各自回到所属事实源；任何索引都不是权限真相。 |
 | 通用 search doc 一行一个资源 | `indexes/search/.../docs/*.jsonl` 保存 generic compact search doc；同 generation 的 `acl_search.sqlite3` 将 project / user / type / tag / intent / question / lexical signals 每个 resource 只存一次，discover ACL 另存 `partition -> resource`，查询时联接。 |
-| Generated generation 自包含 | 每个 Design generation 同时保存 per-canonical compact doc 与 immutable `postings.sqlite3`；term、contributor 与 permission partition 分表，新增 scope/member 不复制整套 term；`current.json` 原子指向完整 generation，不向 generic `indexes/search` 双写。只保留 active generation 与最近两个旧 generation；Windows 占用导致的删除失败留待下一次提交重试。 |
+| Generated generation 自包含 | 每个 Design generation 同时保存 per-canonical compact doc 与 immutable `postings.sqlite3`；term、contributor 与 permission partition 分表，新增 scope/access-principal 不复制整套 term；`current.json` 原子指向完整 generation，不向 generic `indexes/search` 双写。只保留 active generation 与最近两个旧 generation；Windows 占用导致的删除失败留待下一次提交重试。 |
 | 所有 query 入口有统一硬边界 | MCP、Sidecar、Broker、Generic、Artifact、Generated、Handbook 与渐进读取统一接受最多 2000 字符、24 个工作词；超限在搜索 / 读取前拒绝。durable audit / diagnostic 只保存 `query_hash`（`sha256:` + 64 位十六进制）、`query_length`、`term_count`，不保存 raw query。 |
-| Generated 搜索有硬上界且 scope 精确 | `generated_route_search.v8` 只进入调用者当前获权的 owner / exact scope / member partitions；中央 workspace / project 查询只访问 `required_governed_scope_refs` 对应的 `scope:{ref}:acl:{version}:lifecycle:{epoch}` partitions，不从全局 shared 粗召回跨项目候选。全请求最多扫描 256 个 candidate，scanned / total hint / `truncated` 只按当前授权分区计算，旧 ACL/lifecycle 候选不占窗口；随后逐项校验 exact Manifest、head、grant、revision/hash。 |
+| Generated 搜索有硬上界且 scope 精确 | `generated_route_search.v9` 只进入调用者当前获权的 owner / exact scope / access-principal partitions；中央 workspace / project 查询只访问 `required_governed_scope_refs` 对应的 `scope:{ref}:acl:{version}:lifecycle:{epoch}` partitions，不从全局 shared 粗召回跨项目候选。全请求最多扫描 256 个 candidate，scanned / total hint / `truncated` 只按当前授权分区计算，旧 ACL/lifecycle 候选不占窗口；随后逐项校验 exact Manifest、head、grant、revision/hash。 |
 | 聚合契约不混淆计数或故障 | `/resources/search` 用 `source_statistics.generic / artifact / generated` 分别报告 status、reason、retryable、budget、scanned、truncated 与 index kind；generic budget=240，Artifact/Generated=256，只有 Generated 增加 total hint；顶层 `truncated` 为三者 OR。任一面不可用时顶层为 `partial + partial_reasons`，健康面结果仍返回；`/resources/search-meta` 同样逐面报告，partial 响应不缓存。 |
-| User Handbook 独立且有界 | `user_collaboration_handbook_index.v7` 只有全局 immutable postings generation 与 state pointer，不存在 per-owner JSON、旧 reader 或兼容 fallback。每个 `latest_owner / latest_owner_confirmed / active latest_shared` 当前 exact revision 独立形成一个 `hdoc`，历史 revision 不索引但仍可 exact-read；term posting 每个 document 只存一次，权限另存 `partition -> document`。owner 私有查询进入 `owner:<owner>`，共享查询进入当前获权且编码 `scope_ref + acl_version + lifecycle_epoch` 的 `shared-owner-scope` / `shared-scope` partitions。每请求最多 256 candidates，scanned / total hint / `truncated` 只按当前授权分区计算；返回前逐项复核当前 canonical head、revision/hash、grant 与 scope。坏或超大单 revision 只隔离并计数，正文仍位于 Generated revision。本机 `local_user_handbook_index.v3` 是 Sidecar 直查的独立 owner-only 平面，document 固定 scope refs 并在指定 scope 时 exact 过滤，不经过中央 HTTP；中央分支不可用时融合结果为 partial，并标记本机候选的新鲜度未核验。 |
+| User Handbook 独立且有界 | `user_collaboration_handbook_index.v8` 只有全局 immutable postings generation 与 state pointer，不存在 per-owner JSON、旧 reader 或兼容 fallback。每个 `latest_owner / latest_owner_confirmed / active latest_shared` 当前 exact revision 独立形成一个 `hdoc`，历史 revision 不索引但仍可 exact-read；term posting 每个 document 只存一次，权限另存 `partition -> document`。owner 私有查询进入 `owner:<owner>`，共享查询进入当前获权且编码 `scope_ref + acl_version + lifecycle_epoch` 的 `shared-owner-scope` / `shared-scope` partitions。每请求最多 256 candidates，scanned / total hint / `truncated` 只按当前授权分区计算；返回前逐项复核当前 canonical head、revision/hash、grant 与 scope。坏或超大单 revision 只隔离并计数，正文仍位于 Generated revision。本机 `local_user_handbook_index.v3` 是 Sidecar 直查的独立 owner-only 平面，document 固定 scope refs 并在指定 scope 时 exact 过滤，不经过中央 HTTP；中央分支不可用时融合结果为 partial，并标记本机候选的新鲜度未核验。 |
 | 通用资源与 Design 主路径是 `/resources/search` | 正式实现不提供 `/resources/list` 作为搜索或诊断入口；轻量版本探针使用 `/resources/search-meta`。User Knowledge Card 不进入该索引，只能经 Handbook 专用 search/read/resolve。 |
 | 权限先于 rerank | 不可发现资源不能进入候选集，也不能进入 LLM rerank。 |
 | generation 原子切换 | 通用与 Generated 各自在后台构建并校验完整 generation 后才替换自己的 `current.json`；使用端不会读到 clear/rebuild 的中间状态。 |
 | 候选优先 hydrate | 每个搜索分支先从自己的有界 index 召回 id，再定点读取 compact doc / cview / Manifest；不能逐请求 `list_resources()`、扫描 Generated catalog 或扫描全部 docs。 |
 | 搜索请求只读 | search、search-meta、users inspect 只读取当前 pointer / postings / compact docs；单面 index 缺失时该面返回 `index_unavailable`，聚合响应显式 partial，不能在请求内遍历 authority 或调用 rebuild。启动与 Broker maintenance 负责构建、完整性校验和原子切换。 |
-| producer evidence 不被治理覆盖 | Generic Resource 在 Central Steward 首次改写 `content_index` 前，把 producer 提交的有界 summary / tags / intents / examples 固定到 `central_source_content_index`；`central_search.v8` 同时索引 producer evidence 与治理后字段，既不丢最初可发现性，也不保存正文。 |
+| producer evidence 不被治理覆盖 | Generic Resource 在 Central Steward 首次改写 `content_index` 前，把 producer 提交的有界 summary / tags / intents / examples 固定到 `central_source_content_index`；`central_search.v9` 同时索引 producer evidence 与治理后字段，既不丢最初可发现性，也不保存正文。 |
 
-统一稀疏倒排契约为：每个 document 最多 96 个词，每个字段最多 24 个词；中文只保留完整短词与 2/3/4-gram，不保存单字，不生成任意 5～8 字子串；英文只保留完整 token。标题、类型/Route、tag、intent、module/object key、摘要、例子按字段 round-robin 合并，长摘要不能挤掉高价值字段。`searchable_text` 或 compact projection 可以保留更多有界文本用于候选复核和排序，但不会全部展开成 posting。
+统一稀疏倒排契约为：每个 document 最多 64 个词，每个字段最多 16 个词；中文只保留完整短词与 2/3/4-gram，不保存单字，不生成任意 5～8 字子串；英文只保留完整 token。标题、类型/Route、tag、intent、问题类型和 module/object key 等强字段按 round-robin 合并；摘要、例子、适用说明和正文摘录只用于候选复核、展示与二次排序，不展开成 posting。
 
-唯一 schema 版本是：Generic `central_search.v8`、Design Generated `generated_route_search.v8`、Artifact Registry `central_artifact_registry.v12`、User Handbook `user_collaboration_handbook_index.v7`、本机 Handbook `local_user_handbook_index.v3`。任何其它 pointer、generation、Artifact DB 或 Handbook schema 都直接 fail-fast / reset，不存在兼容 reader。
+唯一 schema 版本是：Generic `central_search.v9`、Design Generated `generated_route_search.v9`、Artifact Registry `central_artifact_registry.v12`、User Handbook `user_collaboration_handbook_index.v8`、本机 Handbook `local_user_handbook_index.v3`。任何其它 pointer、generation、Artifact DB 或 Handbook schema 都直接 fail-fast / reset，不存在兼容 reader。
+
+Generic generation 的 catalog version 只由真实可搜索字段构成，Project 的 `updated_at` 不参与版本；相同 workspace 的重复 ensure 是语义 no-op，不写 Project、不重建索引。每次成功发布后立即 best-effort 保留 active + 最近两个 generation，Windows 慢 reader 占用文件时允许本次删除失败、下轮维护重试。中央 maintenance 轮询只有在实际处理 job、重建索引或发生错误时写审计；`processed=0 + index=current/empty` 不落审计，避免每两秒刷一条空记录。
 
 `/resources/search` 的每个 Generic、Artifact 与 Design Generated 候选都携带 `exact_resource_selector.v1`。selector 分别固定 Manifest/content digest、cart+cview+record/view revision+scope+digest、canonical revision+scope/grant+digest；inspect / access check / read / pack 必须原样回传。裸中央 resource id、字段不闭合或 stale selector 一律 fail-closed，不能自动前进到最新版本或其它 grant。
 
@@ -349,12 +351,12 @@ Design Route 的中央写入口统一使用公共 Generated Change Proposal enve
 
 | Route | 中央服结构 | LLM 治理对象 | 快速搜索索引 |
 |---|---|---|---|
-| `project_context_assets` | 外部文件只写 `artifact-registry/artifact-registry.db` 的 cart/source binding 与独立 Route 1 cview；不双写 Generic `resources/projects/users/capabilities/timeline/indexes/search`。 | exact cview revision 的 Artifact Steward projection；不改 identity、digest 或 ACL。 | Artifact SQLite sparse postings + independent permission partitions；Broker 搜索层聚合，不进入 Generic `central_search.v8`。 |
+| `project_context_assets` | 外部文件只写 `artifact-registry/artifact-registry.db` 的 cart/source binding 与独立 Route 1 cview；不双写 Generic `resources/projects/users/capabilities/timeline/indexes/search`。 | exact cview revision 的 Artifact Steward projection；不改 identity、digest 或 ACL。 | Artifact SQLite sparse postings + independent permission partitions；Broker 搜索层聚合，不进入 Generic `central_search.v9`。 |
 | `user_distillation` | canonical `resources/generated/{canonical_resource_id}/manifest.json` + 同目录的完整 revisions、revision-access 与 named heads；`indexes/user-handbook/state.json` 指向 v5 全局 immutable postings generation，SQLite 内按当前可见 exact revision 分 document。 | User Knowledge Card、owner confirm / share command 和 compact evidence；不含聊天原文。Review durable receipt 只保存 selector/hash。 | Handbook 通过 owner / versioned shared-owner-scope / shared-scope ACL partitions 按 card type、work domain、term、problem、question、component role 有界召回并逐项复核当前授权；不写入通用 `/resources/search`。owner mutation 物理清除整个 Handbook generation；delete / delete_evidence 只有清除成功后才完成中央 purge。 |
-| `design_thinking` | canonical `resources/generated/{canonical_resource_id}/manifest.json` + 同目录的完整 revisions、revision-access 与 named heads；外部 Artifact 仍在 Artifact Plane。 | 公共 envelope 内的 Design Proposal、canonical Note 和 compact artifact members；跨窗口 / Agent 合并，不读取原始聊天。 | `generated_route_search.v8` 的独立 `indexes/generated-route-search/design_thinking/` generation：per-canonical docs + sparse term/contributor postings + independent owner/versioned exact scope/member partitions，固定 256 candidate budget；外部 Artifact 使用自身 cview search index。 |
+| `design_thinking` | canonical `resources/generated/{canonical_resource_id}/manifest.json` + 同目录的完整 revisions、revision-access 与 named heads；外部 Artifact 仍在 Artifact Plane。 | 公共 envelope 内的 Design Proposal、canonical Note 和 compact artifact members；跨窗口 / Agent 合并，不读取原始聊天。 | `generated_route_search.v9` 的独立 `indexes/generated-route-search/design_thinking/` generation：per-canonical docs + sparse term/contributor postings + independent owner/versioned exact scope/access-principal partitions，固定 256 candidate budget；外部 Artifact 使用自身 cview search index。 |
 | `progress_statistics` | Work Package Note 使用 canonical generated revisions；`projects/{project_id}/work/` 保存 Catalog 和可重建项目视图。 | Catalog Proposal、Work Package Contribution、canonical Note 和 compact rollup。 | `by_project`、`by_feature`、`by_work_package`、`by_status`、`lexical`。 |
 
-Generated 主搜索 route 采用显式 allowlist，当前只有 `design_thinking`。`user_distillation` 的 commit、单卡 control 和多卡 batch 不生成 `indexes/generated-route-search/user_distillation` 或空 pointer；其 catalog/feed 是同步事实，Handbook v7 全局 per-visible-revision sparse postings generation 才是产品召回层。
+Generated 主搜索 route 采用显式 allowlist，当前只有 `design_thinking`。`user_distillation` 的 commit、单卡 control 和多卡 batch 不生成 `indexes/generated-route-search/user_distillation` 或空 pointer；其 catalog/feed 是同步事实，Handbook v8 全局 per-visible-revision sparse postings generation 才是产品召回层。
 
 Central Steward LLM 是中央服治理流程，不是 Route。它消费各 Route 产出的 manifest、summary、tags、route hint、quality signal，以及工程层按候选和片段上限提供的已授权生成内容，负责视图分流、风险、去重和维护建议；它不直接读取项目源文件、用户私有外部正文或聊天原文。
 
@@ -777,7 +779,7 @@ project_identity_required_for_project_view
 | `timeline/maintenance_jobs` | 写入风险复核、重复合并 proposal、官方资源候选、结构化维护动作和 pending 重试任务。 |
 | `capabilities/` | 仅当 `central_view_route=capabilities` 时同步能力记录。 |
 | `resources/authorized_summaries` | 如果 snapshot policy 允许，并且 summary 存在，写授权摘要快照。 |
-| `indexes/search/generations/{catalog_version}-{permission_version}/docs/*.jsonl` | `central_search.v8` compact search doc，一行一个资源；同 generation 还包含 sparse posting + independent ACL partition 的 `acl_search.sqlite3`、`user_inspect.sqlite3` 与 query hints。 |
+| `indexes/search/generations/{catalog_version}-{permission_version}/docs/*.jsonl` | `central_search.v9` compact search doc，一行一个资源；同 generation 还包含 sparse posting + independent ACL partition 的 `acl_search.sqlite3`、`user_inspect.sqlite3` 与 query hints。 |
 | generation 内 `by_project` | 当资源具有已验证 project governed scope 或 official project binding 时重建。 |
 | generation 内 `by_user` | 按 owner_user_id 重建。 |
 | generation 内 `by_tag` / `by_intent` / `by_type` | 按 LLM 归一后的 tags、intents、resource_type 重建薄索引。 |
@@ -812,7 +814,7 @@ timeline/maintenance_jobs 写 central_steward_retry_classification
 | 项目边界 | `projects` 不等于 public project；公共项目仍需负责人确认。 |
 | 失败保护 | 缺 key、调用失败、schema 非法、低置信度时资源 pending，不做错误分类。 |
 | 审计 | 每次分类、重排、风险、重复、维护建议都会写 steward action。 |
-| 索引联动 | 通用 Resource 成功分类后会构建完整 `central_search.v8` immutable generation（compact docs、每 resource 一份 project/user/type/tag/intent/question/lexical sparse postings、独立 ACL partitions、user inspect、query hints 与 version），校验后切换 `current.json` 并重建 overview；这不表示 Artifact、Generated Design 或 User Handbook 写入同一索引。 |
+| 索引联动 | 通用 Resource 成功分类后会构建完整 `central_search.v9` immutable generation（compact docs、每 resource 一份 project/user/type/tag/intent/question/lexical sparse postings、独立 ACL partitions、user inspect、query hints 与 version），校验后切换 `current.json` 并重建 overview；这不表示 Artifact、Generated Design 或 User Handbook 写入同一索引。 |
 | Schema 强校验 | 引入 JSON Schema 子集校验，覆盖 required、type、enum、number range、minItems、minLength 和嵌套 items。 |
 | 推荐与读取风险策略 | 支持 examples、central_recommend_reason、applicability、anti_applicability；风险资源会降权、候选 payload 要求确认，高风险资源阻断非摘要读取和 snapshot fallback。 |
 | 重复保护 | duplicate_hint 只能保留现有资源 ID，不让模型凭空引用不存在资源，并生成带 alias / supersedes / tombstone candidate 的 merge proposal 维护任务。 |

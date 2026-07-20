@@ -34,6 +34,43 @@ from shared_context.plugin.artifact_registry import artifact_route_view_id
 MEMBER_DIGEST = sha256_text("artifact")
 
 
+def _page_metadata(
+    content: str,
+    *,
+    start_line: int,
+    end_line: int,
+    total_lines: int,
+    at_source_end: bool,
+) -> dict:
+    return {
+        "truncated": not at_source_end,
+        "source_complete": True,
+        "content_complete": start_line == 1 and at_source_end,
+        "at_source_end": at_source_end,
+        "total_lines": total_lines,
+        "next_start_line": 0 if at_source_end else end_line + 1,
+        "returned_bytes": len(content.encode("utf-8")),
+        "source_total_bytes": len(content.encode("utf-8")),
+    }
+
+
+def _full_text_metadata(content: str) -> dict:
+    total_lines = len(content.splitlines())
+    return {
+        **_page_metadata(
+            content,
+            start_line=1,
+            end_line=total_lines,
+            total_lines=total_lines,
+            at_source_end=True,
+        ),
+        "start_line": 1,
+        "end_line": total_lines,
+        "continuation_required": False,
+        "must_not_infer_source_end": False,
+    }
+
+
 def _gz_proposal(scope_ref: str, acl_version: int, lifecycle_epoch: int, **kwargs) -> dict:
     value = _proposal(**kwargs)
 
@@ -278,14 +315,16 @@ def test_design_member_http_search_progressive_read_and_fail_closed(
         assert availability["parent_body_read"] is False
 
         def fake_owner_read(_binding, _requester, *, operation: str, **_kwargs):
+            content = "# Damage Pipeline\n\nMEMBER_BODY_ONLY_TOKEN"
             return {
                 "status": "readable_now",
                 "resource_id": _binding["canonical_view_id"],
                 "content_hash": MEMBER_DIGEST,
                 "operation": operation,
                 "loaded_mode": operation,
-                "content": "# Damage Pipeline\n\nMEMBER_BODY_ONLY_TOKEN",
+                "content": content,
                 "source_boundary": "owner_side_read_through",
+                **_full_text_metadata(content),
             }
 
         monkeypatch.setattr(
@@ -412,6 +451,7 @@ def test_design_member_sidecar_and_mcp_strict_echo(
             "loaded_mode": "full_text",
             "source_boundary": "owner_side_read_through",
             "content_loaded": True,
+            **_full_text_metadata("MEMBER_BODY_ONLY_TOKEN"),
         },
         "parent_body_read": False,
     }
@@ -588,7 +628,7 @@ def test_design_artifact_ingress_rejects_unsafe_member_display_before_command(
         ),
         (
             "full_text",
-            {},
+            {"start_line": 2, "line_count": 2},
             {
                 "status": "readable_now",
                 "resource_id": "cview_member",
@@ -597,6 +637,17 @@ def test_design_artifact_ingress_rejects_unsafe_member_display_before_command(
                 "content": "body",
                 "content_hash": MEMBER_DIGEST,
                 "source_boundary": "owner_side_read_through",
+                **_page_metadata(
+                    "body",
+                    start_line=2,
+                    end_line=2,
+                    total_lines=4,
+                    at_source_end=False,
+                ),
+                "start_line": 2,
+                "end_line": 2,
+                "continuation_required": True,
+                "must_not_infer_source_end": True,
             },
         ),
         (
@@ -613,6 +664,16 @@ def test_design_artifact_ingress_rejects_unsafe_member_display_before_command(
                 "content": "2: workflow",
                 "content_hash": MEMBER_DIGEST,
                 "source_boundary": "owner_side_read_through",
+                **_page_metadata(
+                    "2: workflow",
+                    start_line=1,
+                    end_line=2,
+                    total_lines=2,
+                    at_source_end=True,
+                ),
+                "total_match_count": 1,
+                "search_complete": True,
+                "must_not_infer_no_more_matches": False,
             },
         ),
         (
@@ -633,6 +694,15 @@ def test_design_artifact_ingress_rejects_unsafe_member_display_before_command(
                 "content": "2: two\n3: three",
                 "content_hash": MEMBER_DIGEST,
                 "source_boundary": "owner_side_read_through",
+                **_page_metadata(
+                    "2: two\n3: three",
+                    start_line=2,
+                    end_line=3,
+                    total_lines=3,
+                    at_source_end=True,
+                ),
+                "range_complete": True,
+                "must_not_infer_source_end": False,
             },
         ),
     ],

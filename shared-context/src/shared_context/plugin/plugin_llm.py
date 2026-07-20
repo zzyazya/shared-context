@@ -19,7 +19,7 @@ from .llm_budget import (
 )
 
 CLIENT_EXTRACTION_SCHEMA_VERSION = "client_extraction.v1"
-CLIENT_EXTRACTION_PROMPT_REVISION = "local_context_asset_enrichment.prompt.v2"
+CLIENT_EXTRACTION_PROMPT_REVISION = "local_context_asset_enrichment.prompt.v3"
 
 
 class PluginLLMError(RuntimeError):
@@ -303,8 +303,14 @@ def plugin_extraction_json(task: str, payload: dict[str, Any], timeout: float | 
                         },
                         "rules": {
                             "summary": "一句话说明它能帮 Agent 做什么；不要声称已上传或已共享。",
-                            "tags": "3-8 个稳定短标签，优先复用 deterministic.tags。",
-                            "intents": "1-5 个用户任务意图，优先复用 deterministic.intents。",
+                            "tags": (
+                                "3-8 个可直接用于搜索召回的稳定领域词、对象名或常用别名；"
+                                "优先复用 deterministic.tags，禁止工作、任务、文件、项目等泛词。"
+                            ),
+                            "intents": (
+                                "1-5 个可直接匹配用户搜索的‘动作 + 对象’短任务意图；"
+                                "优先复用 deterministic.intents，不写完整说明句、背景句或功能词。"
+                            ),
                             "examples": "0-3 个短使用场景。",
                             "project_context_role": "只能基于本材料判断；证据不足用 uncertain_project_context。",
                             "project_binding_evidence": "列出 1-5 条短证据，不复制长正文。",

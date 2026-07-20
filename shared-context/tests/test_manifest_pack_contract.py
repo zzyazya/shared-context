@@ -21,10 +21,18 @@ from shared_context.plugin.artifact_registry import (
 from shared_context.plugin.sidecar import LocalSidecar
 
 
+def deliver_workspace_events(sidecar: LocalSidecar) -> None:
+    sidecar.drain_context_event_outbox_once(
+        limit=32,
+        respect_background_admission=False,
+    )
+
+
 def test_manifest_registry_does_not_store_default_raw_text(tmp_path: Path) -> None:
     project = make_project(tmp_path)
     sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
     sidecar.setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
+    deliver_workspace_events(sidecar)
 
     registry_text = (tmp_path / "home" / "resources.local.json").read_text(encoding="utf-8")
     data = json.loads(registry_text)
@@ -39,6 +47,7 @@ def test_list_and_inspect_return_manifest_only(tmp_path: Path) -> None:
     project = make_project(tmp_path)
     sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
     sidecar.setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
+    deliver_workspace_events(sidecar)
 
     listed = sidecar.recommend_context_resources(query="Chinese", workspace_path=str(project))
     ids = resource_ids(listed)
@@ -57,6 +66,7 @@ def test_context_pack_delegates_current_workspace_files_to_agent_tools(tmp_path:
     project = make_project(tmp_path)
     sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
     sidecar.setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
+    deliver_workspace_events(sidecar)
     ids = resource_ids(sidecar.recommend_context_resources(query="Chinese", workspace_path=str(project)))
 
     packed = sidecar.get_context_pack(ids[:1], task="继续实现", workspace_path=str(project), activation="confirmed_by_user")
@@ -78,6 +88,7 @@ def test_read_context_resource_points_current_workspace_files_to_agent_tools(tmp
     project = make_project(tmp_path)
     sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
     sidecar.setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
+    deliver_workspace_events(sidecar)
     ids = resource_ids(sidecar.recommend_context_resources(query="Chinese", workspace_path=str(project)))
 
     searched = sidecar.read_context_resource(ids[0], operation="search", query="UNIQUE_FULL_BODY", workspace_path=str(project))
@@ -106,6 +117,7 @@ def test_context_pack_applies_max_tokens_budget(tmp_path: Path) -> None:
     project = make_project(tmp_path)
     sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
     sidecar.setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
+    deliver_workspace_events(sidecar)
     ids = resource_ids(sidecar.recommend_context_resources(query="Chinese", workspace_path=str(project)))
     resource = sidecar.state.find_resource(ids[0])
     assert resource is not None
@@ -127,6 +139,62 @@ def test_context_pack_applies_max_tokens_budget(tmp_path: Path) -> None:
     assert packed["estimated_tokens"] <= packed["max_tokens"]
 
 
+def test_context_pack_cannot_present_one_remote_page_as_complete_source(
+    tmp_path: Path,
+) -> None:
+    project = make_project(tmp_path)
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.setup_workspace(
+        str(project),
+        user_id="gz1270",
+        confirmed_by_user=True,
+    )
+    deliver_workspace_events(sidecar)
+    resource = sidecar.state.find_resource(
+        resource_ids(
+            sidecar.recommend_context_resources(
+                query="Chinese",
+                workspace_path=str(project),
+            )
+        )[0]
+    )
+    assert resource is not None
+    page_content = "line one\nline two"
+    result = ReadResult(
+        "readable_now",
+        resource.resource_id,
+        content=page_content,
+        content_hash=resource.source.last_known_hash,
+        loaded_mode="full_text",
+        source_boundary="owner_side_read_through",
+        truncated=True,
+        source_complete=True,
+        content_complete=False,
+        at_source_end=False,
+        start_line=1,
+        end_line=2,
+        total_lines=100,
+        next_start_line=3,
+        returned_bytes=len(page_content.encode("utf-8")),
+        source_total_bytes=1000,
+    )
+
+    packed = build_context_pack(
+        "读取长文",
+        [(resource, result)],
+        [],
+        max_tokens=2000,
+    )
+
+    assert packed["loaded_resources"][0]["content_complete"] is False
+    assert packed["loaded_resources"][0]["next_start_line"] == 3
+    assert any(
+        "只包含第 1-2 行页面" in item
+        for item in packed["must_not_claim"]
+    )
+    assert "本次仅为一页" in packed["pack"]
+
+
 def test_compact_pack_downgrades_loaded_when_metadata_envelope_cannot_fit(
     tmp_path: Path,
 ) -> None:
@@ -137,6 +205,7 @@ def test_compact_pack_downgrades_loaded_when_metadata_envelope_cannot_fit(
         user_id="gz1270",
         confirmed_by_user=True,
     )
+    deliver_workspace_events(sidecar)
     resource_id = resource_ids(
         sidecar.recommend_context_resources(
             query="Chinese",
@@ -229,6 +298,7 @@ def test_local_only_route1_uses_aview_and_rejects_bare_artifact_base(
         user_id="gz1270",
         confirmed_by_user=True,
     )
+    deliver_workspace_events(sidecar)
 
     listed = sidecar.recommend_context_resources(
         query="Chinese",
@@ -331,6 +401,7 @@ def test_local_workspace_aview_cannot_cross_enabled_workspaces(
         user_id="gz1270",
         confirmed_by_user=True,
     )
+    deliver_workspace_events(sidecar)
     listed_a = sidecar.recommend_context_resources(
         query="alpha-exclusive-token",
         workspace_path=str(project_a),

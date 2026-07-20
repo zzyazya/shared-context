@@ -522,6 +522,36 @@ class TeamBroker:
         )
         return result
 
+    def set_project_access(
+        self,
+        project_id: str,
+        *,
+        access_mode: str,
+        allowed_user_ids: list[str],
+        actor: Identity,
+    ) -> dict[str, Any]:
+        result = self.project_service.set_access(
+            project_id,
+            access_mode=access_mode,
+            allowed_user_ids=allowed_user_ids,
+            actor=actor,
+        )
+        allowed = result.get("status") == "ok"
+        self._audit(
+            "set_project_access",
+            actor.user_id,
+            project_id,
+            "allow" if allowed else "deny",
+            "project_access_and_scope_set"
+            if allowed
+            else str(result.get("reason", "project_access_denied")),
+            {
+                "access_mode": access_mode,
+                "allowed_user_ids": allowed_user_ids,
+            },
+        )
+        return result
+
     def team_admin_user_ids(self) -> list[str]:
         raw_ids: list[str] = []
         raw_ids.extend(split_ids(os.environ.get("SHARED_CONTEXT_TEAM_ADMINS", "")))
@@ -559,17 +589,35 @@ class TeamBroker:
         """Broker-worker-only Generic maintenance entry point."""
 
         result = self.registry.run_maintenance_jobs(limit=limit)
-        self._audit(
-            "run_maintenance_jobs",
-            "central_worker",
-            "maintenance",
-            "allow",
-            "internal_maintenance_jobs_processed",
-            {
-                "limit": limit,
-                "processed": len(result.get("processed", [])),
-            },
+        processed_count = len(result.get("processed", []))
+        search_index = dict(result.get("search_index", {}))
+        rebuilt = bool(search_index.get("rebuilt", False))
+        failed = (
+            result.get("status") == "error"
+            or search_index.get("status") == "error"
         )
+        if processed_count or rebuilt or failed:
+            self._audit(
+                "run_maintenance_jobs",
+                "central_worker",
+                "maintenance",
+                "deny" if failed else "allow",
+                (
+                    "internal_maintenance_error"
+                    if failed
+                    else "internal_maintenance_index_rebuilt"
+                    if rebuilt and not processed_count
+                    else "internal_maintenance_jobs_processed"
+                ),
+                {
+                    "limit": limit,
+                    "processed": processed_count,
+                    "search_index_status": str(
+                        search_index.get("status", "")
+                    ),
+                    "search_index_rebuilt": rebuilt,
+                },
+            )
         return result
 
     def read_authorized_artifact_binding(
@@ -583,6 +631,7 @@ class TeamBroker:
         line_count: int = 80,
         max_results: int = 20,
         nonce: str = "",
+        progressive: bool = False,
     ) -> dict[str, Any]:
         if operation == "search":
             validate_search_query(
@@ -622,7 +671,8 @@ class TeamBroker:
             }
         request = (
             {"load_mode": operation}
-            if operation in {"summary", "full_text"} and not query
+            if operation == "summary"
+            or (operation == "full_text" and not progressive and not query)
             else {
                 "operation": operation,
                 "query": query,
@@ -723,6 +773,24 @@ class TeamBroker:
                 "resource_id": canonical_id,
                 "operation": operation,
                 "reason": f"owner_http_unavailable:{type(exc).__name__}",
+            }
+        if str(result.get("reason", "")) == (
+            "owner_read_capability_artifact_binding_mismatch"
+        ):
+            # The central selector passed authorization, but the Owner
+            # Sidecar no longer has the exact same installed projection.  Do
+            # not misreport this as missing permission or leak the internal
+            # capability invariant to a normal consumer.  The immutable
+            # selector is never advanced here; a fresh search is required.
+            return {
+                "status": "stale",
+                "resource_id": str(capability["canonical_view_id"]),
+                "operation": operation,
+                "reason": "artifact_source_version_synchronizing",
+                "retryable": True,
+                "retry_after_seconds": 5,
+                "indexed_summary_available": True,
+                "next_action": "refresh_resource_search",
             }
         if result.get("status") == "readable_now" and result.get("content_hash") != capability["full_content_digest"]:
             return {

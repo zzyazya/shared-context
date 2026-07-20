@@ -7,17 +7,23 @@ from pathlib import Path
 import pytest
 
 from shared_context.contracts.governance import GovernedScopeDirectory
+from shared_context.contracts.models import LocalPolicies
 from shared_context.contracts.utils import now_iso
 from shared_context.plugin.artifact_inbox import ArtifactInbox, safe_result
 from shared_context.plugin.artifact_registry import LocalArtifactRegistry
 from shared_context.plugin.artifact_provenance import transcript_artifact_observations
 from shared_context.plugin.design_thinking.artifacts import (
+    DesignArtifactInboxObserver,
     DesignArtifactIndexer,
     deactivate_artifact_member,
     stable_member_id,
 )
 from shared_context.plugin.design_thinking.llm import DesignThinkingLLMError
-from shared_context.plugin.llm_budget import LLMDeadlineExceeded, LLMQuotaExceeded
+from shared_context.plugin.llm_budget import (
+    LLMDeadlineExceeded,
+    LLMQuotaExceeded,
+    LLMStartWindowInsufficient,
+)
 from shared_context.plugin.sidecar import LocalSidecar
 from shared_context.plugin.state import LocalState
 
@@ -210,6 +216,236 @@ def test_codex_transcript_extracts_only_apply_patch_document_headers(tmp_path: P
     assert "SECRET_PATCH_BODY" not in json.dumps(observations, ensure_ascii=False)
 
 
+def test_local_sidecar_backfills_codex_design_documents_into_route2_artifacts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = tmp_path / "project"
+    document = project / "docs" / "current.md"
+    document.parent.mkdir(parents=True)
+    document.write_text(
+        "# 当前战斗框架\n\n本文定义当前系统边界和模块协作方式。",
+        encoding="utf-8",
+    )
+    codex_root = tmp_path / "codex-sessions"
+    transcript = codex_root / "2026" / "07" / "session.jsonl"
+    transcript.parent.mkdir(parents=True)
+    timestamp = now_iso()
+    rows = [
+        {
+            "timestamp": timestamp,
+            "type": "session_meta",
+            "payload": {"cwd": str(project)},
+        },
+        {
+            "timestamp": timestamp,
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": "整理当前战斗框架方案。",
+                    }
+                ],
+            },
+        },
+        {
+            "timestamp": timestamp,
+            "type": "event_msg",
+            "payload": {
+                "type": "task_started",
+                "started_at": timestamp,
+                "turn_id": "turn-1",
+            },
+        },
+        {
+            "timestamp": timestamp,
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "name": "apply_patch",
+                "input": (
+                    "*** Begin Patch\n"
+                    f"*** Add File: {document}\n"
+                    "+SECRET_PATCH_BODY\n"
+                    "*** End Patch"
+                ),
+            },
+        },
+        {
+            "timestamp": timestamp,
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "completed_at": timestamp,
+                "turn_id": "turn-1",
+                "last_agent_message": "当前战斗框架方案已经整理完成。",
+            },
+        },
+    ]
+    transcript.write_text(
+        "\n".join(json.dumps(item, ensure_ascii=False) for item in rows) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SHARED_CONTEXT_CODEX_SESSIONS_ROOT", str(codex_root))
+    monkeypatch.setenv(
+        "SHARED_CONTEXT_CLAUDE_PROJECTS_ROOT",
+        str(tmp_path / "claude-missing"),
+    )
+    monkeypatch.setenv(
+        "SHARED_CONTEXT_CURSOR_STORAGE_ROOT",
+        str(tmp_path / "cursor-missing"),
+    )
+
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    identity = sidecar.state.register_identity("gz1270", team_id="weiguang")
+    workspace = sidecar.state.enable_workspace(project, workspace_id="weiguang")
+    sidecar.state.save_policies(
+        LocalPolicies(
+            route_enabled=True,
+            workspace_index_enabled=True,
+            artifact_index_enabled=True,
+            upload_enabled=False,
+            team_broker_enabled=False,
+        )
+    )
+
+    observers = sidecar.conversation_runtime.artifact_observers
+    assert set(observers) == {"design_thinking", "user_distillation"}
+    design_observer = observers["design_thinking"].__self__
+    assert isinstance(design_observer, DesignArtifactInboxObserver)
+    assert design_observer.inbox is sidecar.artifact_inbox
+    route = next(
+        item
+        for item in sidecar.route_registry.all_routes()
+        if item.route_scope == "design_thinking"
+    )
+    assert route.artifact_indexer.inbox is sidecar.artifact_inbox
+
+    sidecar.conversation_runtime.ensure_adoption(
+        route_scope="design_thinking",
+        identity=identity,
+        workspace=workspace,
+        lookback_days=30,
+        policy_epoch="route2-history-artifact-regression",
+    )
+    first = sidecar.conversation_runtime.reconcile(
+        route_scope="design_thinking",
+        identity=identity,
+        workspace=workspace,
+    )
+    inbox_data = sidecar.state.store.read_json(
+        sidecar.state.paths.artifact_inbox_index,
+        {"items": {}},
+    )
+    assert first["status"] == "ok"
+    assert len(inbox_data["items"]) == 1
+    observation = next(iter(inbox_data["items"].values()))
+    assert observation["relative_path"] == "docs/current.md"
+    assert observation["status"] == "pending"
+    assert observation["absolute_path_stored"] is False
+    assert observation["patch_content_stored"] is False
+
+    route.llm.analyzer = lambda payload: {
+        "results": [
+            {
+                "binding_id": item["binding_id"],
+                "preview_digest": item["preview_digest"],
+                "decision": "relevant",
+                "reason": "regression fixture keeps the design window",
+            }
+            for item in payload.get("windows", [])
+        ]
+    }
+    triage = route._drain_history_triage_batch(
+        identity,
+        workspace,
+        execution_guard=lambda: None,
+    )
+    assert triage["status"] == "ok"
+
+    projections = sidecar.conversation_runtime.claim_projection_batch(
+        route_scope="design_thinking",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )
+    assert len(projections) == 1
+    projection_text = json.dumps(projections[0], ensure_ascii=False)
+    assert projections[0]["artifact_candidate_refs"] == [
+        {
+            "artifact_candidate_ref": observation["observation_id"],
+            "display_role": "design_document_candidate",
+        }
+    ]
+    assert str(project) not in projection_text
+    assert "SECRET_PATCH_BODY" not in projection_text
+
+    def classify(payload):
+        return {
+            "results": [
+                {
+                    "observation_id": payload["documents"][0][
+                        "observation_id"
+                    ],
+                    "artifact_disposition": "standalone_resource",
+                    "reason": "长期系统框架当前方案",
+                    "confidence": 0.96,
+                    "design_domain": "technology",
+                    "object_kind": "framework",
+                    "object_level": "framework",
+                    "standalone_value": "high",
+                    "parent_object_key": "",
+                    "parent_canonical_name": "",
+                    "design_object_key": "combat-framework",
+                    "canonical_name": "战斗框架",
+                    "object_aliases": ["当前战斗框架"],
+                    "covered_object_keys": [],
+                    "summary": "当前战斗框架定义系统边界和模块协作方式。",
+                    "module_terms": ["战斗框架"],
+                    "tags": ["系统框架"],
+                    "intents": ["当前方案"],
+                    "examples": [],
+                    "document_role": "current_spec",
+                    "lifecycle_state": "current",
+                    "scope_relation": "current_scope",
+                }
+            ]
+        }
+
+    monkeypatch.setattr(
+        "shared_context.plugin.design_thinking.artifacts.design_artifact_batch_json",
+        classify,
+    )
+    indexed = route.artifact_indexer.process_pending(
+        identity,
+        workspace,
+        sidecar.state.get_policies(),
+    )
+    assert indexed["status"] == "ok"
+    assert len(indexed["local_artifact_ids"]) == 1
+    views = sidecar.state.list_artifact_views()
+    assert [item.source.metadata["route_scope"] for item in views] == [
+        "design_thinking"
+    ]
+    assert views[0].source.relative_path == "docs/current.md"
+
+    repeated = sidecar.conversation_runtime.reconcile(
+        route_scope="design_thinking",
+        identity=identity,
+        workspace=workspace,
+    )
+    repeated_inbox = sidecar.state.store.read_json(
+        sidecar.state.paths.artifact_inbox_index,
+        {"items": {}},
+    )
+    assert repeated["status"] == "ok"
+    assert len(repeated_inbox["items"]) == 1
+    assert next(iter(repeated_inbox["items"].values()))["sequence"] == 1
+
+
 def test_design_artifact_indexer_creates_manifest_without_copying_source(monkeypatch, tmp_path: Path) -> None:
     project = tmp_path / "project"
     docs = project / "docs"
@@ -376,6 +612,61 @@ def test_design_artifact_budget_failure_uses_stable_retry_reason(
     assert inbox.pending_count(workspace.workspace_id) == 1
 
 
+def test_design_artifact_short_start_window_continues_without_retry_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    document = project / "技术框架方案.md"
+    document.write_text(
+        "# 技术框架方案\n\n这是足够长且具有明显方案关键词的设计内容。",
+        encoding="utf-8",
+    )
+    state = LocalState(tmp_path / "home", tmp_path / "team")
+    identity = state.register_identity("gz1270", team_id="weiguang")
+    workspace = state.enable_workspace(project, workspace_id="weiguang")
+    inbox = ArtifactInbox(state)
+    inbox.capture_path(
+        workspace,
+        str(document),
+        agent_name="cursor",
+        provenance="agent_after_file_edit_hook",
+        change_kind="modified",
+    )
+
+    def insufficient(_payload):
+        raise LLMStartWindowInsufficient(
+            "maintenance_llm_start_window_insufficient"
+        )
+
+    monkeypatch.setattr(
+        "shared_context.plugin.design_thinking.artifacts.design_artifact_batch_json",
+        insufficient,
+    )
+    result = DesignArtifactIndexer(
+        state,
+        artifact_registry=LocalArtifactRegistry(state.paths.root),
+        scope_directory=GovernedScopeDirectory(state.paths),
+        inbox=inbox,
+    ).process_pending(identity, workspace, state.get_policies())
+
+    assert result["processed"][0]["status"] == "continued"
+    assert result["processed"][0]["reason"] == (
+        "llm_start_window_insufficient"
+    )
+    stored = next(
+        iter(
+            state.store.read_json(
+                inbox.index_path,
+                {"items": {}},
+            )["items"].values()
+        )
+    )
+    assert stored["status"] == "pending"
+    assert stored["last_error"] == ""
+
+
 def test_child_artifact_is_attached_to_parent_without_creating_resource(monkeypatch, tmp_path: Path) -> None:
     project = tmp_path / "project"
     docs = project / "docs"
@@ -498,8 +789,15 @@ def test_production_artifact_classifier_batches_and_groups_documents(monkeypatch
         )
         if resource.resource_type == "design_artifact"
     )
-    assert parent.source.metadata["artifact_members"][0]["binding_display"] == "docs/AIMC2路由11方案.md"
-    assert parent.source.metadata["artifact_members"][0]["artifact_ref"]["artifact_id"] in result["local_artifact_ids"]
+    assert parent.source.metadata["artifact_members"] == []
+    parent_record = LocalArtifactRegistry(state.paths.root).get_route_view(
+        str(parent.source.metadata["artifact_view_id"])
+    )
+    assert parent_record is not None
+    assert parent_record["view_revision"] == 1
+    member = next(iter(members.values()))
+    assert member["binding_display"] == "docs/AIMC2路由11方案.md"
+    assert member["artifact_ref"]["artifact_id"] in result["local_artifact_ids"]
 
 
 def test_invalid_artifact_item_does_not_retry_valid_batch_sibling(monkeypatch, tmp_path: Path) -> None:

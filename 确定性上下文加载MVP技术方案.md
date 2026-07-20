@@ -32,7 +32,7 @@
 |---|---|
 | Team Broker | 内网 HTTP 服务；Generic、Artifact、Generated 三个权威数据面物理隔离。Artifact 使用 SQLite，Generated 使用 WAL 提交控制与不可变对象，Generic 使用 Manifest / 投影文件；业务目录按真实数据懒创建。 |
 | Identity | 选择手填 user_id，但通过 Agent 交互和 Windows prompt 降低心智负担；格式固定为 `gz` + 4 位数字，例如 `gz1270`。 |
-| Endpoint / Workspace | Sidecar 用 deployment bearer 自动登记当前 endpoint。普通 workspace 启用后在中央可用时自动建立 owner-only private project 与 governed scope；公开和新增成员必须显式操作。 |
+| Endpoint / Workspace | Sidecar 用 deployment bearer 自动登记当前 endpoint。普通 workspace 启用后在中央可用时自动建立默认团队可访问、治理状态为 private 的 project 与 governed scope；public 状态、成员角色与访问策略分别管理。 |
 | Read-through | 外部 Artifact 按 exact cview / revision / digest / scope / grant / operation 做 owner-side read-through；授权摘要快照只能作为明确标注的降级内容。 |
 | 安装分发 | 团队 git / svn 拉取工程后，运行 Windows 一键脚本完成安装、默认配置写入、MCP 注册，并后台启动本机 owner Sidecar；只有 central URL 指向本机时才启动中央 Broker。`ctx mcp install` 只负责写配置和注册 MCP。 |
 | 云文档 | 个人产出路由方案未明确，本轮不实现云文档 resolver。 |
@@ -190,7 +190,7 @@ flowchart TD
 6. 所有关键入口和出口都有 PolicyGate 与审计日志。
 7. Route 1 已按项目上下文资产治理落地；代码验收以 `routes/route-1-project-context-assets.md` 为准，旧 `workspace_enabled` 触发型实现不作为兼容对象。
 8. 云文档、统计、设置页 UI 等冻结项不混入当前实现。
-9. 普通 workspace 自动建立 owner-only private project；public project、成员与分享 grant 只能显式扩大。
+9. 普通 workspace 自动建立 team-access private-governance project；public 状态只开启公共治理能力，成员不等于 ACL，受限访问与分享 grant 必须显式设置。
 10. Generic、Artifact、Design、Handbook 四个召回平面、四平面用户概览、本机 / 中央 Handbook selector 和闭合 Design / Generated 读取响应都由当前 health schema map 校验。
 
 ## 8. 参考资料

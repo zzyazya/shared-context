@@ -436,7 +436,7 @@ def test_generated_design_chinese_sentence_search_and_read_are_bounded(
         route_scopes=("design_thinking",),
     )
 
-    assert searched["index_kind"] == "generated_route_search.v8"
+    assert searched["index_kind"] == "generated_route_search.v9"
     assert [item["resource_id"] for item in searched["resources"]] == [
         receipt["canonical_resource_id"]
     ]

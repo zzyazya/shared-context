@@ -45,7 +45,7 @@ from .commit_coordinator import (
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,191}$")
 _TERMINAL_OUTCOMES = {"completed", "review_required", "rejected"}
 _READ_OPERATIONS = {"summary", "search", "line_range", "full_text"}
-GENERATED_SEARCH_INDEX_SCHEMA = "generated_route_search.v8"
+GENERATED_SEARCH_INDEX_SCHEMA = "generated_route_search.v9"
 _GENERATED_SEARCH_CANDIDATE_BUDGET = 256
 _GENERATED_SEARCH_MAX_QUERY_TERMS = SEARCH_QUERY_MAX_TERMS
 _GENERATED_SEARCH_MAX_DOCUMENT_TERMS = SEARCH_DOCUMENT_MAX_TERMS
@@ -2669,8 +2669,11 @@ class CentralGeneratedAssetRepository:
             expected_scope_lifecycle_epoch = int(
                 value.get("expected_scope_lifecycle_epoch", 0) or 0
             )
-            member_user_ids = list(value.get("member_user_ids", []))
-            if self.scope_directory is not None:
+            access_principals = list(value.get("access_principals", []))
+            if (
+                self.scope_directory is not None
+                and principal.team_id != "unknown"
+            ):
                 scope = self.scope_directory.authorize_governed_scope(
                     principal,
                     scope_ref,
@@ -2678,9 +2681,14 @@ class CentralGeneratedAssetRepository:
                     expected_acl_version,
                     expected_scope_lifecycle_epoch,
                 )
-                member_user_ids = sorted(set(scope.owner_user_ids + scope.member_user_ids))
-            elif principal.user_id not in set(member_user_ids):
-                raise GeneratedAssetAuthorizationError("generated_share_scope_membership_required")
+                access_principals = sorted(set(scope.access_principals))
+            elif not _principal_matches_access(
+                principal,
+                access_principals,
+            ):
+                raise GeneratedAssetAuthorizationError(
+                    "generated_share_scope_access_required"
+                )
             _validate_user_share_scope_contract(
                 manifest_before,
                 metadata,
@@ -2791,7 +2799,7 @@ class CentralGeneratedAssetRepository:
                 "scope_lifecycle_epoch": (
                     expected_scope_lifecycle_epoch
                 ),
-                "member_user_ids": sorted(set(member_user_ids)),
+                "access_principals": sorted(set(access_principals)),
                 "state": "active",
             }
             shared = dict(heads_after.get("latest_shared", {}))
@@ -2806,7 +2814,7 @@ class CentralGeneratedAssetRepository:
                 "scope_lifecycle_epoch": (
                     expected_scope_lifecycle_epoch
                 ),
-                "member_user_ids": sorted(set(member_user_ids)),
+                "access_principals": sorted(set(access_principals)),
                 "state": "active",
             }
         elif operation in {"unshare", "mark_needs_refresh", "mark_clean"}:
@@ -3659,7 +3667,7 @@ class CentralGeneratedAssetRepository:
                     "scope_ref": scope_ref,
                     "acl_version": int(proposal.get("expected_acl_version", 0) or 0),
                     "lifecycle_epoch": int(proposal.get("observed_scope_lifecycle_epoch", 0) or 0),
-                    "member_user_ids": [principal.user_id],
+                    "access_principals": [f"user:{principal.user_id}"],
                 }
             else:
                 partition = {"kind": "owner_private", "owner_user_id": principal.user_id}
@@ -3670,6 +3678,20 @@ class CentralGeneratedAssetRepository:
         elif kind == "project":
             if not partition.get("scope_ref"):
                 raise GeneratedAssetValidationError("project_partition_scope_required")
+            if (
+                self.scope_directory is not None
+                and principal.team_id != "unknown"
+            ):
+                scope = self.scope_directory.authorize_governed_scope(
+                    principal,
+                    str(partition["scope_ref"]),
+                    "propose",
+                    int(partition.get("acl_version", 0) or 0),
+                    int(partition.get("lifecycle_epoch", 0) or 0),
+                )
+                partition["access_principals"] = sorted(
+                    set(scope.access_principals)
+                )
         else:
             raise GeneratedAssetValidationError("generated_acl_partition_invalid")
         return partition
@@ -3716,8 +3738,16 @@ class CentralGeneratedAssetRepository:
                     ),
                 )
                 return
-            if not any(principal.user_id in set(item.get("member_user_ids", [])) for item in grants):
-                raise GeneratedAssetAuthorizationError("canonical_generated_asset_grant_membership_required")
+            if not any(
+                _principal_matches_access(
+                    principal,
+                    item.get("access_principals", []),
+                )
+                for item in grants
+            ):
+                raise GeneratedAssetAuthorizationError(
+                    "canonical_generated_asset_grant_access_required"
+                )
             return
         if kind != "project":
             raise GeneratedAssetAuthorizationError("canonical_generated_asset_partition_invalid")
@@ -3733,9 +3763,13 @@ class CentralGeneratedAssetRepository:
                 int(partition.get("lifecycle_epoch", 0) or 0),
             )
             return
-        members = set(partition.get("member_user_ids", []))
-        if principal.user_id not in members:
-            raise GeneratedAssetAuthorizationError("canonical_generated_asset_scope_membership_required")
+        if not _principal_matches_access(
+            principal,
+            partition.get("access_principals", []),
+        ):
+            raise GeneratedAssetAuthorizationError(
+                "canonical_generated_asset_scope_access_required"
+            )
 
     def _authorize_revision(
         self,
@@ -3912,8 +3946,8 @@ class CentralGeneratedAssetRepository:
                 "scope_lifecycle_epoch": int(
                     partition.get("lifecycle_epoch", 0) or 0
                 ),
-                "member_user_ids": list(
-                    partition.get("member_user_ids", [])
+                "access_principals": list(
+                    partition.get("access_principals", [])
                 ),
                 "state": "active",
             }
@@ -3960,7 +3994,9 @@ class CentralGeneratedAssetRepository:
                 "scope_lifecycle_epoch": int(
                     partition.get("lifecycle_epoch", 0) or 0
                 ),
-                "member_user_ids": list(partition.get("member_user_ids", [])),
+                "access_principals": list(
+                    partition.get("access_principals", [])
+                ),
                 "state": "active",
             }
         return {
@@ -4618,12 +4654,17 @@ class CentralGeneratedAssetRepository:
             # than a global shared bucket.
             partitions = [
                 f"owner:{principal.user_id}",
-                f"member:{principal.user_id}",
+                f"access:user:{principal.user_id}",
+                f"access:team:{principal.team_id}",
             ]
         else:
             partitions = [
-                f"member-scope:{principal.user_id}:{scope_ref}"
+                f"access-scope:{scope_ref}:{principal_ref}"
                 for scope_ref in sorted(requested_scope_refs)
+                for principal_ref in (
+                    f"user:{principal.user_id}",
+                    f"team:{principal.team_id}",
+                )
             ]
         if not partitions:
             return {
@@ -4759,7 +4800,12 @@ class CentralGeneratedAssetRepository:
                     )
                 )
             else:
-                partitions.append(f"member:{principal.user_id}")
+                partitions.extend(
+                    [
+                        f"access:user:{principal.user_id}",
+                        f"access:team:{principal.team_id}",
+                    ]
+                )
         else:
             requested_scope_refs = {
                 str(scope_ref).strip()
@@ -4779,8 +4825,12 @@ class CentralGeneratedAssetRepository:
                 )
             else:
                 partitions = [
-                    f"member-scope:{principal.user_id}:{scope_ref}"
+                    f"access-scope:{scope_ref}:{principal_ref}"
                     for scope_ref in sorted(requested_scope_refs)
+                    for principal_ref in (
+                        f"user:{principal.user_id}",
+                        f"team:{principal.team_id}",
+                    )
                 ]
         partitions = list(dict.fromkeys(partitions))
         if not partitions:
@@ -5024,7 +5074,10 @@ class CentralGeneratedAssetRepository:
             if partition.get("owner_user_id") == principal.user_id:
                 return
             for grant in dict(dict(manifest.get("heads", {})).get("latest_shared", {})).values():
-                if principal.user_id in set(grant.get("member_user_ids", [])):
+                if _principal_matches_access(
+                    principal,
+                    grant.get("access_principals", []),
+                ):
                     return
                 if self.scope_directory is not None and grant.get("scope_ref"):
                     try:
@@ -5146,9 +5199,15 @@ class CentralGeneratedAssetRepository:
         authorized_shared: dict[str, Any] = {}
         for grant_id, grant in dict(dict(manifest.get("heads", {})).get("latest_shared", {})).items():
             allowed = (
-                principal.user_id in set(grant.get("member_user_ids", []))
+                _principal_matches_access(
+                    principal,
+                    grant.get("access_principals", []),
+                )
                 or partition.get("kind") == "project"
-                and principal.user_id in set(partition.get("member_user_ids", []))
+                and _principal_matches_access(
+                    principal,
+                    partition.get("access_principals", []),
+                )
             )
             if not allowed and self.scope_directory is not None and grant.get("scope_ref"):
                 try:
@@ -6283,23 +6342,23 @@ def _generated_search_partitions(
             )
         )
         partitions.extend(
-            f"member:{user_id}"
-            for user_id in {
-                str(user_id).strip()
+            f"access:{principal_ref}"
+            for principal_ref in {
+                str(principal_ref).strip()
                 for grant in active_grants
-                for user_id in grant.get("member_user_ids", [])
+                for principal_ref in grant.get("access_principals", [])
             }
-            if _SAFE_ID.fullmatch(user_id)
+            if _valid_access_principal(principal_ref)
         )
         partitions.extend(
-            f"member-scope:{user_id}:{scope_ref}"
+            f"access-scope:{scope_ref}:{principal_ref}"
             for grant in active_grants
             for scope_ref in [str(grant.get("scope_ref", "")).strip()]
-            for user_id in {
+            for principal_ref in {
                 str(value).strip()
-                for value in grant.get("member_user_ids", [])
+                for value in grant.get("access_principals", [])
             }
-            if scope_ref and _SAFE_ID.fullmatch(user_id)
+            if scope_ref and _valid_access_principal(principal_ref)
         )
     return list(dict.fromkeys(partitions))
 
@@ -6314,6 +6373,31 @@ def _generated_scope_partition(
     return (
         f"scope:{scope_ref}:acl:{int(acl_version)}:"
         f"lifecycle:{int(lifecycle_epoch)}"
+    )
+
+
+def _valid_access_principal(value: str) -> bool:
+    kind, separator, subject = str(value).partition(":")
+    return bool(
+        separator
+        and kind in {"user", "team"}
+        and _SAFE_ID.fullmatch(subject)
+    )
+
+
+def _principal_matches_access(
+    principal: AuthenticatedPrincipal,
+    access_principals: Any,
+) -> bool:
+    if not isinstance(access_principals, (list, tuple, set, frozenset)):
+        return False
+    allowed = {str(item) for item in access_principals}
+    return bool(
+        {
+            f"user:{principal.user_id}",
+            f"team:{principal.team_id}",
+        }
+        & allowed
     )
 
 
@@ -6388,8 +6472,6 @@ def _generated_search_sqlite_bytes(
                     document.get("intents", []),
                     document.get("question_types", []),
                 ],
-                document.get("summary", ""),
-                document.get("evolution_excerpt", ""),
             ],
             max_terms=_GENERATED_SEARCH_MAX_DOCUMENT_TERMS,
         )

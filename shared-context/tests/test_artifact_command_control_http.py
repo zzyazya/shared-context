@@ -84,7 +84,7 @@ def test_artifact_review_http_control_is_authenticated_cas_and_payload_free(
                 scope_type="project",
                 subject_id="w",
                 owner_user_ids=["gz1270"],
-                member_user_ids=["gz1270"],
+                access_principals=["user:gz1270"],
                 identity_fact_refs=["workspace:w"],
                 binding_source="artifact_http_control_test",
                 allowed_operations=[

@@ -7,11 +7,14 @@ from typing import Any, Callable
 from urllib import request
 from urllib.error import HTTPError, URLError
 
+from ...contracts.utils import sha256_text
 from ..plugin_llm import chat_completions_url, load_plugin_llm_config, parse_json_content
 from ..llm_budget import (
     LLMDeadlineExceeded,
     LLMQuotaExceeded,
+    LLMStartWindowInsufficient,
     active_llm_timeout,
+    assert_llm_start_window,
     charge_active_llm_call,
 )
 from .models import (
@@ -80,9 +83,18 @@ class DesignThinkingLLM:
         self.analyzer = analyzer
 
     def analyze(self, materials: DesignMaterialBundle) -> DesignDetection:
+        return self.maintain(materials, self.admit(materials))
+
+    def admit(self, materials: DesignMaterialBundle) -> DesignAdmission:
         admission_payload = material_payload(materials, task="admit_persistent_design_objects", include_note_content=False)
         raw_admission = self.analyzer(admission_payload) if self.analyzer is not None else design_admission_json(admission_payload)
-        admission = validate_design_admission(raw_admission, materials)
+        return validate_design_admission(raw_admission, materials)
+
+    def maintain(
+        self,
+        materials: DesignMaterialBundle,
+        admission: DesignAdmission,
+    ) -> DesignDetection:
         bound = [
             item
             for item in admission.objects
@@ -108,6 +120,136 @@ class DesignThinkingLLM:
             reason=admission.reason,
             admissions=admission.objects,
         )
+
+    def triage_history_windows(
+        self,
+        windows: list[dict[str, Any]],
+    ) -> list[dict[str, str]]:
+        if not windows:
+            return []
+        payload = {
+            "task": "triage_design_history_windows",
+            "operation_id": sha256_text(
+                "\n".join(
+                    sorted(str(item.get("preview_digest", "")) for item in windows)
+                )
+            ),
+            "windows": [
+                {
+                    "binding_id": str(item.get("binding_id", "")),
+                    "preview_digest": str(item.get("preview_digest", "")),
+                    "preview": item.get("preview", {}),
+                }
+                for item in windows[:32]
+            ],
+        }
+        raw = (
+            self.analyzer(payload)
+            if self.analyzer is not None
+            else design_history_triage_json(payload)
+        )
+        return validate_design_history_triage(raw, windows)
+
+
+def design_history_triage_json(payload: dict[str, Any]) -> dict[str, Any]:
+    return request_design_json(
+        system=(
+            "你是 shared-context Design Route 的历史窗口筛选器。输入不是完整聊天，而是多个窗口的原生摘要、"
+            "首尾少量 user/final 消息和 artifact hints。你的任务只是判断每个窗口是否值得进入昂贵的设计演进深化治理。"
+            "relevant：明确讨论产品主要能力、技术系统/框架/跨模块契约或整体美术体系的当前设计、取舍或方向变化；"
+            "rejected：可以明确判断为普通问答、一次性任务、机械实现/测试流水、用户画像或与设计演进无关；"
+            "uncertain：预览不足但可能包含持久设计对象。误拒绝的代价高，所以不能确认无关时必须 uncertain。"
+            "不要总结完整方案，不要推断归属，不要输出隐藏思维链。严格逐项返回 JSON。"
+        ),
+        task="triage_design_history_windows",
+        schema={
+            "results": [
+                {
+                    "binding_id": "exact input binding_id",
+                    "preview_digest": "exact input preview_digest",
+                    "decision": "relevant|rejected|uncertain",
+                    "reason": "short screening reason",
+                }
+            ]
+        },
+        rules={
+            "closed_world": "每个输入窗口恰好返回一项，不得新增或遗漏 binding_id。",
+            "summary_first": "优先使用 native_summaries；首尾消息和 artifact hints 只用于补足主题与结果。",
+            "false_negative": "存在持久对象、当前方案、取舍、替代方向或演进迹象时 relevant；证据不够时 uncertain。",
+            "reject_gate": "只有能明确判断不需要 Route 2 深化时才 rejected。",
+            "privacy": "不得输出聊天原文、绝对路径、密钥或内部 locator。",
+        },
+        payload=payload,
+    )
+
+
+def validate_design_history_triage(
+    raw: dict[str, Any],
+    windows: list[dict[str, Any]],
+) -> list[dict[str, str]]:
+    expected = {
+        str(item.get("binding_id", "")): str(item.get("preview_digest", ""))
+        for item in windows
+    }
+    if not expected or "" in expected:
+        raise DesignThinkingLLMError("design_history_triage_input_invalid")
+    values = raw.get("results")
+    if not isinstance(values, list) or len(values) != len(expected):
+        raise DesignThinkingLLMError("design_history_triage_result_count_invalid")
+    results: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in values:
+        if not isinstance(item, dict):
+            raise DesignThinkingLLMError("design_history_triage_result_invalid")
+        binding_id = clean_string(item.get("binding_id"))
+        preview_digest = clean_string(item.get("preview_digest"))
+        decision = clean_string(item.get("decision")).lower()
+        reason = clean_multiline(item.get("reason"))[:1000]
+        if (
+            binding_id not in expected
+            or binding_id in seen
+            or preview_digest != expected[binding_id]
+            or decision not in {"relevant", "rejected", "uncertain"}
+            or not reason
+        ):
+            raise DesignThinkingLLMError("design_history_triage_contract_invalid")
+        seen.add(binding_id)
+        results.append(
+            {
+                "binding_id": binding_id,
+                "preview_digest": preview_digest,
+                "decision": decision,
+                "reason": reason,
+            }
+        )
+    if seen != set(expected):
+        raise DesignThinkingLLMError("design_history_triage_result_missing")
+    return results
+
+
+def design_admission_from_stage(payload: dict[str, Any]) -> DesignAdmission:
+    """Rehydrate a locally validated Admission stage without another LLM call."""
+
+    raw_objects = payload.get("objects")
+    if not isinstance(raw_objects, list):
+        raise DesignThinkingLLMError("design_admission_stage_objects_invalid")
+    allowed_fields = set(DesignObjectCandidate.__dataclass_fields__)
+    objects: list[DesignObjectCandidate] = []
+    for item in raw_objects:
+        if not isinstance(item, dict) or set(item) != allowed_fields:
+            raise DesignThinkingLLMError("design_admission_stage_contract_invalid")
+        objects.append(DesignObjectCandidate(**item))
+    confidence = payload.get("confidence")
+    reason = payload.get("reason")
+    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+        raise DesignThinkingLLMError("design_admission_stage_confidence_invalid")
+    if not isinstance(reason, str):
+        raise DesignThinkingLLMError("design_admission_stage_reason_invalid")
+    return DesignAdmission(
+        confidence=max(0.0, min(1.0, float(confidence))),
+        objects=objects,
+        reason=reason,
+    )
 
 
 def design_admission_json(payload: dict[str, Any]) -> dict[str, Any]:
@@ -333,10 +475,10 @@ def request_design_json(
     config = load_plugin_llm_config()
     if not config.should_try:
         raise DesignThinkingLLMError("plugin_llm_disabled_or_missing_api_key")
+    configured_timeout = design_llm_timeout_seconds(config.timeout_seconds)
+    assert_llm_start_window(configured_timeout + 5.0)
     charge_active_llm_call(task, str(payload.get("operation_id", "")))
-    request_timeout = active_llm_timeout(
-        design_llm_timeout_seconds(config.timeout_seconds)
-    )
+    request_timeout = active_llm_timeout(configured_timeout)
     body = {
         "model": config.model,
         "messages": [
@@ -384,6 +526,8 @@ def design_llm_defer_reason(error: Exception) -> str:
         return "llm_quota_exceeded"
     if isinstance(error, LLMDeadlineExceeded):
         return "llm_deadline_exceeded"
+    if isinstance(error, LLMStartWindowInsufficient):
+        return "llm_start_window_insufficient"
     return f"{type(error).__name__}:{error}"
 
 

@@ -344,19 +344,19 @@ def test_empty_authority_retires_pointer_without_failing_slow_windows_reader(
     ]
 
 
-def test_generic_inspect_does_not_leak_private_project_through_visible_resource(
+def test_generic_inspect_exposes_team_access_project_regardless_of_governance_state(
     tmp_path: Path,
 ) -> None:
     broker = TeamBroker(tmp_path / "team")
     owner = Identity("gz1001", "owner", team_id="team-a")
     viewer = Identity("gz1002", "viewer", team_id="team-a")
-    private_project_id = "private-project-identity-must-not-leak"
+    private_project_id = "private-governance-team-project"
     assert broker.upsert_project(
         ProjectRecord(
             project_id=private_project_id,
-            display_name="PRIVATE_PROJECT_DISPLAY_MUST_NOT_LEAK",
+            display_name="Private Governance Team Project",
             workspace_ids=[private_project_id],
-            visibility="private",
+            governance_state="private",
             created_by=owner.user_id,
             maintainers=[ProjectMaintainer(user_id=owner.user_id)],
             member_user_ids=[owner.user_id],
@@ -379,15 +379,14 @@ def test_generic_inspect_does_not_leak_private_project_through_visible_resource(
     assert [item["resource_id"] for item in inspected["resources"]] == [
         resource.resource_id
     ]
-    assert inspected["projects"] == []
-    assert private_project_id not in serialized
-    assert "PRIVATE_PROJECT_DISPLAY_MUST_NOT_LEAK" not in serialized
+    assert inspected["projects"][0]["project_id"] == private_project_id
+    assert inspected["projects"][0]["governance_state"] == "private"
+    assert "Private Governance Team Project" in serialized
     assert "workspace_id" not in inspected["resources"][0]
 
 
 def test_generic_generation_publication_serializes_concurrent_builders(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     broker = TeamBroker(tmp_path / "team")
     owner = Identity("gz1001", "owner", team_id="team-a")
@@ -398,14 +397,6 @@ def test_generic_generation_publication_serializes_concurrent_builders(
     )
     assert broker.publish_resource(resource, owner)["status"] == "ok"
     registries = [broker.registry, CentralRegistry(broker.store)]
-    for registry in registries:
-        monkeypatch.setattr(
-            registry,
-            "_prune_search_generations",
-            lambda **_kwargs: pytest.fail(
-                "generation publication must not synchronously prune readers"
-            ),
-        )
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures = [
@@ -426,9 +417,16 @@ def test_generic_generation_publication_serializes_concurrent_builders(
     current = broker.store.read_json(broker.paths.team_search_current, {})
     assert current["build_complete"] is True
     assert current["generation_digest"]
+    assert len(
+        [
+            path
+            for path in broker.paths.team_search_generations.iterdir()
+            if path.is_dir() and not path.name.startswith(".building-")
+        ]
+    ) <= 3
 
 
-def test_project_scope_service_preserves_public_and_nonmaintainer_projects(
+def test_project_scope_service_preserves_existing_project_for_team_viewers(
     tmp_path: Path,
 ) -> None:
     server = make_broker_server("127.0.0.1", 0, tmp_path / "team")
@@ -436,14 +434,14 @@ def test_project_scope_service_preserves_public_and_nonmaintainer_projects(
     assert broker is not None
     owner = Identity("gz1001", "owner", team_id="team-a")
     member = AuthenticatedPrincipal("gz1002", "member", "team-a")
-    intruder = AuthenticatedPrincipal("gz1003", "intruder", "team-a")
+    team_viewer = AuthenticatedPrincipal("gz1003", "viewer", "team-a")
 
     created = broker.upsert_project(
         ProjectRecord(
             project_id="project-a",
             display_name="Project A",
             workspace_ids=["workspace-a"],
-            visibility="public",
+            governance_state="public",
             maintainers=[ProjectMaintainer(user_id=owner.user_id)],
             member_user_ids=[owner.user_id, member.user_id],
             created_by=owner.user_id,
@@ -462,15 +460,15 @@ def test_project_scope_service_preserves_public_and_nonmaintainer_projects(
     }
     before = deepcopy(created["project"])
 
-    preserved = broker.project_service.ensure_owner_private_workspace(
+    preserved = broker.project_service.ensure_workspace_project(
         member,
         workspace_id="workspace-a",
         display_name="Forged replacement",
         aliases=["forged"],
         repo_fingerprints=["repo-forged"],
     )
-    forbidden = broker.project_service.ensure_owner_private_workspace(
-        intruder,
+    viewer_result = broker.project_service.ensure_workspace_project(
+        team_viewer,
         workspace_id="workspace-a",
         display_name="Intruder replacement",
         aliases=["intruder"],
@@ -485,17 +483,15 @@ def test_project_scope_service_preserves_public_and_nonmaintainer_projects(
 
     assert preserved["status"] == "ok"
     assert preserved["action"] == "existing_project_preserved"
-    assert forbidden == {
-        "status": "forbidden",
-        "reason": "workspace_project_membership_required",
-    }
+    assert viewer_result["status"] == "ok"
+    assert viewer_result["action"] == "existing_project_preserved"
     assert after is not None
-    assert after.visibility == "public"
+    assert after.governance_state == "public"
     assert after.display_name == before["display_name"]
     assert after.aliases == before["aliases"]
     assert after.repo_fingerprints == before["repo_fingerprints"]
     assert scope.subject_id == "project-a"
-    assert set(scope.member_user_ids) == {"gz1001", "gz1002"}
+    assert scope.access_principals == ["team:team-a"]
     assert not hasattr(broker.registry, "upsert_project")
 
 
@@ -537,6 +533,104 @@ def test_project_scope_projection_failure_rolls_back_fail_closed(
     assert broker.project_service.list_authorized(
         AuthenticatedPrincipal(actor.user_id, actor.local_device_id, actor.team_id)
     ) == []
+
+
+def test_project_governance_state_and_access_policy_are_independent(
+    tmp_path: Path,
+) -> None:
+    broker = TeamBroker(tmp_path / "team")
+    owner = AuthenticatedPrincipal("gz1001", "owner", "team-a")
+    viewer = AuthenticatedPrincipal("gz1002", "viewer", "team-a")
+    actor = Identity(owner.user_id, owner.endpoint_id, team_id=owner.team_id)
+
+    created = broker.project_service.ensure_workspace_project(
+        owner,
+        workspace_id="workspace-a",
+        display_name="Workspace A",
+    )
+    assert created["project"]["governance_state"] == "private"
+    assert created["project"]["access_principals"] == ["team:team-a"]
+    assert [item.project_id for item in broker.project_service.list_authorized(viewer)] == [
+        "workspace-a"
+    ]
+
+    restricted = broker.set_project_access(
+        "workspace-a",
+        access_mode="restricted",
+        allowed_user_ids=[],
+        actor=actor,
+    )
+    assert restricted["status"] == "ok"
+    assert restricted["project"]["governance_state"] == "private"
+    assert restricted["project"]["access_principals"] == ["user:gz1001"]
+    assert broker.project_service.list_authorized(viewer) == []
+    assert [item.project_id for item in broker.project_service.list_authorized(owner)] == [
+        "workspace-a"
+    ]
+
+
+def test_repeated_workspace_ensure_is_semantic_noop_and_generic_retains_three_generations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = TeamBroker(tmp_path / "team")
+    principal = AuthenticatedPrincipal("gz1001", "owner", "team-a")
+    first = broker.project_service.ensure_workspace_project(
+        principal,
+        workspace_id="workspace-a",
+        display_name="Workspace A",
+        aliases=["A"],
+        repo_fingerprints=["repo-a"],
+    )
+    first_updated_at = first["project"]["updated_at"]
+    first_catalog = broker.registry.catalog_version()
+    rebuild_calls: list[bool] = []
+    original_rebuild = broker.registry.rebuild_indexes
+
+    def counted_rebuild(*, rebuild_overview: bool = True) -> None:
+        rebuild_calls.append(rebuild_overview)
+        original_rebuild(rebuild_overview=rebuild_overview)
+
+    monkeypatch.setattr(broker.registry, "rebuild_indexes", counted_rebuild)
+    repeated = broker.project_service.ensure_workspace_project(
+        principal,
+        workspace_id="workspace-a",
+        display_name="Workspace A",
+        aliases=["A"],
+        repo_fingerprints=["repo-a"],
+    )
+    assert repeated["project"]["updated_at"] == first_updated_at
+    assert broker.registry.catalog_version() == first_catalog
+    assert rebuild_calls == []
+
+    actor = Identity("gz1001", "owner", team_id="team-a")
+    for index in range(5):
+        changed = ProjectRecord(
+            project_id="workspace-a",
+            display_name=f"Workspace A {index}",
+            aliases=[f"alias-{index}"],
+            workspace_ids=["workspace-a"],
+            repo_fingerprints=["repo-a"],
+            governance_state="private",
+            created_by=actor.user_id,
+        )
+        assert broker.upsert_project(changed, actor)["status"] == "ok"
+    generations = [
+        path
+        for path in broker.paths.team_search_generations.iterdir()
+        if path.is_dir() and not path.name.startswith(".building-")
+    ]
+    assert len(generations) <= 3
+
+
+def test_empty_internal_maintenance_poll_does_not_write_audit(
+    tmp_path: Path,
+) -> None:
+    broker = TeamBroker(tmp_path / "team")
+    result = broker.process_internal_maintenance_jobs(limit=20)
+    assert result["processed"] == []
+    assert result["search_index"]["rebuilt"] is False
+    assert not broker.paths.team_audit.exists()
 
 
 def test_internal_worker_is_the_only_generic_steward_runner(
@@ -613,7 +707,7 @@ def test_internal_worker_is_the_only_generic_steward_runner(
     assert classified.source.metadata["central_steward_status"] == "classified"
 
 
-def test_http_workspace_hint_cannot_forge_generic_acl_or_project_listing(
+def test_http_team_member_can_access_enabled_project_independent_of_governance_state(
     tmp_path: Path,
 ) -> None:
     team = tmp_path / "team"
@@ -644,7 +738,7 @@ def test_http_workspace_hint_cannot_forge_generic_acl_or_project_listing(
         vcs_root="repo_secret",
     )
     try:
-        ensured = owner_client.ensure_private_workspace_project(
+        ensured = owner_client.ensure_workspace_project(
             workspace_id="secret-project",
             display_name="Secret Project",
             aliases=[],
@@ -714,16 +808,19 @@ def test_http_workspace_hint_cannot_forge_generic_acl_or_project_listing(
         server.shutdown()
         server.server_close()
 
-    assert forged_search["resources"] == []
-    assert forged_meta["resource_count"] == 0
-    assert forged_inspect["projects"] == []
-    assert forged_inspect["resources"] == []
+    assert [item["resource_id"] for item in forged_search["resources"]] == [
+        "res_secret"
+    ]
+    assert forged_meta["resource_count"] == 1
+    assert forged_inspect["projects"][0]["project_id"] == "secret-project"
+    assert forged_inspect["projects"][0]["governance_state"] == "private"
+    assert forged_inspect["resources"][0]["resource_id"] == "res_secret"
     assert forged_inspect["owner_endpoints"] == []
-    assert forged_inspect["target_user"]["exists"] is False
+    assert forged_inspect["target_user"]["exists"] is True
     assert forged_inspect["counts"]["not_visible_resource_count"] == 0
-    assert forged_get["status"] == "not_found"
-    assert forged_read["status"] == "needs_permission"
-    assert attacker_projects == []
+    assert forged_get["status"] == "ok"
+    assert forged_read["status"] == "summary_only"
+    assert attacker_projects[0].project_id == "secret-project"
 
 
 def test_generic_http_exact_selector_rejects_manifest_or_content_drift(
@@ -742,7 +839,7 @@ def test_generic_http_exact_selector_rejects_manifest_or_content_drift(
     client = _register(base_url, user_id="gz1001", endpoint_id="owner")
     owner = Identity("gz1001", "owner", team_id="team-a")
     try:
-        client.ensure_private_workspace_project(
+        client.ensure_workspace_project(
             workspace_id="project-a",
             display_name="Project A",
             aliases=[],
@@ -860,7 +957,7 @@ def test_generic_search_reads_only_validated_immutable_generation(
     # contains plausible index files from an interrupted/old build.
     broker.store.write_json(
         broker.paths.team_search_index / "version.json",
-        {"schema_version": "central_search.v8"},
+        {"schema_version": "central_search.v9"},
     )
     broker.paths.team_search_current.unlink()
     with pytest.raises(

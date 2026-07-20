@@ -71,6 +71,7 @@ class ExactArtifactRegistry:
     def __init__(self, *, digest: str = "sha256:exact") -> None:
         self.digest = digest
         self.bulk_calls = 0
+        self.member_bulk_calls = 0
 
     def get_canonical_view_binding(self, artifact_view_id: str):
         assert artifact_view_id == "aview_exact"
@@ -111,6 +112,24 @@ class ExactArtifactRegistry:
             }
         )
         return {"aview_exact": binding}
+
+    def get_exact_local_bindings_by_canonical_view_ids(
+        self,
+        canonical_view_ids: list[str],
+    ):
+        self.member_bulk_calls += 1
+        if "cview_exact" not in canonical_view_ids:
+            return {}
+        binding = self.get_canonical_view_binding("aview_exact")
+        binding.update(
+            {
+                "local_view_revision": 3,
+                "local_source_record_revision": 5,
+                "local_content_digest": self.digest,
+                "local_view_lifecycle_status": "active",
+            }
+        )
+        return {"cview_exact": binding}
 
 
 def test_exact_route1_local_and_canonical_candidates_fuse_to_local_primary() -> None:
@@ -217,6 +236,89 @@ def test_stale_route1_binding_does_not_fuse_candidates() -> None:
         "aview_exact",
         "cview_exact",
     }
+
+
+def test_current_design_member_prefers_exact_local_aview_when_available() -> None:
+    selector = {
+        "selector_version": "exact_resource_selector.v1",
+        "plane": "artifact",
+        "resource_id": "cview_exact",
+        "canonical_resource_id": "cart_exact",
+        "canonical_view_id": "cview_exact",
+        "canonical_record_revision": 7,
+        "canonical_view_revision": 9,
+        "content_digest": "sha256:exact",
+        "scope_ref": "project:workspace-a",
+    }
+    central = [
+        {
+            "resource_id": "cview_parent",
+            "resource_type": "design_artifact",
+            "design_artifact_members": [
+                {
+                    "canonical_resource_id": "cart_exact",
+                    "canonical_view_id": "cview_exact",
+                    "title": "Situation Detector",
+                    "exact_selector": selector,
+                }
+            ],
+        }
+    ]
+    registry = ExactArtifactRegistry()
+
+    merged = merge_candidate_payloads(
+        [],
+        central,
+        10,
+        local_artifact_registry=registry,  # type: ignore[arg-type]
+    )
+
+    member = merged[0]["design_artifact_members"][0]
+    assert member["local_artifact_view_id"] == "aview_exact"
+    assert member["preferred_read"] == {
+        "resource_id": "aview_exact",
+        "read_path": "local_agent_file_tools_preferred",
+        "central_fallback_resource_id": "cview_exact",
+        "requires_exact_local_binding": True,
+    }
+    assert member["exact_selector"] == selector
+    assert registry.member_bulk_calls == 1
+
+
+def test_current_design_member_does_not_hint_stale_local_aview() -> None:
+    registry = ExactArtifactRegistry(digest="sha256:old")
+    merged = merge_candidate_payloads(
+        [],
+        [
+            {
+                "resource_id": "cview_parent",
+                "design_artifact_members": [
+                    {
+                        "canonical_view_id": "cview_exact",
+                        "exact_selector": {
+                            "selector_version": (
+                                "exact_resource_selector.v1"
+                            ),
+                            "plane": "artifact",
+                            "resource_id": "cview_exact",
+                            "canonical_resource_id": "cart_exact",
+                            "canonical_view_id": "cview_exact",
+                            "canonical_record_revision": 7,
+                            "canonical_view_revision": 9,
+                            "content_digest": "sha256:new",
+                            "scope_ref": "project:workspace-a",
+                        },
+                    }
+                ],
+            }
+        ],
+        10,
+        local_artifact_registry=registry,  # type: ignore[arg-type]
+    )
+
+    member = merged[0]["design_artifact_members"][0]
+    assert "local_artifact_view_id" not in member
+    assert "preferred_read" not in member
 
 
 def test_context_pack_suppresses_exact_canonical_duplicate_in_any_input_order() -> None:

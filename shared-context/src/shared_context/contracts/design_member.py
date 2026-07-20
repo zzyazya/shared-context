@@ -9,7 +9,7 @@ from .selectors import validate_exact_resource_selector
 from .query import SEARCH_QUERY_MAX_CHARS
 
 
-DESIGN_MEMBER_READ_CONTRACT_VERSION = "design_member_read.v1"
+DESIGN_MEMBER_READ_CONTRACT_VERSION = "design_member_read.v2"
 DESIGN_MEMBER_OPERATIONS = frozenset(
     {"availability", "summary", "search", "line_range", "full_text"}
 )
@@ -103,13 +103,54 @@ _READ_RESULT_BASE_FIELDS = frozenset(
         "content_loaded",
     }
 )
+_PROGRESSIVE_RESULT_BASE_FIELDS = frozenset(
+    {
+        "truncated",
+        "source_complete",
+        "content_complete",
+        "at_source_end",
+        "total_lines",
+        "next_start_line",
+        "returned_bytes",
+        "source_total_bytes",
+    }
+)
 _READ_RESULT_FIELDS = {
     "summary": _READ_RESULT_BASE_FIELDS,
-    "full_text": _READ_RESULT_BASE_FIELDS,
+    "full_text": _READ_RESULT_BASE_FIELDS
+    | _PROGRESSIVE_RESULT_BASE_FIELDS
+    | frozenset(
+        {
+            "start_line",
+            "end_line",
+            "continuation_required",
+            "must_not_infer_source_end",
+        }
+    ),
     "search": _READ_RESULT_BASE_FIELDS
-    | frozenset({"query", "matches", "match_count"}),
+    | _PROGRESSIVE_RESULT_BASE_FIELDS
+    | frozenset(
+        {
+            "query",
+            "matches",
+            "match_count",
+            "total_match_count",
+            "search_complete",
+            "must_not_infer_no_more_matches",
+        }
+    ),
     "line_range": _READ_RESULT_BASE_FIELDS
-    | frozenset({"start_line", "end_line", "line_count", "lines"}),
+    | _PROGRESSIVE_RESULT_BASE_FIELDS
+    | frozenset(
+        {
+            "start_line",
+            "end_line",
+            "line_count",
+            "lines",
+            "range_complete",
+            "must_not_infer_source_end",
+        }
+    ),
 }
 _FAILURE_STATES = {
     "needs_permission": "permission_required",
@@ -274,18 +315,90 @@ def validate_design_member_read_result(
     ):
         return False
     if operation == "search":
-        return _validate_search_result(
+        return _validate_progressive_metadata(result, operation) and _validate_search_result(
             result,
             query=query,
             max_results=max_results,
         )
     if operation == "line_range":
-        return _validate_line_range_result(
+        return _validate_progressive_metadata(result, operation) and _validate_line_range_result(
             result,
             start_line=start_line,
             line_count=line_count,
         )
+    if operation == "full_text":
+        return (
+            result.get("start_line") == start_line
+            and int(result.get("end_line", 0)) - start_line + 1
+            <= line_count
+            and _validate_progressive_metadata(result, operation)
+        )
     return True
+
+
+def _validate_progressive_metadata(
+    result: Mapping[str, Any],
+    operation: str,
+) -> bool:
+    boolean_fields = {
+        "truncated",
+        "source_complete",
+        "content_complete",
+        "at_source_end",
+    }
+    integer_fields = {
+        "total_lines",
+        "next_start_line",
+        "returned_bytes",
+        "source_total_bytes",
+    }
+    if any(not isinstance(result.get(key), bool) for key in boolean_fields):
+        return False
+    if any(
+        isinstance(result.get(key), bool)
+        or not isinstance(result.get(key), int)
+        or int(result.get(key, -1)) < 0
+        for key in integer_fields
+    ):
+        return False
+    if (
+        result.get("source_complete") is not True
+        or int(result.get("returned_bytes", -1))
+        != len(str(result.get("content", "")).encode("utf-8"))
+        or int(result.get("source_total_bytes", -1))
+        < int(result.get("returned_bytes", 0))
+    ):
+        return False
+    at_source_end = bool(result.get("at_source_end"))
+    if operation == "search":
+        return bool(result.get("search_complete")) and (
+            result.get("next_start_line") == 0
+            and at_source_end
+            and result.get("content_complete")
+            is (not bool(result.get("truncated")))
+            and result.get("must_not_infer_no_more_matches")
+            is bool(result.get("truncated"))
+        )
+    start = result.get("start_line")
+    end = result.get("end_line")
+    if (
+        isinstance(start, bool)
+        or not isinstance(start, int)
+        or start < 1
+        or isinstance(end, bool)
+        or not isinstance(end, int)
+        or end < 0
+        or end > int(result.get("total_lines", 0))
+        or bool(result.get("truncated")) == at_source_end
+        or result.get("content_complete") is not (start == 1 and at_source_end)
+        or result.get("next_start_line")
+        != (0 if at_source_end else end + 1)
+        or result.get("must_not_infer_source_end") is not (not at_source_end)
+    ):
+        return False
+    if operation == "full_text":
+        return result.get("continuation_required") is (not at_source_end)
+    return isinstance(result.get("range_complete"), bool)
 
 
 def _validate_failure_result(result: Mapping[str, Any]) -> bool:
@@ -348,6 +461,9 @@ def _validate_search_result(
         or isinstance(result.get("match_count"), bool)
         or result.get("match_count") != len(matches)
         or len(matches) > max_results
+        or isinstance(result.get("total_match_count"), bool)
+        or not isinstance(result.get("total_match_count"), int)
+        or int(result.get("total_match_count", -1)) < len(matches)
     ):
         return False
     normalized: list[tuple[int, str]] = []

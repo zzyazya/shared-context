@@ -243,7 +243,7 @@ def test_all_mcp_tools_have_actionable_descriptions_and_parameter_guidance() -> 
     listed = handle_json_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, registry, descriptions)
     schemas = {item["name"]: item["inputSchema"] for item in listed["result"]["tools"]}
 
-    assert len(registry) == 31
+    assert len(registry) == 32
     assert set(descriptions) == set(registry)
     assert set(schemas) == set(registry)
     for name, description in descriptions.items():

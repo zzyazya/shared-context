@@ -23,11 +23,11 @@
 | 安装分发 | 团队 git / svn 拉取后，一键安装、写入中央服默认配置、注册 Cursor / Codex / Claude Code MCP，并默认注册 Cursor / Codex 通用 hook adapter | 已支持 `install_or_update.ps1 -Target all` 和 `ctx mcp install --target all` |
 | 云文档 | 方案未定，当前未实现 | 仅保留文档冻结说明，无代码入口 |
 | LLM | 拆成插件侧 LLM 和中央服 LLM：插件侧服务本机抽取，中央服 Central Steward LLM 服务团队仓库治理 | 两侧只读取各自的 `SHARED_CONTEXT_PLUGIN_LLM_*` / `SHARED_CONTEXT_CENTRAL_LLM_*` 配置；插件侧负责本机准入与抽取，中央侧只治理已收窄的 Proposal 和 Manifest |
-| 公共治理底座 | Conversation Governance Runtime、Generated Asset Repository / Proposal Engine、Artifact Registry、Governed Scope Directory 和 Commit Coordinator 使用统一契约 | Conversation 控制库使用 `conversation_governance.v5`；各 Route 只注册自己的 policy 与 processor |
+| 公共治理底座 | Conversation Governance Runtime、Generated Asset Repository / Proposal Engine、Artifact Registry、Governed Scope Directory 和 Commit Coordinator 使用统一契约 | Conversation 控制库使用 `conversation_governance.v6`；各 Route 只注册自己的 policy 与 processor |
 | 识别与抽取路由 | 必须使用 `ContextEvent -> SourceCollector -> MaterialBundle -> SignalDetector -> RouteRule -> Ability -> EffectApplier` 分层框架 | Route 1 按 `routes/route-1-project-context-assets.md` 治理项目上下文资产，不按触发时机定义 |
 | 设计演进 Route | 只治理具有长期价值且有明确 governed object binding 的产品、技术、美术设计对象 | 使用公共 Conversation / Generated / Artifact 能力 |
-| 用户蒸馏 Route | 沉淀 owner-specific 工作术语、判断框架、领域方法和协作约定，不建立人格画像 | User 状态库使用 schema 13、Admission 使用 `user_work_anchor_admission.v3`；本机与中央 Handbook 合并搜索，卡片和方法组件都按闭合 selector 精确读取 |
-| 项目视图 / 公共项目 | `projects/` 表示项目维度视图，public / private 是项目治理状态；公共项目不是文件缓存 | 普通 workspace 启用后，中央可用时自动建立只含当前 owner 的 private project / scope；公开、增加成员和 official resource 都是独立显式操作 |
+| 用户蒸馏 Route | 沉淀 owner-specific 工作术语、判断框架、领域方法和协作约定，不建立人格画像 | User 状态库使用 schema 13、Admission 使用 `user_work_anchor_admission.v5`；owner turn 保持原子 anchor，结构不完整的 explicit claim 不会被模型补成正式卡；本机与中央 Handbook 合并搜索，卡片和方法组件都按闭合 selector 精确读取 |
+| 项目视图 / 公共项目 | `projects/` 表示项目维度视图，public / private 是项目治理状态；公共项目不是文件缓存 | 普通 workspace 启用后，中央可用时自动建立默认团队可访问、治理状态为 private 的 project / scope；公开、成员角色、访问限制和 official resource 都是独立操作 |
 | 进度 / 统计 | 方案已形成，当前未实现 | 无功能入口，不属于本轮开发 |
 | 表现层 | 先保持 CLI + MCP，不做设置页 UI | 当前仅提供命令和 MCP |
 
@@ -88,7 +88,7 @@ ctx mcp install --target all --workspace-path .
 
 | 入口 | 实际闭环 |
 |---|---|
-| `@shared-context 加载当前项目规则` | endpoint 登记 -> owner-only private project / scope 收敛 -> Route 1 索引 -> command/receipt sync -> 搜索当前 workspace -> exact-selector Context Pack。 |
+| `@shared-context 加载当前项目规则` | endpoint 登记 -> team-access project / scope 收敛 -> Route 1 索引 -> command/receipt sync -> 搜索当前 workspace -> exact-selector Context Pack。 |
 | `@shared-context 刷新当前项目上下文` | 执行同一前置收敛与 Route 1 index / sync，但不加载正文；不会顺带运行 Design / User 治理。 |
 | `@shared-context 总结一下当前方案` | 显式治理当前 Design 材料，完成 sync 后搜索当前 workspace 的 Design 资源并生成 Context Pack。 |
 | `@shared-context 记录这次方案调整` | 显式治理并同步当前 Design 变化；不把“记录”偷换成普通项目文件重扫。 |
@@ -177,13 +177,15 @@ shared-context-broker --host 0.0.0.0 --port 8766 --token <central-token>
 
 `team-broker/governed-scopes` 只保存中央权威 Scope。Sidecar 的授权副本固定保存到 `~/.shared-context/runtime/governance-sync/governed-scope-replica`：project/team 等成员关系只能来自中央分页 snapshot；本机依据已认证且不可重绑的 Identity 建立的 `owner_private_professional` scope 只服务个人专业对象，不能替代 Route 1 的 workspace project scope、增加成员或扩大 ACL。即使中央服与 Sidecar 被配置成同一个 `team_home`，本地副本也不能覆盖中央目录，中央 authority 也拒绝执行 snapshot replace。
 
-Windows 一键 `start_services.bat` / `stop_services.bat` 是自动模式：central URL 指向本机时会操作 Broker + Sidecar；central URL 指向其他机器时只操作本机 Sidecar。`reset_local_state.bat` 在 LocalSidecar/schema 初始化前停止本机 Sidecar 并清理可重建的 runtime、queue、cache、generated 与 Artifact Registry 派生状态，旧 schema mismatch 不会阻塞 reset；Identity、Device、Workspace 注册、LocalPolicies、运行配置、认证凭据和业务工作区保留。`reset_all.bat` 是干净重测入口：它在使用 `workspaces.json` 清理各工作区 `.mcp.json` 后删除全部 workspace 登记，因此旧项目不会在 Sidecar 重启后被 `service_reconcile` 自动重建；Identity、Device、LocalPolicies、配置、凭据和业务文件仍保留。运行 `reset_all.bat -Preview` 可先查看精确目标且不做任何修改；真正清中央必须同时满足 central URL 指向本机接口、URL 端口匹配本机 Broker service record、record 中的 home/team_home 与本次目标完全一致，否则只清本机派生状态、workspace 登记和 MCP/Hook，不删除远端中央数据。reset 只移除 shared-context 自己的 MCP / Hook 条目，保留其它插件。它不会杀掉 Agent 进程，执行后需重启当前打开的 Agent 应用以释放旧 MCP 会话。随后只有重新显式启用的 workspace 会重建 Route 1 baseline 与中央 binding。Broker 和 Sidecar 均默认绑定到 `0.0.0.0`，便于中央服按授权回连 owner Sidecar。
+Windows 一键 `start_services.bat` / `stop_services.bat` 是自动模式：central URL 指向本机时会操作 Broker + Sidecar；central URL 指向其他机器时只操作本机 Sidecar。`reset_local_state.bat` 在 LocalSidecar/schema 初始化前停止本机 Sidecar 并清理可重建的 runtime、queue、cache、generated 与 Artifact Registry 派生状态，旧 schema mismatch 不会阻塞 reset；Identity、Device、Workspace 注册、LocalPolicies、运行配置、认证凭据和业务工作区保留。Sidecar 重启后从仍 enabled 的 Workspace fact 重建 durable 启用事件，Route 各自在后台恢复派生状态，不要求用户再次 setup。`reset_all.bat` 是干净重测入口：它在使用 `workspaces.json` 清理各工作区 `.mcp.json` 后删除全部 workspace 登记，因此旧项目不会在 Sidecar 重启后被自动重建；Identity、Device、LocalPolicies、配置、凭据和业务文件仍保留。运行 `reset_all.bat -Preview` 可先查看精确目标且不做任何修改；真正清中央必须同时满足 central URL 指向本机接口、URL 端口匹配本机 Broker service record、record 中的 home/team_home 与本次目标完全一致，否则只清本机派生状态、workspace 登记和 MCP/Hook，不删除远端中央数据。reset 只移除 shared-context 自己的 MCP / Hook 条目，保留其它插件。它不会杀掉 Agent 进程，执行后需重启当前打开的 Agent 应用以释放旧 MCP 会话。`reset_all` 后只有重新显式启用的 workspace 会产生新代事件并重建 Route 1 baseline 与中央 binding。Broker 和 Sidecar 均默认绑定到 `0.0.0.0`，便于中央服按授权回连 owner Sidecar。
+
+本轮 Workspace registry 已 clean-cutover 到 `workspace_record.v2`（含 `enable_generation / enabled_at`）。旧 Demo 的 `workspaces.json` 不做兼容读取；首次切换必须执行一次 `reset_all.bat`，不能只执行保留 Workspace 的 `reset_local_state.bat`。
 
 未写入中央服配置时，Local Sidecar 仍可做本机 workspace 启用、索引和推荐；同一 endpoint 的当前工作区或其它已登记工作区文件都只返回 `local_file_references`，由 Agent 原生文件工具读取。跨工作区引用携带经授权校验的 `local_absolute_path`；若 Agent 沙箱不允许访问，应为 Agent 增加该目录权限，不能静默改走 owner-side read-through。发布、公共项目、跨用户 read-through 等团队能力会返回 `central_not_configured`，不会再在插件进程内实例化中央服实现。
 
-Generic `central_search.v8` 使用 immutable `acl_search.sqlite3`：resource 的 project / user / type / tag / intent / question / lexical signal 只存一份，discover ACL 另存为 `resource -> partition` 关系，搜索时联接当前认证 principal 与 Governed Scope 对应的分区，并在 SQLite 内以 `240 + 1` 固定预算截断；新增权限不会复制整套词元，隐藏资源不会占用预算或进入 hit count。候选随后仍按当前 Manifest ACL、状态和 exact selector 复核；Manifest ACL 与 generation 不一致或权限 mutation 正在切换时，该数据面返回 retryable `index_unavailable`，不会用旧 posting 继续给结果或统计。Broker 聚合 Generic、Artifact、Generated 时保留其它健康数据面的候选，并在 `/resources/search` 与 `/resources/search-meta` 顶层返回 `status=partial + partial_reasons`；两者都保留逐数据面状态、原因、retryable 与索引版本，search 另外保留逐面预算和扫描统计，不能把局部失败包装成 `ok`。`/users/inspect` 对 Generic、Artifact、Design、Handbook 使用同样的逐面状态语义。search、search-meta、users inspect 和 `/health` 只读已发布 generation / SQLite index / maintained hint，不在请求期扫描权威目录或触发重建；启动与后台 maintenance 负责重建和原子切换。partial 结果不进入本机搜索缓存。LLM 只看复核后的 top candidates 和 compact 摘要。
+Generic `central_search.v9` 使用 immutable `acl_search.sqlite3`：resource 的 project / user / type / tag / intent / question / lexical signal 只存一份，discover ACL 另存为 `resource -> partition` 关系，搜索时联接当前认证 principal 与 Governed Scope 对应的分区，并在 SQLite 内以 `240 + 1` 固定预算截断；新增权限不会复制整套词元，隐藏资源不会占用预算或进入 hit count。候选随后仍按当前 Manifest ACL、状态和 exact selector 复核；Manifest ACL 与 generation 不一致或权限 mutation 正在切换时，该数据面返回 retryable `index_unavailable`，不会用旧 posting 继续给结果或统计。Broker 聚合 Generic、Artifact、Generated 时保留其它健康数据面的候选，并在 `/resources/search` 与 `/resources/search-meta` 顶层返回 `status=partial + partial_reasons`；两者都保留逐数据面状态、原因、retryable 与索引版本，search 另外保留逐面预算和扫描统计，不能把局部失败包装成 `ok`。`/users/inspect` 对 Generic、Artifact、Design、Handbook 使用同样的逐面状态语义。search、search-meta、users inspect 和 `/health` 只读已发布 generation / SQLite index / maintained hint，不在请求期扫描权威目录或触发重建；启动与后台 maintenance 负责重建和原子切换。Generic catalog version 只包含真实索引字段，不包含 Project 的易变 `updated_at`；发布后立即 best-effort 保留 active + 最近两个 generation。partial 结果不进入本机搜索缓存。LLM 只看复核后的 top candidates 和 compact 摘要。
 
-四套持久搜索平面共用同一稀疏词元契约：每个 document 最多 96 个词、单字段最多 24 个词；中文保留完整短词与 2/3/4-gram，不保存单字，也不再生成任意 5～8 字子串；英文只保存完整 token。字段按标题、类型/Route、tag、intent、对象 key、摘要、例子优先并 round-robin 合并，长摘要不能挤掉标题和标签。Artifact、Generic、Generated、Handbook 都把词元与权限分区拆表，权限增加不复制 postings；完整但有界的 compact text 只用于候选复核和排序，不全部展开成倒排键。
+四套持久搜索平面共用同一稀疏词元契约：每个 document 最多 64 个词、单字段最多 16 个词；中文保留完整短词与 2/3/4-gram，不保存单字，也不再生成任意 5～8 字子串；英文只保存完整 token。一级召回只使用标题、类型/Route、tag、intent、问题类型和 module/object key 等强字段并 round-robin 合并；LLM summary、examples、适用说明和正文摘录只用于候选复核、展示与二次排序，不展开成 posting。Artifact、Generic、Generated、Handbook 都把词元与权限分区拆表，权限增加不复制 postings。
 
 ## 5. 核心命令
 
@@ -224,6 +226,10 @@ Demo 不再提供 `ctx artifact`、`ctx discover-personal` 或对应 Sidecar wri
 
 窗口长时静默的唯一事件是 `agent_window_long_silence_observed.v3`。Window Runtime 的 SQLite schema 为 `window_activity.v9`：默认在可靠窗口静默 1800 秒后产生事件，持续静默最多每 21600 秒重复一次，只在最近活动后的 24 小时 horizon 内生产；Sidecar 的 300 秒轻量检查只是内部 timer，不是 ContextEvent。该事件必须携带 payload 外的 durable producer authority，generic emit 即使复制完整 payload 也会被 Dispatcher 拒绝。
 
+Design / User 的自动 `service_reconcile` 与窗口长时静默事件只做 adoption、history reconcile、来源 / Artifact / evidence 维护和 durable task 排队，不直接 claim Conversation projection，也不调用 Route Conversation LLM。已经落盘且到期的任务统一由 Route-neutral durable dispatcher 按持久 workspace / Route 公平游标消费；Design / User 均要求至少保有 150 秒执行窗口才启动最长 120 秒的 provider 请求。只有 `explicit_refresh` 允许 Route 在事件执行内直接有界处理，仍受权限、lease、额度和总 deadline 约束。
+
+150 秒是长 Route 的入口门槛，不是一次性检查。Route 内每个真实 provider 请求前还会重新要求“该请求的完整配置超时 + 5 秒 effect / budget / receipt 提交余量”；前置 Artifact、Admission 或 repair 已消耗时间且余量不足时，在 charge、claim / inflight 和网络请求前以独立 `LLMStartWindowInsufficient` 安全停止。它不是 `LLMDeadlineExceeded`：任务保持 pending / continuation、`last_error` 留空，由公平游标留给后续维护机会，不生成 Timeout、partial 健康状态或失败退避。
+
 窗口身份不包含 cwd，observed-order CAS 会阻止乱序 Start 覆盖更新的 terminal。可靠 active 超过 2 小时会进入 `unknown`，不会按 TTL 假装 idle；普通匿名活动抑制后台 4 小时，匿名 operation start 永久 fail-closed。崩溃恢复必须先 `inspect`，再由用户对唯一目标和当前 generation 执行 `confirm`，最后用 `status` 查询回执；known-active 不可清除。confirm 在一个 CAS 事务内失效旧 claim / authority 并写 durable receipt，Sidecar 随后写审计。
 
 ## 6. 身份规则
@@ -259,6 +265,8 @@ shared-context 的 LLM 分两层：
 
 所有本机与中央 User 治理的额度机制都保留，但默认 `llm_budget.enabled=false`，即不限调用次数和累计 token；SQLite charge / reservation / settlement / receipt 仍照常记录，幂等、崩溃恢复和审计不因不限额而关闭。后台 Route 事件总时限仍默认 300 秒，显式刷新默认 900 秒，单次 provider timeout、批大小、cards 数量和字段长度等稳定性边界也始终生效。
 
+Design durable Route 使用 240 秒时间片 / 125 秒最小启动窗口：首次历史先按 12 个窗口一批做摘要 triage，深化阶段最多 4 路并发 Admission 并将 `design-admission.v1` 持久化，Note / Effect 安全串行；User 保持 150 / 150 秒。维护窗口剩余不足时不启动 provider，由持久公平游标留到下一轮。User 每轮两个 Admission pack 未覆盖完的 anchor 回到 `status=pending`，User journal 保存 `continuation_reason=admission_shards_remaining`，已完成 effect 不重复调用，公共 queue 不写 `last_error`，也不伪装成 deferred / quota / deadline failure。
+
 使用 `ctx config llm-budget unlimited` 可切到不限额；使用 `ctx config llm-budget limit` 可按已保存数值重新启用，或同时传入 `--endpoint-daily-calls`、`--workspace-daily-calls`、User / explicit owner / central User 等参数更新限额。配置由运行中的 Sidecar 和 Broker 在调用前读取，无需手工重启。启用后默认 endpoint 128 次、workspace 48 次，`explicit_refresh` 预留 16 / 8 次，User 自动蒸馏 32 次/日、显式 owner draft 8 次/日、中央 User 32 次/日。
 
 切换为 unlimited 会立即释放尚未执行的 quota retry：本机 `llm_quota_exceeded` 和中央 `quota_deferred:*` 不等待旧 retry time 到期即可继续。执行 deadline、provider、schema、权限等失败不属于额度拒绝，不会被该开关提前释放。
@@ -287,7 +295,9 @@ ctx config llm-budget limit --endpoint-daily-calls 128 --workspace-daily-calls 4
 
 Design Artifact 先批量分类并做父对象分组：只有产品 / 主要能力、系统 / 框架 / 跨模块约束和整体视觉系统成为独立 `design_artifact`；具体路由、组件和动效作为父对象的 `artifact_members`，使用端仍可定位其相对路径。开发 skill、守门 Agent、代码审查 / 测试工具和个人开发工作流默认不进入 Design Route，除非证据明确说明它本身是面向最终用户的产品能力。LLM 只输出唯一的 `artifact_disposition`，内部布尔状态由工程派生；单项分类修复失败只重试该文档，不阻塞同批合法项。精确 current-solution 查询走工程快速路径；歧义、宽泛和原因类查询才调用中央 LLM，语义缓存按实际 top-K candidate digest 失效。
 
-父 Note 的搜索结果只披露最多 20 个 compact `artifact_members`。读取某个子文档必须调用专用 member resolver，并原样携带父 Note 的 Generated exact selector 与结果中的 `canonical_view_id`：中央先从父 exact immutable revision 取 member，再复核当前 Design Artifact cview、digest、scope、ACL 和在线 binding。`design_member_read.v1` 按 operation 闭合响应；denied 与 `availability` 不能夹带 content、matches 或 lines。`binding_display` 只允许无歧义相对显示，URI、绝对路径、UNC、traversal 和编码变体全部拒绝。summary/search/line_range/full_text 只回源被选中的子文档。
+父 Note 的搜索结果只披露最多 20 个 compact `artifact_members`。读取某个子文档必须调用专用 member resolver，并原样携带父 Note 的 Generated exact selector 与结果中的 `canonical_view_id`：中央先从父 exact immutable revision 取 member，再复核当前 Design Artifact cview、digest、scope、ACL 和在线 binding。`design_member_read.v2` 按 operation 闭合响应，并把分页完整性字段纳入强校验；denied 与 `availability` 不能夹带 content、matches 或 lines。`binding_display` 只允许无歧义相对显示，URI、绝对路径、UNC、traversal 和编码变体全部拒绝。summary/search/line_range/full_text 只回源被选中的子文档。
+
+Artifact 的 `max_read_bytes` 是单次工具响应预算，不是授权文件的永久可见边界。Owner Endpoint 对整份已授权文件建立同一版本快照：`search` 扫描整份文件，`line_range` 可直接寻址 32 KB 之后的行，`full_text` 按 `start_line + line_count` 返回一页。每页闭合返回 `content_complete / at_source_end / next_start_line / total_lines / returned_bytes / source_total_bytes`；调用端必须固定同一 exact selector 与 content hash，从第 1 行连续读取到 `at_source_end=true` 后才能声称完整读取。单页 `content_complete=false` 时不能把页尾解释成原文件结尾；搜索命中列表被响应预算截断时必须缩小 query，不能声称已列出全部命中。当前单文件渐进读取硬上限为 16 MiB，超限显式失败，不静默截断。
 
 中央 Design canonical 决策会记录它实际读取的 target revision/hash。提交前除了 Proposal base CAS，还必须复核 `observed_target_revision/hash`；另一请求若已推进 target，当前决策进入 durable retry，不能把基于旧正文生成的 merge 强行 rebase 到新 head。普通 Generated exact read 同样使用 `canonical_generated_exact_read_response.v1` 的闭合成功响应；字段多余、selector echo 不一致或 denied 响应夹带正文时全部丢弃。
 
@@ -295,13 +305,13 @@ Design 治理只覆盖产品、技术、美术三类持久设计对象。后台�
 
 `design_thinking` 首次接管只读取 adoption boundary 之前滚动最近 30 天且有可靠时间戳的聊天，以覆盖三到四周前仍有价值的设计测试和讨论。Codex 历史优先使用原生 Handoff Summary、用户输入和 `task_complete.last_agent_message` 构造窗口安全投影；双重消息表示、reasoning、工具调用 / 输出、token、patch、过程播报，以及强签名的 AGENTS/environment/system-reminder/中断注入不会进入设计治理 LLM。当前增量和显式治理请求优先于历史 backfill。
 
-公共 Conversation Runtime 使用 `conversation_governance.v5`，历史发现始终有界：按 Resolver 注册顺序使用持久候选游标，每页最多解析 200 个 transcript；首个页面完成 bootstrap，未穷尽时 1 小时后续页，穷尽后每 24 小时低频发现新增来源。两次 discovery 之间只刷新已绑定来源和 Hook Inbox，不做无界全目录重扫。当前聊天在事件节流前写入本机 conversation inbox，只保留 user、原生 compact summary 和 assistant final，按 turn/content hash 幂等去重；Route 只消费未处理 cursor。同一真实会话的 native transcript 与 Hook Inbox 只有在 `logical_conversation_identity_refs` 的可信 opaque `native_transcript / session / window` ref 相等时才折叠；source metadata 记录 canonical cluster、basis、cross-surface verified 和 alias refs，User projection 携带 `cluster_id + cluster_alias_refs`。可靠关联晚于 Evidence 时，durable repair 原子重映射 alias cluster 并重算门槛；相同文字出现在两个独立任务时不会被全局内容去重。Design 首次接管最近 30 天可靠历史，User Distillation 首次接管最近 14 天 owner 工作表达，Inbox 正文保留 14 天；正文不进入 ContextEvent、audit、diagnostic 或中央服。policy / adoption epoch 变化会取消旧任务，terminal 或过期任务会清空临时 projection，后台维护主动执行 retention。
+公共 Conversation Runtime 使用 `conversation_governance.v6`，历史发现始终有界：按 Resolver 注册顺序使用持久候选游标，每页最多解析 200 个 transcript；首个页面完成 bootstrap，未穷尽时 1 小时后续页，穷尽后每 24 小时低频发现新增来源。两次 discovery 之间只刷新已绑定来源和 Hook Inbox，不做无界全目录重扫。当前聊天在事件节流前写入本机 conversation inbox，只保留 user、原生 compact summary 和 assistant final，按 turn/content hash 幂等去重；Route 只消费未处理 cursor。User 证据文本只包含 authenticated owner 表达，assistant / summary 仅以 `context_only` 帮助理解 owner 确认的对象，不能独立成为个人知识证据。同一真实会话的 native transcript 与 Hook Inbox 只有在 `logical_conversation_identity_refs` 的可信 opaque `native_transcript / session / window` ref 相等时才折叠；source metadata 记录 canonical cluster、basis、cross-surface verified 和 alias refs，User projection 携带 `cluster_id + cluster_alias_refs`。可靠关联晚于 Evidence 时，durable repair 原子重映射 alias cluster 并重算门槛；相同文字出现在两个独立任务时不会被全局内容去重。Design 首次接管最近 30 天可靠历史，User Distillation 首次接管最近 30 天 owner 工作表达，Inbox 正文保留 14 天；正文不进入 ContextEvent、audit、diagnostic 或中央服。policy / adoption epoch 变化会取消旧任务，terminal 或过期任务会清空临时 projection / Route stage，后台维护主动执行 retention。
 
-User Distillation 的 `state.db` 使用 schema 13，Admission 只接受 `user_work_anchor_admission.v3`。`card_controls` 以 terminal receipt cursor 做 CAS，保存最新 binding terminal identity，并只从 completed receipt 投影 exact accepted canonical base；公共 Generated canonical-link 仍是权威。LLM / deep-card 语义 payload 只为崩溃重放短暂保留：正式 effect 后立即压缩，未闭合副本最多保留 14 天；删除 evidence、卡片或 draft 时，durable relation index 会先取消关联的非终态任务并清理本机与中央预算 replay 副本，SQLite secure checkpoint 同时清理 WAL。
+User Distillation 的 `state.db` 使用 schema 13，Admission 只接受 `user_work_anchor_admission.v5`。`card_controls` 以 terminal receipt cursor 做 CAS，保存最新 binding terminal identity，并只从 completed receipt 投影 exact accepted canonical base；公共 Generated canonical-link 仍是权威。LLM / deep-card 语义 payload 只为崩溃重放短暂保留：正式 effect 后立即压缩，未闭合副本最多保留 14 天；删除 evidence、卡片或 draft 时，durable relation index 会先取消关联的非终态任务并清理本机与中央预算 replay 副本，SQLite secure checkpoint 同时清理 WAL。
 
 User canonical 归并使用专用 `user_knowledge_canonical_maintenance.v2`，不复用 Generic Steward 输出。工程先按 verified owner、ACL、card type 和语义锚点收窄候选，再 exact hydrate 至多两个完整候选，其余只给有界片段；`evolve / supersede` 只能选择完整候选并携带 observed target revision/hash，提交前 CAS 失败即 durable retry。
 
-Owner 的 Handbook 搜索会合并中央 `user_collaboration_handbook_index.v7` 与本机 owner-only `local_user_handbook_index.v3`。本机 v3 document 固定保存卡片当前 `governed_scope_refs`；请求指定 `governed_scope_ref` 时只命中 exact scope，不让其它项目或 owner-private professional 卡混入。两者统一返回闭合 `user_handbook_read_selector.v1`，`source=central | local` 的字段不能混用或由 Agent 重建；本机分支由 Sidecar 直接查询，不经过中央 HTTP。中央当前 canonical revision 优先于基于旧 canonical base 的本机分支。中央不可用时，本机正式 revision 仍可搜索、精确读取和按步骤解析本机 owner-private Artifact 组件，但融合结果必须是 `partial`；本机候选标记 `central_freshness_unverified`，存在 canonical base 时再标记 `canonical_freshness_unverified`，不能把未核验中央新鲜度包装成 `ok`。搜索请求只读已有索引；索引缺失或 stale 时明确返回不可用，由启动或后台维护重建。
+Owner 的 Handbook 搜索会合并中央 `user_collaboration_handbook_index.v8` 与本机 owner-only `local_user_handbook_index.v3`。本机 v3 document 固定保存卡片当前 `governed_scope_refs`；请求指定 `governed_scope_ref` 时只命中 exact scope，不让其它项目或 owner-private professional 卡混入。两者统一返回闭合 `user_handbook_read_selector.v1`，`source=central | local` 的字段不能混用或由 Agent 重建；本机分支由 Sidecar 直接查询，不经过中央 HTTP。中央当前 canonical revision 优先于基于旧 canonical base 的本机分支。中央不可用时，本机正式 revision 仍可搜索、精确读取和按步骤解析本机 owner-private Artifact 组件，但融合结果必须是 `partial`；本机候选标记 `central_freshness_unverified`，存在 canonical base 时再标记 `canonical_freshness_unverified`，不能把未核验中央新鲜度包装成 `ok`。搜索请求只读已有索引；索引缺失或 stale 时明确返回不可用，由启动或后台维护重建。
 
 所有 MCP、Sidecar、Broker、Generic、Artifact、Design、Handbook 与渐进读取的 query 入口共享同一闭合契约：原始 query 最多 2000 字符，归一后的工作词最多 24 个，超限在进入搜索或读取前明确拒绝。durable audit / diagnostic 只记录 `query_hash`（`sha256:` + 64 位十六进制）、`query_length` 和 `term_count`，不保存 raw query。
 
@@ -344,7 +354,7 @@ Generic Steward 的 durable job 唯一使用 `central_maintenance_job.v2`，保�
 | API Key | `SHARED_CONTEXT_PLUGIN_LLM_API_KEY`，或 `SHARED_CONTEXT_PLUGIN_LLM_API_KEY_ENV` 指向的专用变量。 |
 | Design 后台超时 | `SHARED_CONTEXT_DESIGN_LLM_TIMEOUT_SECONDS`，默认 `120`；独立于交互式 `SHARED_CONTEXT_PLUGIN_LLM_TIMEOUT_SECONDS`。 |
 | User Distillation 后台超时 | `SHARED_CONTEXT_USER_DISTILLATION_LLM_TIMEOUT_SECONDS`，默认 `120`；Admission / Deep 不继承 8 秒交互超时，并仍受单次事件总时限约束。 |
-| 后台维护检查周期 | `SHARED_CONTEXT_BACKGROUND_MAINTENANCE_SECONDS`，默认 `300`；检查长时静默、删除指令和同步状态，`service_reconcile` 仍遵守每 workspace 的 3600 秒默认节流。 |
+| 后台维护检查周期 | `SHARED_CONTEXT_BACKGROUND_MAINTENANCE_SECONDS`，默认 `300`；按相邻两轮启动时间计算，本轮耗时会从下次等待中扣除，但每轮后至少休息 `min(60, interval)` 秒，避免长维护形成“运行耗时 + 300 秒”的隐性延迟或无间隔热循环。检查长时静默、删除指令和同步状态，`service_reconcile` 仍遵守每 workspace 的 3600 秒默认节流。 |
 | 长时静默 | `SHARED_CONTEXT_LONG_SILENCE_SECONDS` 默认 `1800`；`SHARED_CONTEXT_LONG_SILENCE_REPEAT_SECONDS` 默认 `21600`。Window Runtime v9 只让可靠 idle window 在最近活动后的 24 小时 horizon 内产生 `agent_window_long_silence_observed.v3`；producer authority 位于 payload 外，活动 generation、observed order、claim、lease、dispatch fencing 与 retry 使用 SQLite WAL。 |
 
 工程不会把 API Key 写入源码或文档。Generic Central Steward 继续把结构化 action 写入 Generic timeline / maintenance files；Artifact Central Steward 则把 durable job、exact-view projection 和 action 写在 `artifact-registry.db`，不生成重复目录文件。两者都先做工程权限和 schema 校验；缺 key、调用失败、低置信度或非法响应时保留 retryable/pending，不用写死分类伪造 LLM 结果。Design canonical decision 失败时不提交 revision，由同一 Proposal 重试。任何 LLM 都不能绕过 RouteRule / Ability / EffectApplier、Artifact identity/ACL 或 Generated Commit Coordinator 直接写权威状态。
@@ -382,7 +392,7 @@ team-broker
 
 Generic search v8 同时索引 producer 的 bounded summary/tags/intents 和 Central Steward 治理投影；中央归一不能抹掉资源原先可被搜到的关键词，隐藏资源也不能占用 240 candidate budget 或进入 hit count。Artifact 搜索同样保留 manifest content index 与 Steward enrichment。Generated search v8 为 owner 与每个 active grant建立 ACL-first partition，但 term posting 只按 resource 保存一份，权限关系独立保存并在查询时联接；中央共享 scope key 固定包含 `scope_ref + acl_version + lifecycle_epoch`，Artifact 与 Handbook 也遵循同一分离规则，旧 ACL/lifecycle 候选不会占用当前授权的有界窗口。不存在全局 shared 粗召回。Generated search generation 只保留当前与最近两个旧版本，Windows 正在读取的旧文件延后到后续维护重试。Broker 的 `workspace` 与 `project` 搜索都表示“由当前 `workspace_path` 唯一映射出的那个中央 Project”；无映射、歧义或未授权时返回空中央项目候选，不退化成所有可访问项目。Route 1 的 local-workspace view 不进入 Broker 索引，而由 Sidecar 当前 workspace 的本机推荐返回。`team` 才表示当前用户所有可发现的共享 team/project 资源，并排除 owner-private。
 
-`projects/` 表示项目维度，不只表示公共项目。普通 workspace setup 在中央可用时先确定性建立 owner-only private project；Central Steward 只能把资源分流到已有且已授权的项目视图。负责人显式确认后才升级为 public project 并启用 official resource 权限模型。
+`projects/` 表示项目维度，不只表示公共项目。普通 workspace setup 先持久发布启用事实；后台事件消费在中央可用时确定性建立默认团队可访问的 project。`governance_state=private | public` 只决定治理策略，不决定谁能访问。Central Steward 只能把资源分流到已有且已授权的项目视图。负责人显式确认后才把治理状态提升为 public，并启用 official resource 与公共任务 Route；项目访问由独立 `access_principals` 控制。
 
 中央服配置文件：
 
@@ -401,13 +411,13 @@ Generic search v8 同时索引 producer 的 bounded summary/tags/intents 和 Cen
 
 | 场景 | 当前产品规则 |
 |---|---|
-| 普通用户启用目录 | 创建本机 workspace；中央 endpoint ready 时原子确保一个只含当前 owner 的 private project 与 project governed scope，再同步 scope、运行 Route 1 和治理回执。不会创建 public project。 |
+| 普通用户启用目录 | 创建本机 workspace，以 `enable_generation` 幂等发布 `workspace_enabled` 后立即返回。独立 durable event worker 再确保默认团队可访问、治理状态为 private 的 project / scope，按订阅运行 Route 并同步回执。不会创建 public project。 |
 | LLM 判定资源服务某项目 | 只能把资源归入已经由工程身份事实建立、且 caller 有权的 project；LLM 不能发明 project、成员或 ACL。 |
-| 公共项目 | private project 经过负责人显式确认后升级为 public project，才能启用 official resource 权限模型和公共项目本地 checkout 命中；official resource 的 CLI / MCP 管理入口待补。 |
+| 公共项目 | private 治理状态经过负责人显式确认后升级为 public，才能启用 official resource 治理流程和公共项目本地 checkout 命中；项目访问仍由独立策略决定，official resource 的 CLI / MCP 管理入口待补。 |
 | 项目公共文件 | 如果所有开发者都 checkout 到本地，中央服不缓存正文，只保存必要索引。 |
 | 中央服目录 | 按 overview / resources / projects / users / capabilities / timeline / indexes 组织 Manifest、视图、索引和审计。 |
 
-`@shared-context 把当前项目提成公共项目` 会在现有 owner-only private project 上走显式提升；普通启用不会增加其他成员或共享权限。项目负责人可以用 `ctx project maintainers` 设置负责人 id。治理端 Route 1 已重新定义为“项目上下文资产治理”，`workspace_enabled` 只是触发事件之一。
+`@shared-context 把当前项目提成公共项目` 只改变现有项目的治理状态，不扩大或收窄访问权限。项目一旦启用默认对当前认证团队开放；不希望接入中央服时不要启用，需要限制已启用项目时使用独立项目访问策略。项目负责人可以分别维护 maintainer、协作成员和访问策略；成员关系本身不授予访问。治理端 Route 1 已重新定义为“项目上下文资产治理”，`workspace_enabled` 只是触发事件之一。
 
 本地文件判断采用三档：
 
@@ -423,7 +433,7 @@ Route 1 治理当前 workspace 中真正可复用的 rules、skills、workflows�
 
 Route 1 将完整 inventory 与每批最多治理 300 项分开。持久 source cursor 会在后续机会继续推进，最终覆盖所有候选；root 不存在、walk/stat/README 异常会把 inventory 标为 incomplete，此时不判 missing、不发 unregister、也不提交 cursor，单文件不可读只记 uncertain。`workspace_enabled / workspace_opened` 不运行 LLM；其它机会始终受 Route 内单 pass 时间、批量和 provider timeout 等稳定性边界约束，只有启用 `llm_budget` 后才额外受共享日额度限制。
 
-高置信资产先进入 Local Artifact Registry 的 `lart` base。正常入口会在 Route 前自动 ensure/refresh owner-only private Project 并同步 exact governed scope，随后建立唯一 project `aview`、提交 manifest-only Artifact Command，并在中央形成 `cart + cview`。缺 project scope 时建立 authority 为 `local_workspace_artifact_view.v1`、ref 为 `local-workspace-view_*` 的本机 `aview` 并返回 `project_scope_required`；它只允许创建它的当前 endpoint、owner 与 workspace 本地发现和使用，不建 `cview`、不发中央 Command，也不进入 governed `artifact_scope_ref`。同一 endpoint 的 `workspace_id` 与 resolved root 双向不可重绑，dismiss / re-enable 自动复用原 ID。精确 scope 到达时，在同一 SQLite 事务只将对应 workspace 的本地 view 替换为 project view，不删除 sibling。完整 inventory 中，已进入发布链的 `missing + unregister outbox` 原子提交；只有 local-workspace view 且没有 Command / canonical binding 时，只在本机事务标记 missing 并删除 view，绝不发 unregister。Detector、Rule、Ability 与 EffectApplier 仍保持分层，LLM 不能决定权限、发布或直接写权威状态。
+高置信资产先进入 Local Artifact Registry 的 `lart` base。正常入口会在 Route 前自动 ensure/refresh 默认团队可访问、治理状态为 private 的 Project 并同步 exact governed scope，随后建立唯一 project `aview`、提交 manifest-only Artifact Command，并在中央形成 `cart + cview`。缺 project scope 时建立 authority 为 `local_workspace_artifact_view.v1`、ref 为 `local-workspace-view_*` 的本机 `aview` 并返回 `project_scope_required`；它只允许创建它的当前 endpoint、owner 与 workspace 本地发现和使用，不建 `cview`、不发中央 Command，也不进入 governed `artifact_scope_ref`。同一 endpoint 的 `workspace_id` 与 resolved root 双向不可重绑，dismiss / re-enable 自动复用原 ID。精确 scope 到达时，在同一 SQLite 事务只将对应 workspace 的本地 view 替换为 project view，不删除 sibling。完整 inventory 中，已进入发布链的 `missing + unregister outbox` 原子提交；只有 local-workspace view 且没有 Command / canonical binding 时，只在本机事务标记 missing 并删除 view，绝不发 unregister。Detector、Rule、Ability 与 EffectApplier 仍保持分层，LLM 不能决定权限、发布或直接写权威状态。
 
 ## 9. 测试
 
@@ -445,10 +455,10 @@ python -m pytest --collect-only -q
 - Context Pack 的 loaded / local_file_references / skipped / boundaries / must_not_claim。
 - Context Pack `max_tokens` 裁剪和裁剪说明。
 - Team Broker owner-side read-through 只按本次发现返回的 exact selector 与授权 grant 通过 HTTP Owner Endpoint 读取。
-- Team Broker owner-side read-through 支持资源内 search / line_range，不暴露 owner 机器上的 locator。
+- Team Broker owner-side read-through 支持整份授权文件的 search、任意行 line_range 和可续读 full_text 页面，不暴露 owner 机器上的 locator；32 KiB 默认值只约束单次响应。Agent 必须遵守返回的 `completion_contract / must_not_claim`，不能根据残缺页归纳“原文结束”或“完整方案只有这些”。
 - Generic Resource 发布后先确定性写入 Generic manifest、owner/user 视图与 immutable search generation；`projects` / `capabilities` 由后续 Central Steward 的 `view_route`、项目身份或 official resource 关系驱动，不靠资源类型或路径写死推断。Artifact 和 Generated 不向这些 Generic 文件双写。
 - 使用端只能基于本机资源或当前用户可见团队资源继续 inspect / check / pack，不能靠猜 resource_id 读取隐藏团队资源。
-- workspace setup 先建立 owner-only private project；LLM 只能把资源归入已有且已授权的 project。负责人显式提升为 public project 后才允许 official resource 挂载，挂载要求 maintainer 权限。
+- workspace setup 只提交本机 workspace fact 和 durable `workspace_enabled`，不等待 Route 或中央服；事件 worker 随后建立默认团队可访问、治理状态为 private 的 project。LLM 只能把资源归入已有且已授权的 project。private/public 只驱动治理策略；负责人显式提升为 public 后才允许 official resource 挂载并启用公共任务 Route，挂载仍要求 maintainer 权限。
 - Sidecar 通过 HTTP Broker 发布、列出和加载团队资源。
 - 安装器会写入本机中央服配置，Sidecar 可不依赖环境变量接入 HTTP Broker。
 - HTTP Sidecar token 校验和 HTTP owner read-through。
@@ -456,6 +466,7 @@ python -m pytest --collect-only -q
 - Route 1 不监听每次用户输入或文档变化；新增候选由 workspace open、窗口长时静默、service reconcile 或显式刷新低频发现。同 workspace 的后台机会由 durable lease + generation / dirty bit 合并，运行中到达的新机会会补一轮。
 - Route 1 和 `read_context_resource` 会写 source fingerprint cache，仅保存 hash / mtime / size / access_status / 操作边界，不缓存正文、命中片段或 query。Route 1 另用 source identity + full digest + schema/prompt/model contract 缓存完整本机抽取 hints；内容或 contract 改变才重新调用插件 LLM。
 - Design Route 的 30 天历史边界、Codex 原生 summary / turn final 投影、双记录去重、执行噪声排除、窗口外历史过滤和当前增量优先级。
+- Design / User 自动 reconcile 与长时静默只发现、排队和维护，Conversation LLM 统一由持久公平 durable dispatcher 消费；150 秒启动窗口不足时保留任务而不旁路启动，explicit refresh 保留直接有界处理能力。
 - MCP JSON-RPC tools/list 返回显式 inputSchema，initialize 版本读取包版本；FastMCP / Cursor 路径保留真实函数签名，全部正式工具都有字段级 schema，避免参数退化为 `kwargs`；个人权限与 Owner Knowledge 控制均通过 Agent 对话式入口执行；`@shared-context 启用当前项目` 会被路由为 workspace setup，不会被解释成启动业务服务器。
 - 服务生命周期和全量重测清理：`ctx service start/stop/status`、`ctx mcp uninstall`、`ctx dev reset --all --allow-central-reset --remove-mcp`；Windows bat 默认按中央服地址自动降级，避免成员机器误清中央服资源。
 - Generic 与 Artifact 发布都先确定性提交，再由 Broker 内部 durable worker 异步调用 Central Steward；不存在外部 maintenance HTTP/MCP/CLI 执行入口，也不存在同步发布治理模式。Generic job/action 落在 Generic timeline，Artifact job/projection/action 只落在 Artifact SQLite。

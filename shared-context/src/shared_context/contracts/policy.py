@@ -163,7 +163,11 @@ class PolicyGate:
             if not is_project_maintainer(identity, project):
                 return denied(action, actor, event.resource_id, "project_maintainer_required")
             return allowed(action, actor, event.resource_id, "project_maintainer_allowed")
-        if action in {"manage_project_maintainers", "manage_project_members"}:
+        if action in {
+            "manage_project_maintainers",
+            "manage_project_members",
+            "manage_project_access",
+        }:
             if identity is None:
                 return denied(action, actor, event.resource_id, "identity_required")
             if is_team_admin(identity, event.payload.get("team_admin_user_ids", [])):
@@ -182,7 +186,7 @@ class PolicyGate:
                 return denied(action, actor, event.resource_id, "identity_required")
             if project is None:
                 return denied(action, actor, event.resource_id, "project_not_found")
-            if project.visibility != "public":
+            if project.governance_state != "public":
                 return denied(action, actor, event.resource_id, "public_project_required")
             if not is_project_maintainer(identity, project):
                 return denied(action, actor, event.resource_id, "project_maintainer_required")

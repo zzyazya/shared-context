@@ -20,7 +20,7 @@
 | `run_context_trigger_tool` | 运行显式刷新或服务恢复补偿；观察型事件走通用事件入口 | 否 |
 | `recommend_context_resources_tool` | 通用 Context Resource 与 Design Generated 的使用端搜索入口；根据自然语言任务调用中央服 `/resources/search` 推荐候选，并合并当前工作区本机候选；不召回 User Knowledge Card | 否 |
 | `list_context_resources_tool` | 搜索式浏览入口；复用中央搜索和本地候选合并，不拉全量可见 manifest | 否 |
-| `search_user_handbook_tool` | User Knowledge Card 唯一发现入口；当前 owner 合并本机 v3 与中央 v7 Handbook，其他 owner 只返回中央授权卡片；任一来源异常显式返回 partial | 否 |
+| `search_user_handbook_tool` | User Knowledge Card 唯一发现入口；当前 owner 合并本机 v3 与中央 v8 Handbook，其他 owner 只返回中央授权卡片；任一来源异常显式返回 partial | 否 |
 | `read_user_handbook_card_tool` | 原样消费搜索返回的 `user_handbook_read_selector.v1`；分别读取 exact local 或 central revision/hash | 是 |
 | `resolve_user_handbook_step_components_tool` | 原样消费 Handbook selector，只解析选中 Playbook 的一个步骤；组件正文继续独立鉴权 | 按组件授权返回 |
 | `inspect_context_resource_tool` | 查看单个资源详情、适用场景和限制；中央候选必须原样回传搜索结果的 `exact_selector` | 否 |
@@ -31,6 +31,8 @@
 | `submit_context_resource_tool` | 提交或发布资源 manifest；中央服先走发布快路径，是否进入项目 / 用户 / 能力视图由 Central Steward 维护队列治理 | 否 |
 | `create_public_project_view_tool` | 负责人显式建立或提升当前 workspace 为 public project view | 否 |
 | `set_project_maintainers_tool` | 设置 public project 负责人列表 | 否 |
+| `set_project_members_tool` | 设置协作成员角色数据；不授予或撤销访问 | 否 |
+| `set_project_access_tool` | 独立设置 team / restricted 项目访问策略；不改变 private/public 治理状态 | 否 |
 | `revoke_context_resource_tool` | owner 撤回已发布资源 | 否 |
 | `doctor_context_tool` | 诊断 Sidecar、Broker、权限、队列、版本 | 否 |
 
@@ -40,7 +42,7 @@
 
 ```text
 “刷新当前项目规则”
-  -> endpoint registration / ensure owner-only private project / sync scopes
+  -> endpoint registration / ensure team-access project / sync scopes
   -> emit index_workspace
   -> 只有 project_context_assets 订阅并执行 Route 1
   -> command / receipt governance sync
@@ -220,7 +222,7 @@
 |---|---|
 | 放开本机索引边界 | Local Sidecar 可以发现、索引当前目录内允许的 rules / skills / docs / artifact，但不替代 Agent 原生文件工具读取当前工作区正文。 |
 | 建立本机索引 | 生成 title、summary、hash、relative path、repo fingerprint、resource_type、tags、intents。 |
-| 启动路由 | 按已启用 route 文档执行对应识别与抽取，不在工作区启用阶段混入所有路线。 |
+| 发布工作区事实 | 写入单调 `enable_generation` 并把 `workspace_enabled` 持久发布到通用 event outbox；setup 不解析订阅、不运行或等待 Route。 |
 | 服务当前 Agent | Agent 能在当前工作区拿到正确上下文。 |
 | 产生中央服治理输入 | 只有差异化、可复用、需要共享发现或需要治理的内容，才进入 Team Broker 的 manifest / index / steward action。 |
 
@@ -235,24 +237,29 @@
 
 Git/SVN 只作为辅助识别和指纹来源，不决定强制边界。不能因为 `D:/aiapp` 是 SVN 根，就把所有子项目合成一个工作区。
 
-项目视图和公共项目状态需要分开理解：
+项目治理状态、角色和访问权限必须分开理解：
 
 ```text
 projects/ 代表项目维度。
-普通 workspace setup 在中央可用时确定性建立 owner-only private project。
+普通 workspace setup 在中央可用时确定性建立 project；初始 governance_state=private，但 access_principals 默认包含当前认证 team。
 Central Steward 只能把资源归入已存在且 caller 有权的 project。
 public project 是负责人显式确认后的治理状态。
+private/public 不参与 discover/read 鉴权；访问由独立 access_principals 决定。
+member_user_ids 是协作角色数据，不是 ACL。
 ```
 
 公共项目提升是工作区启用后的显式动作，不是普通启用的副作用：
 
 | 动作 | 触发人 | 行为 |
 |---|---|---|
-| 启用当前工作区 | 任意用户 | 创建本机 workspace；endpoint ready 时确保仅该 owner 为 maintainer/member 的 private project 与 scope，再同步 scope、索引和回执。 |
+| 启用当前工作区 | 任意用户 | 创建本机 workspace，持久发布 `workspace_enabled` 后立即返回；独立事件 worker 再确保治理状态为 private、默认当前团队可访问的 project / scope，并按当前订阅运行 Route 和同步回执。 |
+
+工作区启用接口的成功条件固定为：本机 Workspace fact 已提交，且对应 `workspace_enabled` 已进入 durable outbox。中央 endpoint、project scope、Route baseline、历史接管和治理同步都是后续消费者职责；任何消费者失败都不能回滚工作区，也不能延长 setup 请求。
 | LLM 判定资源服务某项目 | Central Steward LLM | 只能在工程已建立且当前 principal 有权的 project 中分流资源，不能创建项目身份、成员或 ACL。 |
-| 提升当前项目为公共项目 | 项目负责人 | 沿用当前 workspace / private project view，更新 project visibility 为 public，允许维护 official resource index 和公共项目资源视图；独立 route config 待后续补齐。 |
-| 普通用户先启用但公共项目不存在 | 任意用户 | 使用 owner-only private project；不会自动变成 public，也不会让其他成员发现。 |
+| 提升当前项目为公共项目 | 项目负责人 | 沿用当前 project，只把 `governance_state` 更新为 public，允许维护 official resource index、公共项目资源视图并启用公共任务 Route；不改变访问策略。 |
+| 普通用户先启用但公共项目不存在 | 任意用户 | 使用 team-access private-governance project；团队成员可以发现和访问，公共项目专属治理能力不运行。 |
 | 后续负责人建立公共项目视图 | 项目负责人 | Team Broker 可基于 repo fingerprint、relative path、hash 和 route hint 生成吸收建议，不直接把历史资源全部公开。 |
+| 限制已启用项目访问 | 项目负责人 / 团队管理员 | 独立调用 project access control，把 `access_principals` 从 team 改为受限用户；不改 private/public，也不借成员列表隐式授权。 |
 
 ---
 
@@ -336,7 +343,7 @@ flowchart TD
 不把材料来源、中央服 LLM 维护流程或项目治理动作误定义为产品 Route。
 ```
 
-Route 可以选择实现 `drain_due_work(identity, workspace, policies, execution_guard)`，让公共维护循环恢复已经准入且 retry_at 到期的 durable task。该接口由 `RouteRegistry.durable_work_routes()` 发现，不是 ContextEvent 订阅；公共 dispatcher 不伪造 `service_reconcile` / 长静默事件，不运行 history discovery、不写 event marker，并在 Window activity、policy、lease 与共享 300 秒 deadline 下执行。当前 Design 与 User 实现，Route 1 不需要。新增 Route 若没有 durable retry stage，不应为了“统一”空实现计时轮询。
+Route 可以选择实现 `drain_due_work(identity, workspace, policies, execution_guard)`，让公共维护循环恢复已经准入且 retry_at 到期的 durable task。该接口由 `RouteRegistry.durable_work_routes()` 发现，不是 ContextEvent 订阅；公共 dispatcher 不伪造 `service_reconcile` / 长静默事件，不运行 history discovery、不写 event marker，并在 Window activity、policy、lease 与共享 300 秒 deadline 下执行。长 LLM Route 还可声明 `durable_minimum_start_seconds`；剩余窗口不足时 dispatcher 不启动该 Route，但继续尝试后续短 Route，并用持久公平游标保证下一轮优先回到被跳过项。当前 Design 与 User 实现，Route 1 不需要。新增 Route 若没有 durable retry stage，不应为了“统一”空实现计时轮询。
 
 ### 3.3 SourceRef 与 MaterialBundle
 
@@ -609,7 +616,7 @@ SHARED_CONTEXT_PLUGIN_LLM_TIMEOUT_SECONDS=8
 
 ## 5. 聊天记录策略
 
-聊天材料统一进入 `conversation_governance.v5`，不是每条 Route 自建 parser / scheduler：
+聊天材料统一进入 `conversation_governance.v6`，不是每条 Route 自建 parser / scheduler：
 
 | 来源 | 当前边界 |
 |---|---|

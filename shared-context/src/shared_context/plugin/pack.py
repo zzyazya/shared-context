@@ -52,6 +52,18 @@ def build_context_pack(
                 "content_hash": result.content_hash or resource.source.last_known_hash,
                 "source_boundary": result.source_boundary,
                 "trimmed": any(item["resource_id"] == resource.resource_id for item in trimmed),
+                "source_complete": result.source_complete,
+                "source_response_content_complete": result.content_complete,
+                "content_complete": result.content_complete
+                and not any(
+                    item["resource_id"] == resource.resource_id
+                    for item in trimmed
+                ),
+                "at_source_end": result.at_source_end,
+                "start_line": result.start_line,
+                "end_line": result.end_line,
+                "total_lines": result.total_lines,
+                "next_start_line": result.next_start_line,
             }
             for resource, result in budgeted_loaded
         ],
@@ -65,6 +77,7 @@ def build_context_pack(
             "local_file_references 是当前工作区本地文件；shared-context 没有读取正文，Agent 应使用原生文件搜索、读取和编辑工具处理。",
             "如果上下文之间或与当前工作区文件冲突，先指出冲突，再按当前工作区事实来源处理。",
             "个人能力资源只能作为建议或方法，不要直接提升为项目强制规范。",
+            "full_text 可能只是受单次响应预算约束的一页；必须依据 content_complete/at_source_end/next_start_line 判断是否续读。",
         ],
         "must_not_claim": [
             f"不要声称已读取 {item.get('resource_id')} 的原文。"
@@ -72,6 +85,15 @@ def build_context_pack(
         ] + [
             f"不要声称 shared-context 已读取 {item.get('resource_id')} 的原文；请先用本地文件工具读取 {item.get('local_relative_path') or item.get('path_display')}。"
             for item in local_file_references
+        ] + [
+            f"不要声称已完整读取 {resource.resource_id} 的原文；当前 Context Pack 只包含第 {result.start_line}-{result.end_line} 行页面，下一页从第 {result.next_start_line} 行开始。"
+            for resource, result in budgeted_loaded
+            if result.loaded_mode == "full_text"
+            and not result.content_complete
+            and result.next_start_line > 0
+        ] + [
+            f"不要声称 Context Pack 含有 {item.get('resource_id')} 的完整正文；内容已受 max_tokens 裁剪。"
+            for item in trimmed
         ],
         "resource_boundaries": [
             {
@@ -119,6 +141,10 @@ def render_pack(
     if not loaded:
         lines.append("本次没有加载任何资源正文。")
     for index, (resource, result) in enumerate(loaded, start=1):
+        result_trimmed = any(
+            item.get("resource_id") == resource.resource_id
+            for item in trimmed
+        )
         lines.extend(
             [
                 "",
@@ -129,6 +155,16 @@ def render_pack(
                 f"- 来源边界：{result.source_boundary}",
                 f"- 加载方式：{result.loaded_mode}",
                 f"- Hash：{result.content_hash or resource.source.last_known_hash}",
+                (
+                    f"- 页面范围：{result.start_line}-{result.end_line} / {result.total_lines} 行；"
+                    + (
+                        "本次响应包含整份源文件"
+                        if result.content_complete and not result_trimmed
+                        else f"本次仅为一页，下一页从 {result.next_start_line or '源文件末尾'} 开始"
+                    )
+                    if result.loaded_mode == "full_text"
+                    else ""
+                ),
                 f"- 读取说明：{result.reason}" if result.reason else "",
                 "",
                 result.content.rstrip(),
@@ -163,6 +199,7 @@ def render_pack(
             "- 不要声称 shared-context 已读取本地文件引用的原文；先用本地文件工具读取。",
             "- 不要把个人能力资源当成项目强制规范。",
             "- 跨团队或同事资源必须继续通过 shared-context 读取。",
+            "- full_text 页面只有 content_complete=true 时，单次响应才包含整份源文件；否则必须沿 next_start_line 连续读取，不能把页面结尾当作原文结尾。",
         ]
     )
     return "\n".join(lines).rstrip() + "\n"

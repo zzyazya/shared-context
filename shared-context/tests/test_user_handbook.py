@@ -340,6 +340,7 @@ def project_scope(
                 ProjectMaintainer(user_id=owner.user_id),
                 ProjectMaintainer(user_id=teammate.user_id),
             ],
+            access_principals=[f"team:{owner.team_id}"],
         )
     )
 
@@ -380,7 +381,7 @@ def control(
                 "scope_ref": scope.scope_ref,
                 "expected_acl_version": scope.acl_version,
                 "expected_scope_lifecycle_epoch": scope.lifecycle_epoch,
-                "member_user_ids": sorted(set(scope.owner_user_ids + scope.member_user_ids)),
+                "access_principals": sorted(scope.access_principals),
             }
         )
     if grant_id:
@@ -971,6 +972,7 @@ def test_grant_maintenance_isolated_per_scope(tmp_path: Path) -> None:
                 ProjectMaintainer(user_id=owner.user_id),
                 ProjectMaintainer(user_id=teammate.user_id),
             ],
+            access_principals=[f"team:{owner.team_id}"],
         )
     )
     created = process(
@@ -2162,6 +2164,7 @@ def test_http_handbook_uses_transport_principal_and_never_leaks_owner_draft(tmp_
             ProjectMaintainer(user_id=owner.user_id),
             ProjectMaintainer(user_id=teammate.user_id),
         ],
+        access_principals=[f"team:{owner.team_id}"],
     )
     paths, directory, repository, engine, handbook = setup_handbook(tmp_path)
     scope = project_scope(directory, owner, teammate)

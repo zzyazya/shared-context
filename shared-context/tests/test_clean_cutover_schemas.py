@@ -19,7 +19,7 @@ from shared_context.central.registry import (
     maintenance_job_from_dict,
     project_from_dict,
 )
-from shared_context.plugin.state import LocalState
+from shared_context.plugin.state import LocalState, workspace_from_dict
 from shared_context.plugin.user_distillation.engine import (
     knowledge_card_from_dict,
 )
@@ -75,6 +75,44 @@ def test_read_result_requires_closed_exact_response(
         )
 
 
+def test_full_text_read_result_requires_explicit_page_completeness() -> None:
+    with pytest.raises(
+        ValueError,
+        match="read_result_full_text_page_fields_required",
+    ):
+        read_result_from_dict(
+            {
+                "status": "readable_now",
+                "resource_id": "res-a",
+                "content": "partial",
+                "loaded_mode": "full_text",
+            },
+            expected_resource_id="res-a",
+        )
+
+    parsed = read_result_from_dict(
+        {
+            "status": "readable_now",
+            "resource_id": "res-a",
+            "content": "line one",
+            "loaded_mode": "full_text",
+            "truncated": True,
+            "source_complete": True,
+            "content_complete": False,
+            "at_source_end": False,
+            "start_line": 1,
+            "end_line": 1,
+            "total_lines": 2,
+            "next_start_line": 2,
+            "returned_bytes": len("line one".encode("utf-8")),
+            "source_total_bytes": 18,
+        },
+        expected_resource_id="res-a",
+    )
+    assert parsed.content_complete is False
+    assert parsed.next_start_line == 2
+
+
 def test_local_state_rejects_removed_policy_fields(tmp_path: Path) -> None:
     state = LocalState(tmp_path / "home", tmp_path / "team")
     value = state.store.read_json(state.paths.policies, {})
@@ -89,6 +127,35 @@ def test_local_state_rejects_removed_policy_fields(tmp_path: Path) -> None:
         ),
     ):
         state.get_policies()
+
+
+def test_workspace_record_requires_enable_generation_cutover() -> None:
+    with pytest.raises(
+        ValueError,
+        match="WorkspaceRecord_required_fields_missing",
+    ):
+        workspace_from_dict(
+            {
+                "workspace_id": "workspace-a",
+                "root_path": "D:/workspace-a",
+                "display_name": "Workspace A",
+            }
+        )
+
+    with pytest.raises(
+        ValueError,
+        match="WorkspaceRecord_schema_version_reset_required",
+    ):
+        workspace_from_dict(
+            {
+                "workspace_id": "workspace-a",
+                "root_path": "D:/workspace-a",
+                "display_name": "Workspace A",
+                "schema_version": "workspace_record.v1",
+                "enable_generation": 1,
+                "enabled_at": "2026-07-20T00:00:00+00:00",
+            }
+        )
 
 
 def test_central_persisted_models_reject_unknown_fields() -> None:

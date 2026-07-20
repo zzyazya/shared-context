@@ -221,6 +221,8 @@ class LocalArtifactRegistry:
                     ON artifact_commands(status, command_sequence)""",
                 """CREATE INDEX IF NOT EXISTS artifact_route_views_by_record
                     ON artifact_route_views(local_artifact_id, route_scope, scope_ref)""",
+                """CREATE INDEX IF NOT EXISTS artifact_canonical_views_by_cview
+                    ON artifact_canonical_views(canonical_view_id, artifact_view_id)""",
                 """CREATE INDEX IF NOT EXISTS artifact_receipts_by_cursor
                     ON artifact_command_receipts(sync_cursor)""",
             )
@@ -2705,6 +2707,108 @@ class LocalArtifactRegistry:
                             row["accepted_local_record_revision"]
                         ),
                         "source_binding_id": str(row["source_binding_id"]),
+                        "source_binding_revision": int(
+                            row["source_binding_revision"]
+                        ),
+                        "status": str(row["binding_status"]),
+                        "updated_at": str(row["updated_at"]),
+                        "local_view_revision": int(
+                            row["local_view_revision"]
+                        ),
+                        "local_source_record_revision": int(
+                            row["local_source_record_revision"]
+                        ),
+                        "local_content_digest": str(
+                            row["local_content_digest"]
+                        ),
+                        "local_view_lifecycle_status": str(
+                            row["local_view_lifecycle_status"]
+                        ),
+                    }
+        return bindings
+
+    def get_exact_local_bindings_by_canonical_view_ids(
+        self,
+        canonical_view_ids: list[str],
+    ) -> dict[str, dict[str, Any]]:
+        """Resolve current local aviews for exact central cview selectors.
+
+        This is used only to prefer native Agent file tools when a central
+        Design member is also present on this endpoint. Ambiguous local
+        mirrors are deliberately omitted instead of choosing one path.
+        """
+
+        normalized = list(
+            dict.fromkeys(
+                str(item).strip()
+                for item in canonical_view_ids
+                if str(item).strip().startswith("cview_")
+            )
+        )
+        if not normalized:
+            return {}
+        bindings: dict[str, dict[str, Any]] = {}
+        ambiguous: set[str] = set()
+        with closing(self._connect()) as db:
+            for offset in range(0, len(normalized), 400):
+                page = normalized[offset : offset + 400]
+                placeholders = ",".join("?" for _ in page)
+                rows = db.execute(
+                    """SELECT canonical.*,
+                              route.view_revision AS local_view_revision,
+                              route.source_record_revision
+                                  AS local_source_record_revision,
+                              route.full_content_digest
+                                  AS local_content_digest,
+                              route.lifecycle_status
+                                  AS local_view_lifecycle_status
+                       FROM artifact_canonical_views AS canonical
+                       JOIN artifact_route_views AS route
+                         ON route.artifact_view_id=
+                            canonical.artifact_view_id
+                       WHERE canonical.canonical_view_id IN ("""
+                    + placeholders
+                    + ") ORDER BY canonical.canonical_view_id, "
+                    "canonical.artifact_view_id",
+                    tuple(page),
+                ).fetchall()
+                for row in rows:
+                    canonical_view_id = str(row["canonical_view_id"])
+                    if canonical_view_id in ambiguous:
+                        continue
+                    if canonical_view_id in bindings:
+                        bindings.pop(canonical_view_id, None)
+                        ambiguous.add(canonical_view_id)
+                        continue
+                    bindings[canonical_view_id] = {
+                        "artifact_view_id": str(row["artifact_view_id"]),
+                        "artifact_view_revision": int(
+                            row["artifact_view_revision"]
+                        ),
+                        "local_artifact_id": str(
+                            row["local_artifact_id"]
+                        ),
+                        "route_scope": str(row["route_scope"]),
+                        "view_scope_ref": str(row["view_scope_ref"]),
+                        "canonical_resource_id": str(
+                            row["canonical_resource_id"]
+                        ),
+                        "canonical_view_id": canonical_view_id,
+                        "canonical_record_revision": int(
+                            row["canonical_record_revision"]
+                        ),
+                        "canonical_view_revision": int(
+                            row["canonical_view_revision"]
+                        ),
+                        "canonical_content_digest": str(
+                            row["canonical_content_digest"]
+                        ),
+                        "accepted_local_record_revision": int(
+                            row["accepted_local_record_revision"]
+                        ),
+                        "source_binding_id": str(
+                            row["source_binding_id"]
+                        ),
                         "source_binding_revision": int(
                             row["source_binding_revision"]
                         ),

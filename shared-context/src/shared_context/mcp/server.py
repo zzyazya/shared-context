@@ -551,6 +551,18 @@ def set_project_members(
     return sidecar().set_project_members(project_id, member_user_ids)
 
 
+def set_project_access(
+    project_id: str,
+    access_mode: str = "team",
+    allowed_user_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    return sidecar().set_project_access(
+        project_id,
+        access_mode,
+        allowed_user_ids,
+    )
+
+
 def revoke_context_resource(resource_id: str) -> dict[str, Any]:
     return sidecar().revoke_context_resource(resource_id)
 
@@ -597,6 +609,7 @@ def tool_registry() -> dict[str, Callable[..., dict[str, Any]]]:
         "create_public_project_view_tool": create_public_project_view,
         "set_project_maintainers_tool": set_project_maintainers,
         "set_project_members_tool": set_project_members,
+        "set_project_access_tool": set_project_access,
         "revoke_context_resource_tool": revoke_context_resource,
         "doctor_context_tool": doctor_context,
     }
@@ -607,32 +620,33 @@ def tool_descriptions() -> dict[str, str]:
         "route_shared_context_command_tool": "MANDATORY router for every user message that literally starts with @shared-context. Use this tool first for Chinese triggers such as “@shared-context 启用当前项目”“@shared-context 加载当前项目规则”“@shared-context 关闭团队分享”. Do not interpret “启用当前项目” as starting/running a server, npm script, backend service, database, or business app; in shared-context it means enabling/registering the current Agent-opened workspace through MCP setup. Pass command_text as the full user message and workspace_path as the absolute path of the current business project, not the shared-context plugin repository unless that repository is the target. If the result includes agent_setup_flow or next_mcp_call, continue with that exact MCP call after collecting any missing user_id in chat; do not tell normal users to run CLI commands.",
         "ensure_workspace_ready_tool": "Read-only readiness check for the current Agent-opened project. Use only for governance flows that explicitly enable, refresh, index, or publish the current project. Do not call this before normal central search/recommend/read usage; those only require identity. It never writes state. If status is identity_required for a usage-only flow, prefer setup_identity_tool; for an explicit project-enable flow, ask for gz#### user_id and then call setup_workspace_tool.",
         "setup_identity_tool": "Use to create the immutable local owner/team identity, or later update only its display name, for usage-side central search and reads. A different owner or team requires a separate local state; this endpoint is never silently rebound. This writes identity/device state and owner endpoint registration only; it does not enable, index, publish, or govern the current project.",
-        "setup_workspace_tool": "Enable the current Agent-opened directory as a private local workspace after the user_id is known. This writes identity/workspace/index state and may index project context. It does not promote to a Git/SVN root and does not create a public project. workspace_path must be the business project the user has open; confirmed_by_user should be true only after the user has accepted this workspace path.",
-        "set_personal_permissions_tool": "Use to view, preview, or update the current user's local personal shared-context permissions in Agent chat. This controls only LocalPolicies on this machine, such as local routing, publishing/sharing, Team Broker participation, owner read-through, workspace indexing, Artifact Registry access, snapshot fallback, authorized personal roots, text extensions, and max read size. It never grants team access, never changes project maintainers, and never modifies central resource ACLs. For any real mutation, first explain changed_fields to the user and call again with confirmed_by_user=true; use dry_run=true for a preview.",
+        "setup_workspace_tool": "Enable the current Agent-opened directory as a private local workspace after the user_id is known. This writes only the local workspace fact and a durable workspace_enabled event, then returns without waiting for any Route, project index, or central convergence. Independent background consumers handle subscriptions and retries. It does not promote to a Git/SVN root and does not create a public project. workspace_path must be the business project the user has open; confirmed_by_user should be true only after the user has accepted this workspace path.",
+        "set_personal_permissions_tool": "Use to view, preview, or update the current user's local personal shared-context permissions in Agent chat. This controls only LocalPolicies on this machine, such as local routing, publishing/sharing, Team Broker participation, owner read-through, workspace indexing, Artifact Registry access, snapshot fallback, authorized personal roots, text extensions, and per-response read page size. max_read_bytes never limits the total authorized file visibility. It never grants team access, never changes project maintainers, and never modifies central resource ACLs. For any real mutation, first explain changed_fields to the user and call again with confirmed_by_user=true; use dry_run=true for a preview.",
         "run_context_trigger_tool": "Run one explicit shared-context trigger. Use explicit_refresh when the user or Agent asks to refresh project context, and service_reconcile for low-frequency Sidecar startup/recovery compensation across enabled workspaces. Observed-context events such as agent_window_long_silence_observed enter through the generic event pipeline rather than this manual trigger tool. This does not watch files, does not poll continuously, and does not enable a workspace; call setup_workspace_tool first when the workspace is not ready.",
         "inspect_background_recovery_tool": "Use to inspect the opaque fail-closed window/guard targets that currently prevent automatic background work in one enabled workspace. It returns no native identifiers or chat text and never changes liveness. Call it before asking the user whether a crashed or stale Agent window has really ended.",
         "confirm_background_recovery_tool": "Use to resolve exactly one opaque unknown window or permanent anonymous operation guard only after the user explicitly confirms that the old Agent operation ended. Copy the exact target fields from inspect_background_recovery_tool, provide a reason, and set confirmed_by_user=true. It rejects known-active work, is audited, and is not a TTL cleanup or Route-specific control.",
         "get_background_recovery_status_tool": "Use to read the durable local receipt for one exact background recovery id after a lost response or retry. It is owner-local, returns no chat text, never changes window state, and cannot be used to clear another target.",
-        "recommend_context_resources_tool": "Recommend visible Context Resource Manifests for a specific task/query. Use when the user asks whether there is an available workflow, skill, rule, method, teammate resource, example, demo flow, or reusable context, including Chinese requests like “有没有做 demo 的工作流”. Requires shared-context identity but does not require the current project to be enabled; workspace_path is optional relevance context only. Returns metadata, summaries, reasons, and resource_id values only; never returns raw source text. Show candidates for the user/Agent to choose, then use get_context_pack_tool or read_context_resource_tool for authorized loading.",
+        "recommend_context_resources_tool": "Recommend visible Context Resource Manifests for a specific task/query. Use when the user asks whether there is an available workflow, skill, rule, method, teammate resource, example, demo flow, reusable context, or current design方案, including Chinese requests like “有没有做 demo 的工作流” and “有没有 AIMC2 的设计方案”. Requires shared-context identity but does not require the current project to be enabled; workspace_path is optional relevance context only. Returns metadata, summaries, reasons, and resource_id values only; never returns raw source text. A top-level design_artifact may include design_artifact_members: report it as one current design object plus its current/candidate subplans, not as “only one document”. Each Artifact member carries its own exact_selector. If a member also has preferred_read.read_path=local_agent_file_tools_preferred, inspect/read its local_artifact_view_id to obtain the authorized native path and use Agent file tools; otherwise load the member cview with read_context_resource_tool and its exact_selector. For “为什么/如何迭代/为何改动”, prefer a matching design_evolution result; canonical revision numbers describe Central registration, never source-design history. source_observed_at and central_indexed_at are distinct and must not be described as the source document's update time. Show candidates for the user/Agent to choose, then progressively load only what the task needs.",
         "list_context_resources_tool": "List visible Context Resource Manifests with optional query/scope filters. Use for browsing or debugging available resources, not for loading content. It does not reindex and never returns raw source text or private locators. Prefer recommend_context_resources_tool when the user has a concrete task intent.",
         "inspect_user_context_tool": "Inspect one gz#### user's visible shared-context footprint across Generic resources, Artifact contributions, Design canonicals, and compact User Handbook cards. Use when the user asks what projects/resources/capabilities or reusable working knowledge a teammate has, such as “gz1188 这个用户有什么项目”. Requires identity but does not require the current project to be enabled. Every plane uses bounded permission-partitioned recall and authoritative ACL rechecks; permission-hidden resources, projects, titles, and counts are not disclosed. Handbook cards return a dedicated handbook_read_selector for the specialized exact-read tool, never a generic resource selector.",
         "search_user_handbook_tool": "Search User Collaboration Handbooks for owner-specific work terminology, judgment criteria, reusable methods, or collaboration protocols. Set owner_user_id for questions such as “他所说的心流是什么意思” or “他怎样设计 Unity 架构来减少 Bug”; leave it empty only for a real cross-member question such as “团队里谁公开过这类方法”. This is not a general user profile or personality search. It returns only ACL-filtered exact card revisions and compact component contracts, never raw evidence. If status is unknown, report insufficient evidence and use clarification_questions rather than inventing an answer.",
         "read_user_handbook_card_tool": "Use this to read one exact User Collaboration Handbook card selected by search_user_handbook_tool. Copy that result's complete handbook_read_selector unchanged; it is a closed central-or-local selector and must not be reconstructed from flat fields. This reads only the exact generated card snapshot, never raw chats or evidence, and supports summary/search/line_range/full_text progressive reads. Treat stale, owner_offline, and permission states as unreadable.",
-        "resolve_user_handbook_step_components_tool": "Resolve only one step of an exact User Method Playbook selected by search_user_handbook_tool. Copy the complete handbook_read_selector unchanged, then pass the exact step_key and one explicit availability/summary/search/line_range/full_text operation. Local-only Playbooks resolve exact owner-private local Artifact components without falling back to Central; central selectors use the private broker wire. Missing, permission_required, owner_offline, and stale components are not readable.",
-        "resolve_design_artifact_member_tool": "Use this to resolve exactly one compact artifact_members entry from an exact Design Evolution search result. Copy the parent exact_selector unchanged and use one canonical_view_id disclosed by that result. operation=availability checks the independently authorized member binding without reading either parent or member body; summary/search/line_range/full_text loads only that member through its current exact Design cview and owner read-through. Stale parent revisions, withdrawn permission, mismatched cview/digest/scope, and offline owners fail closed.",
+        "resolve_user_handbook_step_components_tool": "Resolve only one step of an exact User Method Playbook selected by search_user_handbook_tool. Copy the complete handbook_read_selector unchanged, then pass the exact step_key and one explicit availability/summary/search/line_range/full_text operation. Local-only Playbooks resolve exact owner-private local Artifact components without falling back to Central; central selectors use the private broker wire. full_text is one bounded page for Artifact components: follow next_start_line with the same exact selector until at_source_end=true, and claim a complete source only after a contiguous read from line 1. Missing, permission_required, owner_offline, and stale components are not readable.",
+        "resolve_design_artifact_member_tool": "Use this only to resolve one immutable artifact_members snapshot entry from an exact generated Design Evolution result. Copy the generated parent exact_selector unchanged and use one canonical_view_id disclosed by that result. Current design_artifact search results already disclose independently authorized design_artifact_members with exact_selector values; read those through read_context_resource_tool instead. operation=availability checks the binding without reading either parent or member body; summary/search/line_range/full_text loads only that member. Artifact full_text is one bounded page, not a promise that the source ends there: keep the same exact selector/content hash, continue from next_start_line, and only claim the complete source after contiguous pages from line 1 reach at_source_end=true. Stale parent revisions, withdrawn permission, mismatched cview/digest/scope, and offline owners fail closed.",
         "manage_user_knowledge_tool": "Explicit owner control for User Collaboration Handbook knowledge. Use only when the current user asks to teach, correct, review, confirm, share, unshare, revoke, delete a card, or delete its evidence. Identity always comes from the authenticated local endpoint; this tool accepts no owner, endpoint, team, actor, or requester identity fields. For every mutation of an existing card, copy the exact revision, content hash, head generation, lifecycle epoch, scope ACL version, scope lifecycle epoch, grant id, and evidence ledger controls from the latest owner review/status result as applicable. distill_enabled=false disables automatic conversation distillation but does not disable an explicit owner command. Owner-authored text is not written to the shared-context audit log.",
         "retry_user_knowledge_command_tool": "Retry one previously submitted non-terminal Owner Knowledge command by its exact command_id. The stored immutable command payload is reused; do not submit replacement text or changed CAS values under the same id. Use after a retryable central/network result or an interrupted deletion/purge flow.",
         "get_user_knowledge_command_status_tool": "Read the owner-visible phase and terminal receipt for one exact Owner Knowledge command_id. This never returns the stored command payload, so owner-authored teach/correction text is not exposed through status. Use the returned exact receipt/control values before a follow-up confirm, share, correction, evidence deletion, or delete command.",
         "manage_artifact_commands_tool": "Low-mind Artifact Registry command control. Use action=list_pending for the current user's non-terminal commands or list_reviews for currently authorized reviews; both return status/review metadata and scan cursor without retained payloads. For accept_review, reject_review, withdraw, or cancel, copy the exact command_id and latest expected_status_cursor from a list/status result. Accept rechecks the original endpoint and current operation-specific scope; withdraw requires that exact submitter endpoint; cancel requires current maintainer/admin authority. Stale cursors fail closed.",
         "inspect_context_resource_tool": "Inspect one visible resource before loading it. For a central search result, copy its exact_selector unchanged together with resource_id so inspection cannot drift to a newer revision or grant. Returns sanitized metadata and never raw text or an owner locator.",
         "check_context_access_tool": "Check access for one selected resource. For central resources, copy the exact_selector from search; stale selectors fail closed and require a new search. Returns readable_now, summary_only, needs_permission, stale, or not_found plus allowed operations and risk policy.",
-        "read_context_resource_tool": "Progressively read exactly one selected resource. Copy exact_selector unchanged from central recommendation/search; Artifact and Generated revisions, Generic manifests, hashes and scope/grants are pinned and never silently advance. Files owned by this same endpoint use native Agent file tools even when they live in another registered workspace: follow the returned local_absolute_path, and request Agent workspace/directory access if its sandbox rejects that path instead of silently switching to owner-side read-through.",
+        "read_context_resource_tool": "Progressively read exactly one selected resource. Copy exact_selector unchanged from central recommendation/search; Artifact and Generated revisions, Generic manifests, hashes and scope/grants are pinned and never silently advance. For an Artifact, max_read_bytes is a per-response page budget, never a permanent file boundary. full_text uses start_line/line_count and returns content_complete, at_source_end, next_start_line and must_not_claim. If content_complete=false, do not describe the page as the complete source and do not infer that the owner's original file ends there. Continue with the same exact selector/content hash from next_start_line; only contiguous pages beginning at line 1 and ending with at_source_end=true establish a complete read. search scans the whole authorized file; if returned matches are truncated, narrow the query rather than treating the list as exhaustive. Files owned by this same endpoint use native Agent file tools even when they live in another registered workspace: follow the returned local_absolute_path, and request Agent workspace/directory access if its sandbox rejects that path instead of switching to owner-side read-through. A stale selector requires a fresh search. artifact_source_version_synchronizing is a retryable source-version synchronization state, not a permission conclusion: retain the available indexed summary, run a fresh resource search after retry_after_seconds, and retry only with the newly returned exact selector. Do not expose internal resource ids unless the user asks for diagnostics.",
         "get_context_pack_tool": "Build a Context Pack from selected resource_ids. Pass each central result's exact_selector in exact_selectors; files owned by this same endpoint return local_file_references (relative in the current workspace, absolute in another registered workspace) and are read with native Agent tools. A stale/missing central selector is skipped instead of silently reading a newer revision. Respect max_tokens and usage_instructions.",
         "request_context_access_tool": "Create a local access request for a resource_id that is not readable now. Use only after inspect/check/read/pack indicates needs_permission, owner_offline, summary_only when full text is needed, or another access blocker. Include a human-readable reason tied to the current task and requested_by if known.",
         "submit_context_resource_tool": "Publish an eligible generic local resource manifest to the Team Broker after explicit owner/user confirmation. This entry never accepts external Artifacts or Route-generated assets: external files must use Artifact Registry Commands, and Design/User generated assets must use Generated Proposals plus owner control. For eligible generic resources it publishes manifest/summary/tags/permissions without raw source text. Do not use this to create a public project.",
         "create_public_project_view_tool": "Create or update the current Agent-opened workspace as a public project view after maintainer/user confirmation. workspace_path must be the absolute path of the business project the user is talking about, such as weiguang, not the shared-context plugin repository unless explicitly requested. This creates project identity, route preset, and official resource view metadata; it does not upload project source files. If unsure, call route_shared_context_command_tool first with the user's @shared-context request.",
         "set_project_maintainers_tool": "Administrative tool to replace or initialize project maintainer user ids in gz#### format. Use only when the user is acting as a team admin or existing project maintainer and explicitly asks to manage maintainers. Maintainers can confirm public project creation and manage official resources. Do not infer maintainers from chat participants without confirmation.",
-        "set_project_members_tool": "Replace the explicit member list of an existing project. Use only when a team admin or project maintainer explicitly grants or removes project membership. Public visibility does not imply whole-team membership, and members do not become maintainers.",
+        "set_project_members_tool": "Use this administrative project tool to replace the collaboration roster of an existing project. Membership is role metadata for governance and task workflows; it never grants or revokes project access, never changes private/public governance state, and never makes a member a maintainer.",
+        "set_project_access_tool": "Use this administrative project tool to replace access independently from governance state. Enabled projects default to authenticated-team access whether private or public; select restricted only after explicit user authorization, with maintainers retained automatically.",
         "revoke_context_resource_tool": "Revoke an eligible generic owner-published resource by resource_id. Artifact identities require Artifact Registry owner commands; Route-generated assets require their generated-asset owner control and are rejected here. Use only when the owner/user explicitly asks to revoke the generic resource.",
         "doctor_context_tool": "Run local diagnostics for Sidecar, MCP registration health, Team Broker connectivity and build contract, identity/workspace state, registry, policy, queue, audit, caches, local plugin LLM configuration, and Broker-owned Central Steward LLM configuration. Use when setup/install/status seems broken. check_llm asks both owning processes to make bounded live LLM probes; keep it false unless the user asks to verify connectivity.",
     }
@@ -1207,10 +1221,10 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 maximum=50,
             ),
             "start_line": integer_prop(
-                "1-based first component line for line_range.", minimum=1
+                "1-based first component line for line_range or a full_text continuation page.", minimum=1
             ),
             "line_count": integer_prop(
-                "Exact requested component line count for line_range.",
+                "Maximum component lines for line_range or one full_text page.",
                 minimum=1,
                 maximum=500,
             ),
@@ -1237,8 +1251,26 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                     "required": component_resolution_required,
                     "additionalProperties": False,
                 }
-                for read_operation in ("summary", "full_text")
+                for read_operation in ("summary",)
             ],
+            {
+                "type": "object",
+                "properties": {
+                    **component_resolution_common,
+                    "operation": {"type": "string", "const": "full_text"},
+                    "start_line": integer_prop(
+                        "1-based first line for this full_text page.",
+                        minimum=1,
+                    ),
+                    "line_count": integer_prop(
+                        "Maximum lines for this full_text page.",
+                        minimum=1,
+                        maximum=500,
+                    ),
+                },
+                "required": component_resolution_required,
+                "additionalProperties": False,
+            },
             {
                 "type": "object",
                 "properties": {
@@ -1340,7 +1372,7 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 "workspace_id": workspace_id,
                 "opened_by_agent": opened_by_agent,
                 "confirmed_by_user": confirmed_by_user,
-                "force": boolean_prop("Force re-enable/re-index when state already exists. Use only when user asks to refresh.", default=False),
+                "force": boolean_prop("Create a new workspace enable generation and publish a new workspace_enabled fact even when already enabled. For an ordinary context refresh, use run_context_trigger_tool instead.", default=False),
             },
             ["workspace_path", "user_id"],
         ),
@@ -1362,7 +1394,7 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 "remove_personal_asset_roots": string_array("Remove local directories from allowed_personal_asset_roots. Omit to leave unchanged."),
                 "blocked_patterns": string_array("Advanced: replace local blocked path patterns. Required safety patterns such as .env, .git/**, and .shared-context/** are always kept."),
                 "allowed_text_extensions": string_array("Advanced: replace allowed text extensions for local source reads, such as .md or .json. Omit to leave unchanged."),
-                "max_read_bytes": integer_prop("Advanced: local maximum bytes per source read. Omit to leave unchanged.", minimum=1024, maximum=1048576),
+                "max_read_bytes": integer_prop("Advanced: maximum bytes in one source-read response page; the authorized file remains progressively addressable. Omit to leave unchanged.", minimum=1024, maximum=1048576),
                 "dry_run": boolean_prop("When true, preview changed_fields and policy_logic without writing local state.", default=False),
                 "confirmed_by_user": boolean_prop("Required true for any mutation after the Agent has explained changed_fields to the user. Not needed for read-only/no-change or dry_run preview.", default=False),
             }
@@ -1476,8 +1508,8 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                     **text("Required only when operation is search.", default=""),
                     "maxLength": DESIGN_MEMBER_QUERY_MAX_CHARS,
                 },
-                "start_line": integer_prop("1-based starting line for line_range.", default=1, minimum=1),
-                "line_count": integer_prop("Number of lines for line_range.", default=80, minimum=1, maximum=500),
+                "start_line": integer_prop("1-based starting line for line_range or a full_text continuation page.", default=1, minimum=1),
+                "line_count": integer_prop("Maximum lines for line_range or one full_text page.", default=80, minimum=1, maximum=500),
                 "max_results": integer_prop("Maximum matches for search.", default=20, minimum=1, maximum=50),
             },
             [
@@ -1592,8 +1624,8 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                     **text("Search query when operation is search. Ignored for summary/full_text/line_range.", default=""),
                     "maxLength": SEARCH_QUERY_MAX_CHARS,
                 },
-                "start_line": integer_prop("1-based starting line when operation is line_range.", default=1, minimum=1),
-                "line_count": integer_prop("Number of lines to read when operation is line_range.", default=80, minimum=1, maximum=500),
+                "start_line": integer_prop("1-based starting line for line_range or a full_text continuation page.", default=1, minimum=1),
+                "line_count": integer_prop("Maximum lines for line_range or one full_text page; the byte budget may end the page earlier.", default=80, minimum=1, maximum=500),
                 "max_results": integer_prop("Maximum matches when operation is search.", default=20, minimum=1, maximum=100),
                 "workspace_path": workspace_path,
                 "exact_selector": exact_selector,
@@ -1654,6 +1686,21 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 "member_user_ids": string_array("Complete project member user id list in gz#### format. Maintainers are retained automatically."),
             },
             ["project_id", "member_user_ids"],
+        ),
+        "set_project_access_tool": schema(
+            {
+                "project_id": text("Existing project id whose access policy should be replaced."),
+                "access_mode": text(
+                    "team shares the enabled project with the authenticated team; restricted allows only maintainers plus allowed_user_ids.",
+                    default="team",
+                    enum=["team", "restricted"],
+                ),
+                "allowed_user_ids": string_array(
+                    "Complete extra reader list for restricted mode; maintainers are retained automatically.",
+                    default=[],
+                ),
+            },
+            ["project_id", "access_mode"],
         ),
         "revoke_context_resource_tool": schema({"resource_id": resource_id}, ["resource_id"]),
         "doctor_context_tool": schema({"workspace_path": workspace_path, "check_llm": check_llm}),

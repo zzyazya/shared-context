@@ -42,7 +42,7 @@ from .commit_coordinator import CommitRecoveryError
 from .user_knowledge import USER_ROUTE_SCOPE
 
 
-HANDBOOK_INDEX_SCHEMA = "user_collaboration_handbook_index.v7"
+HANDBOOK_INDEX_SCHEMA = "user_collaboration_handbook_index.v8"
 HANDBOOK_QUERY_LIMIT = 20
 HANDBOOK_SEARCH_CANDIDATE_BUDGET = 256
 HANDBOOK_SEARCH_MAX_QUERY_TERMS = SEARCH_QUERY_MAX_TERMS
@@ -79,7 +79,7 @@ _PUBLICATION_GRANT_FIELDS = frozenset(
         "content_hash",
         "acl_version",
         "scope_lifecycle_epoch",
-        "member_user_ids",
+        "access_principals",
         "state",
         "superseded_by_revision",
     }
@@ -916,7 +916,7 @@ class UserCollaborationHandbook:
                 allow_empty=False,
                 reason_prefix="handbook_component_query",
             )
-        if operation == "line_range" and (
+        if operation in {"line_range", "full_text"} and (
             isinstance(start_line, bool)
             or not isinstance(start_line, int)
             or start_line < 1
@@ -2306,7 +2306,6 @@ def _handbook_revision_posting_terms(
             revision.get("question_types", []),
             revision.get("future_use_questions", []),
             revision.get("lexical_terms", []),
-            revision.get("summary", ""),
         ],
         max_terms=lexical_budget,
     )

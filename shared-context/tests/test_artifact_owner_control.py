@@ -375,7 +375,8 @@ def test_bind_and_multi_scope_grant_are_deterministic_safe_and_withdraw_fail_clo
         maintainers=[ProjectMaintainer(user_id=principal.user_id)],
         member_user_ids=[principal.user_id, "gz2002"],
         created_by=principal.user_id,
-        visibility="public",
+        governance_state="public",
+        access_principals=[f"team:{principal.team_id}"],
     )
     control = CentralGovernanceControlPlane(
         ContextPaths(tmp_path / "local", tmp_path / "team"),

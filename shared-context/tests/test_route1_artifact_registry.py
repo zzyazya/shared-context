@@ -144,7 +144,8 @@ def route1_engine(state: LocalState, identity, workspace) -> ProjectContextAsset
             maintainers=[ProjectMaintainer(user_id=identity.user_id)],
             member_user_ids=[identity.user_id],
             created_by=identity.user_id,
-            visibility="public",
+            governance_state="public",
+            access_principals=[f"team:{identity.team_id}"],
         )
     )
     return ProjectContextAssetExtractionEngine(state, scope_directory=directory)

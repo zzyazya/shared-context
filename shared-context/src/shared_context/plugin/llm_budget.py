@@ -30,6 +30,10 @@ class LLMDeadlineExceeded(RuntimeError):
     """The current execution window no longer has enough time to run LLM work."""
 
 
+class LLMStartWindowInsufficient(RuntimeError):
+    """The provider was not started because its safe completion window is absent."""
+
+
 class LocalLLMBudgetLedger:
     """Durable endpoint-wide call ceiling shared by every local Route."""
 
@@ -469,6 +473,27 @@ def active_llm_timeout(requested_seconds: float) -> float:
     return max(0.1, min(requested, remaining))
 
 
+def assert_llm_start_window(
+    minimum_seconds: float,
+    scope: LLMBudgetScope | None = None,
+) -> None:
+    """Refuse to start a provider call that cannot finish and commit safely."""
+
+    value = scope or _ACTIVE_LLM_BUDGET.get()
+    required = max(0.1, float(minimum_seconds))
+    if value is None or value.deadline_monotonic is None:
+        return
+    remaining = value.deadline_monotonic - time.monotonic()
+    # A small tolerance avoids rejecting the first call solely because a
+    # freshly-created route scope has spent a few milliseconds entering the
+    # provider wrapper.
+    if remaining + 0.25 >= required:
+        return
+    reason = "maintenance_llm_start_window_insufficient"
+    mark_llm_deferral(value, reason)
+    raise LLMStartWindowInsufficient(reason)
+
+
 def assert_llm_time_remaining(scope: LLMBudgetScope | None = None) -> None:
     value = scope or _ACTIVE_LLM_BUDGET.get()
     if (
@@ -565,11 +590,13 @@ __all__ = [
     "DEFAULT_BACKGROUND_EVENT_SECONDS",
     "DEFAULT_EXPLICIT_EVENT_SECONDS",
     "LLMDeadlineExceeded",
+    "LLMStartWindowInsufficient",
     "LLMQuotaExceeded",
     "LocalLLMBudgetLedger",
     "active_llm_timeout",
     "active_llm_deadline_monotonic",
     "assert_llm_time_remaining",
+    "assert_llm_start_window",
     "charge_active_llm_call",
     "event_llm_time_budget_seconds",
     "llm_budget_scope",

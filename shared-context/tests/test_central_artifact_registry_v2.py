@@ -215,6 +215,48 @@ def publish_payload(
     }
 
 
+def design_manifest(
+    scope_ref: str,
+    *,
+    role: str,
+    object_key: str,
+    title: str,
+    summary: str,
+    digest: str,
+    parent_object_key: str = "",
+    module_terms: tuple[str, ...] = (),
+    source_observed_at: str = "2026-07-17T09:00:00+00:00",
+) -> dict:
+    return {
+        "schema_version": "artifact_manifest.v1",
+        "resource_type": "design_artifact",
+        "route_scope": "design_thinking",
+        "title": title,
+        "description": summary,
+        "artifact_role": role,
+        "binding_display": f"docs/{object_key}.md",
+        "repo_fingerprint": "repo:test",
+        "governed_scope_type": "owner_private_professional",
+        "governed_scope_id": "gz1270",
+        "governed_scope_ref": scope_ref,
+        "scope_acl_version": 1,
+        "scope_lifecycle_epoch": 1,
+        "design_domain": "technology",
+        "object_kind": "system" if role == "design_artifact" else "module",
+        "object_level": "top_level" if role == "design_artifact" else "child_detail",
+        "design_object_key": object_key,
+        "parent_object_key": parent_object_key,
+        "canonical_name": title,
+        "summary": summary,
+        "module_terms": list(module_terms),
+        "document_role": "current_spec" if role == "design_artifact" else "subsystem_spec",
+        "lifecycle_state": "current",
+        "full_version_digest": digest,
+        "source_observed_at": source_observed_at,
+        "does_not_include_raw_text": True,
+    }
+
+
 def submit_inline(
     registry: CentralArtifactRegistry,
     command_id: str,
@@ -304,6 +346,243 @@ def test_design_member_binding_is_deferred_then_resolves_exact_cview(
     assert resolved["governed_scope_ref"] == scope_ref
     assert resolved["binding_display"] == "docs/member.md"
     assert registry.search_resources(actor, query="member")["resources"] == []
+
+
+def test_current_design_object_search_aggregates_members_without_revision_coupling(
+    tmp_path: Path,
+) -> None:
+    registry = CentralArtifactRegistry(tmp_path / "central")
+    actor = principal()
+    scope_ref = "owner:gz1270"
+    parent_payload = publish_payload(
+        visibility="private",
+        scope="",
+        route_scope="design_thinking",
+        view_scope_ref=scope_ref,
+        local_id="lart_aimc2_parent",
+        local_binding_id="bind-aimc2-parent",
+        key="aimc2-parent",
+        digest=DIGEST_A,
+        title="AIMC2 Current Architecture",
+        read_operations=("summary", "search", "line_range", "full_text"),
+    )
+    parent_payload["manifest"] = design_manifest(
+        scope_ref,
+        role="design_artifact",
+        object_key="aimc2",
+        title="AIMC2 Current Architecture",
+        summary="The current authoritative AIMC2 design object.",
+        digest=DIGEST_A,
+        module_terms=("aimc2", "round authority"),
+    )
+    parent = submit_inline(
+        registry, "publish-aimc2-parent", parent_payload, actor
+    )
+    acknowledge_publish_grant(
+        registry,
+        actor,
+        canonical_view_id=parent["canonical_view_id"],
+    )
+    parent_binding_before = registry.select_current_read_binding(
+        parent["canonical_view_id"],
+        actor,
+        "full_text",
+        expected_full_content_digest=DIGEST_A,
+        expected_record_revision=parent["accepted_canonical_record_revision"],
+        expected_canonical_view_revision=parent[
+            "accepted_canonical_view_revision"
+        ],
+    )
+    assert parent_binding_before.allowed is True
+
+    member_payload = publish_payload(
+        visibility="private",
+        scope="",
+        route_scope="design_thinking",
+        view_scope_ref=scope_ref,
+        local_id="lart_aimc2_situation",
+        local_binding_id="bind-aimc2-situation",
+        key="aimc2-situation-member",
+        digest=DIGEST_B,
+        title="AIMC2 Situation Detector",
+        read_operations=("summary", "search", "line_range", "full_text"),
+    )
+    member_payload["manifest"] = design_manifest(
+        scope_ref,
+        role="design_artifact_member",
+        object_key="aimc2.situation-detector",
+        parent_object_key="aimc2",
+        title="AIMC2 Situation Detector",
+        summary="Detects round situations before ability planning.",
+        digest=DIGEST_B,
+        module_terms=("situation-detector-unique", "ability planning"),
+    )
+    member = submit_inline(
+        registry, "publish-aimc2-member", member_payload, actor
+    )
+    # A private owner can discover their own top-level Artifact metadata, but
+    # a child selector is advertised only after its exact read grant is live.
+    assert registry.search_resources(
+        actor, query="situation-detector-unique"
+    )["resources"] == []
+    acknowledge_publish_grant(
+        registry,
+        actor,
+        canonical_view_id=member["canonical_view_id"],
+    )
+
+    searched = registry.search_resources(
+        actor, query="situation-detector-unique"
+    )
+    assert [item["resource_id"] for item in searched["resources"]] == [
+        parent["canonical_view_id"]
+    ]
+    selected = searched["resources"][0]
+    assert selected["design_artifact_member_count"] == 1
+    assert selected["design_artifact_members_truncated"] is False
+    assert selected["design_object_bundle"] == {
+        "design_object_key": "aimc2",
+        "current_spec_resource_id": parent["canonical_view_id"],
+        "member_count": 1,
+        "design_evolution_state": "search_separately",
+    }
+    disclosed = selected["design_artifact_members"][0]
+    assert disclosed["canonical_view_id"] == member["canonical_view_id"]
+    assert disclosed["title"] == "AIMC2 Situation Detector"
+    assert disclosed["document_role"] == "subsystem_spec"
+    assert disclosed["source_observed_at"] == (
+        "2026-07-17T09:00:00+00:00"
+    )
+    assert disclosed["central_indexed_at"]
+    assert disclosed["central_indexed_at"] != disclosed[
+        "source_observed_at"
+    ]
+    assert selected["central_indexed_at"]
+    assert disclosed["allowed_read_operations"] == [
+        "full_text",
+        "line_range",
+        "search",
+        "summary",
+    ]
+    assert disclosed["exact_selector"] == {
+        "selector_version": "exact_resource_selector.v1",
+        "plane": "artifact",
+        "resource_id": member["canonical_view_id"],
+        "canonical_resource_id": member["canonical_resource_id"],
+        "canonical_view_id": member["canonical_view_id"],
+        "canonical_record_revision": member[
+            "accepted_canonical_record_revision"
+        ],
+        "canonical_view_revision": member[
+            "accepted_canonical_view_revision"
+        ],
+        "content_digest": DIGEST_B,
+        "scope_ref": scope_ref,
+    }
+    with sqlite3.connect(registry.db_path) as db:
+        db.row_factory = sqlite3.Row
+        search_documents = db.execute(
+            "SELECT canonical_view_id FROM artifact_search_documents"
+        ).fetchall()
+        assert [str(row["canonical_view_id"]) for row in search_documents] == [
+            parent["canonical_view_id"]
+        ]
+
+    digest_c = "sha256:" + "c" * 64
+    updated_member_payload = publish_payload(
+        visibility="private",
+        scope="",
+        route_scope="design_thinking",
+        view_scope_ref=scope_ref,
+        local_id="lart_aimc2_situation",
+        local_binding_id="bind-aimc2-situation",
+        local_record_revision=2,
+        key="aimc2-situation-member",
+        digest=digest_c,
+        canonical_id=member["canonical_resource_id"],
+        base_revision=member["accepted_canonical_record_revision"],
+        base_digest=member["accepted_full_content_digest"],
+        artifact_view_revision=2,
+        title="AIMC2 Situation Detector",
+        read_operations=("summary", "search", "line_range", "full_text"),
+    )
+    updated_member_payload["manifest"] = design_manifest(
+        scope_ref,
+        role="design_artifact_member",
+        object_key="aimc2.situation-detector",
+        parent_object_key="aimc2",
+        title="AIMC2 Situation Detector",
+        summary="Detects round situations and emits planning facts.",
+        digest=digest_c,
+        module_terms=("situation-detector-v2-unique", "ability planning"),
+        source_observed_at="2026-07-17T10:00:00+00:00",
+    )
+    updated_member = submit_inline(
+        registry,
+        "update-aimc2-member",
+        updated_member_payload,
+        actor,
+    )
+    acknowledge_publish_grant(
+        registry,
+        actor,
+        canonical_view_id=updated_member["canonical_view_id"],
+    )
+    parent_binding_after = registry.select_current_read_binding(
+        parent["canonical_view_id"],
+        actor,
+        "full_text",
+        expected_full_content_digest=DIGEST_A,
+        expected_record_revision=parent["accepted_canonical_record_revision"],
+        expected_canonical_view_revision=parent[
+            "accepted_canonical_view_revision"
+        ],
+    )
+    assert parent_binding_after.allowed is True
+    assert parent_binding_after.canonical_view_revision == (
+        parent_binding_before.canonical_view_revision
+    )
+    refreshed_search = registry.search_resources(
+        actor, query="situation-detector-v2-unique"
+    )
+    refreshed_member = refreshed_search["resources"][0][
+        "design_artifact_members"
+    ][0]
+    assert refreshed_member["exact_selector"]["content_digest"] == digest_c
+    assert refreshed_member["exact_selector"][
+        "canonical_view_revision"
+    ] == updated_member["accepted_canonical_view_revision"]
+
+    withdrawn = submit_inline(
+        registry,
+        "withdraw-aimc2-member",
+        {
+            "operation": "withdraw_read_access",
+            "canonical_resource_id": updated_member[
+                "canonical_resource_id"
+            ],
+            "canonical_view_id": updated_member["canonical_view_id"],
+            "expected_canonical_view_revision": updated_member[
+                "accepted_canonical_view_revision"
+            ],
+            "route_scope": updated_member["route_scope"],
+            "scope_ref": scope_ref,
+            "expected_grant_id": updated_member["read_grant_id"],
+            "expected_grant_revision": updated_member[
+                "read_grant_revision"
+            ],
+        },
+        actor,
+    )
+    assert withdrawn["terminal_status"] == "completed"
+    assert registry.search_resources(
+        actor, query="situation-detector-v2-unique"
+    )["resources"] == []
+    parent_only = registry.search_resources(actor, query="round authority")[
+        "resources"
+    ][0]
+    assert parent_only["design_artifact_member_count"] == 0
+    assert parent_only["design_artifact_members"] == []
 
 
 def acknowledge_publish_grant(
@@ -1048,7 +1327,7 @@ def test_read_only_governed_scope_cannot_publish_or_share_artifact(
             scope_type="project",
             subject_id="w",
             owner_user_ids=[transport.user_id],
-            member_user_ids=[transport.user_id],
+            access_principals=[f"user:{transport.user_id}"],
             identity_fact_refs=["workspace:w"],
             binding_source="test_project_projection",
             allowed_operations=["discover", "read", "search"],

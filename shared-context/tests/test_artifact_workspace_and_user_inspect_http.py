@@ -57,7 +57,7 @@ def _project(
             project_id=project_id,
             display_name=project_id,
             workspace_ids=[workspace_id],
-            visibility="private",
+            governance_state="private",
             maintainers=[ProjectMaintainer(user_id=actor.user_id)],
             member_user_ids=[actor.user_id],
             created_by=actor.user_id,
@@ -277,9 +277,7 @@ def _publish_design_contribution(
             "scope_ref": scope_ref,
             "acl_version": scope.acl_version,
             "lifecycle_epoch": scope.lifecycle_epoch,
-            "member_user_ids": sorted(
-                set(scope.owner_user_ids + scope.member_user_ids)
-            ),
+            "access_principals": sorted(scope.access_principals),
         },
         "route_payload": {
             "manifest": {
@@ -413,6 +411,12 @@ def _seed_two_projects(server) -> tuple[
         workspace_id="workspace-b",
         members=[both.user_id],
     )
+    assert broker.set_project_access(
+        "project-b",
+        access_mode="restricted",
+        allowed_user_ids=[both.user_id],
+        actor=actor,
+    )["status"] == "ok"
     scope_a = governance.scope_directory.resolve_workspace_project_scope(
         owner,
         "workspace-a",
@@ -675,6 +679,18 @@ def test_http_user_inspect_returns_design_and_handbook_planes_with_exact_acl_rea
             workspace_id="inspect-workspace-b",
             members=[viewer_b.user_id],
         )
+        assert broker.set_project_access(
+            "inspect-project-a",
+            access_mode="restricted",
+            allowed_user_ids=[viewer_a.user_id],
+            actor=actor,
+        )["status"] == "ok"
+        assert broker.set_project_access(
+            "inspect-project-b",
+            access_mode="restricted",
+            allowed_user_ids=[viewer_b.user_id],
+            actor=actor,
+        )["status"] == "ok"
         scope_a = governance.scope_directory.resolve_workspace_project_scope(
             owner,
             "inspect-workspace-a",
@@ -863,7 +879,7 @@ def test_http_user_inspect_keeps_healthy_planes_when_one_plane_fails(
                 "candidate_scanned": 0,
                 "truncated": False,
                 "catalog_version": "handbook-inspect",
-                "index_kind": "user_collaboration_handbook_index.v7",
+                "index_kind": "user_collaboration_handbook_index.v8",
             },
         )
 
@@ -896,7 +912,7 @@ def test_http_user_inspect_keeps_healthy_planes_when_one_plane_fails(
             "candidate_scanned": 0,
             "truncated": False,
             "catalog_version": "",
-            "index_kind": "generated_route_search.v8",
+            "index_kind": "generated_route_search.v9",
             "does_not_return_raw_text": True,
         }
     finally:
@@ -998,7 +1014,7 @@ def test_generic_user_inspect_catalog_version_changes_with_project_facts(
             project_id="versioned-project",
             display_name="Version One",
             workspace_ids=["versioned-workspace"],
-            visibility="public",
+            governance_state="public",
             created_by=owner.user_id,
             maintainers=[ProjectMaintainer(user_id=owner.user_id)],
             member_user_ids=[owner.user_id],
@@ -1016,7 +1032,7 @@ def test_generic_user_inspect_catalog_version_changes_with_project_facts(
             project_id="versioned-project",
             display_name="Version Two",
             workspace_ids=["versioned-workspace"],
-            visibility="public",
+            governance_state="public",
             created_by=owner.user_id,
             maintainers=[ProjectMaintainer(user_id=owner.user_id)],
             member_user_ids=[owner.user_id],
@@ -1088,10 +1104,11 @@ def test_scope_revocation_changes_meta_and_invalidates_candidate_cache(
 
         governance = server.governance_control_plane
         assert governance.broker is not None
-        removed = governance.broker.set_project_members(
+        removed = governance.broker.set_project_access(
             "project-a",
-            [owner.user_id, both.user_id],
-            Identity(
+            access_mode="restricted",
+            allowed_user_ids=[both.user_id],
+            actor=Identity(
                 owner.user_id,
                 owner.endpoint_id,
                 team_id=owner.team_id,
@@ -1170,6 +1187,9 @@ def test_load_current_project_rules_runs_route1_sync_search_and_pack(
             confirmed_by_user=True,
         )
         assert setup["status"] == "ready"
+        sidecar.drain_context_event_outbox_once(
+            respect_background_admission=False,
+        )
 
         result = sidecar.route_shared_context_command(
             "@shared-context 加载当前项目规则",
@@ -1250,6 +1270,9 @@ def test_same_endpoint_artifact_in_another_workspace_uses_native_absolute_path(
             confirmed_by_user=True,
         )
         assert setup["status"] == "ready"
+        sidecar.drain_context_event_outbox_once(
+            respect_background_admission=False,
+        )
         identity = sidecar.state.require_identity()
         for _ in range(40):
             broker.governance_control_plane.process_fast_once(limit=100)
@@ -1401,6 +1424,9 @@ def test_route1_three_real_questions_hit_exact_cviews_and_load_boundaries(
             team_id="team-a",
         )
         assert setup["status"] == "ready"
+        sidecar.drain_context_event_outbox_once(
+            respect_background_admission=False,
+        )
         identity = sidecar.state.require_identity()
         workspace = sidecar.state.find_workspace(
             workspace_path=project,

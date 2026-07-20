@@ -34,7 +34,7 @@ def test_local_scope_replica_cannot_overwrite_shared_central_authority(
             project_id="project-a",
             display_name="Project A",
             workspace_ids=["workspace-a"],
-            visibility="private",
+            governance_state="private",
             maintainers=[ProjectMaintainer(user_id=owner.user_id)],
             member_user_ids=[owner.user_id],
             created_by=owner.user_id,

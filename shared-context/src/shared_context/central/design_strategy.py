@@ -718,7 +718,7 @@ def _validate_acl_partition(value: Any) -> None:
                 "scope_ref",
                 "acl_version",
                 "lifecycle_epoch",
-                "member_user_ids",
+                "access_principals",
             }
         )
     else:
@@ -736,8 +736,8 @@ def _validate_acl_partition(value: Any) -> None:
             partition, "lifecycle_epoch", "proposal.acl_partition"
         )
         _require_string_list(
-            partition.get("member_user_ids"),
-            "proposal.acl_partition.member_user_ids",
+            partition.get("access_principals"),
+            "proposal.acl_partition.access_principals",
         )
 
 

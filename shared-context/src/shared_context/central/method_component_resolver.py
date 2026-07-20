@@ -51,7 +51,7 @@ class CentralMethodComponentResolver:
                 allow_empty=False,
                 reason_prefix="component_resolution_query",
             )
-        if operation == "line_range" and (
+        if operation in {"line_range", "full_text"} and (
             isinstance(start_line, bool)
             or not isinstance(start_line, int)
             or start_line < 1
@@ -233,6 +233,7 @@ class CentralMethodComponentResolver:
             start_line=start_line,
             line_count=line_count,
             max_results=max_results,
+            progressive=True,
         )
         status = str(result.get("status", ""))
         if status == "readable_now":
@@ -240,13 +241,27 @@ class CentralMethodComponentResolver:
                 "content",
                 "loaded_mode",
                 "operation",
+                "truncated",
+                "source_complete",
+                "content_complete",
+                "at_source_end",
+                "total_lines",
+                "next_start_line",
+                "returned_bytes",
+                "source_total_bytes",
                 "start_line",
                 "end_line",
                 "line_count",
                 "lines",
+                "range_complete",
+                "continuation_required",
+                "must_not_infer_source_end",
                 "query",
                 "matches",
                 "match_count",
+                "total_match_count",
+                "search_complete",
+                "must_not_infer_no_more_matches",
             }
             return {
                 "availability_state": "available",

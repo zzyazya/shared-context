@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from .extraction import ProjectContextAssetExtractionEngine
 from .design_thinking import DesignThinkingRouteEngine
+from .design_thinking.artifacts import DesignArtifactIndexer
 from .user_distillation import UserDistillationRouteEngine
 from .user_distillation.adapters import UserArtifactRegistryAdapter, UserGeneratedAssetAdapter
 from .route_registry import RouteRegistry, RouteRuntimeServices, build_route_registry
@@ -23,6 +24,12 @@ def design_thinking_route(state: LocalState, services: RouteRuntimeServices) -> 
         generated_proposals=services.generated_outboxes["design_thinking"],
         artifact_registry=services.artifact_registry,
         scope_directory=services.scope_directory,
+        artifact_indexer=DesignArtifactIndexer(
+            state,
+            artifact_registry=services.artifact_registry,
+            scope_directory=services.scope_directory,
+            inbox=services.artifact_inbox,
+        ),
     )
 
 

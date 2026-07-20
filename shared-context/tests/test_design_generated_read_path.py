@@ -168,10 +168,18 @@ def test_local_generated_progressive_read_and_pack_stay_local(
             "title": "战斗系统",
             "loaded_mode": "full_text",
             "content_hash": resource.source.last_known_hash,
-            "source_boundary": "local_generated_exact_revision",
-            "trimmed": False,
-        }
-    ]
+                "source_boundary": "local_generated_exact_revision",
+                "trimmed": False,
+                "source_complete": True,
+                "source_response_content_complete": True,
+                "content_complete": True,
+                "at_source_end": True,
+                "start_line": 1,
+                "end_line": 9,
+                "total_lines": 9,
+                "next_start_line": 0,
+            }
+        ]
     assert "伤害结算模块改成流水线" in packed["pack"]
 
 

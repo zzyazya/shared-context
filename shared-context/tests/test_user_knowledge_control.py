@@ -1417,7 +1417,8 @@ def test_component_grant_is_prepared_then_activated_and_withdraws_central_first(
         maintainers=[ProjectMaintainer(user_id=authenticated.user_id)],
         member_user_ids=[authenticated.user_id],
         created_by=authenticated.user_id,
-        visibility="public",
+        governance_state="public",
+        access_principals=[f"team:{authenticated.team_id}"],
     )
     project_scope = GovernedScopeProjector(
         target.directory

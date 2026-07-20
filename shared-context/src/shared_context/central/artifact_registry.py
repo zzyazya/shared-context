@@ -37,7 +37,7 @@ from .registry import filter_duplicate_hint, validate_steward_decision
 from .steward_llm import central_steward_json
 
 
-SCHEMA_VERSION = "central_artifact_registry.v12"
+SCHEMA_VERSION = "central_artifact_registry.v13"
 COMMAND_OPERATIONS = frozenset(
     {
         "publish_manifest",
@@ -75,6 +75,7 @@ ARTIFACT_SEARCH_MAX_RECALL_TERMS = SEARCH_QUERY_MAX_TERMS
 ARTIFACT_SEARCH_MAX_DOCUMENT_TERMS = SEARCH_DOCUMENT_MAX_TERMS
 ARTIFACT_SEARCH_MAX_TEXT_CHARS = 16_384
 ARTIFACT_STEWARD_MAX_CANDIDATES = 12
+DESIGN_ARTIFACT_MEMBER_RESULT_LIMIT = 20
 ARTIFACT_STEWARD_MIN_APPLY_CONFIDENCE = 0.45
 ARTIFACT_COMMAND_RETRY_BASE_SECONDS = 30
 ARTIFACT_COMMAND_RETRY_MAX_SECONDS = 3600
@@ -210,6 +211,7 @@ _DESIGN_ARTIFACT_MANIFEST_FIELDS = frozenset(
         "document_role",
         "lifecycle_state",
         "full_version_digest",
+        "source_observed_at",
         "does_not_include_raw_text",
     }
 )
@@ -525,6 +527,13 @@ class CentralArtifactRegistry:
                     canonical_view_id TEXT NOT NULL REFERENCES artifact_search_documents(canonical_view_id) ON DELETE CASCADE,
                     PRIMARY KEY(token, canonical_view_id)
                 ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS artifact_design_memberships(
+                    parent_canonical_view_id TEXT NOT NULL REFERENCES canonical_artifact_views(canonical_view_id) ON DELETE CASCADE,
+                    member_canonical_view_id TEXT PRIMARY KEY REFERENCES canonical_artifact_views(canonical_view_id) ON DELETE CASCADE,
+                    governed_scope_ref TEXT NOT NULL,
+                    parent_object_key TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS artifact_steward_jobs(
                     job_id TEXT PRIMARY KEY,
                     canonical_view_id TEXT NOT NULL REFERENCES canonical_artifact_views(canonical_view_id) ON DELETE CASCADE,
@@ -583,6 +592,10 @@ class CentralArtifactRegistry:
                     ON artifact_search_partitions(canonical_view_id, partition_key);
                 CREATE INDEX IF NOT EXISTS central_artifact_search_postings_by_view
                     ON artifact_search_postings(canonical_view_id);
+                CREATE INDEX IF NOT EXISTS central_artifact_design_memberships_by_parent
+                    ON artifact_design_memberships(parent_canonical_view_id, member_canonical_view_id);
+                CREATE INDEX IF NOT EXISTS central_artifact_design_memberships_by_scope_object
+                    ON artifact_design_memberships(governed_scope_ref, parent_object_key);
                 CREATE INDEX IF NOT EXISTS central_artifact_steward_jobs_by_state
                     ON artifact_steward_jobs(state, retry_after_epoch, lease_expires_at, created_at);
                 CREATE INDEX IF NOT EXISTS central_artifact_steward_actions_by_view
@@ -666,6 +679,10 @@ class CentralArtifactRegistry:
             },
             "artifact_search_postings": {
                 "token", "canonical_view_id",
+            },
+            "artifact_design_memberships": {
+                "parent_canonical_view_id", "member_canonical_view_id",
+                "governed_scope_ref", "parent_object_key", "updated_at",
             },
             "artifact_steward_jobs": {
                 "job_id", "canonical_view_id", "canonical_resource_id",
@@ -2341,6 +2358,16 @@ class CentralArtifactRegistry:
             manifest,
             steward_projection,
         )
+        if (
+            manifest.get("route_scope") == "design_thinking"
+            and manifest.get("artifact_role") == "design_artifact"
+        ):
+            projection["design_artifact_members"] = (
+                self._design_artifact_members(
+                    db,
+                    canonical_view_id,
+                )
+            )
         searchable_text = _artifact_searchable_text(projection, manifest)
         recall_terms = sparse_search_document_terms(
             _artifact_search_recall_fields(projection, manifest),
@@ -2385,6 +2412,378 @@ class CentralArtifactRegistry:
             "WHERE canonical_view_id=?",
             (canonical_view_id,),
         )
+
+    def _reconcile_design_memberships(
+        self,
+        db: sqlite3.Connection,
+        governed_scope_ref: str,
+        *,
+        updated_at: str,
+    ) -> set[str]:
+        """Rebuild the current Design Artifact object graph for one scope.
+
+        Child manifests own only their parent object key.  Central resolves
+        that key to exactly one active top-level Design Artifact in the same
+        governed scope and permission partition.  Ambiguous parents stay
+        unlinked instead of being guessed.
+        """
+
+        if not governed_scope_ref:
+            return set()
+        previous = {
+            str(row["parent_canonical_view_id"])
+            for row in db.execute(
+                "SELECT parent_canonical_view_id "
+                "FROM artifact_design_memberships WHERE governed_scope_ref=?",
+                (governed_scope_ref,),
+            ).fetchall()
+        }
+        views = db.execute(
+            """SELECT * FROM canonical_artifact_views
+               WHERE route_scope='design_thinking'
+                 AND governed_scope_ref=? AND lifecycle_status='active'""",
+            (governed_scope_ref,),
+        ).fetchall()
+        parents: dict[str, list[tuple[sqlite3.Row, dict[str, Any]]]] = {}
+        members: list[tuple[sqlite3.Row, dict[str, Any]]] = []
+        for view in views:
+            manifest = json.loads(str(view["manifest_json"]))
+            role = str(manifest.get("artifact_role", ""))
+            if role == "design_artifact":
+                object_key = str(manifest.get("design_object_key", ""))
+                if object_key:
+                    parents.setdefault(object_key, []).append((view, manifest))
+            elif role == "design_artifact_member":
+                members.append((view, manifest))
+
+        db.execute(
+            "DELETE FROM artifact_design_memberships WHERE governed_scope_ref=?",
+            (governed_scope_ref,),
+        )
+        current: set[str] = set()
+        for member_view, member_manifest in members:
+            parent_key = str(member_manifest.get("parent_object_key", ""))
+            candidates = []
+            for parent_view, parent_manifest in parents.get(parent_key, []):
+                if (
+                    str(parent_view["visibility"])
+                    != str(member_view["visibility"])
+                    or int(parent_manifest.get("scope_acl_version", 0) or 0)
+                    != int(member_manifest.get("scope_acl_version", 0) or 0)
+                    or int(
+                        parent_manifest.get("scope_lifecycle_epoch", 0) or 0
+                    )
+                    != int(
+                        member_manifest.get("scope_lifecycle_epoch", 0) or 0
+                    )
+                    or (
+                        str(parent_view["visibility"]) == "private"
+                        and str(parent_view["owner_user_id"])
+                        != str(member_view["owner_user_id"])
+                    )
+                ):
+                    continue
+                candidates.append(parent_view)
+            if len(candidates) != 1:
+                continue
+            parent_view = candidates[0]
+            parent_view_id = str(parent_view["canonical_view_id"])
+            db.execute(
+                """INSERT INTO artifact_design_memberships(
+                       parent_canonical_view_id, member_canonical_view_id,
+                       governed_scope_ref, parent_object_key, updated_at)
+                   VALUES(?,?,?,?,?)""",
+                (
+                    parent_view_id,
+                    str(member_view["canonical_view_id"]),
+                    governed_scope_ref,
+                    parent_key,
+                    updated_at,
+                ),
+            )
+            current.add(parent_view_id)
+        return previous | current
+
+    def _design_artifact_members(
+        self,
+        db: sqlite3.Connection,
+        parent_canonical_view_id: str,
+        *,
+        principal: AuthenticatedArtifactPrincipal | None = None,
+    ) -> list[dict[str, Any]]:
+        rows = db.execute(
+            """SELECT member.*, relation.updated_at
+                         AS membership_indexed_at,
+                      artifact.canonical_record_revision
+                         AS member_record_revision,
+                      artifact.full_content_digest AS member_content_digest,
+                      artifact.lifecycle_status AS member_artifact_lifecycle
+               FROM artifact_design_memberships AS relation
+               JOIN canonical_artifact_views AS member
+                 ON member.canonical_view_id=relation.member_canonical_view_id
+               JOIN canonical_artifacts AS artifact
+                 ON artifact.canonical_resource_id=member.canonical_resource_id
+               WHERE relation.parent_canonical_view_id=?
+                 AND member.lifecycle_status='active'
+                 AND artifact.lifecycle_status='active'
+               ORDER BY member.canonical_view_id
+               LIMIT ?""",
+            (
+                parent_canonical_view_id,
+                DESIGN_ARTIFACT_MEMBER_RESULT_LIMIT + 1,
+            ),
+        ).fetchall()
+        members: list[dict[str, Any]] = []
+        for row in rows:
+            if principal is not None and not self._view_visible(
+                db, row, principal
+            ):
+                continue
+            allowed_operations = self._design_member_grant_operations(
+                db,
+                row,
+                principal=principal,
+            )
+            if not allowed_operations:
+                continue
+            manifest = json.loads(str(row["manifest_json"]))
+            digest = str(row["member_content_digest"])
+            compact = {
+                "canonical_resource_id": str(row["canonical_resource_id"]),
+                "canonical_view_id": str(row["canonical_view_id"]),
+                "full_version_digest": digest,
+                "governed_scope_ref": str(row["governed_scope_ref"]),
+                "title": str(manifest.get("title", "")),
+                "summary": str(
+                    manifest.get("summary")
+                    or manifest.get("description")
+                    or ""
+                ),
+                "document_role": str(
+                    manifest.get("document_role", "unknown")
+                ),
+                "lifecycle_state": str(
+                    manifest.get("lifecycle_state", "unknown")
+                ),
+                "binding_display": safe_design_member_binding_display(
+                    manifest.get("binding_display", "")
+                ),
+                "module_terms": [
+                    str(item) for item in manifest.get("module_terms", [])
+                ][:30],
+                "source_observed_at": str(
+                    manifest.get("source_observed_at", "")
+                ),
+                "central_indexed_at": str(
+                    row["membership_indexed_at"]
+                ),
+                "allowed_read_operations": allowed_operations,
+                "exact_selector": {
+                    "selector_version": "exact_resource_selector.v1",
+                    "plane": "artifact",
+                    "resource_id": str(row["canonical_view_id"]),
+                    "canonical_resource_id": str(
+                        row["canonical_resource_id"]
+                    ),
+                    "canonical_view_id": str(row["canonical_view_id"]),
+                    "canonical_record_revision": int(
+                        row["member_record_revision"]
+                    ),
+                    "canonical_view_revision": int(row["view_revision"]),
+                    "content_digest": digest,
+                    "scope_ref": str(row["governed_scope_ref"]),
+                },
+            }
+            members.append(compact)
+            if len(members) >= DESIGN_ARTIFACT_MEMBER_RESULT_LIMIT:
+                break
+        return members
+
+    def _design_member_grant_operations(
+        self,
+        db: sqlite3.Connection,
+        view: sqlite3.Row,
+        *,
+        principal: AuthenticatedArtifactPrincipal | None,
+    ) -> list[str]:
+        """Return operations backed by an installed current exact grant.
+
+        Private owners may discover their own top-level Artifact metadata
+        before an owner endpoint has acknowledged its read grant.  A member
+        selector is different: disclosing it as a consumable subplan must
+        guarantee that at least one current exact binding is installed.
+        """
+
+        grants = db.execute(
+            """SELECT DISTINCT grant.*,
+                      artifact.canonical_record_revision
+                          AS current_record_revision,
+                      artifact.full_content_digest AS current_content_digest
+               FROM artifact_read_grants AS grant
+               JOIN canonical_artifacts AS artifact
+                 ON artifact.canonical_resource_id=grant.canonical_resource_id
+               JOIN artifact_read_grant_bindings AS installed
+                 ON installed.grant_id=grant.grant_id
+               JOIN canonical_artifact_bindings AS binding
+                 ON binding.source_binding_id=installed.source_binding_id
+               WHERE grant.canonical_view_id=? AND grant.state='active'
+                 AND artifact.lifecycle_status='active'
+                 AND installed.installation_state='acknowledged'
+                 AND installed.expected_source_binding_revision=
+                     binding.binding_revision
+                 AND installed.expected_local_record_revision=
+                     binding.local_record_revision
+                 AND installed.expected_full_content_digest=
+                     binding.full_content_digest
+                 AND installed.expected_artifact_view_revision>=1
+                 AND installed.acknowledgement_json<>''
+                 AND installed.owner_endpoint_id=binding.owner_endpoint_id
+                 AND binding.canonical_resource_id=
+                     grant.canonical_resource_id
+                 AND binding.binding_status='active'
+                 AND binding.full_content_digest=grant.full_content_digest""",
+            (str(view["canonical_view_id"]),),
+        ).fetchall()
+        operations: set[str] = set()
+        for grant in grants:
+            if (
+                int(grant["canonical_view_revision"])
+                != int(view["view_revision"])
+                or int(grant["canonical_record_revision"])
+                != int(grant["current_record_revision"])
+                or str(grant["full_content_digest"])
+                != str(grant["current_content_digest"])
+            ):
+                continue
+            if principal is not None and not principal.is_admin:
+                scope_ref = str(grant["scope_ref"])
+                principals = {
+                    str(item)
+                    for item in json.loads(str(grant["principals_json"]))
+                }
+                if (
+                    principal.user_id not in principals
+                    and scope_ref not in principal.scope_grants
+                ):
+                    continue
+                if (
+                    int(
+                        principal.scope_acl_versions.get(scope_ref, 0)
+                        or 0
+                    )
+                    != int(grant["acl_version"])
+                    or int(
+                        principal.scope_lifecycle_epochs.get(
+                            scope_ref, 0
+                        )
+                        or 0
+                    )
+                    != int(grant["scope_lifecycle_epoch"])
+                ):
+                    continue
+            operations.update(
+                str(item)
+                for item in json.loads(str(grant["operations_json"]))
+                if str(item) in READ_OPERATIONS
+            )
+        return sorted(operations)
+
+    def _visible_design_artifact_member_count(
+        self,
+        db: sqlite3.Connection,
+        parent_canonical_view_id: str,
+        principal: AuthenticatedArtifactPrincipal,
+    ) -> int:
+        rows = db.execute(
+            """SELECT member.*
+               FROM artifact_design_memberships AS relation
+               JOIN canonical_artifact_views AS member
+                 ON member.canonical_view_id=relation.member_canonical_view_id
+               JOIN canonical_artifacts AS artifact
+                 ON artifact.canonical_resource_id=member.canonical_resource_id
+               WHERE relation.parent_canonical_view_id=?
+                 AND member.lifecycle_status='active'
+                 AND artifact.lifecycle_status='active'""",
+            (parent_canonical_view_id,),
+        ).fetchall()
+        return sum(
+            1
+            for row in rows
+            if self._view_visible(db, row, principal)
+            and self._design_member_grant_operations(
+                db, row, principal=principal
+            )
+        )
+
+    def _refresh_design_parent_search_documents(
+        self,
+        db: sqlite3.Connection,
+        parent_canonical_view_ids: Sequence[str],
+        *,
+        updated_at: str,
+    ) -> None:
+        for parent_view_id in sorted(set(parent_canonical_view_ids)):
+            view = db.execute(
+                """SELECT * FROM canonical_artifact_views
+                   WHERE canonical_view_id=? AND lifecycle_status='active'""",
+                (parent_view_id,),
+            ).fetchone()
+            if view is None:
+                continue
+            manifest = json.loads(str(view["manifest_json"]))
+            if (
+                manifest.get("route_scope") != "design_thinking"
+                or manifest.get("artifact_role") != "design_artifact"
+            ):
+                continue
+            steward_row = db.execute(
+                """SELECT projection_json FROM artifact_steward_projections
+                   WHERE canonical_view_id=? AND source_view_revision=?""",
+                (parent_view_id, int(view["view_revision"])),
+            ).fetchone()
+            steward = (
+                json.loads(str(steward_row["projection_json"]))
+                if steward_row is not None
+                else None
+            )
+            self._upsert_artifact_search_document(
+                db,
+                canonical_view_id=parent_view_id,
+                canonical_resource_id=str(view["canonical_resource_id"]),
+                partition_keys=self._artifact_view_partition_keys(db, view),
+                view_revision=int(view["view_revision"]),
+                manifest=manifest,
+                steward_projection=steward,
+                updated_at=updated_at,
+            )
+
+    @staticmethod
+    def _design_parent_search_targets(
+        db: sqlite3.Connection,
+        canonical_view_id: str,
+    ) -> set[str]:
+        targets = {
+            str(row["parent_canonical_view_id"])
+            for row in db.execute(
+                """SELECT parent_canonical_view_id
+                   FROM artifact_design_memberships
+                   WHERE member_canonical_view_id=?""",
+                (canonical_view_id,),
+            ).fetchall()
+        }
+        view = db.execute(
+            "SELECT manifest_json FROM canonical_artifact_views "
+            "WHERE canonical_view_id=?",
+            (canonical_view_id,),
+        ).fetchone()
+        if view is not None:
+            manifest = json.loads(str(view["manifest_json"]))
+            if (
+                manifest.get("route_scope") == "design_thinking"
+                and manifest.get("artifact_role") == "design_artifact"
+            ):
+                targets.add(canonical_view_id)
+        return targets
 
     def _enqueue_artifact_steward_job(
         self,
@@ -3561,6 +3960,14 @@ class CentralArtifactRegistry:
                 db,
                 str(row["canonical_view_id"]),
             )
+            if str(row["route_scope"]) == "design_thinking":
+                self._refresh_design_parent_search_documents(
+                    db,
+                    self._design_parent_search_targets(
+                        db, str(row["canonical_view_id"])
+                    ),
+                    updated_at=now_iso(),
+                )
             return dict(acknowledgement)
 
     def _read_grant_dict(
@@ -4085,6 +4492,17 @@ class CentralArtifactRegistry:
             ),
             basis={},
         )
+        if route_scope == "design_thinking":
+            affected_parents = self._reconcile_design_memberships(
+                db,
+                view_scope_ref,
+                updated_at=now,
+            )
+            self._refresh_design_parent_search_documents(
+                db,
+                affected_parents,
+                updated_at=now,
+            )
         change_cursor = self._append_change(
             db,
             canonical_id,
@@ -4704,6 +5122,14 @@ class CentralArtifactRegistry:
             db,
             canonical_view_id,
         )
+        if route_scope == "design_thinking":
+            self._refresh_design_parent_search_documents(
+                db,
+                self._design_parent_search_targets(
+                    db, canonical_view_id
+                ),
+                updated_at=now_iso(),
+            )
         cursor = self._append_change(
             db,
             canonical_id,
@@ -5268,6 +5694,20 @@ class CentralArtifactRegistry:
                WHERE canonical_resource_id=? AND lifecycle_status='active'""",
             (canonical_id,),
         ).fetchall()
+        design_scopes = {
+            str(item["governed_scope_ref"])
+            for item in views
+            if str(item["route_scope"]) == "design_thinking"
+            and str(item["governed_scope_ref"])
+        }
+        design_parent_targets: set[str] = set()
+        for item in views:
+            if str(item["route_scope"]) == "design_thinking":
+                design_parent_targets.update(
+                    self._design_parent_search_targets(
+                        db, str(item["canonical_view_id"])
+                    )
+                )
         project_scope_refs = {
             str(item["governed_scope_ref"])
             for item in views
@@ -5332,6 +5772,19 @@ class CentralArtifactRegistry:
         db.execute(
             "DELETE FROM artifact_search_documents WHERE canonical_resource_id=?",
             (canonical_id,),
+        )
+        for design_scope in sorted(design_scopes):
+            design_parent_targets.update(
+                self._reconcile_design_memberships(
+                    db,
+                    design_scope,
+                    updated_at=now,
+                )
+            )
+        self._refresh_design_parent_search_documents(
+            db,
+            design_parent_targets,
+            updated_at=now,
         )
         cursor = self._append_change(
             db,
@@ -5988,6 +6441,11 @@ class CentralArtifactRegistry:
             if steward_row is not None
             else {}
         )
+        search_document = db.execute(
+            "SELECT updated_at FROM artifact_search_documents "
+            "WHERE canonical_view_id=?",
+            (str(view["canonical_view_id"]),),
+        ).fetchone()
         raw_index = manifest.get("content_index", {})
         content_index = dict(raw_index) if isinstance(raw_index, dict) else {}
         summary = str(
@@ -6015,7 +6473,7 @@ class CentralArtifactRegistry:
         remote_mode = "owner_read_through" if strategy == "owner_read_through" else "reference_only"
         caller = f"user:{principal.user_id}"
         project_visible = str(view["visibility"]) == "project"
-        return {
+        result = {
             "resource_id": str(view["canonical_view_id"]),
             "resource_type": str(manifest.get("resource_type", "artifact")),
             "title": str(manifest.get("title") or "Artifact"),
@@ -6138,7 +6596,45 @@ class CentralArtifactRegistry:
             },
             "status": "shared" if project_visible else "private",
             "updated_at": str(view["updated_at"]),
+            "central_indexed_at": str(
+                search_document["updated_at"]
+                if search_document is not None
+                else view["updated_at"]
+            ),
+            "source_observed_at": str(
+                manifest.get("source_observed_at", "")
+            ),
         }
+        if (
+            str(view["route_scope"]) == "design_thinking"
+            and manifest.get("artifact_role") == "design_artifact"
+        ):
+            members = self._design_artifact_members(
+                db,
+                str(view["canonical_view_id"]),
+                principal=principal,
+            )
+            member_count = self._visible_design_artifact_member_count(
+                db,
+                str(view["canonical_view_id"]),
+                principal,
+            )
+            result["design_artifact_members"] = members
+            result["design_artifact_member_count"] = member_count
+            result["design_artifact_members_truncated"] = (
+                member_count > len(members)
+            )
+            result["design_object_bundle"] = {
+                "design_object_key": str(
+                    manifest.get("design_object_key", "")
+                ),
+                "current_spec_resource_id": str(
+                    view["canonical_view_id"]
+                ),
+                "member_count": member_count,
+                "design_evolution_state": "search_separately",
+            }
+        return result
 
 
 def _artifact_search_query_terms(query: Any) -> list[str]:
@@ -6268,6 +6764,7 @@ def _artifact_searchable_text(
         if isinstance(raw_source_index, Mapping)
         else {}
     )
+    member_signals = _design_artifact_member_search_signals(projection)
     signal_fields = (
         "route_scope",
         "project_context_role",
@@ -6337,6 +6834,7 @@ def _artifact_searchable_text(
         _bounded_artifact_search_text(
             projection.get("central_risk_flags", []), 1024
         ),
+        _bounded_artifact_search_text(member_signals, 4096),
     ]
     return "\n".join(part for part in parts if part).casefold()[
         :ARTIFACT_SEARCH_MAX_TEXT_CHARS
@@ -6357,6 +6855,7 @@ def _artifact_search_recall_fields(
         if isinstance(raw_source_index, Mapping)
         else {}
     )
+    member_signals = _design_artifact_member_search_signals(projection)
     return [
         [
             projection.get("title", ""),
@@ -6382,23 +6881,40 @@ def _artifact_search_recall_fields(
             manifest.get("design_object_key", ""),
             manifest.get("parent_object_key", ""),
             manifest.get("route_claims", []),
+            member_signals,
+        ],
+        [
+            projection.get("central_directory_class", ""),
         ],
         [
             content_index.get("summary", ""),
             source_index.get("summary", ""),
-        ],
-        [
-            content_index.get("examples", []),
-            source_index.get("examples", []),
-            projection.get("description", ""),
-        ],
-        [
-            projection.get("central_directory_class", ""),
             projection.get("central_recommend_reason", ""),
-            projection.get("central_applicability", []),
-            projection.get("central_anti_applicability", []),
         ],
     ]
+
+
+def _design_artifact_member_search_signals(
+    projection: Mapping[str, Any],
+) -> list[list[Any]]:
+    raw_members = projection.get("design_artifact_members", [])
+    if not isinstance(raw_members, list):
+        return []
+    signals: list[list[Any]] = []
+    for raw_member in raw_members[:DESIGN_ARTIFACT_MEMBER_RESULT_LIMIT]:
+        if not isinstance(raw_member, Mapping):
+            continue
+        signals.append(
+            [
+                raw_member.get("title", ""),
+                raw_member.get("summary", ""),
+                raw_member.get("document_role", ""),
+                raw_member.get("lifecycle_state", ""),
+                raw_member.get("binding_display", ""),
+                raw_member.get("module_terms", []),
+            ]
+        )
+    return signals
 
 
 def _bounded_artifact_search_text(value: Any, limit: int) -> str:

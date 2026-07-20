@@ -124,10 +124,29 @@ AIMC2 局面态势与能力路由框架          <- 独立 Persistent Design Obj
 子证据的处理规则：
 
 1. 默认不生成独立 `design_artifact` 或 `design_evolution` Resource。
-2. 保存稳定 Artifact ref、完整版本 digest、标题、局部检索词和父对象 identity，作为父对象的 `artifact_members`；相对路径只属于当前 binding 的展示信息。
+2. 保存稳定 Artifact ref、完整版本 digest、标题、局部检索词和父对象 identity。当前方案在中央以独立成员 cview + `artifact_design_memberships` 关系挂到父对象；生成 Design Evolution revision 继续保存当时不可变的 `artifact_members` 快照。相对路径只属于当前 binding 的展示信息。
 3. 只有它改变父对象的定位、边界、跨模块契约或长期演进时，才允许更新父对象 Note。
 4. 普通开发、维护、样式微调和已经收束的边缘功能写 negative cache，不进入中央长期目录。
-5. 使用端仍可通过父对象的成员索引定位具体文档，再由当前 Agent 使用本地文件工具读取原文。
+5. 使用端通过父对象搜索结果定位成员：成员与调用端在同一 endpoint 时交给 Agent 原生文件工具，位于其它电脑时才使用该成员自己的 exact selector 进行 owner-side read-through。远端 `max_read_bytes` 只限制单次返回；`search` 扫描整份授权成员文件，`line_range` 可寻址任意行，`full_text` 必须固定同一 selector/hash 沿 `next_start_line` 连续分页。任何 `content_complete=false` 的单页都不能被描述为成员原文结束或完整内容。
+
+当前方案对象必须保持“一个对象一个主要搜索结果”，不能为了让子方案可检索而把每个子文件都做成独立搜索文档：
+
+```text
+顶层 design_artifact cview
+  -> 唯一 Artifact search document
+  -> design_artifact_members[]（中央按关系动态聚合）
+       -> 每个成员拥有自己的 cview / digest / exact selector
+
+Design Evolution Note
+  -> 独立 Generated 搜索结果
+  -> artifact_members[]（该 canonical revision 的不可变证据快照）
+```
+
+父 `design_artifact` cview 只描述父源文件自身。新增、更新或撤回子成员不能反向改写父 aview/cview revision，也不能让父读取授权失效；中央只在同一 governed scope、相同父对象 key、相同 visibility / ACL version / lifecycle epoch 下建立唯一无歧义关系。找不到唯一父对象时成员保持未挂接，不能靠路径或相似度猜测。
+
+子成员不建立独立 `artifact_search_documents`。其标题、摘要、文档角色、生命周期、模块词和安全相对路径只作为强字段并入父搜索文档；搜索命中子方案时返回父对象及当前可读成员列表。成员只有在当前 exact cview / cart revision / digest 对应的读取 grant 已安装并确认后才能进入该列表；grant 撤回、binding 失效或资源撤销时，同一中央事务刷新父索引并移除成员字段。
+
+该对象图是 `central_artifact_registry.v13` 的唯一结构。Demo 阶段不提供 v12 迁移或兼容读取；已有中央 Artifact 数据必须通过 `reset all` 清空后重新登记。
 
 `feature / module / protocol / data_model / asset_system` 仍可作为内容分类和检索标签，但不再天然具有独立资源资格。它们只有在材料证明其本身就是主要产品能力、跨模块边界或高影响稳定契约时，才能获得 `standalone_value=high`；否则必须给出 `parent_object_key` 或拒绝。
 
@@ -377,10 +396,11 @@ Agent / Hook 事件
   -> 默认每 300 秒检查窗口活动、同步和恢复状态；timer tick 本身不是 Route 事件
   -> 只消费 07 定义并由授权 producer 产生的窗口长时静默事实；当前统一事实为默认 1800 秒阈值、21600 秒重复间隔和活动后 24 小时生产 horizon，配置、authority 与 fencing 全部以 07 为准
   -> service_reconcile 的生产与节流只引用 07，不因 maintenance tick 强制绕过
-  -> 按容量选择 pending task
-  -> adoption 完成后动态 claim 本轮新生成的首批 backfill，不等待下一轮
-  -> 读取尚未处理的增量
-  -> 运行 DesignThinkingRoute
+  -> 长时静默与 service_reconcile 只做 adoption、history reconcile、Artifact 治理、Proposal sync 和 pending task 建立，不 claim Conversation projection、不调用 Design Conversation LLM
+  -> 公共 durable dispatcher 按持久 workspace / Route 公平游标选择已经落盘且到期的 pending / retryable task
+  -> Design 仅在剩余执行窗口不少于 150 秒时一次 claim 一个 projection，读取尚未处理的增量并运行 DesignThinkingRoute
+  -> Route 内每次实际 provider 请求前再次要求“完整配置超时 + 5 秒提交余量”；Artifact 治理消耗时间后余量不足时保留 projection 为 pending，不扣调用次数、不制造 Timeout 或失败退避
+  -> explicit_refresh 是唯一允许在事件 Route 内直接 claim 和处理 Conversation projection 的入口
   -> 成功后推进 cursor；失败则保留为 retryable
 ```
 
@@ -391,14 +411,17 @@ Agent / Hook 事件
 事件被节流不等于正文丢失；正文 capture 先于事件节流，消费仍按 cursor 幂等。
 事件被节流也不等于 Artifact 丢失；`.md/.mdc` 路径 capture 同样先于事件节流，并按 workspace + relative path + 当前 hash 幂等。
 后台处理慢或 LLM 暂时不可用时不影响 Agent。
-Design 单次治理 LLM 请求默认最多 120 秒，可由 `SHARED_CONTEXT_DESIGN_LLM_TIMEOUT_SECONDS` 调整；它只是单请求上限，不能覆盖共享事件总预算。
+Design 单次治理 LLM 请求默认最多 120 秒，可由 `SHARED_CONTEXT_DESIGN_LLM_TIMEOUT_SECONDS` 调整；Route 声明 240 秒 durable 时间片和 125 秒最小启动 runway。历史窗口筛选单次批量判断最多 12 个窗口；进入深化后，最多 4 个 processing unit 并发完成 Admission，Admission 结果立即持久化，Note Maintenance 与 Effect 写入按对象安全串行。共享后台剩余不足时不调用 provider，已完成阶段不会重跑；Route 仍不能覆盖共享后台 300 秒总预算。
+
+Design 每次 durable drain 只 claim 一个 conversation projection。成功后由下一次公平维护机会领取后续项；失败只 defer 当前项，不提前 claim 或续租尾部任务，因此慢 LLM 不会留下成批 `running` lease 等待过期。
 共享额度默认关闭，即 `llm_budget.enabled=false / unlimited`；charge 与 receipt 仍登记。启用后所有本机 Route 共用 endpoint 每日 128 次、workspace 每日 48 次硬上限，其中显式刷新分别预留 16/8 次。后台维护事件 300 秒总时限、workspace 持久化公平轮转和显式刷新 900 秒总时限始终生效。
 Sidecar 重启后仍能发现未完成任务。
 workspace 启用和 Hook 请求线程都不直接执行 LLM；显式刷新、长时静默和低频 service reconcile 才提供后台消费机会。
 一次维护事件在有界批次内连续消费；处于指数退避期的 retryable 任务等待后续维护机会。
 当前聊天增量和显式治理请求优先于历史 backfill。
-重试中的旧历史任务降低优先级并指数退避，不能反复占满处理批次。
-每个窗口先完成一次有界快速治理，再继续历史深度处理；单个超长窗口不能垄断队列。
+首次 30 天回补先走窗口级 triage，不直接把每个 cursor 分片送入 Admission。
+重试中的旧历史任务降低优先级并退避，不能反复占满处理批次。
+有当前可运行 backlog 且窗口仍允许后台治理时，Sidecar 每轮休息 2 秒继续排空；空队列、未来重试、窗口重新活跃或 liveness unknown 时恢复 300 秒低频周期。
 历史处理顺序不构成时效承诺，但在有界范围内最终能够收敛。
 ```
 
@@ -407,7 +430,7 @@ workspace 启用和 Hook 请求线程都不直接执行 LLM；显式刷新、长
 | 通道 | 内容 | 优先级 |
 |---|---|---:|
 | 当前增量 | adoption 后的新 turn、compact、session end 和用户显式治理请求 | 最高 |
-| 窗口快速治理 | 最近 30 天内每个确定绑定窗口的原生摘要、用户输入和 turn 最终回答 | 中 |
+| 窗口快速治理 | 一次批量读取最多 12 个窗口的原生摘要、首部 / 最新少量 user + final 和 artifact hints，只判断 relevant / rejected / uncertain | 中 |
 | 历史候选深化 | 第一轮判断后仍需续接的低置信候选和失败重试 | 最低 |
 
 周期 worker 的检查间隔只属于部署和资源配置，不成为 Route 产品语义，也不产生 timer tick 事件。
@@ -517,6 +540,22 @@ Codex 分片投影只包含其 cursor range 内的：
 没有原生摘要的分片，使用归一化的 `用户输入 + turn 最终回答`。Codex 历史必须具有当前原生 turn 边界；缺少 turn 边界的记录直接跳过并依靠启用后的 Hook 增量。Claude Code 使用相同的 30 天时间边界和安全文本规则；Cursor 仍无法安全解码时返回 coverage/unavailable。
 
 原生摘要是为 Agent 接续生成的压缩上下文，可能省略被否定方向或具体原因，因此只能作为高召回治理材料。LLM 仍需结合已有 Note、近期 turn 和 artifact hint 判断；信息不足时保留低置信候选，不向更早原文静默扩窗。
+
+在首次 30 天接管中，原生摘要不再只是普通 Projection 里的一条附加消息，而是独立的窗口筛选阶段：
+
+```text
+native summaries
++ first 6 user / final / summary
++ latest 8 user / final / summary
++ artifact hints
+  -> 多窗口批量 triage
+  -> relevant / uncertain：开放该 binding 的深度 Projection
+  -> rejected：直接提交到本次 window high watermark，不调用 Admission / Note Maintenance
+```
+
+triage 预览只保留上述安全小视图、role 计数、opaque source ref 和 cursor，不保存完整 transcript。窗口后续出现新内容时，曾 rejected 的 binding 只对新增 tail 重做 triage；一旦判为 relevant，后续增量进入正常 cursor 治理。`uncertain` 按 relevant 处理，宁可多做一次深化，也不能因摘要压缩造成不可恢复的误拒绝。
+
+Admission 与 Note Maintenance 是两个真实的持久阶段，而不是同一函数内的临时变量。`design-admission.v1` 固定到 processing unit 和 projection digest；时间片不足、进程重启或 Note provider 暂不可启动时，下轮直接读取该阶段继续，不再次收费、不再次判断准入。Projection 完成、失效、retention 到期或 source generation 被替换时同步清空阶段正文。
 
 ### 4.1.3 Adoption 与稳态增量必须分离
 
@@ -629,7 +668,7 @@ raw_text_included=false
 
 ### 4.1.5 公共 Conversation Governance Runtime
 
-跨 Agent Resolver、Source Catalog、安全 projection、adoption / backfill / catch-up、cursor、任务 lease 和崩溃恢复统一进入公共 Conversation Runtime（控制库 schema 为 `conversation_governance.v5`）；Design Route 只提供自己的 consumer policy：
+跨 Agent Resolver、Source Catalog、安全 projection、adoption / backfill / catch-up、cursor、窗口 triage、Route 阶段、任务 lease 和崩溃恢复统一进入公共 Conversation Runtime（控制库 schema 为 `conversation_governance.v6`）；Design Route 只提供自己的 consumer policy：
 
 ```text
 route_scope = design_thinking
@@ -802,7 +841,7 @@ WriteNegativeCache
 | 路径 | 内容 |
 |---|---|
 | `runtime/conversation-governance/source-catalog.vault` | source identity、generation、受保护 locator、owner / endpoint attribution 和 coverage；Route 只能拿 opaque ref。 |
-| `runtime/conversation-governance/control.db` | `conversation_governance.v5`；consumer binding、adoption、stage cursor、task lease、budget、processing unit、logical cluster alias / repair 和 Effect receipt；使用 WAL / transaction。 |
+| `runtime/conversation-governance/control.db` | `conversation_governance.v6`；consumer binding、adoption、window triage、stage cursor、Route stage、task lease、processing unit、logical cluster alias / repair 和 Effect receipt；使用 WAL / transaction。 |
 | `runtime/routes/design-thinking/state.db` | Design checkpoint、processed outcome、negative / unbound candidate 和受影响 local resource ref；不含聊天正文。 |
 | `registry/artifacts.db`：`artifact_records` / `artifact_bindings` | owner-private `lart` base、locator vault、完整版本和 lifecycle；不承载 Design 语义或共享 ACL。 |
 | `registry/artifacts.db`：`artifact_route_views` / `artifact_canonical_views` | Design `aview` 的语义、摘要、类型、ACL、view revision，以及 terminal receipt 建立的 `cview` binding；与 Route 1 / User sibling views 隔离。 |
@@ -1052,6 +1091,7 @@ Artifact LLM 只输出唯一分类结论 `artifact_disposition = standalone_reso
 |---|---|
 | `artifact-registry.db`：`canonical_artifacts` / `canonical_artifact_bindings` | 外部 Artifact 的 cart base、完整版本与 endpoint source bindings；不保存文件正文，也不直接作为 Design 搜索结果。 |
 | `artifact-registry.db`：`canonical_artifact_views` / grants | 外部 Design Artifact 的 cview Manifest、view revision 与 ACL；grant 另存授权 scope，并固定可回源 endpoint 的 aview/revision。搜索、推荐和读取必须选择 exact view。 |
+| `artifact-registry.db`：`artifact_design_memberships` | 当前 Design Artifact 的父子对象关系；成员由同 scope + exact `parent_object_key` + 相同权限版本确定性挂接。关系变化只刷新父搜索投影，不改变父文件的 aview/cview revision。 |
 | `artifact-registry.db`：`artifact_search_documents` / `artifact_search_partitions` / `artifact_search_postings` | 与 cview 发布、grant 变化、更新、撤销同一事务维护的稀疏 token index；posting 每个 token/cview 只存一次，owner/scope 权限另存 partition 关系。query 最多 24 个 term，按 caller 当前 partitions 联接召回 view id，空查询与 term 查询都固定最多 exact 检查 256 个 candidate，返回 `truncated`。 |
 | `artifact-registry.db`：`artifact_steward_jobs` / `artifact_steward_projections` / `artifact_steward_actions` | 外部 Design Artifact cview 的 Central LLM 异步治理。投影固定到 exact view revision，归一目录、摘要、标签、适用边界、风险、重复和维护建议；不修改 Artifact identity、ACL 或原始 Manifest，也不双写 Generic Resource。 |
 | `resources/generated/{canonical_resource_id}/manifest.json` | Design Evolution Note 的 `GeneratedRouteAssetManifest`：显式 generated 判别类型、canonical ref、head refs 和 current compact metadata；不含外部文件 locator；不存在根级 Manifest 兼容读取。 |
@@ -1067,7 +1107,7 @@ Artifact LLM 只输出唯一分类结论 `artifact_disposition = standalone_reso
 | `indexes/generated-route-search/design_thinking/current.json` | 当前不可变 search generation 指针、schema、document count、catalog high watermark 与固定 candidate budget。 |
 | `indexes/generated-route-search/design_thinking/generations/{generation}/generation.json` | generation 完成标记、base generation 与文档数。 |
 | `indexes/generated-route-search/design_thinking/generations/{generation}/docs/{canonical_resource_id}.json` | 每个 Design Evolution Note 的 compact search doc，带 exact revision/hash 和对象、模块、问题类型等安全字段。 |
-| `indexes/generated-route-search/design_thinking/generations/{generation}/postings.sqlite3` | `generated_route_search.v8` immutable sparse postings；每个 document 最多 96 个词，term/contributor 与 permission partition 分表，新增 scope/member 不复制整套词元。中央共享分区固定为 `scope:<governed_scope_ref>:acl:<version>:lifecycle:<epoch>`，owner-private 与无中央 Scope Directory 时的 member 分区保持各自闭合语义，固定最多扫描 256 个 candidate。项目查询只能进入调用者当前获权且版本一致的 scope partition；隐藏或旧 ACL/lifecycle 候选不占预算、total hint 或截断统计，召回后仍复核 Manifest/head/grant/revision/hash。 |
+| `indexes/generated-route-search/design_thinking/generations/{generation}/postings.sqlite3` | `generated_route_search.v9` immutable sparse postings；每个 document 最多 64 个强关联词，summary / evolution excerpt 不进入 posting；term/contributor 与 permission partition 分表，新增 scope/access-principal 不复制整套词元。中央共享分区固定为 `scope:<governed_scope_ref>:acl:<version>:lifecycle:<epoch>`，owner-private 与无中央 Scope Directory 时的 access-principal 分区保持各自闭合语义，固定最多扫描 256 个 candidate。项目查询只能进入调用者当前获权且版本一致的 scope partition；隐藏或旧 ACL/lifecycle 候选不占预算、total hint 或截断统计，召回后仍复核 Manifest/head/grant/revision/hash。 |
 
 公共 Generated Repository 保存全部正式 revision 的不可变全文，并通过 named heads 定位当前视图；不写 current / backup 正文副本或 metadata-only history。Broker / HTTP / Client / Sidecar 的 `summary / search / line_range / full_text` 都必须先解析 `head | exact_revision` 并返回 `resolved_revision / resolved_head / content_hash`，不能让历史 summary 偷用当前 Manifest summary。
 
@@ -1195,7 +1235,14 @@ query + query_plan + top K compact candidates
 
 当前 Route 已提供候选内的受控 `evolution_text` 片段抓取。对于“为什么这样设计”“bbb 模块为什么改动”这类问题，仅靠 360 字以内的 `summary_short` 不足时，中央 LLM 先选出少量 Note，再由工程工具返回相关演进片段完成判断。
 
-父 Note 命中具体 `artifact_member` 时，使用端不通过父正文或相对路径猜测子内容。搜索结果只披露最多 20 个 compact member；随后把父 Note 的 `exact_resource_selector.v1` 与所选 `canonical_view_id` 原样交给 `resolve_design_artifact_member_tool`。响应使用闭合 `design_member_read.v1`：`availability` 只验证 exact parent、immutable member、当前 Design cview/digest/scope/ACL 和在线 binding，结果不能出现 content / matches / lines；summary/search/line_range/full_text 只回源该 member。父 revision stale、member 已移除、撤权、owner offline 或 echo 篡改都必须 fail-closed，失败 envelope 不夹带正文。
+具体成员的消费按父对象类型分开，不能混用：
+
+- 当前 `design_artifact` 搜索结果动态返回最多 20 个 `design_artifact_members`。每个成员已经携带自己的 Artifact `exact_resource_selector.v1` 和 `allowed_read_operations`。若当前 endpoint 也持有与 selector 完全一致的本地 aview，Sidecar 额外附加 `local_artifact_view_id + preferred_read(local_agent_file_tools_preferred)`，使用端先 inspect/read 该 aview 取得授权本机路径并使用 Agent 原生文件能力；否则把成员 cview + selector 原样交给 `read_context_resource_tool`。两种情况都不使用父 selector，也不调用 Generated member resolver。
+- Generated `design_evolution` 返回的是该 canonical revision 固定的 `artifact_members` 快照。只有这种不可变父 Note 才把父 Generated selector + 所选 `canonical_view_id` 交给 `resolve_design_artifact_member_tool`，并使用闭合 `design_member_read.v1`。
+
+两条路径都不能通过父正文或相对路径猜测子内容。撤权、owner offline、stale revision/digest 或 echo 篡改必须 fail-closed，失败 envelope 不夹带正文。Owner 侧发现中央已经授权的 selector 与本机安装投影暂时不一致时，中央统一返回 `status=stale + reason=artifact_source_version_synchronizing + retry_after_seconds`；这不是无权限。使用端保留已取得的索引摘要，等待后重新搜索并且只用新搜索返回的 selector 重试，绝不静默前进版本，也不向普通用户暴露内部 capability/binding 错误。
+
+时间字段同样必须明确：`source_observed_at` 是治理端观察该源版本的时间，`central_indexed_at` 是中央登记/刷新搜索投影的时间；两者都不是可信的源文件最后修改时间。`canonical_record_revision / canonical_view_revision` 表示 Artifact 中央登记版本，也不能被解释为 V1→V2 的设计演进历史。真正回答“怎么逐步迭代”的来源只能是匹配对象的 Design Evolution Note 或其它明确变更证据。
 
 父 Note 自身的中央正文读取使用 `canonical_generated_exact_read_response.v1`。成功响应只能包含固定字段并逐项回显 canonical id、exact revision/hash、scope/grant 和 operation；多余字段、错误 echo 或 denied 响应中的 content 一律拒绝。两份读取契约都进入 Broker / Sidecar health schema map，旧进程不能只因端口可连通而被当成 ready。
 
@@ -1387,15 +1434,17 @@ bbb 模块原本同时负责同步发布和 LLM 分类。由于分类调用会�
 | 已实现 | 30 天固定历史窗口：Design consumer 以公共 Runtime 创建 adoption 的事务时间计算 `history_window_start_at`，按消息 / turn 时间戳过滤；event.created_at 不充当精确事务边界。 |
 | 已实现 | Codex 窗口安全投影：`compacted.message`、`task_started`、`task_complete.last_agent_message`、`turn_aborted`，并去除双记录、reasoning、工具、执行过程和强签名运行时注入消息。 |
 | 已实现 | 调度隔离：当前增量 / 显式请求高于历史 backfill，历史 LLM 重试降权并指数退避。 |
-| 已实现 | Design 单次 LLM 默认最多 120 秒；后台事件 300 秒总时限和 workspace 公平轮转始终生效。共享 endpoint 128 次/日、workspace 48 次/日与显式 16/8 预留保留但默认关闭，可由 CLI 实时启用。 |
+| 已实现 | Design 单次 LLM 默认最多 120 秒，Route durable 时间片为 240 秒、最小启动窗口 125 秒；历史 triage 单次最多 12 个窗口，Admission 最多 4 路并发并持久化，Note / Effect 安全串行。后台事件仍受 300 秒总时限、workspace / Route 公平轮转和窗口活跃 guard 约束；只有明确 runnable backlog 才以 2 秒间隔连续排空。共享 endpoint / workspace 次数预算保留但默认不限额，可由 CLI 实时启用。 |
 | 已实现 | 首个 reconcile 处理至多 200 个历史候选后关闭 bootstrap；未读完的 durable cursor 一小时后续页，穷尽后按 24 小时周期低频 discovery 新 transcript。两次 discovery 之间只刷新已绑定 transcript delta 和 Hook inbox。 |
 | 已实现 | window/source 是发现身份；processing unit 按 cursor 默认最多 40 条安全消息、24000 字符，独立 lease / receipt / cursor commit。 |
+| 已实现 | 首次历史先以原生摘要、首尾少量 turn 和 artifact hints 做多窗口 triage；明确无关窗口直接提交 triage cursor，relevant / uncertain 才开放深度 Projection。 |
+| 已实现 | Admission 作为 `design-admission.v1` Route stage 持久化；Note 阶段窗口不足或重启不会重复 Admission，所有 terminal / superseded / retention 路径清理 stage payload。 |
 | 已实现 | 通用 HookCollector 在节流前幂等捕获 user / assistant final / compact summary；Cursor 从启用后开始形成当前窗口来源。 |
 | 已实现 | Hook inbox 使用单调 cursor、turn/content hash 去重和 14 天 retention cutoff；当前窗口按日机会式清理，后台 reconcile 清理 workspace，清理后的 coverage 显式记录 cursor gap。 |
 | 已实现 | DesignThinkingRoute 接入现有 ContextEvent / Source / Material / Detector / Rule / Ability / Effect 框架。 |
 | 已实现 | 本机 AI 只生成 Design Change Proposal，支持一个窗口多个主题；LLM 失败不推进游标，不能把本地窗口结论直接宣布为中央 canonical state。 |
 | 已实现 | Design Proposal 使用公共 envelope 固定携带 canonical base；中央 Engine 按输入 base 执行 CAS、rebase、review/conflict、terminal receipt 和 canonical binding。 |
-| 已实现 | Design Generated 每个 immutable generation 同时发布 per-canonical compact docs 与 term/contributor/permission 分表的 `postings.sqlite3`，`current.json` 原子切换；当前 schema 为 `generated_route_search.v8`，中央 scope key 编码 ACL version 与 lifecycle epoch，固定 candidate budget 为 256，隐藏或旧授权候选不占预算或统计，授权分区超限时显式 `truncated`；generation 保留上限为 3。 |
+| 已实现 | Design Generated 每个 immutable generation 同时发布 per-canonical compact docs 与 term/contributor/permission 分表的 `postings.sqlite3`，`current.json` 原子切换；当前 schema 为 `generated_route_search.v9`，中央 scope key 编码 ACL version 与 lifecycle epoch，固定 candidate budget 为 256，隐藏或旧授权候选不占预算或统计，授权分区超限时显式 `truncated`；generation 保留上限为 3。 |
 | 已实现 | 精确对象 / Artifact member 查询走工程快速路径；歧义、宽泛和原因类问题才调用中央 LLM。 |
 | 已实现 | 候选内受控 evolution 片段抓取，支持准确回答设计原因和模块改动原因。 |
 | 已实现 | 关联同期 artifact hint，要求 LLM 保留模块名、变化动作和原因。 |
@@ -1411,7 +1460,7 @@ bbb 模块原本同时负责同步发布和 LLM 分类。由于分类调用会�
 | 已实现 | LLM 治理拆为轻量 Admission Pass 和通过后的 Note Maintenance Pass，拒绝项与未绑定项不生成完整 Note。 |
 | 已实现 | source workspace binding 与 governed object binding 分离；canonical resource_id 基于 governed scope + domain + 上层 object key，owner 只参与 ACL 与来源，不制造同项目重复对象。 |
 | 已实现 | 本机 `unbound_design_candidate` 按稳定对象身份积累、后续重判、默认 30 天过期并可转正；未绑定候选不进入 Manifest、中央队列或搜索。 |
-| 已实现 | 中央服只接受 `binding_status=bound` 且具有设计域、对象 identity、governed scope、binding evidence hash 与 source workspace 的正式 Note；Generated search schema v8 的 compact doc 使用统一 96/24 稀疏词元预算写入对象字段、Artifact 角色和 lifecycle 召回词，ACL/lifecycle governed-scope partition 独立存储并在查询时联接。 |
+| 已实现 | 中央服只接受 `binding_status=bound` 且具有设计域、对象 identity、governed scope、binding evidence hash 与 source workspace 的正式 Note；Generated search schema v8 的 compact doc 使用统一 64 terms/document、16 terms/field 稀疏词元预算，只把对象字段、Artifact 角色和 lifecycle 等强关联字段写入一级 posting，ACL/lifecycle governed-scope partition 独立存储并在查询时联接。 |
 
 ---
 
@@ -1436,8 +1485,9 @@ bbb 模块原本同时负责同步发布和 LLM 分类。由于分类调用会�
 | 非空 workspace 接管 | 启用前最近 30 天的跨 Agent 设计历史能被授权 Resolver 回补，不从当前尾游标开始，也不无限回放全部历史。 |
 | 回补与实时合流 | backfill 期间产生的新聊天最终由 catch-up 消费，历史与实时形成同一 canonical object 的 Proposal；Object Gate、Proposal dedupe 和 semantic noop 保证只有有效设计变化增版，不能用删除正式历史正文掩盖窗口级增版风暴。 |
 | 当前增量不被阻塞 | 当前聊天和显式治理任务优先于 backfill；旧历史重试不能持续占满批次。 |
-| 启用后无需人工轮询 | `workspace_enabled` 建立 adoption 并登记 pending；后续由显式刷新、窗口长时静默或受节流的 `service_reconcile` 处理，不承诺秒级完成。 |
-| Adoption 同轮首批消费 | adoption 枚举完成后，本次 worker pass 继续动态 claim 新生成的 backfill；不得强制再等一个维护周期。 |
+| 启用后无需人工轮询 | `workspace_enabled` 建立 adoption 并登记 pending；窗口长时静默和受节流的 `service_reconcile` 继续发现、排队与维护，公共 durable dispatcher 在后续同次或下次维护机会公平消费；显式刷新可直接处理，不承诺秒级完成。 |
+| 自动事件不旁路公平调度 | adoption 枚举出的 backfill 在同一维护 pass 已有不少于 150 秒安全窗口时可由公共 durable dispatcher 消费，否则保留为 pending；长时静默和 `service_reconcile` 本身不得直接 claim Conversation projection。 |
+| 长调用逐次复核 | Route 获得时间片不代表后续所有 LLM 都可启动；每个 provider 请求前重新复核完整配置超时和 5 秒 effect / receipt 提交余量，不足时产生独立的 `llm_start_window_insufficient` continuation，不 charge、不 claim Conversation projection、不写失败退避，并由公平游标留到后续维护机会。 |
 | 触发不等于全量重读 | 任意 user / response / turn / silence / reconcile 事件只消费 `last_processed_cursor..high_watermark`，不重新操作整个聊天。 |
 | 当前聊天同样归一 | Hook 重放不新增 cursor；只保留 user、compact summary、assistant final，执行过程、工具输出与相邻重复不进入治理 LLM。 |
 | 本机正文有界 | Hook inbox 采用 14 天 retention cutoff，清理不复用 cursor；被清理的前缀通过 coverage gap 明示。 |

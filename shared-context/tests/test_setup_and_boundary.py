@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,6 +24,15 @@ from shared_context.plugin.artifact_registry import (
     LOCAL_WORKSPACE_ARTIFACT_VIEW_REF_PREFIX,
     LocalArtifactRegistry,
 )
+
+
+def drain_workspace_enabled(sidecar: LocalSidecar) -> dict:
+    delivery = sidecar.drain_context_event_outbox_once(
+        respect_background_admission=False,
+        include_route_details=True,
+    )
+    assert delivery["claimed_count"] == 1
+    return delivery["results"][0]["dispatch_result"]
 
 
 def test_local_identity_owner_and_team_binding_are_immutable(tmp_path: Path) -> None:
@@ -128,9 +138,10 @@ def test_setup_indexes_current_opened_directory_not_vcs_root(tmp_path: Path) -> 
     assert result["workspace"]["root_path"] == str(sub.resolve())
     assert result["workspace"]["vcs_root"] == str(monorepo.resolve())
     assert result["workspace"]["boundary_policy"] == "opened_directory"
-    assert result["index"]["event"]["action"] == "workspace_enabled"
-    assert result["index"]["event_dispatcher_does_not_encode_route_behavior"] is True
-    route = result["index"]["route_results"][0]
+    dispatch = drain_workspace_enabled(sidecar)
+    assert dispatch["event"]["action"] == "workspace_enabled"
+    assert dispatch["event_dispatcher_does_not_encode_route_behavior"] is True
+    route = dispatch["route_results"][0]
     assert route["indexed_resources"] == 1
     assert route["source_event"]["action"] == "workspace_enabled"
     assert route["route_action"] == "workspace_enabled"
@@ -146,7 +157,8 @@ def test_workspace_route1_writes_runtime_and_route_hints_without_raw_text(tmp_pa
     project = make_project(tmp_path)
     sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
 
-    result = sidecar.setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
+    sidecar.setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
+    dispatch = drain_workspace_enabled(sidecar)
 
     home = tmp_path / "home"
     runtime_detectors = home / "runtime" / "detectors.json"
@@ -157,7 +169,7 @@ def test_workspace_route1_writes_runtime_and_route_hints_without_raw_text(tmp_pa
     route_hint_text = route_hint_queue.read_text(encoding="utf-8")
     source_fingerprint_text = source_fingerprints.read_text(encoding="utf-8")
 
-    route = result["index"]["route_results"][0]
+    route = dispatch["route_results"][0]
     assert route["detectors"] == ["ProjectContextAssetDetector", "ProjectContextUncertaintyDetector", "ProjectIdentityHintDetector"]
     assert runtime_detectors.exists()
     assert runtime_policies.exists()
@@ -180,7 +192,7 @@ def test_workspace_route1_writes_runtime_and_route_hints_without_raw_text(tmp_pa
     assert "does_not_cache_raw_text" in source_fingerprint_text
 
 
-def test_reenable_workspace_rebuilds_route1_when_durable_baseline_was_reset(
+def test_runtime_reset_replays_workspace_fact_without_setup_calling_route1(
     tmp_path: Path,
 ) -> None:
     project = make_project(tmp_path)
@@ -191,15 +203,17 @@ def test_reenable_workspace_rebuilds_route1_when_durable_baseline_was_reset(
         user_id="gz1270",
         confirmed_by_user=True,
     )
+    drain_workspace_enabled(sidecar)
     baseline = home / "runtime" / "route1_source_cursors.json"
     assert first["status"] == "ready"
     assert baseline.exists()
 
-    baseline.unlink()
+    shutil.rmtree(home / "runtime")
     with (project / "AGENTS.md").open("a", encoding="utf-8") as handle:
         handle.write("\nRebuild after reset.\n")
 
-    recovered = sidecar.setup_workspace(
+    recovered_sidecar = LocalSidecar(home, tmp_path / "team")
+    recovered = recovered_sidecar.setup_workspace(
         str(project),
         user_id="gz1270",
         confirmed_by_user=True,
@@ -207,10 +221,10 @@ def test_reenable_workspace_rebuilds_route1_when_durable_baseline_was_reset(
 
     assert recovered["status"] == "ready"
     assert recovered["already_enabled"] is True
-    assert recovered["index_skipped"] is False
-    assert recovered["recovery_reindexed"] is True
-    assert recovered["index"]["event"]["action"] == "workspace_enabled"
-    recovered_route = recovered["index"]["route_results"][0]
+    assert recovered["route_results"] is None
+    assert baseline.exists() is False
+    dispatch = drain_workspace_enabled(recovered_sidecar)
+    recovered_route = dispatch["route_results"][0]
     assert recovered_route["artifact_command_ids"] == []
     assert recovered_route["publication_status"] == "project_scope_required"
     assert baseline.exists()
@@ -230,9 +244,10 @@ def test_central_recovery_publishes_only_the_automatic_private_project_view(
         team_id="team-a",
         confirmed_by_user=True,
     )
+    first_dispatch = drain_workspace_enabled(sidecar)
     assert first["status"] == "ready"
     assert first["capability_mode"] == "local_only"
-    first_route = first["index"]["route_results"][0]
+    first_route = first_dispatch["route_results"][0]
     assert first_route["publication_status"] == "project_scope_required"
     assert first_route["artifact_command_ids"] == []
     assert sidecar.local_artifact_registry.list_commands() == []
@@ -267,6 +282,11 @@ def test_central_recovery_publishes_only_the_automatic_private_project_view(
             user_id="gz1270",
             team_id="team-a",
             confirmed_by_user=True,
+        )
+        reconcile = recovered_sidecar.run_context_triggers(
+            trigger_name="service_reconcile",
+            all_workspaces=True,
+            force=True,
         )
         identity = recovered_sidecar.state.require_identity()
         workspace = recovered_sidecar.state.find_workspace(
@@ -307,9 +327,9 @@ def test_central_recovery_publishes_only_the_automatic_private_project_view(
 
     assert recovered["status"] == "ready"
     assert recovered["already_enabled"] is True
-    assert recovered["index_skipped"] is False
-    assert recovered["recovery_reindexed"] is True
-    assert recovered["central_convergence_status"] == "converged"
+    assert recovered["route_results"] is None
+    assert recovered["central_convergence_status"] == "pending_background"
+    assert reconcile["central_convergence_status"] == "converged"
     assert {item["status"] for item in sync_results} == {"ok"}
     commands = recovered_sidecar.local_artifact_registry.list_commands()
     assert commands
@@ -427,9 +447,9 @@ def test_explicit_route1_workflow_uses_single_convergence_order(
     )
     monkeypatch.setattr(
         sidecar,
-        "_ensure_private_project_scope",
+        "_ensure_project_scope",
         lambda observed, workspace, *, central_ready: (
-            calls.append("private_project")
+            calls.append("project_scope")
             or {
                 "status": "ok",
                 "user_id": observed.user_id,
@@ -481,7 +501,7 @@ def test_explicit_route1_workflow_uses_single_convergence_order(
     assert result["status"] == "ok"
     assert calls == [
         "registration",
-        "private_project",
+        "project_scope",
         "scope_sync",
         "route1_index",
         "governance_sync",
@@ -506,7 +526,7 @@ def test_explicit_route1_reports_local_success_and_central_degradation(
                 "reason": "offline",
             },
             "central_ready": False,
-            "private_project_scopes": [
+            "project_scopes": [
                 {
                     "workspace_id": "project",
                     "result": {
@@ -667,7 +687,7 @@ def test_window_long_silence_runs_prerequisites_route_then_sync(
         return {
             "central_registration": {"status": "ok"},
             "central_ready": True,
-            "private_project_scopes": [
+            "project_scopes": [
                 {
                     "workspace_id": item.workspace_id,
                     "result": {"status": "ok"},
@@ -735,7 +755,7 @@ def test_durable_route_work_runs_prerequisites_before_route_and_sync_after(
         return {
             "central_registration": {"status": "ok"},
             "central_ready": True,
-            "private_project_scopes": [
+            "project_scopes": [
                 {
                     "workspace_id": item.workspace_id,
                     "result": {"status": "ok"},
@@ -777,7 +797,7 @@ def test_design_only_trigger_syncs_proposals_after_route(
         return {
             "central_registration": {"status": "ok"},
             "central_ready": True,
-            "private_project_scopes": [
+            "project_scopes": [
                 {
                     "workspace_id": item.workspace_id,
                     "result": {"status": "ok"},
@@ -1412,7 +1432,7 @@ def test_background_maintenance_runs_local_jobs_when_owner_control_fails(
         lambda _identity, workspaces: {
             "central_registration": {"status": "ok"},
             "central_ready": True,
-            "private_project_scopes": [
+            "project_scopes": [
                 {
                     "workspace_id": workspace.workspace_id,
                     "result": {"status": "ok"},
@@ -1584,17 +1604,23 @@ def test_new_setup_reports_configured_central_failure_and_keeps_route1_unpublish
     sidecar.team = fake_team  # type: ignore[assignment]
 
     result = sidecar.setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
-    route = result["index"]["route_results"][0]
+    delivery = sidecar.drain_context_event_outbox_once(
+        respect_background_admission=False,
+        include_route_details=True,
+    )
+    route = delivery["results"][0]["dispatch_result"]["route_results"][0]
 
     assert "central_publish" not in route
     assert fake_team.publish_calls == 0
     command_ids = route["effects_applied"]["artifact_command_ids"]
     commands = LocalArtifactRegistry(tmp_path / "home").list_commands()
-    assert result["status"] == "partial"
-    assert result["capability_mode"] == "team_degraded"
-    assert result["central_convergence_status"] == "registration_failed"
-    assert result["retry_required"] is True
-    assert result["local_index_completed"] is True
+    assert result["status"] == "ready"
+    assert result["capability_mode"] == "team_pending"
+    assert result["central_convergence_status"] == "pending_background"
+    assert result["retry_required"] is False
+    assert delivery["results"][0]["central_registration"]["status"] == (
+        "endpoint_registration_failed"
+    )
     assert route["publication_status"] == "project_scope_required"
     assert command_ids == []
     assert commands == []
@@ -1619,13 +1645,12 @@ def test_already_enabled_setup_reports_configured_central_failure_as_degraded(
 
     result = sidecar.setup_workspace(str(project), user_id="gz1270")
 
-    assert result["status"] == "partial"
+    assert result["status"] == "ready"
     assert result["already_enabled"] is True
-    assert result["index_skipped"] is True
-    assert result["local_index_completed"] is True
-    assert result["capability_mode"] == "team_degraded"
-    assert result["central_convergence_status"] == "registration_failed"
-    assert result["retry_required"] is True
+    assert result["route_results"] is None
+    assert result["capability_mode"] == "team_pending"
+    assert result["central_convergence_status"] == "pending_background"
+    assert result["retry_required"] is False
 
 
 def test_identity_setup_reports_configured_central_failure_as_degraded(
@@ -1669,16 +1694,20 @@ def test_route1_does_not_write_obsolete_auto_publish_command_or_metadata(tmp_pat
     sidecar.team = PublishFailingTeam()  # type: ignore[assignment]
 
     result = sidecar.setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
-    route = result["index"]["route_results"][0]
+    delivery = sidecar.drain_context_event_outbox_once(
+        respect_background_admission=False,
+        include_route_details=True,
+    )
+    route = delivery["results"][0]["dispatch_result"]["route_results"][0]
     resource_id = route["effects_applied"]["local_artifact_ids"][0]
     resource = sidecar.state.find_resource(resource_id)
 
     assert "central_publish" not in route
     command_ids = route["effects_applied"]["artifact_command_ids"]
     commands = LocalArtifactRegistry(tmp_path / "home").list_commands()
-    assert result["status"] == "partial"
-    assert result["capability_mode"] == "team_degraded"
-    assert result["retry_required"] is True
+    assert result["status"] == "ready"
+    assert result["capability_mode"] == "team_pending"
+    assert result["retry_required"] is False
     assert route["publication_status"] == "project_scope_required"
     assert command_ids == []
     assert commands == []
@@ -1701,6 +1730,7 @@ def test_project_context_assets_only_enqueue_manifest_command(tmp_path: Path) ->
             workspace_ids=[workspace.workspace_id],
             maintainers=[ProjectMaintainer(user_id=identity.user_id)],
             member_user_ids=[identity.user_id],
+            access_principals=[f"team:{identity.team_id}"],
             created_by=identity.user_id,
         )
     )
@@ -1736,7 +1766,8 @@ def test_generic_resource_commands_reject_artifacts_without_mutating_projection(
         user_id="gz1270",
         confirmed_by_user=True,
     )
-    artifact_id = result["index"]["route_results"][0]["effects_applied"][
+    dispatch = drain_workspace_enabled(sidecar)
+    artifact_id = dispatch["route_results"][0]["effects_applied"][
         "local_artifact_ids"
     ][0]
     before_projection = sidecar.state.find_resource(artifact_id)

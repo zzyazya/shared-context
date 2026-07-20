@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import threading
+import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,11 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
         "interval_seconds": background_maintenance_interval_seconds(),
         "runs_in_sidecar_worker": True,
     }
+    context_event_delivery: dict[str, Any] = {
+        "status": "pending",
+        "poll_interval_seconds": 5,
+        "runs_in_durable_event_worker": True,
+    }
     fast_artifact_sync: dict[str, Any] = {
         "status": "pending",
         "interval_seconds": fast_artifact_sync_interval_seconds(),
@@ -62,12 +68,18 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
             target.clear()
             target.update(value)
 
-    def worker_state_snapshot() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    def worker_state_snapshot() -> tuple[
+        dict[str, Any],
+        dict[str, Any],
+        dict[str, Any],
+        dict[str, Any],
+    ]:
         with worker_state_lock:
             return (
                 dict(startup_triggers),
                 dict(background_maintenance),
                 dict(fast_artifact_sync),
+                dict(context_event_delivery),
             )
 
     def run_startup_triggers() -> None:
@@ -80,22 +92,83 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
     def run_background_worker() -> None:
         run_startup_triggers()
         interval = background_maintenance_interval_seconds()
+        # Startup reconciliation may have just materialized a large durable
+        # backfill. Give the dispatcher an immediate first drain opportunity.
+        next_wait_seconds = 1.0
         while True:
-            if server.maintenance_stop_event.wait(interval):
+            if server.maintenance_stop_event.wait(next_wait_seconds):
                 break
+            cycle_started = time.monotonic()
             try:
                 result = sidecar.run_background_maintenance_once()
             except Exception as exc:
                 result = {"status": "error", "error_type": type(exc).__name__, "error": str(exc)}
+            elapsed_seconds = max(0.0, time.monotonic() - cycle_started)
+            next_wait_seconds = background_maintenance_next_delay_seconds(
+                interval,
+                elapsed_seconds,
+                continuous_drain_recommended=bool(
+                    result.get("continuous_drain_recommended", False)
+                ),
+            )
             replace_worker_state(
                 background_maintenance,
                 {
                     **result,
                     "interval_seconds": interval,
+                    "run_elapsed_seconds": elapsed_seconds,
+                    "next_run_delay_seconds": next_wait_seconds,
                     "runs_in_sidecar_worker": True,
                 },
             )
 
+    def run_context_event_worker() -> None:
+        next_wait_seconds = 1.0
+        startup_reconcile_pending = True
+        while True:
+            if server.maintenance_stop_event.wait(next_wait_seconds):
+                break
+            cycle_started = time.monotonic()
+            try:
+                publication_reconcile = (
+                    sidecar.reconcile_workspace_enabled_event_publications()
+                    if startup_reconcile_pending
+                    else {"status": "already_reconciled"}
+                )
+                startup_reconcile_pending = (
+                    publication_reconcile.get("status") == "error"
+                )
+                result = sidecar.drain_context_event_outbox_once(limit=1)
+            except Exception as exc:
+                startup_reconcile_pending = True
+                publication_reconcile = {
+                    "status": "error",
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                }
+                result = {
+                    "status": "error",
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                }
+            next_wait_seconds = (
+                1.0
+                if bool(result.get("continuous_drain_recommended", False))
+                else 5.0
+            )
+            replace_worker_state(
+                context_event_delivery,
+                {
+                    **result,
+                    "publication_reconcile": publication_reconcile,
+                    "run_elapsed_seconds": max(
+                        0.0,
+                        time.monotonic() - cycle_started,
+                    ),
+                    "next_run_delay_seconds": next_wait_seconds,
+                    "runs_in_durable_event_worker": True,
+                },
+            )
     def run_fast_artifact_sync_worker() -> None:
         interval = fast_artifact_sync_interval_seconds()
         while not server.maintenance_stop_event.wait(interval):
@@ -121,7 +194,12 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
     def route_get(path: str, _payload: dict[str, Any]) -> dict[str, Any]:
         if path == "/health":
             base = sidecar.health()
-            startup, background, artifact_sync = worker_state_snapshot()
+            (
+                startup,
+                background,
+                artifact_sync,
+                event_delivery,
+            ) = worker_state_snapshot()
             startup_status = str(startup.get("status", "pending"))
             maintenance_status = str(
                 background.get("status", "pending")
@@ -135,6 +213,7 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
                     startup_status,
                     maintenance_status,
                     artifact_sync_status,
+                    str(event_delivery.get("status", "pending")),
                 )
                 if status in {"partial", "error"}
             ]
@@ -151,6 +230,7 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
                 "startup_triggers": startup,
                 "background_maintenance": background,
                 "fast_artifact_sync": artifact_sync,
+                "context_event_delivery": event_delivery,
             }
         return {"status": "not_found", "path": path}
 
@@ -265,6 +345,11 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
     server.route_post = route_post  # type: ignore[attr-defined]
     threading.Thread(target=run_background_worker, name="shared-context-background-maintenance", daemon=True).start()
     threading.Thread(
+        target=run_context_event_worker,
+        name="shared-context-durable-event-delivery",
+        daemon=True,
+    ).start()
+    threading.Thread(
         target=run_fast_artifact_sync_worker,
         name="shared-context-fast-artifact-sync",
         daemon=True,
@@ -278,6 +363,22 @@ def background_maintenance_interval_seconds() -> int:
         return max(60, min(86400, int(raw)))
     except ValueError:
         return 300
+
+
+def background_maintenance_next_delay_seconds(
+    interval_seconds: float,
+    run_elapsed_seconds: float,
+    *,
+    continuous_drain_recommended: bool = False,
+) -> float:
+    """Keep a start-to-start cadence without creating a hot retry loop."""
+
+    interval = max(0.01, float(interval_seconds))
+    elapsed = max(0.0, float(run_elapsed_seconds))
+    if continuous_drain_recommended:
+        return min(2.0, interval)
+    minimum_rest = min(60.0, interval)
+    return max(minimum_rest, interval - elapsed)
 
 
 def fast_artifact_sync_interval_seconds() -> int:

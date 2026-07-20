@@ -19,10 +19,10 @@ BROKER_LLM_DOCTOR_CONTRACT = "central_llm_doctor.v1"
 # Broker publishes the same map from /health so an old, still-running process
 # cannot look healthy merely because its TCP port answers.
 BROKER_SCHEMA_VERSIONS: dict[str, str] = {
-    "generic_search": "central_search.v8",
-    "artifact_registry": "central_artifact_registry.v12",
-    "generated_search": "generated_route_search.v8",
-    "user_handbook": "user_collaboration_handbook_index.v7",
+    "generic_search": "central_search.v9",
+    "artifact_registry": "central_artifact_registry.v13",
+    "generated_search": "generated_route_search.v9",
+    "user_handbook": "user_collaboration_handbook_index.v8",
     "user_handbook_read_selector": USER_HANDBOOK_READ_SELECTOR_VERSION,
     "user_inspect": "central_user_inspect.v1",
     "user_knowledge_canonical": "user_knowledge_canonical_maintenance.v2",

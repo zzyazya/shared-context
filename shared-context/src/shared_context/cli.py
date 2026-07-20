@@ -247,7 +247,14 @@ def build_parser() -> argparse.ArgumentParser:
     setup.add_argument("--opened-by-agent", default="cli")
     setup.add_argument("--confirmed-by-user", action="store_true")
     setup.add_argument("--prompt-user-id", action="store_true")
-    setup.add_argument("--force", action="store_true")
+    setup.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "Create a new workspace enable generation; use 'ctx trigger run' "
+            "for an ordinary context refresh"
+        ),
+    )
 
     enable = sub.add_parser("enable")
     enable.add_argument("--workspace-path", default=".")

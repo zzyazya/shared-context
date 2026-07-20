@@ -6,6 +6,9 @@ from pathlib import Path
 from shared_context.central.generated_assets import (
     _generated_search_sqlite_bytes,
 )
+from shared_context.central.artifact_registry import (
+    _artifact_search_recall_fields,
+)
 from shared_context.central.registry import acl_search_sqlite_bytes
 from shared_context.central.user_handbook import (
     _handbook_document_id,
@@ -31,6 +34,7 @@ def test_sparse_terms_are_bounded_semantic_anchors_not_arbitrary_substrings() ->
             "当前方案设计说明",
             ["项目规则", "工作流"],
             ["release-workflow", "Use this before bind after launch"],
+            ["or to user wants something thinking", "工作 任务 目录"],
             " ".join(f"summarynoise{index}" for index in range(500)),
         ]
     )
@@ -41,6 +45,17 @@ def test_sparse_terms_are_bounded_semantic_anchors_not_arbitrary_substrings() ->
     assert "工作流" in terms
     assert "release-workflow" in terms
     assert not {"before", "bind", "after"}.intersection(terms)
+    assert not {
+        "or",
+        "to",
+        "user",
+        "wants",
+        "something",
+        "thinking",
+        "工作",
+        "任务",
+        "目录",
+    }.intersection(terms)
     assert "release" not in terms
     assert "workflow" not in terms
     assert all(
@@ -54,6 +69,54 @@ def test_sparse_terms_are_bounded_semantic_anchors_not_arbitrary_substrings() ->
             max_terms=SEARCH_DOCUMENT_MAX_TERMS,
         )
     ) <= SEARCH_DOCUMENT_MAX_TERMS_PER_FIELD
+
+
+def test_artifact_recall_uses_strong_fields_not_long_narrative_fields() -> None:
+    projection = {
+        "title": "AINPC 回复质量诊断",
+        "resource_type": "codex_skill",
+        "content_index": {
+            "tags": ["AINPC", "回复质量"],
+            "intents": ["诊断回复策略"],
+            "summary": "summarynoiseunique",
+            "examples": ["examplenoiseunique"],
+        },
+        "description": "descriptionnoiseunique",
+        "central_directory_class": "capabilities",
+        "central_recommend_reason": "recommendnoiseunique",
+        "central_applicability": ["applicabilitynoiseunique"],
+    }
+    manifest = {
+        "canonical_name": "AINPC Review",
+        "binding_display": "ainpc-review/skill.md",
+        "route_scope": "project_context_assets",
+        "project_context_role": "project_skill",
+        "module_terms": ["ainpc"],
+        "content_index": {
+            "tags": ["YAML"],
+            "intents": ["生成配置建议"],
+            "summary": "sourcesummarynoiseunique",
+            "examples": ["sourceexamplenoiseunique"],
+        },
+    }
+
+    terms = sparse_search_document_terms(
+        _artifact_search_recall_fields(projection, manifest)
+    )
+
+    assert "ainpc" in terms
+    assert "回复质量" in terms
+    assert "诊断回复策略" in terms
+    assert "yaml" in terms
+    assert not {
+        "summarynoiseunique",
+        "examplenoiseunique",
+        "descriptionnoiseunique",
+        "recommendnoiseunique",
+        "applicabilitynoiseunique",
+        "sourcesummarynoiseunique",
+        "sourceexamplenoiseunique",
+    }.intersection(terms)
 
 
 def test_generic_index_does_not_copy_signals_for_each_acl_partition(
@@ -102,7 +165,8 @@ def test_generated_index_does_not_copy_terms_for_each_acl_partition(
                 "canonical_resource_id": "canonical_shared",
                 "route_scope": "design_thinking",
                 "subject": "Workflow architecture",
-                "summary": "Workflow architecture",
+                "summary": "summarynoiseunique",
+                "tags": ["async-governance"],
                 "acl_partition": {
                     "kind": "project",
                     "scope_ref": "scope-a",
@@ -113,7 +177,10 @@ def test_generated_index_does_not_copy_terms_for_each_acl_partition(
                         "acl_version": 1,
                         "scope_lifecycle_epoch": 1,
                         "state": "active",
-                        "member_user_ids": ["member-a", "member-b"],
+                        "access_principals": [
+                            "user:member-a",
+                            "user:member-b",
+                        ],
                     }
                 },
             }
@@ -126,9 +193,17 @@ def test_generated_index_does_not_copy_terms_for_each_acl_partition(
         workflow_postings = db.execute(
             "SELECT COUNT(*) FROM postings WHERE term='workflow'"
         ).fetchone()[0]
+        summary_postings = db.execute(
+            "SELECT COUNT(*) FROM postings WHERE term='summarynoiseunique'"
+        ).fetchone()[0]
+        tag_postings = db.execute(
+            "SELECT COUNT(*) FROM postings WHERE term='async-governance'"
+        ).fetchone()[0]
 
     assert partition_count > 1
     assert workflow_postings == 1
+    assert summary_postings == 0
+    assert tag_postings == 1
 
 
 def test_handbook_index_does_not_copy_terms_for_each_acl_partition(
@@ -151,7 +226,7 @@ def test_handbook_index_does_not_copy_terms_for_each_acl_partition(
                     "canonical_revision": 1,
                     "canonical_content_hash": content_hash,
                     "title": "心流",
-                    "summary": "心流是专注工作的状态",
+                    "summary": "summarynoiseunique",
                     "surface_terms": ["心流"],
                     "domain_tags": ["product"],
                     "question_types": ["explain_term"],
@@ -167,6 +242,10 @@ def test_handbook_index_does_not_copy_terms_for_each_acl_partition(
         flow_postings = db.execute(
             "SELECT COUNT(*) FROM postings WHERE term='心流'"
         ).fetchone()[0]
+        summary_postings = db.execute(
+            "SELECT COUNT(*) FROM postings WHERE term='summarynoiseunique'"
+        ).fetchone()[0]
 
     assert partition_count == 2
     assert flow_postings == 1
+    assert summary_postings == 0

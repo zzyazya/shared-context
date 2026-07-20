@@ -229,6 +229,23 @@ class ArtifactInbox:
             not_before_epoch=int(time.time()) + delay,
         )
 
+    def continue_later(
+        self,
+        observation: dict[str, Any],
+        *,
+        delay_seconds: int = 1,
+    ) -> None:
+        """Release unstarted work without recording a failed attempt."""
+
+        self._finish(
+            observation,
+            "pending",
+            reason="",
+            not_before_epoch=(
+                int(time.time()) + max(1, int(delay_seconds))
+            ),
+        )
+
     def _finish(
         self,
         observation: dict[str, Any],

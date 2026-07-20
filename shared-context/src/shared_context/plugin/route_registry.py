@@ -14,6 +14,7 @@ class RouteRuntimeServices:
     generated_repository: Any
     generated_outboxes: dict[str, Any]
     artifact_registry: Any
+    artifact_inbox: Any
     scope_directory: Any
 
 

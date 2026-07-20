@@ -3,8 +3,11 @@ from __future__ import annotations
 import json
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import Any, Callable, ContextManager, Mapping, Protocol
 
 from ...contracts.governance import (
@@ -23,6 +26,8 @@ from ..event_definitions import is_hook_observation_event
 from ..llm_budget import (
     LLMDeadlineExceeded,
     LLMQuotaExceeded,
+    LLMStartWindowInsufficient,
+    assert_llm_start_window,
     charge_active_llm_call,
 )
 from ..lease_heartbeat import LeaseLostError
@@ -44,6 +49,7 @@ from .llm import (
     UserDistillationLLM,
     admission_schema,
     deep_schema,
+    user_distillation_llm_timeout_seconds,
     user_distillation_input_token_upper_bound,
 )
 from .models import (
@@ -65,11 +71,18 @@ from .storage import (
 )
 
 
-USER_DISTILLATION_LOOKBACK_DAYS = 14
+USER_DISTILLATION_LOOKBACK_DAYS = 30
+USER_DISTILLATION_DURABLE_TIME_SLICE_SECONDS = 150.0
 USER_DISTILLATION_ROUTE_SCOPE = "user_distillation"
 ADMISSION_SAFE_SLICE_CHARS = 800
+OWNER_TURN_SAFE_SLICE_CHARS = 66_000
 ADMISSION_MAX_SAFE_SLICES = 128
-ADMISSION_MAX_ANCHORS_PER_CALL = 20
+ADMISSION_MAX_ANCHORS_PER_CALL = 8
+ADMISSION_MAX_INPUT_TOKENS_PER_CALL = 18_000
+ADMISSION_MAX_PARALLEL_CALLS = 2
+PROJECTED_MESSAGE_LIMIT = 100
+PROJECTED_OWNER_TEXT_LIMIT = 64_000
+PROJECTED_CONTEXT_TEXT_LIMIT = 1_200
 USER_DISTILLATION_SUBSCRIPTIONS = frozenset(
     {
         "workspace_enabled",
@@ -214,6 +227,15 @@ class ConversationGovernancePort(Protocol):
         retry_at: str,
     ) -> None: ...
 
+    def continue_processing_unit(
+        self,
+        *,
+        route_scope: str,
+        processing_unit_id: str,
+        lease_token: str,
+        retry_at: str,
+    ) -> None: ...
+
     def reconcile(
         self,
         *,
@@ -266,6 +288,8 @@ class ArtifactRegistryPort(Protocol):
 class UserDistillationRouteEngine:
     route_scope = USER_DISTILLATION_ROUTE_SCOPE
     subscriptions = USER_DISTILLATION_SUBSCRIPTIONS
+    durable_time_slice_seconds = USER_DISTILLATION_DURABLE_TIME_SLICE_SECONDS
+    durable_minimum_start_seconds = 150.0
 
     def __init__(
         self,
@@ -418,6 +442,36 @@ class UserDistillationRouteEngine:
         }
         guard()
         adoption = {**adoption, "reconcile": reconciliation}
+        if event.action != "explicit_refresh":
+            pending = self.conversation_runtime.pending_count(
+                self.route_scope,
+                identity.user_id,
+                workspace.workspace_id,
+            )
+            return {
+                "status": "ok",
+                "route_scope": self.route_scope,
+                "route_action": "reconcile_user_knowledge_queue",
+                "adoption": adoption,
+                "marker": marker,
+                "retention": retention,
+                "reconcile": reconciliation,
+                "processed": [],
+                "deferred": [],
+                "continuations": [],
+                "failed": [],
+                "runnable_backlog": False,
+                "processing_deferred_to_durable_dispatcher": True,
+                "runtime_summary": {
+                    "processed": 0,
+                    "deferred": 0,
+                    "continuations": 0,
+                    "failed": 0,
+                    "claimed": 0,
+                    "pending": pending,
+                    "llm_calls": 0,
+                },
+            }
         batch = self.conversation_runtime.claim_projection_batch(
             route_scope=self.route_scope,
             owner_user_id=identity.user_id,
@@ -444,10 +498,12 @@ class UserDistillationRouteEngine:
             "reconcile": reconciliation,
             "processed": drained["processed"],
             "deferred": drained["deferred"],
+            "continuations": drained["continuations"],
             "failed": drained["failed"],
             "runtime_summary": {
                 "processed": len(drained["processed"]),
                 "deferred": len(drained["deferred"]),
+                "continuations": len(drained["continuations"]),
                 "failed": len(drained["failed"]),
                 "claimed": len(batch),
                 "llm_cycle_id": cycle_id,
@@ -473,7 +529,9 @@ class UserDistillationRouteEngine:
                 "due": {"due_count": 0, "pending_count": 0},
                 "processed": [],
                 "deferred": [],
+                "continuations": [],
                 "failed": [],
+                "runnable_backlog": False,
             }
         cluster_repairs = self._drain_logical_cluster_repairs(
             AuthenticatedPrincipal.from_identity(identity),
@@ -502,7 +560,9 @@ class UserDistillationRouteEngine:
                 "logical_cluster_repairs": cluster_repairs,
                 "processed": [],
                 "deferred": [],
+                "continuations": [],
                 "failed": [],
+                "runnable_backlog": False,
             }
         batch = self.conversation_runtime.claim_projection_batch(
             route_scope=self.route_scope,
@@ -522,12 +582,22 @@ class UserDistillationRouteEngine:
             ),
             execution_guard=guard,
         )
+        due_after = due_inspector(
+            route_scope=self.route_scope,
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+        )
         return {
             **drained,
             "route_scope": self.route_scope,
             "due": due,
             "claimed": len(batch),
             "logical_cluster_repairs": cluster_repairs,
+            "remaining_due": due_after,
+            "runnable_backlog": bool(
+                int(due_after.get("due_count", 0) or 0)
+                or drained.get("continuations")
+            ),
         }
 
     def _process_claimed_projection_batch(
@@ -543,6 +613,7 @@ class UserDistillationRouteEngine:
         guard = execution_guard
         processed: list[dict[str, Any]] = []
         deferred: list[dict[str, Any]] = []
+        continuations: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
         prepared: dict[str, list[AdmissionDecision]] = {}
         active_batch = list(batch)
@@ -561,6 +632,16 @@ class UserDistillationRouteEngine:
                     )
             except LeaseLostError:
                 raise
+            except LLMStartWindowInsufficient:
+                for projection in active_batch:
+                    continuations.append(
+                        self._continue_projection(
+                            projection,
+                            principal=principal,
+                            reason="llm_start_window_insufficient",
+                        )
+                    )
+                active_batch = []
             except USER_DISTILLATION_RETRYABLE_ERRORS as exc:
                 for projection in active_batch:
                     deferred.append(
@@ -589,12 +670,11 @@ class UserDistillationRouteEngine:
                 if digest in prepared:
                     ready_batch.append(projection)
                     continue
-                deferred.append(
-                    self._defer_projection(
+                continuations.append(
+                    self._continue_projection(
                         projection,
                         principal=principal,
-                        failure_class="quota",
-                        failure_code="llm_quota_exceeded",
+                        reason="admission_shards_remaining",
                     )
                 )
             active_batch = ready_batch
@@ -625,6 +705,14 @@ class UserDistillationRouteEngine:
                     )
             except LeaseLostError:
                 raise
+            except LLMStartWindowInsufficient:
+                continuations.append(
+                    self._continue_projection(
+                        projection,
+                        principal=principal,
+                        reason="llm_start_window_insufficient",
+                    )
+                )
             except USER_DISTILLATION_RETRYABLE_ERRORS as exc:
                 deferred.append(
                     self._defer_projection(
@@ -653,11 +741,13 @@ class UserDistillationRouteEngine:
             "status": status,
             "processed": processed,
             "deferred": deferred,
+            "continuations": continuations,
             "failed": failed,
             "summary": {
                 "due": len(batch),
                 "processed": len(processed),
                 "deferred": len(deferred),
+                "continuations": len(continuations),
                 "failed": len(failed),
             },
         }
@@ -729,10 +819,15 @@ class UserDistillationRouteEngine:
         )
         if error is not None:
             failure_class, failure_code = classify_user_route_failure(error)
+        processing = self.store.get_processing_unit(processing_unit_id)
+        attempt_count = int(
+            (processing or {}).get("payload", {}).get("retry_attempts", 0) or 0
+        )
         retry_at = (
-            datetime.now(timezone.utc) + timedelta(minutes=15)
+            datetime.now(timezone.utc)
+            + timedelta(minutes=user_distillation_retry_delay_minutes(attempt_count))
         ).astimezone().isoformat(timespec="seconds")
-        if self.store.get_processing_unit(processing_unit_id) is None:
+        if processing is None:
             self.store.begin_processing_unit(
                 processing_unit_id,
                 owner_user_id=principal.user_id,
@@ -743,6 +838,7 @@ class UserDistillationRouteEngine:
             failure_class=failure_class,
             failure_code=failure_code,
             retry_at=retry_at,
+            retry_attempts=attempt_count + 1,
         )
         self.conversation_runtime.defer_processing_unit(
             route_scope=self.route_scope,
@@ -755,6 +851,46 @@ class UserDistillationRouteEngine:
             "processing_unit_id": processing_unit_id,
             "failure_class": failure_class,
             "failure_code": failure_code,
+            "retry_at": retry_at,
+        }
+
+    def _continue_projection(
+        self,
+        projection: dict[str, Any],
+        *,
+        principal: AuthenticatedPrincipal,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Release a bounded partial projection for the next maintenance pass."""
+
+        processing_unit_id = str(
+            projection.get("processing_unit_id", "")
+        )
+        retry_at = (
+            datetime.now(timezone.utc) + timedelta(seconds=1)
+        ).astimezone().isoformat(timespec="seconds")
+        if self.store.get_processing_unit(processing_unit_id) is None:
+            self.store.begin_processing_unit(
+                processing_unit_id,
+                owner_user_id=principal.user_id,
+                projection_digest=str(
+                    projection.get("projection_digest", "")
+                ),
+            )
+        self.store.mark_processing_continuation(
+            processing_unit_id,
+            reason=reason,
+            retry_at=retry_at,
+        )
+        self.conversation_runtime.continue_processing_unit(
+            route_scope=self.route_scope,
+            processing_unit_id=processing_unit_id,
+            lease_token=str(projection.get("lease_token", "")),
+            retry_at=retry_at,
+        )
+        return {
+            "processing_unit_id": processing_unit_id,
+            "continuation_reason": reason,
             "retry_at": retry_at,
         }
 
@@ -2055,72 +2191,151 @@ class UserDistillationRouteEngine:
         existing_candidate_values = self._existing_knowledge_candidates(
             principal.user_id
         )
-        (
-            admission_windows,
-            window_scope_map,
-            operation_key,
-            selected_processing_ids,
-        ) = self._pack_admission_windows(
-            incomplete,
-            scope_map=scope_map,
-            processing_by_digest=processing_by_digest,
-            replayed_by_digest=replayed_by_digest,
-            owner_user_id=principal.user_id,
-            existing_candidates=existing_candidate_values,
-        )
-        anchor_count = sum(
-            len(item.get("safe_slices", []))
-            for item in admission_windows
-        )
-        output_tokens = min(4000, 600 + 400 * anchor_count)
         existing_candidate_map = {
             str(item["candidate_ref"]): item
             for item in existing_candidate_values
         }
-        aliased_request, aliases = build_admission_alias_request(
-            admission_windows,
-            scope_candidates=window_scope_map,
-            existing_candidates=existing_candidate_values,
-        )
-        (
-            validated,
-            reservation_id,
-            input_tokens,
-            completion_limit,
-        ) = self._run_admission_with_one_schema_repair(
-            owner_user_id=principal.user_id,
-            operation_key=operation_key,
-            cycle_id=cycle_id,
-            output_tokens=output_tokens,
-            aliased_request=aliased_request,
-            aliases=aliases,
-            projections=admission_windows,
-            scope_candidates=window_scope_map,
-            existing_candidates=existing_candidate_map,
-            execution_guard=guard,
-        )
-        guard()
-        self.store.record_llm_effect(
-            operation_key=operation_key,
-            owner_user_id=principal.user_id,
-            operation="admission_batch",
-            reservation_id=reservation_id,
-            input_tokens=input_tokens,
-            output_tokens=completion_limit,
-            result={"decisions": [asdict(item) for item in validated]},
-            processing_unit_ids=selected_processing_ids,
-        )
-        self.store.settle_budget(
-            reservation_id,
-            input_tokens,
-            completion_limit,
-        )
-        effect_keys.add(operation_key)
-        for decision in validated:
-            replayed_by_digest.setdefault(
-                decision.source_projection_digest,
-                [],
-            ).append(decision)
+        excluded_by_digest: dict[str, set[str]] = {}
+        pack_specs: list[dict[str, Any]] = []
+        for _index in range(ADMISSION_MAX_PARALLEL_CALLS):
+            if not any(
+                str(item.get("anchor_id", ""))
+                not in {
+                    *{
+                        decision.anchor_id
+                        for decision in replayed_by_digest.get(
+                            str(safe["projection_ref_id"]),
+                            [],
+                        )
+                    },
+                    *excluded_by_digest.get(
+                        str(safe["projection_ref_id"]),
+                        set(),
+                    ),
+                }
+                for safe in incomplete
+                for item in safe.get("safe_slices", [])
+            ):
+                break
+            (
+                admission_windows,
+                window_scope_map,
+                operation_key,
+                selected_processing_ids,
+            ) = self._pack_admission_windows(
+                incomplete,
+                scope_map=scope_map,
+                processing_by_digest=processing_by_digest,
+                replayed_by_digest=replayed_by_digest,
+                excluded_by_digest=excluded_by_digest,
+                owner_user_id=principal.user_id,
+                existing_candidates=existing_candidate_values,
+            )
+            for window in admission_windows:
+                source_digest = str(
+                    window["source_projection_ref_id"]
+                )
+                excluded_by_digest.setdefault(
+                    source_digest,
+                    set(),
+                ).update(
+                    str(item["anchor_id"])
+                    for item in window.get("safe_slices", [])
+                )
+            anchor_count = sum(
+                len(item.get("safe_slices", []))
+                for item in admission_windows
+            )
+            output_tokens = min(
+                4000,
+                600 + 400 * anchor_count,
+            )
+            aliased_request, aliases = build_admission_alias_request(
+                admission_windows,
+                scope_candidates=window_scope_map,
+                existing_candidates=existing_candidate_values,
+            )
+            pack_specs.append(
+                {
+                    "admission_windows": admission_windows,
+                    "window_scope_map": window_scope_map,
+                    "operation_key": operation_key,
+                    "selected_processing_ids": selected_processing_ids,
+                    "output_tokens": output_tokens,
+                    "aliased_request": aliased_request,
+                    "aliases": aliases,
+                }
+            )
+
+        first_error: Exception | None = None
+        max_workers = max(1, len(pack_specs))
+        with ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="user-admission",
+        ) as executor:
+            future_specs = {
+                executor.submit(
+                    copy_context().run,
+                    partial(
+                        self._run_admission_with_one_schema_repair,
+                        owner_user_id=principal.user_id,
+                        operation_key=str(spec["operation_key"]),
+                        cycle_id=cycle_id,
+                        output_tokens=int(spec["output_tokens"]),
+                        aliased_request=dict(spec["aliased_request"]),
+                        aliases=dict(spec["aliases"]),
+                        projections=list(spec["admission_windows"]),
+                        scope_candidates=dict(
+                            spec["window_scope_map"]
+                        ),
+                        existing_candidates=existing_candidate_map,
+                        execution_guard=guard,
+                    ),
+                ): spec
+                for spec in pack_specs
+            }
+            for future in as_completed(future_specs):
+                spec = future_specs[future]
+                try:
+                    (
+                        validated,
+                        reservation_id,
+                        input_tokens,
+                        completion_limit,
+                    ) = future.result()
+                    guard()
+                    self.store.record_llm_effect(
+                        operation_key=str(spec["operation_key"]),
+                        owner_user_id=principal.user_id,
+                        operation="admission_batch",
+                        reservation_id=reservation_id,
+                        input_tokens=input_tokens,
+                        output_tokens=completion_limit,
+                        result={
+                            "decisions": [
+                                asdict(item) for item in validated
+                            ]
+                        },
+                        processing_unit_ids=list(
+                            spec["selected_processing_ids"]
+                        ),
+                    )
+                    self.store.settle_budget(
+                        reservation_id,
+                        input_tokens,
+                        completion_limit,
+                    )
+                    effect_keys.add(str(spec["operation_key"]))
+                    for decision in validated:
+                        replayed_by_digest.setdefault(
+                            decision.source_projection_digest,
+                            [],
+                        ).append(decision)
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+        if first_error is not None:
+            raise first_error
         for safe in incomplete:
             digest = str(safe["projection_ref_id"])
             ordered = self._ordered_admission_decisions(
@@ -2153,6 +2368,7 @@ class UserDistillationRouteEngine:
         scope_map: Mapping[str, list[ScopeApplication]],
         processing_by_digest: Mapping[str, str],
         replayed_by_digest: Mapping[str, list[AdmissionDecision]],
+        excluded_by_digest: Mapping[str, set[str]] | None = None,
         owner_user_id: str,
         existing_candidates: list[dict[str, Any]],
     ) -> tuple[
@@ -2173,11 +2389,12 @@ class UserDistillationRouteEngine:
             str(item["projection_ref_id"]): item for item in pending
         }
         remaining: dict[str, list[dict[str, Any]]] = {}
+        excluded = excluded_by_digest or {}
         for digest, projection in projection_by_digest.items():
             decided = {
                 item.anchor_id
                 for item in replayed_by_digest.get(digest, [])
-            }
+            } | set(excluded.get(digest, set()))
             remaining[digest] = [
                 dict(item)
                 for item in projection.get("safe_slices", [])
@@ -2186,7 +2403,10 @@ class UserDistillationRouteEngine:
         selected: dict[str, list[dict[str, Any]]] = {
             digest: [] for digest in projection_by_digest
         }
-        input_limit = cycle_budget_limits(self.store.paths)["max_input_tokens"]
+        input_limit = min(
+            cycle_budget_limits(self.store.paths)["max_input_tokens"],
+            ADMISSION_MAX_INPUT_TOKENS_PER_CALL,
+        )
         selected_count = 0
         while selected_count < ADMISSION_MAX_ANCHORS_PER_CALL:
             progressed = False
@@ -2728,11 +2948,18 @@ class UserDistillationRouteEngine:
         reservation_id: str,
     ) -> None:
         try:
+            assert_llm_start_window(
+                user_distillation_llm_timeout_seconds() + 5.0
+            )
             charge_active_llm_call(
                 task,
                 operation_id=reservation_id,
             )
-        except (LLMQuotaExceeded, LLMDeadlineExceeded):
+        except (
+            LLMQuotaExceeded,
+            LLMDeadlineExceeded,
+            LLMStartWindowInsufficient,
+        ):
             reservation = self.store.get_budget_reservation(reservation_id)
             if reservation and reservation["state"] == "reserved":
                 self.store.settle_budget(
@@ -2760,8 +2987,6 @@ class UserDistillationRouteEngine:
             cursor_range=str(projection.get("cursor_range", "")),
             projection_digest=str(projection["projection_digest"]),
         )
-        explicit = bool(projection.get("explicit_owner_statement", False))
-        authored = bool(projection.get("owner_authored", False))
         claims: list[EvidenceClaim] = []
         candidate_subject = (
             decision.candidate_anchor
@@ -2782,15 +3007,10 @@ class UserDistillationRouteEngine:
         )
         for card_type in decision.card_types:
             guard()
-            mode = (
-                "explicit_owner_statement"
-                if explicit
-                else "owner_authored_material"
-                if authored
-                else "demonstrated_workflow"
-                if card_type == "user_method_playbook"
-                else "repeated_usage"
+            claim_basis = str(
+                getattr(decision, "claim_basis", "observed_pattern")
             )
+            mode = evidence_mode_for_claim_basis(claim_basis, card_type)
             claim = EvidenceClaim(
                 claim_id=make_id("claim"),
                 owner_user_id=principal.user_id,
@@ -2798,20 +3018,23 @@ class UserDistillationRouteEngine:
                 card_type=card_type,
                 safe_summary=safe_evidence_summary(decision, projection, card_type),
                 evidence_mode=mode,
-                claim_basis="explicit_owner_statement" if explicit else "owner_authored" if authored else "observed_pattern",
+                claim_basis=claim_basis,
                 cluster_id=cluster_id,
                 source_ref_id=str(projection["source_ref_id"]),
                 source_generation=int(projection.get("source_generation", 1)),
                 source_range_class=str(projection.get("source_range_class", "turn_range")),
                 source_hmac_digest=source_digest,
                 hmac_key_id=key_id,
-                projection_version="user-work-anchor.v2",
+                projection_version=USER_WORK_ANCHOR_PROFILE.profile_id,
                 occurred_at=str(projection.get("occurred_at", now_iso())),
                 scope_applications=decision.scope_applications,
                 coverage=safe_evidence_coverage(projection.get("coverage", {})),
                 source_cursor_from=source_cursor_from,
                 source_cursor_to=source_cursor_to,
                 source_projection_digest=str(projection["projection_digest"]),
+                structure_complete=(
+                    card_type in decision.complete_card_types
+                ),
             )
             guard()
             result = self.store.append_evidence(
@@ -3188,6 +3411,7 @@ class AdmissionDecisionCopy:
                 "reason": "candidate_evidence_threshold_satisfied",
                 "missing_evidence": [],
                 "card_types": list(card_types),
+                "complete_card_types": list(card_types),
                 "expires_at": "",
             }
         )
@@ -3322,12 +3546,18 @@ def knowledge_card_from_dict(value: dict[str, Any]) -> KnowledgeCardDraft:
 
 def safe_projection_payload(projection: dict[str, Any]) -> dict[str, Any]:
     projection_ref_id = str(projection["projection_digest"])
+    projected_messages = safe_projected_messages(
+        projection.get("projected_messages", [])
+    )
     slices = [
         {
             **item,
             "anchor_id": stable_id("anchor", f"{projection_ref_id}:{item['slice_ref']}"),
         }
-        for item in engineering_safe_work_slices(str(projection.get("text", "")))
+        for item in engineering_safe_work_slices(
+            str(projection.get("text", "")),
+            projected_messages=projected_messages,
+        )
     ]
     return {
         "projection_ref_id": projection_ref_id,
@@ -3335,6 +3565,7 @@ def safe_projection_payload(projection: dict[str, Any]) -> dict[str, Any]:
         "occurred_at": projection.get("occurred_at", ""),
         "explicit_owner_statement": bool(projection.get("explicit_owner_statement", False)),
         "owner_authored": bool(projection.get("owner_authored", False)),
+        "projected_messages": projected_messages,
         "workspace_binding": "verified",
     }
 
@@ -3449,17 +3680,71 @@ def categorical_future_use_questions(
     ][:4] or [f"这项{domain}知识未来应在什么问题中使用？"]
 
 
-def engineering_safe_work_slices(text: str) -> list[dict[str, str]]:
-    """Pre-allocate complete bounded work-only slices from a mixed turn."""
+def safe_projected_messages(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role", ""))
+        evidence_role = str(item.get("evidence_role", ""))
+        if role not in {"user", "assistant", "summary"}:
+            continue
+        if evidence_role not in {"owner_statement", "context_only"}:
+            continue
+        text = str(item.get("text", "")).strip()
+        if not text or is_codex_transport_wrapper_clause(text):
+            continue
+        result.append(
+            {
+                "cursor": int(item.get("cursor", 0) or 0),
+                "role": role,
+                "evidence_role": evidence_role,
+                "text": text[
+                    :(
+                        PROJECTED_OWNER_TEXT_LIMIT
+                        if evidence_role == "owner_statement"
+                        else PROJECTED_CONTEXT_TEXT_LIMIT
+                    )
+                ],
+                "timestamp": str(item.get("timestamp", ""))[:80],
+            }
+        )
+        if len(result) >= PROJECTED_MESSAGE_LIMIT:
+            break
+    return result
+
+
+def engineering_safe_work_slices(
+    text: str,
+    *,
+    projected_messages: list[dict[str, Any]] | None = None,
+) -> list[dict[str, str]]:
+    """Pre-allocate bounded work-only topic blocks from a mixed turn."""
 
     from .admission import infer_work_domain
 
     result: list[dict[str, str]] = []
-    for index, clause in engineering_projection_clauses(text):
-        if deterministic_rejection_reason(clause):
+    blocks = engineering_projection_topic_blocks(
+        text,
+        projected_messages=projected_messages,
+    )
+    slice_chars = (
+        OWNER_TURN_SAFE_SLICE_CHARS
+        if projected_messages
+        else ADMISSION_SAFE_SLICE_CHARS
+    )
+    for index, block in enumerate(blocks):
+        owner_text = "\n".join(
+            line
+            for line in block.splitlines()
+            if line.startswith("OWNER_EVIDENCE:")
+        ) or block
+        if deterministic_rejection_reason(owner_text):
             continue
-        for offset in range(0, len(clause), ADMISSION_SAFE_SLICE_CHARS):
-            cleaned = clause[offset : offset + ADMISSION_SAFE_SLICE_CHARS]
+        for offset in range(0, len(block), slice_chars):
+            cleaned = block[offset : offset + slice_chars]
             if not cleaned:
                 continue
             result.append(
@@ -3469,12 +3754,77 @@ def engineering_safe_work_slices(text: str) -> list[dict[str, str]]:
                         f"{index}:{offset}:{cleaned}",
                     ),
                     "text": cleaned,
-                    "work_domain_hint": infer_work_domain(cleaned),
+                    "work_domain_hint": infer_work_domain(owner_text),
                 }
             )
     if len(result) > ADMISSION_MAX_SAFE_SLICES:
         raise ValueError("projection_safe_slice_limit_exceeded")
     return result
+
+
+def engineering_projection_topic_blocks(
+    text: str,
+    *,
+    projected_messages: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    messages = list(projected_messages or [])
+    if not messages:
+        return [
+            f"OWNER_EVIDENCE: {clause}"
+            for _index, clause in engineering_projection_clauses(text)
+            if not deterministic_rejection_reason(clause)
+        ]
+
+    blocks: list[str] = []
+    pending_context: list[str] = []
+    for message in messages:
+        raw_text = str(message.get("text", "")).strip()
+        if not raw_text:
+            continue
+        role = str(message.get("role", ""))
+        evidence_role = str(message.get("evidence_role", ""))
+        if evidence_role == "owner_statement":
+            preceding_context = bounded_preceding_context(
+                pending_context
+            )
+            pending_context = []
+            clauses = [
+                clause
+                for _index, clause in engineering_projection_clauses(raw_text)
+                if not deterministic_rejection_reason(clause)
+            ]
+            if not clauses:
+                continue
+            owner_evidence = (
+                "OWNER_EVIDENCE: "
+                + "\nOWNER_EVIDENCE: ".join(clauses)
+            )
+            blocks.append(
+                "\n".join(
+                    [
+                        *preceding_context,
+                        owner_evidence,
+                    ]
+                ).strip()
+            )
+        else:
+            if role not in {"assistant", "summary"}:
+                continue
+            pending_context.append(
+                f"CONTEXT_ONLY_{role.upper()}: {raw_text[:900]}"
+            )
+    return blocks
+
+
+def bounded_preceding_context(values: list[str]) -> list[str]:
+    result: list[str] = []
+    char_count = 0
+    for value in reversed(values):
+        if len(result) >= 2 or char_count + len(value) > 1200:
+            break
+        result.append(value)
+        char_count += len(value)
+    return list(reversed(result))
 
 
 def engineering_projection_clauses(text: str) -> list[tuple[int, str]]:
@@ -3576,6 +3926,26 @@ def rejected_anchor_decision(
         status="rejected",
         reason=reason,
     )
+
+
+def user_distillation_retry_delay_minutes(attempt_count: int) -> int:
+    """Back off background LLM retries so one bad window cannot churn forever."""
+
+    schedule = (15, 30, 60, 120, 240, 360)
+    index = max(0, min(int(attempt_count), len(schedule) - 1))
+    return schedule[index]
+
+
+def evidence_mode_for_claim_basis(claim_basis: str, card_type: str) -> str:
+    if claim_basis in {"explicit_owner_statement", "owner_confirmation"}:
+        return "explicit_owner_statement"
+    if claim_basis == "owner_authored_material":
+        return "owner_authored_material"
+    if claim_basis == "demonstrated_workflow":
+        return "demonstrated_workflow"
+    if card_type == "user_method_playbook":
+        return "demonstrated_workflow"
+    return "repeated_usage"
 
 
 def safe_admission_payload(decision: Any) -> dict[str, Any]:

@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, ContextManager, Mapping, Protocol
@@ -35,13 +38,20 @@ from ..generated_assets import (
     LocalGeneratedAssetRepository,
 )
 from ..lease_heartbeat import LeaseLostError
+from ..llm_budget import (
+    LLMStartWindowInsufficient,
+    assert_llm_start_window,
+)
 from ..state import LocalState, repo_fingerprint_for_path
 from .llm import (
     DesignThinkingLLM,
     DesignThinkingLLMError,
+    design_admission_from_stage,
+    design_llm_timeout_seconds,
     design_llm_defer_reason,
 )
 from .models import (
+    DesignAdmission,
     DesignDetection,
     DesignEffect,
     DesignMaterialBundle,
@@ -113,6 +123,63 @@ class ConversationGovernancePort(Protocol):
         workspace_id: str,
         limit: int,
     ) -> list[dict[str, Any]]: ...
+
+    def due_history_triage_work(
+        self,
+        *,
+        route_scope: str,
+        owner_user_id: str,
+        workspace_id: str,
+    ) -> dict[str, Any]: ...
+
+    def claim_history_triage_batch(
+        self,
+        *,
+        route_scope: str,
+        owner_user_id: str,
+        workspace_id: str,
+        limit: int,
+    ) -> list[dict[str, Any]]: ...
+
+    def commit_history_triage(
+        self,
+        *,
+        route_scope: str,
+        binding_id: str,
+        lease_token: str,
+        preview_digest: str,
+        decision: str,
+        reason: str,
+    ) -> dict[str, Any]: ...
+
+    def defer_history_triage(
+        self,
+        *,
+        route_scope: str,
+        binding_id: str,
+        lease_token: str,
+        reason: str,
+        retry_at: str,
+    ) -> None: ...
+
+    def load_processing_stage(
+        self,
+        *,
+        route_scope: str,
+        processing_unit_id: str,
+        lease_token: str,
+    ) -> dict[str, Any]: ...
+
+    def save_processing_stage(
+        self,
+        *,
+        route_scope: str,
+        processing_unit_id: str,
+        lease_token: str,
+        stage_name: str,
+        stage_payload: Mapping[str, Any],
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]: ...
 
     def validate_claimed_projection(
         self,
@@ -192,9 +259,19 @@ def merge_artifact_processing(*results: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+DESIGN_THINKING_DURABLE_TIME_SLICE_SECONDS = 240.0
+DESIGN_ADMISSION_STAGE_NAME = "design-admission.v1"
+DESIGN_ADMISSION_CONCURRENCY = 4
+DESIGN_HISTORY_TRIAGE_BATCH_SIZE = 12
+
+
 class DesignThinkingRouteEngine:
     route_scope = "design_thinking"
     subscriptions = DESIGN_SUBSCRIPTIONS
+    durable_time_slice_seconds = (
+        DESIGN_THINKING_DURABLE_TIME_SLICE_SECONDS
+    )
+    durable_minimum_start_seconds = 125.0
 
     def __init__(
         self,
@@ -265,6 +342,7 @@ class DesignThinkingRouteEngine:
             "explicit_refresh",
             "agent_window_long_silence_observed",
         }
+        direct_processing_event = event.action == "explicit_refresh"
         candidate_retention = (
             self._prune_candidates(
                 retention_days=30,
@@ -292,6 +370,7 @@ class DesignThinkingRouteEngine:
         guard()
         processed: list[dict[str, Any]] = []
         deferred: list[dict[str, Any]] = []
+        continuations: list[dict[str, Any]] = []
         reconciliation: list[dict[str, Any]] = []
         if event.action == "workspace_enabled":
             guard()
@@ -307,6 +386,7 @@ class DesignThinkingRouteEngine:
             adoption = {**adoption, "reconcile": reconciliation[-1]}
         proposal_reconcile: dict[str, Any] = {"status": "not_run"}
         artifact_processing: dict[str, Any] = {"status": "not_run", "processed": []}
+        history_triage: dict[str, Any] = {"status": "not_run"}
         if maintenance_event:
             guard()
             proposal_reconcile = self._reconcile_generated_proposals(
@@ -330,18 +410,43 @@ class DesignThinkingRouteEngine:
                 )
             )
             guard()
-            while len(processed) + len(deferred) < self.task_batch_size:
+            # History reconciliation can discover Agent-created .md/.mdc
+            # documents. Classify that durable inbox work before consuming the
+            # matching conversation projection so the first Design Note pass
+            # can already see current-solution Artifact hints.
+            artifact_from_history = self._process_artifacts(
+                identity,
+                workspace,
+                policies,
+                execution_guard=guard,
+            )
+            guard()
+            history_triage = (
+                self._drain_history_triage_batch(
+                    identity,
+                    workspace,
+                    execution_guard=guard,
+                )
+                if direct_processing_event
+                else {"status": "deferred_to_durable_dispatcher"}
+            )
+            guard()
+            while (
+                direct_processing_event
+                and len(processed) + len(deferred) + len(continuations)
+                < self.task_batch_size
+            ):
                 guard()
-                remaining = self.task_batch_size - len(processed) - len(deferred)
                 batch = self.conversation_runtime.claim_projection_batch(
                     route_scope=self.route_scope,
                     owner_user_id=identity.user_id,
                     workspace_id=workspace.workspace_id,
-                    limit=remaining,
+                    limit=1,
                 )
                 if not batch:
                     break
                 batch_deferred = False
+                batch_continued = False
                 for index, projection in enumerate(batch):
                     guard()
                     try:
@@ -361,6 +466,14 @@ class DesignThinkingRouteEngine:
                             )
                     except LeaseLostError:
                         raise
+                    except LLMStartWindowInsufficient:
+                        continuations.append(
+                            self._continue_projection(
+                                projection,
+                                reason="llm_start_window_insufficient",
+                            )
+                        )
+                        batch_continued = True
                     except Exception as exc:
                         reason = design_llm_defer_reason(exc)
                         retry_at = (
@@ -380,7 +493,10 @@ class DesignThinkingRouteEngine:
                             }
                         )
                         batch_deferred = True
-                if len(processed) + len(deferred) >= self.task_batch_size:
+                if (
+                    len(processed) + len(deferred) + len(continuations)
+                    >= self.task_batch_size
+                ):
                     break
                 # In unlimited-budget mode an old quota retry is deliberately
                 # runnable immediately.  A unit deferred during this same
@@ -389,7 +505,7 @@ class DesignThinkingRouteEngine:
                 # is exhausted.  Other units already claimed in this batch
                 # were processed above, and later chunks can resume on the
                 # next maintenance opportunity.
-                if batch_deferred:
+                if batch_deferred or batch_continued:
                     break
                 reconciliation.append(
                     self.conversation_runtime.reconcile(
@@ -407,7 +523,11 @@ class DesignThinkingRouteEngine:
                 execution_guard=guard,
             )
             guard()
-            artifact_processing = merge_artifact_processing(artifact_before_history, artifact_after_history)
+            artifact_processing = merge_artifact_processing(
+                artifact_before_history,
+                artifact_from_history,
+                artifact_after_history,
+            )
 
         pending = self.conversation_runtime.pending_count(
             self.route_scope,
@@ -439,10 +559,15 @@ class DesignThinkingRouteEngine:
             "reconciliation": reconciliation,
             "processed_projections": processed,
             "deferred_projections": deferred,
+            "continued_projections": continuations,
             "pending_projections": pending,
             "artifact_processing": artifact_processing,
             "artifact_pending_tasks": artifact_pending,
             "proposal_reconcile": proposal_reconcile,
+            "history_triage": history_triage,
+            "processing_deferred_to_durable_dispatcher": (
+                maintenance_event and not direct_processing_event
+            ),
             "does_not_persist_raw_transcript": True,
             "conversation_control_owned_by_shared_runtime": True,
             "design_candidate_retention": candidate_retention,
@@ -451,12 +576,96 @@ class DesignThinkingRouteEngine:
                 "projections_scheduled": sum(int(item.get("scheduled", 0) or 0) for item in reconciliation),
                 "projections_processed": len(processed),
                 "projections_deferred": len(deferred),
+                "projections_continued": len(continuations),
                 "resources_changed": sum(len(item.get("resource_ids", [])) for item in processed),
                 "pending_projections": pending,
                 "artifact_resources_changed": len(artifact_processing.get("local_artifact_ids", [])),
                 "artifact_commands_queued": len(artifact_processing.get("artifact_command_ids", [])),
                 "artifact_pending_tasks": artifact_pending,
             },
+        }
+
+    def _drain_history_triage_batch(
+        self,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        *,
+        execution_guard: Callable[[], None],
+    ) -> dict[str, Any]:
+        due = self.conversation_runtime.due_history_triage_work(
+            route_scope=self.route_scope,
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+        )
+        due_count = int(due.get("due_count", 0) or 0)
+        if not due_count:
+            return {"status": "idle", "due": due, "processed": []}
+        batch: list[dict[str, Any]] = []
+        try:
+            assert_llm_start_window(design_llm_timeout_seconds() + 5.0)
+            batch = self.conversation_runtime.claim_history_triage_batch(
+                route_scope=self.route_scope,
+                owner_user_id=identity.user_id,
+                workspace_id=workspace.workspace_id,
+                limit=min(DESIGN_HISTORY_TRIAGE_BATCH_SIZE, due_count),
+            )
+            results = self.llm.triage_history_windows(batch)
+            claimed_by_id = {
+                str(item["binding_id"]): item for item in batch
+            }
+            processed: list[dict[str, Any]] = []
+            for result in results:
+                execution_guard()
+                claimed = claimed_by_id[str(result["binding_id"])]
+                processed.append(
+                    self.conversation_runtime.commit_history_triage(
+                        route_scope=self.route_scope,
+                        binding_id=str(result["binding_id"]),
+                        lease_token=str(claimed["lease_token"]),
+                        preview_digest=str(result["preview_digest"]),
+                        decision=str(result["decision"]),
+                        reason=str(result["reason"]),
+                    )
+                )
+            return {"status": "ok", "due": due, "processed": processed}
+        except LLMStartWindowInsufficient:
+            return {
+                "status": "continued",
+                "due": due,
+                "processed": [],
+                "reason": "insufficient_history_triage_llm_start_window",
+            }
+        except LeaseLostError:
+            raise
+        except Exception as exc:
+            return self._defer_history_triage_batch(batch, due, exc)
+
+    def _defer_history_triage_batch(
+        self,
+        batch: list[dict[str, Any]],
+        due: dict[str, Any],
+        error: Exception,
+    ) -> dict[str, Any]:
+        reason = design_llm_defer_reason(error)
+        retry_at = (
+            datetime.now(timezone.utc) + timedelta(minutes=15)
+        ).astimezone().isoformat(timespec="seconds")
+        for claimed in batch:
+            try:
+                self.conversation_runtime.defer_history_triage(
+                    route_scope=self.route_scope,
+                    binding_id=str(claimed.get("binding_id", "")),
+                    lease_token=str(claimed.get("lease_token", "")),
+                    reason=reason,
+                    retry_at=retry_at,
+                )
+            except Exception:
+                pass
+        return {
+            "status": "retryable",
+            "due": due,
+            "processed": [],
+            "reason": reason,
         }
 
     def drain_due_work(
@@ -497,6 +706,7 @@ class DesignThinkingRouteEngine:
                 "processed_count": 0,
                 "deferred_count": 0,
                 "failed_count": 0,
+                "runnable_backlog": False,
             }
         if not policies.workspace_index_enabled:
             return {
@@ -507,8 +717,14 @@ class DesignThinkingRouteEngine:
                 "processed_count": 0,
                 "deferred_count": 0,
                 "failed_count": 0,
+                "runnable_backlog": False,
             }
 
+        triage_due = self.conversation_runtime.due_history_triage_work(
+            route_scope=self.route_scope,
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+        )
         projection_due = self.conversation_runtime.due_projection_work(
             route_scope=self.route_scope,
             owner_user_id=identity.user_id,
@@ -524,7 +740,8 @@ class DesignThinkingRouteEngine:
         initial_projection_due = int(
             projection_due.get("due_count", 0) or 0
         )
-        due_count = initial_projection_due + artifact_due
+        initial_triage_due = int(triage_due.get("due_count", 0) or 0)
+        due_count = initial_triage_due + initial_projection_due + artifact_due
         if due_count == 0:
             return {
                 "status": "idle",
@@ -534,88 +751,45 @@ class DesignThinkingRouteEngine:
                 "deferred_count": 0,
                 "failed_count": 0,
                 "due": {
+                    "history_triage": triage_due,
                     "projections": projection_due,
                     "artifact_tasks": artifact_due,
                 },
                 "discovery_ran": False,
                 "event_marker_written": False,
+                "runnable_backlog": False,
             }
 
         processed: list[dict[str, Any]] = []
         deferred: list[dict[str, Any]] = []
+        continuations: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
-        remaining = min(self.task_batch_size, initial_projection_due)
-        while remaining > 0:
-            guard()
-            batch = self.conversation_runtime.claim_projection_batch(
-                route_scope=self.route_scope,
-                owner_user_id=identity.user_id,
-                workspace_id=workspace.workspace_id,
-                limit=remaining,
-            )
-            if not batch:
-                break
-            for index, projection in enumerate(batch):
-                guard()
-                try:
-                    with self.conversation_runtime.projection_batch_lease(
-                        batch[index:],
-                        execution_guard=guard,
-                    ) as projection_guard:
-                        processed.append(
-                            self.process_projection(
-                                projection,
-                                identity=identity,
-                                workspace=workspace,
-                                policies=policies,
-                                execution_guard=projection_guard,
-                            )
-                        )
-                except LeaseLostError:
-                    raise
-                except Exception as exc:
-                    reason = design_llm_defer_reason(exc)
-                    retry_at = (
-                        datetime.now(timezone.utc) + timedelta(minutes=15)
-                    ).astimezone().isoformat(timespec="seconds")
-                    try:
-                        self.conversation_runtime.defer_processing_unit(
-                            route_scope=self.route_scope,
-                            processing_unit_id=str(
-                                projection.get("processing_unit_id", "")
-                            ),
-                            lease_token=str(
-                                projection.get("lease_token", "")
-                            ),
-                            reason=reason,
-                            retry_at=retry_at,
-                        )
-                        deferred.append(
-                            {
-                                "processing_unit_id": projection.get(
-                                    "processing_unit_id", ""
-                                ),
-                                "reason": reason,
-                            }
-                        )
-                    except Exception as defer_exc:
-                        failed.append(
-                            {
-                                "processing_unit_id": projection.get(
-                                    "processing_unit_id", ""
-                                ),
-                                "reason": (
-                                    f"{reason};defer_failed:"
-                                    f"{type(defer_exc).__name__}:{defer_exc}"
-                                ),
-                            }
-                        )
-            remaining -= len(batch)
-
+        triage_processed: list[dict[str, Any]] = []
+        triage_deferred: list[dict[str, Any]] = []
         artifact_result: dict[str, Any] = {
             "status": "not_run",
             "processed": [],
         }
+        if initial_triage_due:
+            guard()
+            triage_result = self._drain_history_triage_batch(
+                identity,
+                workspace,
+                execution_guard=guard,
+            )
+            triage_processed.extend(triage_result.get("processed", []))
+            if triage_result.get("status") in {"continued", "retryable"}:
+                triage_deferred.append(
+                    {"reason": str(triage_result.get("reason", ""))}
+                )
+            projection_due = self.conversation_runtime.due_projection_work(
+                route_scope=self.route_scope,
+                owner_user_id=identity.user_id,
+                workspace_id=workspace.workspace_id,
+            )
+            initial_projection_due = int(
+                projection_due.get("due_count", 0) or 0
+            )
         if artifact_due:
             guard()
             artifact_result = self._process_artifacts(
@@ -624,6 +798,47 @@ class DesignThinkingRouteEngine:
                 policies,
                 execution_guard=guard,
             )
+            guard()
+        remaining = min(self.task_batch_size, initial_projection_due)
+        projection_start_deferred_reason = ""
+        while remaining > 0:
+            guard()
+            try:
+                assert_llm_start_window(
+                    design_llm_timeout_seconds() + 5.0
+                )
+            except LLMStartWindowInsufficient:
+                projection_start_deferred_reason = (
+                    "insufficient_projection_llm_start_window"
+                )
+                break
+            batch = self.conversation_runtime.claim_projection_batch(
+                route_scope=self.route_scope,
+                owner_user_id=identity.user_id,
+                workspace_id=workspace.workspace_id,
+                limit=min(DESIGN_ADMISSION_CONCURRENCY, remaining),
+            )
+            if not batch:
+                break
+            batch_result = self._process_claimed_projection_batch(
+                batch,
+                identity=identity,
+                workspace=workspace,
+                policies=policies,
+                execution_guard=guard,
+            )
+            processed.extend(batch_result["processed"])
+            deferred.extend(batch_result["deferred"])
+            continuations.extend(batch_result["continuations"])
+            failed.extend(batch_result["failed"])
+            remaining -= len(batch)
+            if batch_result["continuations"]:
+                projection_start_deferred_reason = (
+                    "insufficient_projection_llm_start_window"
+                )
+            if batch_result["stop_refill"]:
+                break
+
         artifact_items = list(artifact_result.get("processed", []))
         artifact_processed = [
             item for item in artifact_items if item.get("status") == "ok"
@@ -633,14 +848,45 @@ class DesignThinkingRouteEngine:
             for item in artifact_items
             if item.get("status") == "retryable"
         ]
+        artifact_continued = [
+            item
+            for item in artifact_items
+            if item.get("status") == "continued"
+        ]
         artifact_failed = [
             item
             for item in artifact_items
-            if item.get("status") not in {"ok", "retryable"}
+            if item.get("status")
+            not in {"ok", "retryable", "continued"}
         ]
-        processed_count = len(processed) + len(artifact_processed)
-        deferred_count = len(deferred) + len(artifact_deferred)
+        processed_count = (
+            len(triage_processed) + len(processed) + len(artifact_processed)
+        )
+        deferred_count = (
+            len(triage_deferred) + len(deferred) + len(artifact_deferred)
+        )
         failed_count = len(failed) + len(artifact_failed)
+        triage_after = self.conversation_runtime.due_history_triage_work(
+            route_scope=self.route_scope,
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+        )
+        projections_after = self.conversation_runtime.due_projection_work(
+            route_scope=self.route_scope,
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+        )
+        artifact_runnable_after = (
+            self.artifact_indexer.inbox.runnable_count(workspace.workspace_id)
+            if policies.artifact_index_enabled
+            else 0
+        )
+        runnable_backlog = bool(
+            int(triage_after.get("due_count", 0) or 0)
+            or int(projections_after.get("due_count", 0) or 0)
+            or artifact_runnable_after
+            or continuations
+        )
         return {
             "status": "ok" if failed_count == 0 else "partial",
             "route_scope": self.route_scope,
@@ -649,16 +895,23 @@ class DesignThinkingRouteEngine:
             "deferred_count": deferred_count,
             "failed_count": failed_count,
             "due": {
+                "history_triage": triage_due,
                 "projections": projection_due,
                 "artifact_tasks": artifact_due,
             },
             "processed": {
+                "history_triage": triage_processed,
                 "projections": processed,
                 "artifact_tasks": artifact_processed,
             },
             "deferred": {
+                "history_triage": triage_deferred,
                 "projections": deferred,
                 "artifact_tasks": artifact_deferred,
+            },
+            "continuations": {
+                "projections": continuations,
+                "artifact_tasks": artifact_continued,
             },
             "failed": {
                 "projections": failed,
@@ -672,8 +925,188 @@ class DesignThinkingRouteEngine:
             "artifact_pending_tasks": int(
                 artifact_result.get("pending_count", 0) or 0
             ),
+            "runnable_backlog": runnable_backlog,
+            "remaining_due": {
+                "history_triage": triage_after,
+                "projections": projections_after,
+                "artifact_tasks": artifact_runnable_after,
+            },
+            "projection_start_deferred_reason": (
+                projection_start_deferred_reason
+            ),
             "discovery_ran": False,
             "event_marker_written": False,
+        }
+
+    def _process_claimed_projection_batch(
+        self,
+        batch: list[dict[str, Any]],
+        *,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        policies: LocalPolicies,
+        execution_guard: Callable[[], None],
+    ) -> dict[str, Any]:
+        """Prepare Admission concurrently, then serialize Note effects safely."""
+
+        processed: list[dict[str, Any]] = []
+        deferred: list[dict[str, Any]] = []
+        continuations: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+        preparation_errors: dict[str, Exception] = {}
+        with self.conversation_runtime.projection_batch_lease(
+            batch,
+            execution_guard=execution_guard,
+        ) as projection_guard:
+            with ThreadPoolExecutor(
+                max_workers=min(DESIGN_ADMISSION_CONCURRENCY, len(batch)),
+                thread_name_prefix="design-admission",
+            ) as executor:
+                future_by_id = {}
+                for projection in batch:
+                    context = copy_context()
+                    future = executor.submit(
+                        context.run,
+                        self._prepare_admission_stage,
+                        projection,
+                        identity=identity,
+                        workspace=workspace,
+                        execution_guard=projection_guard,
+                    )
+                    future_by_id[future] = str(
+                        projection.get("processing_unit_id", "")
+                    )
+                for future in as_completed(future_by_id):
+                    processing_unit_id = future_by_id[future]
+                    try:
+                        future.result()
+                    except Exception as exc:
+                        preparation_errors[processing_unit_id] = exc
+
+            for projection in batch:
+                projection_guard()
+                processing_unit_id = str(
+                    projection.get("processing_unit_id", "")
+                )
+                error = preparation_errors.get(processing_unit_id)
+                if isinstance(error, LeaseLostError):
+                    raise error
+                if isinstance(error, LLMStartWindowInsufficient):
+                    continuations.append(
+                        self._continue_projection(
+                            projection,
+                            reason="admission_llm_start_window_insufficient",
+                        )
+                    )
+                    continue
+                if error is not None:
+                    reason = design_llm_defer_reason(error)
+                    retry_at = (
+                        datetime.now(timezone.utc) + timedelta(minutes=15)
+                    ).astimezone().isoformat(timespec="seconds")
+                    try:
+                        self.conversation_runtime.defer_processing_unit(
+                            route_scope=self.route_scope,
+                            processing_unit_id=processing_unit_id,
+                            lease_token=str(projection.get("lease_token", "")),
+                            reason=reason,
+                            retry_at=retry_at,
+                        )
+                        deferred.append(
+                            {
+                                "processing_unit_id": processing_unit_id,
+                                "reason": reason,
+                            }
+                        )
+                    except Exception as defer_exc:
+                        failed.append(
+                            {
+                                "processing_unit_id": processing_unit_id,
+                                "reason": (
+                                    f"{reason};defer_failed:"
+                                    f"{type(defer_exc).__name__}:{defer_exc}"
+                                ),
+                            }
+                        )
+                    continue
+                try:
+                    processed.append(
+                        self.process_projection(
+                            projection,
+                            identity=identity,
+                            workspace=workspace,
+                            policies=policies,
+                            execution_guard=projection_guard,
+                        )
+                    )
+                except LeaseLostError:
+                    raise
+                except LLMStartWindowInsufficient:
+                    continuations.append(
+                        self._continue_projection(
+                            projection,
+                            reason="note_llm_start_window_insufficient",
+                        )
+                    )
+                except Exception as exc:
+                    reason = design_llm_defer_reason(exc)
+                    retry_at = (
+                        datetime.now(timezone.utc) + timedelta(minutes=15)
+                    ).astimezone().isoformat(timespec="seconds")
+                    try:
+                        self.conversation_runtime.defer_processing_unit(
+                            route_scope=self.route_scope,
+                            processing_unit_id=processing_unit_id,
+                            lease_token=str(projection.get("lease_token", "")),
+                            reason=reason,
+                            retry_at=retry_at,
+                        )
+                        deferred.append(
+                            {
+                                "processing_unit_id": processing_unit_id,
+                                "reason": reason,
+                            }
+                        )
+                    except Exception as defer_exc:
+                        failed.append(
+                            {
+                                "processing_unit_id": processing_unit_id,
+                                "reason": (
+                                    f"{reason};defer_failed:"
+                                    f"{type(defer_exc).__name__}:{defer_exc}"
+                                ),
+                            }
+                        )
+        return {
+            "processed": processed,
+            "deferred": deferred,
+            "continuations": continuations,
+            "failed": failed,
+            "stop_refill": bool(deferred or continuations or failed),
+        }
+
+    def _continue_projection(
+        self,
+        projection: Mapping[str, Any],
+        *,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Release normal bounded work without turning it into a failure."""
+
+        retry_at = (
+            datetime.now(timezone.utc) + timedelta(seconds=1)
+        ).astimezone().isoformat(timespec="seconds")
+        processing_unit_id = str(projection.get("processing_unit_id", ""))
+        self.conversation_runtime.continue_processing_unit(
+            route_scope=self.route_scope,
+            processing_unit_id=processing_unit_id,
+            lease_token=str(projection.get("lease_token", "")),
+            retry_at=retry_at,
+        )
+        return {
+            "processing_unit_id": processing_unit_id,
+            "continuation_reason": reason,
+            "retry_at": retry_at,
         }
 
     def _process_artifacts(
@@ -703,14 +1136,40 @@ class DesignThinkingRouteEngine:
         guard = execution_guard or (lambda: None)
         guard()
         self._validate_projection(projection, identity, workspace)
-        chunk = projection_as_chunk(projection, workspace.workspace_id)
-        scope_candidates = self._governed_scope_candidates(identity, workspace)
-        collector = DesignSourceCollector(self.state, self.generated_assets, scope_candidates)
-        source_material = collector.collect(workspace, chunk, identity)
+        materials, scope_candidates = self._projection_materials(
+            projection,
+            identity=identity,
+            workspace=workspace,
+            execution_guard=guard,
+        )
         guard()
-        materials = DesignMaterialBuilder().build(workspace, chunk, source_material)
+        processing_unit_id = str(projection["processing_unit_id"])
+        stage = self.conversation_runtime.load_processing_stage(
+            route_scope=self.route_scope,
+            processing_unit_id=processing_unit_id,
+            lease_token=str(projection["lease_token"]),
+        )
+        stage_reused = bool(stage.get("stage_name"))
+        if stage_reused:
+            if stage.get("stage_name") != DESIGN_ADMISSION_STAGE_NAME:
+                raise DesignThinkingLLMError("design_projection_stage_invalid")
+            admission = design_admission_from_stage(
+                dict(stage.get("stage_payload", {}))
+            )
+        else:
+            admission = self.llm.admit(materials)
+            guard()
+            self.conversation_runtime.save_processing_stage(
+                route_scope=self.route_scope,
+                processing_unit_id=processing_unit_id,
+                lease_token=str(projection["lease_token"]),
+                stage_name=DESIGN_ADMISSION_STAGE_NAME,
+                stage_payload=to_plain(admission),
+                execution_guard=guard,
+            )
+        admission = self._refresh_admission_matches(admission, materials)
         guard()
-        detection = DesignActivityDetector(self.llm).detect(materials)
+        detection = self.llm.maintain(materials, admission)
         guard()
         plans = DesignRouteRule().plan(detection, materials, identity, workspace)
         guard()
@@ -730,7 +1189,6 @@ class DesignThinkingRouteEngine:
             execution_guard=guard,
         )
         guard()
-        processing_unit_id = str(projection["processing_unit_id"])
         receipt = {
             "store": "design_thinking",
             "effect": "projection_governed",
@@ -756,10 +1214,123 @@ class DesignThinkingRouteEngine:
             "unbound_candidate_ids": applied["unbound_candidate_ids"],
             "generated_proposal_ids": applied["generated_proposal_ids"],
             "design_activity": detection.is_design_activity,
+            "admission_stage_reused": stage_reused,
             "plans": [item.action for item in plans],
             "effects": applied["effect_counts"],
             "receipt": receipt,
         }
+
+    def _prepare_admission_stage(
+        self,
+        projection: dict[str, Any],
+        *,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        execution_guard: Callable[[], None],
+    ) -> dict[str, Any]:
+        """Run only Admission and durably checkpoint it for later maintenance."""
+
+        execution_guard()
+        self._validate_projection(projection, identity, workspace)
+        processing_unit_id = str(projection["processing_unit_id"])
+        stage = self.conversation_runtime.load_processing_stage(
+            route_scope=self.route_scope,
+            processing_unit_id=processing_unit_id,
+            lease_token=str(projection["lease_token"]),
+        )
+        if stage.get("stage_name"):
+            if stage.get("stage_name") != DESIGN_ADMISSION_STAGE_NAME:
+                raise DesignThinkingLLMError("design_projection_stage_invalid")
+            return {
+                "status": "already_prepared",
+                "processing_unit_id": processing_unit_id,
+            }
+        materials, _scope_candidates = self._projection_materials(
+            projection,
+            identity=identity,
+            workspace=workspace,
+            execution_guard=execution_guard,
+        )
+        admission = self.llm.admit(materials)
+        execution_guard()
+        saved = self.conversation_runtime.save_processing_stage(
+            route_scope=self.route_scope,
+            processing_unit_id=processing_unit_id,
+            lease_token=str(projection["lease_token"]),
+            stage_name=DESIGN_ADMISSION_STAGE_NAME,
+            stage_payload=to_plain(admission),
+            execution_guard=execution_guard,
+        )
+        return {
+            "status": "prepared",
+            "processing_unit_id": processing_unit_id,
+            "stage": saved,
+        }
+
+    def _projection_materials(
+        self,
+        projection: dict[str, Any],
+        *,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        execution_guard: Callable[[], None],
+    ) -> tuple[DesignMaterialBundle, list[dict[str, Any]]]:
+        chunk = projection_as_chunk(projection, workspace.workspace_id)
+        scope_candidates = self._governed_scope_candidates(identity, workspace)
+        collector = DesignSourceCollector(
+            self.state,
+            self.generated_assets,
+            scope_candidates,
+        )
+        source_material = collector.collect(workspace, chunk, identity)
+        execution_guard()
+        return (
+            DesignMaterialBuilder().build(workspace, chunk, source_material),
+            scope_candidates,
+        )
+
+    @staticmethod
+    def _refresh_admission_matches(
+        admission: DesignAdmission,
+        materials: DesignMaterialBundle,
+    ) -> DesignAdmission:
+        """Bind a parallel Admission to a Note created earlier in this batch."""
+
+        notes_by_key: dict[str, list[dict[str, Any]]] = {}
+        for note in materials.existing_notes:
+            notes_by_key.setdefault(str(note.get("object_key", "")), []).append(
+                note
+            )
+        objects: list[DesignObjectCandidate] = []
+        for item in admission.objects:
+            if item.binding_status != "bound" or item.matched_resource_id:
+                objects.append(item)
+                continue
+            matches = [
+                note
+                for note in notes_by_key.get(item.object_key, [])
+                if str(note.get("design_domain", "")) == item.design_domain
+                and str(note.get("object_kind", "")) == item.object_kind
+                and str(note.get("governed_scope_type", ""))
+                == item.governed_scope_type
+                and str(note.get("governed_scope_id", ""))
+                == item.governed_scope_id
+                and note.get("resource_id")
+            ]
+            if len(matches) != 1:
+                objects.append(item)
+                continue
+            resource_id = str(matches[0]["resource_id"])
+            objects.append(
+                replace(
+                    item,
+                    matched_resource_id=resource_id,
+                    scope_relation="existing_scope",
+                    binding_basis=["existing_note"],
+                    binding_evidence_refs=[f"existing_note:{resource_id}"],
+                )
+            )
+        return replace(admission, objects=objects)
 
     def _validate_projection(
         self,
@@ -2019,6 +2590,7 @@ def design_policy_epoch(
                 "projection_profile": DESIGN_OWNER_DIALOGUE_PROFILE.profile_id,
                 "route_enabled": bool(policies.route_enabled),
                 "workspace_index_enabled": bool(policies.workspace_index_enabled),
+                "artifact_index_enabled": bool(policies.artifact_index_enabled),
                 "workspace_id": workspace.workspace_id,
                 "workspace_updated_at": workspace.updated_at,
                 "history_lookback_days": int(history_lookback_days),

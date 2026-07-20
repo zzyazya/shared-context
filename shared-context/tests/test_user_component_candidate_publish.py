@@ -249,7 +249,7 @@ def test_component_terminal_binding_automatically_revises_card_and_queues_exact_
         source_range_class="message_cursor_range",
         source_hmac_digest=source_hmac_digest,
         hmac_key_id=hmac_key_id,
-        projection_version="user-work-anchor.v2",
+        projection_version="user-work-anchor.v3",
         occurred_at="2026-07-15T00:00:00Z",
         scope_applications=[scope],
     )

@@ -16,6 +16,10 @@ from ..state import LocalState
 from ..plugin_llm import plugin_llm_doctor
 from ..lease_heartbeat import LeaseLostError, lease_heartbeat
 from ..background_execution import WorkspaceBackgroundAdmission
+from ..artifact_registry import (
+    LocalArtifactRegistry,
+    is_local_workspace_artifact_view,
+)
 from ..route_opportunity import (
     DurableRouteOpportunityGate,
     route_opportunity_coalesce_seconds,
@@ -93,14 +97,21 @@ class ProjectContextAssetExtractionEngine:
                 "reason": "event_not_accepted",
                 "source_event": event.action,
             }
-        forced = bool(
+        execution_forced = bool(
             event.action in self.direct_events
             or event.action == "explicit_refresh"
             or event.payload.get("forced") is True
         )
+        forced = bool(
+            execution_forced
+            or (
+                event.action == "service_reconcile"
+                and self._durable_recovery_required(identity, workspace)
+            )
+        )
         execution_mode = _route_opportunity_execution_mode(
             event.action,
-            forced,
+            execution_forced,
         )
         route_payload = {
             **event.payload,
@@ -283,6 +294,53 @@ class ProjectContextAssetExtractionEngine:
             "artifact_commands_queued": len(result.get("artifact_command_ids", [])),
         }
         return result
+
+    def _durable_recovery_required(
+        self,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+    ) -> bool:
+        """Route-owned recovery; workspace setup never inspects this state."""
+
+        runtime = self.state.store.read_json(
+            self.state.paths.runtime / "route1_source_cursors.json",
+            {"workspaces": {}},
+        )
+        source_cursor = dict(
+            runtime.get("workspaces", {}).get(workspace.workspace_id, {})
+        )
+        if not (
+            int(source_cursor.get("generation", 0) or 0) >= 1
+            and source_cursor.get("inventory_digest")
+        ):
+            return True
+        try:
+            self.scope_directory.resolve_workspace_project_scope(
+                AuthenticatedPrincipal.from_identity(identity),
+                workspace.workspace_id,
+            )
+        except (GovernanceAuthorizationError, GovernanceConflictError):
+            return False
+        registry = LocalArtifactRegistry(self.state.paths.root)
+        cursor = ""
+        while True:
+            page = registry.list_records(cursor=cursor, limit=500)
+            for item in page["items"]:
+                claim = dict(
+                    item.get("route_claims", {}).get(self.route_scope, {})
+                )
+                metadata = dict(claim.get("metadata", {}))
+                if metadata.get("workspace_id") != workspace.workspace_id:
+                    continue
+                for view in dict(item.get("route_views", {})).values():
+                    if is_local_workspace_artifact_view(
+                        str(view.get("scope_ref", "")),
+                        dict(view.get("projection", {})),
+                    ):
+                        return True
+            if not page.get("has_more"):
+                return False
+            cursor = str(page.get("next_cursor", ""))
 
     def _run_route_action(
         self,

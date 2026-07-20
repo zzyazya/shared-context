@@ -4,7 +4,7 @@
 
 当前正式口径：通用 Context Resource 与 Design Generated 的使用端召回走中央服 `/resources/search`，版本探针走 `/resources/search-meta`；不保留 `/resources/list`、全量可见目录缓存或本地全量 manifest 遍历作为搜索路径。User Knowledge Card 不进入该通用入口：中央分支只走 `/user-handbook/search`、`/user-handbook/read-exact` 和 `/user-handbook/resolve-step-components`，当前 owner 的本机分支由 Sidecar 直接查询 `local_user_handbook_index.v3`，不经过中央 HTTP。
 
-当前实现的硬版本契约为：Generic `central_search.v8`、Design `generated_route_search.v8`、Artifact local v11 / central v12、User state schema 13 / Admission v3、中央 Handbook v7、本机 Handbook v3。持久搜索统一采用每 document 96、每字段 24 的稀疏词元预算，并将词元与权限 partition 分开。主搜索使用 `exact_resource_selector.v1`；User 本机 / 中央读取统一使用 `user_handbook_read_selector.v1`；Design member 与 Generated 正文分别使用 `design_member_read.v1`、`canonical_generated_exact_read_response.v1` 闭合响应。缺失、stale、字段多余或 echo 错配都 fail-closed。
+当前实现的硬版本契约为：Generic `central_search.v9`、Design `generated_route_search.v9`、Artifact local v11 / central v12、User state schema 13 / Admission v5、中央 Handbook v8、本机 Handbook v3。持久搜索统一采用每 document 64、每字段 16 的强关联稀疏词元预算，并将词元与权限 partition 分开；长摘要和例子只参与二次排序。主搜索使用 `exact_resource_selector.v1`；User 本机 / 中央读取统一使用 `user_handbook_read_selector.v1`；Design member 与 Generated 正文分别使用 `design_member_read.v1`、`canonical_generated_exact_read_response.v1` 闭合响应。缺失、stale、字段多余或 echo 错配都 fail-closed。
 
 中央服按 Generic、Artifact、Generated 三个权威数据面隔离存储，再由 Broker 聚合搜索结果；User Handbook 是 Generated 事实上的独立召回平面，不是第四套权威资产库。`ContextPaths.ensure()` 只创建 team root，业务目录按首次真实写入懒创建；空目录不存在不代表中央 LLM、搜索或治理能力被删除。
 
@@ -14,7 +14,7 @@
 
 中央 / 插件业务包 clean-cut：`DesignGeneratedRouteStrategy` 只位于 `shared_context/central/design_strategy.py`；共享 User / Proposal 纯契约只位于 `shared_context/contracts/`，中央不 import plugin。
 
-普通 workspace setup 在中央可用时自动建立 owner-only private project 与 project scope；public、成员和 official resource 都需显式授权。Broker / Sidecar health 发布 service/build/package/完整 schema map，旧进程即使端口可连通也必须显示 `restart_required`。
+普通 workspace setup 在中央可用时自动建立治理状态为 private、默认当前团队可访问的 project 与 project scope。private/public 是治理状态；访问由独立 `access_principals` 控制，协作成员列表不是 ACL。public 状态和 official resource 仍需显式治理操作。Broker / Sidecar health 发布 service/build/package/完整 schema map，旧进程即使端口可连通也必须显示 `restart_required`。
 
 | 模块 | 内容 |
 |---|---|

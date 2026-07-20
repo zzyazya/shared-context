@@ -510,7 +510,7 @@ def test_logical_cluster_repair_replays_after_completion_crash_without_cross_own
         source_range_class="message_cursor_range",
         source_hmac_digest=other_digest,
         hmac_key_id=other_key_id,
-        projection_version="user-work-anchor.v2",
+        projection_version="user-work-anchor.v3",
         occurred_at=datetime.now(timezone.utc).isoformat(),
         scope_applications=[],
         source_cursor_from=1,
@@ -675,6 +675,45 @@ def test_due_projection_work_is_independent_from_history_discovery_throttle(
     assert counting.inventory_calls == inventory_calls
     assert counting.refresh_calls == refresh_calls
     assert counting.read_calls == read_calls
+
+
+def test_processing_continuation_returns_to_pending_without_error(
+    tmp_path: Path,
+) -> None:
+    _state, identity, workspace, runtime, _source = runtime_fixture(tmp_path)
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="continuation-pending",
+    )
+    projection = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+    retry_at = (
+        datetime.now(timezone.utc) + timedelta(seconds=1)
+    ).isoformat()
+    runtime.continue_processing_unit(
+        route_scope="user_distillation",
+        processing_unit_id=projection["processing_unit_id"],
+        lease_token=projection["lease_token"],
+        retry_at=retry_at,
+    )
+
+    with sqlite3.connect(runtime.db_path) as db:
+        status, last_error, retry_epoch, lease_token = db.execute(
+            "SELECT status, last_error, retry_at_epoch, lease_token "
+            "FROM projection_tasks WHERE processing_unit_id=?",
+            (projection["processing_unit_id"],),
+        ).fetchone()
+
+    assert status == "pending"
+    assert last_error == ""
+    assert retry_epoch > 0
+    assert lease_token == ""
 
 
 @pytest.mark.parametrize(
@@ -1620,6 +1659,86 @@ def test_missing_hook_inbox_body_is_fenced_and_recreated_as_new_generation(
     assert len(current) == 1
     assert current[0]["source_generation"] == 2
     assert current[0]["text"] == "重建后的窗口内容"
+
+
+def test_product_internal_suggestion_prompt_never_enters_conversation_inbox(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    inbox = ConversationInbox(state)
+    refs = {
+        "window_id_hash": "window-a",
+        "session_id_hash": "session-a",
+    }
+    internal_prompt = (
+        "# Overview\n"
+        "Generate 0 to 3 hyperpersonalized suggestions for what this user can do with Codex\n"
+        "Get an understanding of the user's intent and goals by deeply viewing their connected apps.\n"
+        "Your job is to predict what this user specifically needs to get done.\n"
+        + "internal product instructions\n" * 120
+        + "Return 0 to 3 fresh suggestions.\n"
+    )
+
+    rejected = inbox.capture(
+        "codex",
+        "UserPromptSubmit",
+        {"prompt": internal_prompt, "turn_id": "internal-turn"},
+        workspace,
+        refs,
+        identity,
+    )
+
+    assert rejected == {
+        "status": "unsupported_input_origin",
+        "reason": "product_internal",
+        "inbox_ref_id": rejected["inbox_ref_id"],
+        "inbox_high_watermark": 0,
+        "captured_count": 0,
+        "raw_text_in_event": False,
+    }
+    assert not inbox.path_for(rejected["inbox_ref_id"]).exists()
+
+    explicitly_internal = inbox.capture(
+        "codex",
+        "UserPromptSubmit",
+        {
+            "prompt": "short product-owned prompt",
+            "turn_id": "explicit-internal-turn",
+            "input_origin": "product_internal",
+        },
+        workspace,
+        refs,
+        identity,
+    )
+    assert explicitly_internal["status"] == "unsupported_input_origin"
+    assert explicitly_internal["reason"] == "product_internal"
+    assert not inbox.path_for(explicitly_internal["inbox_ref_id"]).exists()
+
+    captured = inbox.capture(
+        "codex",
+        "UserPromptSubmit",
+        {
+            "prompt": "我做功能前会先比较方案再实现。",
+            "turn_id": "owner-turn",
+        },
+        workspace,
+        refs,
+        identity,
+    )
+    record = json.loads(
+        inbox.path_for(captured["inbox_ref_id"])
+        .read_text(encoding="utf-8")
+        .strip()
+    )
+    assert captured["captured_count"] == 1
+    assert record["input_origin"] == "user_authored"
 
 
 def test_source_access_loss_rolls_back_catalog_binding_and_task_together(
@@ -2991,12 +3110,74 @@ def test_sidecar_user_work_profile_projects_authenticated_owner_only(tmp_path: P
     assert profile is USER_WORK_ANCHOR_PROFILE
     assert profile.message_mode == "authenticated_owner"
     assert profile.deduplicate_content is False
-    assert projection["projection_version"] == "user-work-anchor.v2"
+    assert projection["projection_version"] == "user-work-anchor.v3"
     assert projection["speaker_role"] == "user"
     assert projection["attribution_status"] == "authenticated_owner"
     assert projection["text"] == "用户明确说先比较三个框架"
     assert "助手建议直接实现" not in projection["text"]
-    assert "projected_messages" not in projection
+    assert [
+        (item["role"], item["evidence_role"], item["text"])
+        for item in projection["projected_messages"]
+    ] == [
+        ("user", "owner_statement", "用户明确说先比较三个框架"),
+        ("assistant", "context_only", "助手建议直接实现"),
+    ]
+
+
+def test_assistant_echo_with_owner_content_hash_remains_context_only(
+    tmp_path: Path,
+) -> None:
+    state, identity, workspace, _runtime, source = runtime_fixture(tmp_path)
+    observed_at = datetime.now(timezone.utc).isoformat()
+    text = "我会先比较方案再实现"
+    shared_hash = sha256_text(text)
+    source.end_cursor = 2
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=FakeResolverRegistry(
+            source,
+            [
+                TranscriptMessage(
+                    1,
+                    "user",
+                    text,
+                    shared_hash,
+                    observed_at,
+                ),
+                TranscriptMessage(
+                    2,
+                    "assistant",
+                    text,
+                    shared_hash,
+                    observed_at,
+                ),
+            ],
+        ),
+        projection_profiles={
+            "user_distillation": USER_WORK_ANCHOR_PROFILE
+        },
+    )
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="assistant-echo-attribution",
+    )
+    projection = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+
+    assert projection["text"] == text
+    assert [
+        (item["role"], item["evidence_role"])
+        for item in projection["projected_messages"]
+    ] == [
+        ("user", "owner_statement"),
+        ("assistant", "context_only"),
+    ]
 
 
 @pytest.mark.parametrize("agent_name", ["codex", "claude-code"])
@@ -3274,7 +3455,7 @@ def repeated_evidence_claim(index: int, cluster_id: str) -> EvidenceClaim:
         source_range_class="message_cursor_range",
         source_hmac_digest=f"hmac-sha256:{index}",
         hmac_key_id="test-key",
-        projection_version="user-work-anchor.v2",
+        projection_version="user-work-anchor.v3",
         occurred_at=datetime.now(timezone.utc).isoformat(),
         scope_applications=[],
     )
@@ -3311,7 +3492,7 @@ def persisted_projection_claim(
         source_range_class="message_cursor_range",
         source_hmac_digest=digest,
         hmac_key_id=key_id,
-        projection_version="user-work-anchor.v2",
+        projection_version="user-work-anchor.v3",
         occurred_at=datetime.now(timezone.utc).isoformat(),
         scope_applications=[],
         source_cursor_from=1,

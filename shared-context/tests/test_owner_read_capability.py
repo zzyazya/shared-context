@@ -36,16 +36,21 @@ from shared_context.plugin.owner_endpoint import (
 )
 from shared_context.plugin.source_reader import LocalSourceReader
 from shared_context.plugin.http_server import make_sidecar_server
+from shared_context.plugin.central_client import HttpTeamBrokerClient
 from shared_context.plugin.state import LocalState
 
 
-def owner_artifact(tmp_path: Path):
+def owner_artifact(
+    tmp_path: Path,
+    *,
+    content: str = "# Rules\nexact owner content",
+):
     home = tmp_path / "owner-home"
     team = tmp_path / "team"
     project = tmp_path / "project"
     project.mkdir()
     source = project / "AGENTS.md"
-    source.write_text("# Rules\nexact owner content", encoding="utf-8")
+    source.write_text(content, encoding="utf-8")
     state = LocalState(home, team)
     owner = state.register_identity("gz1001", team_id="weiguang")
     workspace = state.enable_workspace(project)
@@ -298,6 +303,82 @@ def test_authorized_read_uses_only_preinstalled_exact_scope_grant(tmp_path: Path
     assert replay.reason == "owner_read_capability_replayed"
 
 
+def test_owner_slice_pages_and_searches_the_entire_authorized_file(
+    tmp_path: Path,
+) -> None:
+    lines = [
+        f"owner-line-{index:04d} design history"
+        + (" REMOTE_LATE_TARGET" if index == 1700 else "")
+        for index in range(1, 2301)
+    ]
+    fixture = owner_artifact(tmp_path, content="\n".join(lines))
+    home, team, *_ = fixture
+    owner = OwnerLocalSidecar(home, team)
+
+    first_request = {
+        "operation": "full_text",
+        "query": "",
+        "start_line": 1,
+        "line_count": 500,
+        "max_results": 20,
+    }
+    first = owner.read_resource_slice(
+        make_capability(
+            fixture,
+            first_request,
+            "full_text",
+            "long-first-page",
+        ),
+        first_request,
+    )
+    assert first["status"] == "readable_now"
+    assert first["content_complete"] is False
+    assert first["next_start_line"] == first["end_line"] + 1
+    assert first["source_total_bytes"] > 32768
+
+    late_request = {
+        "operation": "line_range",
+        "query": "",
+        "start_line": 1699,
+        "line_count": 3,
+        "max_results": 20,
+    }
+    late = owner.read_resource_slice(
+        make_capability(
+            fixture,
+            late_request,
+            "line_range",
+            "long-late-range",
+        ),
+        late_request,
+    )
+    assert late["lines"][1] == {
+        "line_number": 1700,
+        "text": lines[1699],
+    }
+
+    search_request = {
+        "operation": "search",
+        "query": "REMOTE_LATE_TARGET",
+        "start_line": 1,
+        "line_count": 80,
+        "max_results": 20,
+    }
+    searched = owner.read_resource_slice(
+        make_capability(
+            fixture,
+            search_request,
+            "search",
+            "long-whole-source-search",
+        ),
+        search_request,
+    )
+    assert searched["search_complete"] is True
+    assert searched["matches"] == [
+        {"line_number": 1700, "text": lines[1699]}
+    ]
+
+
 def test_central_binding_read_emits_only_v3_exact_view_capability(
     tmp_path: Path,
     monkeypatch,
@@ -370,6 +451,117 @@ def test_central_binding_read_emits_only_v3_exact_view_capability(
     ):
         assert captured[field] == reference[field]
     assert "artifact_route_scope" not in captured
+
+
+def test_owner_binding_mismatch_is_reported_as_retryable_sync_state(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    fixture = owner_artifact(tmp_path)
+    _, _, _, _, _, _, endpoint, requester, broker = fixture
+    reference = make_capability(
+        fixture,
+        {"load_mode": "full_text"},
+        "full_text",
+        "reference-capability",
+    )
+    broker.register_owner_endpoint(
+        endpoint["endpoint_id"],
+        endpoint["owner_user_id"],
+        url=endpoint["url"],
+        token=endpoint["token"],
+    )
+
+    monkeypatch.setattr(
+        "shared_context.central.broker.post_json",
+        lambda *_args, **_kwargs: {
+            "status": "forbidden",
+            "resource_id": reference["canonical_view_id"],
+            "reason": (
+                "owner_read_capability_artifact_binding_mismatch"
+            ),
+        },
+    )
+    binding = {
+        "allowed": True,
+        "owner_user_id": endpoint["owner_user_id"],
+        "owner_endpoint_id": endpoint["endpoint_id"],
+        "canonical_resource_id": reference["canonical_resource_id"],
+        "canonical_view_id": reference["canonical_view_id"],
+        "canonical_view_revision": reference["canonical_view_revision"],
+        "artifact_view_id": reference["artifact_view_id"],
+        "artifact_view_revision": reference["artifact_view_revision"],
+        "route_scope": reference["route_scope"],
+        "local_artifact_id": reference["local_artifact_id"],
+        "local_record_revision": reference["artifact_record_revision"],
+        "local_binding_id": reference["binding_id"],
+        "full_content_digest": reference["full_content_digest"],
+        "governed_scope_ref": reference["governed_scope_ref"],
+        "grant_scope_ref": reference["grant_scope_ref"],
+        "acl_version": reference["acl_version"],
+        "scope_lifecycle_epoch": reference["scope_lifecycle_epoch"],
+        "grant_id": reference["artifact_grant_id"],
+        "grant_revision": reference["artifact_grant_revision"],
+    }
+
+    result = broker.read_authorized_artifact_binding(
+        binding,
+        requester,
+        operation="full_text",
+        nonce="central-binding-sync-state",
+    )
+
+    assert result == {
+        "status": "stale",
+        "resource_id": reference["canonical_view_id"],
+        "operation": "full_text",
+        "reason": "artifact_source_version_synchronizing",
+        "retryable": True,
+        "retry_after_seconds": 5,
+        "indexed_summary_available": True,
+        "next_action": "refresh_resource_search",
+    }
+    assert "binding_mismatch" not in str(result)
+
+
+def test_http_client_preserves_closed_sync_state_for_context_pack(
+    monkeypatch,
+) -> None:
+    client = HttpTeamBrokerClient(
+        "http://127.0.0.1:1",
+        token="broker-token",
+    )
+    resource_id = "cview_syncing"
+    monkeypatch.setattr(
+        client,
+        "_authenticated_post",
+        lambda *_args, **_kwargs: {
+            "status": "stale",
+            "resource_id": resource_id,
+            "operation": "full_text",
+            "reason": "artifact_source_version_synchronizing",
+            "retryable": True,
+            "retry_after_seconds": 5,
+            "indexed_summary_available": True,
+            "next_action": "refresh_resource_search",
+        },
+    )
+
+    result = client.read_through(
+        resource_id,
+        Identity("gz1002", "endpoint-reader", "team"),
+        load_mode="full_text",
+        expected_canonical_record_revision=1,
+        expected_full_content_digest="sha256:" + "a" * 64,
+        expected_canonical_view_revision=1,
+    )
+
+    assert result.status == "stale"
+    assert result.resource_id == resource_id
+    assert result.reason == "artifact_source_version_synchronizing"
+    assert result.source_boundary == (
+        "indexed_summary_while_source_syncs"
+    )
 
 
 @pytest.mark.parametrize(

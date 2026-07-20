@@ -62,7 +62,11 @@ from ..contracts.policy import PolicyError, PolicyGate
 from ..contracts.risk import blocks_full_read_for_risks, blocks_snapshot_for_risks, central_risk_flags, requires_confirmation_for_risks, risk_reason
 from .recommendation import RecommendationEngine
 from .search_cache import CentralSearchResultCache
-from .source_reader import discover_context_inventory
+from .source_reader import (
+    SourceTextSnapshot,
+    discover_context_inventory,
+    progressive_line_page,
+)
 from .state import LocalState, find_vcs_root, infer_workspace_id, repo_fingerprint_for_path
 from .central_client import (
     DisabledTeamClient,
@@ -74,6 +78,10 @@ from .conversation_inbox import ConversationInbox
 from .default_routes import build_default_route_registry
 from .event_definitions import EventDefinitionError, event_default_interval, prepare_event_payload
 from .event_admission import DurableEventAdmissionLedger
+from .event_outbox import (
+    DurableContextEventOutbox,
+    context_event_from_row,
+)
 from .event_authority import ProducerExecutionAuthority
 from .events import ContextEventDispatcher, summarize_route_results
 from .hook_adapter import infer_workspace_path, normalize_agent_hook
@@ -91,6 +99,7 @@ from .conversation_runtime import (
     USER_WORK_ANCHOR_PROFILE,
 )
 from .generated_assets import GeneratedProposalOutbox, LocalGeneratedAssetRepository
+from .design_thinking.artifacts import DesignArtifactInboxObserver
 from .governance_sync import GovernanceSyncService
 from .user_distillation import (
     UserArtifactBindingReconciler,
@@ -137,6 +146,47 @@ CONTEXT_TRIGGER_CONFIGS: dict[str, dict[str, Any]] = {
 }
 
 
+def route_durable_time_slice_seconds(route: Any) -> float:
+    value = getattr(route, "durable_time_slice_seconds", None)
+    if value is None:
+        return DURABLE_ROUTE_TIME_SLICE_SECONDS
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return DURABLE_ROUTE_TIME_SLICE_SECONDS
+    return max(5.0, min(seconds, 300.0))
+
+
+def route_durable_minimum_start_seconds(route: Any) -> float:
+    """Return the full-call runway a Route requires before it may start."""
+
+    value = getattr(route, "durable_minimum_start_seconds", 0.0)
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(
+        0.0,
+        min(seconds, route_durable_time_slice_seconds(route)),
+    )
+
+
+def route_result_has_deferred_work(value: Any) -> bool:
+    """Inspect structured deferred payloads without treating empty maps as work."""
+
+    if isinstance(value, Mapping):
+        return any(
+            route_result_has_deferred_work(item)
+            for item in value.values()
+        )
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(
+            route_result_has_deferred_work(item)
+            for item in value
+        )
+    return bool(value)
+
+
 class LocalSidecar:
     def __init__(self, home: Path | None = None, team_home: Path | None = None):
         self.state = LocalState(home, team_home)
@@ -170,6 +220,7 @@ class LocalSidecar:
             ),
         )
         self.event_admission = DurableEventAdmissionLedger(self.paths.root)
+        self.event_outbox = DurableContextEventOutbox(self.paths.root)
         self.local_artifact_registry = LocalArtifactRegistry(self.paths.root)
         self.local_generated_assets = LocalGeneratedAssetRepository(
             self.paths,
@@ -209,6 +260,10 @@ class LocalSidecar:
             self.state,
             self.scope_directory,
         )
+        design_artifacts = DesignArtifactInboxObserver(
+            self.state,
+            self.artifact_inbox,
+        )
         self.conversation_runtime = ConversationGovernanceRuntime(
             self.state,
             projection_profiles={
@@ -216,6 +271,7 @@ class LocalSidecar:
                 "user_distillation": USER_WORK_ANCHOR_PROFILE,
             },
             artifact_observers={
+                "design_thinking": design_artifacts.observe_document_changes,
                 "user_distillation": user_artifacts.observe_referenced_components
             },
         )
@@ -255,6 +311,7 @@ class LocalSidecar:
             generated_repository=self.local_generated_assets,
             generated_outboxes=self.generated_outboxes,
             artifact_registry=self.local_artifact_registry,
+            artifact_inbox=self.artifact_inbox,
             scope_directory=self.scope_directory,
         )
         self.route_registry = build_default_route_registry(self.state, route_services)
@@ -778,90 +835,17 @@ class LocalSidecar:
                     "workspace": probe,
                     "allowed_next_actions": ["use_separate_local_state"],
                 }
-            registration = self._register_owner_endpoint(identity)
-            central_ready = registration.get("status") == "ok"
-            private_project_scope = self._ensure_private_project_scope(
+            publication = self._publish_workspace_enabled_event(
                 identity,
                 existing,
-                central_ready=central_ready,
+                source="workspace_setup_recovery",
             )
-            scope_sync = self._sync_scopes_after_registration(
+            return self._workspace_setup_ready_response(
                 identity,
-                central_ready=central_ready,
+                existing,
+                publication,
+                already_enabled=True,
             )
-            recovery_reindex = self._workspace_route1_recovery_required(
-                existing.workspace_id,
-                central_ready=central_ready,
-            )
-            index_result = (
-                self.emit_context_event(
-                    existing.root_path,
-                    event_name="workspace_enabled",
-                    source="workspace_setup_recovery",
-                )
-                if recovery_reindex
-                else {"status": "skipped", "reason": "durable_baseline_present"}
-            )
-            governance_sync = self._sync_after_route_execution(
-                identity,
-                central_ready=central_ready,
-                route_work_ran=recovery_reindex,
-            )
-            central_convergence_status = central_route_convergence_status(
-                team=self.team,
-                registration=registration,
-                private_project_scopes=[
-                    {
-                        "workspace_id": existing.workspace_id,
-                        "result": private_project_scope,
-                    }
-                ],
-                scope_sync=scope_sync,
-                governance_sync=governance_sync,
-                route_work_ran=recovery_reindex,
-            )
-            local_index_completed = (
-                index_result.get("status") == "ok"
-                if recovery_reindex
-                else index_result.get("status") == "skipped"
-            )
-            central_complete = central_convergence_status in {
-                "converged",
-                "not_configured",
-            }
-            return {
-                "status": (
-                    "ready"
-                    if local_index_completed and central_complete
-                    else "partial"
-                ),
-                "already_enabled": True,
-                "index_skipped": not recovery_reindex,
-                "recovery_reindexed": recovery_reindex,
-                "requires_user_confirmation": False,
-                "identity": identity_payload(identity),
-                "workspace": to_plain(existing),
-                "capability_mode": (
-                    "team"
-                    if central_convergence_status == "converged"
-                    else "local_only"
-                    if central_convergence_status == "not_configured"
-                    else "team_degraded"
-                ),
-                "central_registration": registration,
-                "private_project_scope": private_project_scope,
-                "scope_sync": scope_sync,
-                "index": index_result,
-                "governance_sync": governance_sync,
-                "local_index_completed": local_index_completed,
-                "central_convergence_status": (
-                    central_convergence_status
-                ),
-                "retry_required": (
-                    not local_index_completed or not central_complete
-                ),
-                "allowed_next_actions": ["recommend_context_resources", "get_context_pack"],
-            }
         requested_workspace_id = (
             workspace_id
             or (
@@ -977,143 +961,364 @@ class LocalSidecar:
                     )
                 ],
             }
-        registration = self._register_owner_endpoint(identity)
-        central_ready = registration.get("status") == "ok"
-        private_project_scope = self._ensure_private_project_scope(
+        publication = self._publish_workspace_enabled_event(
             identity,
             workspace,
-            central_ready=central_ready,
-        )
-        scope_sync = self._sync_scopes_after_registration(
-            identity,
-            central_ready=central_ready,
-        )
-        index_result = self.emit_context_event(
-            workspace.root_path,
-            event_name="workspace_enabled",
             source="workspace_setup",
         )
-        governance_sync = self._sync_after_route_execution(
+        self.audit.record("setup_workspace", identity.user_id, "setup_workspace", "allow", "workspace_enabled", payload={"workspace_id": workspace.workspace_id})
+        return self._workspace_setup_ready_response(
             identity,
-            central_ready=central_ready,
-            route_work_ran=True,
+            workspace,
+            publication,
+            already_enabled=False,
         )
-        central_convergence_status = central_route_convergence_status(
-            team=self.team,
-            registration=registration,
-            private_project_scopes=[
+
+    def _publish_workspace_enabled_event(
+        self,
+        identity: Identity,
+        workspace: Any,
+        *,
+        source: str,
+    ) -> dict[str, Any]:
+        generation = int(workspace.enable_generation)
+        if generation < 1 or not str(workspace.enabled_at):
+            raise RuntimeError("workspace_enable_generation_required")
+        event = ContextEvent(
+            actor_user_id=identity.user_id,
+            action="workspace_enabled",
+            source=source,
+            workspace_path=workspace.root_path,
+            activation="background_opportunity",
+            payload=prepare_event_payload(
+                "workspace_enabled",
                 {
                     "workspace_id": workspace.workspace_id,
-                    "result": private_project_scope,
-                }
-            ],
-            scope_sync=scope_sync,
-            governance_sync=governance_sync,
-            route_work_ran=True,
-        )
-        local_index_completed = index_result.get("status") == "ok"
-        central_complete = central_convergence_status in {
-            "converged",
-            "not_configured",
-        }
-        self.audit.record("setup_workspace", identity.user_id, "setup_workspace", "allow", "workspace_enabled", payload={"workspace_id": workspace.workspace_id})
-        return {
-            "status": (
-                "ready"
-                if local_index_completed and central_complete
-                else "partial"
+                    "enable_generation": generation,
+                    "enabled_at": workspace.enabled_at,
+                },
             ),
+        )
+        publication = self.event_outbox.publish(
+            event,
+            workspace,
+            dedupe_key=(
+                f"workspace_enabled:{workspace.workspace_id}:{generation}"
+            ),
+        )
+        if publication["status"] == "published":
+            self.audit.record(
+                "context_event_publish",
+                identity.user_id,
+                "workspace_enabled",
+                "allow",
+                "context_event_persisted",
+                payload={
+                    "workspace_id": workspace.workspace_id,
+                    "event_id": publication["event_id"],
+                    "enable_generation": generation,
+                },
+            )
+        return publication
+
+    def _ensure_workspace_enabled_events_published(
+        self,
+        identity: Identity,
+    ) -> list[dict[str, Any]]:
+        """Heal a crash between the workspace fact write and event publish."""
+
+        return [
+            self._publish_workspace_enabled_event(
+                identity,
+                workspace,
+                source="workspace_enable_event_reconcile",
+            )
+            for workspace in self.state.list_workspaces()
+            if workspace.enabled
+        ]
+
+    def reconcile_workspace_enabled_event_publications(
+        self,
+    ) -> dict[str, Any]:
+        """One startup pass that heals workspace-fact/event crash gaps."""
+
+        identity = self.state.get_identity()
+        if identity is None:
+            return {
+                "status": "skipped",
+                "reason": "identity_required",
+                "workspace_count": 0,
+                "published_count": 0,
+            }
+        publications = self._ensure_workspace_enabled_events_published(
+            identity
+        )
+        return {
+            "status": "ok",
+            "workspace_count": len(publications),
+            "published_count": sum(
+                1
+                for item in publications
+                if item.get("status") == "published"
+            ),
+            "event_ids": [
+                str(item.get("event_id", ""))
+                for item in publications
+                if item.get("event_id")
+            ],
+        }
+
+    def _workspace_setup_ready_response(
+        self,
+        identity: Identity,
+        workspace: Any,
+        publication: dict[str, Any],
+        *,
+        already_enabled: bool,
+    ) -> dict[str, Any]:
+        central_configured = not isinstance(self.team, DisabledTeamClient)
+        delivery = {
+            key: publication[key]
+            for key in (
+                "event_id",
+                "event_action",
+                "delivery_status",
+                "attempt_count",
+                "created_at",
+            )
+            if key in publication
+        }
+        delivery["publication_status"] = publication["status"]
+        return {
+            "status": "ready",
+            "already_enabled": already_enabled,
             "requires_user_confirmation": False,
             "identity": identity_payload(identity),
             "workspace": to_plain(workspace),
+            "workspace_enable_completed": True,
+            "event_delivery": delivery,
+            "route_processing": "background",
+            "route_results": None,
+            "route_failures_do_not_change_workspace_state": True,
+            "central_convergence_status": (
+                "pending_background"
+                if central_configured
+                else "not_configured"
+            ),
             "capability_mode": (
-                "team"
-                if central_convergence_status == "converged"
-                else "local_only"
-                if central_convergence_status == "not_configured"
-                else "team_degraded"
+                "team_pending" if central_configured else "local_only"
             ),
-            "central_registration": registration,
-            "private_project_scope": private_project_scope,
-            "scope_sync": scope_sync,
-            "index": index_result,
-            "governance_sync": governance_sync,
-            "local_index_completed": local_index_completed,
-            "central_convergence_status": central_convergence_status,
-            "retry_required": (
-                not local_index_completed or not central_complete
-            ),
-            "allowed_next_actions": ["recommend_context_resources", "get_context_pack", "doctor_context"],
+            "retry_required": False,
+            "background_retry_managed": True,
+            "allowed_next_actions": [
+                "recommend_context_resources",
+                "get_context_pack",
+                "doctor_context",
+            ],
         }
 
-    def _workspace_has_route1_baseline(self, workspace_id: str) -> bool:
-        runtime = self.state.store.read_json(
-            self.paths.runtime / "route1_source_cursors.json",
-            {"workspaces": {}},
-        )
-        record = dict(runtime.get("workspaces", {}).get(workspace_id, {}))
-        return bool(
-            int(record.get("generation", 0) or 0) >= 1
-            and record.get("inventory_digest")
-        )
-
-    def _workspace_route1_recovery_required(
+    def drain_context_event_outbox_once(
         self,
-        workspace_id: str,
         *,
-        central_ready: bool,
-    ) -> bool:
-        if not self._workspace_has_route1_baseline(workspace_id):
-            return True
-        if not central_ready:
-            return False
-        cursor = ""
-        matched_records: list[dict[str, Any]] = []
-        while True:
-            page = self.local_artifact_registry.list_records(
-                cursor=cursor,
-                limit=500,
-            )
-            for item in page["items"]:
-                claim = dict(
-                    item.get("route_claims", {}).get(
-                        "project_context_assets",
-                        {},
-                    )
-                )
-                metadata = dict(claim.get("metadata", {}))
-                if (
-                    item.get("lifecycle_status") == "active"
-                    and metadata.get("workspace_id") == workspace_id
-                ):
-                    matched_records.append(item)
-            if not page.get("has_more"):
-                break
-            cursor = str(page.get("next_cursor", ""))
-        if not matched_records:
-            runtime = self.state.store.read_json(
-                self.paths.runtime / "route1_source_cursors.json",
-                {"workspaces": {}},
-            )
-            record = dict(runtime.get("workspaces", {}).get(workspace_id, {}))
-            return int(record.get("candidate_count", 0) or 0) > 0
-        return any(
-            item.get("canonical_binding", {}).get("status") != "bound"
-            for item in matched_records
-        )
+        limit: int = 1,
+        respect_background_admission: bool = True,
+        include_route_details: bool = False,
+    ) -> dict[str, Any]:
+        """Deliver persisted facts independently of their producer request."""
 
-    def _ensure_private_project_scope(
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "skipped", "reason": "identity_required"}
+        claims = self.event_outbox.claim_due(limit=limit)
+        results: list[dict[str, Any]] = []
+        for claim in claims:
+            event_id = str(claim["event_id"])
+            lease_token = str(claim["lease_token"])
+            workspace = self.state.find_workspace(
+                workspace_id=str(claim["workspace_id"])
+            )
+            if workspace is None or not workspace.enabled:
+                completion = self.event_outbox.discard(
+                    event_id=event_id,
+                    lease_token=lease_token,
+                    reason="workspace_not_enabled",
+                )
+                results.append(
+                    {
+                        "event_id": event_id,
+                        "status": "discarded",
+                        "reason": "workspace_not_enabled",
+                        "completion": completion,
+                    }
+                )
+                continue
+            if int(workspace.enable_generation) != int(
+                claim["workspace_generation"]
+            ):
+                completion = self.event_outbox.discard(
+                    event_id=event_id,
+                    lease_token=lease_token,
+                    reason="workspace_enable_generation_superseded",
+                )
+                results.append(
+                    {
+                        "event_id": event_id,
+                        "status": "discarded",
+                        "reason": "workspace_enable_generation_superseded",
+                        "completion": completion,
+                    }
+                )
+                continue
+            background_admission = self.window_activity.background_admission(
+                workspace.workspace_id
+            )
+            if respect_background_admission and not background_admission[
+                "allowed"
+            ]:
+                completion = self.event_outbox.fail_delivery(
+                    event_id=event_id,
+                    lease_token=lease_token,
+                    error=str(background_admission["reason"]),
+                    retry_delay_seconds=30,
+                )
+                results.append(
+                    {
+                        "event_id": event_id,
+                        "workspace_id": workspace.workspace_id,
+                        "status": "deferred",
+                        "reason": background_admission["reason"],
+                        "background_admission": background_admission,
+                        "completion": completion,
+                    }
+                )
+                continue
+            preparation = self._prepare_governance_prerequisites(
+                identity,
+                [workspace],
+            )
+            try:
+                event = context_event_from_row(claim)
+                pending_scopes = frozenset(
+                    str(item)
+                    for item in claim.get("pending_route_scopes", [])
+                    if str(item)
+                )
+                renew_event_lease = lambda: self.event_outbox.renew(
+                    event_id=event_id,
+                    lease_token=lease_token,
+                )
+                with lease_heartbeat(
+                    renew_event_lease,
+                    interval_seconds=60.0,
+                ) as event_lease_guard:
+                    dispatch_result = self.event_dispatcher.dispatch(
+                        event,
+                        identity,
+                        workspace,
+                        self.state.get_policies(),
+                        execution_guard=event_lease_guard.assert_owned,
+                        target_route_scopes=(
+                            pending_scopes if pending_scopes else None
+                        ),
+                    )
+                    event_lease_guard.assert_owned()
+                self.audit.record(
+                    "context_event_dispatch",
+                    identity.user_id,
+                    event.action,
+                    "allow",
+                    "durable_context_event_dispatched",
+                    payload={
+                        "event_id": event_id,
+                        "workspace_id": workspace.workspace_id,
+                        "routes_executed": dispatch_result.get(
+                            "routes_executed", 0
+                        ),
+                        "routes_considered": dispatch_result.get(
+                            "routes_considered", []
+                        ),
+                    },
+                )
+                completion = self.event_outbox.complete_delivery(
+                    event_id=event_id,
+                    lease_token=lease_token,
+                    dispatch_result=dispatch_result,
+                )
+            except Exception as exc:
+                completion = self.event_outbox.fail_delivery(
+                    event_id=event_id,
+                    lease_token=lease_token,
+                    error=f"{type(exc).__name__}:{exc}",
+                )
+                results.append(
+                    {
+                        "event_id": event_id,
+                        "workspace_id": workspace.workspace_id,
+                        "status": "retryable",
+                        "reason": f"{type(exc).__name__}:{exc}",
+                        "completion": completion,
+                    }
+                )
+                continue
+            route_work_ran = bool(dispatch_result.get("route_results", []))
+            governance_sync = self._sync_after_route_execution(
+                identity,
+                central_ready=bool(preparation["central_ready"]),
+                route_work_ran=route_work_ran,
+            )
+            delivered = {
+                "event_id": event_id,
+                "workspace_id": workspace.workspace_id,
+                "event_action": claim["event_action"],
+                "status": completion["status"],
+                "dispatch_status": dispatch_result.get("status"),
+                "routes_considered": dispatch_result.get(
+                    "routes_considered", []
+                ),
+                "routes_executed": dispatch_result.get(
+                    "routes_executed", 0
+                ),
+                "route_results": summarize_route_results(
+                    dispatch_result.get("route_results", [])
+                ),
+                "completion": completion,
+                "central_registration": preparation[
+                    "central_registration"
+                ],
+                "project_scopes": preparation["project_scopes"],
+                "scope_sync": preparation["scope_sync"],
+                "governance_sync": governance_sync,
+            }
+            if include_route_details:
+                delivered["dispatch_result"] = dispatch_result
+            results.append(delivered)
+        summary = self.event_outbox.status_summary()
+        failed = [
+            item
+            for item in results
+            if item.get("status") in {"retryable", "error"}
+        ]
+        return {
+            "status": "partial" if failed else "ok",
+            "claimed_count": len(claims),
+            "results": results,
+            "outbox": summary,
+            "continuous_drain_recommended": bool(
+                summary["runnable_count"]
+            ),
+        }
+
+    def _ensure_project_scope(
         self,
         identity: Identity,
         workspace: Any,
         *,
         central_ready: bool,
     ) -> dict[str, Any]:
-        """Materialize the enabled workspace as an owner-only project fact.
+        """Materialize an enabled workspace as a team-accessible project.
 
-        This cannot grant team membership: the authenticated endpoint is the
-        sole maintainer and member.  Public visibility and additional members
-        remain explicit project-control operations.
+        The private/public value is only a governance state. Access is an
+        independent project policy and defaults to the authenticated team.
         """
 
         if not central_ready:
@@ -1126,7 +1331,7 @@ class LocalSidecar:
                 "status": "not_run",
                 "reason": "central_not_configured",
             }
-        return self.team.ensure_private_workspace_project(
+        return self.team.ensure_workspace_project(
             workspace_id=workspace.workspace_id,
             display_name=workspace.display_name or workspace.workspace_id,
             aliases=[workspace.display_name] if workspace.display_name else [],
@@ -1187,10 +1392,10 @@ class LocalSidecar:
                 "retry_required": True,
             }
         central_ready = registration.get("status") == "ok"
-        private_project_scopes: list[dict[str, Any]] = []
+        project_scopes: list[dict[str, Any]] = []
         for workspace in workspaces:
             try:
-                result = self._ensure_private_project_scope(
+                result = self._ensure_project_scope(
                     identity,
                     workspace,
                     central_ready=central_ready,
@@ -1201,7 +1406,7 @@ class LocalSidecar:
                     "reason": f"{type(exc).__name__}:{exc}",
                     "retry_required": True,
                 }
-            private_project_scopes.append(
+            project_scopes.append(
                 {
                     "workspace_id": workspace.workspace_id,
                     "result": result,
@@ -1214,7 +1419,7 @@ class LocalSidecar:
         return {
             "central_registration": registration,
             "central_ready": central_ready,
-            "private_project_scopes": private_project_scopes,
+            "project_scopes": project_scopes,
             "scope_sync": scope_sync,
         }
 
@@ -1228,7 +1433,7 @@ class LocalSidecar:
     ) -> dict[str, Any]:
         """Run the complete explicit Route 1 convergence workflow.
 
-        Registration, private project materialization and scope convergence are
+        Registration, project materialization and scope convergence are
         deliberately outside the generic event dispatcher.  An enabled local
         workspace can therefore recover after a central reset without adding
         route-specific side effects to ``emit_context_event``.
@@ -1267,13 +1472,13 @@ class LocalSidecar:
             route_work_ran=True,
         )
         local_index_completed = indexed.get("status") == "ok"
-        private_project_scope = preparation["private_project_scopes"][0][
+        project_scope = preparation["project_scopes"][0][
             "result"
         ]
         central_convergence_status = central_route_convergence_status(
             team=self.team,
             registration=preparation["central_registration"],
-            private_project_scopes=preparation["private_project_scopes"],
+            project_scopes=preparation["project_scopes"],
             scope_sync=preparation["scope_sync"],
             governance_sync=governance_sync,
         )
@@ -1291,7 +1496,7 @@ class LocalSidecar:
             "workspace_id": workspace.workspace_id,
             "workspace_path": workspace.root_path,
             "central_registration": preparation["central_registration"],
-            "private_project_scope": private_project_scope,
+            "project_scope": project_scope,
             "scope_sync": preparation["scope_sync"],
             "index": indexed,
             "governance_sync": governance_sync,
@@ -2150,6 +2355,10 @@ class LocalSidecar:
             "conversation_retention": conversation_retention,
             "local_handbook_index": local_handbook_index,
             "stage_failures": stage_failures,
+            "continuous_drain_recommended": bool(
+                isinstance(durable_work, dict)
+                and durable_work.get("continuous_drain_recommended", False)
+            ),
             "maintenance_time_budget": {
                 "total_seconds": maintenance_budget_seconds,
                 "durable_route_deadline_offset_seconds": (
@@ -2302,9 +2511,32 @@ class LocalSidecar:
                 ordered_route_scopes
             )
             for route_index, route in enumerate(workspace_routes):
+                route_time_slice_seconds = route_durable_time_slice_seconds(
+                    route
+                )
+                route_minimum_start_seconds = (
+                    route_durable_minimum_start_seconds(route)
+                )
+                remaining_seconds = max(
+                    0.0,
+                    maintenance_deadline - time.monotonic(),
+                )
+                if remaining_seconds < route_minimum_start_seconds:
+                    deadline_deferred_routes.append(
+                        {
+                            "workspace_id": workspace.workspace_id,
+                            "route_scope": route.route_scope,
+                            "reason": "insufficient_route_start_window",
+                            "required_seconds": str(
+                                route_minimum_start_seconds
+                            ),
+                            "remaining_seconds": str(remaining_seconds),
+                        }
+                    )
+                    continue
                 route_deadline = min(
                     maintenance_deadline,
-                    time.monotonic() + DURABLE_ROUTE_TIME_SLICE_SECONDS,
+                    time.monotonic() + route_time_slice_seconds,
                 )
                 try:
                     with llm_budget_scope(
@@ -2341,7 +2573,7 @@ class LocalSidecar:
                             "failure_class": "deadline",
                             "retry_required": True,
                             "route_time_slice_seconds": (
-                                DURABLE_ROUTE_TIME_SLICE_SECONDS
+                                route_time_slice_seconds
                             ),
                         }
                     )
@@ -2427,7 +2659,7 @@ class LocalSidecar:
             for item in route_results
             if item.get("status") == "deferred"
             or int(item.get("deferred_count", 0) or 0) > 0
-            or bool(item.get("deferred"))
+            or route_result_has_deferred_work(item.get("deferred"))
         ]
         route_work_ran = bool(route_results)
         governance_sync = self._sync_after_route_execution(
@@ -2438,7 +2670,7 @@ class LocalSidecar:
         central_convergence_status = central_route_convergence_status(
             team=self.team,
             registration=preparation["central_registration"],
-            private_project_scopes=preparation["private_project_scopes"],
+            project_scopes=preparation["project_scopes"],
             scope_sync=preparation["scope_sync"],
             governance_sync=(
                 governance_sync
@@ -2472,7 +2704,7 @@ class LocalSidecar:
             ),
             "route_results": route_results,
             "central_registration": preparation["central_registration"],
-            "private_project_scopes": preparation["private_project_scopes"],
+            "project_scopes": preparation["project_scopes"],
             "scope_sync": preparation["scope_sync"],
             "governance_sync": governance_sync,
             "central_convergence_status": central_convergence_status,
@@ -2492,6 +2724,10 @@ class LocalSidecar:
             ),
             "route_time_slice_seconds": DURABLE_ROUTE_TIME_SLICE_SECONDS,
             "workspace_route_cursor_persisted": True,
+            "continuous_drain_recommended": any(
+                bool(item.get("runnable_backlog", False))
+                for item in route_results
+            ),
         }
 
     def _run_conversation_retention_once(self) -> dict[str, Any]:
@@ -2887,7 +3123,7 @@ class LocalSidecar:
             convergence = central_route_convergence_status(
                 team=self.team,
                 registration=preparation["central_registration"],
-                private_project_scopes=preparation["private_project_scopes"],
+                project_scopes=preparation["project_scopes"],
                 scope_sync=preparation["scope_sync"],
                 governance_sync=governance_sync,
             )
@@ -3129,7 +3365,7 @@ class LocalSidecar:
         central_convergence_status = central_route_convergence_status(
             team=self.team,
             registration=preparation["central_registration"],
-            private_project_scopes=preparation["private_project_scopes"],
+            project_scopes=preparation["project_scopes"],
             scope_sync=scope_sync,
             governance_sync=(
                 governance_sync
@@ -3176,8 +3412,8 @@ class LocalSidecar:
             "workspaces_failed": len(failed),
             "scope_sync": scope_sync,
             "central_registration": registration,
-            "private_project_scopes": preparation[
-                "private_project_scopes"
+            "project_scopes": preparation[
+                "project_scopes"
             ],
             "governance_sync": governance_sync,
             "central_convergence_status": central_convergence_status,
@@ -3987,15 +4223,11 @@ class LocalSidecar:
                 (key, item)
                 for key, item in matching
                 if int(canonical_base.get("exact_revision", 0) or 0)
-                == int(item["handbook_read_selector"]["exact_revision"])
+                == int(item.get("resolved_revision", 0) or 0)
                 and str(
                     canonical_base.get("expected_content_hash", "")
                 )
-                == str(
-                    item["handbook_read_selector"][
-                        "expected_content_hash"
-                    ]
-                )
+                == str(item.get("content_hash", ""))
             ]
             if (
                 exact_matching
@@ -4300,7 +4532,7 @@ class LocalSidecar:
                 allow_empty=False,
                 reason_prefix="handbook_component_query",
             )
-        if operation == "line_range" and (
+        if operation in {"line_range", "full_text"} and (
             isinstance(start_line, bool)
             or not isinstance(start_line, int)
             or start_line < 1
@@ -4358,7 +4590,7 @@ class LocalSidecar:
                 ),
                 **(
                     {"start_line": start_line, "line_count": line_count}
-                    if operation == "line_range"
+                    if operation in {"line_range", "full_text"}
                     else {}
                 ),
             }
@@ -4696,6 +4928,9 @@ class LocalSidecar:
                             start_line=start_line,
                             line_count=line_count,
                             max_results=max_results,
+                            max_bytes=int(
+                                self.state.get_policies().max_read_bytes
+                            ),
                         )
                 if availability == "available":
                     payload.update(
@@ -4773,7 +5008,7 @@ class LocalSidecar:
                 allow_empty=False,
                 reason_prefix="design_member_query",
             )
-        if operation == "line_range" and (
+        if operation in {"line_range", "full_text"} and (
             isinstance(start_line, bool)
             or not isinstance(start_line, int)
             or start_line < 1
@@ -4812,7 +5047,7 @@ class LocalSidecar:
             ),
             **(
                 {"start_line": start_line, "line_count": line_count}
-                if operation == "line_range"
+                if operation in {"line_range", "full_text"}
                 else {}
             ),
         }
@@ -5064,6 +5299,7 @@ class LocalSidecar:
                 max_results=max_results,
                 exact_selector=selected,
             )
+        result.update(progressive_read_claim_guard(result, operation))
         cache_update = self._upsert_resource_read_fingerprint(resource, identity, result, operation)
         result["usage_guidance"] = resource_usage_guidance(resource, identity, workspace, local_reference)
         result["source_fingerprint_cache"] = cache_update
@@ -5352,8 +5588,8 @@ class LocalSidecar:
                 "central_registration": route1_workflow[
                     "central_registration"
                 ],
-                "private_project_scope": route1_workflow[
-                    "private_project_scope"
+                "project_scope": route1_workflow[
+                    "project_scope"
                 ],
                 "scope_sync": route1_workflow["scope_sync"],
                 "context_pack": context_pack,
@@ -5468,7 +5704,7 @@ class LocalSidecar:
             display_name=display_name or workspace.display_name or actual_project_id,
             workspace_ids=[workspace.workspace_id],
             repo_fingerprints=[repo_fingerprint_for_path(Path(workspace.root_path))],
-            visibility="public",
+            governance_state="public",
             maintainers=[ProjectMaintainer(user_id=identity.user_id, role="maintainer", added_by=identity.user_id)],
             member_user_ids=[identity.user_id],
             created_by=identity.user_id,
@@ -5519,6 +5755,25 @@ class LocalSidecar:
             project_id,
             member_user_ids,
             identity,
+        )
+        if result.get("status") == "ok":
+            result["scope_sync"] = self.governance_sync.sync_scopes(identity)
+        return result
+
+    def set_project_access(
+        self,
+        project_id: str,
+        access_mode: str = "team",
+        allowed_user_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required", "project_id": project_id}
+        result = self.team.set_project_access(
+            project_id,
+            access_mode=access_mode,
+            allowed_user_ids=list(allowed_user_ids or []),
+            actor=identity,
         )
         if result.get("status") == "ok":
             result["scope_sync"] = self.governance_sync.sync_scopes(identity)
@@ -5879,10 +6134,16 @@ class LocalSidecar:
                 "invalid_request",
             }:
                 result_status = "owner_offline"
+            content = str(result.get("content", ""))
+            full_generated_revision = (
+                result_status == "readable_now"
+                and load_mode == "full_text"
+            )
+            total_lines = len(content.splitlines())
             return ReadResult(
                 result_status,  # type: ignore[arg-type]
                 resource.resource_id,
-                content=str(result.get("content", "")),
+                content=content,
                 content_hash=str(result.get("content_hash", "")),
                 loaded_mode=str(result.get("loaded_mode", load_mode)),
                 reason=str(result.get("reason", "")),
@@ -5891,6 +6152,24 @@ class LocalSidecar:
                         "source_boundary",
                         "canonical_generated_revision",
                     )
+                ),
+                truncated=False,
+                source_complete=full_generated_revision,
+                content_complete=full_generated_revision,
+                at_source_end=full_generated_revision,
+                start_line=1 if full_generated_revision else 0,
+                end_line=total_lines if full_generated_revision else 0,
+                total_lines=total_lines if full_generated_revision else 0,
+                next_start_line=0,
+                returned_bytes=(
+                    len(content.encode("utf-8"))
+                    if full_generated_revision
+                    else 0
+                ),
+                source_total_bytes=(
+                    len(content.encode("utf-8"))
+                    if full_generated_revision
+                    else 0
                 ),
             )
         if load_mode == "summary":
@@ -6353,7 +6632,7 @@ class LocalSidecar:
             return None
         workspace_repo = repo_fingerprint_for_path(Path(workspace.root_path))
         for project in self._team_projects():
-            if project.visibility != "public":
+            if project.governance_state != "public":
                 continue
             if not workspace_matches_project(workspace, workspace_repo, project):
                 continue
@@ -6869,6 +7148,20 @@ _CENTRAL_HANDBOOK_COMPONENT_FIELDS = frozenset(
         "query",
         "matches",
         "match_count",
+        "truncated",
+        "source_complete",
+        "content_complete",
+        "at_source_end",
+        "total_lines",
+        "next_start_line",
+        "returned_bytes",
+        "source_total_bytes",
+        "range_complete",
+        "continuation_required",
+        "must_not_infer_source_end",
+        "total_match_count",
+        "search_complete",
+        "must_not_infer_no_more_matches",
     }
 )
 _HANDBOOK_COMPONENT_READ_FIELDS = frozenset(
@@ -6883,6 +7176,20 @@ _HANDBOOK_COMPONENT_READ_FIELDS = frozenset(
         "query",
         "matches",
         "match_count",
+        "truncated",
+        "source_complete",
+        "content_complete",
+        "at_source_end",
+        "total_lines",
+        "next_start_line",
+        "returned_bytes",
+        "source_total_bytes",
+        "range_complete",
+        "continuation_required",
+        "must_not_infer_source_end",
+        "total_match_count",
+        "search_complete",
+        "must_not_infer_no_more_matches",
     }
 )
 
@@ -6955,25 +7262,63 @@ def _local_progressive_read_payload(
     start_line: int,
     line_count: int,
     max_results: int,
+    max_bytes: int,
 ) -> dict[str, Any]:
     if operation == "summary":
         return {"loaded_mode": "summary", "content": summary}
-    if operation == "full_text":
-        return {"loaded_mode": "full_text", "content": content}
-    lines = content.splitlines()
-    if operation == "line_range":
-        start = max(1, int(start_line))
-        end = min(len(lines), start + max(1, min(int(line_count), 500)) - 1)
+    lines = tuple(content.splitlines())
+    source_bytes = len(content.encode("utf-8"))
+    snapshot = SourceTextSnapshot(
+        text=content,
+        lines=lines,
+        total_bytes=source_bytes,
+    )
+    if operation in {"full_text", "line_range"}:
+        page = progressive_line_page(
+            snapshot,
+            start_line=start_line,
+            line_count=line_count,
+            max_bytes=max(1, int(max_bytes)),
+        )
+        if operation == "full_text":
+            return {
+                "loaded_mode": "full_text",
+                **page,
+                "source_complete": True,
+                "source_total_bytes": source_bytes,
+                "must_not_infer_source_end": not bool(
+                    page["at_source_end"]
+                ),
+            }
+        start = int(page["start_line"])
+        end = int(page["end_line"])
         selected = [
             {"line_number": line_number, "text": lines[line_number - 1]}
             for line_number in range(start, end + 1)
         ]
+        rendered = "\n".join(
+            f"{item['line_number']}: {item['text']}"
+            for item in selected
+        )
         return {
             "loaded_mode": "line_range",
             "start_line": start,
             "end_line": end,
             "line_count": len(selected),
             "lines": selected,
+            "content": rendered,
+            "truncated": page["truncated"],
+            "source_complete": True,
+            "content_complete": page["content_complete"],
+            "at_source_end": page["at_source_end"],
+            "total_lines": page["total_lines"],
+            "next_start_line": page["next_start_line"],
+            "returned_bytes": len(rendered.encode("utf-8")),
+            "source_total_bytes": source_bytes,
+            "range_complete": page["range_complete"],
+            "must_not_infer_source_end": not bool(
+                page["at_source_end"]
+            ),
         }
     contract = validate_search_query(
         query,
@@ -6989,15 +7334,37 @@ def _local_progressive_read_payload(
                 {"line_number": index, "text": line, "score": score}
             )
     matches.sort(key=lambda item: (-int(item["score"]), int(item["line_number"])))
+    all_matches = list(matches)
     matches = matches[: max(1, min(int(max_results), 50))]
     matches.sort(key=lambda item: int(item["line_number"]))
     for item in matches:
         item.pop("score", None)
+    rendered = "\n".join(
+        f"{item['line_number']}: {item['text']}" for item in matches
+    )
+    while matches and len(rendered.encode("utf-8")) > max_bytes:
+        matches.pop()
+        rendered = "\n".join(
+            f"{item['line_number']}: {item['text']}" for item in matches
+        )
+    truncated = len(matches) < len(all_matches)
     return {
         "loaded_mode": "search",
         "query": contract.normalized,
         "matches": matches,
         "match_count": len(matches),
+        "total_match_count": len(all_matches),
+        "content": rendered,
+        "truncated": truncated,
+        "source_complete": True,
+        "content_complete": not truncated,
+        "at_source_end": True,
+        "total_lines": len(lines),
+        "next_start_line": 0,
+        "returned_bytes": len(rendered.encode("utf-8")),
+        "source_total_bytes": source_bytes,
+        "search_complete": True,
+        "must_not_infer_no_more_matches": truncated,
     }
 
 
@@ -7090,7 +7457,7 @@ def central_route_convergence_status(
     *,
     team: Any,
     registration: Mapping[str, Any],
-    private_project_scopes: list[Mapping[str, Any]],
+    project_scopes: list[Mapping[str, Any]],
     scope_sync: Mapping[str, Any] | None,
     governance_sync: Mapping[str, Any],
     route_work_ran: bool = True,
@@ -7101,7 +7468,7 @@ def central_route_convergence_status(
         return "registration_failed"
     if any(
         str(dict(item.get("result", {})).get("status", "")) != "ok"
-        for item in private_project_scopes
+        for item in project_scopes
     ):
         return "project_scope_failed"
     if not scope_sync_completed(scope_sync):
@@ -7176,9 +7543,33 @@ def merge_candidate_payloads(
     zero relevance.
     """
 
+    central = [dict(item) for item in central]
     central_to_local: dict[str, str] = {}
     fused_payloads: dict[str, dict[str, Any]] = {}
     if local_artifact_registry is not None:
+        member_cview_ids = [
+            str(member.get("canonical_view_id", ""))
+            for candidate in central
+            for member in candidate.get("design_artifact_members", [])
+            if isinstance(member, Mapping)
+            and str(member.get("canonical_view_id", "")).startswith(
+                "cview_"
+            )
+        ]
+        if member_cview_ids:
+            local_member_bindings = (
+                local_artifact_registry
+                .get_exact_local_bindings_by_canonical_view_ids(
+                    member_cview_ids
+                )
+            )
+            central = [
+                attach_local_design_member_refs(
+                    candidate,
+                    local_member_bindings,
+                )
+                for candidate in central
+            ]
         local_by_view_id = {
             str(
                 candidate.get("artifact_view_id")
@@ -7289,6 +7680,55 @@ def merge_candidate_payloads(
     )[: max(0, limit)]
 
 
+def attach_local_design_member_refs(
+    candidate: Mapping[str, Any],
+    local_bindings: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Prefer an exact local aview without weakening the central selector.
+
+    The central cview remains the remote fallback.  Only a current local
+    binding that matches every selector field receives a local read hint; no
+    path or raw source metadata is copied into the search result.
+    """
+
+    result = dict(candidate)
+    raw_members = candidate.get("design_artifact_members", [])
+    if not isinstance(raw_members, list):
+        return result
+    members: list[Any] = []
+    for raw_member in raw_members:
+        if not isinstance(raw_member, Mapping):
+            members.append(raw_member)
+            continue
+        member = dict(raw_member)
+        canonical_view_id = str(
+            member.get("canonical_view_id", "")
+        )
+        binding = local_bindings.get(canonical_view_id)
+        if (
+            binding is not None
+            and exact_local_binding_is_current(binding)
+            and exact_canonical_candidate_matches_binding(
+                {
+                    "resource_id": canonical_view_id,
+                    "exact_selector": member.get("exact_selector"),
+                },
+                binding,
+            )
+        ):
+            artifact_view_id = str(binding["artifact_view_id"])
+            member["local_artifact_view_id"] = artifact_view_id
+            member["preferred_read"] = {
+                "resource_id": artifact_view_id,
+                "read_path": "local_agent_file_tools_preferred",
+                "central_fallback_resource_id": canonical_view_id,
+                "requires_exact_local_binding": True,
+            }
+        members.append(member)
+    result["design_artifact_members"] = members
+    return result
+
+
 def exact_local_binding_is_current(binding: Mapping[str, Any]) -> bool:
     return bool(
         str(binding.get("status", "")) == "bound"
@@ -7365,6 +7805,16 @@ def fuse_exact_artifact_candidate(
     )
     if recommend_reason:
         fused["recommend_reason"] = recommend_reason
+    for field in (
+        "design_artifact_members",
+        "design_artifact_member_count",
+        "design_artifact_members_truncated",
+        "design_object_bundle",
+        "source_observed_at",
+        "central_indexed_at",
+    ):
+        if field in central_candidate:
+            fused[field] = central_candidate[field]
     risk_flags = [
         str(item)
         for item in source_metadata.get("central_risk_flags", [])
@@ -7627,6 +8077,111 @@ def resource_usage_guidance(
         "supports_progressive_disclosure": True,
         "recommended_flow": ["inspect_context_resource", "read_context_resource:summary", "read_context_resource:search_or_line_range", "get_context_pack_when_needed"],
     }
+
+
+def progressive_read_claim_guard(
+    result: Mapping[str, Any],
+    operation: str,
+) -> dict[str, Any]:
+    """Turn paging metadata into an explicit Agent-facing fact contract."""
+
+    status = str(result.get("status", ""))
+    loaded_mode = str(result.get("loaded_mode", operation))
+    if status not in {"readable_now", "summary_only"}:
+        return {}
+    if operation == "summary" or loaded_mode in {
+        "summary",
+        "summary_snapshot",
+    }:
+        return {
+            "completion_contract": {
+                "response_kind": "summary_not_source_body",
+                "source_file_fully_read_in_this_response": False,
+                "continuation_required": False,
+            },
+            "must_not_claim": [
+                "本次只读取了摘要，不得声称已读取、完整展开或核对源文件正文。"
+            ],
+        }
+    if "source_complete" not in result:
+        return {}
+
+    source_complete = result.get("source_complete") is True
+    content_complete = result.get("content_complete") is True
+    at_source_end = result.get("at_source_end") is True
+    next_start_line = int(result.get("next_start_line", 0) or 0)
+    base = {
+        "source_file_fully_read_in_this_response": content_complete,
+        "source_snapshot_addressable": source_complete,
+        "at_source_end": at_source_end,
+        "next_start_line": next_start_line,
+    }
+    if operation == "full_text":
+        must_not_claim: list[str] = []
+        if not content_complete:
+            must_not_claim.append(
+                "本次 full_text 只返回源文件的一页，不得据此声称已完整读取、完整复刻或证明原文件在此结束。"
+            )
+        if at_source_end and not content_complete:
+            must_not_claim.append(
+                "本页虽然到达源文件末尾，但只有在同一 exact selector/content hash 下已从第 1 行连续读取到本页，才能对合并后的内容声称完整。"
+            )
+        return {
+            "completion_contract": {
+                **base,
+                "response_kind": (
+                    "complete_source"
+                    if content_complete
+                    else "bounded_source_page"
+                ),
+                "continuation_required": not at_source_end,
+                "completion_proof": (
+                    "content_complete_true"
+                    if content_complete
+                    else "read_contiguous_pages_from_line_1_until_at_source_end_true"
+                ),
+            },
+            "must_not_claim": must_not_claim,
+        }
+    if operation == "line_range":
+        return {
+            "completion_contract": {
+                **base,
+                "response_kind": "selected_line_range",
+                "requested_range_complete": result.get("range_complete")
+                is True,
+                "continuation_required": bool(
+                    result.get("must_not_infer_source_end", False)
+                ),
+            },
+            "must_not_claim": (
+                []
+                if content_complete
+                else [
+                    "本次只读取了指定行范围；不得把该范围的结尾当作源文件结尾，也不得声称已完整读取原文。"
+                ]
+            ),
+        }
+    if operation == "search":
+        matches_complete = result.get("content_complete") is True
+        return {
+            "completion_contract": {
+                **base,
+                "response_kind": "whole_source_search_results",
+                "source_search_complete": result.get("search_complete")
+                is True,
+                "returned_matches_complete": matches_complete,
+                "continuation_required": False,
+            },
+            "must_not_claim": (
+                []
+                if matches_complete
+                else [
+                    "搜索已扫描整份源文件，但返回命中受响应预算限制；不得声称当前列表包含全部命中。请缩小查询词后再搜。"
+                ]
+            ),
+        }
+    return {}
 
 
 def personal_permission_intent(query: str) -> dict[str, Any] | None:

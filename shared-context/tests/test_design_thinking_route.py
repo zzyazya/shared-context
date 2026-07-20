@@ -15,7 +15,12 @@ from shared_context.contracts.utils import to_plain
 from shared_context.central.control_plane import CentralGovernanceControlPlane
 from shared_context.plugin.design_thinking import AgentHistoryResolverRegistry, DesignThinkingLLM, DesignThinkingLLMError, DesignThinkingRouteEngine
 from shared_context.plugin.design_thinking.engine import DesignEffectApplier
-from shared_context.plugin.llm_budget import LLMDeadlineExceeded, LLMQuotaExceeded
+from shared_context.plugin.llm_budget import (
+    LLMDeadlineExceeded,
+    LLMQuotaExceeded,
+    LLMStartWindowInsufficient,
+)
+from shared_context.plugin.artifact_inbox import ArtifactInbox
 from shared_context.plugin.artifact_registry import LocalArtifactRegistry
 from shared_context.plugin.conversation_inbox import ConversationInbox
 from shared_context.plugin.conversation_runtime import (
@@ -26,6 +31,10 @@ from shared_context.plugin.conversation_runtime import (
 from shared_context.plugin.design_thinking.llm import (
     design_llm_timeout_seconds,
     request_design_json,
+)
+from shared_context.plugin.design_thinking.artifacts import (
+    DesignArtifactInboxObserver,
+    DesignArtifactIndexer,
 )
 from shared_context.plugin.conversation_sources import HookInboxResolver
 from shared_context.plugin.generated_assets import (
@@ -173,10 +182,25 @@ def route_fixture(tmp_path: Path, analyzer, include_claude: bool = False):
     claude_root = tmp_path / "claude-projects"
     cursor_root = tmp_path / "cursor-storage-missing"
     resolvers = AgentHistoryResolverRegistry(codex_root=codex_root, claude_root=claude_root, cursor_root=cursor_root)
+    def analyzer_with_history_triage(payload):
+        if payload.get("task") == "triage_design_history_windows":
+            return {
+                "results": [
+                    {
+                        "binding_id": item["binding_id"],
+                        "preview_digest": item["preview_digest"],
+                        "decision": "relevant",
+                        "reason": "test fixture admits the window to Route 2",
+                    }
+                    for item in payload.get("windows", [])
+                ]
+            }
+        return analyzer(payload)
+
     route = build_design_route(
         state,
         resolvers=resolvers,
-        llm=DesignThinkingLLM(analyzer=analyzer),
+        llm=DesignThinkingLLM(analyzer=analyzer_with_history_triage),
         task_batch_size=8,
     )
     return state, identity, workspace, route, codex_root, claude_root
@@ -190,6 +214,25 @@ def build_design_route(
     task_batch_size: int = 8,
     project_scopes: bool = True,
 ) -> DesignThinkingRouteEngine:
+    if llm is not None and llm.analyzer is not None:
+        original_analyzer = llm.analyzer
+
+        def analyzer_with_default_triage(payload):
+            if payload.get("task") == "triage_design_history_windows":
+                return {
+                    "results": [
+                        {
+                            "binding_id": item["binding_id"],
+                            "preview_digest": item["preview_digest"],
+                            "decision": "relevant",
+                            "reason": "test fixture admits the window to Route 2",
+                        }
+                        for item in payload.get("windows", [])
+                    ]
+                }
+            return original_analyzer(payload)
+
+        llm = DesignThinkingLLM(analyzer=analyzer_with_default_triage)
     repository = LocalGeneratedAssetRepository(state.paths, store=state.store)
     outbox = GeneratedProposalOutbox(
         state.paths,
@@ -197,13 +240,19 @@ def build_design_route(
         store=state.store,
         repository=repository,
     )
+    artifact_inbox = ArtifactInbox(state)
+    artifact_observer = DesignArtifactInboxObserver(state, artifact_inbox)
     runtime = ConversationGovernanceRuntime(
         state,
         resolvers=resolvers,
         projection_profiles={"design_thinking": DESIGN_OWNER_DIALOGUE_PROFILE},
+        artifact_observers={
+            "design_thinking": artifact_observer.observe_document_changes,
+        },
         chunk_messages=20,
     )
     scope_directory = GovernedScopeDirectory(state.paths)
+    artifact_registry = LocalArtifactRegistry(state.paths.root)
     if project_scopes:
         identity = state.require_identity()
         projector = GovernedScopeProjector(scope_directory)
@@ -215,6 +264,7 @@ def build_design_route(
                     workspace_ids=[workspace.workspace_id],
                     created_by=identity.user_id,
                     maintainers=[ProjectMaintainer(user_id=identity.user_id)],
+                    access_principals=[f"team:{identity.team_id}"],
                 )
             )
     return DesignThinkingRouteEngine(
@@ -222,10 +272,16 @@ def build_design_route(
         conversation_runtime=runtime,
         generated_assets=repository,
         generated_proposals=outbox,
-        artifact_registry=LocalArtifactRegistry(state.paths.root),
+        artifact_registry=artifact_registry,
         scope_directory=scope_directory,
         llm=llm,
         task_batch_size=task_batch_size,
+        artifact_indexer=DesignArtifactIndexer(
+            state,
+            artifact_registry=artifact_registry,
+            scope_directory=scope_directory,
+            inbox=artifact_inbox,
+        ),
     )
 
 
@@ -237,8 +293,12 @@ def service_event(identity, workspace) -> ContextEvent:
     return ContextEvent(identity.user_id, "service_reconcile", "test", workspace_path=workspace.root_path, payload={"schema_version": "service_reconcile.v1", "raw_text_included": False})
 
 
+def explicit_event(identity, workspace) -> ContextEvent:
+    return ContextEvent(identity.user_id, "explicit_refresh", "test", workspace_path=workspace.root_path, payload={"schema_version": "explicit_refresh.v1", "raw_text_included": False})
+
+
 def run_reconcile(route, identity, workspace, count: int = 1):
-    return [route.run_event(service_event(identity, workspace), identity, workspace, route.state.get_policies()) for _ in range(count)]
+    return [route.run_event(explicit_event(identity, workspace), identity, workspace, route.state.get_policies()) for _ in range(count)]
 
 
 def test_hook_policy_does_not_disable_window_runtime_silence_event(
@@ -567,6 +627,7 @@ def test_two_pass_bound_product_design_creates_note_with_object_identity(tmp_pat
                 workspace_ids=[workspace.workspace_id],
                 created_by=identity.user_id,
                 maintainers=[ProjectMaintainer(user_id=identity.user_id)],
+                access_principals=[f"team:{identity.team_id}"],
             )
         ],
     )
@@ -625,7 +686,49 @@ def test_unprojected_workspace_design_proposal_is_owner_private(tmp_path: Path) 
     )["status"] == "proposal_submitted"
 
 
-def test_adoption_consumes_first_backfill_in_same_background_pass(tmp_path: Path) -> None:
+def test_service_reconcile_schedules_design_work_without_running_llm(
+    tmp_path: Path,
+) -> None:
+    calls: list[dict] = []
+
+    def analyzer(payload):
+        calls.append(payload)
+        raise AssertionError("service_reconcile_must_not_run_design_llm")
+
+    state, identity, workspace, route, codex_root, _ = route_fixture(
+        tmp_path,
+        analyzer,
+    )
+    write_codex_transcript(
+        codex_root / "scheduled-only.jsonl",
+        Path(workspace.root_path),
+        [
+            ("user", "AAA 是当前项目明确维护的技术系统"),
+            ("assistant", "AAA 的 BBB 模块改为异步"),
+        ],
+    )
+    route.run_event(
+        workspace_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+
+    result = route.run_event(
+        service_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+
+    assert calls == []
+    assert result["processed_projections"] == []
+    assert result["deferred_projections"] == []
+    assert result["pending_projections"] == 1
+    assert result["processing_deferred_to_durable_dispatcher"] is True
+
+
+def test_explicit_refresh_consumes_first_backfill_in_same_pass(tmp_path: Path) -> None:
     calls = []
 
     def analyzer(payload):
@@ -642,7 +745,7 @@ def test_adoption_consumes_first_backfill_in_same_background_pass(tmp_path: Path
     )
     route.run_event(workspace_event(identity, workspace), identity, workspace, state.get_policies())
 
-    result = route.run_event(service_event(identity, workspace), identity, workspace, state.get_policies())
+    result = route.run_event(explicit_event(identity, workspace), identity, workspace, state.get_policies())
 
     assert len(result["processed_projections"]) == 1
     assert result["processed_projections"][0]["status"] == "ok"
@@ -658,6 +761,145 @@ def test_adoption_consumes_first_backfill_in_same_background_pass(tmp_path: Path
     ):
         assert not (state.paths.runtime_design_thinking / retired_name).exists()
     assert not (state.paths.queue / "routes" / "design_thinking").exists()
+
+
+def test_first_backfill_classifies_document_before_building_matching_note(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    artifact_path = "docs/current-framework.md"
+    calls: list[dict] = []
+
+    def analyzer(payload):
+        calls.append(payload)
+        assert payload["allowed_artifact_refs"] == [artifact_path]
+        if payload["task"] == "admit_persistent_design_objects":
+            admitted = admission_object(
+                payload,
+                object_kind="framework",
+                object_key="aaa-framework",
+                canonical_name="AAA 框架",
+            )
+            admitted["binding_basis"] = ["governed_artifact"]
+            admitted["binding_evidence_refs"] = [
+                f"artifact:{artifact_path}"
+            ]
+            admitted["artifact_refs"] = [artifact_path]
+            return admission_output(payload, [admitted])
+        maintained = maintenance_output(
+            payload,
+            subject="AAA 框架设计",
+            module="调度",
+        )
+        maintained["notes"][0]["artifact_refs"] = [artifact_path]
+        return maintained
+
+    state, identity, workspace, route, codex_root, _ = route_fixture(
+        tmp_path,
+        analyzer,
+    )
+    document = Path(workspace.root_path) / artifact_path
+    document.parent.mkdir(parents=True)
+    document.write_text(
+        "# AAA 当前框架\n\n当前采用异步调度并明确模块边界。",
+        encoding="utf-8",
+    )
+    transcript = codex_root / "same-pass-artifact.jsonl"
+    write_codex_transcript(
+        transcript,
+        Path(workspace.root_path),
+        [
+            ("user", "AAA 是当前项目持续维护的技术框架"),
+            ("assistant", "AAA 当前改为异步调度并明确模块边界"),
+        ],
+    )
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "timestamp": now_iso(),
+                    "type": "response_item",
+                    "payload": {
+                        "type": "custom_tool_call",
+                        "name": "apply_patch",
+                        "input": (
+                            "*** Begin Patch\n"
+                            f"*** Add File: {artifact_path}\n"
+                            "+PATCH_BODY_MUST_NOT_BE_PROJECTED\n"
+                            "*** End Patch"
+                        ),
+                    },
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+
+    def classify(payload):
+        return {
+            "results": [
+                {
+                    "observation_id": payload["documents"][0][
+                        "observation_id"
+                    ],
+                    "artifact_disposition": "standalone_resource",
+                    "reason": "长期技术框架当前方案",
+                    "confidence": 0.96,
+                    "design_domain": "technology",
+                    "object_kind": "framework",
+                    "object_level": "framework",
+                    "standalone_value": "high",
+                    "parent_object_key": "",
+                    "parent_canonical_name": "",
+                    "design_object_key": "aaa-framework",
+                    "canonical_name": "AAA 框架",
+                    "object_aliases": ["AAA 当前框架"],
+                    "covered_object_keys": [],
+                    "summary": "AAA 当前采用异步调度并明确模块边界。",
+                    "module_terms": ["调度", "模块边界"],
+                    "tags": ["技术框架"],
+                    "intents": ["当前方案"],
+                    "examples": [],
+                    "document_role": "current_spec",
+                    "lifecycle_state": "current",
+                    "scope_relation": "current_scope",
+                }
+            ]
+        }
+
+    monkeypatch.setattr(
+        "shared_context.plugin.design_thinking.artifacts.design_artifact_batch_json",
+        classify,
+    )
+    result = route.run_event(
+        explicit_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+
+    assert len(result["processed_projections"]) == 1
+    assert len(result["artifact_processing"]["artifact_command_ids"]) == 1
+    assert [payload["task"] for payload in calls] == [
+        "admit_persistent_design_objects",
+        "maintain_bound_design_notes",
+    ]
+    artifact = next(
+        item
+        for item in state.list_artifact_views(route_scope="design_thinking")
+        if item.resource_type == "design_artifact"
+    )
+    note = next(
+        item
+        for item in state.list_resources()
+        if item.resource_type == "design_evolution"
+    )
+    assert artifact.source.relative_path == artifact_path
+    assert note.source.metadata["artifact_refs"] == [artifact_path]
+    assert len(note.source.metadata["artifact_members"]) == 1
+    assert note.source.metadata["artifact_members"][0]["binding_display"] == (
+        artifact_path
+    )
 
 
 def test_source_workspace_and_repo_only_bound_output_is_downgraded_to_unbound(tmp_path: Path) -> None:
@@ -687,7 +929,7 @@ def test_source_workspace_and_repo_only_bound_output_is_downgraded_to_unbound(tm
         ],
     )
     route.run_event(workspace_event(identity, workspace), identity, workspace, state.get_policies())
-    route.run_event(service_event(identity, workspace), identity, workspace, state.get_policies())
+    route.run_event(explicit_event(identity, workspace), identity, workspace, state.get_policies())
 
     payload = calls[0]
     candidates = state.store.read_json(
@@ -1002,6 +1244,224 @@ def test_llm_failure_is_retryable_and_does_not_advance_cursor(tmp_path: Path) ->
     )
 
 
+def test_design_durable_work_claims_one_projection_and_leaves_tail_pending(
+    tmp_path: Path,
+) -> None:
+    def analyzer(_payload):
+        raise DesignThinkingLLMError("slow_design_failure")
+
+    state, identity, workspace, route, codex_root, _ = route_fixture(
+        tmp_path,
+        analyzer,
+    )
+    assert route.durable_time_slice_seconds == 240.0
+    assert route.durable_minimum_start_seconds == 125.0
+    write_codex_transcript(
+        codex_root / "first.jsonl",
+        Path(workspace.root_path),
+        [("user", "设计第一个独立系统"), ("assistant", "采用事件驱动方案")],
+    )
+    write_codex_transcript(
+        codex_root / "second.jsonl",
+        Path(workspace.root_path),
+        [("user", "设计第二个独立系统"), ("assistant", "采用分层状态机")],
+    )
+    route.run_event(
+        workspace_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+
+    run_reconcile(route, identity, workspace, 1)
+
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        statuses = [
+            row[0]
+            for row in connection.execute(
+                "SELECT status FROM projection_tasks "
+                "WHERE route_scope='design_thinking' ORDER BY created_at"
+            ).fetchall()
+        ]
+    assert statuses.count("retryable") == 1
+    assert statuses.count("pending") == 1
+    assert "running" not in statuses
+
+
+def test_design_history_triage_rejects_window_without_admission_llm(
+    tmp_path: Path,
+) -> None:
+    def analyzer(_payload):
+        raise AssertionError("rejected window must not enter Admission")
+
+    state, identity, workspace, route, codex_root, _ = route_fixture(
+        tmp_path,
+        analyzer,
+    )
+    write_native_codex_turn(
+        codex_root / "irrelevant.jsonl",
+        Path(workspace.root_path),
+        "把临时测试输出换个顺序",
+        "已调整测试输出顺序",
+        now_iso(),
+        summary="本窗口只处理一次性测试输出整理。",
+    )
+    route.run_event(
+        workspace_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+
+    batch = route.conversation_runtime.claim_history_triage_batch(
+        route_scope="design_thinking",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=8,
+    )
+    assert len(batch) == 1
+    assert batch[0]["preview"]["native_summaries"]
+    result = route.conversation_runtime.commit_history_triage(
+        route_scope="design_thinking",
+        binding_id=batch[0]["binding_id"],
+        lease_token=batch[0]["lease_token"],
+        preview_digest=batch[0]["preview_digest"],
+        decision="rejected",
+        reason="one-off test output",
+    )
+    assert result["status"] == "rejected"
+    assert route.conversation_runtime.claim_projection_batch(
+        route_scope="design_thinking",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    ) == []
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        binding = connection.execute(
+            "SELECT triage_status, committed_cursor, discovered_high_watermark "
+            "FROM consumer_bindings WHERE route_scope='design_thinking'"
+        ).fetchone()
+    assert binding == ("rejected", binding[2], binding[2])
+
+
+def test_design_admission_stage_survives_note_start_window_shortage(
+    tmp_path: Path,
+) -> None:
+    calls: list[str] = []
+
+    def analyzer(payload):
+        calls.append(payload["task"])
+        if payload["task"] == "admit_persistent_design_objects":
+            return admission_output(payload, [admission_object(payload)])
+        if calls.count("maintain_bound_design_notes") == 1:
+            raise LLMStartWindowInsufficient(
+                "maintenance_llm_start_window_insufficient"
+            )
+        return maintenance_output(payload)
+
+    state, identity, workspace, route, codex_root, _ = route_fixture(
+        tmp_path,
+        analyzer,
+    )
+    write_codex_transcript(
+        codex_root / "staged.jsonl",
+        Path(workspace.root_path),
+        [("user", "设计 AAA 系统"), ("assistant", "采用事件驱动架构")],
+    )
+    route.run_event(
+        workspace_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+    run_reconcile(route, identity, workspace, 1)
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        stage_name, status = connection.execute(
+            "SELECT route_stage_name, status FROM projection_tasks "
+            "WHERE route_scope='design_thinking'"
+        ).fetchone()
+        connection.execute(
+            "UPDATE projection_tasks SET retry_at_epoch=0 "
+            "WHERE route_scope='design_thinking'"
+        )
+        connection.commit()
+    assert (stage_name, status) == ("design-admission.v1", "pending")
+
+    run_reconcile(route, identity, workspace, 1)
+
+    assert calls == [
+        "admit_persistent_design_objects",
+        "maintain_bound_design_notes",
+        "maintain_bound_design_notes",
+    ]
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        stage_name, stage_json, status = connection.execute(
+            "SELECT route_stage_name, route_stage_json, status "
+            "FROM projection_tasks WHERE route_scope='design_thinking'"
+        ).fetchone()
+    assert (stage_name, stage_json, status) == ("", "{}", "completed")
+
+
+def test_design_due_drain_prepares_multiple_admissions_concurrently(
+    tmp_path: Path,
+) -> None:
+    barrier = threading.Barrier(2, timeout=5)
+    lock = threading.Lock()
+    active = 0
+    maximum_active = 0
+
+    def analyzer(payload):
+        nonlocal active, maximum_active
+        assert payload["task"] == "admit_persistent_design_objects"
+        with lock:
+            active += 1
+            maximum_active = max(maximum_active, active)
+        try:
+            barrier.wait()
+            rejected = admission_object(
+                payload,
+                binding_status="rejected",
+                object_key="one-off-window",
+                canonical_name="一次性窗口",
+            )
+            return admission_output(payload, [rejected])
+        finally:
+            with lock:
+                active -= 1
+
+    state, identity, workspace, route, codex_root, _ = route_fixture(
+        tmp_path,
+        analyzer,
+    )
+    for name in ("first", "second"):
+        write_codex_transcript(
+            codex_root / f"{name}.jsonl",
+            Path(workspace.root_path),
+            [("user", f"整理{name}测试输出"), ("assistant", "已完成")],
+        )
+    route.run_event(
+        workspace_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+
+    result = route.drain_due_work(
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+
+    assert maximum_active == 2
+    assert len(result["processed"]["projections"]) == 2
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        statuses = connection.execute(
+            "SELECT status FROM projection_tasks "
+            "WHERE route_scope='design_thinking'"
+        ).fetchall()
+    assert statuses == [("completed",), ("completed",)]
+
+
 @pytest.mark.parametrize(
     "invalid_field",
     [
@@ -1036,6 +1496,11 @@ def test_design_projection_envelope_fails_before_any_semantic_side_effect(
         identity,
         workspace,
         state.get_policies(),
+    )
+    route._drain_history_triage_batch(
+        identity,
+        workspace,
+        execution_guard=lambda: None,
     )
     claimed = route.conversation_runtime.claim_projection_batch(
         route_scope="design_thinking",
@@ -1250,6 +1715,116 @@ def test_due_work_drain_resumes_projection_without_discovery_or_marker(
     assert result["failed_count"] == 0
     assert result["discovery_ran"] is False
     assert result["event_marker_written"] is False
+
+
+def test_due_work_start_window_shortage_is_a_pending_continuation(
+    tmp_path: Path,
+) -> None:
+    def analyzer(_payload):
+        raise LLMStartWindowInsufficient(
+            "maintenance_llm_start_window_insufficient"
+        )
+
+    state, identity, workspace, route, codex_root, _ = route_fixture(
+        tmp_path,
+        analyzer,
+    )
+    write_codex_transcript(
+        codex_root / "session.jsonl",
+        Path(workspace.root_path),
+        [
+            ("user", "设计战斗系统"),
+            ("assistant", "采用事件驱动架构以隔离状态写入"),
+        ],
+    )
+    route.run_event(
+        workspace_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+    route.run_event(
+        service_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+
+    result = route.drain_due_work(
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+
+    assert result["status"] == "ok"
+    assert result["processed_count"] == 1  # history triage completed
+    assert result["deferred_count"] == 0
+    assert result["failed_count"] == 0
+    assert [
+        item["continuation_reason"]
+        for item in result["continuations"]["projections"]
+    ] == ["admission_llm_start_window_insufficient"]
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        status, last_error, retry_at_epoch, lease_token = connection.execute(
+            "SELECT status, last_error, retry_at_epoch, lease_token "
+            "FROM projection_tasks WHERE route_scope='design_thinking'"
+        ).fetchone()
+    assert status == "pending"
+    assert last_error == ""
+    assert retry_at_epoch > 0
+    assert lease_token == ""
+
+
+def test_explicit_refresh_start_window_shortage_is_a_pending_continuation(
+    tmp_path: Path,
+) -> None:
+    def analyzer(_payload):
+        raise LLMStartWindowInsufficient(
+            "explicit_llm_start_window_insufficient"
+        )
+
+    state, identity, workspace, route, codex_root, _ = route_fixture(
+        tmp_path,
+        analyzer,
+    )
+    write_codex_transcript(
+        codex_root / "session.jsonl",
+        Path(workspace.root_path),
+        [
+            ("user", "设计战斗系统"),
+            ("assistant", "采用事件驱动架构以隔离状态写入"),
+        ],
+    )
+    route.run_event(
+        workspace_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+
+    result = route.run_event(
+        explicit_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+
+    assert result["processed_projections"] == []
+    assert result["deferred_projections"] == []
+    assert [
+        item["continuation_reason"]
+        for item in result["continued_projections"]
+    ] == ["llm_start_window_insufficient"]
+    assert result["runtime_summary"]["projections_continued"] == 1
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        status, last_error, retry_at_epoch, lease_token = connection.execute(
+            "SELECT status, last_error, retry_at_epoch, lease_token "
+            "FROM projection_tasks WHERE route_scope='design_thinking'"
+        ).fetchone()
+    assert status == "pending"
+    assert last_error == ""
+    assert retry_at_epoch > 0
+    assert lease_token == ""
 
 
 def test_backfill_catches_messages_appended_during_governance_and_updates_same_note(tmp_path: Path) -> None:

@@ -16,6 +16,7 @@ from shared_context.plugin.plugin_llm import (
     load_plugin_llm_config,
 )
 from shared_context.plugin.source_reader import LocalSourceReader
+from shared_context.plugin.sidecar import progressive_read_claim_guard
 
 
 def test_declared_description_skips_plugin_llm(monkeypatch, tmp_path: Path) -> None:
@@ -138,6 +139,126 @@ def test_local_source_reader_rejects_legacy_and_unknown_operations(
         workspace,
         operation="full_text",
     )["loaded_mode"] == "full_text"
+
+
+def test_long_source_is_addressable_beyond_one_response_budget(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    source = project / "long-design.md"
+    source_lines = [
+        f"line-{index:04d} reusable design context"
+        + (" LATE_TARGET" if index == 1500 else "")
+        for index in range(1, 2201)
+    ]
+    source.write_text("\n".join(source_lines), encoding="utf-8")
+    workspace = WorkspaceRecord(
+        workspace_id="ws_long",
+        root_path=str(project),
+        display_name="project",
+    )
+    manifest = ResourceManifest(
+        resource_id="res_long_design",
+        resource_type="design_artifact",
+        title="Long design",
+        owner_user_id="gz1270",
+        space="workspace",
+        workspace_id=workspace.workspace_id,
+        visibility="workspace",
+        source=ResourceSource(
+            source_type="local_artifact",
+            locator=str(source),
+            relative_path="long-design.md",
+        ),
+        content_strategy=ContentStrategy(
+            mode="source_read",
+            max_bytes=32768,
+            allowed_load_modes=[
+                "summary",
+                "search",
+                "line_range",
+                "full_text",
+            ],
+        ),
+        access=AccessPolicy(
+            discover=["workspace:ws_long"],
+            read=["workspace:ws_long"],
+        ),
+        content_index=ContentIndex(summary="Long design"),
+    )
+    reader = LocalSourceReader(LocalPolicies(max_read_bytes=32768))
+
+    first = reader.read_source_resource_slice(
+        manifest,
+        workspace,
+        operation="full_text",
+        start_line=1,
+        line_count=500,
+    )
+    assert first["status"] == "readable_now"
+    assert first["content_complete"] is False
+    assert first["at_source_end"] is False
+    assert first["next_start_line"] == first["end_line"] + 1
+    assert first["returned_bytes"] <= 32768
+    assert "LATE_TARGET" not in first["content"]
+
+    searched = reader.read_source_resource_slice(
+        manifest,
+        workspace,
+        operation="search",
+        query="LATE_TARGET",
+    )
+    assert searched["search_complete"] is True
+    assert searched["matches"] == [
+        {
+            "line_number": 1500,
+            "text": source_lines[1499],
+        }
+    ]
+    assert searched["total_match_count"] == 1
+
+    ranged = reader.read_source_resource_slice(
+        manifest,
+        workspace,
+        operation="line_range",
+        start_line=1498,
+        line_count=5,
+    )
+    assert ranged["range_complete"] is True
+    assert ranged["lines"][2] == {
+        "line_number": 1500,
+        "text": source_lines[1499],
+    }
+
+    pages = []
+    start_line = 1
+    while start_line:
+        page = reader.read_source_resource_slice(
+            manifest,
+            workspace,
+            operation="full_text",
+            start_line=start_line,
+            line_count=500,
+        )
+        pages.extend(page["content"].splitlines())
+        start_line = int(page["next_start_line"])
+    assert pages == source_lines
+    assert page["at_source_end"] is True
+    assert page["content_complete"] is False
+
+    first_guard = progressive_read_claim_guard(first, "full_text")
+    assert first_guard["completion_contract"]["continuation_required"] is True
+    assert "不得据此声称已完整读取" in first_guard["must_not_claim"][0]
+    final_guard = progressive_read_claim_guard(page, "full_text")
+    assert final_guard["completion_contract"]["at_source_end"] is True
+    assert final_guard["completion_contract"][
+        "source_file_fully_read_in_this_response"
+    ] is False
+    assert any(
+        "从第 1 行连续读取" in item
+        for item in final_guard["must_not_claim"]
+    )
 
 
 def test_plugin_llm_loads_explicit_shared_context_env_file(monkeypatch, tmp_path: Path) -> None:

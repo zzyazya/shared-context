@@ -355,9 +355,18 @@ def test_design_route_full_http_mcp_round_trip_is_exact_and_fail_closed(
         )
         assert setup_a["status"] == "ready", setup_a
         assert setup_b["status"] == "ready", setup_b
+        delivery_a = sidecar_a.drain_context_event_outbox_once(
+            respect_background_admission=False,
+            include_route_details=True,
+        )
+        sidecar_b.drain_context_event_outbox_once(
+            respect_background_admission=False,
+        )
         setup_design = next(
             item
-            for item in setup_a["index"]["route_results"]
+            for item in delivery_a["results"][0]["dispatch_result"][
+                "route_results"
+            ]
             if item["route_scope"] == "design_thinking"
         )
         assert setup_design["source_event"]["action"] == "workspace_enabled"

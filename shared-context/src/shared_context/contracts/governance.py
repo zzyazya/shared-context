@@ -52,7 +52,7 @@ class GovernedScopeRecord:
     scope_type: str
     subject_id: str
     owner_user_ids: list[str]
-    member_user_ids: list[str]
+    access_principals: list[str]
     parent_refs: list[str] = field(default_factory=list)
     identity_fact_refs: list[str] = field(default_factory=list)
     binding_source: str = ""
@@ -122,20 +122,36 @@ class GovernedScopeDirectory:
     def resolve_owner_private_scope(self, principal: AuthenticatedPrincipal) -> GovernedScopeRecord:
         self._require_principal(principal)
         scope_ref = stable_id("scope", f"owner-private:{principal.team_id}:{principal.user_id}")
-        existing = self.get_governed_scope(scope_ref)
-        if existing:
-            self._authorize_record(principal, existing, "read", expected_acl_version=existing.acl_version)
-            return existing
-        record = GovernedScopeRecord(
-            scope_ref=scope_ref,
-            scope_type="owner_private_professional",
-            subject_id=principal.user_id,
-            owner_user_ids=[principal.user_id],
-            member_user_ids=[principal.user_id],
-            identity_fact_refs=[f"identity:{principal.user_id}", f"team:{principal.team_id}"],
-            binding_source="authenticated_identity",
-        )
-        return self._upsert_projected_scope(record, expected_acl_version=0)
+        # Resolution is a get-or-create authority operation.  Admission can
+        # prepare several independent projections concurrently, so the read
+        # and first insert must share one lock instead of racing on version 0.
+        with self.store.lock():
+            existing = self.get_governed_scope(scope_ref)
+            if existing:
+                self._authorize_record(
+                    principal,
+                    existing,
+                    "read",
+                    expected_acl_version=existing.acl_version,
+                )
+                return existing
+            record = GovernedScopeRecord(
+                scope_ref=scope_ref,
+                scope_type="owner_private_professional",
+                subject_id=principal.user_id,
+                owner_user_ids=[principal.user_id],
+                access_principals=[f"user:{principal.user_id}"],
+                identity_fact_refs=[
+                    f"identity:{principal.user_id}",
+                    f"team:{principal.team_id}",
+                ],
+                binding_source="authenticated_identity",
+            )
+            return self._upsert_projected_scope(
+                record,
+                expected_acl_version=0,
+                already_locked=True,
+            )
 
     def resolve_workspace_project_scope(
         self,
@@ -327,9 +343,10 @@ class GovernedScopeDirectory:
                 raise GovernanceConflictError("governed_scope_snapshot_active_only")
             if record.acl_version < 1 or record.lifecycle_epoch < 1:
                 raise GovernanceConflictError("governed_scope_snapshot_version_invalid")
-            members = set(record.owner_user_ids) | set(record.member_user_ids)
-            if principal.user_id not in members:
-                raise GovernanceAuthorizationError("governed_scope_snapshot_membership_invalid")
+            if not self._principal_has_access(principal, record):
+                raise GovernanceAuthorizationError(
+                    "governed_scope_snapshot_access_required"
+                )
             if record.scope_type == "owner_private_professional":
                 expected_ref = stable_id(
                     "scope",
@@ -340,7 +357,8 @@ class GovernedScopeDirectory:
                     or record.subject_id != principal.user_id
                     or record.binding_source != "authenticated_identity"
                     or set(record.owner_user_ids) != {principal.user_id}
-                    or set(record.member_user_ids) != {principal.user_id}
+                    or set(record.access_principals)
+                    != {f"user:{principal.user_id}"}
                     or f"team:{principal.team_id}" not in set(record.identity_fact_refs)
                 ):
                     raise GovernanceConflictError("owner_private_scope_projection_invalid")
@@ -530,9 +548,22 @@ class GovernedScopeDirectory:
             raise GovernanceConflictError("governed_scope_lifecycle_stale")
         if operation not in set(record.allowed_operations):
             raise GovernanceAuthorizationError("governed_scope_operation_forbidden")
-        members = set(record.owner_user_ids) | set(record.member_user_ids)
-        if principal.user_id not in members:
-            raise GovernanceAuthorizationError("governed_scope_membership_required")
+        if not self._principal_has_access(principal, record):
+            raise GovernanceAuthorizationError("governed_scope_access_required")
+
+    @staticmethod
+    def _principal_has_access(
+        principal: AuthenticatedPrincipal,
+        record: GovernedScopeRecord,
+    ) -> bool:
+        principals = set(record.access_principals)
+        return bool(
+            {
+                f"user:{principal.user_id}",
+                f"team:{principal.team_id}",
+            }
+            & principals
+        )
 
     def _require_principal(self, principal: AuthenticatedPrincipal) -> None:
         if not principal.user_id or not principal.endpoint_id or not principal.team_id:
@@ -594,14 +625,16 @@ class GovernedScopeProjector:
             - {""}
         )
         if not owner_ids:
-            raise GovernanceConflictError("project_scope_membership_fact_required")
-        member_ids = sorted(
+            raise GovernanceConflictError("project_scope_owner_fact_required")
+        access_principals = sorted(
             {
-                *owner_ids,
-                *(str(item).strip() for item in project.member_user_ids),
+                str(item).strip()
+                for item in project.access_principals
+                if str(item).strip()
             }
-            - {""}
         )
+        if not access_principals:
+            raise GovernanceConflictError("project_scope_access_fact_required")
         scope_ref = self.project_scope_ref(project_id)
         current = self.directory.get_governed_scope(scope_ref)
         status = "active" if project.status == "active" else "revoked"
@@ -610,11 +643,10 @@ class GovernedScopeProjector:
             scope_type="project",
             subject_id=project_id,
             owner_user_ids=owner_ids,
-            member_user_ids=member_ids,
+            access_principals=access_principals,
             identity_fact_refs=[
                 f"project:{project_id}",
                 *(f"workspace:{item}" for item in sorted(set(project.workspace_ids)) if item),
-                *(f"identity:{item}" for item in member_ids),
             ],
             binding_source="central_project_record",
             lifecycle_epoch=int(current.lifecycle_epoch if current else 1),
@@ -670,7 +702,7 @@ def scope_projection_payload(record: GovernedScopeRecord) -> dict[str, Any]:
         "scope_type": record.scope_type,
         "subject_id": record.subject_id,
         "owner_user_ids": sorted(set(record.owner_user_ids)),
-        "member_user_ids": sorted(set(record.member_user_ids)),
+        "access_principals": sorted(set(record.access_principals)),
         "parent_refs": sorted(set(record.parent_refs)),
         "identity_fact_refs": sorted(set(record.identity_fact_refs)),
         "binding_source": record.binding_source,

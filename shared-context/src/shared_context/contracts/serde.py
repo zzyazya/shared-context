@@ -130,6 +130,66 @@ def read_result_from_dict(
         raise ValueError("read_result_resource_id_required")
     if expected_resource_id and resource_id != expected_resource_id:
         raise ValueError("read_result_resource_id_mismatch")
+    for key in (
+        "truncated",
+        "source_complete",
+        "content_complete",
+        "at_source_end",
+    ):
+        if key in data and not isinstance(data[key], bool):
+            raise ValueError(f"read_result_{key}_boolean_required")
+    for key in (
+        "start_line",
+        "end_line",
+        "total_lines",
+        "next_start_line",
+        "returned_bytes",
+        "source_total_bytes",
+    ):
+        value = data.get(key, 0)
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value < 0
+        ):
+            raise ValueError(f"read_result_{key}_nonnegative_integer_required")
+    if status == "readable_now" and data.get("loaded_mode") == "full_text":
+        required_page_fields = {
+            "truncated",
+            "source_complete",
+            "content_complete",
+            "at_source_end",
+            "start_line",
+            "end_line",
+            "total_lines",
+            "next_start_line",
+            "returned_bytes",
+            "source_total_bytes",
+        }
+        missing = sorted(required_page_fields.difference(data))
+        if missing:
+            raise ValueError(
+                "read_result_full_text_page_fields_required:"
+                + ",".join(missing)
+            )
+        start_line = int(data["start_line"])
+        end_line = int(data["end_line"])
+        total_lines = int(data["total_lines"])
+        next_start_line = int(data["next_start_line"])
+        at_source_end = bool(data["at_source_end"])
+        content_complete = bool(data["content_complete"])
+        if (
+            start_line < 1
+            or end_line > total_lines
+            or (at_source_end and next_start_line != 0)
+            or (not at_source_end and next_start_line != end_line + 1)
+            or content_complete != (start_line == 1 and at_source_end)
+            or bool(data["truncated"]) == at_source_end
+            or data["returned_bytes"]
+            != len(str(data.get("content", "")).encode("utf-8"))
+            or data["source_total_bytes"] < data["returned_bytes"]
+        ):
+            raise ValueError("read_result_full_text_page_contract_invalid")
     return ReadResult(
         status=status,
         resource_id=resource_id,
@@ -138,4 +198,14 @@ def read_result_from_dict(
         loaded_mode=data.get("loaded_mode", ""),
         reason=data.get("reason", ""),
         source_boundary=data.get("source_boundary", ""),
+        truncated=data.get("truncated", False),
+        source_complete=data.get("source_complete", True),
+        content_complete=data.get("content_complete", True),
+        at_source_end=data.get("at_source_end", True),
+        start_line=data.get("start_line", 0),
+        end_line=data.get("end_line", 0),
+        total_lines=data.get("total_lines", 0),
+        next_start_line=data.get("next_start_line", 0),
+        returned_bytes=data.get("returned_bytes", 0),
+        source_total_bytes=data.get("source_total_bytes", 0),
     )

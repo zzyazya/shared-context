@@ -17,6 +17,7 @@ from ..contracts.models import (
     ResourceQuality,
     ResourceSource,
     WorkspaceRecord,
+    WORKSPACE_RECORD_SCHEMA_VERSION,
 )
 from ..contracts.paths import ContextPaths
 from ..contracts.storage import JsonStore
@@ -140,6 +141,11 @@ class LocalState:
     ) -> WorkspaceRecord:
         root = workspace_path.resolve()
         actual_id = workspace_id or infer_workspace_id(root)
+        existing = self.find_workspace(
+            workspace_path=root,
+            exact=True,
+        ) or self.find_workspace(workspace_id=actual_id)
+        enabled_at = now_iso()
         workspace = WorkspaceRecord(
             workspace_id=actual_id,
             root_path=str(root),
@@ -148,6 +154,16 @@ class LocalState:
             vcs_root=str(find_vcs_root(root) or ""),
             enabled=True,
             enabled_as=enabled_as,
+            enable_generation=(
+                max(0, int(existing.enable_generation)) + 1
+                if existing is not None
+                else 1
+            ),
+            enabled_at=enabled_at,
+            created_at=(
+                existing.created_at if existing is not None else enabled_at
+            ),
+            updated_at=enabled_at,
         )
         self.upsert_workspace(workspace)
         return workspace
@@ -161,6 +177,11 @@ class LocalState:
     ) -> WorkspaceRecord:
         root = workspace_path.resolve()
         actual_id = workspace_id or infer_workspace_id(root)
+        existing = self.find_workspace(
+            workspace_path=root,
+            exact=True,
+        ) or self.find_workspace(workspace_id=actual_id)
+        updated_at = now_iso()
         workspace = WorkspaceRecord(
             workspace_id=actual_id,
             root_path=str(root),
@@ -168,6 +189,18 @@ class LocalState:
             enabled=False,
             enabled_as=decision,
             vcs_root=str(find_vcs_root(root) or ""),
+            enable_generation=(
+                int(existing.enable_generation)
+                if existing is not None
+                else 0
+            ),
+            enabled_at=(
+                existing.enabled_at if existing is not None else ""
+            ),
+            created_at=(
+                existing.created_at if existing is not None else updated_at
+            ),
+            updated_at=updated_at,
         )
         self.upsert_workspace(workspace)
         return workspace
@@ -667,6 +700,14 @@ def workspace_from_dict(data: dict[str, Any]) -> WorkspaceRecord:
         raise ValueError(
             f"WorkspaceRecord_unknown_fields:{','.join(unknown)}"
         )
+    required = {"schema_version", "enable_generation", "enabled_at"}
+    missing = sorted(required - set(data))
+    if missing:
+        raise ValueError(
+            "WorkspaceRecord_required_fields_missing:" + ",".join(missing)
+        )
+    if str(data.get("schema_version")) != WORKSPACE_RECORD_SCHEMA_VERSION:
+        raise ValueError("WorkspaceRecord_schema_version_reset_required")
     return WorkspaceRecord(**data)
 
 

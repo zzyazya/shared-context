@@ -81,7 +81,7 @@ def _claim(sidecar: LocalSidecar, claim_id: str, card_type: str) -> EvidenceClai
         source_range_class="message_cursor_range",
         source_hmac_digest=digest,
         hmac_key_id=key_id,
-        projection_version="user-work-anchor.v2",
+        projection_version="user-work-anchor.v3",
         occurred_at="2026-07-15T10:00:00+08:00",
         scope_applications=[_scope(sidecar)],
         source_cursor_from=1,
@@ -131,6 +131,7 @@ def _install_card(
     summary: str = "",
     candidate_anchor: str = "local method",
     work_domain: str = "technology",
+    domain_tags: list[str] | None = None,
     problem_types: list[str] | None = None,
     question_types: list[str] | None = None,
     scope_applications: list[ScopeApplication] | None = None,
@@ -149,6 +150,7 @@ def _install_card(
         content_body=body,
         scope_applications=list(scope_applications or [_scope(sidecar)]),
         evidence_refs=[claim.claim_id],
+        domain_tags=list(domain_tags or [marker]),
         problem_types=list(problem_types or ["learn_new_framework"]),
         question_types=list(question_types or ["apply_method"]),
         future_use_questions=["How should this local method be applied?"],
@@ -489,6 +491,14 @@ def test_exact_central_snapshot_is_covered_by_clean_local_snapshot(
         canonical_revision=4,
         marker="SAME_SNAPSHOT_TOKEN",
     )
+    second, _ = _install_card(
+        sidecar,
+        local_id="lcard-local-method-second",
+        canonical_id="canonical-same-snapshot",
+        canonical_revision=4,
+        marker="SAME_SNAPSHOT_TOKEN",
+    )
+    assert second.content_hash == card.content_hash
     sidecar.local_user_handbook.maintenance_rebuild_if_needed(OWNER)
 
     class ExactCentral:

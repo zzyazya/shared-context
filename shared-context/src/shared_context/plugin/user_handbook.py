@@ -673,7 +673,6 @@ def _document_terms(document: Mapping[str, Any]) -> set[str]:
                         item.get("step_key", ""),
                     )
                 ],
-                document.get("summary", ""),
             ],
             max_terms=SEARCH_DOCUMENT_MAX_TERMS,
         )
