@@ -43,13 +43,40 @@ from .lease_heartbeat import LeaseLostError, lease_heartbeat
 from .state import LocalState
 
 
-CONTROL_SCHEMA_VERSION = "conversation_governance.v6"
+CONTROL_SCHEMA_VERSION = "conversation_governance.v7"
 DEFAULT_LEASE_SECONDS = 300
 HISTORY_DISCOVERY_PAGE_SIZE = 200
 HISTORY_DISCOVERY_INTERVAL_SECONDS = 24 * 60 * 60
 HISTORY_DISCOVERY_CONTINUATION_SECONDS = 60 * 60
-DESIGN_HISTORY_TRIAGE_ROUTE_SCOPE = "design_thinking"
-DESIGN_HISTORY_TRIAGE_PREVIEW_VERSION = "design-history-window-preview.v1"
+HISTORY_TRIAGE_INITIAL_RETRY_SECONDS = 30
+HISTORY_TRIAGE_MAX_RETRY_SECONDS = 15 * 60
+SOURCE_SNAPSHOT_RETRY_SECONDS = 30
+
+
+def history_triage_retry_at(
+    attempts: int,
+    *,
+    current: datetime | None = None,
+) -> str:
+    """Return the shared short exponential retry schedule for Route triage."""
+
+    attempt = max(1, int(attempts))
+    delay_seconds = min(
+        HISTORY_TRIAGE_MAX_RETRY_SECONDS,
+        HISTORY_TRIAGE_INITIAL_RETRY_SECONDS * (2 ** min(8, attempt - 1)),
+    )
+    retry_at = (current or datetime.now(timezone.utc)) + timedelta(
+        seconds=delay_seconds
+    )
+    return retry_at.astimezone().isoformat(timespec="seconds")
+
+
+HISTORY_TRIAGE_PREVIEW_VERSION = "history-window-preview.v2"
+HISTORY_TRIAGE_KINDS = frozenset(
+    {"design_evolution", "owner_work_knowledge"}
+)
+HISTORY_TRIAGE_OWNER_CANDIDATE_LIMIT = 12
+HISTORY_TRIAGE_OWNER_EXCERPT_CHARS = 220
 QUOTA_RETRY_REASONS = frozenset(
     {"llm_quota_exceeded", "quota:llm_quota_exceeded"}
 )
@@ -99,12 +126,18 @@ class ConversationProjectionProfile:
     deduplicate_content: bool
     preserve_message_roles: bool
     include_context_messages: bool = False
+    history_triage_kind: str = ""
 
     def __post_init__(self) -> None:
         if not self.profile_id:
             raise ValueError("conversation_projection_profile_id_required")
         if self.message_mode not in {"authenticated_owner", "verified_dialogue"}:
             raise ValueError("conversation_projection_message_mode_invalid")
+        if (
+            self.history_triage_kind
+            and self.history_triage_kind not in HISTORY_TRIAGE_KINDS
+        ):
+            raise ValueError("conversation_projection_history_triage_kind_invalid")
 
 
 @dataclass(frozen=True)
@@ -247,6 +280,7 @@ DESIGN_OWNER_DIALOGUE_PROFILE = ConversationProjectionProfile(
     message_mode="verified_dialogue",
     deduplicate_content=True,
     preserve_message_roles=True,
+    history_triage_kind="design_evolution",
 )
 USER_WORK_ANCHOR_PROFILE = ConversationProjectionProfile(
     profile_id="user-work-anchor.v3",
@@ -254,6 +288,7 @@ USER_WORK_ANCHOR_PROFILE = ConversationProjectionProfile(
     deduplicate_content=False,
     preserve_message_roles=False,
     include_context_messages=True,
+    history_triage_kind="owner_work_knowledge",
 )
 
 
@@ -379,6 +414,7 @@ class ConversationGovernanceRuntime:
         workspace: WorkspaceRecord,
         lookback_days: int,
         policy_epoch: str,
+        boundary_at: str,
         execution_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         guard = execution_guard or noop_execution_guard
@@ -386,6 +422,20 @@ class ConversationGovernanceRuntime:
         self._validate_context(route_scope, identity, workspace)
         if not policy_epoch:
             raise ValueError("conversation_policy_epoch_required")
+        boundary_text = str(boundary_at or "").strip()
+        if not boundary_text:
+            raise ValueError("conversation_adoption_boundary_required")
+        try:
+            boundary = datetime.fromisoformat(
+                boundary_text.replace("Z", "+00:00")
+            )
+        except ValueError as exc:
+            raise ValueError(
+                "conversation_adoption_boundary_invalid"
+            ) from exc
+        if boundary.tzinfo is None:
+            boundary = boundary.replace(tzinfo=timezone.utc)
+        normalized_boundary = boundary.isoformat(timespec="seconds")
         days = max(1, min(int(lookback_days), 365))
         created = False
         with self.transaction(execution_guard=guard) as connection:
@@ -437,7 +487,6 @@ class ConversationGovernanceRuntime:
                     "UPDATE adoptions SET is_current=0, closed_at=? WHERE route_scope=? AND owner_user_id=? AND workspace_id=? AND is_current=1",
                     (replaced_at, route_scope, identity.user_id, workspace.workspace_id),
                 )
-                boundary = datetime.now(timezone.utc)
                 history_since = boundary - timedelta(days=days)
                 adoption_id = stable_id(
                     "adoption",
@@ -460,7 +509,7 @@ class ConversationGovernanceRuntime:
                         generation,
                         policy_epoch,
                         days,
-                        boundary.isoformat(timespec="seconds"),
+                        normalized_boundary,
                         history_since.isoformat(timespec="seconds"),
                         workspace_generation(workspace),
                         1,
@@ -619,6 +668,18 @@ class ConversationGovernanceRuntime:
         scheduled = 0
         filtered = 0
         unavailable = 0
+        cluster_aliases = sum(
+            source.metadata.get("logical_conversation_cluster_primary") is False
+            for source in inventory.sources
+        )
+        deferred_source_refs: set[str] = set()
+        inventory_deferred_count = sum(
+            max(
+                int(item.details.get("unreadable_files", 0) or 0),
+                int(item.details.get("deferred_sources", 0) or 0),
+            )
+            for item in inventory.coverage
+        )
         with self._reconcile_transaction(fence.force) as connection:
             guard()
             if not self._adoption_is_current_locked(
@@ -705,6 +766,14 @@ class ConversationGovernanceRuntime:
                     execution_guard=guard,
                 )
                 binding_rows.append(binding)
+                if (
+                    str(binding.get("triage_status", "")) == "retryable"
+                    and str(binding.get("triage_preview_json", "")) in {"", "{}"}
+                    and _is_history_source_snapshot_change_text(
+                        str(binding.get("triage_last_error", ""))
+                    )
+                ):
+                    deferred_source_refs.add(source.source_id)
                 if source.access_status != "readable":
                     unavailable += 1
                 guard()
@@ -775,6 +844,14 @@ class ConversationGovernanceRuntime:
                     or str(binding["status"]) in {"complete", "unavailable"}
                 ):
                     continue
+                if str(binding.get("triage_status", "")) == "cluster_alias":
+                    continue
+                if (
+                    str(binding.get("triage_status", "")) == "retryable"
+                    and str(binding.get("triage_preview_json", "")) in {"", "{}"}
+                ):
+                    deferred_source_refs.add(source.source_id)
+                    continue
                 try:
                     outcome = self._schedule_next_projection_locked(
                         connection,
@@ -786,17 +863,59 @@ class ConversationGovernanceRuntime:
                     )
                 except (OSError, UnicodeError, json.JSONDecodeError, PermissionError) as exc:
                     guard()
-                    self._mark_binding_unavailable_locked(
-                        connection,
-                        str(binding["binding_id"]),
-                        type(exc).__name__,
-                        execution_guard=guard,
-                    )
-                    unavailable += 1
+                    if _is_history_source_snapshot_change(exc):
+                        self._mark_binding_source_deferred_locked(
+                            connection,
+                            str(binding["binding_id"]),
+                            exc,
+                            execution_guard=guard,
+                        )
+                        deferred_source_refs.add(source.source_id)
+                    else:
+                        self._mark_binding_unavailable_locked(
+                            connection,
+                            str(binding["binding_id"]),
+                            type(exc).__name__,
+                            execution_guard=guard,
+                        )
+                        unavailable += 1
                     continue
                 guard()
                 scheduled += int(outcome == "scheduled")
                 filtered += int(outcome == "filtered")
+            deferred = max(inventory_deferred_count, len(deferred_source_refs))
+            if deferred:
+                inventory.coverage.append(
+                    ResolverCoverage(
+                        "conversation-source-snapshot",
+                        "partial",
+                        source_count=0,
+                        unavailable_reason="active_history_source_deferred",
+                        details={
+                            "inventory_mode": "per_source_snapshot_isolation",
+                            "deferred_sources": deferred,
+                            "retry_mode": "next_reconcile",
+                            "stable_sources_blocked": False,
+                        },
+                    )
+                )
+                retry_epoch = int(time.time()) + SOURCE_SNAPSHOT_RETRY_SECONDS
+                connection.execute(
+                    """
+                    UPDATE adoptions SET coverage_json=?,
+                        next_history_discovery_at_epoch=CASE
+                            WHEN next_history_discovery_at_epoch=0
+                              OR next_history_discovery_at_epoch>?
+                            THEN ? ELSE next_history_discovery_at_epoch END
+                    WHERE adoption_id=?
+                    """,
+                    (
+                        canonical_json([asdict(item) for item in inventory.coverage]),
+                        retry_epoch,
+                        retry_epoch,
+                        adoption["adoption_id"],
+                    ),
+                )
             guard()
         fence.force()
         return {
@@ -808,6 +927,8 @@ class ConversationGovernanceRuntime:
             "scheduled": scheduled,
             "filtered": filtered,
             "unavailable": unavailable,
+            "deferred": max(inventory_deferred_count, len(deferred_source_refs)),
+            "cluster_aliases": cluster_aliases,
             "bootstrap_inventory_status": "closed"
             if inventory_plan.history_discovery_ran
             else str(adoption["bootstrap_inventory_status"]),
@@ -925,6 +1046,8 @@ class ConversationGovernanceRuntime:
                   AND binding.access_status='readable'
                   AND catalog.access_status='readable'
                   AND binding.triage_status IN ('pending','retryable')
+                  AND binding.triage_preview_digest!=''
+                  AND binding.triage_preview_json NOT IN ('','{}')
                 ORDER BY binding.triage_retry_at_epoch, binding.created_at,
                          binding.binding_id
                 """,
@@ -958,7 +1081,8 @@ class ConversationGovernanceRuntime:
     ) -> list[dict[str, Any]]:
         """Lease multiple safe previews for one batched LLM screening call."""
 
-        if route_scope != DESIGN_HISTORY_TRIAGE_ROUTE_SCOPE:
+        profile = self.projection_profiles.get(route_scope)
+        if profile is None or not profile.history_triage_kind:
             return []
         batch_limit = max(1, min(int(limit), 32))
         current_epoch = int(time.time())
@@ -978,6 +1102,8 @@ class ConversationGovernanceRuntime:
                   AND binding.access_status='readable'
                   AND catalog.access_status='readable'
                   AND binding.triage_status IN ('pending','retryable')
+                  AND binding.triage_preview_digest!=''
+                  AND binding.triage_preview_json NOT IN ('','{}')
                   AND binding.triage_retry_at_epoch<=?
                 ORDER BY binding.created_at, binding.binding_id
                 LIMIT ?
@@ -1025,6 +1151,7 @@ class ConversationGovernanceRuntime:
                         "preview": preview,
                         "lease_token": lease_token,
                         "lease_expires_at_epoch": lease_expires,
+                        "triage_attempts": int(row["triage_attempts"]) + 1,
                     }
                 )
         return claimed
@@ -1200,6 +1327,45 @@ class ConversationGovernanceRuntime:
                 (retry_epoch, str(reason)[:500], now_iso(), binding_id),
             )
 
+    def continue_history_triage(
+        self,
+        *,
+        route_scope: str,
+        binding_id: str,
+        lease_token: str,
+        retry_at: str,
+    ) -> None:
+        """Release a claimed triage window without recording a failure."""
+
+        retry_epoch = timestamp_epoch(retry_at)
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM consumer_bindings "
+                "WHERE binding_id=? AND route_scope=?",
+                (binding_id, route_scope),
+            ).fetchone()
+            if row is None:
+                raise KeyError("history_triage_binding_not_found")
+            if (
+                str(row["triage_status"]) != "running"
+                or str(row["triage_lease_token"]) != lease_token
+                or int(row["triage_lease_expires_at_epoch"])
+                < int(time.time())
+            ):
+                raise ConversationLeaseConflict(
+                    "history_triage_lease_not_owned"
+                )
+            connection.execute(
+                """
+                UPDATE consumer_bindings
+                SET triage_status='pending', triage_retry_at_epoch=?,
+                    triage_last_error='', triage_lease_owner='',
+                    triage_lease_token='', triage_lease_expires_at_epoch=0,
+                    updated_at=? WHERE binding_id=?
+                """,
+                (retry_epoch, now_iso(), binding_id),
+            )
+
     def load_processing_stage(
         self,
         *,
@@ -1297,14 +1463,9 @@ class ConversationGovernanceRuntime:
     ) -> ClaimedProjectionEnvelope:
         """Recheck a claimed wire against its durable task and live authority."""
 
-        envelope = validate_claimed_projection_envelope(
-            projection,
-            owner_user_id=owner_user_id,
-            workspace_id=workspace_id,
-            endpoint_id=endpoint_id,
-            projection_version=projection_version,
-        )
-        processing_unit_id = str(projection["processing_unit_id"])
+        processing_unit_id = str(projection.get("processing_unit_id", ""))
+        if not processing_unit_id:
+            raise ValueError("claimed_projection_processing_unit_id_required")
         with closing(self._connect(self.db_path)) as connection:
             task = connection.execute(
                 "SELECT * FROM projection_tasks WHERE processing_unit_id=?",
@@ -1314,20 +1475,33 @@ class ConversationGovernanceRuntime:
                 raise ConversationProcessingConflict(
                     "claimed_projection_task_not_found"
                 )
+            claimed_projection = dict(projection)
+            claimed_projection.setdefault("lease_token", str(task["lease_token"]))
+            claimed_projection.setdefault(
+                "lease_expires_at_epoch",
+                int(task["lease_expires_at_epoch"]),
+            )
+            envelope = validate_claimed_projection_envelope(
+                claimed_projection,
+                owner_user_id=owner_user_id,
+                workspace_id=workspace_id,
+                endpoint_id=endpoint_id,
+                projection_version=projection_version,
+            )
             if (
                 str(task["route_scope"]) != route_scope
                 or str(task["owner_user_id"]) != owner_user_id
                 or str(task["workspace_id"]) != workspace_id
                 or str(task["source_ref_id"])
-                != str(projection["source_ref_id"])
+                != str(claimed_projection["source_ref_id"])
                 or int(task["source_generation"])
                 != envelope.source_generation
                 or int(task["cursor_from"]) != envelope.cursor_from
                 or int(task["cursor_to"]) != envelope.cursor_to
                 or str(task["projection_digest"])
-                != str(projection["projection_digest"])
+                != str(claimed_projection["projection_digest"])
                 or str(task["content_digest"])
-                != str(projection["content_digest"])
+                != str(claimed_projection["content_digest"])
             ):
                 raise ConversationProcessingConflict(
                     "claimed_projection_task_mismatch"
@@ -1335,7 +1509,7 @@ class ConversationGovernanceRuntime:
             persisted = json.loads(str(task["projection_json"]))
             claimed_payload = {
                 key: value
-                for key, value in projection.items()
+                for key, value in claimed_projection.items()
                 if key not in {"lease_token", "lease_expires_at_epoch"}
             }
             if canonical_json(persisted) != canonical_json(claimed_payload):
@@ -1343,7 +1517,7 @@ class ConversationGovernanceRuntime:
                     "claimed_projection_payload_mismatch"
                 )
             self._require_current_source_generation(connection, task)
-            self._require_live_lease(task, str(projection["lease_token"]))
+            self._require_live_lease(task, str(claimed_projection["lease_token"]))
             adoption = connection.execute(
                 """
                 SELECT binding.adoption_epoch, adoption.is_current
@@ -1982,7 +2156,13 @@ class ConversationGovernanceRuntime:
                 details = dict(item.get("details", {}))
                 if (
                     not agent_name
-                    or agent_name in {"hook-inbox", "agent-history-discovery"}
+                    or agent_name
+                    in {
+                        "hook-inbox",
+                        "agent-history-discovery",
+                        "agent-history-cache-validation",
+                        "conversation-source-snapshot",
+                    }
                     or details.get("inventory_mode") == "bound_source_refresh"
                 ):
                     continue
@@ -2604,6 +2784,14 @@ class ConversationGovernanceRuntime:
                 {
                     "artifact_candidate_ref": candidate_ref,
                     "display_role": str(item.get("display_role", ""))[:100],
+                    "safe_excerpt": str(item.get("safe_excerpt", ""))[:8_000],
+                    "authorship_basis": str(
+                        item.get("authorship_basis", "")
+                    )[:120],
+                    "observed_change_kind": str(
+                        item.get("observed_change_kind", "")
+                    )[:40],
+                    "provenance": str(item.get("provenance", ""))[:80],
                 }
             )
             if len(artifact_candidate_refs) >= 20:
@@ -3231,11 +3419,13 @@ class ConversationGovernanceRuntime:
         start_cursor: int,
         execution_guard: Callable[[], None],
     ) -> dict[str, Any]:
-        """Build or preserve the screening state for a native Design window."""
+        """Build or preserve Route-owned screening over a shared safe preview."""
 
+        route_scope = str(adoption.get("route_scope", ""))
+        profile = self.projection_profiles.get(route_scope)
         required = bool(
-            str(adoption.get("route_scope", ""))
-            == DESIGN_HISTORY_TRIAGE_ROUTE_SCOPE
+            profile is not None
+            and profile.history_triage_kind
             and source.access_status == "readable"
             and source.agent_name != self.hook_resolver.agent_name
             and str(source.metadata.get("source_kind", "")) != "hook_inbox"
@@ -3256,7 +3446,40 @@ class ConversationGovernanceRuntime:
         }
         if not required:
             return empty
-        if current is not None and str(current["triage_status"]) == "relevant":
+        if source.metadata.get("logical_conversation_cluster_primary") is False:
+            return {
+                **empty,
+                "status": "cluster_alias",
+                "cursor_to": int(source.end_cursor),
+            }
+        if bool(source.metadata.get("source_snapshot_deferred", False)):
+            return {
+                **empty,
+                "status": "retryable",
+                "cursor_to": int(source.end_cursor),
+                "retry_at_epoch": int(time.time())
+                + SOURCE_SNAPSHOT_RETRY_SECONDS,
+                "last_error": str(
+                    source.metadata.get(
+                        "source_snapshot_deferred_reason",
+                        "OSError:history_source_snapshot_changed",
+                    )
+                )[:300],
+            }
+        committed_cursor = (
+            max(int(current["committed_cursor"]), int(start_cursor))
+            if current is not None
+            else int(start_cursor)
+        )
+        incoming_high = int(source.end_cursor)
+        if (
+            current is not None
+            and str(current["triage_status"]) == "relevant"
+            and (
+                incoming_high <= int(current["triage_cursor_to"])
+                or committed_cursor < int(current["triage_cursor_to"])
+            )
+        ):
             return {
                 **empty,
                 "status": "relevant",
@@ -3264,13 +3487,28 @@ class ConversationGovernanceRuntime:
                 "result_json": str(current["triage_result_json"]),
                 "attempts": int(current["triage_attempts"]),
             }
-
-        committed_cursor = (
-            max(int(current["committed_cursor"]), int(start_cursor))
-            if current is not None
-            else int(start_cursor)
-        )
-        incoming_high = int(source.end_cursor)
+        if (
+            current is not None
+            and str(current["triage_status"])
+            in {"pending", "retryable", "running"}
+            and incoming_high == int(current["triage_cursor_to"])
+            and str(current["triage_preview_json"]) not in {"", "{}"}
+        ):
+            return {
+                "status": str(current["triage_status"]),
+                "cursor_to": incoming_high,
+                "preview_digest": str(current["triage_preview_digest"]),
+                "preview_json": str(current["triage_preview_json"]),
+                "result_json": str(current["triage_result_json"]),
+                "retry_at_epoch": int(current["triage_retry_at_epoch"]),
+                "attempts": int(current["triage_attempts"]),
+                "lease_owner": str(current["triage_lease_owner"]),
+                "lease_token": str(current["triage_lease_token"]),
+                "lease_expires_at_epoch": int(
+                    current["triage_lease_expires_at_epoch"]
+                ),
+                "last_error": str(current["triage_last_error"]),
+            }
         if (
             current is not None
             and str(current["triage_status"]) == "rejected"
@@ -3284,12 +3522,30 @@ class ConversationGovernanceRuntime:
                 "attempts": int(current["triage_attempts"]),
             }
 
-        preview = self._build_history_triage_preview(
-            source,
-            cursor_from=committed_cursor,
-            cursor_to=incoming_high,
-            execution_guard=execution_guard,
-        )
+        try:
+            preview = self._build_history_triage_preview(
+                source,
+                cursor_from=committed_cursor,
+                cursor_to=incoming_high,
+                triage_kind=str(profile.history_triage_kind),
+                execution_guard=execution_guard,
+            )
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            if not _is_history_source_snapshot_change(exc):
+                raise
+            return {
+                **empty,
+                "status": "retryable",
+                "cursor_to": incoming_high,
+                "retry_at_epoch": int(time.time())
+                + SOURCE_SNAPSHOT_RETRY_SECONDS,
+                "attempts": (
+                    int(current["triage_attempts"])
+                    if current is not None
+                    else 0
+                ),
+                "last_error": f"{type(exc).__name__}:{str(exc)}"[:300],
+            }
         preview_json = canonical_json(preview)
         preview_digest = sha256_text(preview_json)
         if current is None:
@@ -3350,13 +3606,15 @@ class ConversationGovernanceRuntime:
         *,
         cursor_from: int,
         cursor_to: int,
+        triage_kind: str,
         execution_guard: Callable[[], None],
     ) -> dict[str, Any]:
-        """Retain summaries plus a small first/latest view, never the transcript."""
+        """Build a bounded local screening view without retaining a transcript."""
 
         summaries: deque[dict[str, Any]] = deque(maxlen=3)
         first_turns: list[dict[str, Any]] = []
         latest_turns: deque[dict[str, Any]] = deque(maxlen=4)
+        owner_turn_candidates: list[dict[str, Any]] = []
         role_counts: dict[str, int] = {}
         scan_cursor = int(cursor_from)
         while scan_cursor < int(cursor_to):
@@ -3382,6 +3640,15 @@ class ConversationGovernanceRuntime:
                 role_counts[message.role] = role_counts.get(message.role, 0) + 1
                 if message.role == "summary":
                     summaries.append(item)
+                if message.role == "user":
+                    owner_turn_candidates.append(
+                        {
+                            "cursor": int(message.cursor),
+                            "excerpt": scrub_conversation_projection_text(
+                                message.text
+                            )[:HISTORY_TRIAGE_OWNER_EXCERPT_CHARS],
+                        }
+                    )
                 if message.role in {"user", "assistant", "summary"}:
                     if len(first_turns) < 3:
                         first_turns.append(item)
@@ -3389,7 +3656,7 @@ class ConversationGovernanceRuntime:
             next_cursor = int(chunk.cursor_to)
             scan_cursor = next_cursor if next_cursor > scan_cursor else requested_to
 
-        artifact_hints: list[dict[str, str]] = []
+        artifact_hints: list[dict[str, Any]] = []
         for item in source.metadata.get("artifact_candidate_refs", []):
             execution_guard()
             if not isinstance(item, Mapping):
@@ -3401,12 +3668,17 @@ class ConversationGovernanceRuntime:
                 {
                     "artifact_candidate_ref": ref,
                     "display_role": str(item.get("display_role", ""))[:100],
+                    "owner_authored_material": bool(
+                        item.get("safe_excerpt")
+                        and item.get("authorship_basis")
+                    ),
                 }
             )
             if len(artifact_hints) >= 8:
                 break
         preview = {
-            "preview_version": DESIGN_HISTORY_TRIAGE_PREVIEW_VERSION,
+            "preview_version": HISTORY_TRIAGE_PREVIEW_VERSION,
+            "triage_kind": triage_kind,
             "source_ref_id": source.source_id,
             "agent_name": source.agent_name,
             "cursor_from": int(cursor_from),
@@ -3419,6 +3691,11 @@ class ConversationGovernanceRuntime:
             "raw_transcript_persisted": False,
             "screening_only": True,
         }
+        if triage_kind == "owner_work_knowledge":
+            preview["owner_turn_candidates"] = evenly_sample_history_items(
+                owner_turn_candidates,
+                HISTORY_TRIAGE_OWNER_CANDIDATE_LIMIT,
+            )
         assert_no_locator(preview)
         return preview
 
@@ -3463,6 +3740,39 @@ class ConversationGovernanceRuntime:
         connection.execute(
             "UPDATE consumer_bindings SET access_status='unavailable', last_error=?, updated_at=? WHERE binding_id=?",
             (reason[:300], now_iso(), binding_id),
+        )
+        execution_guard()
+
+    def _mark_binding_source_deferred_locked(
+        self,
+        connection: sqlite3.Connection,
+        binding_id: str,
+        error: BaseException,
+        *,
+        execution_guard: Callable[[], None],
+    ) -> None:
+        """Defer an actively appended transcript without treating it as lost."""
+
+        execution_guard()
+        connection.execute(
+            """
+            UPDATE consumer_bindings SET status='active',
+                triage_status=CASE
+                    WHEN triage_status IN ('not_required','relevant','rejected')
+                    THEN triage_status ELSE 'retryable' END,
+                triage_retry_at_epoch=?,
+                triage_lease_owner='', triage_lease_token='',
+                triage_lease_expires_at_epoch=0,
+                triage_last_error=?, last_error=?, updated_at=?
+            WHERE binding_id=?
+            """,
+            (
+                int(time.time()) + SOURCE_SNAPSHOT_RETRY_SECONDS,
+                f"{type(error).__name__}:{str(error)}"[:300],
+                f"{type(error).__name__}:{str(error)}"[:300],
+                now_iso(),
+                binding_id,
+            ),
         )
         execution_guard()
 
@@ -3832,6 +4142,25 @@ def canonical_json(value: Any) -> str:
     return json.dumps(to_plain(value), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _is_history_source_snapshot_change(error: BaseException) -> bool:
+    return isinstance(error, OSError) and _is_history_source_snapshot_change_text(
+        str(error)
+    )
+
+
+def _is_history_source_snapshot_change_text(value: str) -> bool:
+    normalized = str(value).casefold()
+    return any(
+        marker in normalized
+        for marker in (
+            "history_source_snapshot_changed",
+            "history_source_changed_during_projection",
+            "history_source_changed_during_inspection",
+            "history_source_refresh_deferred",
+        )
+    )
+
+
 def _guarded_source_sort_key(
     source: TranscriptSource,
     execution_guard: Callable[[], None],
@@ -3885,9 +4214,9 @@ def assign_logical_conversation_clusters(
 ) -> None:
     """Assign User evidence clusters from verified conversation identities.
 
-    Native and Hook sources are joined only by equality of closed opaque
-    transcript/session/window refs.  Text, content hashes and timestamps never
-    participate, so equal wording in two real tasks remains independent.
+    Native snapshots and Hook sources are joined only by equality of closed
+    opaque transcript/session/window refs. Text, content hashes and timestamps
+    never participate, so equal wording in two real tasks remains independent.
     """
 
     guard = execution_guard or noop_execution_guard
@@ -3959,9 +4288,7 @@ def assign_logical_conversation_clusters(
 
     for members in by_ref.values():
         guard()
-        has_hook = any(descriptors[index]["is_hook"] for index in members)
-        has_native = any(not descriptors[index]["is_hook"] for index in members)
-        if not (has_hook and has_native):
+        if len(members) < 2:
             continue
         first = members[0]
         for index in members[1:]:
@@ -3976,26 +4303,27 @@ def assign_logical_conversation_clusters(
     for members in components.values():
         guard()
         member_set = set(members)
-        shared_cross_surface: list[tuple[int, str, str, str]] = []
+        shared_correlations: list[tuple[int, str, str, str]] = []
         for (agent_name, basis, ref), ref_members in by_ref.items():
             guard()
             participating = [
                 index for index in ref_members if index in member_set
             ]
-            if not participating:
+            if len(participating) < 2:
                 continue
-            if not any(descriptors[index]["is_hook"] for index in participating):
-                continue
-            if not any(
-                not descriptors[index]["is_hook"] for index in participating
-            ):
-                continue
-            shared_cross_surface.append(
+            shared_correlations.append(
                 (CORRELATION_BASES.index(basis), agent_name, basis, ref)
             )
 
-        if shared_cross_surface:
-            _, agent_name, basis, ref = min(shared_cross_surface)
+        if shared_correlations:
+            _, agent_name, basis, ref = min(shared_correlations)
+            cross_surface_verified = bool(
+                any(descriptors[index]["is_hook"] for index in members)
+                and any(
+                    not descriptors[index]["is_hook"]
+                    for index in members
+                )
+            )
             persisted_canonicals = sorted(
                 {
                     str(descriptors[index]["persisted_canonical"])
@@ -4027,7 +4355,7 @@ def assign_logical_conversation_clusters(
                 source.metadata["logical_conversation_cluster_basis"] = basis
                 source.metadata[
                     "logical_conversation_cross_surface_verified"
-                ] = True
+                ] = cross_surface_verified
                 source.metadata[
                     "logical_conversation_cluster_alias_refs"
                 ] = aliases
@@ -4081,6 +4409,46 @@ def assign_logical_conversation_clusters(
                     if item != cluster_ref
                 }
             )
+    by_cluster: dict[str, list[int]] = {}
+    for index, descriptor in enumerate(descriptors):
+        guard()
+        cluster_ref = str(
+            descriptor["source"].metadata.get(
+                "logical_conversation_cluster_ref",
+                "",
+            )
+        )
+        if not cluster_ref:
+            raise ConversationGovernanceError(
+                "logical_conversation_cluster_ref_required"
+            )
+        by_cluster.setdefault(cluster_ref, []).append(index)
+    for cluster_members in by_cluster.values():
+        guard()
+
+        def primary_rank(index: int) -> tuple[int, int, int, int, int, str]:
+            guard()
+            descriptor = descriptors[index]
+            source = descriptor["source"]
+            return (
+                int(source.access_status == "readable"),
+                int(not bool(source.metadata.get("source_snapshot_deferred", False))),
+                int(not descriptor["is_hook"]),
+                int(source.end_cursor),
+                int(source.modified_at_ns or 0),
+                source.source_id,
+            )
+
+        primary_index = max(cluster_members, key=primary_rank)
+        for index in cluster_members:
+            guard()
+            source = descriptors[index]["source"]
+            source.metadata["logical_conversation_cluster_primary"] = (
+                index == primary_index
+            )
+            source.metadata["logical_conversation_cluster_member_count"] = len(
+                cluster_members
+            )
     guard()
 
 
@@ -4102,11 +4470,29 @@ def scrub_source_metadata(value: Any) -> Any:
     return value
 
 
+def evenly_sample_history_items(
+    values: list[dict[str, Any]],
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Keep bounded coverage across an entire history window, not just its head."""
+
+    maximum = max(1, int(limit))
+    if len(values) <= maximum:
+        return [dict(item) for item in values]
+    if maximum == 1:
+        return [dict(values[-1])]
+    indexes = {
+        round(index * (len(values) - 1) / (maximum - 1))
+        for index in range(maximum)
+    }
+    return [dict(values[index]) for index in sorted(indexes)]
+
+
 CONTROL_SCHEMA = """
 PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS schema_meta(schema_version TEXT NOT NULL);
 INSERT INTO schema_meta(schema_version)
-SELECT 'conversation_governance.v6' WHERE NOT EXISTS(SELECT 1 FROM schema_meta);
+SELECT 'conversation_governance.v7' WHERE NOT EXISTS(SELECT 1 FROM schema_meta);
 CREATE TABLE IF NOT EXISTS adoptions(
     adoption_id TEXT PRIMARY KEY,
     route_scope TEXT NOT NULL,

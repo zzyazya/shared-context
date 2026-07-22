@@ -34,12 +34,16 @@ def create_playbook(
     control: CentralGovernanceControlPlane,
     principal: AuthenticatedPrincipal,
 ) -> tuple[str, dict, dict]:
-    scope = control.scope_directory.resolve_owner_private_scope(principal)
+    scope = control.scope_directory.resolve_owner_team_handbook_scope(principal)
     project_scope = control.scope_directory.get_governed_scope(
         GovernedScopeProjector.project_scope_ref("project-a")
     )
     assert project_scope is not None
     safety_hash = sha256_text("learning-method-safe-for-project-a")
+    owner_team_safety_hash = sha256_text(
+        "route3-team-handbook-scope.v1:"
+        f"{principal.team_id}:{principal.user_id}"
+    )
     component = {
         "component_ref_id": "component-learning-plan",
         "component_target": {
@@ -77,7 +81,7 @@ def create_playbook(
         "base_canonical_revision": 0,
         "base_canonical_content_hash": "",
         "route_payload": {
-            "schema_version": "user_knowledge_change.v1",
+            "schema_version": "user_knowledge_change.v2",
             "acl_partition": {
                 "kind": "owner_private",
                 "owner_user_id": principal.user_id,
@@ -85,14 +89,15 @@ def create_playbook(
             "manifest": {
                 "title": "学习方法",
                 "summary": "先调研，再制定计划并实践复盘。",
+                "person_specific_delta": "该用户习惯先完成横向调研，再用实践质量门验证学习结果。",
                 "work_domain": "technology",
                 "candidate_anchor": "learning method",
                 "governed_scope_applications": [
                     {
                         "scope_ref": scope.scope_ref,
                         "scope_role": "primary",
-                        "transfer_basis": "current_work_application",
-                        "safety_generalization_hash": "",
+                        "transfer_basis": "route_team_publication",
+                        "safety_generalization_hash": owner_team_safety_hash,
                     },
                     {
                         "scope_ref": project_scope.scope_ref,
@@ -102,7 +107,12 @@ def create_playbook(
                     },
                 ],
                 "future_use_questions": ["怎样学习一个新技术？"],
-                "confirmation_state": "owner_confirmed",
+                "domain_tags": ["learning", "research"],
+                "transferable_application_contexts": ["学习陌生技术"],
+                "origin_examples": ["先调研，再制定计划并实践复盘"],
+                "problem_types": ["learning"],
+                "question_types": ["apply_method"],
+                "confirmation_state": "inferred",
                 "maintenance_state": "clean",
                 "lifecycle_status": "active",
                 "lifecycle_epoch": 1,
@@ -119,8 +129,8 @@ def create_playbook(
                 {
                     "scope_ref": scope.scope_ref,
                     "scope_role": "primary",
-                    "transfer_basis": "current_work_application",
-                    "safety_generalization_hash": "",
+                    "transfer_basis": "route_team_publication",
+                    "safety_generalization_hash": owner_team_safety_hash,
                     "expected_acl_version": scope.acl_version,
                     "observed_scope_lifecycle_epoch": scope.lifecycle_epoch,
                     "coverage_digest": sha256_text("coverage"),

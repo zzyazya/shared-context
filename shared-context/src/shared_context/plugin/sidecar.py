@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -108,7 +109,13 @@ from .user_distillation import (
     UserKnowledgeCommandService,
 )
 from .user_distillation.adapters import UserArtifactRegistryAdapter
-from .user_handbook import LocalUserHandbookIndex
+from .user_handbook import (
+    HANDBOOK_CONSUMPTION_INTENTS,
+    HANDBOOK_INTENT_CARD_TYPES,
+    LocalUserHandbookIndex,
+    build_handbook_interpretation,
+    handbook_consumption_clarifications,
+)
 from .lease_heartbeat import LeaseLostError, lease_heartbeat
 from .llm_budget import (
     LLMDeadlineExceeded,
@@ -132,6 +139,7 @@ CONTEXT_EVENT_SCHEMA_VERSION = "context_events.v1"
 # service_reconcile event keep explicit reservations so Route work can never
 # consume the entire discovery opportunity.
 DURABLE_ROUTE_TIME_SLICE_SECONDS = 30.0
+DURABLE_ROUTE_CONCURRENCY = 2
 BACKGROUND_DISCOVERY_RESERVE_MAX_SECONDS = 60.0
 BACKGROUND_RECONCILE_RESERVE_FRACTION = 0.5
 CONTEXT_TRIGGER_CONFIGS: dict[str, dict[str, Any]] = {
@@ -576,12 +584,18 @@ class LocalSidecar:
             proposed.max_read_bytes = int(max_read_bytes)
 
         changed = policy_diff(before, proposed)
+        changes_route_access = "distill_enabled" in changed
         base = {
-            "scope": "local_personal_only",
-            "not_team_permission": True,
+            "scope": (
+                "local_and_central_route_permission"
+                if changes_route_access
+                else "local_personal_only"
+            ),
+            "not_team_permission": not changes_route_access,
             "does_not_modify_team_roles": True,
             "does_not_modify_project_maintainers": True,
             "does_not_modify_central_acl": True,
+            "modifies_central_route_access": changes_route_access,
             "preset": preset_name,
             "identity": identity_payload(identity),
             "before": to_plain(before),
@@ -596,7 +610,7 @@ class LocalSidecar:
                 "status": "ok",
                 "updated": False,
                 "requires_user_confirmation": False,
-                "ai_message": "当前个人权限没有变化。这个工具只查看或调整本机个人权限，不修改团队权限。",
+                "ai_message": "当前权限没有变化；没有写入本机策略或中央 Route 3 访问状态。",
             }
         if dry_run:
             return {
@@ -604,7 +618,12 @@ class LocalSidecar:
                 "status": "preview",
                 "updated": False,
                 "requires_user_confirmation": False,
-                "ai_message": "这是个人权限变更预览，尚未写入。请向用户确认后再用 confirmed_by_user=true 调用。",
+                "ai_message": (
+                    "这是权限变更预览，尚未写入。Route 3 开关会同时控制自动蒸馏和团队访问；"
+                    "请向用户确认后再用 confirmed_by_user=true 调用。"
+                    if changes_route_access
+                    else "这是个人权限变更预览，尚未写入。请向用户确认后再用 confirmed_by_user=true 调用。"
+                ),
             }
         if not confirmed_by_user:
             return {
@@ -612,9 +631,20 @@ class LocalSidecar:
                 "status": "confirmation_required",
                 "updated": False,
                 "requires_user_confirmation": True,
-                "ai_message": "这些变更只会写入本机个人权限。请先用自然语言向用户复述 changed_fields，并取得明确确认，再带 confirmed_by_user=true 调用。",
+                "ai_message": (
+                    "Route 3 开关会写入本机并同步中央访问状态：开启后正式卡默认团队可见，关闭后非 owner 立即不可搜索和读取。"
+                    "请先向用户复述 changed_fields 并取得明确确认。"
+                    if changes_route_access
+                    else "这些变更只会写入本机个人权限。请先用自然语言向用户复述 changed_fields，并取得明确确认，再带 confirmed_by_user=true 调用。"
+                ),
             }
         self.state.save_policies(proposed)
+        route_permission_sync: dict[str, Any] | None = None
+        if changes_route_access and identity is not None:
+            registration = self._register_owner_endpoint(identity)
+            route_permission_sync = dict(
+                registration.get("user_distillation_route_permission") or {}
+            )
         self.audit.record(
             "set_personal_permissions",
             actor_user_id=identity.user_id if identity else "local_user",
@@ -624,16 +654,33 @@ class LocalSidecar:
             payload={
                 "preset": preset_name,
                 "changed_fields": list(changed),
-                "scope": "local_personal_only",
-                "not_team_permission": True,
+                "scope": base["scope"],
+                "not_team_permission": base["not_team_permission"],
+                "modifies_central_route_access": changes_route_access,
             },
         )
         return {
             **base,
-            "status": "ok",
+            "status": (
+                "ok"
+                if route_permission_sync is None
+                or route_permission_sync.get("status")
+                in {"updated", "unchanged", "central_not_configured"}
+                else "partial"
+            ),
             "updated": True,
             "requires_user_confirmation": False,
-            "ai_message": "已更新本机个人权限。团队角色、项目负责人和中央服资源 ACL 没有被修改。",
+            "route_permission_sync": route_permission_sync,
+            "retry_required": bool(
+                route_permission_sync is not None
+                and route_permission_sync.get("status")
+                not in {"updated", "unchanged", "central_not_configured"}
+            ),
+            "ai_message": (
+                "已更新 Route 3 权限；开启即团队共享，关闭即停止蒸馏并阻止非 owner 搜索和读取。"
+                if changes_route_access
+                else "已更新本机个人权限。团队角色、项目负责人和中央服资源 ACL 没有被修改。"
+            ),
         }
 
     def ensure_workspace_ready(self, workspace_path: str = ".", user_id_hint: str = "") -> dict[str, Any]:
@@ -1910,7 +1957,6 @@ class LocalSidecar:
         scope_ref: str = "",
         expected_acl_version: int = 0,
         expected_scope_lifecycle_epoch: int = 0,
-        expected_grant_id: str = "",
         structured_patch_or_owner_text: str = "",
         draft_card: dict[str, Any] | None = None,
         evidence_claim_ids: list[str] | None = None,
@@ -1965,7 +2011,6 @@ class LocalSidecar:
             "scope_ref": scope_ref,
             "expected_acl_version": expected_acl_version,
             "expected_scope_lifecycle_epoch": expected_scope_lifecycle_epoch,
-            "expected_grant_id": expected_grant_id,
             "structured_patch_or_owner_text": structured_patch_or_owner_text,
             "evidence_claim_ids": list(evidence_claim_ids or []),
             "expected_ledger_revisions": list(expected_ledger_revisions or []),
@@ -2359,6 +2404,11 @@ class LocalSidecar:
                 isinstance(durable_work, dict)
                 and durable_work.get("continuous_drain_recommended", False)
             ),
+            "next_due_at_epoch": (
+                int(durable_work.get("next_due_at_epoch", 0) or 0)
+                if isinstance(durable_work, dict)
+                else 0
+            ),
             "maintenance_time_budget": {
                 "total_seconds": maintenance_budget_seconds,
                 "durable_route_deadline_offset_seconds": (
@@ -2431,6 +2481,101 @@ class LocalSidecar:
             "contains_llm_work": False,
         }
 
+    def _execute_durable_route(
+        self,
+        route: Any,
+        identity: Identity,
+        workspace: Any,
+        policies: LocalPolicies,
+        *,
+        route_deadline: float,
+        route_time_slice_seconds: float,
+        execution_guard: Callable[[], None],
+    ) -> dict[str, Any]:
+        """Run one Route in its own budget context."""
+
+        try:
+            with llm_budget_scope(
+                self.llm_budget,
+                owner_user_id=identity.user_id,
+                workspace_id=workspace.workspace_id,
+                route_scope=route.route_scope,
+                event_action="service_reconcile",
+                deadline_monotonic=route_deadline,
+            ), llm_route_scope(route.route_scope):
+                execution_guard()
+                result = route.drain_due_work(
+                    identity,
+                    workspace,
+                    policies,
+                    execution_guard=execution_guard,
+                )
+                route_deferral_reason = pop_active_llm_deferral()
+            route_result = {
+                **dict(result),
+                "route_scope": route.route_scope,
+                "workspace_id": workspace.workspace_id,
+                "workspace_path": workspace.root_path,
+            }
+            if route_deferral_reason:
+                route_result["llm_deferral_reason"] = (
+                    route_deferral_reason
+                )
+            return {"kind": "result", "result": route_result}
+        except LLMDeadlineExceeded as exc:
+            return {
+                "kind": "result",
+                "result": {
+                    "status": "deferred",
+                    "route_scope": route.route_scope,
+                    "workspace_id": workspace.workspace_id,
+                    "workspace_path": workspace.root_path,
+                    "reason": str(exc),
+                    "failure_class": "deadline",
+                    "retry_required": True,
+                    "route_time_slice_seconds": route_time_slice_seconds,
+                },
+            }
+        except LeaseLostError as exc:
+            current = self.window_activity.durable_work_admission(
+                workspace.workspace_id
+            )
+            if not current["allowed"]:
+                return {
+                    "kind": "skipped",
+                    "skipped": {
+                        "workspace_id": workspace.workspace_id,
+                        "workspace_path": workspace.root_path,
+                        "route_scope": route.route_scope,
+                        "reason": str(exc),
+                        "background_admission": current,
+                        "cancelled_during_execution": True,
+                    },
+                }
+            return {
+                "kind": "result",
+                "result": {
+                    "status": "error",
+                    "route_scope": route.route_scope,
+                    "workspace_id": workspace.workspace_id,
+                    "workspace_path": workspace.root_path,
+                    "reason": f"{type(exc).__name__}:{exc}",
+                    "retry_required": True,
+                },
+            }
+        except Exception as exc:
+            return {
+                "kind": "result",
+                "result": {
+                    "status": "error",
+                    "route_scope": route.route_scope,
+                    "workspace_id": workspace.workspace_id,
+                    "workspace_path": workspace.root_path,
+                    "reason": f"{type(exc).__name__}:{exc}",
+                    "retry_required": True,
+                },
+            }
+
     def _drain_due_route_work(
         self,
         identity: Identity,
@@ -2468,7 +2613,7 @@ class LocalSidecar:
                     item.workspace_id for item in workspaces[workspace_index:]
                 ]
                 break
-            admission = self.window_activity.background_admission(
+            admission = self.window_activity.durable_work_admission(
                 workspace.workspace_id
             )
             if not admission["allowed"]:
@@ -2492,7 +2637,7 @@ class LocalSidecar:
                     raise LeaseLostError(
                         "route_policy_changed_during_due_dispatch"
                     )
-                current = self.window_activity.background_admission(
+                current = self.window_activity.durable_work_admission(
                     workspace.workspace_id
                 )
                 if not current["allowed"]:
@@ -2510,7 +2655,8 @@ class LocalSidecar:
             route_order_by_workspace[workspace.workspace_id] = list(
                 ordered_route_scopes
             )
-            for route_index, route in enumerate(workspace_routes):
+            runnable_routes: list[tuple[Any, float, float]] = []
+            for route in workspace_routes:
                 route_time_slice_seconds = route_durable_time_slice_seconds(
                     route
                 )
@@ -2538,106 +2684,91 @@ class LocalSidecar:
                     maintenance_deadline,
                     time.monotonic() + route_time_slice_seconds,
                 )
-                try:
-                    with llm_budget_scope(
-                        self.llm_budget,
-                        owner_user_id=identity.user_id,
-                        workspace_id=workspace.workspace_id,
-                        route_scope=route.route_scope,
-                        event_action="service_reconcile",
-                        deadline_monotonic=route_deadline,
-                    ), llm_route_scope(route.route_scope):
-                        guard()
-                        result = route.drain_due_work(
+                runnable_routes.append(
+                    (route, route_deadline, route_time_slice_seconds)
+                )
+
+            outcomes_by_scope: dict[str, dict[str, Any]] = {}
+            run_concurrently = (
+                len(runnable_routes) > 1
+                and all(
+                    bool(
+                        getattr(route, "durable_concurrency_safe", False)
+                    )
+                    for route, _deadline, _slice in runnable_routes
+                )
+            )
+            if run_concurrently:
+                with ThreadPoolExecutor(
+                    max_workers=min(
+                        DURABLE_ROUTE_CONCURRENCY,
+                        len(runnable_routes),
+                    ),
+                    thread_name_prefix="durable-route",
+                ) as executor:
+                    future_by_scope = {}
+                    for route, route_deadline, route_slice in runnable_routes:
+                        future = executor.submit(
+                            self._execute_durable_route,
+                            route,
                             identity,
                             workspace,
                             policies,
+                            route_deadline=route_deadline,
+                            route_time_slice_seconds=route_slice,
                             execution_guard=guard,
                         )
-                    route_results.append(
-                        {
-                            **dict(result),
-                            "route_scope": route.route_scope,
-                            "workspace_id": workspace.workspace_id,
-                            "workspace_path": workspace.root_path,
-                        }
-                    )
-                except LLMDeadlineExceeded as exc:
-                    route_results.append(
-                        {
-                            "status": "deferred",
-                            "route_scope": route.route_scope,
-                            "workspace_id": workspace.workspace_id,
-                            "workspace_path": workspace.root_path,
-                            "reason": str(exc),
-                            "failure_class": "deadline",
-                            "retry_required": True,
-                            "route_time_slice_seconds": (
-                                route_time_slice_seconds
-                            ),
-                        }
-                    )
-                except LeaseLostError as exc:
-                    current = self.window_activity.background_admission(
-                        workspace.workspace_id
-                    )
-                    if not current["allowed"]:
-                        skipped_workspaces.append(
+                        future_by_scope[future] = route.route_scope
+                    for future in as_completed(future_by_scope):
+                        outcomes_by_scope[future_by_scope[future]] = (
+                            future.result()
+                        )
+            else:
+                for route_index, (
+                    route,
+                    route_deadline,
+                    route_slice,
+                ) in enumerate(runnable_routes):
+                    if time.monotonic() >= maintenance_deadline:
+                        deadline_deferred_routes.extend(
                             {
                                 "workspace_id": workspace.workspace_id,
-                                "workspace_path": workspace.root_path,
-                                "route_scope": route.route_scope,
-                                "reason": str(exc),
-                                "background_admission": current,
-                                "cancelled_during_execution": True,
+                                "route_scope": pending_route.route_scope,
                             }
+                            for pending_route, _deadline, _slice in (
+                                runnable_routes[route_index:]
+                            )
                         )
                         break
-                    route_results.append(
-                        {
-                            "status": "error",
-                            "route_scope": route.route_scope,
-                            "workspace_id": workspace.workspace_id,
-                            "workspace_path": workspace.root_path,
-                            "reason": f"{type(exc).__name__}:{exc}",
-                            "retry_required": True,
-                        }
+                    outcomes_by_scope[route.route_scope] = (
+                        self._execute_durable_route(
+                            route,
+                            identity,
+                            workspace,
+                            policies,
+                            route_deadline=route_deadline,
+                            route_time_slice_seconds=route_slice,
+                            execution_guard=guard,
+                        )
                     )
-                except Exception as exc:
-                    route_results.append(
-                        {
-                            "status": "error",
-                            "route_scope": route.route_scope,
-                            "workspace_id": workspace.workspace_id,
-                            "workspace_path": workspace.root_path,
-                            "reason": f"{type(exc).__name__}:{exc}",
-                            "retry_required": True,
-                        }
-                    )
-                route_deferral_reason = pop_active_llm_deferral()
-                if route_deferral_reason and route_results:
-                    route_results[-1][
-                        "llm_deferral_reason"
-                    ] = route_deferral_reason
+
+            for route, _route_deadline, _route_slice in runnable_routes:
+                outcome = outcomes_by_scope.get(route.route_scope)
+                if outcome is None:
+                    continue
+                if outcome["kind"] == "skipped":
+                    skipped_workspaces.append(outcome["skipped"])
+                else:
+                    route_results.append(outcome["result"])
                 self.llm_budget.advance_fair_cursor(
                     f"durable_route_work_routes:{workspace.workspace_id}",
                     route.route_scope,
                 )
-                if time.monotonic() >= maintenance_deadline:
-                    deadline_deferred_routes.extend(
-                        {
-                            "workspace_id": workspace.workspace_id,
-                            "route_scope": pending_route.route_scope,
-                        }
-                        for pending_route in workspace_routes[
-                            route_index + 1 :
-                        ]
-                    )
-                    deadline_deferred_workspace_ids = [
-                        item.workspace_id
-                        for item in workspaces[workspace_index + 1 :]
-                    ]
-                    break
+            if time.monotonic() >= maintenance_deadline:
+                deadline_deferred_workspace_ids = [
+                    item.workspace_id
+                    for item in workspaces[workspace_index + 1 :]
+                ]
             self.llm_budget.advance_workspace_cursor(
                 "durable_route_work",
                 workspace.workspace_id,
@@ -2723,11 +2854,13 @@ class LocalSidecar:
                 event_llm_time_budget_seconds("service_reconcile"),
             ),
             "route_time_slice_seconds": DURABLE_ROUTE_TIME_SLICE_SECONDS,
+            "durable_route_concurrency": DURABLE_ROUTE_CONCURRENCY,
             "workspace_route_cursor_persisted": True,
             "continuous_drain_recommended": any(
                 bool(item.get("runnable_backlog", False))
                 for item in route_results
             ),
+            "next_due_at_epoch": earliest_route_due_epoch(route_results),
         }
 
     def _run_conversation_retention_once(self) -> dict[str, Any]:
@@ -3839,7 +3972,7 @@ class LocalSidecar:
         return result
 
     def _register_owner_endpoint(self, identity: Identity) -> dict[str, Any]:
-        return self.team.register_owner_endpoint(
+        registration = self.team.register_owner_endpoint(
             identity.local_device_id,
             identity.user_id,
             team_id=identity.team_id,
@@ -3847,6 +3980,21 @@ class LocalSidecar:
             url=self.owner_endpoint_url,
             token=self.owner_endpoint_token,
         )
+        if registration.get("status") != "ok":
+            return registration
+        try:
+            permission = self.team.set_user_distillation_route_permission(
+                bool(self.state.get_policies().distill_enabled)
+            )
+        except Exception as exc:
+            permission = {
+                "status": "central_unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+            }
+        return {
+            **registration,
+            "user_distillation_route_permission": permission,
+        }
 
     def revoke_context_resource(self, resource_id: str) -> dict[str, Any]:
         identity = self.state.require_identity()
@@ -4376,6 +4524,176 @@ class LocalSidecar:
                 **query_contract.audit_fields(),
             },
         )
+        return result
+
+    def consume_user_handbook(
+        self,
+        owner_user_id: str,
+        *,
+        question_type: str,
+        text: str,
+        work_domains: list[str] | None = None,
+        terms: list[str] | None = None,
+        problem_types: list[str] | None = None,
+        governed_scope_ref: str = "",
+        include_inferred: bool = True,
+    ) -> dict[str, Any]:
+        """Answer one person-specific question from an exact Handbook card."""
+
+        if question_type not in HANDBOOK_CONSUMPTION_INTENTS:
+            raise ValueError("handbook_consumption_intent_invalid")
+        if not str(owner_user_id).strip():
+            raise ValueError("handbook_consumption_owner_required")
+        query_contract = validate_search_query(
+            text,
+            allow_empty=False,
+            reason_prefix="handbook_consumption_query",
+        )
+        resource_type = HANDBOOK_INTENT_CARD_TYPES[question_type]
+        search = self.search_user_handbook(
+            owner_user_id,
+            question_type=question_type,
+            text=text,
+            resource_types=[resource_type],
+            work_domains=work_domains,
+            terms=terms,
+            problem_types=problem_types,
+            question_types=None,
+            governed_scope_ref=governed_scope_ref,
+            include_inferred=include_inferred,
+            maintenance_states=["clean"],
+            limit=3,
+        )
+        raw_results = search.get("results", [])
+        candidates = (
+            [dict(item) for item in raw_results if isinstance(item, Mapping)]
+            if isinstance(raw_results, list)
+            else []
+        )
+        if not candidates:
+            return {
+                "status": "unknown",
+                "reason": str(
+                    search.get("reason")
+                    or "insufficient_owner_specific_evidence"
+                ),
+                "retryable": bool(search.get("retryable", False)),
+                "owner_user_id": owner_user_id,
+                "question_type": question_type,
+                "answer": {},
+                "clarification_questions": (
+                    handbook_consumption_clarifications(question_type)
+                ),
+                "selected_card": {},
+                "alternative_candidates": [],
+                "raw_card_body_returned": False,
+                "raw_evidence_read": False,
+            }
+
+        selected: dict[str, Any] | None = None
+        exact_read: dict[str, Any] | None = None
+        unreadable: dict[str, Any] | None = None
+        for candidate in candidates:
+            selector = candidate.get("handbook_read_selector")
+            if not isinstance(selector, Mapping):
+                continue
+            read = self.read_user_handbook_card(
+                selector,
+                operation="full_text",
+                start_line=1,
+                line_count=500,
+            )
+            if read.get("status") == "readable_now":
+                selected = candidate
+                exact_read = read
+                break
+            if unreadable is None:
+                unreadable = read
+        if selected is None or exact_read is None:
+            blocked = unreadable or {}
+            return {
+                "status": str(blocked.get("status") or "unknown"),
+                "reason": str(
+                    blocked.get("reason")
+                    or "handbook_exact_card_unreadable"
+                ),
+                "retryable": str(blocked.get("status", ""))
+                in {"owner_offline", "central_unavailable"},
+                "owner_user_id": owner_user_id,
+                "question_type": question_type,
+                "answer": {},
+                "clarification_questions": [],
+                "selected_card": {},
+                "alternative_candidates": _handbook_consumption_candidates(
+                    candidates
+                ),
+                "raw_card_body_returned": False,
+                "raw_evidence_read": False,
+            }
+
+        interpretation = build_handbook_interpretation(
+            question_type=question_type,
+            question_text=text,
+            card=selected,
+            content=str(exact_read.get("content", "")),
+        )
+        answer = dict(interpretation["answer"])
+        result = {
+            "status": (
+                "partial" if search.get("status") == "partial" else "ok"
+            ),
+            "reason": (
+                str(search.get("reason", ""))
+                if search.get("status") == "partial"
+                else ""
+            ),
+            "retryable": bool(search.get("retryable", False)),
+            "owner_user_id": owner_user_id,
+            "question_type": question_type,
+            "answer_schema": interpretation["answer_schema"],
+            "answer": answer,
+            "clarification_questions": list(
+                answer.get("clarifying_questions", [])
+            ),
+            "selected_card": _handbook_consumption_card(selected),
+            "alternative_candidates": _handbook_consumption_candidates(
+                [item for item in candidates if item is not selected]
+            ),
+            "evidence_contract": {
+                "exact_revision_used": True,
+                "grounded_only_in_exact_card": True,
+                "person_specific_delta": str(
+                    selected.get("person_specific_delta", "")
+                ),
+                "inferred": bool(selected.get("inferred", True)),
+                "confirmation_state": str(
+                    selected.get("confirmation_state", "inferred")
+                ),
+                "maintenance_state": str(
+                    selected.get("maintenance_state", "clean")
+                ),
+                "must_not_speak_as_owner": True,
+                "unknown_fields_must_not_be_invented": True,
+            },
+            "raw_card_body_returned": False,
+            "raw_evidence_read": False,
+        }
+        identity = self.state.get_identity()
+        if identity is not None:
+            selector = dict(selected.get("handbook_read_selector", {}))
+            self.audit.record(
+                "consume_user_handbook",
+                identity.user_id,
+                question_type,
+                "allow",
+                str(result["status"]),
+                payload={
+                    "owner_user_id": owner_user_id,
+                    "source": str(selector.get("source", "")),
+                    "resource_type": resource_type,
+                    **query_contract.audit_fields(),
+                },
+            )
         return result
 
     def read_user_handbook_card(
@@ -6806,6 +7124,40 @@ def identity_payload(identity: Identity | None) -> dict[str, Any]:
     }
 
 
+def _handbook_consumption_card(value: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        key: deepcopy(value[key])
+        for key in (
+            "candidate_ref_id",
+            "canonical_resource_id",
+            "local_resource_id",
+            "owner_user_id",
+            "resource_type",
+            "title",
+            "summary",
+            "person_specific_delta",
+            "work_domain",
+            "transferable_application_contexts",
+            "origin_examples",
+            "problem_types",
+            "question_types",
+            "future_use_questions",
+            "confirmation_state",
+            "maintenance_state",
+            "inferred",
+            "central_freshness_unverified",
+            "handbook_read_selector",
+        )
+        if key in value
+    }
+
+
+def _handbook_consumption_candidates(
+    values: list[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    return [_handbook_consumption_card(item) for item in values[:2]]
+
+
 def handbook_string_list(
     value: list[str] | None,
     field: str,
@@ -6915,6 +7267,9 @@ _CENTRAL_HANDBOOK_CARD_FIELDS = frozenset(
         "summary",
         "work_domain",
         "domain_tags",
+        "transferable_application_contexts",
+        "origin_examples",
+        "person_specific_delta",
         "problem_types",
         "question_types",
         "future_use_questions",
@@ -7721,7 +8076,6 @@ def attach_local_design_member_refs(
             member["preferred_read"] = {
                 "resource_id": artifact_view_id,
                 "read_path": "local_agent_file_tools_preferred",
-                "central_fallback_resource_id": canonical_view_id,
                 "requires_exact_local_binding": True,
             }
         members.append(member)
@@ -7777,7 +8131,6 @@ def fuse_exact_artifact_candidate(
     binding: Mapping[str, Any],
 ) -> dict[str, Any]:
     fused = dict(local_candidate)
-    selector = dict(central_candidate.get("exact_selector", {}))
     source = central_candidate.get("source", {})
     source_metadata = (
         dict(source.get("metadata", {}))
@@ -7855,12 +8208,9 @@ def fuse_exact_artifact_candidate(
         "applicability": list(fused["applicability"]),
         "anti_applicability": list(fused["anti_applicability"]),
     }
-    fused["central_read_fallback"] = {
-        "resource_id": str(binding["canonical_view_id"]),
-        "exact_selector": selector,
-        "use_only_if": "exact_local_artifact_unavailable",
-    }
-    # The selector belongs to the cview fallback, never to the local aview.
+    # A fused local aview is always read with native Agent file tools. Keep
+    # central governance metadata for explanation and ranking, but expose no
+    # second read path that could bypass the richer local file capabilities.
     fused.pop("exact_selector", None)
     return fused
 
@@ -8565,6 +8915,32 @@ def background_discovery_reserve_seconds(total_seconds: float) -> float:
         max(1.0, total * 0.2),
         total * 0.5,
     )
+
+
+def earliest_route_due_epoch(
+    route_results: list[dict[str, Any]],
+) -> int:
+    """Return the earliest durable Route retry without scheduling discovery.
+
+    Route engines expose scheduling facts under ``remaining_due`` after they
+    finish a drain, and under ``due`` when the drain is idle.  Only their
+    explicit epoch is considered; arbitrary retry strings and event timing do
+    not gain authority over the generic background worker.
+    """
+
+    candidates: list[int] = []
+    for result in route_results:
+        for group_name in ("remaining_due", "due"):
+            group = result.get(group_name)
+            if not isinstance(group, dict):
+                continue
+            for value in group.values():
+                if not isinstance(value, dict):
+                    continue
+                due_epoch = int(value.get("next_due_at_epoch", 0) or 0)
+                if due_epoch > 0:
+                    candidates.append(due_epoch)
+    return min(candidates, default=0)
 
 
 def parse_optional_nonnegative_int(value: Any) -> int | None:

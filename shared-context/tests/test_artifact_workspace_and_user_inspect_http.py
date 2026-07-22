@@ -38,7 +38,7 @@ from shared_context.plugin.http_server import make_sidecar_server
 from shared_context.plugin.plugin_llm import LocalExtractionHints
 from shared_context.plugin.search_cache import CentralSearchResultCache
 from shared_context.plugin.sidecar import LocalSidecar, context_pack_load_state
-from test_user_handbook import control, user_proposal
+from test_user_handbook import user_proposal
 
 
 DIGEST = "sha256:" + "a" * 64
@@ -312,11 +312,12 @@ def _publish_shared_handbook_card(
     governance,
     owner: AuthenticatedPrincipal,
     *,
-    scope_ref: str,
     label: str,
 ) -> str:
-    scope = governance.scope_directory.get_governed_scope(scope_ref)
-    assert scope is not None
+    governance.user_knowledge_strategy.route_permissions.set_enabled(
+        owner,
+        True,
+    )
     proposal = user_proposal(
         governance.scope_directory,
         proposal_id=f"handbook-{label.casefold()}",
@@ -332,7 +333,7 @@ def _publish_shared_handbook_card(
         anchor=f"{label.casefold()} handbook anchor",
         work_domain="technology",
         problem_types=["communication_friction"],
-        question_types=["explain_term"],
+        question_types=["interpret_expression"],
     )
     decision = governance.user_knowledge_strategy._decision(
         "new",
@@ -345,21 +346,10 @@ def _publish_shared_handbook_card(
         decision,
     )
     canonical_id = str(receipt["canonical_resource_id"])
-    revision = int(receipt["accepted_canonical_revision"])
-    control(
-        governance.generated_repository,
+    governance.user_knowledge_strategy.finalize_commit(
+        proposal,
+        receipt,
         owner,
-        canonical_id,
-        "confirm",
-        exact_revision=revision,
-    )
-    control(
-        governance.generated_repository,
-        owner,
-        canonical_id,
-        "share",
-        exact_revision=revision,
-        scope=scope,
     )
     return canonical_id
 
@@ -714,13 +704,11 @@ def test_http_user_inspect_returns_design_and_handbook_planes_with_exact_acl_rea
         handbook_a = _publish_shared_handbook_card(
             governance,
             owner,
-            scope_ref=scope_a.scope_ref,
             label="VISIBLE_A",
         )
         _publish_shared_handbook_card(
             governance,
             owner,
-            scope_ref=scope_b.scope_ref,
             label="SECRET_B",
         )
         maintenance = governance.process_once(limit_per_route=20)
@@ -741,11 +729,11 @@ def test_http_user_inspect_returns_design_and_handbook_planes_with_exact_acl_rea
         assert [
             item["title"] for item in result["design_resources"]
         ] == ["VISIBLE_A_DESIGN_TITLE"]
-        assert [
+        assert sorted(
             item["title"] for item in result["handbook_cards"]
-        ] == ["VISIBLE_A_HANDBOOK_TITLE"]
+        ) == ["SECRET_B_HANDBOOK_TITLE", "VISIBLE_A_HANDBOOK_TITLE"]
         assert result["counts"]["visible_design_resources"] == 1
-        assert result["counts"]["visible_handbook_cards"] == 1
+        assert result["counts"]["visible_handbook_cards"] == 2
         assert result["counts"]["visible_projects"] == 1
         for plane_name in ("generic", "artifact", "design", "handbook"):
             plane = result["planes"][plane_name]
@@ -754,7 +742,8 @@ def test_http_user_inspect_returns_design_and_handbook_planes_with_exact_acl_rea
             assert "truncated" in plane
             assert "catalog_version" in plane
         serialized = json.dumps(result, ensure_ascii=False)
-        assert "SECRET_B" not in serialized
+        assert "SECRET_B_DESIGN_TITLE" not in serialized
+        assert "SECRET_B_HANDBOOK_TITLE" in serialized
 
         selected_design = result["design_resources"][0]
         assert selected_design["resource_id"] == design_a
@@ -769,7 +758,11 @@ def test_http_user_inspect_returns_design_and_handbook_planes_with_exact_acl_rea
         )
         assert exact_design["status"] == "ok"
 
-        selected_handbook = result["handbook_cards"][0]
+        selected_handbook = next(
+            item
+            for item in result["handbook_cards"]
+            if item["resource_id"] == handbook_a
+        )
         assert selected_handbook["resource_id"] == handbook_a
         assert "exact_selector" not in selected_handbook
         handbook_selector = selected_handbook["handbook_read_selector"]
@@ -800,7 +793,8 @@ def test_http_user_inspect_returns_design_and_handbook_planes_with_exact_acl_rea
             {"target_user_id": owner.user_id, "limit": 20},
         )
         b_serialized = json.dumps(b_result, ensure_ascii=False)
-        assert "VISIBLE_A" not in b_serialized
+        assert "VISIBLE_A_DESIGN_TITLE" not in b_serialized
+        assert "VISIBLE_A_HANDBOOK_TITLE" in b_serialized
         assert "SECRET_B_DESIGN_TITLE" in b_serialized
         assert "SECRET_B_HANDBOOK_TITLE" in b_serialized
     finally:
@@ -879,7 +873,7 @@ def test_http_user_inspect_keeps_healthy_planes_when_one_plane_fails(
                 "candidate_scanned": 0,
                 "truncated": False,
                 "catalog_version": "handbook-inspect",
-                "index_kind": "user_collaboration_handbook_index.v8",
+                "index_kind": "user_collaboration_handbook_index.v10",
             },
         )
 
@@ -1208,10 +1202,12 @@ def test_load_current_project_rules_runs_route1_sync_search_and_pack(
             str(item.get("resource_id", "")).startswith("aview_")
             and item.get("candidate_identity")
             == "exact_local_artifact_with_canonical_governance"
-            and dict(item.get("central_read_fallback", {}))
-            .get("exact_selector", {})
-            .get("plane")
-            == "artifact"
+            and str(
+                dict(item.get("canonical_governance", {})).get(
+                    "canonical_view_id", ""
+                )
+            ).startswith("cview_")
+            and "central_read_fallback" not in item
             for item in result["resources"]
         )
         assert result["load_status"] == "local_read_required"
@@ -1298,9 +1294,7 @@ def test_same_endpoint_artifact_in_another_workspace_uses_native_absolute_path(
             if item.get("source_display") == "AGENTS.md"
         )
         assert candidate["resource_id"].startswith("aview_")
-        assert candidate["central_read_fallback"]["resource_id"].startswith(
-            "cview_"
-        )
+        assert "central_read_fallback" not in candidate
 
         inspected = sidecar.inspect_context_resource(
             candidate["resource_id"],
@@ -1486,10 +1480,10 @@ def test_route1_three_real_questions_hit_exact_cviews_and_load_boundaries(
             local_hit = next(
                 item
                 for item in fused["resources"]
-                if dict(item.get("central_read_fallback", {})).get(
-                    "exact_selector"
+                if dict(item.get("canonical_governance", {})).get(
+                    "canonical_view_id"
                 )
-                == central_hit["exact_selector"]
+                == central_hit["resource_id"]
             )
             assert local_hit["resource_id"].startswith("aview_")
             assert local_hit["candidate_identity"] == (

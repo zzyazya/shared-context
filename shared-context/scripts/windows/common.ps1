@@ -3,6 +3,72 @@ param()
 $ErrorActionPreference = "Stop"
 $Script:ProjectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\..")).Path
 
+function Resolve-SharedContextPythonExecutable {
+  $configured = [string] $env:SHARED_CONTEXT_PYTHON
+  if (-not [string]::IsNullOrWhiteSpace($configured)) {
+    $candidate = [Environment]::ExpandEnvironmentVariables($configured.Trim().Trim('"'))
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+      return (Resolve-Path -LiteralPath $candidate).Path
+    }
+    $configuredCommand = Get-Command $candidate -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($configuredCommand) {
+      return [string] $configuredCommand.Source
+    }
+    throw "SHARED_CONTEXT_PYTHON does not resolve to an executable: $configured"
+  }
+  $command = Get-Command python -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $command) {
+    throw "Python 3.11 or newer is required. Install Python and ensure python.exe is available on PATH, or set SHARED_CONTEXT_PYTHON."
+  }
+  return [string] $command.Source
+}
+
+$Script:PythonExecutable = Resolve-SharedContextPythonExecutable
+
+function Invoke-SharedContextPython {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string[]] $Arguments,
+    [string] $FailureMessage = "Python command failed"
+  )
+  & $Script:PythonExecutable @Arguments
+  $exitCode = $LASTEXITCODE
+  if ($null -eq $exitCode) {
+    $exitCode = 0
+  }
+  if ($exitCode -ne 0) {
+    throw "$FailureMessage (python=$Script:PythonExecutable, exit_code=$exitCode)"
+  }
+}
+
+function Initialize-SharedContextPythonEnvironment {
+  Invoke-SharedContextPython -Arguments @(
+    "-c",
+    "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 'shared-context requires Python 3.11 or newer')"
+  ) -FailureMessage "Unsupported Python runtime"
+
+  & $Script:PythonExecutable -m pip --version
+  $pipExitCode = $LASTEXITCODE
+  if ($null -eq $pipExitCode) {
+    $pipExitCode = 0
+  }
+  if ($pipExitCode -ne 0) {
+    Write-Host "pip is missing; bootstrapping it with ensurepip..."
+    Invoke-SharedContextPython -Arguments @(
+      "-m", "ensurepip", "--upgrade"
+    ) -FailureMessage "Unable to bootstrap pip for shared-context"
+  }
+
+  Invoke-SharedContextPython -Arguments @(
+    "-m", "pip", "install", "--disable-pip-version-check", "-e", "."
+  ) -FailureMessage "Unable to install shared-context and its Python dependencies"
+
+  Invoke-SharedContextPython -Arguments @(
+    "-c",
+    "import importlib.util; required=('jsonschema','mcp','orjson','shared_context'); missing=[name for name in required if importlib.util.find_spec(name) is None]; raise SystemExit('missing runtime dependencies: ' + ', '.join(missing) if missing else 0)"
+  ) -FailureMessage "shared-context runtime dependency verification failed"
+}
+
 function Resolve-SharedContextAbsolutePath {
   param(
     [Parameter(Mandatory = $true)]
@@ -117,11 +183,7 @@ function Invoke-SharedContext {
     } else {
       $env:PYTHONPATH = $srcPath
     }
-    python -m shared_context.cli @Args
-    $exitCode = $LASTEXITCODE
-    if ($exitCode -ne 0) {
-      throw "shared-context command failed with exit code $exitCode"
-    }
+    Invoke-SharedContextPython -Arguments (@("-m", "shared_context.cli") + $Args) -FailureMessage "shared-context command failed"
   } finally {
     $env:PYTHONPATH = $previousPythonPath
     Pop-Location

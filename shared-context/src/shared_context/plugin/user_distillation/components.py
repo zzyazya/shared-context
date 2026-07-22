@@ -29,6 +29,18 @@ def knowledge_card_from_local_asset(
         source_workspace_ids=[
             str(item) for item in manifest.get("source_workspace_ids", [])
         ],
+        transferable_application_contexts=[
+            str(item)
+            for item in manifest.get(
+                "transferable_application_contexts", []
+            )
+        ],
+        origin_examples=[
+            str(item) for item in manifest.get("origin_examples", [])
+        ],
+        person_specific_delta=str(
+            manifest.get("person_specific_delta", "")
+        ),
         domain_tags=[str(item) for item in manifest.get("domain_tags", [])],
         problem_types=[str(item) for item in manifest.get("problem_types", [])],
         question_types=[

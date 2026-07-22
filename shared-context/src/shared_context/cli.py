@@ -29,9 +29,14 @@ from .installer import (
     uninstall_all_agent_mcp,
 )
 from .plugin.prompt import prompt_user_id
-from .plugin.sidecar import LocalSidecar
 from .service_manager import all_status, service_status, start_all, start_service, stop_all, stop_service
 from .contracts.utils import to_plain
+
+
+# Infrastructure-only commands must remain importable before optional/runtime
+# dependencies are installed.  Business commands resolve the heavy Sidecar
+# graph only when they actually need it.  Tests may replace this factory.
+LocalSidecar: Any = None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -46,14 +51,16 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(to_plain(result), ensure_ascii=False, indent=2))
         return 0 if is_success_status(str(result.get("status", "ok"))) else 1
     try:
-        sidecar = (
-            None
-            if is_sidecar_independent_command(args)
-            else LocalSidecar(
+        if is_sidecar_independent_command(args):
+            sidecar = None
+        else:
+            sidecar_factory = LocalSidecar
+            if sidecar_factory is None:
+                from .plugin.sidecar import LocalSidecar as sidecar_factory
+            sidecar = sidecar_factory(
                 Path(args.home) if args.home else None,
                 Path(args.team_home) if args.team_home else None,
             )
-        )
         result = dispatch(args, sidecar)
     except (RuntimeError, ValueError) as exc:
         result = cli_runtime_error_result(exc)

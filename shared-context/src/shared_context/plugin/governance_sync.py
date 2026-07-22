@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 from typing import Any, Callable, Mapping, Protocol
 from urllib.error import HTTPError, URLError
@@ -744,9 +745,17 @@ def classify_sync_failure(exc: Exception) -> tuple[str, str]:
     if isinstance(exc, (PermissionError,)):
         return "authorization_failed", f"{type(exc).__name__}:{exc}"
     if isinstance(exc, HTTPError):
+        reason = f"HTTPError:{exc.code}"
+        try:
+            payload = json.loads(exc.read().decode("utf-8"))
+            detail = str(payload.get("error") or payload.get("reason") or "").strip()
+            if detail:
+                reason = f"{reason}:{detail}"
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            pass
         if int(exc.code) in {401, 403}:
-            return "authorization_failed", f"HTTPError:{exc.code}"
-        return "central_error", f"HTTPError:{exc.code}"
+            return "authorization_failed", reason
+        return "central_error", reason
     if isinstance(exc, (GovernanceSyncUnavailableError, URLError, TimeoutError, ConnectionError)):
         return "central_unavailable", f"{type(exc).__name__}:{exc}"
     return "sync_failed", f"{type(exc).__name__}:{exc}"

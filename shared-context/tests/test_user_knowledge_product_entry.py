@@ -32,7 +32,12 @@ from shared_context.plugin.sidecar import (
 )
 from shared_context.plugin.user_distillation.control import USER_ROUTE_SCOPE
 from shared_context.plugin.user_distillation.storage import canonical_json
-from test_user_handbook import process, setup_handbook, user_proposal
+from test_user_handbook import (
+    canonical_projection,
+    process,
+    setup_handbook,
+    user_proposal,
+)
 
 
 def method_card(label: str = "初始") -> dict[str, Any]:
@@ -44,12 +49,42 @@ def method_card(label: str = "初始") -> dict[str, Any]:
         "content_body": (
             f"# Unity 低缺陷架构方法（{label}）\n\n"
             f"## 步骤\n{label}阶段先横向与纵向调研，再分层实现。\n\n"
-            "## 质量门\n逐层验证依赖、边界和结果。"
+            "## 质量门\n逐层验证依赖、边界和结果。\n\n"
+            "## 停止条件\n核心路径和边界验证全部通过。\n\n"
+            "## 个人归属依据\nowner 多次按调研、分层实现和逐层验证推进。"
         ),
+        "person_specific_delta": (
+            "owner 会把横纵向调研、分层实现和逐层验证组合成固定闭环。"
+        ),
+        "transferable_application_contexts": ["Unity 架构设计"],
+        "origin_examples": ["Unity 功能开发"],
         "future_use_questions": ["怎样设计 Unity 架构来减少 Bug？"],
         "problem_types": ["architecture_quality"],
         "question_types": ["apply_method"],
     }
+
+
+def project_owner_handbook_scope(
+    sidecar: LocalSidecar,
+    principal: AuthenticatedPrincipal,
+) -> None:
+    authority = GovernedScopeDirectory(
+        ContextPaths(
+            sidecar.paths.root / "test-central-scope-authority",
+            sidecar.paths.team_root,
+        )
+    )
+    authority.resolve_owner_private_scope(principal)
+    authority.resolve_owner_team_handbook_scope(principal)
+    snapshot = authority.collect_authorized_governed_scopes(
+        principal,
+        "read",
+    )
+    sidecar.scope_directory.replace_central_authorized_snapshot(
+        principal,
+        snapshot["items"],
+        source_catalog_revision=snapshot["catalog_revision"],
+    )
 
 
 def rpc_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -67,6 +102,66 @@ def rpc_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     return response["result"]["structuredContent"]
 
 
+def test_mcp_consumes_exact_local_method_as_structured_answer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    team = tmp_path / "team"
+    bootstrap = LocalSidecar(home, team)
+    identity = bootstrap.state.register_identity("gz1001", team_id="team-a")
+    bootstrap.state.save_policies(
+        LocalPolicies(
+            upload_enabled=False,
+            team_broker_enabled=False,
+            distill_enabled=False,
+        )
+    )
+    project_owner_handbook_scope(
+        bootstrap,
+        AuthenticatedPrincipal.from_identity(identity),
+    )
+    monkeypatch.setenv("SHARED_CONTEXT_HOME", str(home))
+    monkeypatch.setenv("SHARED_CONTEXT_TEAM_HOME", str(team))
+
+    taught = rpc_call(
+        "manage_user_knowledge_tool",
+        {
+            "command_id": "mcp-consume-teach",
+            "operation": "teach",
+            "requested_resource_type": "user_method_playbook",
+            "draft_card": method_card("消费测试"),
+        },
+    )
+    assert taught["outcome"] == "completed"
+    LocalSidecar(home, team).local_user_handbook.maintenance_rebuild_if_needed(
+        identity.user_id
+    )
+
+    consumed = rpc_call(
+        "consume_user_handbook_tool",
+        {
+            "owner_user_id": identity.user_id,
+            "question_type": "apply_method",
+            "text": "他怎样设计 Unity 架构来减少 Bug？",
+            "terms": ["Unity", "架构"],
+        },
+    )
+
+    assert consumed["status"] == "partial"
+    assert consumed["answer_schema"] == "user_handbook_apply_method.v1"
+    assert consumed["answer"]["steps"] == [
+        "消费测试阶段先横向与纵向调研，再分层实现。"
+    ]
+    assert consumed["answer"]["quality_gates"] == [
+        "逐层验证依赖、边界和结果。"
+    ]
+    assert consumed["raw_card_body_returned"] is False
+    assert consumed["selected_card"]["handbook_read_selector"][
+        "source"
+    ] == "local"
+
+
 def test_mcp_owner_entry_teach_correct_confirm_when_automatic_distillation_is_off(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -74,7 +169,7 @@ def test_mcp_owner_entry_teach_correct_confirm_when_automatic_distillation_is_of
     home = tmp_path / "home"
     team = tmp_path / "team"
     bootstrap = LocalSidecar(home, team)
-    bootstrap.state.register_identity("gz1001", team_id="team-a")
+    identity = bootstrap.state.register_identity("gz1001", team_id="team-a")
     bootstrap.state.save_policies(
         LocalPolicies(
             route_enabled=True,
@@ -82,6 +177,10 @@ def test_mcp_owner_entry_teach_correct_confirm_when_automatic_distillation_is_of
             team_broker_enabled=False,
             distill_enabled=False,
         )
+    )
+    project_owner_handbook_scope(
+        bootstrap,
+        AuthenticatedPrincipal.from_identity(identity),
     )
     secret_owner_text = "OWNER_TEXT_MUST_NOT_ENTER_AUDIT"
     review_sentinel = "LOCAL_REVIEW_BODY_SENTINEL_31F2"
@@ -100,7 +199,7 @@ def test_mcp_owner_entry_teach_correct_confirm_when_automatic_distillation_is_of
             "draft_card": taught_card,
         },
     )
-    assert taught["outcome"] == "completed"
+    assert taught["outcome"] == "completed", taught.get("reason")
     local_id = taught["allocated_local_resource_id"]
 
     reviewed = rpc_call(
@@ -211,8 +310,6 @@ def test_owner_mcp_contract_exposes_all_controls_but_no_identity_override() -> N
         "correct",
         "review",
         "confirm",
-        "share",
-        "unshare",
         "revoke",
         "delete",
         "delete_evidence",
@@ -227,7 +324,6 @@ def test_owner_mcp_contract_exposes_all_controls_but_no_identity_override() -> N
         "scope_ref",
         "expected_acl_version",
         "expected_scope_lifecycle_epoch",
-        "expected_grant_id",
         "evidence_claim_ids",
         "expected_ledger_revisions",
         "affected_card_controls",
@@ -510,16 +606,18 @@ def test_http_owner_command_retry_reexecutes_retryable_and_enforces_origin_endpo
 
         governance = broker.governance_control_plane
         governance.user_knowledge_strategy.analyzer = (
-            lambda payload, _max_completion_tokens: {
-                "decision": "new",
-                "candidate_canonical_resource_id": "",
-                "canonical_content": str(
-                    dict(payload["proposal"]).get(
-                        "proposed_content_body", ""
-                    )
-                ),
-                "reason": "test_central_new_http_retry_card",
-            }
+                lambda payload, _max_completion_tokens: {
+                    "decision": "new",
+                    "route_classification": "person_knowledge",
+                    "candidate_canonical_resource_id": "",
+                    "canonical_content": str(
+                        dict(payload["proposal"]).get(
+                            "proposed_content_body", ""
+                        )
+                    ),
+                    "canonical_projection": canonical_projection(payload),
+                    "reason": "test_central_new_http_retry_card",
+                }
         )
         created = process(
             governance.proposal_engine,
@@ -817,6 +915,10 @@ def test_background_purge_retries_ack_and_is_not_blocked_by_reconcile_throttle(
     identity = sidecar.state.register_identity("gz1001", team_id="team-a")
     sidecar.state.save_policies(
         LocalPolicies(upload_enabled=False, team_broker_enabled=False, distill_enabled=False)
+    )
+    project_owner_handbook_scope(
+        sidecar,
+        AuthenticatedPrincipal.from_identity(identity),
     )
     taught = sidecar.manage_user_knowledge(
         "purge-teach",

@@ -13,7 +13,7 @@ try {
   # package/schema contract.  Stopping services does not reset or remove any
   # local or central data.
   & "$PSScriptRoot\stop_services.ps1" -Mode all
-  python -m pip install -e .
+  Initialize-SharedContextPythonEnvironment
   Invoke-SharedContext config init --project-root $Script:ProjectRoot --overwrite
   if ($Target -eq "codex-snippet") {
     Invoke-SharedContext mcp install --target codex-snippet --path "$Script:ProjectRoot\shared-context-codex-mcp.toml"

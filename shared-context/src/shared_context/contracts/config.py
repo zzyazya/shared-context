@@ -40,7 +40,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "user_daily_output_tokens": 80_000,
         "user_triage_calls_per_cycle": 2,
         "user_deep_calls_per_cycle": 2,
-        "user_input_tokens_per_cycle": 48_000,
+        "user_input_tokens_per_cycle": 96_000,
         "user_output_tokens_per_cycle": 12_000,
         "explicit_owner_daily_calls": 8,
         "explicit_owner_daily_input_tokens": 320_000,
@@ -87,7 +87,7 @@ LLM_BUDGET_ENV_FIELDS: dict[str, tuple[str, int | bool]] = {
     ),
     "user_input_tokens_per_cycle": (
         "SHARED_CONTEXT_USER_DISTILLATION_INPUT_TOKENS_PER_CYCLE",
-        48_000,
+        96_000,
     ),
     "user_output_tokens_per_cycle": (
         "SHARED_CONTEXT_USER_DISTILLATION_OUTPUT_TOKENS_PER_CYCLE",

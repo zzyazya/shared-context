@@ -17,7 +17,10 @@ from ..contracts.governance import (
     GovernedScopeDirectory,
 )
 from ..contracts.identity import validate_user_id
-from ..contracts.handbook import USER_HANDBOOK_READ_SELECTOR_VERSION
+from ..contracts.handbook import (
+    CENTRAL_USER_HANDBOOK_INDEX_VERSION,
+    USER_HANDBOOK_READ_SELECTOR_VERSION,
+)
 from ..contracts.paths import ContextPaths
 from ..contracts.query import (
     SEARCH_DOCUMENT_MAX_TERMS,
@@ -40,9 +43,10 @@ from .generated_assets import (
 )
 from .commit_coordinator import CommitRecoveryError
 from .user_knowledge import USER_ROUTE_SCOPE
+from .user_route_permissions import UserDistillationRoutePermissionStore
 
 
-HANDBOOK_INDEX_SCHEMA = "user_collaboration_handbook_index.v8"
+HANDBOOK_INDEX_SCHEMA = CENTRAL_USER_HANDBOOK_INDEX_VERSION
 HANDBOOK_QUERY_LIMIT = 20
 HANDBOOK_SEARCH_CANDIDATE_BUDGET = 256
 HANDBOOK_SEARCH_MAX_QUERY_TERMS = SEARCH_QUERY_MAX_TERMS
@@ -56,7 +60,7 @@ HANDBOOK_QUERY_MAX_VALUE_BYTES = 480
 HANDBOOK_INDEX_DOCUMENT_MAX_BYTES = 512_000
 HANDBOOK_QUESTION_TYPES = frozenset(
     {
-        "explain_term",
+        "interpret_expression",
         "compare_term_senses",
         "understand_judgment",
         "apply_method",
@@ -230,6 +234,7 @@ class UserCollaborationHandbook:
         *,
         generated_repository: CentralGeneratedAssetRepository,
         scope_directory: GovernedScopeDirectory,
+        route_permissions: UserDistillationRoutePermissionStore | None = None,
         reranker: HandbookReranker | None = None,
         component_resolver: MethodComponentResolver | None = None,
     ) -> None:
@@ -238,6 +243,9 @@ class UserCollaborationHandbook:
         self.scope_directory = scope_directory
         self.reranker = reranker
         self.component_resolver = component_resolver
+        self.route_permissions = route_permissions or (
+            UserDistillationRoutePermissionStore(self.paths)
+        )
         self.store = JsonStore(self.paths)
         self.index_state_path = self.paths.team_root / "indexes" / "user-handbook" / "state.json"
 
@@ -350,13 +358,19 @@ class UserCollaborationHandbook:
                         structured = self._index_revision_projection(
                             revision_manifest
                         )
+                        # Primary Handbook recall is built only from governed
+                        # person-search projections.  The exact Markdown body
+                        # and origin examples remain readable metadata, but
+                        # must not create thousands of project-local terms or
+                        # make a source Route name dominate person recall.
                         lexical_values: list[Any] = [
-                            content,
                             metadata.get("summary", ""),
                         ]
                         for key in (
                             "title",
                             "surface_terms",
+                            "transferable_application_contexts",
+                            "person_specific_delta",
                             "domain_tags",
                             "problem_types",
                             "question_types",
@@ -769,11 +783,16 @@ class UserCollaborationHandbook:
             raise UserHandbookConflictError("handbook_exact_revision_hash_conflict")
         owner_user_id = self._manifest_owner(manifest)
         is_owner = owner_user_id == principal.user_id
+        if not is_owner and not self.route_permissions.is_enabled(
+            owner_user_id,
+            principal.team_id,
+        ):
+            raise UserHandbookAuthorizationError(
+                "owner_disabled_user_distillation_route"
+            )
         heads = self.repository.get_heads(canonical_resource_id)
         grant_state = ""
         if not is_owner:
-            if access.get("confirmation_state") != "owner_confirmed":
-                raise UserHandbookAuthorizationError("handbook_owner_confirmation_required")
             if not scope_ref or not grant_id:
                 raise UserHandbookAuthorizationError("handbook_scope_and_grant_required")
             head_grant = dict(dict(heads.get("latest_shared", {})).get(grant_id, {}))
@@ -851,7 +870,7 @@ class UserCollaborationHandbook:
                 "grant_state": grant_state,
                 "inferred": access.get("confirmation_state") != "owner_confirmed",
                 "inferred_notice": (
-                    "owner_private_inferred_not_owner_confirmed"
+                    "system_inferred_from_work_evidence"
                     if access.get("confirmation_state") != "owner_confirmed"
                     else ""
                 ),
@@ -905,6 +924,7 @@ class UserCollaborationHandbook:
         if operation not in {
             "availability",
             "summary",
+            "person_specific_delta",
             "search",
             "line_range",
             "full_text",
@@ -1263,19 +1283,16 @@ class UserCollaborationHandbook:
         principal: AuthenticatedPrincipal,
         query: HandbookQuery,
     ) -> list[str]:
-        if (
-            principal.user_id == query.owner_user_id
-            and not query.governed_scope_ref
-        ):
-            return [f"owner:{query.owner_user_id}"]
+        partitions: list[str] = []
+        if principal.user_id == query.owner_user_id and not query.governed_scope_ref:
+            partitions.append(f"owner:{query.owner_user_id}")
         authorized = self.scope_directory.collect_authorized_governed_scopes(
             principal,
             "read",
         )
         items = authorized.get("items", [])
         if not isinstance(items, list):
-            return []
-        partitions: list[str] = []
+            return sorted(set(partitions))
         for raw in items:
             if not isinstance(raw, Mapping):
                 continue
@@ -1361,7 +1378,15 @@ class UserCollaborationHandbook:
         ):
             return None
         is_owner = owner_user_id == principal.user_id
+        if not is_owner and not self.route_permissions.is_enabled(
+            owner_user_id,
+            principal.team_id,
+        ):
+            return None
+        partition_kind = str(dict(projection.get("acl_partition", {})).get("kind", ""))
         owner_private_view = (
+            partition_kind == "owner_private"
+            and
             is_owner
             and bool(query.owner_user_id)
             and not query.governed_scope_ref
@@ -1406,8 +1431,6 @@ class UserCollaborationHandbook:
         ):
             return None
         confirmation = str(access.get("confirmation_state", "inferred"))
-        if shared_view and confirmation != "owner_confirmed":
-            return None
         if owner_private_view and not query.include_inferred and confirmation != "owner_confirmed":
             return None
         if shared_view:
@@ -1564,6 +1587,13 @@ class UserCollaborationHandbook:
             "summary": revision.get("summary", ""),
             "work_domain": revision.get("work_domain", ""),
             "domain_tags": list(revision.get("domain_tags", [])),
+            "transferable_application_contexts": list(
+                revision.get("transferable_application_contexts", [])
+            ),
+            "origin_examples": list(revision.get("origin_examples", [])),
+            "person_specific_delta": revision.get(
+                "person_specific_delta", ""
+            ),
             "problem_types": list(revision.get("problem_types", [])),
             "question_types": list(revision.get("question_types", [])),
             "future_use_questions": list(revision.get("future_use_questions", [])),
@@ -1587,7 +1617,7 @@ class UserCollaborationHandbook:
             },
             "inferred": card.confirmation_state != "owner_confirmed",
             "inferred_notice": (
-                "owner_private_inferred_not_owner_confirmed"
+                "system_inferred_from_work_evidence"
                 if card.confirmation_state != "owner_confirmed"
                 else ""
             ),
@@ -1893,6 +1923,26 @@ class UserCollaborationHandbook:
                 ],
                 30,
             ),
+            "transferable_application_contexts": self._strings(
+                manifest.get(
+                    "transferable_application_contexts",
+                    search.get("transferable_application_contexts", []),
+                ),
+                12,
+            ),
+            "origin_examples": self._strings(
+                manifest.get(
+                    "origin_examples",
+                    search.get("origin_examples", []),
+                ),
+                12,
+            ),
+            "person_specific_delta": str(
+                manifest.get(
+                    "person_specific_delta",
+                    search.get("person_specific_delta", ""),
+                )
+            )[:600],
             "problem_types": self._strings(manifest.get("problem_types", search.get("problem_types", [])), 20),
             "question_types": self._strings(manifest.get("question_types", search.get("question_types", [])), 20),
             "future_use_questions": self._strings(manifest.get("future_use_questions", []), 10),
@@ -1957,6 +2007,26 @@ class UserCollaborationHandbook:
                 ],
                 30,
             ),
+            "transferable_application_contexts": self._strings(
+                manifest.get(
+                    "transferable_application_contexts",
+                    search.get("transferable_application_contexts", []),
+                ),
+                12,
+            ),
+            "origin_examples": self._strings(
+                manifest.get(
+                    "origin_examples",
+                    search.get("origin_examples", []),
+                ),
+                12,
+            ),
+            "person_specific_delta": str(
+                manifest.get(
+                    "person_specific_delta",
+                    search.get("person_specific_delta", ""),
+                )
+            )[:600],
             "problem_types": self._strings(
                 manifest.get(
                     "problem_types",
@@ -1992,6 +2062,7 @@ class UserCollaborationHandbook:
             "owner_user_id",
             "title",
             "summary",
+            "person_specific_delta",
             "work_domain",
             "candidate_anchor",
             "claim_basis",
@@ -2001,6 +2072,8 @@ class UserCollaborationHandbook:
         )
         allowed_arrays = (
             "domain_tags",
+            "transferable_application_contexts",
+            "origin_examples",
             "problem_types",
             "question_types",
             "future_use_questions",
@@ -2132,7 +2205,7 @@ class UserCollaborationHandbook:
     @staticmethod
     def _types_for_question(question_type: str) -> set[str]:
         return {
-            "explain_term": {"user_lexicon_entry"},
+            "interpret_expression": {"user_lexicon_entry"},
             "compare_term_senses": {"user_lexicon_entry", "user_judgment_lens"},
             "understand_judgment": {"user_judgment_lens", "user_lexicon_entry"},
             "apply_method": {"user_method_playbook", "user_judgment_lens", "user_lexicon_entry"},
@@ -2298,6 +2371,8 @@ def _handbook_revision_posting_terms(
     lexical = sparse_search_document_terms(
         [
             [revision.get("title", ""), revision.get("surface_terms", [])],
+            revision.get("transferable_application_contexts", []),
+            revision.get("person_specific_delta", ""),
             [
                 revision.get("work_domain", ""),
                 revision.get("domain_tags", []),

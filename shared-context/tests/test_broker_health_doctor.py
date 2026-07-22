@@ -79,7 +79,7 @@ def test_broker_health_publishes_current_build_and_schema_contracts(
         "user_handbook_read_selector": USER_HANDBOOK_READ_SELECTOR_VERSION,
         "user_inspect": CENTRAL_USER_INSPECT_SCHEMA_VERSION,
         "user_knowledge_canonical": (
-            "user_knowledge_canonical_maintenance.v2"
+            "user_knowledge_canonical_maintenance.v3"
         ),
         "maintenance_job": MAINTENANCE_JOB_SCHEMA_VERSION,
         "exact_resource_selector": EXACT_RESOURCE_SELECTOR_VERSION,

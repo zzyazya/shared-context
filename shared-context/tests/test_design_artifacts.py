@@ -330,6 +330,7 @@ def test_local_sidecar_backfills_codex_design_documents_into_route2_artifacts(
         workspace=workspace,
         lookback_days=30,
         policy_epoch="route2-history-artifact-regression",
+        boundary_at=workspace.enabled_at,
     )
     first = sidecar.conversation_runtime.reconcile(
         route_scope="design_thinking",
@@ -841,11 +842,6 @@ def test_invalid_artifact_item_does_not_retry_valid_batch_sibling(monkeypatch, t
         return {"results": results}
 
     monkeypatch.setattr("shared_context.plugin.design_thinking.artifacts.design_artifact_batch_json", batch)
-    monkeypatch.setattr(
-        "shared_context.plugin.design_thinking.artifacts.repair_design_artifact_json",
-        lambda _payload: {"artifact_disposition": "still_invalid"},
-    )
-
     result = DesignArtifactIndexer(
         state,
         artifact_registry=LocalArtifactRegistry(state.paths.root),

@@ -2262,6 +2262,60 @@ class WindowActivityTracker:
         allow_recent_agent: str = "",
         allow_recent_through_observed_order: int = 0,
     ) -> dict[str, Any]:
+        """Admit discovery only when every activity signal is quiet.
+
+        A bounded anonymous activity guard is intentionally conservative for
+        producing a new long-silence opportunity: without a reliable window
+        identity the producer cannot prove that the observed window is quiet.
+        Already-durable Route work uses :meth:`durable_work_admission`
+        instead; recent activity alone must not strand a committed queue for
+        four hours.
+        """
+
+        return self._workspace_admission(
+            workspace_id,
+            now_epoch=now_epoch,
+            allow_recent_agent=allow_recent_agent,
+            allow_recent_through_observed_order=(
+                allow_recent_through_observed_order
+            ),
+            recent_unreliable_activity_blocks=True,
+            admission_kind="background_discovery",
+        )
+
+    def durable_work_admission(
+        self,
+        workspace_id: str,
+        *,
+        now_epoch: int | None = None,
+    ) -> dict[str, Any]:
+        """Admit already-durable work unless an operation may still run.
+
+        ``recent_unreliable_activity`` proves only that an anonymous Hook was
+        observed.  It is useful for deciding whether a *new* silence event may
+        be produced, but it is not proof of an active operation and therefore
+        cannot block work that already has a durable task and retry contract.
+        Reliable active windows and every unknown-liveness state remain
+        fail-closed.
+        """
+
+        return self._workspace_admission(
+            workspace_id,
+            now_epoch=now_epoch,
+            recent_unreliable_activity_blocks=False,
+            admission_kind="durable_route_work",
+        )
+
+    def _workspace_admission(
+        self,
+        workspace_id: str,
+        *,
+        now_epoch: int | None = None,
+        allow_recent_agent: str = "",
+        allow_recent_through_observed_order: int = 0,
+        recent_unreliable_activity_blocks: bool,
+        admission_kind: str,
+    ) -> dict[str, Any]:
         now_value = int(time.time()) if now_epoch is None else int(now_epoch)
         with self._transaction() as db:
             newly_unknown = self._mark_stale_operations_unknown(db, now_value)
@@ -2319,16 +2373,23 @@ class WindowActivityTracker:
         allowed = (
             active_count == 0
             and unknown_count == 0
-            and recent_guard_count == 0
+            and (
+                recent_guard_count == 0
+                or not recent_unreliable_activity_blocks
+            )
         )
         return {
             "allowed": allowed,
+            "admission_kind": admission_kind,
             "workspace_id": workspace_id,
             "active_window_count": active_count,
             "operation_liveness_unknown_count": unknown_count,
             "unknown_window_count": unknown_window_count,
             "unknown_guard_count": unknown_guard_count,
             "recent_unreliable_activity_count": recent_guard_count,
+            "recent_unreliable_activity_blocks": (
+                recent_unreliable_activity_blocks
+            ),
             "reason": (
                 "window_operation_active"
                 if active_count
@@ -2336,6 +2397,7 @@ class WindowActivityTracker:
                 if unknown_count
                 else "recent_unreliable_activity"
                 if recent_guard_count
+                and recent_unreliable_activity_blocks
                 else "background_admitted"
             ),
             "newly_unknown_stale_operation_count": newly_unknown,

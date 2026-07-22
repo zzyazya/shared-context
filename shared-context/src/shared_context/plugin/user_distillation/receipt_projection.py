@@ -87,7 +87,7 @@ class UserGeneratedReceiptProjector:
         if (
             not isinstance(proposal.route_payload, dict)
             or proposal.route_payload.get("schema_version")
-            != "user_knowledge_change.v1"
+            != "user_knowledge_change.v2"
         ):
             raise ValueError("user_receipt_projection_schema_mismatch")
 

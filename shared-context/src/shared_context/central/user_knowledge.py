@@ -33,7 +33,9 @@ from .generated_assets import (
     CentralGeneratedAssetRepository,
     GeneratedRouteDecision,
     GeneratedRouteStrategy,
+    generated_command_payload_hash,
 )
+from .user_route_permissions import UserDistillationRoutePermissionStore
 from .steward_llm import (
     central_user_knowledge_input_upper_bound,
     central_user_knowledge_json,
@@ -41,8 +43,22 @@ from .steward_llm import (
 
 
 USER_ROUTE_SCOPE = "user_distillation"
-USER_PROPOSAL_SCHEMA = "user_knowledge_change.v1"
-USER_DECISIONS = {"new", "evolve", "duplicate", "new_sense", "conflict", "supersede"}
+USER_PROPOSAL_SCHEMA = "user_knowledge_change.v2"
+USER_DECISIONS = {
+    "new",
+    "evolve",
+    "duplicate",
+    "new_sense",
+    "conflict",
+    "supersede",
+    "reclassify",
+}
+USER_CARD_QUERY_INTENTS = {
+    "user_lexicon_entry": "interpret_expression",
+    "user_judgment_lens": "understand_judgment",
+    "user_method_playbook": "apply_method",
+    "user_collaboration_protocol": "collaborate_with",
+}
 CENTRAL_REPLAY_RESULT_RETENTION_DAYS = 14
 CENTRAL_REPLAY_RELATION_KINDS = frozenset(
     {
@@ -124,10 +140,13 @@ USER_MANIFEST_FIELDS = frozenset(
         "resource_type",
         "title",
         "summary",
+        "person_specific_delta",
         "work_domain",
         "candidate_anchor",
         "governed_scope_applications",
         "domain_tags",
+        "transferable_application_contexts",
+        "origin_examples",
         "problem_types",
         "question_types",
         "future_use_questions",
@@ -826,12 +845,16 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
         repository: CentralGeneratedAssetRepository,
         *,
         scope_directory: GovernedScopeDirectory,
+        route_permissions: UserDistillationRoutePermissionStore | None = None,
         analyzer: UserStewardCallable | None = None,
         budget: CentralUserBudgetLedger | None = None,
         top_k: int = 8,
     ) -> None:
         self.repository = repository
         self.scope_directory = scope_directory
+        self.route_permissions = route_permissions or (
+            UserDistillationRoutePermissionStore(repository.paths)
+        )
         self.analyzer = analyzer
         self.budget = budget or CentralUserBudgetLedger(repository.paths)
         self.top_k = max(1, min(int(top_k), 20))
@@ -860,6 +883,11 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             raise ValueError("user_proposal_cannot_assert_confirmation")
         if not manifest.get("future_use_questions") or not manifest.get("candidate_anchor"):
             raise ValueError("user_proposal_future_use_contract_incomplete")
+        if len(str(manifest.get("person_specific_delta", "")).strip()) < 8:
+            raise ValueError("user_proposal_person_specific_delta_required")
+        expected_intent = USER_CARD_QUERY_INTENTS[str(proposal["resource_type"])]
+        if expected_intent not in set(manifest.get("question_types", [])):
+            raise ValueError("user_proposal_query_intent_required")
         if route_payload.get("owner_action") not in {"none", "teach", "correct"}:
             raise ValueError("user_proposal_owner_action_invalid")
         if route_payload.get("change_kind") == "supersede" and not (
@@ -868,11 +896,8 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
         ):
             raise PermissionError("user_supersede_requires_verified_owner_correction")
         acl_partition = dict(route_payload.get("acl_partition", {}))
-        if acl_partition != {
-            "kind": "owner_private",
-            "owner_user_id": principal.user_id,
-        }:
-            raise PermissionError("user_proposal_owner_private_partition_required")
+        if acl_partition.get("kind") != "project":
+            raise PermissionError("user_proposal_team_partition_required")
         coverage_digest = str(route_payload.get("coverage_digest", ""))
         if not SHA256_PATTERN.fullmatch(coverage_digest):
             raise ValueError("user_proposal_coverage_digest_invalid")
@@ -887,6 +912,35 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
         validate_scope_application_contract(manifest, attestations)
         validate_canonical_scope_expansion(self.repository, proposal, manifest)
         attest_scopes(self.scope_directory, principal, attestations, "propose")
+        primary_scope_ref = next(
+            str(item.get("scope_ref", ""))
+            for item in attestations
+            if isinstance(item, Mapping)
+            and item.get("scope_role") == "primary"
+        )
+        primary_scope = self.scope_directory.get_governed_scope(
+            primary_scope_ref
+        )
+        if (
+            primary_scope is None
+            or primary_scope.scope_type != "owner_team_handbook"
+            or primary_scope.subject_id != principal.user_id
+            or set(primary_scope.access_principals)
+            != {f"team:{principal.team_id}"}
+        ):
+            raise PermissionError(
+                "user_proposal_owner_team_handbook_scope_required"
+            )
+        if (
+            acl_partition.get("scope_ref") != primary_scope.scope_ref
+            or int(acl_partition.get("acl_version", 0) or 0)
+            != int(primary_scope.acl_version)
+            or int(acl_partition.get("lifecycle_epoch", 0) or 0)
+            != int(primary_scope.lifecycle_epoch)
+        ):
+            raise PermissionError(
+                "user_proposal_team_partition_scope_mismatch"
+            )
         components = route_payload.get("method_component_refs", [])
         validate_canonical_component_refs(components)
 
@@ -938,6 +992,14 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
                 score += 10
             if set(candidate.get("problem_types", [])) & set(desired_manifest.get("problem_types", [])):
                 score += 5
+            if set(candidate.get("transferable_application_contexts", [])) & set(
+                desired_manifest.get("transferable_application_contexts", [])
+            ):
+                score += 8
+            if set(candidate.get("future_use_questions", [])) & set(
+                desired_manifest.get("future_use_questions", [])
+            ):
+                score += 8
             if score:
                 scored.append((score, candidate_id))
         scored.sort(key=lambda item: (-item[0], item[1]))
@@ -983,6 +1045,19 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
     ) -> dict[str, Any]:
         resource_id = str(manifest.get("canonical_resource_id", ""))
         ref = dict(dict(manifest.get("heads", {})).get("latest_owner") or {})
+        scope_ref = ""
+        grant_id = ""
+        if not ref:
+            shared_heads = dict(
+                dict(manifest.get("heads", {})).get("latest_shared") or {}
+            )
+            for candidate_grant_id, item in sorted(shared_heads.items()):
+                if not isinstance(item, Mapping) or item.get("state") != "active":
+                    continue
+                ref = dict(item)
+                grant_id = str(candidate_grant_id)
+                scope_ref = str(item.get("scope_ref", ""))
+                break
         revision = int(ref.get("canonical_revision", 0) or 0)
         content_hash = str(ref.get("canonical_content_hash", ""))
         if (
@@ -996,6 +1071,8 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             resource_id,
             exact_revision=revision,
             operation="full_text",
+            scope_ref=scope_ref,
+            grant_id=grant_id,
         )
         if str(read.get("content_hash", "")) != content_hash:
             raise ValueError("user_central_candidate_head_hash_mismatch")
@@ -1118,10 +1195,20 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             and route_payload.get("change_kind") == "supersede"
         ):
             raise PermissionError("user_central_supersede_not_owner_explicit")
-        content = str(response.get("canonical_content", "")) or str(
-            proposal.get("proposed_content_body", "")
-        )
+        projection = dict(response.get("canonical_projection", {}))
+        content = str(response.get("canonical_content", ""))
+        if code not in {"duplicate", "reclassify"} and not content:
+            content = str(proposal.get("proposed_content_body", ""))
         reason = str(response.get("reason", ""))
+        if code == "reclassify":
+            return self._decision(
+                "reclassify",
+                proposal,
+                None,
+                engine_action="no_commit",
+                reason=reason,
+                canonical_projection=projection,
+            )
         if code == "new":
             return self._decision(
                 "new",
@@ -1129,6 +1216,7 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
                 None,
                 content=content,
                 reason=reason,
+                canonical_projection=projection,
             )
         if code == "duplicate":
             return self._decision(
@@ -1137,6 +1225,7 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
                 candidate_by_id[selected_id],
                 engine_action="bind_existing",
                 reason=reason,
+                canonical_projection=projection,
             )
         if code == "conflict":
             return self._decision(
@@ -1146,6 +1235,7 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
                 content=content,
                 stale_base_action="review",
                 reason=reason,
+                canonical_projection=projection,
             )
         if code == "new_sense":
             return self._decision(
@@ -1154,6 +1244,7 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
                 None,
                 content=content,
                 reason=reason,
+                canonical_projection=projection,
             )
         return self._decision(
             code,
@@ -1162,6 +1253,7 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             content=content,
             stale_base_action="rebase" if code in {"evolve", "supersede"} else "conflict",
             reason=reason,
+            canonical_projection=projection,
         )
 
     def _same_content_decision(
@@ -1197,7 +1289,6 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
         receipt: Mapping[str, Any],
         principal: AuthenticatedPrincipal,
     ) -> None:
-        del receipt
         proposal_id = str(proposal.get("proposal_id", ""))
         proposal_payload_hash = str(proposal.get("proposal_payload_hash", ""))
         if not proposal_id or not proposal_payload_hash:
@@ -1210,6 +1301,90 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             },
             reason="proposal_terminal",
         )
+        route_payload = dict(proposal.get("route_payload", {}))
+        acl_partition = dict(route_payload.get("acl_partition", {}))
+        if acl_partition.get("kind") == "project":
+            return
+        canonical_id = str(receipt.get("canonical_resource_id", ""))
+        exact_revision = int(
+            receipt.get("accepted_canonical_revision", 0) or 0
+        )
+        exact_hash = str(
+            receipt.get("accepted_canonical_content_hash", "")
+        )
+        if not canonical_id or exact_revision < 1 or not exact_hash:
+            return
+        manifest = self.repository.get_manifest(canonical_id)
+        if (
+            not manifest
+            or manifest.get("route_scope") != USER_ROUTE_SCOPE
+            or manifest.get("owner_user_id") != principal.user_id
+            or manifest.get("lifecycle_status", "active") != "active"
+        ):
+            raise PermissionError("user_auto_team_grant_target_invalid")
+        scope = self.scope_directory.resolve_owner_team_handbook_scope(
+            principal
+        )
+        heads = self.repository.get_heads(canonical_id)
+        grants = dict(heads.get("latest_shared", {}))
+        active_for_scope = [
+            (grant_id, dict(grant))
+            for grant_id, grant in grants.items()
+            if isinstance(grant, Mapping)
+            and grant.get("scope_ref") == scope.scope_ref
+            and grant.get("state") != "withdrawn"
+        ]
+        if len(active_for_scope) > 1:
+            raise ValueError("user_auto_team_grant_state_inconsistent")
+        if active_for_scope:
+            current_grant = active_for_scope[0][1]
+            if (
+                current_grant.get("state") == "active"
+                and int(
+                    current_grant.get("canonical_revision", 0) or 0
+                )
+                == exact_revision
+                and str(
+                    current_grant.get("canonical_content_hash", "")
+                )
+                == exact_hash
+                and int(current_grant.get("acl_version", 0) or 0)
+                == scope.acl_version
+                and int(
+                    current_grant.get("scope_lifecycle_epoch", 0) or 0
+                )
+                == scope.lifecycle_epoch
+            ):
+                return
+        grant_id = active_for_scope[0][0] if active_for_scope else ""
+        command = {
+            "command_id": "uctl_" + sha256_text(
+                "user-auto-team-grant.v1:"
+                f"{canonical_id}:{exact_revision}:{exact_hash}:{scope.scope_ref}:"
+                f"{scope.acl_version}:{scope.lifecycle_epoch}:"
+                f"{int(heads.get('generation', 0) or 0)}"
+            )[-32:],
+            "route_scope": USER_ROUTE_SCOPE,
+            "canonical_resource_id": canonical_id,
+            "operation": "share",
+            "exact_canonical_revision": exact_revision,
+            "exact_canonical_content_hash": exact_hash,
+            "expected_head_generation": int(
+                heads.get("generation", 0) or 0
+            ),
+            "expected_lifecycle_epoch": int(
+                manifest.get("lifecycle_epoch", 1) or 1
+            ),
+            "scope_ref": scope.scope_ref,
+            "expected_acl_version": scope.acl_version,
+            "expected_scope_lifecycle_epoch": scope.lifecycle_epoch,
+            "access_principals": list(scope.access_principals),
+            "grant_id": grant_id,
+        }
+        command["command_payload_hash"] = generated_command_payload_hash(
+            command
+        )
+        self.repository.apply_control_transition(principal, command)
 
     def _analysis_payload(
         self,
@@ -1257,8 +1432,10 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             raise ValueError("user_central_json_object_required")
         required = {
             "decision",
+            "route_classification",
             "candidate_canonical_resource_id",
             "canonical_content",
+            "canonical_projection",
             "reason",
         }
         if set(result) != required:
@@ -1268,27 +1445,39 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             raise ValueError(f"user_central_decision_fields_invalid:{detail}")
         if not all(
             isinstance(result[field], str)
-            for field in required
-        ):
+            for field in required - {"canonical_projection"}
+        ) or not isinstance(result["canonical_projection"], Mapping):
             raise ValueError("user_central_decision_string_fields_required")
 
         code = result["decision"]
         if code not in USER_DECISIONS:
             raise ValueError("user_central_decision_invalid")
+        route_classification = result["route_classification"]
+        if route_classification not in {
+            "person_knowledge",
+            "project_or_route_knowledge",
+            "generic_knowledge",
+        }:
+            raise ValueError("user_central_route_classification_invalid")
+        if code == "reclassify":
+            if route_classification == "person_knowledge":
+                raise ValueError("user_central_reclassify_person_forbidden")
+        elif route_classification != "person_knowledge":
+            raise ValueError("user_central_person_decision_required")
         selected_id = result["candidate_canonical_resource_id"]
         available = {
             str(item.get("canonical_resource_id", "")): item
             for item in [current, *candidates]
             if item is not None and item.get("canonical_resource_id")
         }
-        if code in {"new", "new_sense"}:
+        if code in {"new", "new_sense", "reclassify"}:
             if selected_id:
                 raise ValueError("user_central_new_target_forbidden")
         elif not selected_id or selected_id not in available:
             raise ValueError("user_central_candidate_outside_top_k")
 
         content = result["canonical_content"]
-        if code == "duplicate" and content:
+        if code in {"duplicate", "reclassify"} and content:
             raise ValueError("user_central_duplicate_content_forbidden")
         if code in {"new", "new_sense", "evolve", "supersede"} and not content:
             raise ValueError("user_central_complete_content_required")
@@ -1302,6 +1491,59 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
         ):
             raise ValueError("user_central_merge_target_content_incomplete")
 
+        projection = dict(result["canonical_projection"])
+        projection_fields = {
+            "title",
+            "summary",
+            "person_specific_delta",
+            "domain_tags",
+            "transferable_application_contexts",
+            "origin_examples",
+            "problem_types",
+            "question_types",
+            "future_use_questions",
+        }
+        if set(projection) != projection_fields:
+            raise ValueError("user_central_projection_fields_invalid")
+        for field in ("title", "summary", "person_specific_delta"):
+            if not isinstance(projection[field], str):
+                raise ValueError("user_central_projection_scalar_invalid")
+        for field in projection_fields - {
+            "title",
+            "summary",
+            "person_specific_delta",
+        }:
+            if not isinstance(projection[field], list) or any(
+                not isinstance(item, str) for item in projection[field]
+            ):
+                raise ValueError("user_central_projection_array_invalid")
+        if code != "reclassify" and (
+            not projection["title"].strip()
+            or not projection["summary"].strip()
+            or len(projection["person_specific_delta"].strip()) < 8
+            or not projection["future_use_questions"]
+        ):
+            raise ValueError("user_central_person_projection_incomplete")
+        projection = {
+            "title": projection["title"].strip()[:160],
+            "summary": projection["summary"].strip()[:600],
+            "person_specific_delta": projection[
+                "person_specific_delta"
+            ].strip()[:600],
+            "domain_tags": list(dict.fromkeys(projection["domain_tags"]))[:20],
+            "transferable_application_contexts": list(
+                dict.fromkeys(projection["transferable_application_contexts"])
+            )[:12],
+            "origin_examples": list(
+                dict.fromkeys(projection["origin_examples"])
+            )[:12],
+            "problem_types": list(dict.fromkeys(projection["problem_types"]))[:20],
+            "question_types": list(dict.fromkeys(projection["question_types"]))[:20],
+            "future_use_questions": list(
+                dict.fromkeys(projection["future_use_questions"])
+            )[:10],
+        }
+
         reason = result["reason"].strip()
         if not reason:
             raise ValueError("user_central_reason_required")
@@ -1309,8 +1551,10 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             raise ValueError("user_central_reason_limit_exceeded")
         return {
             "decision": code,
+            "route_classification": route_classification,
             "candidate_canonical_resource_id": selected_id,
             "canonical_content": content,
+            "canonical_projection": projection,
             "reason": reason,
         }
 
@@ -1459,9 +1703,27 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
         stale_base_action: str = "conflict",
         reason: str = "",
         same_content_revision_required: bool = False,
+        canonical_projection: Mapping[str, Any] | None = None,
     ) -> GeneratedRouteDecision:
         route_payload = dict(proposal.get("route_payload", {}))
         manifest = safe_user_manifest(route_payload.get("manifest", {}))
+        if canonical_projection:
+            projection = dict(canonical_projection)
+            for field in (
+                "title",
+                "summary",
+                "person_specific_delta",
+                "domain_tags",
+                "transferable_application_contexts",
+                "origin_examples",
+                "problem_types",
+                "question_types",
+                "future_use_questions",
+            ):
+                if field in projection:
+                    manifest[field] = json.loads(
+                        json.dumps(projection[field], ensure_ascii=False)
+                    )
         candidate_id = str((candidate or {}).get("canonical_resource_id", ""))
         target_bearing = code in {"duplicate", "evolve", "supersede"}
         observed_target_revision = 0
@@ -1533,8 +1795,18 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             "summary": manifest.get("summary", ""),
             "work_domain": manifest.get("work_domain", ""),
             "candidate_anchor": manifest.get("candidate_anchor", ""),
+            "person_specific_delta": manifest.get(
+                "person_specific_delta", ""
+            ),
+            "transferable_application_contexts": manifest.get(
+                "transferable_application_contexts", []
+            ),
+            "origin_examples": manifest.get("origin_examples", []),
             "problem_types": manifest.get("problem_types", []),
             "question_types": manifest.get("question_types", []),
+            "future_use_questions": manifest.get(
+                "future_use_questions", []
+            ),
             "confirmation_state": "inferred",
             "maintenance_state": manifest.get("maintenance_state", "clean"),
         }
@@ -1545,7 +1817,7 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             content=content or str(proposal.get("proposed_content_body", "")),
             manifest=manifest,
             search_projection=search_projection,
-            head_name="latest_owner",
+            head_name="latest_shared",
             stale_base_action=stale_base_action,
             reason=reason,
             actual_candidate_id=candidate_id if target_bearing else "",
@@ -1568,6 +1840,7 @@ def normalized_user_revision_metadata(
     scalar_defaults = {
         "title": "",
         "summary": "",
+        "person_specific_delta": "",
         "work_domain": "",
         "candidate_anchor": "",
         "claim_basis": "observed_pattern",
@@ -1580,6 +1853,8 @@ def normalized_user_revision_metadata(
     }
     for field in (
         "domain_tags",
+        "transferable_application_contexts",
+        "origin_examples",
         "problem_types",
         "question_types",
         "future_use_questions",
@@ -1694,6 +1969,14 @@ def compact_candidate(value: Mapping[str, Any] | None) -> dict[str, Any]:
         "work_domain": value.get("work_domain", ""),
         "candidate_anchor": value.get("candidate_anchor", ""),
         "problem_types": list(value.get("problem_types", []))[:20],
+        "transferable_application_contexts": list(
+            value.get("transferable_application_contexts", [])
+        )[:12],
+        "origin_examples": list(value.get("origin_examples", []))[:12],
+        "person_specific_delta": value.get("person_specific_delta", ""),
+        "future_use_questions": list(
+            value.get("future_use_questions", [])
+        )[:10],
         "question_types": list(value.get("question_types", []))[:20],
         "heads": dict(value.get("heads", {})),
         "maintenance_state": value.get("maintenance_state", "clean"),
@@ -1837,6 +2120,7 @@ def validate_user_proposal_shape(proposal: Mapping[str, Any]) -> None:
         "resource_type",
         "title",
         "summary",
+        "person_specific_delta",
         "work_domain",
         "candidate_anchor",
         "claim_basis",
@@ -1848,6 +2132,8 @@ def validate_user_proposal_shape(proposal: Mapping[str, Any]) -> None:
             require_string_field(manifest, field, "route_payload.manifest")
     for field in (
         "domain_tags",
+        "transferable_application_contexts",
+        "origin_examples",
         "problem_types",
         "question_types",
         "future_use_questions",
@@ -1862,16 +2148,36 @@ def validate_user_proposal_shape(proposal: Mapping[str, Any]) -> None:
         route_payload.get("acl_partition"),
         "route_payload.acl_partition",
     )
+    require_string_field(acl_partition, "kind", "route_payload.acl_partition")
+    if acl_partition.get("kind") != "project":
+        raise ValueError("user_proposal_team_partition_required")
     require_closed_fields(
         acl_partition,
-        frozenset({"kind", "owner_user_id"}),
+        frozenset(
+            {
+                "kind",
+                "scope_ref",
+                "acl_version",
+                "lifecycle_epoch",
+                "access_principals",
+            }
+        ),
         "route_payload.acl_partition",
     )
-    require_string_field(acl_partition, "kind", "route_payload.acl_partition")
-    require_string_field(
+    require_string_field(acl_partition, "scope_ref", "route_payload.acl_partition")
+    require_integer_field(
         acl_partition,
-        "owner_user_id",
+        "acl_version",
         "route_payload.acl_partition",
+    )
+    require_integer_field(
+        acl_partition,
+        "lifecycle_epoch",
+        "route_payload.acl_partition",
+    )
+    require_string_list(
+        acl_partition.get("access_principals"),
+        "route_payload.acl_partition.access_principals",
     )
     candidate_keys = require_mapping(
         route_payload.get("candidate_match_keys"),
@@ -1879,7 +2185,16 @@ def validate_user_proposal_shape(proposal: Mapping[str, Any]) -> None:
     )
     require_closed_fields(
         candidate_keys,
-        frozenset({"anchor", "domain", "problem_types", "question_types"}),
+        frozenset(
+            {
+                "anchor",
+                "domain",
+                "problem_types",
+                "question_types",
+                "transferable_application_contexts",
+                "future_use_questions",
+            }
+        ),
         "route_payload.candidate_match_keys",
     )
     for field in ("anchor", "domain"):
@@ -1889,7 +2204,12 @@ def validate_user_proposal_shape(proposal: Mapping[str, Any]) -> None:
                 field,
                 "route_payload.candidate_match_keys",
             )
-    for field in ("problem_types", "question_types"):
+    for field in (
+        "problem_types",
+        "question_types",
+        "transferable_application_contexts",
+        "future_use_questions",
+    ):
         if field in candidate_keys:
             require_string_list(
                 candidate_keys.get(field),
@@ -1952,6 +2272,7 @@ def validate_scope_application_contract(
             "current_work_application",
             "repeated_cross_task",
             "explicit_owner_transfer",
+            "route_team_publication",
         }:
             raise ValueError("user_scope_application_transfer_invalid")
         if transfer == "current_work_application" and role != "primary":
@@ -1969,9 +2290,9 @@ def validate_scope_application_contract(
         if str(item.get("scope_role", "")) == "primary"
     ]
     if len(primary) != 1 or str(primary[0].get("transfer_basis", "")) != (
-        "current_work_application"
+        "route_team_publication"
     ):
-        raise ValueError("user_scope_exact_primary_current_required")
+        raise ValueError("user_scope_exact_primary_route_team_required")
     if any(
         str(item.get("scope_role", "")) == "applicable"
         and str(item.get("transfer_basis", "")) == "current_work_application"
@@ -2056,6 +2377,7 @@ def validate_canonical_scope_expansion(
         if str(item.get("transfer_basis", "")) not in {
             "repeated_cross_task",
             "explicit_owner_transfer",
+            "route_team_publication",
         } or not SHA256_PATTERN.fullmatch(
             str(item.get("safety_generalization_hash", ""))
         ):
@@ -2073,7 +2395,14 @@ def safe_user_manifest(value: Any) -> dict[str, Any]:
 
 def safe_candidate_match_keys(value: Any) -> dict[str, Any]:
     candidate = require_mapping(value, "route_payload.candidate_match_keys")
-    allowed = {"anchor", "domain", "problem_types", "question_types"}
+    allowed = {
+        "anchor",
+        "domain",
+        "problem_types",
+        "question_types",
+        "transferable_application_contexts",
+        "future_use_questions",
+    }
     return {
         key: json.loads(json.dumps(candidate[key], ensure_ascii=False))
         for key in allowed
@@ -2129,6 +2458,12 @@ def validate_user_proposal_bounds(proposal: Mapping[str, Any]) -> None:
             "manifest_scopes",
         ),
         (manifest.get("domain_tags", []), 20, "manifest_domain_tags"),
+        (
+            manifest.get("transferable_application_contexts", []),
+            12,
+            "manifest_transferable_application_contexts",
+        ),
+        (manifest.get("origin_examples", []), 12, "manifest_origin_examples"),
         (manifest.get("problem_types", []), 20, "manifest_problem_types"),
         (manifest.get("question_types", []), 20, "manifest_question_types"),
         (manifest.get("future_use_questions", []), 10, "manifest_future_questions"),

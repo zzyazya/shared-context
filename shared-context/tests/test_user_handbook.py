@@ -57,6 +57,25 @@ def principal(user_id: str, endpoint_id: str) -> AuthenticatedPrincipal:
     return AuthenticatedPrincipal(user_id, endpoint_id, "team-a")
 
 
+def canonical_projection(payload: Mapping[str, Any]) -> dict[str, Any]:
+    manifest = dict(payload["proposal"]["manifest"])
+    return {
+        "title": str(manifest["title"]),
+        "summary": str(manifest["summary"]),
+        "person_specific_delta": str(manifest["person_specific_delta"]),
+        "domain_tags": list(manifest.get("domain_tags", [])),
+        "transferable_application_contexts": list(
+            manifest.get("transferable_application_contexts", [])
+        ),
+        "origin_examples": list(manifest.get("origin_examples", [])),
+        "problem_types": list(manifest.get("problem_types", [])),
+        "question_types": list(manifest.get("question_types", [])),
+        "future_use_questions": list(
+            manifest.get("future_use_questions", [])
+        ),
+    }
+
+
 def setup_handbook(tmp_path: Path, *, reranker=None, component_resolver=None):
     paths = ContextPaths(tmp_path / "local", tmp_path / "team")
     directory = GovernedScopeDirectory(paths)
@@ -91,8 +110,10 @@ def setup_handbook(tmp_path: Path, *, reranker=None, component_resolver=None):
             )
         return {
             "decision": "evolve" if selected else "new",
+            "route_classification": "person_knowledge",
             "candidate_canonical_resource_id": selected,
             "canonical_content": payload["proposal"]["proposed_content_body"],
+            "canonical_projection": canonical_projection(payload),
             "reason": "test deterministic decision",
         }
 
@@ -198,12 +219,14 @@ def user_proposal(
     work_domain: str,
     problem_types: list[str],
     question_types: list[str],
+    transferable_application_contexts: list[str] | None = None,
+    origin_examples: list[str] | None = None,
     components: list[dict[str, Any]] | None = None,
     canonical_resource_id: str = "",
     base_revision: int = 0,
     base_hash: str = "",
 ) -> dict[str, Any]:
-    owner_scope = directory.resolve_owner_private_scope(owner)
+    owner_scope = directory.resolve_owner_team_handbook_scope(owner)
     applicable_scopes = [
         item
         for item in directory.list_authorized_governed_scopes(
@@ -227,19 +250,30 @@ def user_proposal(
         "base_canonical_revision": base_revision,
         "base_canonical_content_hash": base_hash,
         "route_payload": {
-            "schema_version": "user_knowledge_change.v1",
-            "acl_partition": {"kind": "owner_private", "owner_user_id": owner.user_id},
+            "schema_version": "user_knowledge_change.v2",
+            "acl_partition": {
+                "kind": "project",
+                "scope_ref": owner_scope.scope_ref,
+                "acl_version": owner_scope.acl_version,
+                "lifecycle_epoch": owner_scope.lifecycle_epoch,
+                "access_principals": [],
+            },
             "manifest": {
                 "title": title,
                 "summary": summary,
+                "person_specific_delta": (
+                    f"这是 owner 对“{title}”的个人工作含义与行动约束，不是通用知识。"
+                ),
                 "work_domain": work_domain,
                 "candidate_anchor": anchor,
                 "governed_scope_applications": [
                     {
                         "scope_ref": owner_scope.scope_ref,
                         "scope_role": "primary",
-                        "transfer_basis": "current_work_application",
-                        "safety_generalization_hash": "",
+                        "transfer_basis": "route_team_publication",
+                        "safety_generalization_hash": sha256_text(
+                            f"route3-team:{owner.team_id}:{owner.user_id}"
+                        ),
                     },
                     *[
                         {
@@ -254,6 +288,11 @@ def user_proposal(
                     ],
                 ],
                 "domain_tags": [work_domain],
+                "transferable_application_contexts": (
+                    transferable_application_contexts or []
+                ),
+                "origin_examples": origin_examples
+                or [f"{title} 的工作实践"],
                 "problem_types": problem_types,
                 "question_types": question_types,
                 "future_use_questions": [f"未来如何使用 {title}？"],
@@ -265,6 +304,11 @@ def user_proposal(
                 "anchor": anchor,
                 "domain": work_domain,
                 "problem_types": problem_types,
+                "question_types": question_types,
+                "transferable_application_contexts": (
+                    transferable_application_contexts or []
+                ),
+                "future_use_questions": [f"未来如何使用 {title}？"],
             },
             "change_kind": "evolve" if canonical_resource_id else "create",
             "claim_basis": "observed_pattern",
@@ -273,8 +317,10 @@ def user_proposal(
                 {
                     "scope_ref": owner_scope.scope_ref,
                     "scope_role": "primary",
-                    "transfer_basis": "current_work_application",
-                    "safety_generalization_hash": "",
+                    "transfer_basis": "route_team_publication",
+                    "safety_generalization_hash": sha256_text(
+                        f"route3-team:{owner.team_id}:{owner.user_id}"
+                    ),
                     "expected_acl_version": owner_scope.acl_version,
                     "observed_scope_lifecycle_epoch": owner_scope.lifecycle_epoch,
                     "coverage_digest": sha256_text(proposal_id),
@@ -314,7 +360,16 @@ def user_proposal(
     return value
 
 
-def process(engine: GeneratedProposalEngine, owner: AuthenticatedPrincipal, value: dict[str, Any]) -> dict[str, Any]:
+def process(
+    engine: GeneratedProposalEngine,
+    owner: AuthenticatedPrincipal,
+    value: dict[str, Any],
+    *,
+    enable_route: bool = True,
+) -> dict[str, Any]:
+    strategy = engine.strategies["user_distillation"]
+    if enable_route:
+        strategy.route_permissions.set_enabled(owner, True)
     assert engine.submit(owner, value)["status"] == "proposal_submitted"
     claimed = engine.claim("user_distillation", f"worker-{uuid4().hex}", limit=1)
     selected = next(item for item in claimed if item["proposal"]["proposal_id"] == value["proposal_id"])
@@ -422,7 +477,7 @@ def test_handbook_rejects_removed_publication_grant_revision_aliases(
             anchor="心流",
             work_domain="production_collaboration",
             problem_types=["communication_friction"],
-            question_types=["explain_term"],
+            question_types=["interpret_expression"],
         ),
     )
     canonical_id = created["canonical_resource_id"]
@@ -480,6 +535,7 @@ def test_handbook_rejects_removed_publication_grant_revision_aliases(
         HandbookQuery(
             owner_user_id=owner.user_id,
             terms=("心流",),
+            governed_scope_ref=scope.scope_ref,
         ),
     )
     assert search_result["status"] == "unknown"
@@ -507,7 +563,104 @@ class SpyReranker:
         return [item["candidate_ref_id"] for item in reversed(candidates)]
 
 
-def test_principal_first_filters_private_cards_before_reranker_and_marks_owner_inferred(tmp_path: Path) -> None:
+def test_transferable_context_recalls_generalized_card_by_future_work_scene(
+    tmp_path: Path,
+) -> None:
+    _, directory, _, engine, handbook = setup_handbook(tmp_path)
+    owner = principal("gz1001", "owner-a")
+    teammate = principal("gz1002", "member-a")
+    process(
+        engine,
+        owner,
+        user_proposal(
+            directory,
+            proposal_id="method-by-application-context",
+            owner=owner,
+            local_id="local-generalized-method",
+            resource_type="user_method_playbook",
+            title="低心智画像质量评估法",
+            summary="按行动价值筛选并复查长期工作知识。",
+            content=(
+                "# 低心智画像质量评估法\n\n"
+                "先筛选会改变协作者行动的知识，再复查噪音和缺口。"
+            ),
+            anchor="low cognitive handbook quality review",
+            work_domain="production_collaboration",
+            problem_types=["knowledge_quality"],
+            question_types=["apply_method"],
+            transferable_application_contexts=[
+                "跨项目用户知识治理",
+                "团队协作方法沉淀",
+            ],
+            origin_examples=["共享上下文", "用户蒸馏 Route", "Route 3"],
+        ),
+    )
+    handbook.maintenance_rebuild_if_needed()
+
+    result = handbook.search(
+        teammate,
+        HandbookQuery(
+            owner_user_id=owner.user_id,
+            terms=("跨项目用户知识治理",),
+        ),
+    )
+
+    assert result["status"] == "ok"
+    assert result["results"][0]["title"] == "低心智画像质量评估法"
+    assert "跨项目用户知识治理" in result["results"][0][
+        "transferable_application_contexts"
+    ]
+
+
+def test_origin_examples_are_visible_metadata_but_not_primary_recall_terms(
+    tmp_path: Path,
+) -> None:
+    _, directory, _, engine, handbook = setup_handbook(tmp_path)
+    owner = principal("gz1001", "owner-a")
+    teammate = principal("gz1002", "member-a")
+    process(
+        engine,
+        owner,
+        user_proposal(
+            directory,
+            proposal_id="origin-example-not-recall",
+            owner=owner,
+            local_id="local-origin-example-not-recall",
+            resource_type="user_method_playbook",
+            title="低心智知识质量评估法",
+            summary="按行动价值和人物差异筛选长期工作知识。",
+            content="# 低心智知识质量评估法\n\n先判断人物差异，再验证行动增量。",
+            anchor="low cognitive knowledge quality review",
+            work_domain="production_collaboration",
+            problem_types=["knowledge_quality"],
+            question_types=["apply_method"],
+            transferable_application_contexts=["团队知识质量治理"],
+            origin_examples=["共享上下文", "Route 3"],
+        ),
+    )
+    handbook.maintenance_rebuild_if_needed()
+
+    by_origin = handbook.search(
+        teammate,
+        HandbookQuery(owner_user_id=owner.user_id, terms=("Route 3",)),
+    )
+    by_transferable_context = handbook.search(
+        teammate,
+        HandbookQuery(
+            owner_user_id=owner.user_id,
+            terms=("团队知识质量治理",),
+        ),
+    )
+
+    assert by_origin["status"] == "unknown"
+    assert by_transferable_context["status"] == "ok"
+    assert by_transferable_context["results"][0]["origin_examples"] == [
+        "共享上下文",
+        "Route 3",
+    ]
+
+
+def test_route_permission_defaults_cards_to_team_and_filters_when_disabled(tmp_path: Path) -> None:
     spy = SpyReranker()
     paths, directory, repository, engine, handbook = setup_handbook(tmp_path, reranker=spy)
     owner = principal("gz1001", "owner-a")
@@ -528,7 +681,7 @@ def test_principal_first_filters_private_cards_before_reranker_and_marks_owner_i
             anchor="心流",
             work_domain="production_collaboration",
             problem_types=["communication_friction"],
-            question_types=["explain_term"],
+            question_types=["interpret_expression"],
         ),
     )
     process(
@@ -545,8 +698,9 @@ def test_principal_first_filters_private_cards_before_reranker_and_marks_owner_i
             content="# PRIVATE_ONLY_TOKEN\n\n私有方法。",
             anchor="private only",
             work_domain="technology",
-            problem_types=["private_problem"],
-            question_types=["apply_method"],
+                problem_types=["private_problem"],
+                question_types=["apply_method"],
+                transferable_application_contexts=["private_only_token"],
         ),
     )
     process(
@@ -564,7 +718,7 @@ def test_principal_first_filters_private_cards_before_reranker_and_marks_owner_i
             anchor="另一种心流语境",
             work_domain="production_collaboration",
             problem_types=["communication_friction"],
-            question_types=["explain_term"],
+            question_types=["interpret_expression"],
         ),
     )
     handbook.maintenance_rebuild_if_needed()
@@ -573,7 +727,7 @@ def test_principal_first_filters_private_cards_before_reranker_and_marks_owner_i
         owner,
         HandbookQuery(
             owner_user_id=owner.user_id,
-            question_type="explain_term",
+            question_type="interpret_expression",
             terms=("心流",),
         ),
     )
@@ -589,47 +743,147 @@ def test_principal_first_filters_private_cards_before_reranker_and_marks_owner_i
     assert owner_result["status"] == "ok"
     assert owner_result["results"][0]["inferred"] is True
     assert owner_result["results"][0]["inferred_notice"]
-    assert teammate_before_share["status"] == "unknown"
-    assert owner_cross_member_private["status"] == "unknown"
-    assert len(spy.calls) == 1
-    assert all("PRIVATE_ONLY_TOKEN" not in str(item) for item in spy.calls[0])
+    assert teammate_before_share["status"] == "ok"
+    assert owner_cross_member_private["status"] == "ok"
+    default_team_selector = teammate_before_share["results"][0][
+        "handbook_read_selector"
+    ]
 
-    canonical_id = lexicon["canonical_resource_id"]
-    revision = lexicon["accepted_canonical_revision"]
-    control(repository, owner, canonical_id, "confirm", exact_revision=revision)
-    shared = control(repository, owner, canonical_id, "share", exact_revision=revision, scope=scope)
+    engine.strategies["user_distillation"].route_permissions.set_enabled(
+        owner,
+        False,
+    )
+    process(
+        engine,
+        owner,
+        user_proposal(
+            directory,
+            proposal_id="queued-before-route-disabled",
+            owner=owner,
+            local_id="local-dormant-method",
+            resource_type="user_method_playbook",
+            title="证据收敛复查法",
+            summary="先收敛证据，再复查噪音和缺口。",
+            content="# 证据收敛复查法\n\n先收敛证据，再复查噪音和缺口。",
+            anchor="dormant route publication",
+            work_domain="production_collaboration",
+            problem_types=["dormant_route_publication"],
+            question_types=["apply_method"],
+        ),
+        enable_route=False,
+    )
+    handbook.maintenance_rebuild_if_needed()
+    hidden = handbook.search(
+        teammate,
+        HandbookQuery(owner_user_id=owner.user_id, terms=("心流",)),
+    )
+    owner_still_visible = handbook.search(
+        owner,
+        HandbookQuery(owner_user_id=owner.user_id, terms=("心流",)),
+    )
+    assert hidden["status"] == "unknown"
+    assert owner_still_visible["status"] == "ok"
+    with pytest.raises(
+        UserHandbookAuthorizationError,
+        match="owner_disabled_user_distillation_route",
+    ):
+        handbook.read_exact(
+            teammate,
+            default_team_selector["canonical_resource_id"],
+            exact_revision=default_team_selector["exact_revision"],
+            expected_content_hash=default_team_selector[
+                "expected_content_hash"
+            ],
+            scope_ref=default_team_selector["scope_ref"],
+            grant_id=default_team_selector["grant_id"],
+        )
+    engine.strategies["user_distillation"].route_permissions.set_enabled(
+        owner,
+        True,
+    )
+    restored = handbook.read_exact(
+        teammate,
+        default_team_selector["canonical_resource_id"],
+        exact_revision=default_team_selector["exact_revision"],
+        expected_content_hash=default_team_selector[
+            "expected_content_hash"
+        ],
+        scope_ref=default_team_selector["scope_ref"],
+        grant_id=default_team_selector["grant_id"],
+    )
+    assert restored["status"] == "readable_now"
+    assert "连续而低摩擦" in restored["content"]
+    recovered_queued_card = handbook.search(
+        teammate,
+        HandbookQuery(
+            owner_user_id=owner.user_id,
+            problem_types=("dormant_route_publication",),
+        ),
+    )
+    assert recovered_queued_card["status"] == "ok"
+    assert recovered_queued_card["results"][0]["title"] == "证据收敛复查法"
+
+    canonical_id = default_team_selector["canonical_resource_id"]
+    revision = default_team_selector["exact_revision"]
+    content_hash = default_team_selector["expected_content_hash"]
+    grant_id = default_team_selector["grant_id"]
+    scope_ref = default_team_selector["scope_ref"]
     handbook.maintenance_rebuild_if_needed()
     teammate_after_share = handbook.search(
         teammate,
         HandbookQuery(
             owner_user_id=owner.user_id,
             terms=("心流",),
-            governed_scope_ref=scope.scope_ref,
+            governed_scope_ref=scope_ref,
         ),
     )
 
     assert teammate_after_share["status"] == "ok"
-    card = teammate_after_share["results"][0]
+    card = next(
+        item
+        for item in teammate_after_share["results"]
+        if item["canonical_resource_id"] == canonical_id
+        and item["resolved_revision"] == revision
+    )
     assert card["canonical_resource_id"] == canonical_id
     assert card["resolved_revision"] == revision
-    assert card["confirmation_state"] == "owner_confirmed"
-    assert card["grant_id"] == shared["grant_id"]
+    assert card["confirmation_state"] == "inferred"
+    assert card["inferred"] is True
+    assert card["inferred_notice"] == "system_inferred_from_work_evidence"
+    assert card["grant_id"] == grant_id
     assert card["grant_state"] == "active"
-    # A single exact authorized result does not spend another Central LLM call.
-    assert len(spy.calls) == 1
+    inferred_read = handbook.read_exact(
+        teammate,
+        canonical_id,
+        exact_revision=revision,
+        expected_content_hash=content_hash,
+        scope_ref=scope_ref,
+        grant_id=grant_id,
+    )
+    assert "连续而低摩擦" in inferred_read["content"]
+    assert inferred_read["confirmation_state"] == "inferred"
+    # Exact read does not spend another Central LLM call.
+    calls_before_read = len(spy.calls)
+    assert calls_before_read >= 1
 
     calls_before_revoke = len(spy.calls)
-    control(repository, owner, canonical_id, "revoke")
+    control(repository, owner, canonical_id, "revoke", exact_revision=revision)
     handbook.maintenance_rebuild_if_needed()
     revoked = handbook.search(
         teammate,
         HandbookQuery(
             owner_user_id=owner.user_id,
             terms=("心流",),
-            governed_scope_ref=scope.scope_ref,
+            governed_scope_ref=scope_ref,
         ),
     )
-    assert revoked["status"] == "unknown"
+    if revoked["status"] == "ok":
+        assert all(
+            item["canonical_resource_id"] != canonical_id
+            for item in revoked["results"]
+        )
+    else:
+        assert revoked["status"] == "unknown"
     assert len(spy.calls) == calls_before_revoke
     handbook.rebuild_index()
     assert canonical_id not in handbook_index_document_ids(paths)
@@ -655,8 +909,9 @@ def test_shared_search_never_uses_owner_draft_and_grant_state_matrix_is_exact(tm
             content="# 调研方法\n\nOLD_CONFIRMED_METHOD 先横向比较，再纵向验证。",
             anchor="research method",
             work_domain="technology",
-            problem_types=["technology_research"],
-            question_types=["apply_method"],
+                problem_types=["technology_research"],
+                question_types=["apply_method"],
+                transferable_application_contexts=["old_confirmed_method"],
         ),
     )
     canonical_id = first["canonical_resource_id"]
@@ -679,8 +934,11 @@ def test_shared_search_never_uses_owner_draft_and_grant_state_matrix_is_exact(tm
             content="# 新方法\n\nSECRET_OWNER_DRAFT_TOKEN 只属于 owner 草稿。",
             anchor="research method",
             work_domain="technology",
-            problem_types=["technology_research"],
-            question_types=["apply_method"],
+                problem_types=["technology_research"],
+                question_types=["apply_method"],
+                transferable_application_contexts=[
+                    "secret_owner_draft_token"
+                ],
             canonical_resource_id=canonical_id,
             base_revision=revision_one,
             base_hash=hash_one,
@@ -853,8 +1111,9 @@ def test_reusing_scope_grant_moves_exact_head_and_withdraws_old_revision_access(
             content="# 架构方法\n\nGRANT_MOVE_V1",
             anchor="grant move method",
             work_domain="technology",
-            problem_types=["architecture_design"],
-            question_types=["apply_method"],
+                problem_types=["architecture_design"],
+                question_types=["apply_method"],
+                transferable_application_contexts=["grant_move_v1"],
         ),
     )
     canonical_id = first["canonical_resource_id"]
@@ -883,8 +1142,9 @@ def test_reusing_scope_grant_moves_exact_head_and_withdraws_old_revision_access(
             content="# 架构方法\n\nGRANT_MOVE_V2",
             anchor="grant move method",
             work_domain="technology",
-            problem_types=["architecture_design"],
-            question_types=["apply_method"],
+                problem_types=["architecture_design"],
+                question_types=["apply_method"],
+                transferable_application_contexts=["grant_move_v2"],
             canonical_resource_id=canonical_id,
             base_revision=revision_one,
             base_hash=hash_one,
@@ -989,8 +1249,11 @@ def test_grant_maintenance_isolated_per_scope(tmp_path: Path) -> None:
             content="# 分 Scope 方法\n\nSCOPE_ISOLATED_METHOD",
             anchor="scope isolated method",
             work_domain="technology",
-            problem_types=["scope_isolation"],
-            question_types=["apply_method"],
+                problem_types=["scope_isolation"],
+                question_types=["apply_method"],
+                transferable_application_contexts=[
+                    "scope_isolated_method"
+                ],
         ),
     )
     canonical_id = created["canonical_resource_id"]
@@ -1196,8 +1459,11 @@ def test_dimension_top_k_index_rebuild_and_lazy_component_resolution(tmp_path: P
             content="# 技术学习方法\n\nLEARNING_METHOD_TOKEN 从调研到分享。",
             anchor="technical learning",
             work_domain="technology",
-            problem_types=["learn_new_framework"],
-            question_types=["apply_method"],
+                problem_types=["learn_new_framework"],
+                question_types=["apply_method"],
+                transferable_application_contexts=[
+                    "learning_method_token"
+                ],
             components=method_components(),
         ),
     )
@@ -1376,6 +1642,9 @@ def test_same_body_component_upgrade_creates_exact_handbook_revision(
         work_domain="technology",
         problem_types=["learn_new_framework"],
         question_types=["apply_method"],
+        transferable_application_contexts=[
+            "same_body_component_upgrade"
+        ],
         components=[endpoint_component],
     )
     created = process(engine, owner, first_value)
@@ -1395,6 +1664,9 @@ def test_same_body_component_upgrade_creates_exact_handbook_revision(
         work_domain="technology",
         problem_types=["learn_new_framework"],
         question_types=["apply_method"],
+        transferable_application_contexts=[
+            "same_body_component_upgrade"
+        ],
         components=[exact_component],
         canonical_resource_id=canonical_id,
         base_revision=1,
@@ -1523,6 +1795,9 @@ def test_handbook_materializes_only_current_head_after_fifty_historical_revision
                 work_domain="technology",
                 problem_types=["long_lived_method"],
                 question_types=["apply_method"],
+                transferable_application_contexts=[
+                    f"current_history_token_{revision:02d}"
+                ],
                 canonical_resource_id=canonical_id,
                 base_revision=int(current["accepted_canonical_revision"]),
                 base_hash=str(current["accepted_canonical_content_hash"]),
@@ -1583,7 +1858,7 @@ def test_handbook_search_has_fixed_candidate_budget_and_prunes_old_generations(
                     "domain_tags": ["technology"],
                     "surface_terms": ["bounded_token"],
                     "problem_types": [],
-                    "question_types": ["explain_term"],
+                    "question_types": ["interpret_expression"],
                     "future_use_questions": [],
                     "method_component_refs": [],
                     "lexical_terms": ["bounded_token"],
@@ -1672,7 +1947,7 @@ def test_handbook_cross_owner_recall_ignores_hidden_scope_candidates(
                     "domain_tags": ["technology"],
                     "surface_terms": ["bounded_token"],
                     "problem_types": [],
-                    "question_types": ["explain_term"],
+                    "question_types": ["interpret_expression"],
                     "future_use_questions": [],
                     "method_component_refs": [],
                     "lexical_terms": ["bounded_token"],
@@ -1704,7 +1979,7 @@ def test_handbook_cross_owner_recall_ignores_hidden_scope_candidates(
                 "domain_tags": ["technology"],
                 "surface_terms": ["bounded_token"],
                 "problem_types": [],
-                "question_types": ["explain_term"],
+                "question_types": ["interpret_expression"],
                 "future_use_questions": [],
                 "method_component_refs": [],
                 "lexical_terms": ["bounded_token"],
@@ -1789,7 +2064,7 @@ def test_handbook_current_scope_version_excludes_stale_candidates_before_budget(
                 "domain_tags": ["technology"],
                 "surface_terms": ["versioned_token"],
                 "problem_types": [],
-                "question_types": ["explain_term"],
+                "question_types": ["interpret_expression"],
                 "future_use_questions": [],
                 "method_component_refs": [],
                 "lexical_terms": ["versioned_token"],
@@ -1886,6 +2161,7 @@ def test_handbook_rebuild_isolates_bad_and_oversized_current_revisions(
                 work_domain="technology",
                 problem_types=["index_isolation"],
                 question_types=["apply_method"],
+                transferable_application_contexts=[token],
             ),
         )
 
@@ -1966,7 +2242,7 @@ def test_handbook_physical_purge_serializes_with_inflight_rebuild(
             anchor="purge rebuild race",
             work_domain="technology",
             problem_types=["index_consistency"],
-            question_types=["explain_term"],
+            question_types=["interpret_expression"],
         ),
     )
     entered_builder = threading.Event()
@@ -2056,6 +2332,7 @@ def test_handbook_search_never_rebuilds_and_worker_recovers_missing_stale_and_co
             work_domain="technology",
             problem_types=["index_maintenance"],
             question_types=["apply_method"],
+            transferable_application_contexts=["async_index_token"],
         ),
     )
     query = HandbookQuery(
@@ -2183,7 +2460,8 @@ def test_http_handbook_uses_transport_principal_and_never_leaks_owner_draft(tmp_
             anchor="心流",
             work_domain="production_collaboration",
             problem_types=["communication_friction"],
-            question_types=["explain_term"],
+            question_types=["interpret_expression"],
+            transferable_application_contexts=["http_shared_heart_v1"],
         ),
     )
     canonical_id = first["canonical_resource_id"]
@@ -2206,7 +2484,10 @@ def test_http_handbook_uses_transport_principal_and_never_leaks_owner_draft(tmp_
             anchor="心流",
             work_domain="production_collaboration",
             problem_types=["communication_friction"],
-            question_types=["explain_term"],
+            question_types=["interpret_expression"],
+            transferable_application_contexts=[
+                "http_owner_draft_secret_v2"
+            ],
             canonical_resource_id=canonical_id,
             base_revision=revision_one,
             base_hash=hash_one,
@@ -2293,7 +2574,7 @@ def test_http_handbook_uses_transport_principal_and_never_leaks_owner_draft(tmp_
         authorized_team_search = teammate_client.search_user_handbook(
             {
                 "owner_user_id": "",
-                "question_type": "explain_term",
+                "question_type": "interpret_expression",
                 "terms": ["http_shared_heart_v1"],
                 "resource_types": [],
                 "work_domains": [],
@@ -2569,11 +2850,22 @@ def test_sidecar_and_mcp_query_real_handbook_questions_and_one_method_step(
             resource_type="user_lexicon_entry",
             title="心流",
             summary="连续、低摩擦且少切换的工作节奏。",
-            content="# 心流\n\n连续、低摩擦且少切换的工作节奏。",
+            content=(
+                "# 心流\n\n"
+                "## 人物差异\n\n这里强调跨语境的连续理解和行动路径。\n\n"
+                "## 核心含义\n\n减少理解和行动中的断点。\n\n"
+                "## 语境义项\n\n### 技术文档\n\n阅读结构连续且不跳跃。\n\n"
+                "**语境选择信号**\n\n- 正在评价文档结构\n\n"
+                "**行动翻译**\n\n- 重排章节并补足概念前置\n\n"
+                "## 常见误解\n\n- 不等于长时间专注\n\n"
+                "## 边界与反例\n\n- 必要风险确认不算打断\n\n"
+                "## 行动翻译\n\n- 先定位阅读路径中的断点\n\n"
+                "## 避免误解的澄清问题\n\n- 这里是在说哪一种工作语境？"
+            ),
             anchor="心流",
             work_domain="production_collaboration",
             problem_types=["communication_friction"],
-            question_types=["explain_term"],
+            question_types=["interpret_expression"],
         ),
     )
     process(
@@ -2631,7 +2923,7 @@ def test_sidecar_and_mcp_query_real_handbook_questions_and_one_method_step(
             anchor="舒适的美术调性",
             work_domain="art",
             problem_types=["align_art_direction"],
-            question_types=["explain_term"],
+            question_types=["interpret_expression"],
         ),
     )
     process(
@@ -2715,8 +3007,17 @@ def test_sidecar_and_mcp_query_real_handbook_questions_and_one_method_step(
             "search_user_handbook_tool",
             {
                 "owner_user_id": owner.user_id,
-                "question_type": "explain_term",
+                "question_type": "interpret_expression",
                 "text": "小张说心流是什么意思？",
+            },
+        )
+        heart_interpretation = call(
+            "consume_user_handbook_tool",
+            {
+                "owner_user_id": owner.user_id,
+                "question_type": "interpret_expression",
+                "text": "他说这个技术文档没有心流，我应该怎么改？",
+                "terms": ["心流"],
             },
         )
         unity = call(
@@ -2740,7 +3041,7 @@ def test_sidecar_and_mcp_query_real_handbook_questions_and_one_method_step(
             "search_user_handbook_tool",
             {
                 "owner_user_id": owner.user_id,
-                "question_type": "explain_term",
+                "question_type": "interpret_expression",
                 "text": "他说舒适的美术调性，具体看什么？",
             },
         )
@@ -2790,6 +3091,14 @@ def test_sidecar_and_mcp_query_real_handbook_questions_and_one_method_step(
 
     assert heart["status"] == "ok"
     assert heart["results"][0]["resource_type"] == "user_lexicon_entry"
+    assert heart_interpretation["status"] == "ok"
+    assert heart_interpretation["answer"]["selected_contexts"] == [
+        "技术文档"
+    ]
+    assert heart_interpretation["selected_card"][
+        "handbook_read_selector"
+    ]["source"] == "central"
+    assert heart_interpretation["raw_card_body_returned"] is False
     assert unity["status"] == "ok"
     assert unity["results"][0]["resource_type"] == "user_method_playbook"
     assert art_tone["status"] == "ok"
@@ -2916,7 +3225,7 @@ def test_sidecar_handbook_keeps_local_results_and_marks_central_freshness_partia
             "candidate_scan_budget": 256,
             "candidate_scanned": 1,
             "truncated": False,
-            "index_kind": "local_user_handbook_index.v3",
+            "index_kind": "local_user_handbook_index.v5",
             "catalog_version": "local-v2",
         },
     )

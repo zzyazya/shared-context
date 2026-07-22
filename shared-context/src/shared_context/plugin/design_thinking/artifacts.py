@@ -52,7 +52,6 @@ from .llm import (
     design_artifact_batch_json,
     design_llm_defer_reason,
     normalize_design_object_key,
-    repair_design_artifact_json,
 )
 
 
@@ -394,7 +393,6 @@ class DesignArtifactIndexer:
         if not isinstance(results, list):
             raise DesignThinkingLLMError("design_artifact_batch_results_required")
         expected = {item["observation_id"] for item in prepared}
-        prepared_by_id = {item["observation_id"]: item for item in prepared}
         seen: set[str] = set()
         for item in results:
             guard()
@@ -411,29 +409,7 @@ class DesignArtifactIndexer:
             try:
                 precomputed[observation_id] = validate_artifact_classification(item)
             except DesignThinkingLLMError as exc:
-                repair_payload = {
-                    "workspace": {"workspace_id": workspace.workspace_id, "display_name": workspace.display_name},
-                    **prepared_by_id[observation_id],
-                    "previous_invalid_result": item,
-                    "validation_error": str(exc),
-                    "repair_instruction": "修正 schema/domain/kind/object_level/parent 组合后重新输出该文档分类；不要复用无效字段组合。",
-                    "known_parent_objects": known_parents[:30],
-                    "source_is_agent_modified_file": True,
-                    "allowed_suffixes": [".md", ".mdc"],
-                }
-                try:
-                    guard()
-                    repaired = repair_design_artifact_json(repair_payload)
-                    guard()
-                    precomputed[observation_id] = validate_artifact_classification(repaired)
-                except DesignThinkingLLMError as repair_exc:
-                    classification_errors[observation_id] = str(repair_exc)
-                except LLMStartWindowInsufficient:
-                    classification_errors[observation_id] = (
-                        "llm_start_window_insufficient"
-                    )
-                except Exception as repair_exc:
-                    classification_errors[observation_id] = f"{type(repair_exc).__name__}:{repair_exc}"
+                classification_errors[observation_id] = str(exc)
         for observation_id in expected - seen:
             classification_errors[observation_id] = "design_artifact_batch_incomplete"
         return precomputed, classification_errors

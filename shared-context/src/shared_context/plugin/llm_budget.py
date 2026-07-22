@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import os
 from pathlib import Path
+import threading
 import time
 from typing import Any, Callable, Iterator, Mapping
 
@@ -20,6 +21,26 @@ DEFAULT_ENDPOINT_EXPLICIT_RESERVED_CALLS = 16
 DEFAULT_WORKSPACE_EXPLICIT_RESERVED_CALLS = 8
 DEFAULT_BACKGROUND_EVENT_SECONDS = 300.0
 DEFAULT_EXPLICIT_EVENT_SECONDS = 900.0
+DEFAULT_ENDPOINT_LLM_CONCURRENCY = 4
+
+
+def _endpoint_llm_concurrency() -> int:
+    try:
+        value = int(
+            os.environ.get(
+                "SHARED_CONTEXT_ENDPOINT_LLM_CONCURRENCY",
+                str(DEFAULT_ENDPOINT_LLM_CONCURRENCY),
+            )
+        )
+    except ValueError:
+        value = DEFAULT_ENDPOINT_LLM_CONCURRENCY
+    return max(1, min(16, value))
+
+
+_ENDPOINT_LLM_CONCURRENCY = _endpoint_llm_concurrency()
+_ENDPOINT_LLM_SLOTS = threading.BoundedSemaphore(
+    _ENDPOINT_LLM_CONCURRENCY
+)
 
 
 class LLMQuotaExceeded(RuntimeError):
@@ -195,6 +216,7 @@ class LocalLLMBudgetLedger:
         return {
             "enabled": self.enabled,
             "mode": "limited" if self.enabled else "unlimited",
+            "provider_concurrency": _ENDPOINT_LLM_CONCURRENCY,
             "endpoint_daily_calls": self.endpoint_daily_calls,
             "workspace_daily_calls": self.workspace_daily_calls,
             "endpoint_explicit_reserved_calls": (
@@ -387,6 +409,10 @@ _ACTIVE_LLM_BUDGET: ContextVar[LLMBudgetScope | None] = ContextVar(
     "shared_context_active_llm_budget",
     default=None,
 )
+_ACTIVE_LLM_PROVIDER_SLOT_DEPTH: ContextVar[int] = ContextVar(
+    "shared_context_active_llm_provider_slot_depth",
+    default=0,
+)
 
 
 @contextmanager
@@ -506,6 +532,55 @@ def assert_llm_time_remaining(scope: LLMBudgetScope | None = None) -> None:
         raise LLMDeadlineExceeded(reason)
 
 
+@contextmanager
+def llm_provider_slot(
+    minimum_completion_seconds: float = 0.0,
+) -> Iterator[None]:
+    """Bound endpoint-wide provider concurrency without starting too late.
+
+    Route executors and their internal LLM batches may run concurrently, but
+    they all pass this one endpoint gate immediately before invoking a real or
+    injected provider.  Waiting for a slot may not consume the completion
+    runway reserved by the active maintenance scope.
+    """
+
+    scope = _ACTIVE_LLM_BUDGET.get()
+    current_depth = _ACTIVE_LLM_PROVIDER_SLOT_DEPTH.get()
+    if current_depth > 0:
+        token = _ACTIVE_LLM_PROVIDER_SLOT_DEPTH.set(current_depth + 1)
+        try:
+            assert_llm_time_remaining(scope)
+            yield
+        finally:
+            _ACTIVE_LLM_PROVIDER_SLOT_DEPTH.reset(token)
+        return
+    minimum = max(0.0, float(minimum_completion_seconds))
+    acquired = False
+    if scope is None or scope.deadline_monotonic is None:
+        _ENDPOINT_LLM_SLOTS.acquire()
+        acquired = True
+    else:
+        latest_start = scope.deadline_monotonic - minimum
+        wait_seconds = latest_start - time.monotonic()
+        if wait_seconds <= 0:
+            reason = "maintenance_llm_start_window_insufficient"
+            mark_llm_deferral(scope, reason)
+            raise LLMStartWindowInsufficient(reason)
+        acquired = _ENDPOINT_LLM_SLOTS.acquire(timeout=wait_seconds)
+        if not acquired:
+            reason = "maintenance_llm_provider_concurrency_deferred"
+            mark_llm_deferral(scope, reason)
+            raise LLMStartWindowInsufficient(reason)
+    depth_token = _ACTIVE_LLM_PROVIDER_SLOT_DEPTH.set(1)
+    try:
+        assert_llm_time_remaining(scope)
+        yield
+    finally:
+        _ACTIVE_LLM_PROVIDER_SLOT_DEPTH.reset(depth_token)
+        if acquired:
+            _ENDPOINT_LLM_SLOTS.release()
+
+
 def mark_llm_deferral(
     scope: LLMBudgetScope | None,
     reason: str,
@@ -589,6 +664,7 @@ __all__ = [
     "DEFAULT_WORKSPACE_EXPLICIT_RESERVED_CALLS",
     "DEFAULT_BACKGROUND_EVENT_SECONDS",
     "DEFAULT_EXPLICIT_EVENT_SECONDS",
+    "DEFAULT_ENDPOINT_LLM_CONCURRENCY",
     "LLMDeadlineExceeded",
     "LLMStartWindowInsufficient",
     "LLMQuotaExceeded",
@@ -600,6 +676,7 @@ __all__ = [
     "charge_active_llm_call",
     "event_llm_time_budget_seconds",
     "llm_budget_scope",
+    "llm_provider_slot",
     "llm_route_scope",
     "pop_active_llm_deferral",
 ]

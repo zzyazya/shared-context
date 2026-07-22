@@ -67,12 +67,18 @@ PersonalPermissionPreset = Literal["unchanged", "default", "local_only", "strict
 ContextTriggerName = Literal["explicit_refresh", "service_reconcile"]
 HandbookQuestionType = Literal[
     "",
-    "explain_term",
+    "interpret_expression",
     "compare_term_senses",
     "understand_judgment",
     "apply_method",
     "collaborate_with",
     "compare_methods",
+]
+HandbookConsumptionQuestionType = Literal[
+    "interpret_expression",
+    "understand_judgment",
+    "apply_method",
+    "collaborate_with",
 ]
 ComponentResolutionOperation = Literal[
     "availability",
@@ -93,8 +99,6 @@ OwnerKnowledgeOperation = Literal[
     "correct",
     "review",
     "confirm",
-    "share",
-    "unshare",
     "revoke",
     "delete",
     "delete_evidence",
@@ -266,6 +270,28 @@ def search_user_handbook(
     )
 
 
+def consume_user_handbook(
+    owner_user_id: str,
+    question_type: HandbookConsumptionQuestionType,
+    text: str,
+    work_domains: list[str] | None = None,
+    terms: list[str] | None = None,
+    problem_types: list[str] | None = None,
+    governed_scope_ref: str = "",
+    include_inferred: bool = True,
+) -> dict[str, Any]:
+    return sidecar().consume_user_handbook(
+        owner_user_id,
+        question_type=question_type,
+        text=text,
+        work_domains=work_domains,
+        terms=terms,
+        problem_types=problem_types,
+        governed_scope_ref=governed_scope_ref,
+        include_inferred=include_inferred,
+    )
+
+
 def read_user_handbook_card(
     handbook_read_selector: dict[str, Any],
     operation: ReadOperation = "full_text",
@@ -336,7 +362,6 @@ def manage_user_knowledge(
     scope_ref: str = "",
     expected_acl_version: int = 0,
     expected_scope_lifecycle_epoch: int = 0,
-    expected_grant_id: str = "",
     structured_patch_or_owner_text: str = "",
     draft_card: dict[str, Any] | None = None,
     evidence_claim_ids: list[str] | None = None,
@@ -359,7 +384,6 @@ def manage_user_knowledge(
         scope_ref=scope_ref,
         expected_acl_version=expected_acl_version,
         expected_scope_lifecycle_epoch=expected_scope_lifecycle_epoch,
-        expected_grant_id=expected_grant_id,
         structured_patch_or_owner_text=structured_patch_or_owner_text,
         draft_card=draft_card,
         evidence_claim_ids=evidence_claim_ids,
@@ -593,6 +617,7 @@ def tool_registry() -> dict[str, Callable[..., dict[str, Any]]]:
         "list_context_resources_tool": list_context_resources,
         "inspect_user_context_tool": inspect_user_context,
         "search_user_handbook_tool": search_user_handbook,
+        "consume_user_handbook_tool": consume_user_handbook,
         "read_user_handbook_card_tool": read_user_handbook_card,
         "resolve_user_handbook_step_components_tool": resolve_user_handbook_step_components,
         "resolve_design_artifact_member_tool": resolve_design_artifact_member,
@@ -621,7 +646,7 @@ def tool_descriptions() -> dict[str, str]:
         "ensure_workspace_ready_tool": "Read-only readiness check for the current Agent-opened project. Use only for governance flows that explicitly enable, refresh, index, or publish the current project. Do not call this before normal central search/recommend/read usage; those only require identity. It never writes state. If status is identity_required for a usage-only flow, prefer setup_identity_tool; for an explicit project-enable flow, ask for gz#### user_id and then call setup_workspace_tool.",
         "setup_identity_tool": "Use to create the immutable local owner/team identity, or later update only its display name, for usage-side central search and reads. A different owner or team requires a separate local state; this endpoint is never silently rebound. This writes identity/device state and owner endpoint registration only; it does not enable, index, publish, or govern the current project.",
         "setup_workspace_tool": "Enable the current Agent-opened directory as a private local workspace after the user_id is known. This writes only the local workspace fact and a durable workspace_enabled event, then returns without waiting for any Route, project index, or central convergence. Independent background consumers handle subscriptions and retries. It does not promote to a Git/SVN root and does not create a public project. workspace_path must be the business project the user has open; confirmed_by_user should be true only after the user has accepted this workspace path.",
-        "set_personal_permissions_tool": "Use to view, preview, or update the current user's local personal shared-context permissions in Agent chat. This controls only LocalPolicies on this machine, such as local routing, publishing/sharing, Team Broker participation, owner read-through, workspace indexing, Artifact Registry access, snapshot fallback, authorized personal roots, text extensions, and per-response read page size. max_read_bytes never limits the total authorized file visibility. It never grants team access, never changes project maintainers, and never modifies central resource ACLs. For any real mutation, first explain changed_fields to the user and call again with confirmed_by_user=true; use dry_run=true for a preview.",
+        "set_personal_permissions_tool": "Use to view, preview, or update the current user's shared-context permissions in Agent chat. Most fields are LocalPolicies on this machine. distill_enabled is the Route 3 master permission: enabling it allows automatic distillation and makes clean formal cards visible to the authenticated team; disabling it immediately blocks non-owner Handbook search and exact reads. It does not change team roles, project maintainers, or central resource ACL records. Other fields control local routing, publishing, Team Broker participation, owner read-through, workspace/Artifact indexing, snapshot fallback, authorized personal roots, text extensions, and per-response read page size. max_read_bytes never limits total authorized file visibility. For any real mutation, first explain changed_fields to the user and call again with confirmed_by_user=true; use dry_run=true for a preview.",
         "run_context_trigger_tool": "Run one explicit shared-context trigger. Use explicit_refresh when the user or Agent asks to refresh project context, and service_reconcile for low-frequency Sidecar startup/recovery compensation across enabled workspaces. Observed-context events such as agent_window_long_silence_observed enter through the generic event pipeline rather than this manual trigger tool. This does not watch files, does not poll continuously, and does not enable a workspace; call setup_workspace_tool first when the workspace is not ready.",
         "inspect_background_recovery_tool": "Use to inspect the opaque fail-closed window/guard targets that currently prevent automatic background work in one enabled workspace. It returns no native identifiers or chat text and never changes liveness. Call it before asking the user whether a crashed or stale Agent window has really ended.",
         "confirm_background_recovery_tool": "Use to resolve exactly one opaque unknown window or permanent anonymous operation guard only after the user explicitly confirms that the old Agent operation ended. Copy the exact target fields from inspect_background_recovery_tool, provide a reason, and set confirmed_by_user=true. It rejects known-active work, is audited, and is not a TTL cleanup or Route-specific control.",
@@ -629,13 +654,14 @@ def tool_descriptions() -> dict[str, str]:
         "recommend_context_resources_tool": "Recommend visible Context Resource Manifests for a specific task/query. Use when the user asks whether there is an available workflow, skill, rule, method, teammate resource, example, demo flow, reusable context, or current design方案, including Chinese requests like “有没有做 demo 的工作流” and “有没有 AIMC2 的设计方案”. Requires shared-context identity but does not require the current project to be enabled; workspace_path is optional relevance context only. Returns metadata, summaries, reasons, and resource_id values only; never returns raw source text. A top-level design_artifact may include design_artifact_members: report it as one current design object plus its current/candidate subplans, not as “only one document”. Each Artifact member carries its own exact_selector. If a member also has preferred_read.read_path=local_agent_file_tools_preferred, inspect/read its local_artifact_view_id to obtain the authorized native path and use Agent file tools; otherwise load the member cview with read_context_resource_tool and its exact_selector. For “为什么/如何迭代/为何改动”, prefer a matching design_evolution result; canonical revision numbers describe Central registration, never source-design history. source_observed_at and central_indexed_at are distinct and must not be described as the source document's update time. Show candidates for the user/Agent to choose, then progressively load only what the task needs.",
         "list_context_resources_tool": "List visible Context Resource Manifests with optional query/scope filters. Use for browsing or debugging available resources, not for loading content. It does not reindex and never returns raw source text or private locators. Prefer recommend_context_resources_tool when the user has a concrete task intent.",
         "inspect_user_context_tool": "Inspect one gz#### user's visible shared-context footprint across Generic resources, Artifact contributions, Design canonicals, and compact User Handbook cards. Use when the user asks what projects/resources/capabilities or reusable working knowledge a teammate has, such as “gz1188 这个用户有什么项目”. Requires identity but does not require the current project to be enabled. Every plane uses bounded permission-partitioned recall and authoritative ACL rechecks; permission-hidden resources, projects, titles, and counts are not disclosed. Handbook cards return a dedicated handbook_read_selector for the specialized exact-read tool, never a generic resource selector.",
-        "search_user_handbook_tool": "Search User Collaboration Handbooks for owner-specific work terminology, judgment criteria, reusable methods, or collaboration protocols. Set owner_user_id for questions such as “他所说的心流是什么意思” or “他怎样设计 Unity 架构来减少 Bug”; leave it empty only for a real cross-member question such as “团队里谁公开过这类方法”. This is not a general user profile or personality search. It returns only ACL-filtered exact card revisions and compact component contracts, never raw evidence. If status is unknown, report insufficient evidence and use clarification_questions rather than inventing an answer.",
+        "search_user_handbook_tool": "Search User Collaboration Handbooks for owner-specific work terminology, judgment criteria, reusable methods, or collaboration protocols. Set owner_user_id for questions such as “他所说的心流是什么意思” or “他怎样设计 Unity 架构来减少 Bug”; leave it empty only for a real cross-member question such as “团队里谁共享过这类方法”. This is not a general user profile or personality search. Results may be system-inferred from repeated owner-directed workflows or observed patterns; use the returned claim basis, inferred marker, confidence, scope, and boundaries instead of requiring owner confirmation. It returns only ACL-filtered exact card revisions and compact component contracts, never raw evidence. If status is unknown, report insufficient evidence and use clarification_questions rather than inventing an answer.",
+        "consume_user_handbook_tool": "Preferred entry for a concrete question about one member's expression, judgment, method, or collaboration signal. It performs authorized Handbook search, exact-revision read, and deterministic intent-specific projection in one call. Pass the member's gz#### owner_user_id, the user's full current question in text, and exactly one of interpret_expression, understand_judgment, apply_method, or collaborate_with. The result returns grounded meaning/actions/steps/boundaries instead of the raw Markdown body. If status is unknown, use its clarification_questions and do not fill gaps with generic knowledge or Route 2 project details. It never speaks as the owner and never reads raw conversation evidence.",
         "read_user_handbook_card_tool": "Use this to read one exact User Collaboration Handbook card selected by search_user_handbook_tool. Copy that result's complete handbook_read_selector unchanged; it is a closed central-or-local selector and must not be reconstructed from flat fields. This reads only the exact generated card snapshot, never raw chats or evidence, and supports summary/search/line_range/full_text progressive reads. Treat stale, owner_offline, and permission states as unreadable.",
         "resolve_user_handbook_step_components_tool": "Resolve only one step of an exact User Method Playbook selected by search_user_handbook_tool. Copy the complete handbook_read_selector unchanged, then pass the exact step_key and one explicit availability/summary/search/line_range/full_text operation. Local-only Playbooks resolve exact owner-private local Artifact components without falling back to Central; central selectors use the private broker wire. full_text is one bounded page for Artifact components: follow next_start_line with the same exact selector until at_source_end=true, and claim a complete source only after a contiguous read from line 1. Missing, permission_required, owner_offline, and stale components are not readable.",
         "resolve_design_artifact_member_tool": "Use this only to resolve one immutable artifact_members snapshot entry from an exact generated Design Evolution result. Copy the generated parent exact_selector unchanged and use one canonical_view_id disclosed by that result. Current design_artifact search results already disclose independently authorized design_artifact_members with exact_selector values; read those through read_context_resource_tool instead. operation=availability checks the binding without reading either parent or member body; summary/search/line_range/full_text loads only that member. Artifact full_text is one bounded page, not a promise that the source ends there: keep the same exact selector/content hash, continue from next_start_line, and only claim the complete source after contiguous pages from line 1 reach at_source_end=true. Stale parent revisions, withdrawn permission, mismatched cview/digest/scope, and offline owners fail closed.",
-        "manage_user_knowledge_tool": "Explicit owner control for User Collaboration Handbook knowledge. Use only when the current user asks to teach, correct, review, confirm, share, unshare, revoke, delete a card, or delete its evidence. Identity always comes from the authenticated local endpoint; this tool accepts no owner, endpoint, team, actor, or requester identity fields. For every mutation of an existing card, copy the exact revision, content hash, head generation, lifecycle epoch, scope ACL version, scope lifecycle epoch, grant id, and evidence ledger controls from the latest owner review/status result as applicable. distill_enabled=false disables automatic conversation distillation but does not disable an explicit owner command. Owner-authored text is not written to the shared-context audit log.",
+        "manage_user_knowledge_tool": "Explicit owner control for User Collaboration Handbook knowledge. Use only when the current user asks to teach, correct, review, confirm, revoke, delete a card, or delete its evidence. Route 3 cards are shared with the authenticated team automatically while distill_enabled=true; disable that Route permission to stop non-owner search and reads. Identity always comes from the authenticated local endpoint; this tool accepts no owner, endpoint, team, actor, or requester identity fields. Owner-authored text is not written to the shared-context audit log.",
         "retry_user_knowledge_command_tool": "Retry one previously submitted non-terminal Owner Knowledge command by its exact command_id. The stored immutable command payload is reused; do not submit replacement text or changed CAS values under the same id. Use after a retryable central/network result or an interrupted deletion/purge flow.",
-        "get_user_knowledge_command_status_tool": "Read the owner-visible phase and terminal receipt for one exact Owner Knowledge command_id. This never returns the stored command payload, so owner-authored teach/correction text is not exposed through status. Use the returned exact receipt/control values before a follow-up confirm, share, correction, evidence deletion, or delete command.",
+        "get_user_knowledge_command_status_tool": "Read the owner-visible phase and terminal receipt for one exact Owner Knowledge command_id. This never returns the stored command payload, so owner-authored teach/correction text is not exposed through status. Use the returned exact receipt/control values before a follow-up confirm, correction, evidence deletion, or delete command.",
         "manage_artifact_commands_tool": "Low-mind Artifact Registry command control. Use action=list_pending for the current user's non-terminal commands or list_reviews for currently authorized reviews; both return status/review metadata and scan cursor without retained payloads. For accept_review, reject_review, withdraw, or cancel, copy the exact command_id and latest expected_status_cursor from a list/status result. Accept rechecks the original endpoint and current operation-specific scope; withdraw requires that exact submitter endpoint; cancel requires current maintainer/admin authority. Stale cursors fail closed.",
         "inspect_context_resource_tool": "Inspect one visible resource before loading it. For a central search result, copy its exact_selector unchanged together with resource_id so inspection cannot drift to a newer revision or grant. Returns sanitized metadata and never raw text or an owner locator.",
         "check_context_access_tool": "Check access for one selected resource. For central resources, copy the exact_selector from search; stale selectors fail closed and require a new search. Returns readable_now, summary_only, needs_permission, stale, or not_found plus allowed operations and risk policy.",
@@ -1033,6 +1059,17 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 },
             },
             "source_workspace_ids": string_array("Workspace ids where the method applies.", default=[]),
+            "transferable_application_contexts": string_array(
+                "Cross-project contexts where this owner-specific knowledge remains useful.",
+                default=[],
+            ),
+            "origin_examples": string_array(
+                "Compact professional examples that grounded the abstraction.",
+                default=[],
+            ),
+            "person_specific_delta": text(
+                "What is specifically different about this owner's meaning or way of acting."
+            ),
             "domain_tags": string_array("Professional domain tags.", default=[]),
             "problem_types": string_array("Reusable problem types addressed by the card.", default=[]),
             "question_types": string_array("Future question types this card answers.", default=[]),
@@ -1445,7 +1482,7 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 "question_type": text(
                     "The user's question intent; leave empty when the structured filters already express it.",
                     default="",
-                    enum=["", "explain_term", "compare_term_senses", "understand_judgment", "apply_method", "collaborate_with", "compare_methods"],
+                    enum=["", "interpret_expression", "compare_term_senses", "understand_judgment", "apply_method", "collaborate_with", "compare_methods"],
                 ),
                 "text": {
                     **text("Natural-language question about this member's work terminology, judgment, method, or collaboration protocol.", default=""),
@@ -1469,7 +1506,7 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 "question_types": string_array("Question-type tags stored on the card, such as apply_method.", default=[]),
                 "component_roles": string_array("Method component roles required by the current task, such as learning_plan_template.", default=[]),
                 "governed_scope_ref": governed_scope_ref,
-                "include_inferred": boolean_prop("For the owner only, include owner-private inferred cards. Non-owners still see only owner-confirmed active grants.", default=True),
+                "include_inferred": boolean_prop("Include system-inferred cards. Shared inferred cards remain subject to the same exact active scope grant and maintenance checks.", default=True),
                 "maintenance_states": string_array(
                     "Maintenance states to include. Normal discovery should keep only clean; owner diagnostics may explicitly request needs_refresh or conflict.",
                     default=["clean"],
@@ -1478,6 +1515,57 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 "limit": integer_prop("Maximum ACL-filtered exact card revisions to return.", default=8, minimum=1, maximum=20),
             },
             [],
+        ),
+        "consume_user_handbook_tool": schema(
+            {
+                "owner_user_id": text(
+                    "Required gz#### member whose Handbook should answer this question.",
+                    pattern=r"^gz\d{4}$",
+                ),
+                "question_type": text(
+                    "Required intent for the concrete owner-specific question.",
+                    enum=[
+                        "interpret_expression",
+                        "understand_judgment",
+                        "apply_method",
+                        "collaborate_with",
+                    ],
+                ),
+                "text": {
+                    **text(
+                        "The user's complete current question, including the expression, behavior, or work situation."
+                    ),
+                    "minLength": 1,
+                    "maxLength": SEARCH_QUERY_MAX_CHARS,
+                },
+                "work_domains": string_array(
+                    "Optional professional work-domain filter.",
+                    default=[],
+                    enum=[
+                        "product",
+                        "technology",
+                        "art",
+                        "production_collaboration",
+                    ],
+                ),
+                "terms": {
+                    **string_array(
+                        "Optional owner-specific terms or lexical anchors.",
+                        default=[],
+                    ),
+                    "maxItems": SEARCH_QUERY_MAX_TERMS,
+                },
+                "problem_types": string_array(
+                    "Optional reusable work-problem filters.",
+                    default=[],
+                ),
+                "governed_scope_ref": governed_scope_ref,
+                "include_inferred": boolean_prop(
+                    "Include system-inferred formal cards.",
+                    default=True,
+                ),
+            },
+            ["owner_user_id", "question_type", "text"],
         ),
         "read_user_handbook_card_tool": schema(
             {
@@ -1523,7 +1611,7 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 "command_id": owner_command_id,
                 "operation": text(
                     "Explicit owner operation. Automatic distillation never calls this tool.",
-                    enum=["teach", "correct", "review", "confirm", "share", "unshare", "revoke", "delete", "delete_evidence", "bind_component", "grant_component_access"],
+                    enum=["teach", "correct", "review", "confirm", "revoke", "delete", "delete_evidence", "bind_component", "grant_component_access"],
                 ),
                 "target_identity_kind": text(
                     "Target namespace. Leave empty only for teach or delete_evidence; otherwise select the exact namespace returned by owner review/search.",
@@ -1537,14 +1625,13 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                     default="",
                     enum=["", "user_lexicon_entry", "user_judgment_lens", "user_method_playbook", "user_collaboration_protocol"],
                 ),
-                "expected_revision": integer_prop("Exact revision from the latest owner review/status. Required for correct, confirm, share, and delete.", default=0, minimum=0),
+                "expected_revision": integer_prop("Exact revision from the latest owner review/status. Required for correct, confirm, and delete.", default=0, minimum=0),
                 "expected_content_hash": text("Exact sha256 content hash paired with expected_revision.", default=""),
                 "expected_head_generation": integer_prop("Exact generated head generation from the latest owner review/status.", default=0, minimum=0),
                 "expected_lifecycle_epoch": integer_prop("Exact card lifecycle epoch from the latest owner review/status.", default=0, minimum=0),
-                "scope_ref": text("Exact governed scope to share into.", default=""),
-                "expected_acl_version": integer_prop("Exact governed-scope ACL version for share.", default=0, minimum=0),
-                "expected_scope_lifecycle_epoch": integer_prop("Exact governed-scope lifecycle epoch for share.", default=0, minimum=0),
-                "expected_grant_id": text("Exact active publication grant id for unshare.", default=""),
+                "scope_ref": text("Exact governed scope for a Playbook component Artifact access grant.", default=""),
+                "expected_acl_version": integer_prop("Exact governed-scope ACL version for the component Artifact grant.", default=0, minimum=0),
+                "expected_scope_lifecycle_epoch": integer_prop("Exact governed-scope lifecycle epoch for the component Artifact grant.", default=0, minimum=0),
                 "structured_patch_or_owner_text": text("Owner-authored teaching/correction text or a JSON object string. It is stored only in the command/evidence repositories and is never written to AuditLog.", default=""),
                 "draft_card": owner_card_draft,
                 "evidence_claim_ids": string_array("Exact evidence claim ids to delete.", default=[]),

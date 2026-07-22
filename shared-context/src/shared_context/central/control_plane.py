@@ -36,6 +36,7 @@ from .user_knowledge import (
     UserKnowledgeGeneratedStrategy,
     central_user_budget_limits,
 )
+from .user_route_permissions import UserDistillationRoutePermissionStore
 from .method_component_resolver import CentralMethodComponentResolver
 from .registry import central_steward_batch_size
 from .steward_llm import central_handbook_rerank
@@ -71,6 +72,9 @@ class CentralGovernanceControlPlane:
             self.paths,
             scope_directory=self.scope_directory,
         )
+        self.user_route_permissions = UserDistillationRoutePermissionStore(
+            self.paths
+        )
         self.proposal_engine = GeneratedProposalEngine(self.generated_repository)
         self.design_canonical_decider = CentralDesignCanonicalDecider(
             self.generated_repository
@@ -86,6 +90,7 @@ class CentralGovernanceControlPlane:
         self.user_knowledge_strategy = UserKnowledgeGeneratedStrategy(
             self.generated_repository,
             scope_directory=self.scope_directory,
+            route_permissions=self.user_route_permissions,
         )
         self.proposal_engine.register_strategy(self.user_knowledge_strategy)
         self.artifact_owner_control = CentralArtifactOwnerControl(
@@ -127,6 +132,7 @@ class CentralGovernanceControlPlane:
             scope_directory=self.scope_directory,
             reranker=central_handbook_rerank,
             component_resolver=self.component_resolver,
+            route_permissions=self.user_route_permissions,
         )
 
     def _resolve_design_artifact_members(

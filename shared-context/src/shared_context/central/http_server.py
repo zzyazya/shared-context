@@ -48,6 +48,7 @@ from .steward_llm import (
     llm_doctor,
 )
 from .user_handbook import (
+    HANDBOOK_INDEX_SCHEMA,
     HandbookQuery,
     UserHandbookAuthorizationError,
     UserHandbookConflictError,
@@ -290,6 +291,11 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             owner_scope = governance.scope_directory.resolve_owner_private_scope(
                 registered_principal
             )
+            team_handbook_scope = (
+                governance.scope_directory.resolve_owner_team_handbook_scope(
+                    registered_principal
+                )
+            )
             broker.register_owner_endpoint(
                 endpoint_id=payload["endpoint_id"],
                 owner_user_id=payload["owner_user_id"],
@@ -301,6 +307,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 "status": "ok",
                 "endpoint_id": payload["endpoint_id"],
                 "owner_private_scope": to_plain(owner_scope),
+                "owner_team_handbook_scope": to_plain(team_handbook_scope),
             }
         principal = authenticated_principal_payload(payload)
         principal_identity = {
@@ -349,6 +356,10 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 url=payload["url"] if "url" in payload else None,
                 token=payload["token"] if "token" in payload else None,
             )
+            governance.scope_directory.resolve_owner_private_scope(principal)
+            governance.scope_directory.resolve_owner_team_handbook_scope(
+                principal
+            )
             # Echo only the authenticated binding.  The Sidecar compares this
             # closed response with its immutable local Identity before it can
             # treat the endpoint as registered.  Request-body owner/team
@@ -359,6 +370,27 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 "owner_user_id": principal.user_id,
                 "team_id": principal.team_id,
             }
+        if path == "/user-distillation/route-permission/set":
+            supplied = set(payload).difference(
+                {"_authenticated_principal", "actor_user_id"}
+            )
+            if supplied != {"enabled"}:
+                raise ValueError(
+                    "user_distillation_route_permission_payload_invalid"
+                )
+            return governance.user_route_permissions.set_enabled(
+                principal,
+                payload["enabled"],
+            )
+        if path == "/user-distillation/route-permission/status":
+            supplied = set(payload).difference(
+                {"_authenticated_principal", "actor_user_id"}
+            )
+            if supplied:
+                raise ValueError(
+                    "user_distillation_route_permission_payload_invalid"
+                )
+            return governance.user_route_permissions.status(principal)
         if path == "/generated/proposals/submit":
             return governance.proposal_engine.submit(principal, payload["proposal"])
         if path == "/governed-scopes/catalog":
@@ -1827,7 +1859,7 @@ def inspect_plane_failure_payload(
         "generic": "central_user_inspect.v1",
         "artifact": "sqlite_sparse_token_postings.v1",
         "design": "generated_route_search.v9",
-        "handbook": "user_collaboration_handbook_index.v8",
+        "handbook": HANDBOOK_INDEX_SCHEMA,
     }
     budgets = {
         "generic": 240,

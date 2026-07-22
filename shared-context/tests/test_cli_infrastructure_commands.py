@@ -1,13 +1,56 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 from shared_context import cli
 from shared_context import service_manager
 from shared_context.contracts.paths import ContextPaths
 from shared_context.contracts.storage import JsonStore
 from shared_context.service_manager import service_record_path, service_status
+
+
+def test_service_status_does_not_import_sidecar_or_orjson(
+    tmp_path: Path,
+) -> None:
+    source_root = Path(__file__).resolve().parents[1] / "src"
+    code = (
+        "import builtins,sys;"
+        "real_import=builtins.__import__;"
+        "builtins.__import__=lambda name,*a,**k: "
+        "(_ for _ in ()).throw(ModuleNotFoundError('blocked orjson')) "
+        "if name == 'orjson' else real_import(name,*a,**k);"
+        "from shared_context.cli import main;"
+        "raise SystemExit(main(sys.argv[1:]))"
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(source_root)
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            code,
+            "--home",
+            str(tmp_path / "home"),
+            "--team-home",
+            str(tmp_path / "team"),
+            "service",
+            "status",
+            "all",
+        ],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["status"] == "ok"
 
 
 def test_infrastructure_cli_commands_do_not_open_route_databases(

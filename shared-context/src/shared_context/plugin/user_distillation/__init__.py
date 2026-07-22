@@ -6,7 +6,6 @@ from .models import (
     EvidenceClaim,
     KnowledgeCardDraft,
     OwnerKnowledgeCommand,
-    PublicationGrant,
     ScopeApplication,
 )
 from .storage import UserDistillationStore
@@ -22,7 +21,6 @@ __all__ = [
     "EvidenceClaim",
     "KnowledgeCardDraft",
     "OwnerKnowledgeCommand",
-    "PublicationGrant",
     "ScopeApplication",
     "UserDistillationRouteEngine",
     "UserDistillationStore",

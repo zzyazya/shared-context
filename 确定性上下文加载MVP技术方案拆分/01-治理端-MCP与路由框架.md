@@ -20,7 +20,8 @@
 | `run_context_trigger_tool` | 运行显式刷新或服务恢复补偿；观察型事件走通用事件入口 | 否 |
 | `recommend_context_resources_tool` | 通用 Context Resource 与 Design Generated 的使用端搜索入口；根据自然语言任务调用中央服 `/resources/search` 推荐候选，并合并当前工作区本机候选；不召回 User Knowledge Card | 否 |
 | `list_context_resources_tool` | 搜索式浏览入口；复用中央搜索和本地候选合并，不拉全量可见 manifest | 否 |
-| `search_user_handbook_tool` | User Knowledge Card 唯一发现入口；当前 owner 合并本机 v3 与中央 v8 Handbook，其他 owner 只返回中央授权卡片；任一来源异常显式返回 partial | 否 |
+| `search_user_handbook_tool` | User Knowledge Card 浏览/诊断入口；当前 owner 合并本机 v5 与中央 v10 Handbook，其他 owner 只返回中央授权卡片；任一来源异常显式返回 partial | 否 |
+| `consume_user_handbook_tool` | 具体人物问题的默认入口；完成授权搜索、exact revision 读取与四类 intent-specific 投影，只返回受证据约束的解释/动作/步骤/边界 | 是 |
 | `read_user_handbook_card_tool` | 原样消费搜索返回的 `user_handbook_read_selector.v1`；分别读取 exact local 或 central revision/hash | 是 |
 | `resolve_user_handbook_step_components_tool` | 原样消费 Handbook selector，只解析选中 Playbook 的一个步骤；组件正文继续独立鉴权 | 按组件授权返回 |
 | `inspect_context_resource_tool` | 查看单个资源详情、适用场景和限制；中央候选必须原样回传搜索结果的 `exact_selector` | 否 |
@@ -122,7 +123,7 @@
 约束：
 
 - 通用 Context Resource 与 Design Generated 默认请求中央服 `/resources/search`，不拉全量可见 manifest 做主排序。
-- User Knowledge Card 不得由 `recommend_context_resources_tool`、`list_context_resources_tool`、`/resources/get` 或 generic Generated fallback 召回；只能先调用 `search_user_handbook_tool`，再用其 exact selector 调用 Handbook read / resolve 工具。
+- User Knowledge Card 不得由 `recommend_context_resources_tool`、`list_context_resources_tool`、`/resources/get` 或 generic Generated fallback 召回；具体人物问题优先调用 `consume_user_handbook_tool`，候选浏览和诊断才先调用 `search_user_handbook_tool`，再用其 exact selector 调用 Handbook read / resolve 工具。
 - `list_context_resources_tool` 也不能回退旧 `/resources/list`；它只是浏览语义的中央搜索包装。
 - 不返回完整正文。
 - 不返回未授权绝对路径。
@@ -327,7 +328,7 @@ flowchart TD
 | Route | 独立文档 | 状态 |
 |---|---|---|
 | Route 1：项目上下文资产治理 | `routes/route-1-project-context-assets.md` | 已落地；旧 `workspace_enabled` 触发型语义不保留兼容 |
-| 用户蒸馏 route | `routes/route-user-distillation.md` | 已实现；只接管最近 14 天授权 owner 工作消息，具备 Owner 控制与 Handbook 闭环 |
+| 用户蒸馏 route | `routes/route-user-distillation.md` | 已实现；首次接管最近 30 天授权 owner 工作消息，具备 Owner 控制与 Handbook 闭环 |
 | 产品 / 技术设计理念 route | `routes/route-design-thinking.md` | 已实现；复用公共 Conversation、Generated 与 Artifact 底座 |
 | 进度统计 route | `routes/route-progress-statistics.md` | 已有方案，待实现；不得演变成人效监控 |
 
@@ -616,7 +617,7 @@ SHARED_CONTEXT_PLUGIN_LLM_TIMEOUT_SECONDS=8
 
 ## 5. 聊天记录策略
 
-聊天材料统一进入 `conversation_governance.v6`，不是每条 Route 自建 parser / scheduler：
+聊天材料统一进入 `conversation_governance.v7`，由 projection profile 注册 Route-owned history triage，不是每条 Route 自建 parser / scheduler：
 
 | 来源 | 当前边界 |
 |---|---|

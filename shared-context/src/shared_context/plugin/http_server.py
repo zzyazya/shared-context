@@ -21,14 +21,17 @@ from .sidecar import LocalSidecar
 class SidecarHTTPServer(ThreadingHTTPServer):
     def __init__(self, *args: Any, **kwargs: Any):
         self.maintenance_stop_event = threading.Event()
+        self.durable_work_wake_event = threading.Event()
         super().__init__(*args, **kwargs)
 
     def shutdown(self) -> None:
         self.maintenance_stop_event.set()
+        self.durable_work_wake_event.set()
         super().shutdown()
 
     def server_close(self) -> None:
         self.maintenance_stop_event.set()
+        self.durable_work_wake_event.set()
         super().server_close()
 
 def make_sidecar_server(host: str, port: int, home: Path | None = None, team_home: Path | None = None, token: str = "") -> ThreadingHTTPServer:
@@ -96,7 +99,12 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
         # backfill. Give the dispatcher an immediate first drain opportunity.
         next_wait_seconds = 1.0
         while True:
-            if server.maintenance_stop_event.wait(next_wait_seconds):
+            woke_for_durable_work = (
+                server.durable_work_wake_event.wait(next_wait_seconds)
+            )
+            if woke_for_durable_work:
+                server.durable_work_wake_event.clear()
+            if server.maintenance_stop_event.is_set():
                 break
             cycle_started = time.monotonic()
             try:
@@ -109,6 +117,9 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
                 elapsed_seconds,
                 continuous_drain_recommended=bool(
                     result.get("continuous_drain_recommended", False)
+                ),
+                next_due_at_epoch=int(
+                    result.get("next_due_at_epoch", 0) or 0
                 ),
             )
             replace_worker_state(
@@ -169,6 +180,12 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
                     "runs_in_durable_event_worker": True,
                 },
             )
+            # Event delivery may have materialized Route-neutral durable work.
+            # Wake the generic maintenance dispatcher immediately instead of
+            # making it wait for the next 300-second observation cadence.  The
+            # signal contains no Route name and does not execute work itself.
+            if context_event_delivery_should_wake_durable_work(result):
+                server.durable_work_wake_event.set()
     def run_fast_artifact_sync_worker() -> None:
         interval = fast_artifact_sync_interval_seconds()
         while not server.maintenance_stop_event.wait(interval):
@@ -370,15 +387,46 @@ def background_maintenance_next_delay_seconds(
     run_elapsed_seconds: float,
     *,
     continuous_drain_recommended: bool = False,
+    next_due_at_epoch: int = 0,
+    now_epoch: float | None = None,
 ) -> float:
-    """Keep a start-to-start cadence without creating a hot retry loop."""
+    """Keep the normal cadence while waking exactly for durable retries.
+
+    Long-silence discovery remains governed by ``interval_seconds``.  Only a
+    Route-owned durable task with an explicit ``next_due_at_epoch`` may wake
+    the worker earlier, so a one-minute retry is not accidentally delayed by
+    the five-minute maintenance cadence.
+    """
 
     interval = max(0.01, float(interval_seconds))
     elapsed = max(0.0, float(run_elapsed_seconds))
     if continuous_drain_recommended:
         return min(2.0, interval)
     minimum_rest = min(60.0, interval)
-    return max(minimum_rest, interval - elapsed)
+    periodic_delay = max(minimum_rest, interval - elapsed)
+    due_epoch = max(0, int(next_due_at_epoch or 0))
+    if due_epoch <= 0:
+        return periodic_delay
+    current_epoch = time.time() if now_epoch is None else float(now_epoch)
+    durable_delay = max(1.0, float(due_epoch) - current_epoch)
+    return min(periodic_delay, durable_delay)
+
+
+def context_event_delivery_should_wake_durable_work(
+    result: dict[str, Any],
+) -> bool:
+    """Return whether event delivery may have committed generic Route work."""
+
+    return any(
+        str(item.get("status", "")) == "completed"
+        or any(
+            str(route.get("status", "")) == "ok"
+            for route in item.get("route_results", [])
+            if isinstance(route, dict)
+        )
+        for item in result.get("results", [])
+        if isinstance(item, dict)
+    )
 
 
 def fast_artifact_sync_interval_seconds() -> int:

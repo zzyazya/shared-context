@@ -7,16 +7,41 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 from urllib import request
+from urllib.error import HTTPError, URLError
 
 from ..contracts.query import validate_search_query
+from ..contracts.structured_outputs import (
+    StructuredOutputError,
+    array_schema,
+    strict_object,
+    strict_response_format,
+    string_array_schema,
+    string_schema,
+    structured_output_from_chat_completion,
+)
 
 CENTRAL_STEWARD_SCHEMA_VERSION = "central_steward.v2"
 DEFAULT_CENTRAL_STEWARD_MAX_COMPLETION_TOKENS = 4_000
 DEFAULT_DESIGN_CANONICAL_MAX_COMPLETION_TOKENS = 32_000
 DEFAULT_USER_KNOWLEDGE_MAX_COMPLETION_TOKENS = 32_000
 USER_KNOWLEDGE_CANONICAL_CONTRACT = (
-    "user_knowledge_canonical_maintenance.v2"
+    "user_knowledge_canonical_maintenance.v3"
 )
+
+
+def _provider_failure_kind(exc: Exception) -> str:
+    """Return a bounded diagnostic without persisting provider response bodies."""
+
+    if isinstance(exc, HTTPError):
+        return f"HTTPError:{exc.code}"
+    if isinstance(exc, URLError):
+        reason = (
+            type(exc.reason).__name__
+            if getattr(exc, "reason", None) is not None
+            else "unknown"
+        )
+        return f"URLError:{reason}"
+    return type(exc).__name__
 
 CENTRAL_STEWARD_SYSTEM_PROMPT = (
     "你是 shared-context 的 Central Steward（中央仓库管理员）。"
@@ -51,46 +76,14 @@ def central_steward_messages(
 ) -> list[dict[str, str]]:
     """Build the exact provider input without config, filesystem or secrets."""
 
-    single_resource = {
-        "schema_version": CENTRAL_STEWARD_SCHEMA_VERSION,
-        "summary": "string",
-        "tags": ["string"],
-        "intents": ["string"],
-        "examples": ["string"],
-        "view_route": "projects|users|capabilities",
-        "reason": "string",
-        "recommend_reason": "string",
-        "applicability": ["string"],
-        "anti_applicability": ["string"],
-        "risk_flags": ["string"],
-        "confidence": "number",
-        "maintenance_actions": [
-            {
-                "action_type": "review|merge|deprecate|refresh|promote|split|owner_confirm",
-                "reason": "string",
-                "priority": "low|normal|high",
-            }
-        ],
-        "duplicate_hint": {
-            "resource_ids": ["string"],
-            "confidence": "number",
-            "reason": "string",
-        },
-    }
     envelope = {
         "task": task,
         "schema_version": CENTRAL_STEWARD_SCHEMA_VERSION,
+        "output_schema_enforced_by_provider": True,
         "output_contract": (
             "task=classify_resource 时，直接在顶层输出 single_resource 字段集合，不要包在 single_resource 键下；"
             "task=classify_resources_batch 时，顶层输出 schema_version 和 decisions[]。"
         ),
-        "allowed_schema": {
-            "single_resource": single_resource,
-            "batch_resource": {
-                "schema_version": CENTRAL_STEWARD_SCHEMA_VERSION,
-                "decisions": [{"resource_id": "string", **single_resource}],
-            },
-        },
         "decision_rules": {
             "summary": "用一句话说明资源能帮 Agent 做什么，不声称读过原文。",
             "tags": (
@@ -122,6 +115,186 @@ def central_steward_messages(
             "content": json.dumps(envelope, ensure_ascii=False),
         },
     ]
+
+
+def central_steward_decision_response_schema(
+    *,
+    include_resource_id: bool = False,
+) -> dict[str, Any]:
+    maintenance_action = strict_object(
+        {
+            "action_type": string_schema(
+                enum=[
+                    "review",
+                    "merge",
+                    "deprecate",
+                    "refresh",
+                    "promote",
+                    "split",
+                    "owner_confirm",
+                ]
+            ),
+            "reason": string_schema(),
+            "priority": string_schema(enum=["low", "normal", "high"]),
+        }
+    )
+    duplicate_hint = strict_object(
+        {
+            "resource_ids": string_array_schema(),
+            "confidence": {"type": "number"},
+            "reason": string_schema(),
+        }
+    )
+    properties: dict[str, dict[str, Any]] = {
+        "schema_version": string_schema(
+            enum=[CENTRAL_STEWARD_SCHEMA_VERSION]
+        ),
+        "summary": string_schema(),
+        "tags": string_array_schema(),
+        "intents": string_array_schema(),
+        "examples": string_array_schema(),
+        "view_route": string_schema(
+            enum=["projects", "users", "capabilities"]
+        ),
+        "reason": string_schema(),
+        "recommend_reason": string_schema(),
+        "applicability": string_array_schema(),
+        "anti_applicability": string_array_schema(),
+        "risk_flags": string_array_schema(),
+        "confidence": {"type": "number"},
+        "maintenance_actions": array_schema(maintenance_action),
+        "duplicate_hint": duplicate_hint,
+    }
+    if include_resource_id:
+        properties = {
+            "resource_id": string_schema(),
+            **properties,
+        }
+    return strict_object(properties)
+
+
+def central_steward_response_schema(
+    task: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    if task != "classify_resources_batch":
+        return central_steward_decision_response_schema()
+    del payload
+    return strict_object(
+        {
+            "schema_version": string_schema(
+                enum=[CENTRAL_STEWARD_SCHEMA_VERSION]
+            ),
+            "decisions": array_schema(
+                central_steward_decision_response_schema(
+                    include_resource_id=True,
+                )
+            ),
+        }
+    )
+
+
+def central_rank_response_schema(
+    candidates: list[dict[str, Any]],
+) -> dict[str, Any]:
+    del candidates
+    return strict_object(
+        {
+            "resource_ids": array_schema(
+                string_schema()
+            ),
+            "reason": string_schema(),
+        }
+    )
+
+
+def central_design_canonical_response_schema(
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    del payload
+    normalized = strict_object(
+        {
+            "title": string_schema(),
+            "description": string_schema(),
+            "summary": string_schema(),
+            "tags": string_array_schema(),
+            "intents": string_array_schema(),
+            "object_aliases": string_array_schema(),
+            "module_terms": string_array_schema(),
+            "evolution_excerpt": string_schema(),
+        }
+    )
+    search_projection = strict_object(
+        {
+            "subject": string_schema(),
+            "summary": string_schema(),
+            "evolution_excerpt": string_schema(),
+            "module_terms": string_array_schema(),
+            "tags": string_array_schema(),
+            "intents": string_array_schema(),
+            "question_types": string_array_schema(),
+        }
+    )
+    return strict_object(
+        {
+            "decision": string_schema(
+                enum=["new", "evolve", "duplicate", "conflict", "supersede"]
+            ),
+            "target_candidate_id": string_schema(),
+            "merged_content": string_schema(),
+            "normalized": normalized,
+            "search_projection": search_projection,
+            "stale_base_action": string_schema(
+                enum=["conflict", "rebase", "review"]
+            ),
+            "reason": string_schema(),
+        }
+    )
+
+
+def central_user_knowledge_response_schema(
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    del payload
+    canonical_projection = strict_object(
+        {
+            "title": string_schema(),
+            "summary": string_schema(),
+            "person_specific_delta": string_schema(),
+            "domain_tags": string_array_schema(),
+            "transferable_application_contexts": string_array_schema(),
+            "origin_examples": string_array_schema(),
+            "problem_types": string_array_schema(),
+            "question_types": string_array_schema(),
+            "future_use_questions": string_array_schema(),
+        }
+    )
+    return strict_object(
+        {
+            "decision": string_schema(
+                enum=[
+                    "new",
+                    "evolve",
+                    "duplicate",
+                    "new_sense",
+                    "conflict",
+                    "supersede",
+                    "reclassify",
+                ]
+            ),
+            "route_classification": string_schema(
+                enum=[
+                    "person_knowledge",
+                    "project_or_route_knowledge",
+                    "generic_knowledge",
+                ]
+            ),
+            "candidate_canonical_resource_id": string_schema(),
+            "canonical_content": string_schema(),
+            "canonical_projection": canonical_projection,
+            "reason": string_schema(),
+        }
+    )
 
 
 class CentralStewardLLMError(RuntimeError):
@@ -256,6 +429,7 @@ def llm_doctor(check_connection: bool = False, timeout: float | None = None) -> 
         "api_key_present": config.has_api_key,
         "direct_key_env": "SHARED_CONTEXT_CENTRAL_LLM_API_KEY",
         "role": "central_steward_governance",
+        "structured_outputs": "json_schema_strict_required",
         "capabilities": [
             "summary",
             "tags_intents",
@@ -331,7 +505,7 @@ def central_steward_ping(timeout: float | None = None) -> dict[str, Any]:
     return {
         "status": "ok",
         "latency_ms": round((time.monotonic() - started) * 1000),
-        "json_object": True,
+        "structured_outputs_strict": True,
         "response_keys": sorted(response.keys()),
     }
 
@@ -354,7 +528,10 @@ def central_steward_json(
         "model": config.model,
         "messages": central_steward_messages(task, payload),
         "temperature": 0.1,
-        "response_format": {"type": "json_object"},
+        "response_format": strict_response_format(
+            task,
+            central_steward_response_schema(task, payload),
+        ),
         "max_completion_tokens": completion_limit,
     }
     if not config.has_api_key:
@@ -371,13 +548,13 @@ def central_steward_json(
     try:
         with request.urlopen(req, timeout=request_timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+        return structured_output_from_chat_completion(data)
+    except StructuredOutputError as exc:
+        raise CentralStewardLLMInvalidResponse(str(exc)) from exc
     except Exception as exc:
-        raise CentralStewardLLMUnavailable(f"llm_request_failed:{type(exc).__name__}") from exc
-    parsed = parse_json_content(content)
-    if parsed is None:
-        raise CentralStewardLLMInvalidResponse("json_object_required")
-    return parsed
+        raise CentralStewardLLMUnavailable(
+            f"llm_request_failed:{_provider_failure_kind(exc)}"
+        ) from exc
 
 
 def central_steward_input_upper_bound(
@@ -392,12 +569,18 @@ def central_steward_input_upper_bound(
     added envelope field.
     """
 
-    messages = central_steward_messages(task, payload)
+    request_contract = {
+        "messages": central_steward_messages(task, payload),
+        "response_format": strict_response_format(
+            task,
+            central_steward_response_schema(task, payload),
+        ),
+    }
     return max(
         1,
         len(
             json.dumps(
-                messages,
+                request_contract,
                 ensure_ascii=False,
                 sort_keys=True,
                 separators=(",", ":"),
@@ -431,10 +614,7 @@ def central_search_rerank_json(query: str, query_plan: dict[str, Any], candidate
                         "task": "search_rerank",
                         "query": query,
                         "query_plan": query_plan,
-                        "allowed_schema": {
-                            "resource_ids": ["string"],
-                            "reason": "string",
-                        },
+                        "output_schema_enforced_by_provider": True,
                         "candidates": candidates,
                     },
                     ensure_ascii=False,
@@ -442,7 +622,10 @@ def central_search_rerank_json(query: str, query_plan: dict[str, Any], candidate
             },
         ],
         "temperature": 0.0,
-        "response_format": {"type": "json_object"},
+        "response_format": strict_response_format(
+            "central_search_rerank",
+            central_rank_response_schema(candidates),
+        ),
     }
     req = request.Request(
         url,
@@ -456,13 +639,13 @@ def central_search_rerank_json(query: str, query_plan: dict[str, Any], candidate
     try:
         with request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+        return structured_output_from_chat_completion(data)
+    except StructuredOutputError as exc:
+        raise CentralStewardLLMInvalidResponse(str(exc)) from exc
     except Exception as exc:
-        raise CentralStewardLLMUnavailable(f"search_rerank_failed:{type(exc).__name__}") from exc
-    parsed = parse_json_content(content)
-    if parsed is None:
-        raise CentralStewardLLMInvalidResponse("search_rerank_json_object_required")
-    return parsed
+        raise CentralStewardLLMUnavailable(
+            f"search_rerank_failed:{_provider_failure_kind(exc)}"
+        ) from exc
 
 
 def central_handbook_rerank(
@@ -548,11 +731,7 @@ def central_design_search_json(
                         "task": "design_artifact_and_evolution_candidate_judgment",
                         "query": query,
                         "query_plan": query_plan,
-                        "allowed_schema": {
-                            "resource_ids": ["string"],
-                            "reason": "string",
-                            "candidate_reasons": {"resource_id": "short string"},
-                        },
+                        "output_schema_enforced_by_provider": True,
                         "limits": {
                             "candidate_count": len(candidates),
                             "snippets_are_bounded": True,
@@ -565,7 +744,10 @@ def central_design_search_json(
             },
         ],
         "temperature": 0.0,
-        "response_format": {"type": "json_object"},
+        "response_format": strict_response_format(
+            "central_design_search_judgment",
+            central_rank_response_schema(candidates),
+        ),
     }
     req = request.Request(
         chat_completions_url(config.endpoint.rstrip("/")),
@@ -576,13 +758,13 @@ def central_design_search_json(
     try:
         with request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+        return structured_output_from_chat_completion(data)
+    except StructuredOutputError as exc:
+        raise CentralStewardLLMInvalidResponse(str(exc)) from exc
     except Exception as exc:
-        raise CentralStewardLLMUnavailable(f"design_search_failed:{type(exc).__name__}") from exc
-    parsed = parse_json_content(content)
-    if parsed is None:
-        raise CentralStewardLLMInvalidResponse("design_search_json_object_required")
-    return parsed
+        raise CentralStewardLLMUnavailable(
+            f"design_search_failed:{_provider_failure_kind(exc)}"
+        ) from exc
 
 
 def central_design_canonical_json(
@@ -624,34 +806,7 @@ def central_design_canonical_json(
                 "content": json.dumps(
                     {
                         "task": "design_canonical_decision.v1",
-                        "allowed_schema": {
-                            "decision": (
-                                "new|evolve|duplicate|conflict|supersede"
-                            ),
-                            "target_candidate_id": "string",
-                            "merged_content": "complete markdown string",
-                            "normalized": {
-                                "title": "string",
-                                "description": "string",
-                                "summary": "string",
-                                "tags": ["string"],
-                                "intents": ["string"],
-                                "object_aliases": ["string"],
-                                "module_terms": ["string"],
-                                "evolution_excerpt": "string",
-                            },
-                            "search_projection": {
-                                "subject": "string",
-                                "summary": "string",
-                                "evolution_excerpt": "string",
-                                "module_terms": ["string"],
-                                "tags": ["string"],
-                                "intents": ["string"],
-                                "question_types": ["string"],
-                            },
-                            "stale_base_action": "conflict|rebase|review",
-                            "reason": "string",
-                        },
+                        "output_schema_enforced_by_provider": True,
                         "engineering_rules": {
                             "target_must_be_current_or_candidate": True,
                             "new_and_conflict_target_must_be_empty": True,
@@ -667,7 +822,10 @@ def central_design_canonical_json(
             },
         ],
         "temperature": 0.1,
-        "response_format": {"type": "json_object"},
+        "response_format": strict_response_format(
+            "design_canonical_decision_v1",
+            central_design_canonical_response_schema(payload),
+        ),
         "max_completion_tokens": completion_limit,
     }
     req = request.Request(
@@ -682,21 +840,13 @@ def central_design_canonical_json(
     try:
         with request.urlopen(req, timeout=request_timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        content = (
-            data.get("choices", [{}])[0]
-            .get("message", {})
-            .get("content", "")
-        )
+        return structured_output_from_chat_completion(data)
+    except StructuredOutputError as exc:
+        raise CentralStewardLLMInvalidResponse(str(exc)) from exc
     except Exception as exc:
         raise CentralStewardLLMUnavailable(
-            f"design_canonical_failed:{type(exc).__name__}"
+            f"design_canonical_failed:{_provider_failure_kind(exc)}"
         ) from exc
-    parsed = parse_json_content(content)
-    if parsed is None:
-        raise CentralStewardLLMInvalidResponse(
-            "design_canonical_json_object_required"
-        )
-    return parsed
 
 
 def central_user_knowledge_messages(
@@ -711,11 +861,17 @@ def central_user_knowledge_messages(
                 "你是 shared-context 的 User Knowledge Canonical Steward。工程层已经完成同 owner ACL "
                 "隔离、候选上限、exact revision 读取、工作知识准入和敏感信息收窄。你只负责维护专业工作"
                 "知识卡的语义连续性：判断新义、演进、重复、冲突或 owner 明确修正，并在创建 revision 时"
-                "输出完整 canonical Markdown。不能加入候选列表外的 ID，不能改变 owner、ACL、governed "
+                "输出完整 canonical Markdown 和完整 canonical_projection。不能加入候选列表外的 ID，不能改变 owner、ACL、governed "
                 "scope、card type、confirmation state 或 canonical identity。不能生成性格、心理、能力排名、"
                 "生活画像、模仿口吻或替用户发言。只有 content_complete=true 的候选才能用于 "
                 "evolve/supersede；合并必须保留现有卡和提案中仍有效且不冲突的内容，不能安全合并就输出 "
                 "conflict。duplicate 只绑定既有候选，不创建正文。new_sense 表示与相似候选同名不同义。"
+                "你还必须复核它是否真是关于这个人的知识：替换人物后仍成立的项目方案/团队规范，或删除"
+                "用户名后只剩基础模型常识且没有个人阈值、顺序、例外和做法的内容，输出 reclassify，"
+                "route_classification 分别为 project_or_route_knowledge 或 generic_knowledge，不发布 Handbook。"
+                "person_knowledge 必须有真实同事问题、人物差异和行动增量。标题、摘要、transferable contexts"
+                "表达跨项目人物知识；项目名、Route 名只放 origin_examples。Lexicon 不是技术名词纠错表，"
+                "应包含跨语境含义和行动翻译；Method 必须保留步骤、分支、质量门、失败和停止条件。"
                 "不要输出推理过程，严格输出 JSON。"
             ),
         },
@@ -724,14 +880,7 @@ def central_user_knowledge_messages(
             "content": json.dumps(
                 {
                     "task": USER_KNOWLEDGE_CANONICAL_CONTRACT,
-                    "allowed_schema": {
-                        "decision": (
-                            "new|evolve|duplicate|new_sense|conflict|supersede"
-                        ),
-                        "candidate_canonical_resource_id": "string",
-                        "canonical_content": "complete markdown string",
-                        "reason": "short string",
-                    },
+                    "output_schema_enforced_by_provider": True,
                     "engineering_rules": {
                         "candidate_id_must_come_from_input": True,
                         "new_and_new_sense_candidate_must_be_empty": True,
@@ -740,6 +889,8 @@ def central_user_knowledge_messages(
                         "evolve_and_supersede_require_complete_target": True,
                         "evolve_and_supersede_require_complete_merged_content": True,
                         "identity_acl_scope_and_confirmation_are_engineering_owned": True,
+                        "reclassify_requires_non_person_route_classification": True,
+                        "person_decisions_require_person_specific_delta_and_real_questions": True,
                         "raw_chat_and_component_content_are_not_available": True,
                     },
                     "payload": payload,
@@ -773,7 +924,10 @@ def central_user_knowledge_json(
         "model": config.model,
         "messages": central_user_knowledge_messages(payload),
         "temperature": 0.1,
-        "response_format": {"type": "json_object"},
+        "response_format": strict_response_format(
+            USER_KNOWLEDGE_CANONICAL_CONTRACT,
+            central_user_knowledge_response_schema(payload),
+        ),
         "max_completion_tokens": completion_limit,
     }
     req = request.Request(
@@ -788,21 +942,13 @@ def central_user_knowledge_json(
     try:
         with request.urlopen(req, timeout=request_timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        content = (
-            data.get("choices", [{}])[0]
-            .get("message", {})
-            .get("content", "")
-        )
+        return structured_output_from_chat_completion(data)
+    except StructuredOutputError as exc:
+        raise CentralStewardLLMInvalidResponse(str(exc)) from exc
     except Exception as exc:
         raise CentralStewardLLMUnavailable(
-            f"user_knowledge_canonical_failed:{type(exc).__name__}"
+            f"user_knowledge_canonical_failed:{_provider_failure_kind(exc)}"
         ) from exc
-    parsed = parse_json_content(content)
-    if parsed is None:
-        raise CentralStewardLLMInvalidResponse(
-            "user_knowledge_canonical_json_object_required"
-        )
-    return parsed
 
 
 def central_user_knowledge_input_upper_bound(
@@ -814,24 +960,16 @@ def central_user_knowledge_input_upper_bound(
         1,
         len(
             json.dumps(
-                central_user_knowledge_messages(payload),
+                {
+                    "messages": central_user_knowledge_messages(payload),
+                    "response_format": strict_response_format(
+                        USER_KNOWLEDGE_CANONICAL_CONTRACT,
+                        central_user_knowledge_response_schema(payload),
+                    ),
+                },
                 ensure_ascii=False,
                 sort_keys=True,
                 separators=(",", ":"),
             ).encode("utf-8")
         ),
     )
-
-
-def parse_json_content(content: str) -> dict[str, Any] | None:
-    text = content.strip()
-    if not text:
-        return None
-    if text.startswith("```"):
-        lines = [line for line in text.splitlines() if not line.strip().startswith("```")]
-        text = "\n".join(lines).strip()
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        return None
-    return data if isinstance(data, dict) else None

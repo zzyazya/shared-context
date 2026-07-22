@@ -205,6 +205,25 @@ class HttpTeamBrokerClient:
         except Exception:
             return None
 
+    def set_user_distillation_route_permission(
+        self,
+        enabled: bool,
+    ) -> dict[str, Any]:
+        if not isinstance(enabled, bool):
+            raise ValueError(
+                "user_distillation_route_permission_boolean_required"
+            )
+        return self._authenticated_post(
+            self.base_url + "/user-distillation/route-permission/set",
+            {"enabled": enabled},
+        )
+
+    def user_distillation_route_permission_status(self) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/user-distillation/route-permission/status",
+            {},
+        )
+
     def publish_resource(self, resource: ResourceManifest, actor: Identity) -> dict[str, Any]:
         try:
             return self._authenticated_post(
@@ -931,6 +950,26 @@ class DisabledTeamClient:
 
     def set_owner_endpoint_status(self, *_args: Any, **_kwargs: Any) -> None:
         return None
+
+    def set_user_distillation_route_permission(
+        self,
+        *_args: Any,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        return {
+            "status": "central_not_configured",
+            "reason": "central_broker_url_required",
+        }
+
+    def user_distillation_route_permission_status(
+        self,
+        *_args: Any,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        return {
+            "status": "central_not_configured",
+            "reason": "central_broker_url_required",
+        }
 
     def publish_resource(self, resource: ResourceManifest, _actor: Identity) -> dict[str, Any]:
         return {"status": "central_not_configured", "reason": "central_broker_url_required", "resource_id": resource.resource_id}

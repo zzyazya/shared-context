@@ -9,13 +9,24 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib import request
+from urllib.error import HTTPError, URLError
 
+from ..contracts.structured_outputs import (
+    StructuredOutputError,
+    strict_object,
+    strict_response_format,
+    string_array_schema,
+    string_schema,
+    structured_output_from_chat_completion,
+)
 from ..contracts.utils import text_summary
 from .llm_budget import (
     LLMDeadlineExceeded,
     LLMQuotaExceeded,
+    LLMStartWindowInsufficient,
     active_llm_timeout,
     charge_active_llm_call,
+    llm_provider_slot,
 )
 
 CLIENT_EXTRACTION_SCHEMA_VERSION = "client_extraction.v1"
@@ -141,6 +152,7 @@ def plugin_llm_doctor(check_connection: bool = False) -> dict[str, Any]:
         "direct_key_env": "SHARED_CONTEXT_PLUGIN_LLM_API_KEY",
         "enabled": config.enabled,
         "role": "client_side_extraction_and_design_governance",
+        "structured_outputs": "json_schema_strict_required",
         "capabilities": [
             "local_summary",
             "tags_intents",
@@ -171,6 +183,7 @@ def plugin_llm_doctor(check_connection: bool = False) -> dict[str, Any]:
             payload["connection"] = {
                 "status": "ok",
                 "latency_ms": round((time.monotonic() - started) * 1000),
+                "structured_outputs_strict": True,
                 "response_keys": sorted(result.keys()),
             }
         except PluginLLMError as exc:
@@ -263,11 +276,7 @@ def plugin_extraction_json(task: str, payload: dict[str, Any], timeout: float | 
     config = load_plugin_llm_config()
     if not config.has_api_key:
         raise PluginLLMError(f"api_key_missing:{config.api_key_env}")
-    try:
-        charge_active_llm_call(task, str(payload.get("operation_id", "")))
-        request_timeout = active_llm_timeout(timeout or config.timeout_seconds)
-    except (LLMQuotaExceeded, LLMDeadlineExceeded) as exc:
-        raise PluginLLMError(str(exc)) from exc
+    configured_timeout = timeout or config.timeout_seconds
     body = {
         "model": config.model,
         "messages": [
@@ -289,18 +298,7 @@ def plugin_extraction_json(task: str, payload: dict[str, Any], timeout: float | 
                         "task": task,
                         "schema_version": CLIENT_EXTRACTION_SCHEMA_VERSION,
                         "prompt_revision": CLIENT_EXTRACTION_PROMPT_REVISION,
-                        "allowed_schema": {
-                            "summary": "string",
-                            "tags": ["string"],
-                            "intents": ["string"],
-                            "examples": ["string"],
-                            "project_context_role": (
-                                "project_rule|project_skill|project_workflow|project_agent_asset|"
-                                "project_tooling|project_identity_hint|project_specific_adaptation|"
-                                "project_reference_to_personal_capability|uncertain_project_context"
-                            ),
-                            "project_binding_evidence": ["string"],
-                        },
+                        "output_schema_enforced_by_provider": True,
                         "rules": {
                             "summary": "一句话说明它能帮 Agent 做什么；不要声称已上传或已共享。",
                             "tags": (
@@ -323,7 +321,10 @@ def plugin_extraction_json(task: str, payload: dict[str, Any], timeout: float | 
         ],
         "temperature": 0.1,
         "max_completion_tokens": 1200,
-        "response_format": {"type": "json_object"},
+        "response_format": strict_response_format(
+            "local_context_asset_enrichment",
+            local_extraction_response_schema(),
+        ),
     }
     req = request.Request(
         chat_completions_url(config.endpoint),
@@ -332,15 +333,59 @@ def plugin_extraction_json(task: str, payload: dict[str, Any], timeout: float | 
         method="POST",
     )
     try:
-        with request.urlopen(req, timeout=request_timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+        with llm_provider_slot(configured_timeout + 1.0):
+            charge_active_llm_call(
+                task,
+                str(payload.get("operation_id", "")),
+            )
+            request_timeout = active_llm_timeout(configured_timeout)
+            with request.urlopen(req, timeout=request_timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return structured_output_from_chat_completion(data)
+    except (
+        LLMQuotaExceeded,
+        LLMDeadlineExceeded,
+        LLMStartWindowInsufficient,
+    ) as exc:
+        raise PluginLLMError(str(exc)) from exc
+    except HTTPError as exc:
+        raise PluginLLMError(f"llm_request_failed:HTTPError:{exc.code}") from exc
+    except URLError as exc:
+        reason = (
+            type(exc.reason).__name__
+            if getattr(exc, "reason", None) is not None
+            else "unknown"
+        )
+        raise PluginLLMError(f"llm_request_failed:URLError:{reason}") from exc
+    except StructuredOutputError as exc:
+        raise PluginLLMError(str(exc)) from exc
     except Exception as exc:
         raise PluginLLMError(f"llm_request_failed:{type(exc).__name__}") from exc
-    parsed = parse_json_content(content)
-    if parsed is None:
-        raise PluginLLMError("json_object_required")
-    return parsed
+
+
+def local_extraction_response_schema() -> dict[str, Any]:
+    return strict_object(
+        {
+            "summary": string_schema(),
+            "tags": string_array_schema(),
+            "intents": string_array_schema(),
+            "examples": string_array_schema(),
+            "project_context_role": string_schema(
+                enum=[
+                    "project_rule",
+                    "project_skill",
+                    "project_workflow",
+                    "project_agent_asset",
+                    "project_tooling",
+                    "project_identity_hint",
+                    "project_specific_adaptation",
+                    "project_reference_to_personal_capability",
+                    "uncertain_project_context",
+                ]
+            ),
+            "project_binding_evidence": string_array_schema(),
+        }
+    )
 
 
 def local_extraction_contract_id(*, excerpt_limit: int = 6000) -> str:
@@ -506,20 +551,6 @@ def usable_env_value(value: str) -> bool:
     if lowered in {"replace-with-your-api-key", "your-api-key", "your-model", "your-endpoint"}:
         return False
     return "your-openai-compatible-endpoint.example" not in lowered
-
-
-def parse_json_content(content: str) -> dict[str, Any] | None:
-    text = content.strip()
-    if not text:
-        return None
-    if text.startswith("```"):
-        lines = [line for line in text.splitlines() if not line.strip().startswith("```")]
-        text = "\n".join(lines).strip()
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        return None
-    return data if isinstance(data, dict) else None
 
 
 def clean_string(value: Any) -> str:

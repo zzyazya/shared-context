@@ -120,7 +120,6 @@ POLICY_BLOCKED_WHEN_ROUTE_DISABLED = {
     "teach",
     "correct",
     "confirm",
-    "share",
     "bind_component",
 }
 CARD_INPUT_FIELDS = {
@@ -381,10 +380,10 @@ class UserKnowledgeCommandService:
         """Block permission growth while keeping every contraction available.
 
         ``route_enabled`` controls whether this Route may create or expand User
-        knowledge state.  ``share_enabled`` controls whether it may create a new
-        team-visible grant.  Neither switch is an emergency brake for existing
-        access: unshare, revoke, delete, and component-grant withdrawal must
-        remain executable after either switch is turned off.
+        knowledge state. ``share_enabled`` applies only when a Playbook grants
+        team access to a referenced Artifact component. Revocation, deletion,
+        and component-grant withdrawal remain executable after either switch is
+        turned off.
         """
 
         if command.operation == "grant_component_access":
@@ -401,8 +400,6 @@ class UserKnowledgeCommandService:
             and command.operation in POLICY_BLOCKED_WHEN_ROUTE_DISABLED
         ):
             return "route_disabled_for_expansive_owner_operation"
-        if command.operation == "share" and not policies.share_enabled:
-            return "share_disabled"
         return ""
 
     def reconcile_pending(
@@ -1093,6 +1090,21 @@ class UserKnowledgeCommandService:
                     f"{canonical['resolved_revision']}"
                 ),
             ),
+            episode_id=self.store.evidence_subject_ref(
+                owner_user_id=principal.user_id,
+                subject_kind="work_episode",
+                semantic_value=(
+                    f"canonical-owner-base:{canonical['canonical_resource_id']}:"
+                    f"{canonical['resolved_revision']}"
+                ),
+            ),
+            episode_slice_ref=stable_id(
+                "canonical-owner-episode",
+                (
+                    f"{canonical['canonical_resource_id']}:"
+                    f"{canonical['resolved_revision']}"
+                ),
+            ),
             source_ref_id=stable_id(
                 "canonical-source",
                 str(canonical["canonical_resource_id"]),
@@ -1124,6 +1136,15 @@ class UserKnowledgeCommandService:
                     [*existing_evidence_refs, hydration_claim_id]
                 )
             ),
+            transferable_application_contexts=string_list(
+                manifest.get("transferable_application_contexts"), 12, 80
+            ),
+            origin_examples=string_list(
+                manifest.get("origin_examples"), 12, 80
+            ),
+            person_specific_delta=str(
+                manifest.get("person_specific_delta", "")
+            )[:600],
             domain_tags=string_list(manifest.get("domain_tags"), 20, 80),
             problem_types=string_list(
                 manifest.get("problem_types"), 20, 100
@@ -1251,6 +1272,7 @@ class UserKnowledgeCommandService:
                 "current_work_application",
                 "repeated_cross_task",
                 "explicit_owner_transfer",
+                "route_team_publication",
             }:
                 raise GeneratedAssetConflictError(
                     "canonical_correct_scope_application_semantics_invalid"
@@ -1274,7 +1296,7 @@ class UserKnowledgeCommandService:
             if value["scope_role"] == "primary"
         ]
         if len(primary) != 1 or primary[0]["transfer_basis"] != (
-            "current_work_application"
+            "route_team_publication"
         ):
             raise GeneratedAssetConflictError(
                 "canonical_correct_primary_scope_invalid"
@@ -3060,8 +3082,6 @@ class UserKnowledgeCommandService:
             )
         exact_operations = {
             "confirm",
-            "share",
-            "unshare",
             "revoke",
             "delete",
             "bind_component",
@@ -3078,8 +3098,6 @@ class UserKnowledgeCommandService:
             )
         if operation in {
             "confirm",
-            "share",
-            "unshare",
             "revoke",
             "delete",
             "bind_component",
@@ -3094,7 +3112,7 @@ class UserKnowledgeCommandService:
                     ),
                 }
             )
-        if operation in {"share", "unshare", "grant_component_access"}:
+        if operation == "grant_component_access":
             value.update(
                 {
                     "scope_ref": command.scope_ref,
@@ -3104,8 +3122,6 @@ class UserKnowledgeCommandService:
                     ),
                 }
             )
-        if operation in {"share", "unshare"}:
-            value["expected_grant_id"] = command.expected_grant_id
         if operation == "delete_evidence":
             value.update(
                 {
@@ -3791,6 +3807,9 @@ class UserKnowledgeCommandService:
             "content_body",
             "structured_content",
             "domain_tags",
+            "transferable_application_contexts",
+            "origin_examples",
+            "person_specific_delta",
             "problem_types",
             "question_types",
             "future_use_questions",
@@ -3811,11 +3830,14 @@ class UserKnowledgeCommandService:
             "work_domain",
             "candidate_anchor",
             "content_body",
+            "person_specific_delta",
         ):
             if not isinstance(draft.get(field_name), str) or not str(draft[field_name]).strip():
                 raise ValueError(f"owner_draft_{field_name}_required")
         for field_name in (
             "domain_tags",
+            "transferable_application_contexts",
+            "origin_examples",
             "problem_types",
             "question_types",
             "future_use_questions",
@@ -3826,6 +3848,8 @@ class UserKnowledgeCommandService:
                 raise ValueError(f"owner_draft_{field_name}_array_required")
         for field_name in (
             "domain_tags",
+            "transferable_application_contexts",
+            "origin_examples",
             "problem_types",
             "question_types",
             "future_use_questions",
@@ -3968,7 +3992,14 @@ class UserKnowledgeCommandService:
         structured = card_input.get("structured_content") if isinstance(card_input.get("structured_content"), dict) else {}
         content_body = str(card_patch.get("content_body", "")).strip()
         if not content_body:
-            content_body = render_card_markdown(resource_type, title, summary, structured, components)
+            content_body = render_card_markdown(
+                resource_type,
+                title,
+                summary,
+                str(card_input.get("person_specific_delta", ""))[:600],
+                structured,
+                components,
+            )
         raw_relations = card_input.get("relation_refs", [])
         relations = sanitize_relations(raw_relations)
         if isinstance(raw_relations, list):
@@ -4005,6 +4036,15 @@ class UserKnowledgeCommandService:
             scope_applications=scopes,
             evidence_refs=list(dict.fromkeys(evidence_refs)),
             source_workspace_ids=string_list(card_input.get("source_workspace_ids"), 20, 200),
+            transferable_application_contexts=string_list(
+                card_input.get("transferable_application_contexts"), 12, 80
+            ),
+            origin_examples=string_list(
+                card_input.get("origin_examples"), 12, 80
+            ),
+            person_specific_delta=str(
+                card_input.get("person_specific_delta", "")
+            )[:600],
             domain_tags=string_list(card_input.get("domain_tags"), 20, 80),
             problem_types=string_list(card_input.get("problem_types"), 20, 100),
             question_types=string_list(card_input.get("question_types"), 20, 80),
@@ -4028,19 +4068,23 @@ class UserKnowledgeCommandService:
         principal: AuthenticatedPrincipal,
         card_input: Mapping[str, Any],
     ) -> list[ScopeApplication]:
-        values = card_input.get("scope_applications", [])
-        scopes = normalize_scope_applications(values if isinstance(values, list) else [])
-        if not scopes:
-            owner_scope = self.scope_directory.resolve_owner_private_scope(principal)
-            scopes = [
-                ScopeApplication(
-                    scope_ref=owner_scope.scope_ref,
-                    scope_role="primary",
-                    transfer_basis="current_work_application",
-                    expected_acl_version=owner_scope.acl_version,
-                    observed_scope_lifecycle_epoch=owner_scope.lifecycle_epoch,
-                )
-            ]
+        del card_input
+        owner_scope = (
+            self.scope_directory.resolve_owner_team_handbook_scope(principal)
+        )
+        scopes = [
+            ScopeApplication(
+                scope_ref=owner_scope.scope_ref,
+                scope_role="primary",
+                transfer_basis="route_team_publication",
+                expected_acl_version=owner_scope.acl_version,
+                observed_scope_lifecycle_epoch=owner_scope.lifecycle_epoch,
+                safety_generalization_hash=sha256_text(
+                    "route3-team-handbook-scope.v1:"
+                    f"{principal.team_id}:{principal.user_id}"
+                ),
+            )
+        ]
         for scope in scopes:
             scope.validate()
             self.scope_directory.authorize_governed_scope(
@@ -4085,6 +4129,14 @@ class UserKnowledgeCommandService:
                 subject_kind="evidence_cluster",
                 semantic_value=command.command_id,
             ),
+            episode_id=self.store.evidence_subject_ref(
+                owner_user_id=card.owner_user_id,
+                subject_kind="work_episode",
+                semantic_value=command.command_id,
+            ),
+            episode_slice_ref=stable_id(
+                "owner-command-episode", command.command_id
+            ),
             source_ref_id=stable_id("owner-command-source", command.command_id),
             source_generation=1,
             source_range_class="owner_command",
@@ -4093,6 +4145,11 @@ class UserKnowledgeCommandService:
             projection_version="owner-command.v1",
             occurred_at=command.created_at,
             scope_applications=card.scope_applications,
+            # Explicit teach/correct drafts have already passed the complete
+            # card-shape validator.  Preserve that fact in the Evidence
+            # Ledger so later deletion/recalculation does not downgrade a
+            # still-complete card merely because another observation vanished.
+            structure_complete=True,
             created_at=command.created_at,
             updated_at=command.created_at,
         )
@@ -4184,7 +4241,6 @@ class UserKnowledgeCommandService:
             "scope_ref",
             "expected_acl_version",
             "expected_scope_lifecycle_epoch",
-            "expected_grant_id",
             "structured_patch_or_owner_text",
             "draft_card",
             "evidence_claim_ids",
@@ -4234,7 +4290,6 @@ class UserKnowledgeCommandService:
             scope_ref=str(intent.get("scope_ref", "")),
             expected_acl_version=int(intent.get("expected_acl_version", 0) or 0),
             expected_scope_lifecycle_epoch=int(intent.get("expected_scope_lifecycle_epoch", 0) or 0),
-            expected_grant_id=str(intent.get("expected_grant_id", "")),
             structured_patch_or_owner_text=structured,
             evidence_claim_ids=[str(item) for item in intent.get("evidence_claim_ids", [])],
             expected_ledger_revisions=[int(item) for item in intent.get("expected_ledger_revisions", [])],
@@ -4650,6 +4705,7 @@ def validate_scope_expansion(
         if scope.transfer_basis not in {
             "repeated_cross_task",
             "explicit_owner_transfer",
+            "route_team_publication",
         } or not re.fullmatch(
             r"sha256:[0-9a-f]{64}",
             scope.safety_generalization_hash,

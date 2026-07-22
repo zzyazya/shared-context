@@ -227,13 +227,17 @@ def test_component_terminal_binding_automatically_revises_card_and_queues_exact_
         cursor_range="1:1",
         projection_digest=sha256_text("component-auto-bind-source"),
     )
-    owner_scope = directory.resolve_owner_private_scope(principal)
+    component_scope = directory.resolve_owner_private_scope(principal)
+    owner_scope = directory.resolve_owner_team_handbook_scope(principal)
     scope = ScopeApplication(
         scope_ref=owner_scope.scope_ref,
         scope_role="primary",
-        transfer_basis="current_work_application",
+        transfer_basis="route_team_publication",
         expected_acl_version=owner_scope.acl_version,
         observed_scope_lifecycle_epoch=owner_scope.lifecycle_epoch,
+        safety_generalization_hash=sha256_text(
+            f"route3-team:{principal.team_id}:{principal.user_id}"
+        ),
     )
     claim = EvidenceClaim(
         claim_id="claim-component-auto-bind",
@@ -244,6 +248,8 @@ def test_component_terminal_binding_automatically_revises_card_and_queues_exact_
         evidence_mode="owner_authored_material",
         claim_basis="observed_pattern",
         cluster_id="subject-hmac:cluster-component-auto-bind",
+        episode_id="subject-hmac:episode-component-auto-bind",
+        episode_slice_ref="safe-slice-component-auto-bind",
         source_ref_id="opaque-source-component-auto-bind",
         source_generation=1,
         source_range_class="message_cursor_range",
@@ -263,15 +269,22 @@ def test_component_terminal_binding_automatically_revises_card_and_queues_exact_
         work_domain="technology",
         candidate_anchor="technical-learning-method",
         candidate_identity="sense-technical-learning-method",
-        content_body=(
-            "# 技术学习方法\n\n先调研，再制定计划并验证。\n\n"
-            "## 步骤\n\n1. 调研。\n2. 制定计划。\n\n"
-            "## 质量门\n\n- 关键问题已经验证。\n\n"
-            "## 方法组件\n\n- 等待组件绑定。\n"
-        ),
+            content_body=(
+                "# 技术学习方法\n\n先调研，再制定计划并验证。\n\n"
+                "## 步骤\n\n1. 调研。\n2. 制定计划。\n\n"
+                "## 质量门\n\n- 关键问题已经验证。\n\n"
+                "## 停止条件\n\n- 学习计划覆盖关键问题且验证结果可复查。\n\n"
+                "## 个人归属\n\n- Owner 会先固化学习计划再进入验证。\n\n"
+                "## 方法组件\n\n- 等待组件绑定。\n"
+            ),
         scope_applications=[scope],
         evidence_refs=[claim.claim_id],
         future_use_questions=["怎样按这套方法学习一项新技术？"],
+        question_types=["apply_method"],
+        person_specific_delta=(
+            "该方法要求先把调研结论固化为可检查的学习计划，再进入验证，"
+            "而不是直接按通用教程顺序学习。"
+        ),
         method_components=[
             {
                 "component_ref_id": "component-learning-plan",
@@ -330,13 +343,16 @@ def test_component_terminal_binding_automatically_revises_card_and_queues_exact_
         state.paths,
         scope_directory=directory,
     )
-    strategy = UserKnowledgeGeneratedStrategy(
-        central_repository,
-        scope_directory=directory,
-        analyzer=lambda payload, _max_completion_tokens: {
+    def analyze_component_binding(
+        payload: dict,
+        _max_completion_tokens: int,
+    ) -> dict:
+        manifest = dict(payload["proposal"]["manifest"])
+        return {
             "decision": (
                 "evolve" if payload.get("current") else "new"
             ),
+            "route_classification": "person_knowledge",
             "candidate_canonical_resource_id": str(
                 dict(payload.get("current") or {}).get(
                     "canonical_resource_id", ""
@@ -345,8 +361,30 @@ def test_component_terminal_binding_automatically_revises_card_and_queues_exact_
             "canonical_content": str(
                 dict(payload["proposal"])["proposed_content_body"]
             ),
+            "canonical_projection": {
+                "title": manifest["title"],
+                "summary": manifest["summary"],
+                "person_specific_delta": manifest[
+                    "person_specific_delta"
+                ],
+                "domain_tags": manifest["domain_tags"],
+                "transferable_application_contexts": manifest[
+                    "transferable_application_contexts"
+                ],
+                "origin_examples": manifest["origin_examples"],
+                "problem_types": manifest["problem_types"],
+                "question_types": manifest["question_types"],
+                "future_use_questions": manifest[
+                    "future_use_questions"
+                ],
+            },
             "reason": "deterministic_component_binding_test",
-        },
+        }
+
+    strategy = UserKnowledgeGeneratedStrategy(
+        central_repository,
+        scope_directory=directory,
+        analyzer=analyze_component_binding,
     )
     central_engine = GeneratedProposalEngine(
         central_repository,
@@ -526,7 +564,7 @@ def test_component_terminal_binding_automatically_revises_card_and_queues_exact_
         "canonical_artifact_resource_id": "cart_learning_workflow",
         "canonical_artifact_view_id": "cview_user_learning_workflow",
         "route_scope": "user_distillation",
-        "governed_scope_ref": owner_scope.scope_ref,
+        "governed_scope_ref": component_scope.scope_ref,
         "canonical_view_revision": 7,
     }
     assert component_contract[

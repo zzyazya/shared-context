@@ -254,6 +254,18 @@ def test_design_route_full_http_mcp_round_trip_is_exact_and_fail_closed(
         "shared_context.plugin.design_thinking.llm.design_note_maintenance_json",
         route_llm.maintenance,
     )
+    monkeypatch.setattr(
+        "shared_context.plugin.design_thinking.llm.DesignThinkingLLM.triage_history_windows",
+        lambda _self, windows: [
+            {
+                "binding_id": item["binding_id"],
+                "preview_digest": item["preview_digest"],
+                "decision": "relevant",
+                "reason": "persistent combat-system design evolution",
+            }
+            for item in windows
+        ],
+    )
 
     central_decisions: list[dict[str, Any]] = []
 
@@ -399,8 +411,22 @@ def test_design_route_full_http_mcp_round_trip_is_exact_and_fail_closed(
         )
         design_result = design_route_result(triggered)
         assert design_result["status"] == "ok", design_result
-        assert len(design_result["processed_projections"]) == 1, design_result
-        assert design_result["processed_projections"][0]["status"] == "ok"
+        assert design_result["processed_projections"] == []
+        assert design_result["processing_deferred_to_durable_dispatcher"] is True
+        design_route = next(
+            route
+            for route in sidecar_a.route_registry.durable_work_routes()
+            if route.route_scope == "design_thinking"
+        )
+        durable = design_route.drain_due_work(
+            identity_a,
+            sidecar_a.state.find_workspace(
+                workspace_id="design-workspace"
+            ),
+            sidecar_a.state.get_policies(),
+        )
+        assert len(durable["processed"]["projections"]) == 1, durable
+        assert durable["processed"]["projections"][0]["status"] == "ok"
         assert len(route_llm.admission_payloads) == 1
         assert len(route_llm.maintenance_payloads) == 1
 

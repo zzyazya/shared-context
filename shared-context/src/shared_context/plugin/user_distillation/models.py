@@ -17,12 +17,21 @@ ADMISSION_STATES = frozenset({"admitted_work_candidate", "unbound_work_candidate
 ADMISSION_EVIDENCE_GAPS = frozenset(
     {
         "work_scope",
-        "owner_specific",
-        "future_use",
-        "reuse_horizon",
-        "actionability",
+        "real_query",
+        "person_difference",
+        "cross_context_value",
+        "action_delta",
+        "route_non_duplication",
+        "useful_structure",
         "transfer_safety",
         "governed_scope",
+    }
+)
+ROUTE_CLASSIFICATIONS = frozenset(
+    {
+        "person_knowledge",
+        "project_or_route_knowledge",
+        "generic_knowledge",
     }
 )
 CLAIM_BASES = frozenset(
@@ -36,7 +45,6 @@ CLAIM_BASES = frozenset(
 )
 CONFIRMATION_STATES = frozenset({"inferred", "owner_confirmed"})
 LIFECYCLE_STATES = frozenset({"active", "superseded", "revoked", "deleted_tombstone"})
-GRANT_STATES = frozenset({"active", "needs_refresh", "withdrawn"})
 DELETE_EVIDENCE_LOCAL_CONTROL_FIELDS = frozenset(
     {
         "local_resource_id",
@@ -79,6 +87,7 @@ class ScopeApplication:
             "current_work_application",
             "repeated_cross_task",
             "explicit_owner_transfer",
+            "route_team_publication",
         }:
             raise ValueError("invalid_transfer_basis")
         if self.expected_acl_version <= 0 or self.observed_scope_lifecycle_epoch <= 0:
@@ -117,6 +126,8 @@ class AdmissionDecision:
     scope_applications: list[ScopeApplication] = field(default_factory=list)
     missing_evidence: list[str] = field(default_factory=list)
     complete_card_types: list[str] = field(default_factory=list)
+    route_classification: str = "person_knowledge"
+    semantic_match_terms: list[str] = field(default_factory=list)
     claim_basis: str = "observed_pattern"
     expires_at: str = ""
     created_at: str = field(default_factory=now_iso)
@@ -160,6 +171,18 @@ class AdmissionDecision:
             raise ValueError("duplicate_admission_evidence_gap")
         if self.claim_basis not in CLAIM_BASES:
             raise ValueError("invalid_claim_basis")
+        if self.route_classification not in ROUTE_CLASSIFICATIONS:
+            raise ValueError("invalid_route_classification")
+        if (
+            self.status != "rejected"
+            and self.route_classification != "person_knowledge"
+        ):
+            raise ValueError("non_person_knowledge_must_be_rejected")
+        if len(self.semantic_match_terms) > 12 or any(
+            not isinstance(item, str) or not item.strip()
+            for item in self.semantic_match_terms
+        ):
+            raise ValueError("semantic_match_terms_invalid")
         unknown_types = set(self.card_types) - CARD_TYPES
         if unknown_types:
             raise ValueError(f"invalid_card_type:{','.join(sorted(unknown_types))}")
@@ -194,6 +217,8 @@ class EvidenceClaim:
     evidence_mode: str
     claim_basis: str
     cluster_id: str
+    episode_id: str
+    episode_slice_ref: str
     source_ref_id: str
     source_generation: int
     source_range_class: str
@@ -229,7 +254,13 @@ class EvidenceClaim:
             raise ValueError("invalid_source_availability")
         if not isinstance(self.structure_complete, bool):
             raise ValueError("evidence_structure_complete_boolean_required")
-        if not self.safe_summary or not self.source_hmac_digest or not self.cluster_id:
+        if (
+            not self.safe_summary
+            or not self.source_hmac_digest
+            or not self.cluster_id
+            or not self.episode_id
+            or not self.episode_slice_ref
+        ):
             raise ValueError("evidence_contract_incomplete")
         for scope in self.scope_applications:
             scope.validate()
@@ -249,6 +280,9 @@ class KnowledgeCardDraft:
     scope_applications: list[ScopeApplication]
     evidence_refs: list[str]
     source_workspace_ids: list[str] = field(default_factory=list)
+    transferable_application_contexts: list[str] = field(default_factory=list)
+    origin_examples: list[str] = field(default_factory=list)
+    person_specific_delta: str = ""
     domain_tags: list[str] = field(default_factory=list)
     problem_types: list[str] = field(default_factory=list)
     question_types: list[str] = field(default_factory=list)
@@ -285,34 +319,36 @@ class KnowledgeCardDraft:
             raise ValueError("invalid_lifecycle_status")
         if not self.local_resource_id or not self.owner_user_id or not self.candidate_anchor or not self.candidate_identity:
             raise ValueError("card_identity_incomplete")
-        if not self.title.strip() or not self.content_body.strip() or not self.future_use_questions:
-            raise ValueError("card_content_incomplete")
+        required_content = {
+            "title": self.title.strip(),
+            "content_body": self.content_body.strip(),
+            "future_use_questions": self.future_use_questions,
+            "person_specific_delta": self.person_specific_delta.strip(),
+        }
+        missing_content = [
+            field_name
+            for field_name, field_value in required_content.items()
+            if not field_value
+        ]
+        if missing_content:
+            raise ValueError(
+                "card_content_incomplete:" + ",".join(missing_content)
+            )
         if not self.evidence_refs:
             raise ValueError("card_evidence_required")
+        if len(self.transferable_application_contexts) > 12 or any(
+            not isinstance(item, str) or not item.strip()
+            for item in self.transferable_application_contexts
+        ):
+            raise ValueError("card_transferable_application_contexts_invalid")
+        if len(self.origin_examples) > 12 or any(
+            not isinstance(item, str) or not item.strip()
+            for item in self.origin_examples
+        ):
+            raise ValueError("card_origin_examples_invalid")
         for scope in self.scope_applications:
             scope.validate()
         validate_card_shape(self)
-
-
-@dataclass
-class PublicationGrant:
-    grant_id: str
-    canonical_resource_id: str
-    scope_ref: str
-    exact_revision: int
-    content_hash: str
-    acl_version: int
-    state: str = "active"
-    created_at: str = field(default_factory=now_iso)
-    updated_at: str = field(default_factory=now_iso)
-
-    def validate(self) -> None:
-        if self.state not in GRANT_STATES:
-            raise ValueError("invalid_grant_state")
-        if not self.grant_id or not self.canonical_resource_id or not self.scope_ref:
-            raise ValueError("grant_identity_incomplete")
-        if self.exact_revision <= 0 or self.acl_version <= 0 or not self.content_hash:
-            raise ValueError("grant_revision_incomplete")
 
 
 @dataclass
@@ -331,7 +367,6 @@ class OwnerKnowledgeCommand:
     scope_ref: str = ""
     expected_acl_version: int = 0
     expected_scope_lifecycle_epoch: int = 0
-    expected_grant_id: str = ""
     structured_patch_or_owner_text: str = ""
     evidence_claim_ids: list[str] = field(default_factory=list)
     expected_ledger_revisions: list[int] = field(default_factory=list)
@@ -346,8 +381,6 @@ class OwnerKnowledgeCommand:
             "review",
             "correct",
             "confirm",
-            "share",
-            "unshare",
             "revoke",
             "delete",
             "delete_evidence",
@@ -376,9 +409,7 @@ class OwnerKnowledgeCommand:
             raise ValueError("teach_resource_type_required")
         if self.operation in {
             "confirm",
-            "share",
             "correct",
-            "unshare",
             "revoke",
             "delete",
             "bind_component",
@@ -392,8 +423,6 @@ class OwnerKnowledgeCommand:
         if self.operation in {
             "correct",
             "confirm",
-            "share",
-            "unshare",
             "revoke",
             "delete",
         } and (
@@ -401,14 +430,6 @@ class OwnerKnowledgeCommand:
             or self.expected_lifecycle_epoch <= 0
         ):
             raise ValueError("owner_command_head_and_lifecycle_required")
-        if self.operation == "share" and (
-            not self.scope_ref
-            or self.expected_acl_version <= 0
-            or self.expected_scope_lifecycle_epoch <= 0
-        ):
-            raise ValueError("share_scope_required")
-        if self.operation == "unshare" and not self.expected_grant_id:
-            raise ValueError("unshare_grant_required")
         if self.operation in {"bind_component", "grant_component_access"}:
             if not self.component_control.get("component_ref_id"):
                 raise ValueError("component_control_ref_required")
@@ -624,13 +645,13 @@ def _is_sha256_digest(value: str) -> bool:
 def validate_card_shape(card: KnowledgeCardDraft) -> None:
     body = card.content_body.lower()
     if card.resource_type == "user_lexicon_entry":
-        required = ("含义", "边界")
+        required = ("核心含义", "语境义项", "行动翻译", "常见误解")
     elif card.resource_type == "user_judgment_lens":
-        required = ("信号", "权衡")
+        required = ("决策问题", "信号优先级", "权衡", "例外")
     elif card.resource_type == "user_method_playbook":
-        required = ("步骤", "质量门")
+        required = ("步骤", "质量门", "停止条件", "个人归属")
     else:
-        required = ("场景", "确认")
+        required = ("触发信号", "协作意图", "推荐响应", "不应采取")
     missing = [item for item in required if item not in body and item.encode("utf-8").decode("utf-8") not in body]
     if missing:
         raise ValueError(f"card_shape_incomplete:{','.join(missing)}")
@@ -647,15 +668,21 @@ def evidence_threshold(card_type: str, evidence: list[EvidenceClaim]) -> bool:
         for item in matching
     ):
         return True
-    clusters = {item.cluster_id for item in matching if item.cluster_id}
+    if card_type == "user_method_playbook" and any(
+        item.evidence_mode == "demonstrated_workflow"
+        and item.structure_complete
+        for item in matching
+    ):
+        return True
+    episodes = {item.episode_id for item in matching if item.episode_id}
     if card_type == "user_lexicon_entry":
-        return len(clusters) >= 2
+        return len(episodes) >= 2
     if card_type == "user_judgment_lens":
-        return len(clusters) >= 2 and any(item.evidence_mode == "repeated_usage" for item in matching)
+        return len(episodes) >= 2 and any(item.evidence_mode == "repeated_usage" for item in matching)
     if card_type == "user_method_playbook":
-        return len(clusters) >= 2 and any(item.evidence_mode == "demonstrated_workflow" for item in matching)
+        return len(episodes) >= 2 and any(item.evidence_mode == "demonstrated_workflow" for item in matching)
     if card_type == "user_collaboration_protocol":
-        return len(clusters) >= 2
+        return len(episodes) >= 2
     raise ValueError("invalid_card_type")
 
 

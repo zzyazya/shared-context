@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import sqlite3
+import time
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -34,13 +35,12 @@ from .models import (
     EvidenceClaim,
     KnowledgeCardDraft,
     OwnerKnowledgeCommand,
-    PublicationGrant,
     ScopeApplication,
     evidence_threshold,
 )
 
 
-USER_DISTILLATION_SCHEMA_VERSION = 13
+USER_DISTILLATION_SCHEMA_VERSION = 16
 ADMISSION_VERSION = "user_work_anchor_admission.v5"
 CARD_BINDING_STATUSES = frozenset(
     {"local_only", "pending", "bound", "conflict", "rejected"}
@@ -198,6 +198,7 @@ class UserDistillationStore:
         *,
         failure_class: str,
         failure_code: str,
+        failure_detail_code: str = "",
         retry_at: str,
         retry_attempts: int | None = None,
     ) -> dict[str, Any]:
@@ -214,12 +215,19 @@ class UserDistillationStore:
             raise ValueError("user_processing_failure_class_invalid")
         if not re.fullmatch(r"[a-z][a-z0-9_]{1,80}", failure_code):
             raise ValueError("user_processing_failure_code_invalid")
+        if failure_detail_code and not re.fullmatch(
+            r"[a-z][a-z0-9_]{1,80}",
+            failure_detail_code,
+        ):
+            raise ValueError("user_processing_failure_detail_code_invalid")
         value = {
             "failure_class": failure_class,
             "failure_code": failure_code,
             "retry_at": retry_at,
             "deferred_at": now_iso(),
         }
+        if failure_detail_code and failure_detail_code != failure_code:
+            value["failure_detail_code"] = failure_detail_code
         if retry_attempts is not None:
             value["retry_attempts"] = max(0, int(retry_attempts))
         processing = self.get_processing_unit(processing_unit_id)
@@ -537,7 +545,7 @@ class UserDistillationStore:
                     relation_refs=relation_refs,
                 )
         if stage in {"completed", "cancelled"}:
-            secure_checkpoint_runtime_sqlite(self.db_path)
+            secure_checkpoint_after_concurrent_redaction(self.db_path)
         return self.get_processing_unit(processing_unit_id) or {}
 
     def record_admission(self, decision: AdmissionDecision) -> dict[str, Any]:
@@ -856,6 +864,9 @@ class UserDistillationStore:
         affected_local_ids: list[str] = []
         cards_needing_refresh: list[str] = []
         with self.json_store.lock():
+            subject_key = unprotect_secret_bytes(
+                self._keyring_locked()["subject_identity_key"]
+            )
             with self.transaction() as connection:
                 rows = connection.execute(
                     f"""
@@ -897,6 +908,15 @@ class UserDistillationStore:
                 for row in rows:
                     payload = json.loads(str(row["payload_json"]))
                     payload["cluster_id"] = canonical_cluster_id
+                    payload["episode_id"] = self._evidence_subject_ref_with_key(
+                        owner_user_id=owner_user_id,
+                        subject_kind="work_episode",
+                        semantic_value=(
+                            f"{canonical_cluster_id}:"
+                            f"{payload['episode_slice_ref']}"
+                        ),
+                        subject_key=subject_key,
+                    )
                     payload["updated_at"] = updated_at
                     payload_json = canonical_json(payload)
                     connection.execute(
@@ -1207,6 +1227,20 @@ class UserDistillationStore:
         evidence_refs = sorted(
             {str(item) for item in value.get("evidence_refs", []) if str(item)}
         )
+        semantic_match_terms = list(
+            dict.fromkeys(
+                str(item).strip()[:100]
+                for item in value.get("semantic_match_terms", [])
+                if str(item).strip()
+            )
+        )[:24]
+        future_use_questions = list(
+            dict.fromkeys(
+                str(item).strip()[:240]
+                for item in value.get("future_use_questions", [])
+                if str(item).strip()
+            )
+        )[:10]
         if (
             not candidate_ref
             or not owner_user_id
@@ -1241,6 +1275,8 @@ class UserDistillationStore:
             "card_types": card_types,
             "missing_evidence": missing_gaps,
             "evidence_refs": evidence_refs,
+            "semantic_match_terms": semantic_match_terms,
+            "future_use_questions": future_use_questions,
             "state": state,
             "created_at": str(value.get("created_at") or now_iso()),
             "updated_at": now_iso(),
@@ -1634,7 +1670,12 @@ class UserDistillationStore:
                 "SELECT * FROM card_controls WHERE local_resource_id=?",
                 (card.local_resource_id,),
             ).fetchone()
-            desired_refs = set(card.evidence_refs)
+            # A stable candidate identity may be materialized concurrently by
+            # independent conversation projections.  Evidence is cumulative;
+            # explicit evidence deletion has its own fenced cleanup path and
+            # must not be simulated by a later revision that simply observed
+            # a smaller subset.
+            desired_refs = current_refs | set(card.evidence_refs)
             if (
                 local_revision == int(row["local_revision"])
                 and local_content_hash == row["local_content_hash"]
@@ -1715,6 +1756,7 @@ class UserDistillationStore:
             "DELETE FROM card_evidence_refs WHERE local_resource_id=?",
             (card.local_resource_id,),
         )
+        desired_refs = current_refs | set(card.evidence_refs)
         connection.executemany(
             """
             INSERT INTO card_evidence_refs(local_resource_id, claim_id, created_at)
@@ -1722,10 +1764,10 @@ class UserDistillationStore:
             """,
             [
                 (card.local_resource_id, claim_id, now_iso())
-                for claim_id in sorted(set(card.evidence_refs))
+                for claim_id in sorted(desired_refs)
             ],
         )
-        for claim_id in sorted(current_refs | set(card.evidence_refs)):
+        for claim_id in sorted(desired_refs):
             evidence_row = connection.execute(
                 "SELECT * FROM evidence WHERE claim_id=? AND owner_user_id=?",
                 (claim_id, card.owner_user_id),
@@ -2373,7 +2415,7 @@ class UserDistillationStore:
                     if evidence_row:
                         evidence_payloads.append(json.loads(evidence_row["payload_json"]))
             candidate_ids = list(result.get("removed_candidate_ids", candidate_ids))
-        secure_checkpoint_runtime_sqlite(self.db_path)
+        secure_checkpoint_after_concurrent_redaction(self.db_path)
         for payload in evidence_payloads:
             path = self.evidence_path(owner_user_id, str(payload["claim_id"]))
             if payload.get("ledger_state") == "discarded":
@@ -2795,7 +2837,7 @@ class UserDistillationStore:
                     """,
                     (command_id, effect_name, command_payload_hash, canonical_json(result), now_iso()),
                 )
-        secure_checkpoint_runtime_sqlite(self.db_path)
+        secure_checkpoint_after_concurrent_redaction(self.db_path)
         for claim_id in result["deleted_claim_ids"]:
             path = self.evidence_path(owner_user_id, claim_id)
             self.json_store.write_json(
@@ -2956,7 +2998,7 @@ class UserDistillationStore:
                 )
             elif row["payload_state"] != "compacted":
                 raise UserDistillationConflict("user_llm_effect_payload_state_invalid")
-        secure_checkpoint_runtime_sqlite(self.db_path)
+        secure_checkpoint_after_concurrent_redaction(self.db_path)
         return self.get_llm_effect(operation_key) or {}
 
     def prune_replay_payloads(
@@ -3007,7 +3049,7 @@ class UserDistillationStore:
                 (cancelled_at, cutoff),
             ).rowcount
         if journals or effects:
-            secure_checkpoint_runtime_sqlite(self.db_path)
+            secure_checkpoint_after_concurrent_redaction(self.db_path)
         return {
             "status": "ok",
             "cancelled_processing_units": len(journals),
@@ -3693,53 +3735,6 @@ class UserDistillationStore:
             result.append(value)
         return result
 
-    def upsert_grant(self, grant: PublicationGrant, expected_state: str | None = None) -> PublicationGrant:
-        grant.validate()
-        with self.transaction() as connection:
-            row = connection.execute("SELECT payload_json, state FROM grants WHERE grant_id=?", (grant.grant_id,)).fetchone()
-            if row and expected_state is not None and row["state"] != expected_state:
-                raise UserDistillationConflict("publication_grant_state_conflict")
-            if not row and expected_state not in {None, "none"}:
-                raise UserDistillationConflict("publication_grant_missing")
-            connection.execute(
-                """
-                INSERT INTO grants(grant_id, canonical_resource_id, scope_ref, exact_revision, content_hash, acl_version, state, payload_json, updated_at)
-                VALUES(?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(grant_id) DO UPDATE SET
-                    exact_revision=excluded.exact_revision,
-                    content_hash=excluded.content_hash,
-                    acl_version=excluded.acl_version,
-                    state=excluded.state,
-                    payload_json=excluded.payload_json,
-                    updated_at=excluded.updated_at
-                """,
-                (
-                    grant.grant_id,
-                    grant.canonical_resource_id,
-                    grant.scope_ref,
-                    grant.exact_revision,
-                    grant.content_hash,
-                    grant.acl_version,
-                    grant.state,
-                    canonical_json(to_plain(grant)),
-                    now_iso(),
-                ),
-            )
-        return grant
-
-    def get_grant(self, grant_id: str) -> PublicationGrant | None:
-        with self._connection() as connection:
-            row = connection.execute("SELECT payload_json FROM grants WHERE grant_id=?", (grant_id,)).fetchone()
-        return grant_from_dict(json.loads(row["payload_json"])) if row else None
-
-    def list_grants(self, canonical_resource_id: str) -> list[PublicationGrant]:
-        with self._connection() as connection:
-            rows = connection.execute(
-                "SELECT payload_json FROM grants WHERE canonical_resource_id=? ORDER BY scope_ref, grant_id",
-                (canonical_resource_id,),
-            ).fetchall()
-        return [grant_from_dict(json.loads(row["payload_json"])) for row in rows]
-
     def record_deletion_status(self, command_id: str, status: dict[str, Any]) -> None:
         payload = dict(status)
         payload["command_id"] = command_id
@@ -3931,7 +3926,7 @@ class UserDistillationStore:
                     """,
                     (command_id, directive_digest, payload_hash, canonical_json(result), updated_at),
                 )
-        secure_checkpoint_runtime_sqlite(self.db_path)
+        secure_checkpoint_after_concurrent_redaction(self.db_path)
         for claim_id in [*result["deleted_claim_ids"], *result.get("absent_claim_ids", [])]:
             self.json_store.write_json(
                 self.evidence_path(owner_user_id, claim_id),
@@ -4021,7 +4016,6 @@ class UserDistillationStore:
                     "expected_scope_lifecycle_epoch": int(
                         payload.get("expected_scope_lifecycle_epoch", 0) or 0
                     ),
-                    "expected_grant_id": payload.get("expected_grant_id", ""),
                     "structured_patch_or_owner_text": "",
                     "evidence_claim_ids": list(payload.get("evidence_claim_ids", [])),
                     "expected_ledger_revisions": list(payload.get("expected_ledger_revisions", [])),
@@ -4056,7 +4050,7 @@ class UserDistillationStore:
                 )
                 redacted.append({"command_id": command_id, "receipt": minimal_receipt})
         if redacted or cancellation["cancelled_processing_unit_ids"]:
-            secure_checkpoint_runtime_sqlite(self.db_path)
+            secure_checkpoint_after_concurrent_redaction(self.db_path)
         for item in redacted:
             command_id = item["command_id"]
             for path in self.command_outbox.glob(f"{command_id}-*.json"):
@@ -4138,6 +4132,21 @@ class UserDistillationStore:
             subject_key = unprotect_secret_bytes(
                 keyring["subject_identity_key"]
             )
+        return self._evidence_subject_ref_with_key(
+            owner_user_id=owner_user_id,
+            subject_kind=subject_kind,
+            semantic_value=semantic_value,
+            subject_key=subject_key,
+        )
+
+    @staticmethod
+    def _evidence_subject_ref_with_key(
+        *,
+        owner_user_id: str,
+        subject_kind: str,
+        semantic_value: str,
+        subject_key: bytes,
+    ) -> str:
         canonical = "\n".join(
             [
                 "user-evidence-subject.v1",
@@ -4675,18 +4684,6 @@ class UserDistillationStore:
                     result_json TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
-                CREATE TABLE IF NOT EXISTS grants(
-                    grant_id TEXT PRIMARY KEY,
-                    canonical_resource_id TEXT NOT NULL,
-                    scope_ref TEXT NOT NULL,
-                    exact_revision INTEGER NOT NULL,
-                    content_hash TEXT NOT NULL,
-                    acl_version INTEGER NOT NULL,
-                    state TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE UNIQUE INDEX IF NOT EXISTS grant_resource_scope ON grants(canonical_resource_id, scope_ref);
                 CREATE TABLE IF NOT EXISTS card_evidence_refs(
                     local_resource_id TEXT NOT NULL,
                     claim_id TEXT NOT NULL,
@@ -4725,10 +4722,6 @@ def evidence_from_dict(value: dict[str, Any]) -> EvidenceClaim:
     return EvidenceClaim(**copied)
 
 
-def grant_from_dict(value: dict[str, Any]) -> PublicationGrant:
-    return PublicationGrant(**value)
-
-
 def scope_from_dict(value: dict[str, Any]) -> ScopeApplication:
     return ScopeApplication(**value)
 
@@ -4749,6 +4742,8 @@ def redact_evidence_semantics(payload: dict[str, Any], claim_id: str, updated_at
             "safe_summary": "",
             "claim_basis": "",
             "cluster_id": stable_deleted_ref("cluster", claim_id),
+            "episode_id": stable_deleted_ref("episode", claim_id),
+            "episode_slice_ref": "",
             "source_ref_id": "",
             "source_hmac_digest": "",
             "ledger_state": "discarded",
@@ -4818,6 +4813,27 @@ def sanitize_affected_card_control(value: dict[str, Any]) -> dict[str, Any]:
             ],
         }
     return result
+
+
+def secure_checkpoint_after_concurrent_redaction(
+    db_path: Path,
+    *,
+    timeout_seconds: float = 5.0,
+) -> None:
+    """Finish WAL removal after sibling projection transactions become idle."""
+
+    deadline = time.monotonic() + max(0.1, float(timeout_seconds))
+    while True:
+        try:
+            secure_checkpoint_runtime_sqlite(db_path)
+            return
+        except RuntimeError as exc:
+            if (
+                str(exc) != "sqlite_secure_checkpoint_busy"
+                or time.monotonic() >= deadline
+            ):
+                raise
+            time.sleep(0.02)
 
 
 def processing_state_from_row(row: sqlite3.Row) -> dict[str, Any]:

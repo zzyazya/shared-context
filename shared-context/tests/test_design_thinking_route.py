@@ -14,7 +14,10 @@ from shared_context.contracts.paths import ContextPaths
 from shared_context.contracts.utils import to_plain
 from shared_context.central.control_plane import CentralGovernanceControlPlane
 from shared_context.plugin.design_thinking import AgentHistoryResolverRegistry, DesignThinkingLLM, DesignThinkingLLMError, DesignThinkingRouteEngine
-from shared_context.plugin.design_thinking.engine import DesignEffectApplier
+from shared_context.plugin.design_thinking.engine import (
+    DesignEffectApplier,
+    disjoint_design_projection_waves,
+)
 from shared_context.plugin.llm_budget import (
     LLMDeadlineExceeded,
     LLMQuotaExceeded,
@@ -1344,6 +1347,72 @@ def test_design_history_triage_rejects_window_without_admission_llm(
     assert binding == ("rejected", binding[2], binding[2])
 
 
+def test_design_history_triage_runs_two_bounded_batches_concurrently(
+    tmp_path: Path,
+) -> None:
+    barrier = threading.Barrier(2, timeout=5)
+    lock = threading.Lock()
+    active = 0
+    maximum_active = 0
+
+    def triage_analyzer(payload):
+        nonlocal active, maximum_active
+        assert payload["task"] == "triage_design_history_windows"
+        with lock:
+            active += 1
+            maximum_active = max(maximum_active, active)
+        try:
+            barrier.wait()
+            return {
+                "results": [
+                    {
+                        "binding_id": item["binding_id"],
+                        "preview_digest": item["preview_digest"],
+                        "decision": "rejected",
+                        "reason": "bounded concurrency test",
+                    }
+                    for item in payload["windows"]
+                ]
+            }
+        finally:
+            with lock:
+                active -= 1
+
+    state, identity, workspace, route, codex_root, _ = route_fixture(
+        tmp_path,
+        lambda _payload: (_ for _ in ()).throw(
+            AssertionError("projection LLM must not run")
+        ),
+    )
+    route.llm = DesignThinkingLLM(analyzer=triage_analyzer)
+    for index in range(13):
+        write_native_codex_turn(
+            codex_root / f"history-{index:02d}.jsonl",
+            Path(workspace.root_path),
+            f"整理第 {index} 个一次性测试输出",
+            "已完成",
+            now_iso(),
+            summary="只处理一次性测试输出。",
+        )
+    route.run_event(
+        workspace_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+
+    result = route._drain_history_triage_batch(
+        identity,
+        workspace,
+        execution_guard=lambda: None,
+    )
+
+    assert result["status"] == "ok"
+    assert result["llm_concurrency"] == 2
+    assert maximum_active == 2
+    assert len(result["processed"]) == 13
+
+
 def test_design_admission_stage_survives_note_start_window_shortage(
     tmp_path: Path,
 ) -> None:
@@ -1460,6 +1529,98 @@ def test_design_due_drain_prepares_multiple_admissions_concurrently(
             "WHERE route_scope='design_thinking'"
         ).fetchall()
     assert statuses == [("completed",), ("completed",)]
+
+
+def test_disjoint_design_notes_are_maintained_concurrently_but_committed(
+    tmp_path: Path,
+) -> None:
+    barrier = threading.Barrier(3, timeout=5)
+    lock = threading.Lock()
+    admission_index = 0
+    active_notes = 0
+    maximum_active_notes = 0
+
+    def analyzer(payload):
+        nonlocal admission_index, active_notes, maximum_active_notes
+        if payload["task"] == "admit_persistent_design_objects":
+            with lock:
+                admission_index += 1
+                current = admission_index
+            admitted = admission_object(
+                payload,
+                object_key=f"independent-system-{current}",
+                canonical_name=f"独立系统 {current}",
+            )
+            return admission_output(payload, [admitted])
+        assert payload["task"] == "maintain_bound_design_notes"
+        with lock:
+            active_notes += 1
+            maximum_active_notes = max(
+                maximum_active_notes,
+                active_notes,
+            )
+        try:
+            barrier.wait()
+            return maintenance_output(payload)
+        finally:
+            with lock:
+                active_notes -= 1
+
+    state, identity, workspace, route, codex_root, _ = route_fixture(
+        tmp_path,
+        analyzer,
+    )
+    for name in ("first", "second", "third"):
+        write_codex_transcript(
+            codex_root / f"{name}.jsonl",
+            Path(workspace.root_path),
+            [("user", f"设计{name}独立系统"), ("assistant", "采用独立架构")],
+        )
+    route.run_event(
+        workspace_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+
+    result = route.drain_due_work(
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+
+    assert maximum_active_notes == 3
+    assert len(result["processed"]["projections"]) == 3
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        statuses = connection.execute(
+            "SELECT status FROM projection_tasks "
+            "WHERE route_scope='design_thinking'"
+        ).fetchall()
+    assert statuses == [("completed",), ("completed",), ("completed",)]
+
+
+def test_design_note_waves_preserve_conflicting_object_order() -> None:
+    projections = [
+        {"processing_unit_id": "a"},
+        {"processing_unit_id": "b"},
+        {"processing_unit_id": "c"},
+        {"processing_unit_id": "d"},
+    ]
+    waves = disjoint_design_projection_waves(
+        projections,
+        {
+            "a": {"shared"},
+            "b": {"independent-b"},
+            "c": {"shared"},
+            "d": {"independent-d"},
+        },
+        concurrency=3,
+    )
+
+    assert [
+        [item["processing_unit_id"] for item in wave]
+        for wave in waves
+    ] == [["a", "b", "d"], ["c"]]
 
 
 @pytest.mark.parametrize(
@@ -1636,7 +1797,12 @@ def test_request_design_json_preserves_budget_exception_type(
         request_design_json(
             system="system",
             task="design-test",
-            schema={},
+            schema={
+                "type": "object",
+                "properties": {"status": {"type": "string"}},
+                "required": ["status"],
+                "additionalProperties": False,
+            },
             rules={},
             payload={"operation_id": "operation-test"},
         )
@@ -1773,6 +1939,69 @@ def test_due_work_start_window_shortage_is_a_pending_continuation(
     assert last_error == ""
     assert retry_at_epoch > 0
     assert lease_token == ""
+
+
+def test_due_design_projection_skips_new_triage_and_artifact_stage(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    state, identity, workspace, route, _codex_root, _ = route_fixture(
+        tmp_path,
+        lambda _payload: (_ for _ in ()).throw(
+            AssertionError("provider should not run")
+        ),
+    )
+    monkeypatch.setattr(
+        route.conversation_runtime,
+        "due_history_triage_work",
+        lambda **_value: {
+            "status": "due",
+            "due_count": 1,
+            "pending_count": 1,
+        },
+    )
+    monkeypatch.setattr(
+        route.conversation_runtime,
+        "due_projection_work",
+        lambda **_value: {
+            "status": "due",
+            "due_count": 1,
+            "pending_count": 1,
+        },
+    )
+    monkeypatch.setattr(
+        route.conversation_runtime,
+        "claim_projection_batch",
+        lambda **_value: [],
+    )
+    monkeypatch.setattr(
+        route.artifact_indexer.inbox,
+        "runnable_count",
+        lambda _workspace_id: 1,
+    )
+    monkeypatch.setattr(
+        route,
+        "_drain_history_triage_batch",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("triage must wait behind due projection")
+        ),
+    )
+    monkeypatch.setattr(
+        route,
+        "_process_artifacts",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("artifact stage must wait behind due projection")
+        ),
+    )
+
+    result = route.drain_due_work(
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+
+    assert result["processed_count"] == 0
+    assert result["runnable_backlog"] is True
 
 
 def test_explicit_refresh_start_window_shortage_is_a_pending_continuation(

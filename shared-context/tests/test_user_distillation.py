@@ -26,20 +26,22 @@ from shared_context.plugin.user_distillation.admission import (
     deterministic_candidate_identity,
     deterministic_explicit_admission,
     deterministic_rejection_reason,
+    infer_card_types,
     infer_work_domain,
     validate_admission_batch,
     validate_deep_cards_batch,
 )
 from shared_context.plugin.user_distillation.engine import (
+    build_proposal,
     canonical_safe_method_component_refs,
     safe_evidence_summary,
+    safe_projection_payload,
 )
 from shared_context.plugin.lease_heartbeat import LeaseLostError
 from shared_context.plugin.user_distillation.models import (
     EvidenceClaim,
     KnowledgeCardDraft,
     OwnerKnowledgeCommand,
-    PublicationGrant,
     ScopeApplication,
     evidence_threshold,
     normalize_scope_applications,
@@ -77,6 +79,21 @@ def test_durable_evidence_summary_never_copies_source_project_details() -> None:
     assert "可复用步骤、分支或质量门" in summary
 
 
+def test_route3_fallback_recalls_person_specific_terms_and_corrections() -> None:
+    assert infer_card_types("这个技术文档没有阅读心流，结构要连续不要跳跃")[0] == "user_lexicon_entry"
+    assert infer_card_types("这个动效没有“呼吸感”，停顿和节奏要更像活物")[0] == "user_lexicon_entry"
+    assert infer_card_types("我说的工程味不是堆抽象，而是让维护路径稳定可预期")[0] == "user_lexicon_entry"
+    assert "user_judgment_lens" in infer_card_types(
+        "不要让使用者离线整理材料，Agent 应该主动补齐上下文"
+    )
+    assert "user_method_playbook" in infer_card_types(
+        "做学习方案时先拆目标，再横向对比，最后产出分享提纲"
+    )
+    assert "user_collaboration_protocol" in infer_card_types(
+        "先停一下，旧的用不上就删掉，再继续对齐"
+    )
+
+
 def principal() -> AuthenticatedPrincipal:
     return AuthenticatedPrincipal.from_identity(identity())
 
@@ -106,7 +123,7 @@ def replay_test_scope() -> ScopeApplication:
     return ScopeApplication(
         scope_ref="project:replay-tests",
         scope_role="primary",
-        transfer_basis="current_work_application",
+        transfer_basis="route_team_publication",
         expected_acl_version=1,
         observed_scope_lifecycle_epoch=1,
     )
@@ -134,6 +151,8 @@ def replay_test_claim(
         evidence_mode="explicit_owner_statement",
         claim_basis="explicit_owner_statement",
         cluster_id=f"cluster-{claim_id}",
+        episode_id=f"episode-{claim_id}",
+        episode_slice_ref=f"slice-{claim_id}",
         source_ref_id=f"source-{claim_id}",
         source_generation=1,
         source_range_class="message_cursor_range",
@@ -164,9 +183,15 @@ def replay_test_card(
         work_domain="technology",
         candidate_anchor=f"anchor-{claim_id}",
         candidate_identity=f"identity-{claim_id}",
-        content_body=f"## 含义\n{body_marker}\n\n## 边界\n仅用于工作测试。",
+        content_body=(
+            f"## 核心含义\n{body_marker}\n\n"
+            "## 语境义项\n技术工作中的个人术语。\n\n"
+            "## 行动翻译\n按该术语调整技术协作。\n\n"
+            "## 常见误解\n不要按通用词典含义替代。"
+        ),
         scope_applications=[replay_test_scope()],
         evidence_refs=[claim_id],
+        person_specific_delta="这是 owner 在技术协作中的特定表达，不能用通用含义替代。",
         future_use_questions=["这个术语在技术工作中表示什么？"],
         extraction_confidence=1.0,
     )
@@ -194,7 +219,6 @@ def submit_delete_evidence_command(
         "scope_ref": "",
         "expected_acl_version": 0,
         "expected_scope_lifecycle_epoch": 0,
-        "expected_grant_id": "",
         "structured_patch_or_owner_text": "",
         "evidence_claim_ids": [claim_id],
         "expected_ledger_revisions": [ledger_revision],
@@ -354,7 +378,7 @@ def test_user_admission_allows_explicit_profile_and_performance_safety_boundarie
     ) == "profile_or_performance_inference_risk"
 
 
-def test_admitted_candidate_requires_all_six_product_gates(tmp_path: Path) -> None:
+def test_admitted_candidate_requires_all_person_knowledge_gates(tmp_path: Path) -> None:
     paths = ContextPaths(tmp_path / "local", tmp_path / "team")
     scope = scope_application(GovernedScopeDirectory(paths), tmp_path)
     raw = {
@@ -373,6 +397,8 @@ def test_admitted_candidate_requires_all_six_product_gates(tmp_path: Path) -> No
                         "likely_card_types": ["user_method_playbook"],
                         "complete_card_types": ["user_method_playbook"],
                         "candidate_anchor": "unity low bug architecture",
+                        "semantic_match_terms": ["Unity", "低缺陷架构"],
+                        "route_classification": "person_knowledge",
                         "scope_application_candidates": [
                             {
                                 "scope_ref": scope.scope_ref,
@@ -383,10 +409,12 @@ def test_admitted_candidate_requires_all_six_product_gates(tmp_path: Path) -> No
                         "missing_admission_evidence": [],
                         "gate_results": {
                             "work_scope": True,
-                            "owner_specific": True,
-                            "future_use": True,
-                            "reuse_horizon": True,
-                            "actionability": True,
+                            "real_query": True,
+                            "person_difference": True,
+                            "cross_context_value": True,
+                            "action_delta": True,
+                            "route_non_duplication": True,
+                            "useful_structure": True,
                             "transfer_safety": False,
                         },
                     }
@@ -408,6 +436,51 @@ def test_admitted_candidate_requires_all_six_product_gates(tmp_path: Path) -> No
     )[0]
     assert decision.status == "unbound_work_candidate"
     assert "transfer_safety" in decision.missing_evidence
+    assert decision.scope_applications == [scope]
+
+    raw["windows"][0]["anchors"][0]["scope_application_candidates"] = [
+        {
+            "scope_ref": scope.scope_ref,
+            "scope_role": "applicable",
+            "transfer_basis": "current_work_application",
+        }
+    ]
+    mismatched_echo = validate_admission_batch(
+        raw,
+        projections=[
+            {
+                "projection_ref_id": "projection-a",
+                "safe_slices": [
+                    {
+                        "anchor_id": "anchor-a",
+                        "slice_ref": "slice-a",
+                        "text": "Unity 架构方法",
+                    }
+                ],
+            }
+        ],
+        scope_candidates={"projection-a": [scope]},
+    )[0]
+    assert mismatched_echo.scope_applications == [scope]
+
+    raw["windows"][0]["anchors"][0]["scope_application_candidates"] = []
+    omitted_echo = validate_admission_batch(
+        raw,
+        projections=[
+            {
+                "projection_ref_id": "projection-a",
+                "safe_slices": [
+                    {
+                        "anchor_id": "anchor-a",
+                        "slice_ref": "slice-a",
+                        "text": "Unity 架构方法",
+                    }
+                ],
+            }
+        ],
+        scope_candidates={"projection-a": [scope]},
+    )[0]
+    assert omitted_echo.scope_applications == [scope]
 
 
 def test_admission_missing_gap_is_a_closed_enum(tmp_path: Path) -> None:
@@ -424,6 +497,8 @@ def test_admission_missing_gap_is_a_closed_enum(tmp_path: Path) -> None:
                         "admission_status": "unbound_work_candidate",
                         "work_domain": "technology",
                         "candidate_anchor": "unity quality workflow",
+                        "semantic_match_terms": ["Unity", "质量工作流"],
+                        "route_classification": "person_knowledge",
                         "likely_card_types": ["user_method_playbook"],
                         "complete_card_types": ["user_method_playbook"],
                         "scope_application_candidates": [
@@ -438,10 +513,12 @@ def test_admission_missing_gap_is_a_closed_enum(tmp_path: Path) -> None:
                         ],
                         "gate_results": {
                             "work_scope": True,
-                            "owner_specific": False,
-                            "future_use": True,
-                            "reuse_horizon": True,
-                            "actionability": True,
+                            "real_query": True,
+                            "person_difference": False,
+                            "cross_context_value": True,
+                            "action_delta": True,
+                            "route_non_duplication": True,
+                            "useful_structure": True,
                             "transfer_safety": True,
                         },
                     }
@@ -499,7 +576,9 @@ def test_owner_confirmation_requires_bounded_assistant_context(
                         "admission_status": "admitted_work_candidate",
                         "work_domain": "technology",
                         "candidate_anchor": "先比较方案再实现",
+                        "semantic_match_terms": ["比较方案", "实现前决策"],
                         "claim_basis": "owner_confirmation",
+                        "route_classification": "person_knowledge",
                         "future_use_questions": ["他实现前如何选方案？"],
                         "likely_card_types": ["user_method_playbook"],
                         "complete_card_types": ["user_method_playbook"],
@@ -513,10 +592,12 @@ def test_owner_confirmation_requires_bounded_assistant_context(
                         "missing_admission_evidence": [],
                         "gate_results": {
                             "work_scope": True,
-                            "owner_specific": True,
-                            "future_use": True,
-                            "reuse_horizon": True,
-                            "actionability": True,
+                            "real_query": True,
+                            "person_difference": True,
+                            "cross_context_value": True,
+                            "action_delta": True,
+                            "route_non_duplication": True,
+                            "useful_structure": True,
                             "transfer_safety": True,
                         },
                     }
@@ -560,7 +641,7 @@ def test_owner_confirmation_requires_bounded_assistant_context(
         scope_candidates={"projection-a": [scope]},
     )[0]
     assert incomplete.status == "unbound_work_candidate"
-    assert "actionability" in incomplete.missing_evidence
+    assert "useful_structure" in incomplete.missing_evidence
 
 
 def test_admission_window_keeps_original_projection_identity_across_shards(
@@ -591,6 +672,8 @@ def test_admission_window_keeps_original_projection_identity_across_shards(
                         "admission_status": "admitted_work_candidate",
                         "work_domain": "technology",
                         "candidate_anchor": "横纵向方案比较",
+                        "semantic_match_terms": ["横向比较", "纵向检查"],
+                        "route_classification": "person_knowledge",
                         "future_use_questions": ["怎样比较技术方案？"],
                         "likely_card_types": ["user_method_playbook"],
                         "scope_application_candidates": [
@@ -603,10 +686,12 @@ def test_admission_window_keeps_original_projection_identity_across_shards(
                         "missing_admission_evidence": [],
                         "gate_results": {
                             "work_scope": True,
-                            "owner_specific": True,
-                            "future_use": True,
-                            "reuse_horizon": True,
-                            "actionability": True,
+                            "real_query": True,
+                            "person_difference": True,
+                            "cross_context_value": True,
+                            "action_delta": True,
+                            "route_non_duplication": True,
+                            "useful_structure": True,
                             "transfer_safety": True,
                         },
                     }
@@ -649,10 +734,24 @@ def test_explicit_owner_method_can_be_admitted_and_deep_extract_multiple_card_ty
                     "normalized_candidate": "心流",
                     "title": "心流",
                     "summary": "减少上下文切换并维持连续推进。",
+                    "person_specific_delta": "这里指跨语境的连续理解和行动路径，不是普通的专注状态。",
+                    "future_use_questions": ["他说文档没有心流时应该怎样修改？"],
+                    "question_types": ["interpret_expression"],
                     "structured_content": {
-                        "meaning": "减少上下文切换并维持连续推进。",
+                        "core_meaning": "减少上下文切换并维持连续推进。",
+                        "context_senses": [
+                            {
+                                "context": "技术文档",
+                                "meaning": "阅读结构连续、不跳跃。",
+                                "selection_signals": ["正在评价文档结构"],
+                                "action_translation": ["重排章节并补足承接"],
+                            }
+                        ],
                         "signals": ["任务目标连续", "工具切换少"],
+                        "misunderstandings": ["误解为长时间不休息"],
                         "boundaries": ["不是长时间不休息"],
+                        "action_implications": ["减少无意义切换并保持上下文承接"],
+                        "clarifying_questions": ["这里是在说文档结构还是工作过程？"],
                     },
                     "confidence": 0.9,
                 },
@@ -663,12 +762,19 @@ def test_explicit_owner_method_can_be_admitted_and_deep_extract_multiple_card_ty
                     "normalized_candidate": "unity-feature-research",
                     "title": "Unity 功能调研与质量门",
                     "summary": "先横纵向调研，再以质量门收束实现。",
+                    "person_specific_delta": "该方法把横纵向调研、实现与可验证质量门固定成连续闭环。",
+                    "future_use_questions": ["他做 Unity 功能时怎样判断已经完成？"],
+                    "question_types": ["apply_method"],
                     "structured_content": {
                         "situation": "设计新的 Unity 功能时。",
+                        "applicability": ["需要新增或重构 Unity 功能"],
+                        "non_applicability": ["已有明确修复方式的局部小问题"],
                         "steps": ["明确问题", "横向比较", "纵向检查历史", "实现"],
                         "decision_points": ["证据不足时继续调研"],
                         "quality_gates": ["核心路径测试通过"],
                         "failure_modes": ["只看单一方案"],
+                        "stopping_conditions": ["关键风险已验证且核心路径通过"],
+                        "ownership_basis": "owner 多次以横纵向比较和质量门推进功能。",
                     },
                     "confidence": 0.9,
                 },
@@ -699,6 +805,195 @@ def test_explicit_owner_method_can_be_admitted_and_deep_extract_multiple_card_ty
     )
 
 
+def test_deep_semantic_safety_rejects_only_the_bad_card(
+    tmp_path: Path,
+) -> None:
+    directory = GovernedScopeDirectory(
+        ContextPaths(tmp_path / "local", tmp_path / "team")
+    )
+    scope = scope_application(directory, tmp_path)
+    decision = deterministic_explicit_admission(
+        owner_user_id="gz1001",
+        text="我说的心流是减少切换；做功能时先调研再验证。",
+        projection_digest=sha256_text("partial-deep-safety"),
+        scopes=[scope],
+        explicit_owner_statement=True,
+    )
+    decision.card_types = [
+        "user_lexicon_entry",
+        "user_method_playbook",
+    ]
+    rejected: list[dict[str, str]] = []
+    cards = validate_deep_cards_batch(
+        {
+            "cards": [
+                {
+                    "candidate_card_type": "user_lexicon_entry",
+                    "candidate_anchor_id": decision.anchor_id,
+                    "admission_ref_id": decision.admission_id,
+                    "normalized_candidate": "心流",
+                    "title": "心流",
+                    "summary": "减少上下文切换并维持连续推进。",
+                    "person_specific_delta": "这里强调连续理解和行动路径，不是普通的专注状态。",
+                    "future_use_questions": ["他说这里没有心流时应该怎样回应？"],
+                    "structured_content": {
+                        "core_meaning": "减少上下文切换并维持连续推进。",
+                        "context_senses": [
+                            {
+                                "context": "技术文档",
+                                "meaning": "结构连续且容易顺序理解。",
+                                "action_translation": ["补足章节承接"],
+                            }
+                        ],
+                        "signals": ["任务目标连续"],
+                        "misunderstandings": ["误解为长时间不休息"],
+                        "boundaries": ["不等于长时间不休息"],
+                        "action_implications": ["减少跳跃并补足上下文"],
+                        "clarifying_questions": ["这里指文档还是交互过程？"],
+                    },
+                },
+                {
+                    "candidate_card_type": "user_method_playbook",
+                    "candidate_anchor_id": decision.anchor_id,
+                    "admission_ref_id": decision.admission_id,
+                    "normalized_candidate": "临时分享流程",
+                    "title": "临时分享流程",
+                    "summary": "这次分享稿交付一次就结束。",
+                    "person_specific_delta": "这是 owner 针对本次分享稿给出的临时处理方式。",
+                    "future_use_questions": ["他下一次做技术分享时会怎样安排？"],
+                    "structured_content": {
+                        "situation": "这一次汇报",
+                        "applicability": ["仅当前汇报"],
+                        "non_applicability": ["其它分享或长期工作"],
+                        "steps": ["整理内容", "完成当次交付"],
+                        "decision_points": ["只服务本次汇报"],
+                        "quality_gates": ["完成交付"],
+                        "failure_modes": ["把临时安排误当长期方法"],
+                        "stopping_conditions": ["当次汇报已交付"],
+                        "ownership_basis": "owner 仅在本次汇报中提出该安排。",
+                    },
+                },
+            ]
+        },
+        owner_user_id="gz1001",
+        admissions=[decision],
+        evidence_refs={
+            (decision.anchor_id, "user_lexicon_entry"): ["claim-1"],
+            (decision.anchor_id, "user_method_playbook"): ["claim-1"],
+        },
+        source_workspace_ids=["project-a"],
+        allowed_artifact_candidate_refs=set(),
+        semantic_rejections=rejected,
+        allow_empty_after_safety=True,
+    )
+
+    assert [card.resource_type for card in cards] == [
+        "user_lexicon_entry"
+    ]
+    assert rejected == [
+        {
+            "anchor_id": decision.anchor_id,
+            "resource_type": "user_method_playbook",
+            "reason": "one_off_delivery_content",
+        }
+    ]
+
+
+def test_deep_usefulness_gate_filters_empty_method_without_losing_valid_card(
+    tmp_path: Path,
+) -> None:
+    directory = GovernedScopeDirectory(
+        ContextPaths(tmp_path / "local", tmp_path / "team")
+    )
+    scope = scope_application(directory, tmp_path)
+    decision = deterministic_explicit_admission(
+        owner_user_id="gz1001",
+        text="我说的心流是减少切换；做功能时先调研再验证。",
+        projection_digest=sha256_text("partial-deep-usefulness"),
+        scopes=[scope],
+        explicit_owner_statement=True,
+    )
+    decision.card_types = [
+        "user_lexicon_entry",
+        "user_method_playbook",
+    ]
+    rejected: list[dict[str, str]] = []
+
+    cards = validate_deep_cards_batch(
+        {
+            "cards": [
+                {
+                    "candidate_card_type": "user_lexicon_entry",
+                    "candidate_anchor_id": decision.anchor_id,
+                    "admission_ref_id": decision.admission_id,
+                    "normalized_candidate": "心流",
+                    "title": "心流",
+                    "summary": "减少切换并连续推进。",
+                    "person_specific_delta": "这里强调跨语境连续理解，不等于通用的专注状态。",
+                    "future_use_questions": ["他说页面没有心流时应该如何调整？"],
+                    "structured_content": {
+                        "core_meaning": "减少切换并连续推进。",
+                        "context_senses": [
+                            {
+                                "context": "产品页面",
+                                "meaning": "用户能自然理解下一步操作。",
+                                "action_translation": ["强化路径和操作引导"],
+                            }
+                        ],
+                        "signals": ["目标连续", "切换较少"],
+                        "misunderstandings": ["误解为视觉风格偏好"],
+                        "boundaries": ["不等于拒绝必要调整"],
+                        "action_implications": ["减少理解断点并明确下一步"],
+                        "clarifying_questions": ["这里是在评价页面路径吗？"],
+                    },
+                },
+                {
+                    "candidate_card_type": "user_method_playbook",
+                    "candidate_anchor_id": decision.anchor_id,
+                    "admission_ref_id": decision.admission_id,
+                    "normalized_candidate": "认真做功能",
+                    "title": "认真做功能",
+                    "summary": "重视质量并持续优化。",
+                    "person_specific_delta": "owner 会在功能开发中持续检查完成质量，而非一次性交付。",
+                    "future_use_questions": ["他会用什么标准判断这个功能完成？"],
+                    "structured_content": {
+                        "situation": "开发功能时",
+                        "applicability": ["需要完整开发功能"],
+                        "non_applicability": ["一次性临时验证"],
+                        "steps": ["认真处理", "持续优化"],
+                        "decision_points": ["感觉不够好时继续"],
+                        "quality_gates": [],
+                        "failure_modes": ["没有可验证完成标准"],
+                        "stopping_conditions": ["预定验证均已完成"],
+                        "ownership_basis": "owner 多次要求完成后复核完整性。",
+                    },
+                },
+            ]
+        },
+        owner_user_id="gz1001",
+        admissions=[decision],
+        evidence_refs={
+            (decision.anchor_id, "user_lexicon_entry"): ["claim-1"],
+            (decision.anchor_id, "user_method_playbook"): ["claim-1"],
+        },
+        source_workspace_ids=["project-a"],
+        allowed_artifact_candidate_refs=set(),
+        semantic_rejections=rejected,
+        allow_empty_after_safety=True,
+    )
+
+    assert [card.resource_type for card in cards] == [
+        "user_lexicon_entry"
+    ]
+    assert rejected == [
+        {
+            "anchor_id": decision.anchor_id,
+            "resource_type": "user_method_playbook",
+            "reason": "method_quality_gate_missing",
+        }
+    ]
+
+
 def test_deep_model_display_text_cannot_merge_or_split_candidate_identity(
     tmp_path: Path,
 ) -> None:
@@ -724,10 +1019,18 @@ def test_deep_model_display_text_cannot_merge_or_split_candidate_identity(
                     "normalized_candidate": "first model wording",
                     "title": "技术方法",
                     "summary": "先调研再验证。",
+                    "person_specific_delta": "owner 会先建立证据，再用可验证的完成门收束实现。",
+                    "future_use_questions": ["他做技术设计时怎样判断可以开始实现？"],
                     "structured_content": {
                         "situation": "技术设计",
+                        "applicability": ["存在多种技术方案"],
+                        "non_applicability": ["已有唯一明确修复方式"],
                         "steps": ["调研", "实现"],
+                        "decision_points": ["证据不足时继续调研"],
                         "quality_gates": ["验证通过"],
+                        "failure_modes": ["证据不足就进入实现"],
+                        "stopping_conditions": ["关键假设与核心路径验证通过"],
+                        "ownership_basis": "owner 反复要求先调研并在实现后复核。",
                     },
                 }
             ]
@@ -748,10 +1051,18 @@ def test_deep_model_display_text_cannot_merge_or_split_candidate_identity(
                     "normalized_candidate": "second model wording",
                     "title": "技术方法重述",
                     "summary": "先调查，再用完成门收束。",
+                    "person_specific_delta": "owner 会先建立证据，再用可验证的完成门收束实现。",
+                    "future_use_questions": ["他做技术设计时怎样判断可以开始实现？"],
                     "structured_content": {
                         "situation": "技术设计",
+                        "applicability": ["存在多种技术方案"],
+                        "non_applicability": ["已有唯一明确修复方式"],
                         "steps": ["调查", "实现"],
+                        "decision_points": ["证据不足时继续调查"],
                         "quality_gates": ["完成门通过"],
+                        "failure_modes": ["证据不足就进入实现"],
+                        "stopping_conditions": ["关键假设与核心路径验证通过"],
+                        "ownership_basis": "owner 反复要求先调研并在实现后复核。",
                     },
                 }
             ]
@@ -810,10 +1121,18 @@ def test_deep_component_artifact_ref_uses_exact_projection_allowlist(
                 "normalized_candidate": "technical-learning-method",
                 "title": "技术学习方法",
                 "summary": "先调研，再执行计划并验证。",
+                "person_specific_delta": "owner 把调研、学习计划和结果验证组成固定的技术学习闭环。",
+                "future_use_questions": ["他学习新技术时会怎样组织全过程？"],
                 "structured_content": {
                     "situation": "学习一项新技术时。",
+                    "applicability": ["需要系统学习一项新技术"],
+                    "non_applicability": ["只需查询单一事实"],
                     "steps": ["调研", "计划", "验证"],
+                    "decision_points": ["关键问题未验证时继续学习"],
                     "quality_gates": ["关键问题已验证"],
+                    "failure_modes": ["只学习资料而不验证理解"],
+                    "stopping_conditions": ["关键问题均能解释并通过实践验证"],
+                    "ownership_basis": "owner 多次按调研、计划、验证顺序学习技术。",
                 },
                 "method_components": [
                     {
@@ -885,6 +1204,8 @@ def test_evidence_ledger_uses_os_protected_hmac_and_deduplicates_source(
         evidence_mode="demonstrated_workflow",
         claim_basis="observed_pattern",
         cluster_id="cluster-a",
+        episode_id="episode-a",
+        episode_slice_ref="slice-a",
         source_ref_id="opaque-source",
         source_generation=1,
         source_range_class="turn-range",
@@ -999,8 +1320,10 @@ def test_hmac_rotation_rehashes_readable_evidence_and_preserves_pruned_digest(
             card_type="user_method_playbook",
             safe_summary="工作方法的分类证据。",
             evidence_mode="demonstrated_workflow",
-            claim_basis="observed_pattern",
-            cluster_id=f"cluster-{claim_id}",
+                claim_basis="observed_pattern",
+                cluster_id=f"cluster-{claim_id}",
+                episode_id=f"episode-{claim_id}",
+                episode_slice_ref=f"slice-{claim_id}",
             source_ref_id=source_ref,
             source_generation=1,
             source_range_class="message_cursor_range",
@@ -1123,20 +1446,32 @@ def test_unbound_prune_guard_loss_at_commit_rolls_back_database_and_cache(
     assert cache_path.exists()
 
 
-def test_evidence_threshold_requires_independent_clusters_except_explicit_owner(tmp_path: Path) -> None:
+def test_evidence_threshold_uses_work_episodes_and_accepts_complete_demonstrated_method(
+    tmp_path: Path,
+) -> None:
     directory = GovernedScopeDirectory(ContextPaths(tmp_path / "local", tmp_path / "team"))
     scope = scope_application(directory, tmp_path)
 
-    def claim(claim_id: str, cluster: str, mode: str) -> EvidenceClaim:
+    def claim(
+        claim_id: str,
+        cluster: str,
+        mode: str,
+        *,
+        episode: str | None = None,
+        card_type: str = "user_lexicon_entry",
+        complete: bool | None = None,
+    ) -> EvidenceClaim:
         return EvidenceClaim(
             claim_id=claim_id,
             owner_user_id="gz1001",
             candidate_anchor="心流",
-            card_type="user_lexicon_entry",
+            card_type=card_type,
             safe_summary="心流表示连续推进。",
             evidence_mode=mode,
             claim_basis="observed_pattern",
             cluster_id=cluster,
+            episode_id=f"episode-{episode or cluster}",
+            episode_slice_ref=f"slice-{episode or cluster}",
             source_ref_id=f"source-{cluster}",
             source_generation=1,
             source_range_class="turn",
@@ -1145,17 +1480,141 @@ def test_evidence_threshold_requires_independent_clusters_except_explicit_owner(
             projection_version="v1",
             occurred_at="2026-07-14T10:00:00+08:00",
             scope_applications=[scope],
-            structure_complete=(mode == "explicit_owner_statement"),
+            structure_complete=(
+                mode == "explicit_owner_statement"
+                if complete is None
+                else complete
+            ),
         )
 
     assert not evidence_threshold("user_lexicon_entry", [claim("1", "a", "repeated_usage")])
     assert evidence_threshold(
-        "user_lexicon_entry", [claim("1", "a", "repeated_usage"), claim("2", "b", "repeated_usage")]
+        "user_lexicon_entry",
+        [
+            claim("1", "same-chat", "repeated_usage", episode="slice-a"),
+            claim("2", "same-chat", "repeated_usage", episode="slice-b"),
+        ],
+    )
+    assert not evidence_threshold(
+        "user_lexicon_entry",
+        [
+            claim("1", "surface-a", "repeated_usage", episode="same-work"),
+            claim("2", "surface-b", "repeated_usage", episode="same-work"),
+        ],
     )
     assert evidence_threshold("user_lexicon_entry", [claim("3", "a", "explicit_owner_statement")])
     incomplete = claim("4", "a", "explicit_owner_statement")
     incomplete.structure_complete = False
     assert not evidence_threshold("user_lexicon_entry", [incomplete])
+    assert evidence_threshold(
+        "user_method_playbook",
+        [
+            claim(
+                "5",
+                "method-chat",
+                "demonstrated_workflow",
+                card_type="user_method_playbook",
+                complete=True,
+            )
+        ],
+    )
+    assert not evidence_threshold(
+        "user_method_playbook",
+        [
+            claim(
+                "6",
+                "method-chat",
+                "repeated_usage",
+                card_type="user_method_playbook",
+                complete=False,
+            )
+        ],
+    )
+    assert not evidence_threshold(
+        "user_collaboration_protocol",
+        [
+            claim(
+                "7",
+                "protocol-chat",
+                "repeated_usage",
+                episode="pause-once",
+                card_type="user_collaboration_protocol",
+                complete=False,
+            )
+        ],
+    )
+    assert evidence_threshold(
+        "user_collaboration_protocol",
+        [
+            claim(
+                "7",
+                "protocol-chat",
+                "repeated_usage",
+                episode="pause-once",
+                card_type="user_collaboration_protocol",
+                complete=False,
+            ),
+            claim(
+                "8",
+                "protocol-chat",
+                "repeated_usage",
+                episode="align-later",
+                card_type="user_collaboration_protocol",
+                complete=False,
+            ),
+        ],
+    )
+
+
+def test_owner_authored_material_reaches_only_local_llm_projection_not_proposal(
+    tmp_path: Path,
+) -> None:
+    sentinel = "OWNER_AUTHORED_PRIVATE_DOCUMENT_SENTINEL"
+    projection = {
+        "projection_digest": sha256_text("owner-authored-projection"),
+        "text": "我会先调研，再验证关键假设。",
+        "occurred_at": "2026-07-14T10:00:00+08:00",
+        "artifact_candidate_refs": [
+            {
+                "artifact_candidate_ref": "artifact-candidate-method-doc",
+                "safe_excerpt": f"# 方法文档\n{sentinel}",
+                "authorship_basis": (
+                    "agent_tool_created_or_modified_under_owner_session"
+                ),
+            }
+        ],
+    }
+    local_llm_projection = safe_projection_payload(projection)
+    assert any(
+        sentinel in str(item["text"])
+        for item in local_llm_projection["safe_slices"]
+    )
+
+    store = UserDistillationStore(
+        ContextPaths(tmp_path / "local", tmp_path / "team")
+    )
+    claim = replay_test_claim(
+        store,
+        claim_id="claim-owner-authored-proposal",
+        summary="owner 展示了可复用方法。",
+    )
+    card = replay_test_card(
+        local_resource_id="lcard-owner-authored-proposal",
+        claim_id=claim.claim_id,
+        body_marker="只保留治理后的安全人物知识。",
+    )
+    proposal = build_proposal(
+        card,
+        local_revision=1,
+        processing_unit_id="processing-owner-authored-proposal",
+        endpoint_id="device-a",
+        evidence=[claim],
+    )
+    serialized = canonical_json(proposal)
+
+    assert sentinel not in serialized
+    assert "safe_excerpt" not in serialized
+    assert "artifact_candidate_refs" not in serialized
 
 
 def test_budget_reservation_is_atomic_under_concurrency(tmp_path: Path) -> None:
@@ -1207,7 +1666,6 @@ def test_owner_command_status_and_terminal_receipt_are_distinct_and_idempotent(t
         "scope_ref": "",
         "expected_acl_version": 0,
         "expected_scope_lifecycle_epoch": 0,
-        "expected_grant_id": "",
         "structured_patch_or_owner_text": "",
         "evidence_claim_ids": [],
         "expected_ledger_revisions": [],
@@ -1227,21 +1685,6 @@ def test_owner_command_status_and_terminal_receipt_are_distinct_and_idempotent(t
     assert receipt["outcome"] == "completed"
     assert not (store.command_status_root / "command-1.json").exists()
     assert store.complete_owner_command("command-1", {"outcome": "completed", "action": "confirm", "completed_at": receipt["completed_at"]}) == receipt
-
-
-def test_publication_grants_preserve_independent_scope_revisions(tmp_path: Path) -> None:
-    store = UserDistillationStore(ContextPaths(tmp_path / "local", tmp_path / "team"))
-    first = PublicationGrant("grant-a", "card-central", "scope-a", 2, "sha256:a", 1)
-    second = PublicationGrant("grant-b", "card-central", "scope-b", 4, "sha256:b", 3)
-    store.upsert_grant(first)
-    store.upsert_grant(second)
-    first.state = "withdrawn"
-    store.upsert_grant(first, expected_state="active")
-    grants = {grant.grant_id: grant for grant in store.list_grants("card-central")}
-    assert grants["grant-a"].state == "withdrawn"
-    assert grants["grant-b"].state == "active"
-    with pytest.raises(UserDistillationConflict):
-        store.upsert_grant(first, expected_state="active")
 
 
 def test_crash_replay_payloads_are_compacted_at_terminal_and_retention(
@@ -1524,7 +1967,6 @@ def test_card_delete_and_owner_redaction_cancel_only_exact_related_replay(
         "scope_ref": "",
         "expected_acl_version": 0,
         "expected_scope_lifecycle_epoch": 0,
-        "expected_grant_id": "",
         "structured_patch_or_owner_text": redaction_sentinel,
         "evidence_claim_ids": [],
         "expected_ledger_revisions": [],

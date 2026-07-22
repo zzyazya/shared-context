@@ -161,6 +161,7 @@ class UserArtifactRegistryAdapter:
         fence.force()
         allowed_extensions = set(policies.allowed_text_extensions)
         result: list[dict[str, Any]] = []
+        excerpt_count = 0
         for index, value in enumerate(observations):
             guard()
             if index >= 50:
@@ -272,8 +273,23 @@ class UserArtifactRegistryAdapter:
                 {
                     "artifact_candidate_ref": artifact_candidate_ref(handle.local_artifact_id),
                     "display_role": infer_component_kind(relative),
+                    **(
+                        owner_material_projection(
+                            candidate,
+                            expected_digest=version.full_content_digest,
+                            change_kind=str(value.get("change_kind", "")),
+                            provenance=str(value.get("provenance", "")),
+                            execution_guard=guard,
+                        )
+                        if excerpt_count < 4
+                        and str(value.get("change_kind", ""))
+                        in {"created", "modified"}
+                        else {}
+                    ),
                 }
             )
+            if result[-1].get("safe_excerpt"):
+                excerpt_count += 1
         fence.force()
         return result
 
@@ -572,6 +588,44 @@ def infer_component_kind(relative_path: str) -> str:
     if "agent" in value:
         return "agent_definition"
     return "method_document"
+
+
+def owner_material_projection(
+    path: Path,
+    *,
+    expected_digest: str,
+    change_kind: str,
+    provenance: str,
+    execution_guard: Callable[[], None],
+) -> dict[str, str]:
+    """Return bounded local-only evidence only for a stable edited revision."""
+
+    execution_guard()
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            excerpt = handle.read(8_000)
+    except OSError:
+        return {}
+    execution_guard()
+    verified = stable_full_file_version(
+        path,
+        cancel_check=execution_guard,
+    )
+    if verified.full_content_digest != expected_digest:
+        return {}
+    normalized = "\n".join(
+        line.rstrip()
+        for line in excerpt.splitlines()
+        if line.strip()
+    ).strip()
+    if len(normalized) < 80:
+        return {}
+    return {
+        "safe_excerpt": normalized[:8_000],
+        "authorship_basis": "agent_tool_created_or_modified_under_owner_session",
+        "observed_change_kind": change_kind,
+        "provenance": provenance[:80],
+    }
 
 
 def blocked_relative_path(relative_path: str, patterns: list[str]) -> bool:

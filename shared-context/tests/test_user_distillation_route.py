@@ -5,7 +5,7 @@ from typing import Any
 import sqlite3
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import threading
 import time
@@ -35,6 +35,7 @@ from shared_context.plugin.governance_sync import GovernanceSyncService
 from shared_context.plugin.llm_budget import (
     LLMDeadlineExceeded,
     LLMQuotaExceeded,
+    LLMStartWindowInsufficient,
     LocalLLMBudgetLedger,
     llm_budget_scope,
 )
@@ -42,14 +43,26 @@ from shared_context.plugin.state import LocalState
 from shared_context.plugin.user_distillation.adapters import UserGeneratedAssetAdapter
 from shared_context.plugin.plugin_llm import PluginLLMError
 from shared_context.plugin.user_distillation.engine import (
+    UserDistillationContinuationRequired,
     UserDistillationRouteEngine,
+    admission_prompt_candidates,
     classify_user_route_failure,
     engineering_safe_work_slices,
     safe_projection_payload,
+    user_route_failure_detail_code,
+)
+from shared_context.plugin.user_distillation.admission import (
+    build_admission_alias_request,
 )
 from shared_context.plugin.user_distillation.llm import (
+    USER_HISTORY_TRIAGE_SYSTEM_PROMPT,
+    UserDistillationLLM,
+    admission_schema,
+    deep_schema,
+    user_distillation_input_token_upper_bound,
     user_distillation_llm_timeout_seconds,
 )
+from shared_context.plugin.user_distillation.models import ScopeApplication
 from shared_context.plugin.user_distillation.receipt_projection import (
     UserGeneratedReceiptProjector,
 )
@@ -68,6 +81,9 @@ class FakeConversationRuntime:
         self.reconciliations: list[dict[str, Any]] = []
         self.deferrals: list[dict[str, Any]] = []
         self.continuations: list[dict[str, Any]] = []
+        self.triage_items: list[dict[str, Any]] = []
+        self.triage_commits: list[dict[str, Any]] = []
+        self.triage_continuations: list[dict[str, Any]] = []
 
     def ensure_adoption(self, **value: Any) -> dict[str, Any]:
         self.adoptions.append(value)
@@ -84,8 +100,40 @@ class FakeConversationRuntime:
     def claim_projection_batch(self, **_value: Any) -> list[dict[str, Any]]:
         return []
 
+    def due_history_triage_work(self, **_value: Any) -> dict[str, Any]:
+        count = len(self.triage_items)
+        return {
+            "status": "due" if count else "idle",
+            "due_count": count,
+            "pending_count": count,
+        }
+
+    def claim_history_triage_batch(
+        self,
+        **_value: Any,
+    ) -> list[dict[str, Any]]:
+        values = list(self.triage_items)
+        self.triage_items = []
+        return values
+
+    def commit_history_triage(self, **_value: Any) -> dict[str, Any]:
+        self.triage_commits.append(_value)
+        return {
+            "status": "relevant",
+            "binding_id": _value.get("binding_id", ""),
+        }
+
+    def defer_history_triage(self, **_value: Any) -> None:
+        return None
+
+    def continue_history_triage(self, **value: Any) -> None:
+        self.triage_continuations.append(value)
+
     def pending_count(self, *_args: Any, **_kwargs: Any) -> int:
         return 0
+
+    def due_projection_work(self, **_value: Any) -> dict[str, Any]:
+        return {"status": "idle", "due_count": 0, "pending_count": 0}
 
     def validate_claimed_projection(
         self,
@@ -128,6 +176,22 @@ class MultiAnchorLLM:
         self.admission_invocations: list[tuple[str, int]] = []
         self.admission_anchor_counts: list[int] = []
         self.deep_invocations: list[tuple[str, int]] = []
+        self.history_triage_calls = 0
+
+    def triage_history_windows(
+        self,
+        windows: list[dict[str, Any]],
+    ) -> list[dict[str, str]]:
+        self.history_triage_calls += 1
+        return [
+            {
+                "binding_id": str(item["binding_id"]),
+                "preview_digest": str(item["preview_digest"]),
+                "decision": "relevant",
+                "reason": "owner states a reusable work method",
+            }
+            for item in windows
+        ]
 
     def admission_batch(
         self,
@@ -182,7 +246,11 @@ class MultiAnchorLLM:
                             if is_method
                             else "owner terminology"
                         ),
+                        "semantic_match_terms": [
+                            "心流" if is_lexicon else "调研比较质量门"
+                        ],
                         "claim_basis": "explicit_owner_statement",
+                        "route_classification": "person_knowledge",
                         "future_use_questions": future_use_questions,
                         "likely_card_types": card_types,
                         "complete_card_types": card_types,
@@ -191,8 +259,8 @@ class MultiAnchorLLM:
                                 "scope_ref": payload["scope_candidates"][projection["projection_ref_id"]][0][
                                     "scope_ref"
                                 ],
-                                "scope_role": "primary",
-                                "transfer_basis": "current_work_application",
+                                "scope_role": payload["scope_candidates"][projection["projection_ref_id"]][0]["scope_role"],
+                                "transfer_basis": payload["scope_candidates"][projection["projection_ref_id"]][0]["transfer_basis"],
                             }
                         ],
                         "missing_admission_evidence": [],
@@ -201,10 +269,12 @@ class MultiAnchorLLM:
                         "risk_flags": [],
                         "gate_results": {
                             "work_scope": True,
-                            "owner_specific": True,
-                            "future_use": True,
-                            "reuse_horizon": True,
-                            "actionability": True,
+                            "real_query": True,
+                            "person_difference": True,
+                            "cross_context_value": True,
+                            "action_delta": True,
+                            "route_non_duplication": True,
+                            "useful_structure": True,
                             "transfer_safety": True,
                         },
                     }
@@ -234,16 +304,37 @@ class MultiAnchorLLM:
                 cards.append(
                     {
                         "candidate_card_type": "user_lexicon_entry",
-                        "candidate_anchor_id": admission["anchor_id"],
-                        "admission_ref_id": admission["admission_ref_id"],
+                        "admission_alias": admission["admission_alias"],
                         "normalized_candidate": "心流",
                         "title": "心流",
                         "summary": "减少工作中的上下文切换并保持连续推进。",
+                        "person_specific_delta": "这里强调跨语境的连续理解和行动路径，而不是普通的专注状态。",
+                        "domain_tags": ["连续体验"],
+                        "transferable_application_contexts": ["技术文档", "产品页面"],
+                        "origin_examples": ["测试项目"],
+                        "problem_types": ["理解个人表达"],
+                        "question_types": ["interpret_expression"],
+                        "future_use_questions": ["他说这里没有心流时具体应该怎样修改？"],
                         "structured_content": {
-                            "meaning": "减少工作中的上下文切换并保持连续推进。",
+                            "core_meaning": "减少理解和行动路径中的断点并保持连续推进。",
+                            "context_senses": [
+                                {
+                                    "context": "技术文档",
+                                    "meaning": "阅读结构连续且不跳跃。",
+                                    "selection_signals": ["讨论章节结构"],
+                                    "action_translation": ["重排章节并补足概念前置"],
+                                }
+                            ],
                             "signals": ["目标连续", "切换较少"],
+                            "examples": ["读者不需要反复回看"],
+                            "misunderstandings": ["不只是长时间专注"],
                             "boundaries": ["不是长时间不休息"],
+                            "action_implications": ["先定位理解路径中的断点"],
+                            "clarifying_questions": ["这里指阅读路径还是操作路径？"],
                         },
+                        "method_components": [],
+                        "relation_refs": [],
+                        "claim_basis": admission["claim_basis"],
                         "confidence": 0.9,
                     }
                 )
@@ -251,17 +342,31 @@ class MultiAnchorLLM:
                 cards.append(
                     {
                         "candidate_card_type": "user_method_playbook",
-                        "candidate_anchor_id": admission["anchor_id"],
-                        "admission_ref_id": admission["admission_ref_id"],
+                        "admission_alias": admission["admission_alias"],
                         "normalized_candidate": "unity-quality-workflow",
                         "title": "Unity 功能调研与质量门",
                         "summary": "先调研比较，再以质量门收束实现。",
+                        "person_specific_delta": "该方法把调研比较、实现和可验证质量门固定成连续闭环。",
+                        "domain_tags": ["技术调研"],
+                        "transferable_application_contexts": ["技术功能开发"],
+                        "origin_examples": ["Unity"],
+                        "problem_types": ["新功能调研实现"],
+                        "question_types": ["apply_method"],
+                        "future_use_questions": ["他做新技术功能时怎样调研并判断已经做够？"],
                         "structured_content": {
                             "situation": "设计 Unity 功能时。",
+                            "applicability": ["存在多个可比较方案"],
+                            "non_applicability": ["已经有唯一强制实现"],
                             "steps": ["调研", "横向比较", "实现"],
+                            "decision_points": ["比较结果不足时继续调研"],
                             "quality_gates": ["核心路径测试通过"],
                             "failure_modes": ["只看单一方案"],
+                            "stopping_conditions": ["质量门通过且没有关键未知"],
+                            "ownership_basis": "owner 在完整工作链中实际展示了该顺序和验收方式。",
                         },
+                        "method_components": [],
+                        "relation_refs": [],
+                        "claim_basis": admission["claim_basis"],
                         "confidence": 0.9,
                     }
                 )
@@ -271,7 +376,7 @@ class MultiAnchorLLM:
 class ConcurrentAdmissionLLM(MultiAnchorLLM):
     def __init__(self) -> None:
         super().__init__()
-        self._barrier = threading.Barrier(2)
+        self._barrier = threading.Barrier(3)
         self._lock = threading.Lock()
         self._active = 0
         self.max_active = 0
@@ -288,6 +393,34 @@ class ConcurrentAdmissionLLM(MultiAnchorLLM):
         try:
             self._barrier.wait(timeout=5)
             return super().admission_batch(
+                payload,
+                max_completion_tokens=max_completion_tokens,
+            )
+        finally:
+            with self._lock:
+                self._active -= 1
+
+
+class ConcurrentDeepLLM(MultiAnchorLLM):
+    def __init__(self) -> None:
+        super().__init__()
+        self._barrier = threading.Barrier(3)
+        self._lock = threading.Lock()
+        self._active = 0
+        self.max_active = 0
+
+    def deep_extract(
+        self,
+        payload: dict[str, Any],
+        *,
+        max_completion_tokens: int,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._active += 1
+            self.max_active = max(self.max_active, self._active)
+        try:
+            self._barrier.wait(timeout=5)
+            return super().deep_extract(
                 payload,
                 max_completion_tokens=max_completion_tokens,
             )
@@ -318,66 +451,6 @@ class DriftingCandidateTextLLM(MultiAnchorLLM):
             card["normalized_candidate"] = (
                 f"{card['normalized_candidate']}-model-wording-{self.deep_calls}"
             )
-        return result
-
-
-class RepairingAdmissionLLM(MultiAnchorLLM):
-    def __init__(self, *, repair_succeeds: bool = True) -> None:
-        super().__init__()
-        self.repair_succeeds = repair_succeeds
-        self.repair_calls = 0
-        self.repair_payloads: list[dict[str, Any]] = []
-        self.primary_payloads: list[dict[str, Any]] = []
-
-    def admission_batch(
-        self,
-        payload: dict[str, Any],
-        *,
-        max_completion_tokens: int,
-    ) -> dict[str, Any]:
-        self.primary_payloads.append(deepcopy(payload))
-        result = super().admission_batch(
-            payload,
-            max_completion_tokens=max_completion_tokens,
-        )
-        result["windows"][0]["anchors"][0][
-            "safe_slice_ref"
-        ] = "invented-real-looking-ref"
-        return result
-
-    def repair_admission_batch(
-        self,
-        payload: dict[str, Any],
-        *,
-        max_completion_tokens: int,
-    ) -> dict[str, Any]:
-        self.repair_calls += 1
-        self.repair_payloads.append(payload)
-        del max_completion_tokens
-        repair = payload["schema_repair"]
-        result = deepcopy(repair["invalid_output"])
-        allowed_windows = repair["allowed_reference_aliases"]["windows"]
-        for output_window, allowed_window in zip(
-            result["windows"],
-            allowed_windows,
-            strict=True,
-        ):
-            output_window["projection_ref_id"] = allowed_window[
-                "projection_ref_id"
-            ]
-            for output_anchor, allowed_anchor in zip(
-                output_window["anchors"],
-                allowed_window["anchors"],
-                strict=True,
-            ):
-                output_anchor["anchor_id"] = allowed_anchor["anchor_id"]
-                output_anchor["safe_slice_ref"] = allowed_anchor[
-                    "safe_slice_ref"
-                ]
-        if not self.repair_succeeds:
-            result["windows"][0]["anchors"][0][
-                "anchor_id"
-            ] = "not-an-issued-alias"
         return result
 
 
@@ -417,33 +490,38 @@ class ExistingCandidateAggregationLLM(MultiAnchorLLM):
                             else "research and compare before coding"
                         ),
                         "existing_candidate_ref": candidate_ref,
+                        "semantic_match_terms": ["调研", "比较", "编码前形成方案"],
                         "future_use_questions": [
                             "他实现技术功能前怎样形成方案？"
                         ],
                         "likely_card_types": ["user_method_playbook"],
-                        "complete_card_types": ["user_method_playbook"],
+                        "complete_card_types": [],
                         "scope_application_candidates": [
                             {
                                 "scope_ref": payload["scope_candidates"][
                                     window["projection_ref_id"]
                                 ][0]["scope_ref"],
-                                "scope_role": "primary",
-                                "transfer_basis": "current_work_application",
+                                "scope_role": payload["scope_candidates"][window["projection_ref_id"]][0]["scope_role"],
+                                "transfer_basis": payload["scope_candidates"][window["projection_ref_id"]][0]["transfer_basis"],
                             }
                         ],
                         "missing_admission_evidence": [
-                            "owner_specific",
-                            "reuse_horizon",
+                            "person_difference",
+                            "cross_context_value",
                         ],
+                        "claim_basis": "demonstrated_workflow",
+                        "route_classification": "person_knowledge",
                         "disposition": "accumulate_evidence",
                         "short_reason": "needs repeated observation",
                         "risk_flags": [],
                         "gate_results": {
                             "work_scope": True,
-                            "owner_specific": False,
-                            "future_use": True,
-                            "reuse_horizon": False,
-                            "actionability": True,
+                            "real_query": True,
+                            "person_difference": False,
+                            "cross_context_value": False,
+                            "action_delta": True,
+                            "route_non_duplication": True,
+                            "useful_structure": True,
                             "transfer_safety": True,
                         },
                     }
@@ -708,16 +786,29 @@ def test_user_distillation_llm_uses_independent_background_timeout(
     assert user_distillation_llm_timeout_seconds(8) == 120.0
 
 
-def test_admission_uses_short_aliases_and_one_bounded_schema_repair(
+def test_admission_strict_schema_closes_issued_short_aliases(
     tmp_path: Path,
 ) -> None:
-    engine, _repository, _runtime, _llm, identity, workspace = make_engine(
+    engine, _repository, _runtime, llm, identity, workspace = make_engine(
         tmp_path
     )
-    repairing = RepairingAdmissionLLM()
-    engine.llm = repairing  # type: ignore[assignment]
     value = numbered_projection(identity, workspace, 901)
     value["text"] = "我做 Unity 功能前会先调研比较，再设置质量门。"
+    captured: list[dict[str, Any]] = []
+    original = llm.admission_batch
+
+    def capture(
+        payload: dict[str, Any],
+        *,
+        max_completion_tokens: int,
+    ) -> dict[str, Any]:
+        captured.append(deepcopy(payload))
+        return original(
+            payload,
+            max_completion_tokens=max_completion_tokens,
+        )
+
+    llm.admission_batch = capture  # type: ignore[method-assign]
 
     prepared = engine._prepare_batch_admissions(
         [value],
@@ -729,52 +820,74 @@ def test_admission_uses_short_aliases_and_one_bounded_schema_repair(
     assert prepared[value["projection_digest"]][0].anchor_id.startswith(
         "anchor_"
     )
-    assert repairing.repair_calls == 1
-    primary_json = json.dumps(
-        repairing.primary_payloads[0],
-        ensure_ascii=False,
-    )
+    primary_json = json.dumps(captured[0], ensure_ascii=False)
     assert value["projection_digest"] not in primary_json
     assert (
         prepared[value["projection_digest"]][0].safe_slice_ref
         not in primary_json
     )
     assert prepared[value["projection_digest"]][0].anchor_id not in primary_json
-    repair = repairing.repair_payloads[0]
-    assert set(repair) == {"operation_id", "schema_repair"}
-    contract = repair["schema_repair"]["allowed_reference_aliases"]
-    assert contract["windows"][0] == {
-        "projection_ref_id": "w1",
-        "anchors": [
-            {"anchor_id": "a1", "safe_slice_ref": "s1"}
-        ],
-    }
-    assert repair["schema_repair"]["error_code"] == (
-        "reference_alias_invalid"
-    )
-    assert repair["schema_repair"]["max_attempts"] == 1
+    schema = admission_schema()
+    window = schema["properties"]["windows"]["items"]
+    anchor = window["properties"]["anchors"]["items"]
+    assert window["properties"]["projection_ref_id"] == {"type": "string"}
+    assert anchor["properties"]["anchor_id"] == {"type": "string"}
+    assert anchor["properties"]["safe_slice_ref"] == {"type": "string"}
+    assert schema["additionalProperties"] is False
 
 
-def test_admission_schema_repair_is_never_repeated(
+def test_deep_strict_schema_receives_and_pins_claim_basis(
     tmp_path: Path,
 ) -> None:
-    engine, _repository, _runtime, _llm, identity, workspace = make_engine(
+    engine, _repository, _runtime, llm, identity, workspace = make_engine(
         tmp_path
     )
-    repairing = RepairingAdmissionLLM(repair_succeeds=False)
-    engine.llm = repairing  # type: ignore[assignment]
     value = numbered_projection(identity, workspace, 902)
-    value["text"] = "我做 Unity 功能前会先调研比较，再设置质量门。"
+    principal = AuthenticatedPrincipal.from_identity(identity)
+    prepared = engine._prepare_batch_admissions(
+        [value],
+        principal=principal,
+        workspace=workspace,
+        cycle_id="deep-strict-admission-cycle",
+    )
+    captured: list[dict[str, Any]] = []
+    original = llm.deep_extract
 
-    with pytest.raises(ValueError, match="admission_schema_repair_exhausted"):
-        engine._prepare_batch_admissions(
-            [value],
-            principal=AuthenticatedPrincipal.from_identity(identity),
-            workspace=workspace,
-            cycle_id="alias-repair-exhausted-cycle",
+    def capture(
+        payload: dict[str, Any],
+        *,
+        max_completion_tokens: int,
+    ) -> dict[str, Any]:
+        captured.append(deepcopy(payload))
+        return original(
+            payload,
+            max_completion_tokens=max_completion_tokens,
         )
 
-    assert repairing.repair_calls == 1
+    llm.deep_extract = capture  # type: ignore[method-assign]
+    engine.process_projection(
+        value,
+        principal=principal,
+        workspace=workspace,
+        policies=LocalPolicies(upload_enabled=False),
+        cycle_id="deep-strict-cycle",
+        prepared_decisions=prepared[value["projection_digest"]],
+    )
+
+    admission = captured[0]["admissions"][0]
+    assert admission["claim_basis"]
+    assert admission["admission_alias"] == "d1"
+    assert "anchor_id" not in admission
+    assert "admission_ref_id" not in admission
+    assert "safe_slice_ref" not in admission
+    schema = deep_schema()
+    card = schema["properties"]["cards"]["items"]
+    assert admission["claim_basis"] in card["properties"][
+        "claim_basis"
+    ]["enum"]
+    assert card["properties"]["admission_alias"] == {"type": "string"}
+    assert "candidate_anchor_id" not in card["properties"]
+    assert "admission_ref_id" not in card["properties"]
 
 
 def test_codex_attachment_titles_and_image_wrappers_never_reach_triage() -> None:
@@ -908,6 +1021,143 @@ def test_batching_preserves_one_anchor_per_owner_turn_and_binds_only_preceding_c
     assert long_turn_slices[0]["text"].count("OWNER_EVIDENCE:") == 1
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "好你继续",
+        "误触断开了，你继续",
+        "我又重新测试了一次，你看看",
+    ],
+)
+def test_automatic_history_drops_transient_interactions(text: str) -> None:
+    assert engineering_safe_work_slices(
+        text,
+        projected_messages=[
+            {
+                "cursor": 1,
+                "role": "user",
+                "evidence_role": "owner_statement",
+                "text": text,
+            }
+        ],
+    ) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "先提交，然后我继续测。",
+        "修改以后先别继续，我测试通过再开发下一步。",
+        "先横向比较三个方案，再做一个小实验。",
+        "这次分享稿只是一次交付，但我每次都会先抽原则，再用反例检查误读。",
+        "教程里说直接实现，但我会先做小实验再决定技术框架。",
+    ],
+)
+def test_automatic_history_keeps_implicit_owner_workflows_without_fixed_vocabulary(
+    text: str,
+) -> None:
+    slices = engineering_safe_work_slices(
+        text,
+        projected_messages=[
+            {
+                "cursor": 1,
+                "role": "user",
+                "evidence_role": "owner_statement",
+                "text": text,
+            }
+        ],
+    )
+
+    assert len(slices) == 1
+    assert text in slices[0]["text"]
+
+
+def test_automatic_history_keeps_reusable_owner_reasoning() -> None:
+    slices = engineering_safe_work_slices(
+        "不要按每条消息运行治理；我的原则是先用摘要预筛，再处理长期有用的方法。",
+        projected_messages=[
+            {
+                "cursor": 1,
+                "role": "user",
+                "evidence_role": "owner_statement",
+                "text": (
+                    "不要按每条消息运行治理；我的原则是先用摘要预筛，"
+                    "再处理长期有用的方法。"
+                ),
+            }
+        ],
+    )
+
+    assert len(slices) == 1
+    assert "我的原则" in slices[0]["text"]
+
+
+def test_user_history_triage_contract_is_closed() -> None:
+    captured: list[tuple[str, int]] = []
+
+    def callable(task: str, payload: dict[str, Any], limit: int):
+        captured.append((task, limit))
+        return {
+            "results": [
+                {
+                    "binding_id": item["binding_id"],
+                    "preview_digest": item["preview_digest"],
+                    "decision": "rejected",
+                    "reason": "only transient project execution",
+                }
+                for item in payload["windows"]
+            ]
+        }
+
+    llm = UserDistillationLLM(callable=callable)
+    result = llm.triage_history_windows(
+        [
+            {
+                "binding_id": "binding-a",
+                "preview_digest": "sha256:preview-a",
+                "preview": {"native_summaries": []},
+            }
+        ]
+    )
+
+    assert captured == [("triage_owner_work_knowledge_history.v1", 420)]
+    assert result[0]["decision"] == "rejected"
+
+
+def test_user_history_triage_prompt_keeps_unspoken_owner_patterns_recallable() -> None:
+    assert "明确自述不是必要条件" in USER_HISTORY_TRIAGE_SYSTEM_PROMPT
+    assert "至少返回 uncertain" in USER_HISTORY_TRIAGE_SYSTEM_PROMPT
+    assert "不要要求出现‘原则、方法、我一般、我通常’" in USER_HISTORY_TRIAGE_SYSTEM_PROMPT
+    assert "assistant/tool 单方面行为" in USER_HISTORY_TRIAGE_SYSTEM_PROMPT
+
+
+def test_user_route_drains_history_triage_before_projection_admission(
+    tmp_path: Path,
+) -> None:
+    engine, _repository, runtime, llm, identity, workspace = make_engine(
+        tmp_path
+    )
+    runtime.triage_items = [
+        {
+            "binding_id": "binding-a",
+            "preview_digest": "sha256:preview-a",
+            "preview": {"native_summaries": []},
+            "lease_token": "lease-a",
+        }
+    ]
+
+    result = engine.drain_due_work(
+        identity,
+        workspace,
+        LocalPolicies(upload_enabled=False, distill_enabled=True),
+    )
+
+    assert llm.history_triage_calls == 1
+    assert len(runtime.triage_commits) == 1
+    assert result["history_triage"]["status"] == "ok"
+    assert result["processed"] == []
+
+
 def test_safe_projection_preserves_the_runtime_message_page() -> None:
     messages = [
         {
@@ -930,7 +1180,281 @@ def test_safe_projection_preserves_the_runtime_message_page() -> None:
     assert len(projection["safe_slices"]) == 40
 
 
-def test_admission_runs_two_disjoint_bounded_packs_concurrently(
+def test_safe_projection_shards_long_owner_turn_below_admission_limit() -> None:
+    owner_text = "我设计技术方案时先说明目标和边界。" + "方法步骤与质量门，" * 700
+    projection = safe_projection_payload(
+        {
+            "projection_digest": sha256_text("long-owner-turn"),
+            "text": owner_text,
+            "projected_messages": [
+                {
+                    "cursor": 1,
+                    "role": "user",
+                    "evidence_role": "owner_statement",
+                    "text": owner_text,
+                }
+            ],
+        }
+    )
+
+    slices = projection["safe_slices"]
+    assert len(slices) > 1
+    assert max(len(str(item["text"])) for item in slices) <= 3_200
+    reconstructed = "".join(str(item["text"]) for item in slices)
+    assert reconstructed.replace("OWNER_EVIDENCE: ", "").replace("\n", "") == owner_text
+
+
+def test_safe_projection_caps_owner_artifact_excerpt_for_admission_cost() -> None:
+    excerpt = (" 个人方法正文包含边界、步骤与质量门。\n" * 500)[:8_000]
+    projection = safe_projection_payload(
+        {
+            "projection_digest": sha256_text("owner-artifact-excerpt"),
+            "text": "",
+            "artifact_candidate_refs": [
+                {
+                    "artifact_candidate_ref": "artifact_candidate_a",
+                    "authorship_basis": (
+                        "agent_tool_created_or_modified_under_owner_session"
+                    ),
+                    "safe_excerpt": excerpt,
+                }
+            ],
+        }
+    )
+
+    slices = projection["safe_slices"]
+    header = (
+        "OWNER_AUTHORED_MATERIAL:\n"
+        "authorship_basis="
+        "agent_tool_created_or_modified_under_owner_session\n"
+    )
+    assert len(slices) == 1
+    assert max(len(str(item["text"])) for item in slices) <= 1_320
+    assert len({str(item["slice_ref"]) for item in slices}) == len(slices)
+    assert "".join(
+        str(item["text"]).removeprefix(header)
+        for item in slices
+    ) == excerpt[:1_200]
+
+
+def test_safe_projection_deduplicates_repeated_owner_artifact_candidates() -> None:
+    excerpt = ("# 方法文档\n先判断目标，再拆边界和质量门。\n" * 180)[:8_000]
+    candidate = {
+        "artifact_candidate_ref": "artifact_candidate_repeated",
+        "display_role": "method doc",
+        "authorship_basis": "agent_tool_created_or_modified_under_owner_session",
+        "safe_excerpt": excerpt,
+    }
+
+    projection = safe_projection_payload(
+        {
+            "projection_digest": sha256_text("repeated-owner-artifact"),
+            "text": "",
+            "artifact_candidate_refs": [candidate, dict(candidate), dict(candidate)],
+        }
+    )
+
+    slices = projection["safe_slices"]
+    assert len(slices) == 1
+    assert len({str(item["slice_ref"]) for item in slices}) == len(slices)
+    assert len({str(item["anchor_id"]) for item in slices}) == len(slices)
+
+
+def test_admission_prompt_keeps_semantically_relevant_candidate_in_bounded_set() -> None:
+    candidates = [
+        {
+            "candidate_ref": f"candidate_{index}",
+            "candidate_label": f"无关候选 {index}",
+            "semantic_match_terms": [f"无关术语 {index}"],
+        }
+        for index in range(10)
+    ]
+    candidates[-1] = {
+        "candidate_ref": "candidate_heart_flow",
+        "candidate_label": "心流表示阅读与交互连续而不跳跃",
+        "semantic_match_terms": ["心流", "连续阅读", "交互不跳跃"],
+    }
+    selected = admission_prompt_candidates(
+        [
+            {
+                "safe_slices": [
+                    {
+                        "text": "OWNER_EVIDENCE: 文档需要有心流，阅读要连续，不要突然跳跃。"
+                    }
+                ]
+            }
+        ],
+        candidates,
+    )
+
+    assert len(selected) == 8
+    assert any(
+        item["candidate_ref"] == "candidate_heart_flow"
+        for item in selected
+    )
+    assert all(len(item["semantic_match_terms"]) <= 8 for item in selected)
+    assert all(len(item["future_use_questions"]) <= 3 for item in selected)
+
+
+def test_artifact_admission_subunit_has_a_bounded_request_shape(
+    tmp_path: Path,
+) -> None:
+    engine, _repository, _runtime, _llm, _identity, _workspace = make_engine(
+        tmp_path
+    )
+    excerpt = ("这是人物方法材料，包含步骤、判断边界和质量门。" * 500)[:8_000]
+    projection = safe_projection_payload(
+        {
+            "projection_digest": sha256_text("bounded-artifact-admission"),
+            "text": "",
+            "artifact_candidate_refs": [
+                {
+                    "artifact_candidate_ref": "artifact_candidate_a",
+                    "authorship_basis": (
+                        "agent_tool_created_or_modified_under_owner_session"
+                    ),
+                    "safe_excerpt": excerpt,
+                }
+            ],
+        }
+    )
+    candidates = admission_prompt_candidates(
+        [projection],
+        [
+            {
+                "candidate_ref": f"candidate_{index}",
+                "candidate_label": f"人物工作方法候选 {index}",
+                "work_domain": "technology",
+                "card_types": ["user_method_playbook"],
+                "missing_evidence": ["real_query"],
+                "semantic_match_terms": [
+                    "方法步骤",
+                    "判断边界",
+                    "质量门",
+                ],
+                "future_use_questions": [
+                    "什么时候可以复用这个人的工作方法？"
+                ],
+                "state": "accumulating",
+                "evidence_count": 2,
+            }
+            for index in range(8)
+        ],
+    )
+    scope = ScopeApplication(
+        scope_ref="scope_a",
+        scope_role="primary",
+        transfer_basis="route_team_publication",
+        expected_acl_version=1,
+        observed_scope_lifecycle_epoch=1,
+    )
+    projection_ref = str(projection["projection_ref_id"])
+
+    (
+        windows,
+        window_scopes,
+        _operation_key,
+        processing_ids,
+        fitted_candidates,
+    ) = engine._pack_admission_windows(
+        [projection],
+        scope_map={projection_ref: [scope]},
+        processing_by_digest={projection_ref: "processing-artifact-a"},
+        replayed_by_digest={},
+        owner_user_id="gz1270",
+        existing_candidates=candidates,
+    )
+    request, _aliases = build_admission_alias_request(
+        windows,
+        scope_candidates=window_scopes,
+        existing_candidates=fitted_candidates,
+    )
+    assert processing_ids == ["processing-artifact-a"]
+    assert user_distillation_input_token_upper_bound(
+        "user_work_knowledge_admission_batch.v1",
+        {"operation_id": "budget_a", **request},
+        admission_schema(),
+    ) <= 22_000
+
+    for safe_slice in projection["safe_slices"]:
+        window = {**projection, "safe_slices": [safe_slice]}
+        fitted = False
+        for count in range(len(candidates), -1, -1):
+            request, _aliases = build_admission_alias_request(
+                [window],
+                scope_candidates={
+                    str(projection["projection_ref_id"]): [scope]
+                },
+                existing_candidates=candidates[:count],
+            )
+            input_tokens = user_distillation_input_token_upper_bound(
+                "user_work_knowledge_admission_batch.v1",
+                {"operation_id": "budget_a", **request},
+                admission_schema(),
+            )
+            if input_tokens <= 22_000:
+                fitted = True
+                break
+        assert fitted
+
+
+def test_oversized_projection_does_not_defer_other_admission_projection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, _repository, _runtime, llm, identity, workspace = make_engine(
+        tmp_path
+    )
+    bad = numbered_projection(identity, workspace, 12_001)
+    good = numbered_projection(identity, workspace, 12_002)
+    good["text"] = "我做技术方案时先横向比较，再用质量门验证。"
+    bad_digest = str(bad["projection_digest"])
+    good_digest = str(good["projection_digest"])
+    original = safe_projection_payload
+
+    def controlled_safe_projection(
+        value: dict[str, Any],
+    ) -> dict[str, Any]:
+        if str(value["projection_digest"]) != bad_digest:
+            return original(value)
+        return {
+            "projection_ref_id": bad_digest,
+            "safe_slices": [
+                {
+                    "slice_ref": "oversized-slice",
+                    "anchor_id": "oversized-anchor",
+                    "text": "过大输入" * 10_000,
+                }
+            ],
+            "occurred_at": value.get("occurred_at", ""),
+            "explicit_owner_statement": True,
+            "owner_authored": False,
+            "projected_messages": [],
+            "workspace_binding": "verified",
+        }
+
+    monkeypatch.setattr(
+        "shared_context.plugin.user_distillation.engine.safe_projection_payload",
+        controlled_safe_projection,
+    )
+
+    prepared = engine._prepare_batch_admissions(
+        [bad, good],
+        principal=AuthenticatedPrincipal.from_identity(identity),
+        workspace=workspace,
+        cycle_id="isolation-cycle",
+    )
+
+    assert good_digest in prepared
+    assert bad_digest not in prepared
+    assert isinstance(
+        prepared.failures[bad_digest],
+        UserDistillationBudgetExceeded,
+    )
+    assert llm.admission_calls == 1
+
+
+def test_admission_runs_three_disjoint_bounded_packs_concurrently(
     tmp_path: Path,
 ) -> None:
     engine, _repository, _runtime, _llm, identity, workspace = (
@@ -951,23 +1475,78 @@ def test_admission_runs_two_disjoint_bounded_packs_concurrently(
         values,
         principal=AuthenticatedPrincipal.from_identity(identity),
         workspace=workspace,
-        cycle_id="two-concurrent-admission-packs",
+        cycle_id="three-concurrent-admission-packs",
     )
 
     assert set(prepared) == {
         value["projection_digest"] for value in values
     }
-    assert llm.admission_calls == 2
-    assert llm.max_active == 2
-    assert sorted(llm.admission_anchor_counts) == [8, 8]
+    assert llm.admission_calls == 3
+    assert llm.max_active == 3
+    assert sorted(llm.admission_anchor_counts) == [5, 5, 6]
     with sqlite3.connect(engine.store.db_path) as connection:
         reservations = connection.execute(
             "SELECT state, reserved_input_tokens "
             "FROM budget_reservations ORDER BY reservation_id"
         ).fetchall()
-    assert len(reservations) == 2
+    assert len(reservations) == 3
     assert {state for state, _tokens in reservations} == {"settled"}
     assert all(int(tokens) <= 18_000 for _state, tokens in reservations)
+
+
+def test_due_drain_runs_independent_deep_projections_concurrently(
+    tmp_path: Path,
+) -> None:
+    engine, _repository, _runtime, _llm, identity, workspace = make_engine(
+        tmp_path
+    )
+    llm = ConcurrentDeepLLM()
+    engine.llm = llm  # type: ignore[assignment]
+    pending = [
+        numbered_projection(identity, workspace, 20_000 + index)
+        for index in range(3)
+    ]
+
+    class DueRuntime(FakeConversationRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.claimed = False
+
+        def due_projection_work(self, **_value: Any) -> dict[str, Any]:
+            count = 0 if self.claimed else len(pending)
+            return {
+                "status": "due" if count else "idle",
+                "due_count": count,
+                "pending_count": count,
+                "next_due_at_epoch": 0,
+            }
+
+        def claim_projection_batch(
+            self,
+            **_value: Any,
+        ) -> list[dict[str, Any]]:
+            if self.claimed:
+                return []
+            self.claimed = True
+            return [dict(item) for item in pending]
+
+        @contextmanager
+        def projection_batch_lease(self, *_args: Any, **_kwargs: Any):
+            yield lambda: None
+
+    runtime = DueRuntime()
+    engine.conversation_runtime = runtime
+    result = engine.drain_due_work(
+        identity,
+        workspace,
+        LocalPolicies(upload_enabled=False, distill_enabled=True),
+    )
+
+    assert result["summary"]["processed"] == 3
+    assert result["summary"]["deferred"] == 0
+    assert llm.deep_calls == 3
+    assert llm.max_active == 3
+    assert len(runtime.commits) == 3
 
 
 def test_different_wording_aggregates_through_controlled_candidate_ref(
@@ -1020,8 +1599,8 @@ def test_different_wording_aggregates_through_controlled_candidate_ref(
     )
     candidates = engine.store.list_knowledge_candidates(identity.user_id)
 
-    assert first_result["status"] == "candidates_accumulated"
-    assert candidates_after_first[0]["state"] == "unbound_work_candidate"
+    assert first_result["status"] == "formal_cards_created"
+    assert candidates_after_first[0]["state"] == "formalized"
     assert llm.existing_candidate_inputs[0] == []
     assert llm.existing_candidate_inputs[1][0]["candidate_ref"] == "c1"
     assert second_decisions[0].knowledge_candidate_ref == (
@@ -1086,6 +1665,9 @@ def test_retry_clears_active_deferred_payload_and_keeps_typed_history(
     assert classify_user_route_failure(
         ValueError("admission_anchor_reference_invalid")
     ) == ("schema", "admission_schema_invalid")
+    assert user_route_failure_detail_code(
+        ValueError("admission_anchor_reference_invalid")
+    ) == "admission_anchor_reference_invalid"
     assert classify_user_route_failure(
         PluginLLMError("request_failed:TimeoutError")
     ) == ("deadline", "llm_deadline_exceeded")
@@ -1095,9 +1677,52 @@ def test_retry_clears_active_deferred_payload_and_keeps_typed_history(
     assert classify_user_route_failure(
         LLMQuotaExceeded("endpoint_daily_llm_call_quota_exhausted")
     ) == ("quota", "llm_quota_exceeded")
+    assert user_route_failure_detail_code(
+        UserDistillationBudgetExceeded(
+            "single_admission_subunit_exceeds_cycle_input_budget"
+        )
+    ) == "single_admission_subunit_exceeds_cycle_input_budget"
+    assert classify_user_route_failure(
+        UserDistillationBudgetExceeded(
+            "single_admission_subunit_exceeds_cycle_input_budget"
+        )
+    ) == ("internal", "llm_input_contract_exceeded")
     assert classify_user_route_failure(
         LLMDeadlineExceeded("maintenance_llm_deadline_exhausted")
     ) == ("deadline", "llm_deadline_exceeded")
+
+
+def test_deferred_processing_retains_bounded_validator_detail(
+    tmp_path: Path,
+) -> None:
+    engine, _repository, _runtime, _llm, identity, workspace = make_engine(
+        tmp_path
+    )
+    value = numbered_projection(identity, workspace, 909)
+    processing_id = str(value["processing_unit_id"])
+    engine.store.begin_processing_unit(
+        processing_id,
+        owner_user_id=identity.user_id,
+        projection_digest=str(value["projection_digest"]),
+    )
+
+    deferred = engine.store.mark_processing_deferred(
+        processing_id,
+        failure_class="schema",
+        failure_code="deep_schema_invalid",
+        failure_detail_code="deep_claim_basis_mismatch",
+        retry_at="2030-01-01T00:00:00+00:00",
+    )
+
+    assert deferred["payload"]["last_failure"] == {
+        "failure_class": "schema",
+        "failure_code": "deep_schema_invalid",
+        "failure_detail_code": "deep_claim_basis_mismatch",
+        "retry_at": "2030-01-01T00:00:00+00:00",
+        "deferred_at": deferred["payload"]["last_failure"][
+            "deferred_at"
+        ],
+    }
 
 
 def test_bounded_continuation_is_not_recorded_as_a_failure(
@@ -1162,7 +1787,7 @@ def test_repeated_provider_deferral_persists_exponential_retry_backoff(
     assert processing["payload"]["retry_attempts"] == 2
     first_retry = datetime.fromisoformat(first["retry_at"])
     second_retry = datetime.fromisoformat(second["retry_at"])
-    assert second_retry - first_retry >= timedelta(minutes=14)
+    assert second_retry - first_retry >= timedelta(minutes=3, seconds=30)
     assert [item["retry_at"] for item in runtime.deferrals] == [
         first["retry_at"],
         second["retry_at"],
@@ -1316,8 +1941,8 @@ def test_due_drain_requeues_partial_admission_as_immediate_continuation(
 
     runtime = DueRuntime(value)
     engine.conversation_runtime = runtime
-    assert engine.durable_time_slice_seconds == 150.0
-    assert engine.durable_minimum_start_seconds == 150.0
+    assert engine.durable_time_slice_seconds == 240.0
+    assert engine.durable_minimum_start_seconds == 125.0
 
     result = engine.drain_due_work(
         identity,
@@ -1346,7 +1971,7 @@ def test_due_drain_requeues_partial_admission_as_immediate_continuation(
         "continuation_pending"
     )
     assert "last_failure" not in processing["payload"]
-    assert llm.admission_calls == 2
+    assert llm.admission_calls == 3
     assert {
         str(engine.store.get_budget_reservation(reservation_id)["state"])
         for reservation_id, _limit in llm.admission_invocations
@@ -1355,7 +1980,162 @@ def test_due_drain_requeues_partial_admission_as_immediate_continuation(
         str(value["processing_unit_id"]),
         owner_user_id=identity.user_id,
         operation="admission_batch",
-    )) == 2
+    )) == 3
+
+
+def test_due_deep_subunit_progress_is_not_reported_as_quota(
+    tmp_path: Path,
+) -> None:
+    engine, _repository, runtime, _llm, identity, workspace = make_engine(
+        tmp_path
+    )
+    value = numbered_projection(identity, workspace, 904)
+
+    @contextmanager
+    def projection_lease(*_args: Any, **_kwargs: Any):
+        yield lambda: None
+
+    runtime.projection_batch_lease = projection_lease  # type: ignore[attr-defined]
+
+    def continue_after_committed_shard(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise UserDistillationContinuationRequired("deep_subunits_pending")
+
+    engine.process_projection = continue_after_committed_shard  # type: ignore[method-assign]
+    kind, result = engine._process_claimed_projection_outcome(
+        value,
+        principal=AuthenticatedPrincipal.from_identity(identity),
+        workspace=workspace,
+        policies=LocalPolicies(upload_enabled=False, distill_enabled=True),
+        cycle_id="deep-continuation-cycle",
+        prepared_decisions=[],
+        execution_guard=lambda: None,
+    )
+
+    assert kind == "continued"
+    assert result["continuation_reason"] == "deep_subunits_pending"
+    assert runtime.deferrals == []
+    assert len(runtime.continuations) == 1
+    processing = engine.store.get_processing_unit(
+        str(value["processing_unit_id"])
+    )
+    assert processing is not None
+    assert processing["payload"]["attempt_status"] == "continuation_pending"
+    assert "last_failure" not in processing["payload"]
+
+
+def test_due_projection_runs_before_more_history_triage(
+    tmp_path: Path,
+) -> None:
+    engine, _repository, _runtime, _llm, identity, workspace = make_engine(
+        tmp_path
+    )
+
+    class ProjectionFirstRuntime(FakeConversationRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.triage_items = [{"binding_id": "history-waiting"}]
+            self.triage_claims = 0
+
+        def due_projection_work(self, **_value: Any) -> dict[str, Any]:
+            return {"status": "due", "due_count": 1, "pending_count": 1}
+
+        def claim_history_triage_batch(self, **_value: Any):
+            self.triage_claims += 1
+            return super().claim_history_triage_batch(**_value)
+
+    runtime = ProjectionFirstRuntime()
+    engine.conversation_runtime = runtime
+    result = engine.drain_due_work(
+        identity,
+        workspace,
+        LocalPolicies(upload_enabled=False, distill_enabled=True),
+    )
+
+    assert runtime.triage_claims == 0
+    assert runtime.triage_items == [{"binding_id": "history-waiting"}]
+    assert result["history_triage"]["status"] == "idle"
+    assert result["runnable_backlog"] is True
+
+
+def test_history_triage_first_provider_failure_retries_in_seconds(
+    tmp_path: Path,
+) -> None:
+    engine, _repository, _runtime, _llm, identity, workspace = make_engine(
+        tmp_path
+    )
+
+    class RetryRuntime(FakeConversationRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.triage_items = [
+                {
+                    "binding_id": "history-retry",
+                    "preview_digest": "digest",
+                    "preview": {},
+                    "lease_token": "lease",
+                    "triage_attempts": 1,
+                }
+            ]
+            self.triage_deferrals: list[dict[str, Any]] = []
+
+        def defer_history_triage(self, **value: Any) -> None:
+            self.triage_deferrals.append(value)
+
+    runtime = RetryRuntime()
+    engine.conversation_runtime = runtime
+    engine.llm = UserDistillationLLM(
+        callable=lambda *_args: (_ for _ in ()).throw(
+            PluginLLMError("provider_unavailable")
+        )
+    )
+    started = datetime.now(timezone.utc)
+    result = engine._drain_history_triage_batch(
+        identity,
+        workspace,
+        execution_guard=lambda: None,
+    )
+
+    retry_at = datetime.fromisoformat(
+        runtime.triage_deferrals[0]["retry_at"]
+    )
+    assert result["status"] == "partial"
+    assert timedelta(seconds=20) <= retry_at - started <= timedelta(seconds=45)
+
+
+def test_history_triage_provider_slot_shortage_is_continuation_not_failure(
+    tmp_path: Path,
+) -> None:
+    engine, _repository, _runtime, _llm, identity, workspace = make_engine(
+        tmp_path
+    )
+    runtime = FakeConversationRuntime()
+    runtime.triage_items = [
+        {
+            "binding_id": "history-continue",
+            "preview_digest": "digest",
+            "preview": {},
+            "lease_token": "lease",
+            "triage_attempts": 1,
+        }
+    ]
+    engine.conversation_runtime = runtime
+    engine.llm = UserDistillationLLM(
+        callable=lambda *_args: (_ for _ in ()).throw(
+            LLMStartWindowInsufficient(
+                "maintenance_llm_provider_concurrency_deferred"
+            )
+        )
+    )
+
+    result = engine._drain_history_triage_batch(
+        identity,
+        workspace,
+        execution_guard=lambda: None,
+    )
+
+    assert result["status"] == "continued"
+    assert len(runtime.triage_continuations) == 1
+    assert runtime.triage_continuations[0]["retry_at"]
 
 
 def test_due_drain_treats_short_start_window_as_continuation(
@@ -1415,7 +2195,7 @@ def test_due_drain_treats_short_start_window_as_continuation(
     assert len(runtime.continuations) == 1
 
 
-def test_workspace_without_project_scope_uses_owner_private_professional_scope(
+def test_route3_uses_owner_team_handbook_scope_without_project_scope(
     tmp_path: Path,
 ) -> None:
     engine, _repository, _runtime, _llm, identity, workspace = make_engine(
@@ -1431,7 +2211,8 @@ def test_workspace_without_project_scope_uses_owner_private_professional_scope(
 
     assert len(scopes) == 1
     assert governed is not None
-    assert governed.scope_type == "owner_private_professional"
+    assert governed.scope_type == "owner_team_handbook"
+    assert governed.access_principals == [f"team:{identity.team_id}"]
     assert governed.owner_user_ids == [identity.user_id]
 
 
@@ -2103,28 +2884,51 @@ def test_flagship_terms_and_implicit_methods_all_reach_bounded_triage(
     assert set(prepared) == {
         value["projection_digest"] for value in values
     }
-    captured_windows = captured[0]["projections"]
-    assert [item["projection_ref_id"] for item in captured_windows] == [
-        "w1",
-        "w2",
-        "w3",
+    captured_windows = [
+        item
+        for payload in captured
+        for item in payload["projections"]
     ]
+    assert len(captured_windows) == 3
+    captured_material = "\n".join(
+        str(safe_slice["text"])
+        for item in captured_windows
+        for safe_slice in item["safe_slices"]
+    )
+    assert "心流" in captured_material
+    assert "横向比较" in captured_material
+    assert "舒适的美术调性" in captured_material
     assert all(
         "source_projection_ref_id" not in item
         for item in captured_windows
         )
-    for window, text in zip(captured_windows, texts, strict=True):
+    rendered_windows: list[tuple[dict[str, Any], str]] = []
+    for window in captured_windows:
         safe_slices = window["safe_slices"]
         rendered = "\n".join(str(item["text"]) for item in safe_slices)
-        assert text in rendered
+        rendered_windows.append((window, rendered))
         assert all(
             str(item["text"]).startswith("OWNER_EVIDENCE:")
             for item in safe_slices
         )
-    assert captured_windows[1]["safe_slices"][0][
+    assert all(
+        any(text in rendered for _window, rendered in rendered_windows)
+        for text in texts
+    )
+    method_window = next(
+        window
+        for window, rendered in rendered_windows
+        if "横向比较" in rendered
+    )
+    art_window = next(
+        window
+        for window, rendered in rendered_windows
+        if "舒适的美术调性" in rendered
+    )
+    assert method_window["safe_slices"][0][
         "work_domain_hint"
     ] == ""
-    assert captured_windows[2]["safe_slices"][0][
+    assert art_window["safe_slices"][0][
         "work_domain_hint"
     ] == "art"
 
@@ -2211,6 +3015,7 @@ def test_real_product_discussion_keeps_reusable_owner_principles_separate(
                         "rejection_reason": rejection,
                         "work_domain": "product",
                         "candidate_anchor": candidate,
+                        "semantic_match_terms": [candidate] if candidate else [],
                         "future_use_questions": (
                             ["以后设计或选择这类产品时应依据什么？"]
                             if card_types
@@ -2222,8 +3027,8 @@ def test_real_product_discussion_keeps_reusable_owner_principles_separate(
                             [
                                 {
                                     "scope_ref": scope_ref,
-                                    "scope_role": "primary",
-                                    "transfer_basis": "current_work_application",
+                                    "scope_role": payload["scope_candidates"][projection_payload["projection_ref_id"]][0]["scope_role"],
+                                    "transfer_basis": payload["scope_candidates"][projection_payload["projection_ref_id"]][0]["transfer_basis"],
                                 }
                             ]
                             if card_types
@@ -2231,6 +3036,11 @@ def test_real_product_discussion_keeps_reusable_owner_principles_separate(
                         ),
                         "missing_admission_evidence": missing,
                         "claim_basis": "explicit_owner_statement",
+                        "route_classification": (
+                            "person_knowledge"
+                            if card_types
+                            else "project_or_route_knowledge"
+                        ),
                         "disposition": (
                             "deep_extract"
                             if status == "admitted_work_candidate"
@@ -2242,10 +3052,12 @@ def test_real_product_discussion_keeps_reusable_owner_principles_separate(
                         "risk_flags": [],
                         "gate_results": {
                             "work_scope": True,
-                            "owner_specific": True,
-                            "future_use": True,
-                            "reuse_horizon": True,
-                            "actionability": True,
+                            "real_query": bool(card_types),
+                            "person_difference": bool(card_types),
+                            "cross_context_value": bool(card_types),
+                            "action_delta": bool(card_types),
+                            "route_non_duplication": bool(card_types),
+                            "useful_structure": bool(card_types),
                             "transfer_safety": transfer_safe,
                         },
                     }
@@ -2272,7 +3084,7 @@ def test_real_product_discussion_keeps_reusable_owner_principles_separate(
     assert [item.status for item in prepared] == [
         "admitted_work_candidate",
         "admitted_work_candidate",
-        "unbound_work_candidate",
+        "admitted_work_candidate",
         "rejected",
         "rejected",
     ]
@@ -2305,7 +3117,7 @@ def test_oversized_claimed_admission_batch_makes_bounded_cross_cycle_progress(
     principal = AuthenticatedPrincipal.from_identity(identity)
     remaining = list(values)
     completed: dict[str, list[Any]] = {}
-    for index in range(1, 6):
+    for index in range(1, 8):
         prepared = engine._prepare_batch_admissions(
             remaining,
             principal=principal,
@@ -2325,7 +3137,7 @@ def test_oversized_claimed_admission_batch_makes_bounded_cross_cycle_progress(
         value["projection_digest"] for value in values
     }
     assert remaining == []
-    assert 3 < llm.admission_calls <= 10
+    assert 3 < llm.admission_calls <= 12
     assert all(
         count <= 8 for count in llm.admission_anchor_counts
     )
@@ -2335,8 +3147,55 @@ def test_oversized_claimed_admission_batch_makes_bounded_cross_cycle_progress(
             "WHERE operation='admission_batch' ORDER BY created_at"
         ).fetchall()
     assert len(reservations) == llm.admission_calls
-    assert all(int(tokens) <= 18_000 for tokens, _state in reservations)
+    assert all(int(tokens) <= 22_000 for tokens, _state in reservations)
     assert {state for _tokens, state in reservations} == {"settled"}
+
+
+def test_parallel_admission_provider_failure_is_projection_scoped(
+    tmp_path: Path,
+) -> None:
+    engine, _repository, _runtime, llm, identity, workspace = make_engine(
+        tmp_path
+    )
+    values = [
+        numbered_projection(identity, workspace, index)
+        for index in (816, 817)
+    ]
+    original_admission = llm.admission_batch
+    lock = threading.Lock()
+    invocation = 0
+
+    def fail_one_group(
+        payload: dict[str, Any],
+        *,
+        max_completion_tokens: int,
+    ) -> dict[str, Any]:
+        nonlocal invocation
+        with lock:
+            invocation += 1
+            current = invocation
+        if current == 1:
+            raise PluginLLMError("transient_parallel_pack_failure")
+        return original_admission(
+            payload,
+            max_completion_tokens=max_completion_tokens,
+        )
+
+    llm.admission_batch = fail_one_group  # type: ignore[method-assign]
+    prepared = engine._prepare_batch_admissions(
+        values,
+        principal=AuthenticatedPrincipal.from_identity(identity),
+        workspace=workspace,
+        cycle_id="projection-scoped-provider-failure",
+    )
+
+    all_digests = {value["projection_digest"] for value in values}
+    assert invocation == 2
+    assert len(prepared) == 1
+    assert len(prepared.failures) == 1
+    assert set(prepared).isdisjoint(prepared.failures)
+    assert {*prepared, *prepared.failures} == all_digests
+    assert isinstance(next(iter(prepared.failures.values())), PluginLLMError)
 
 
 def test_maximum_single_projection_is_full_text_sharded_without_material_loss(
@@ -2442,14 +3301,16 @@ def test_large_first_projection_does_not_starve_later_small_projection(
     assert engine.store.find_admissions_by_source_projection(
         large["projection_digest"]
     ) == []
-    assert any(
-        {
-            str(item["projection_ref_id"])
+    captured_material = [
+        "\n".join(
+            str(safe_slice["text"])
             for item in payload["projections"]
-        }
-        == {"w1", "w2"}
+            for safe_slice in item["safe_slices"]
+        )
         for payload in captured
-    )
+    ]
+    assert any("心流" in material for material in captured_material)
+    assert any("Unity 技术方法" in material for material in captured_material)
     assert all(
         "source_projection_ref_id" not in item
         for payload in captured
@@ -2476,7 +3337,7 @@ def test_partial_admission_shards_replay_after_settlement_crash_without_recall(
         cycle_id="partial-shard-cycle-a",
     )
     assert first == {}
-    assert llm.admission_calls == 2
+    assert llm.admission_calls == 3
     calls_after_first = llm.admission_calls
 
     original_settle = engine.store.settle_budget
@@ -2508,7 +3369,7 @@ def test_partial_admission_shards_replay_after_settlement_crash_without_recall(
             cycle_id="partial-shard-cycle-b",
         )
     assert calls_after_first < llm.admission_calls <= (
-        calls_after_first + 2
+        calls_after_first + 3
     )
     calls_after_crash = llm.admission_calls
 
@@ -2614,8 +3475,12 @@ def test_maximum_legal_projection_deep_shards_converge_without_loss(
         deep_batches.append(
             {
                 "operation_id": str(payload["operation_id"]),
-                "anchor_ids": [
-                    str(item["anchor_id"])
+                "candidate_anchors": [
+                    str(item["candidate_anchor"])
+                    for item in payload["admissions"]
+                ],
+                "admission_aliases": [
+                    str(item["admission_alias"])
                     for item in payload["admissions"]
                 ],
                 "card_capacity": sum(
@@ -2644,7 +3509,7 @@ def test_maximum_legal_projection_deep_shards_converge_without_loss(
                 cycle_id=f"maximum-deep-cycle-{index}",
                 prepared_decisions=decisions,
             )
-        except UserDistillationBudgetExceeded as exc:
+        except UserDistillationContinuationRequired as exc:
             assert str(exc) == "deep_subunits_pending"
             continue
         break
@@ -2672,12 +3537,17 @@ def test_maximum_legal_projection_deep_shards_converge_without_loss(
         for item in deep_batches
     )
     covered = [
-        anchor_id
+        candidate_anchor
         for item in deep_batches
-        for anchor_id in item["anchor_ids"]
+        for candidate_anchor in item["candidate_anchors"]
     ]
     assert len(covered) == len(set(covered)) == len(admitted)
-    assert set(covered) == {item.anchor_id for item in admitted}
+    assert set(covered) == {item.candidate_anchor for item in admitted}
+    assert all(
+        item["admission_aliases"]
+        == [f"d{index}" for index in range(1, len(item["admission_aliases"]) + 1)]
+        for item in deep_batches
+    )
 
     with sqlite3.connect(engine.store.db_path) as connection:
         reservations = connection.execute(
@@ -2718,7 +3588,7 @@ def test_partial_deep_effect_replays_after_settlement_crash_without_recall(
     decisions = prepared[value["projection_digest"]]
     assert len(decisions) == 8
 
-    deep_anchor_batches: list[list[str]] = []
+    deep_material_batches: list[list[str]] = []
     original_deep = llm.deep_extract
 
     def capture_deep(
@@ -2726,8 +3596,11 @@ def test_partial_deep_effect_replays_after_settlement_crash_without_recall(
         *,
         max_completion_tokens: int,
     ) -> dict[str, Any]:
-        deep_anchor_batches.append(
-            [str(item["anchor_id"]) for item in payload["admissions"]]
+        deep_material_batches.append(
+            [
+                str(item["text"])
+                for item in payload["materials"]
+            ]
         )
         return original_deep(
             payload,
@@ -2791,13 +3664,14 @@ def test_partial_deep_effect_replays_after_settlement_crash_without_recall(
     assert result["status"] == "formal_cards_created"
     assert llm.deep_calls == 2
     assert len({item[0] for item in llm.deep_invocations}) == 2
-    covered_anchor_ids = [
-        anchor_id
-        for batch in deep_anchor_batches
-        for anchor_id in batch
+    covered_materials = [
+        material
+        for batch in deep_material_batches
+        for material in batch
     ]
-    assert len(covered_anchor_ids) == len(set(covered_anchor_ids)) == 8
-    assert set(covered_anchor_ids) == {item.anchor_id for item in decisions}
+    assert len(covered_materials) == len(
+        set(covered_materials)
+    ) == 8
     evidence = engine.store.list_evidence(identity.user_id)
     assert len(evidence) == 8
     assets = repository.list_assets("user_distillation")

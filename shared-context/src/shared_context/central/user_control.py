@@ -36,8 +36,6 @@ from .user_knowledge import CentralUserBudgetLedger, local_resource_revision_ref
 OWNER_OPERATIONS = {
     "review",
     "confirm",
-    "share",
-    "unshare",
     "revoke",
     "delete",
     "delete_evidence",
@@ -63,32 +61,6 @@ _OWNER_OPERATION_FIELDS = {
         "expected_content_hash",
         "expected_head_generation",
         "expected_lifecycle_epoch",
-    },
-    "share": {
-        "command_id",
-        "operation",
-        "target_resource_ref",
-        "expected_revision",
-        "expected_content_hash",
-        "expected_head_generation",
-        "expected_lifecycle_epoch",
-        "scope_ref",
-        "expected_acl_version",
-        "expected_scope_lifecycle_epoch",
-        "expected_grant_id",
-    },
-    "unshare": {
-        "command_id",
-        "operation",
-        "target_resource_ref",
-        "expected_revision",
-        "expected_content_hash",
-        "expected_head_generation",
-        "expected_lifecycle_epoch",
-        "scope_ref",
-        "expected_acl_version",
-        "expected_scope_lifecycle_epoch",
-        "expected_grant_id",
     },
     "revoke": {
         "command_id",
@@ -664,10 +636,6 @@ class UserKnowledgeControlPlane:
             "expected_lifecycle_epoch": int(command.get("expected_lifecycle_epoch", 0) or 0),
             "exact_canonical_revision": int(command.get("expected_revision", 0) or 0),
             "exact_canonical_content_hash": str(command.get("expected_content_hash", "")),
-            "scope_ref": str(command.get("scope_ref", "")),
-            "expected_acl_version": int(command.get("expected_acl_version", 0) or 0),
-            "expected_scope_lifecycle_epoch": int(command.get("expected_scope_lifecycle_epoch", 0) or 0),
-            "grant_id": str(command.get("expected_grant_id", "")),
         }
         internal["command_payload_hash"] = generated_command_payload_hash(internal)
         return self.repository.apply_control_transition(principal, internal)
@@ -1420,8 +1388,6 @@ def normalize_owner_command(
             )
     if operation in {
         "confirm",
-        "share",
-        "unshare",
         "revoke",
         "delete",
         "bind_component",
@@ -1439,8 +1405,6 @@ def normalize_owner_command(
         )
     if operation in {
         "confirm",
-        "share",
-        "unshare",
         "revoke",
         "delete",
         "bind_component",
@@ -1461,7 +1425,7 @@ def normalize_owner_command(
                 "expected_lifecycle_epoch": lifecycle_epoch,
             }
         )
-    if operation in {"share", "grant_component_access"}:
+    if operation == "grant_component_access":
         scope_ref = _bounded_control_identifier(
             intent.get("scope_ref", ""),
             "owner_command_scope_ref_required",
@@ -1480,40 +1444,6 @@ def normalize_owner_command(
                     expected_scope_lifecycle
                 ),
             }
-        )
-    if operation == "unshare":
-        scope_ref = str(intent.get("scope_ref", "") or "")
-        expected_acl = int(intent.get("expected_acl_version", 0) or 0)
-        expected_scope_lifecycle = int(
-            intent.get("expected_scope_lifecycle_epoch", 0) or 0
-        )
-        if scope_ref:
-            scope_ref = _bounded_control_identifier(
-                scope_ref,
-                "owner_command_scope_ref_invalid",
-            )
-            if expected_acl < 1 or expected_scope_lifecycle < 1:
-                raise ValueError("owner_command_scope_control_required")
-            command.update(
-                {
-                    "scope_ref": scope_ref,
-                    "expected_acl_version": expected_acl,
-                    "expected_scope_lifecycle_epoch": (
-                        expected_scope_lifecycle
-                    ),
-                }
-            )
-        elif expected_acl or expected_scope_lifecycle:
-            raise ValueError("owner_command_scope_ref_required")
-    if operation == "share":
-        command["expected_grant_id"] = _optional_control_identifier(
-            intent.get("expected_grant_id", ""),
-            "owner_command_grant_id_invalid",
-        )
-    if operation == "unshare":
-        command["expected_grant_id"] = _bounded_control_identifier(
-            intent.get("expected_grant_id", ""),
-            "owner_command_grant_id_required",
         )
     if operation == "delete_evidence":
         claim_ids = intent.get("evidence_claim_ids")
@@ -1698,15 +1628,6 @@ def _bounded_control_identifier(value: Any, error: str) -> str:
     ):
         raise ValueError(error)
     return normalized
-
-
-def _optional_control_identifier(value: Any, error: str) -> str:
-    normalized = str(value or "")
-    return (
-        _bounded_control_identifier(normalized, error)
-        if normalized
-        else ""
-    )
 
 
 def owner_command_payload_hash(command: Mapping[str, Any]) -> str:

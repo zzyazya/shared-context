@@ -2661,8 +2661,6 @@ class CentralGeneratedAssetRepository:
         elif operation == "share":
             if partition.get("kind") != "owner_private":
                 raise GeneratedAssetValidationError("share_requires_owner_private_canonical")
-            if revision_access_after.get("confirmation_state") != "owner_confirmed":
-                raise GeneratedAssetConflictError("share_requires_exact_owner_confirmed_revision")
             if not scope_ref:
                 raise GeneratedAssetValidationError("generated_share_scope_required")
             expected_acl_version = int(value.get("expected_acl_version", 0) or 0)
@@ -4055,7 +4053,7 @@ class CentralGeneratedAssetRepository:
             "resource_type": proposal["resource_type"],
             "canonical_resource_id": canonical_resource_id,
             "resource_ref": canonical_resource_id,
-            "owner_user_id": principal.user_id if partition.get("kind") == "owner_private" else "",
+            "owner_user_id": principal.user_id,
             "team_id": principal.team_id,
             "governed_scope_ref": governed_scope_ref,
             "acl_partition": _json_clone(partition),

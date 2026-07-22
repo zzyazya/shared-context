@@ -2,9 +2,9 @@
 
 本目录从拆分前的 `../确定性上下文加载MVP技术方案.md` 按开发职责拆出详细内容，并按每个模块的阅读路径重新编排标题、导语和交叉引用。原文件保留框架、模块索引和开发导航；需要进入某个功能面时，只加载对应模块，避免一次性加载整份大文档。
 
-当前正式口径：通用 Context Resource 与 Design Generated 的使用端召回走中央服 `/resources/search`，版本探针走 `/resources/search-meta`；不保留 `/resources/list`、全量可见目录缓存或本地全量 manifest 遍历作为搜索路径。User Knowledge Card 不进入该通用入口：中央分支只走 `/user-handbook/search`、`/user-handbook/read-exact` 和 `/user-handbook/resolve-step-components`，当前 owner 的本机分支由 Sidecar 直接查询 `local_user_handbook_index.v3`，不经过中央 HTTP。
+当前正式口径：通用 Context Resource 与 Design Generated 的使用端召回走中央服 `/resources/search`，版本探针走 `/resources/search-meta`；不保留 `/resources/list`、全量可见目录缓存或本地全量 manifest 遍历作为搜索路径。User Knowledge Card 不进入该通用入口：中央分支只走 `/user-handbook/search`、`/user-handbook/read-exact` 和 `/user-handbook/resolve-step-components`，当前 owner 的本机分支由 Sidecar 直接查询 `local_user_handbook_index.v5`，不经过中央 HTTP。
 
-当前实现的硬版本契约为：Generic `central_search.v9`、Design `generated_route_search.v9`、Artifact local v11 / central v12、User state schema 13 / Admission v5、中央 Handbook v8、本机 Handbook v3。持久搜索统一采用每 document 64、每字段 16 的强关联稀疏词元预算，并将词元与权限 partition 分开；长摘要和例子只参与二次排序。主搜索使用 `exact_resource_selector.v1`；User 本机 / 中央读取统一使用 `user_handbook_read_selector.v1`；Design member 与 Generated 正文分别使用 `design_member_read.v1`、`canonical_generated_exact_read_response.v1` 闭合响应。缺失、stale、字段多余或 echo 错配都 fail-closed。
+当前实现的硬版本契约为：Generic `central_search.v9`、Design `generated_route_search.v9`、Artifact local v11 / central v13、User state schema 14 / Admission v5、中央 Handbook v10、本机 Handbook v5。持久搜索统一采用每 document 64、每字段 16 的强关联稀疏词元预算，并将词元与权限 partition 分开；长摘要和例子只参与二次排序。主搜索使用 `exact_resource_selector.v1`；User 本机 / 中央读取统一使用 `user_handbook_read_selector.v1`；Design member 与 Generated 正文分别使用 `design_member_read.v1`、`canonical_generated_exact_read_response.v1` 闭合响应。缺失、stale、字段多余或 echo 错配都 fail-closed。
 
 中央服按 Generic、Artifact、Generated 三个权威数据面隔离存储，再由 Broker 聚合搜索结果；User Handbook 是 Generated 事实上的独立召回平面，不是第四套权威资产库。`ContextPaths.ensure()` 只创建 team root，业务目录按首次真实写入懒创建；空目录不存在不代表中央 LLM、搜索或治理能力被删除。
 

@@ -191,14 +191,22 @@ def card_input(anchor: str, label: str = "初始") -> dict[str, Any]:
     return {
         "title": f"Unity 低缺陷架构方法（{label}）",
         "summary": f"{label}：通过分层和质量门降低缺陷。",
+        "person_specific_delta": (
+            "该用户习惯先调研，再分层实现，并用逐层质量门验证结果。"
+        ),
         "work_domain": "technology",
         "candidate_anchor": anchor,
         "content_body": (
             f"# Unity 低缺陷架构方法（{label}）\n\n"
             f"## 步骤\n{label}阶段先调研，再分层实现。\n\n"
-            "## 质量门\n逐层验证依赖和结果。"
+            "## 质量门\n逐层验证依赖和结果。\n\n"
+            "## 停止条件\n核心路径通过质量门后停止扩展。\n\n"
+            "## 个人归属依据\n这是该用户反复采用的调研、分层与验证顺序。"
         ),
         "future_use_questions": ["怎样设计 Unity 架构来减少 Bug？"],
+        "domain_tags": ["unity", "architecture", "quality"],
+        "transferable_application_contexts": ["Unity 架构设计与缺陷预防"],
+        "origin_examples": ["先调研，再分层实现，最后逐层验证"],
         "problem_types": ["architecture_quality"],
         "question_types": ["apply_method"],
     }
@@ -355,39 +363,22 @@ def test_policy_matrix_and_canonical_forwarding_use_separate_principal(tmp_path:
     assert blocked["outcome"] == "rejected"
     assert blocked["reason"] == "route_disabled_for_expansive_owner_operation"
 
-    share = disabled.service.submit(
-        authenticated,
-        {
-            "command_id": "blocked-share",
-            "operation": "share",
-            "target_resource_ref": canonical_ref(),
-            "expected_revision": 1,
-            "expected_content_hash": sha256_text("canonical"),
-            "expected_head_generation": 1,
-            "expected_lifecycle_epoch": 1,
-            "scope_ref": "scope-a",
-            "expected_acl_version": 1,
-            "expected_scope_lifecycle_epoch": 1,
-            "created_at": FIXED_TIME,
-        },
-    )
-    assert share["outcome"] == "rejected"
+    with pytest.raises(ValueError, match="invalid_owner_command_operation"):
+        disabled.service.submit(
+            authenticated,
+            {
+                "command_id": "removed-share",
+                "operation": "share",
+                "target_resource_ref": canonical_ref(),
+                "created_at": FIXED_TIME,
+            },
+        )
 
     allowed_commands = [
         {
             "command_id": "allowed-review",
             "operation": "review",
             "target_resource_ref": canonical_ref(),
-        },
-        {
-            "command_id": "allowed-unshare",
-            "operation": "unshare",
-            "target_resource_ref": canonical_ref(),
-            "expected_revision": 1,
-            "expected_content_hash": sha256_text("canonical"),
-            "expected_head_generation": 1,
-            "expected_lifecycle_epoch": 1,
-            "expected_grant_id": "grant-a",
         },
         {
             "command_id": "allowed-revoke",
@@ -412,56 +403,23 @@ def test_policy_matrix_and_canonical_forwarding_use_separate_principal(tmp_path:
         result = disabled.service.submit(authenticated, {**value, "created_at": FIXED_TIME})
         assert result["outcome"] == "completed"
 
-    assert [call[1]["operation"] for call in port.calls] == ["review", "unshare", "revoke", "delete"]
+    assert [call[1]["operation"] for call in port.calls] == ["review", "revoke", "delete"]
     assert all(call[0] == authenticated for call in port.calls)
     assert all("owner_user_id" not in call[1] and "endpoint_id" not in call[1] for call in port.calls)
 
     distill_off = harness(tmp_path / "distill-off")
     assert teach(distill_off, authenticated, "explicit-teach", anchor="explicit anchor")["outcome"] == "completed"
 
-    share_port = RecordingCentralPort()
-    share_off = harness(
-        tmp_path / "share-off",
-        policies=LocalPolicies(
-            share_enabled=False,
-            upload_enabled=False,
-            team_broker_enabled=False,
-            distill_enabled=False,
-        ),
-        central_port=share_port,
-    )
-    rejected_share = share_off.service.submit(
-        authenticated,
-        {
-            "command_id": "share-disabled",
-            "operation": "share",
-            "target_resource_ref": canonical_ref(),
-            "expected_revision": 1,
-            "expected_content_hash": sha256_text("canonical"),
-            "expected_head_generation": 1,
-            "expected_lifecycle_epoch": 1,
-            "scope_ref": "scope-a",
-            "expected_acl_version": 1,
-            "expected_scope_lifecycle_epoch": 1,
-            "created_at": FIXED_TIME,
-        },
-    )
-    assert rejected_share["reason"] == "share_disabled"
-    assert share_off.service.submit(
-        authenticated,
-        {
-            "command_id": "unshare-still-allowed",
-            "operation": "unshare",
-            "target_resource_ref": canonical_ref(),
-            "expected_revision": 1,
-            "expected_content_hash": sha256_text("canonical"),
-            "expected_head_generation": 1,
-            "expected_lifecycle_epoch": 1,
-            "expected_grant_id": "grant-a",
-            "created_at": FIXED_TIME,
-        },
-    )["outcome"] == "completed"
-    assert share_port.calls[-1][1]["operation"] == "unshare"
+    with pytest.raises(ValueError, match="invalid_owner_command_operation"):
+        disabled.service.submit(
+            authenticated,
+            {
+                "command_id": "removed-unshare",
+                "operation": "unshare",
+                "target_resource_ref": canonical_ref(),
+                "created_at": FIXED_TIME,
+            },
+        )
 
 
 @pytest.mark.parametrize(
@@ -578,7 +536,7 @@ def test_component_control_invalid_shapes_have_zero_local_side_effects(
     assert port.calls == []
 
 
-def test_upload_enabled_teach_queues_owner_private_fixed_revision_proposal(tmp_path: Path) -> None:
+def test_upload_enabled_teach_queues_owner_team_fixed_revision_proposal(tmp_path: Path) -> None:
     target = harness(
         tmp_path / "proposal",
         policies=LocalPolicies(upload_enabled=True, team_broker_enabled=True, distill_enabled=False),
@@ -596,7 +554,7 @@ def test_upload_enabled_teach_queues_owner_private_fixed_revision_proposal(tmp_p
         "kind": "owner_private",
         "owner_user_id": authenticated.user_id,
     }
-    owner_scope = target.directory.resolve_owner_private_scope(authenticated)
+    owner_scope = target.directory.resolve_owner_team_handbook_scope(authenticated)
     scope_application = proposal.route_payload["manifest"][
         "governed_scope_applications"
     ][0]
@@ -604,6 +562,7 @@ def test_upload_enabled_teach_queues_owner_private_fixed_revision_proposal(tmp_p
         "scope_application_attestations"
     ][0]
     assert scope_application["scope_ref"] == owner_scope.scope_ref
+    assert scope_application["transfer_basis"] == "route_team_publication"
     assert scope_attestation["scope_ref"] == owner_scope.scope_ref
     assert scope_attestation["expected_acl_version"] == owner_scope.acl_version
     assert scope_attestation["observed_scope_lifecycle_epoch"] == (
@@ -632,7 +591,9 @@ def test_correct_owner_text_uses_schema_draft_llm_and_preserves_identity(tmp_pat
         draft["content_body"] = (
             "# Unity 低缺陷架构方法（LLM 修订）\n\n"
             "## 步骤\n新的方法会先做横向与纵向调研，再进入分层验证。\n\n"
-            "## 质量门\n逐层验证依赖和结果。"
+            "## 质量门\n逐层验证依赖和结果。\n\n"
+            "## 停止条件\n核心路径通过质量门后停止扩展。\n\n"
+            "## 个人归属依据\n这是该用户稳定采用的调研与验证顺序。"
         )
         return {
             "draft_card": {
@@ -1988,6 +1949,14 @@ def attach_claim_to_card(target: SimpleNamespace, local_id: str, claim_id: str) 
         content_body=revision.content,
         scope_applications=asset.manifest["scope_applications"],
         evidence_refs=evidence_refs,
+        transferable_application_contexts=asset.manifest[
+            "transferable_application_contexts"
+        ],
+        origin_examples=asset.manifest["origin_examples"],
+        person_specific_delta=asset.manifest["person_specific_delta"],
+        domain_tags=asset.manifest["domain_tags"],
+        problem_types=asset.manifest["problem_types"],
+        question_types=asset.manifest["question_types"],
         future_use_questions=asset.manifest["future_use_questions"],
         method_components=asset.manifest.get("method_components", []),
         confirmation_state=asset.manifest["confirmation_state"],

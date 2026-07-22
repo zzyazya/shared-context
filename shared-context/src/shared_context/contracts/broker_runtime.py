@@ -7,7 +7,10 @@ from .design_member import DESIGN_MEMBER_READ_CONTRACT_VERSION
 from .generated_read import (
     CANONICAL_GENERATED_EXACT_READ_RESPONSE_VERSION,
 )
-from .handbook import USER_HANDBOOK_READ_SELECTOR_VERSION
+from .handbook import (
+    CENTRAL_USER_HANDBOOK_INDEX_VERSION,
+    USER_HANDBOOK_READ_SELECTOR_VERSION,
+)
 
 
 BROKER_SERVICE_NAME = "shared-context-broker"
@@ -22,10 +25,10 @@ BROKER_SCHEMA_VERSIONS: dict[str, str] = {
     "generic_search": "central_search.v9",
     "artifact_registry": "central_artifact_registry.v13",
     "generated_search": "generated_route_search.v9",
-    "user_handbook": "user_collaboration_handbook_index.v8",
+    "user_handbook": CENTRAL_USER_HANDBOOK_INDEX_VERSION,
     "user_handbook_read_selector": USER_HANDBOOK_READ_SELECTOR_VERSION,
     "user_inspect": "central_user_inspect.v1",
-    "user_knowledge_canonical": "user_knowledge_canonical_maintenance.v2",
+    "user_knowledge_canonical": "user_knowledge_canonical_maintenance.v3",
     "maintenance_job": "central_maintenance_job.v2",
     "exact_resource_selector": "exact_resource_selector.v1",
     "design_member_read": DESIGN_MEMBER_READ_CONTRACT_VERSION,

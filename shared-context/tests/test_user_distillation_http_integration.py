@@ -58,10 +58,13 @@ class DeterministicUserDistillation:
                     "rejection_reason": "none",
                     "work_domain": "technology",
                     "candidate_anchor": "unity research quality workflow",
+                    "semantic_match_terms": ["Unity 调研", "核心路径", "自动化质量门"],
+                    "route_classification": "person_knowledge",
                     "future_use_questions": [
                         "他设计 Unity 功能时如何比较方案并设置质量门？"
                     ],
                     "likely_card_types": ["user_method_playbook"],
+                    "complete_card_types": ["user_method_playbook"],
                     "scope_application_candidates": [
                         {
                             "scope_ref": scope["scope_ref"],
@@ -70,15 +73,18 @@ class DeterministicUserDistillation:
                         }
                     ],
                     "missing_admission_evidence": [],
+                    "claim_basis": "explicit_owner_statement",
                     "disposition": "deep_extract",
                     "short_reason": "可复用的 owner 技术工作方法",
                     "risk_flags": [],
                     "gate_results": {
                         "work_scope": True,
-                        "owner_specific": True,
-                        "future_use": True,
-                        "reuse_horizon": True,
-                        "actionability": True,
+                        "real_query": True,
+                        "person_difference": True,
+                        "cross_context_value": True,
+                        "action_delta": True,
+                        "route_non_duplication": True,
+                        "useful_structure": True,
                         "transfer_safety": True,
                     },
                 }
@@ -106,19 +112,28 @@ class DeterministicUserDistillation:
             "cards": [
                 {
                     "candidate_card_type": "user_method_playbook",
-                    "candidate_anchor_id": admission["anchor_id"],
-                    "admission_ref_id": admission["admission_ref_id"],
+                    "admission_alias": admission["admission_alias"],
                     "normalized_candidate": "unity research quality workflow",
                     "title": "Unity 功能调研与质量门",
                     "summary": (
                         "先比较候选方案，再验证核心路径，最后用自动化测试收束质量。"
                         f" {DISTILLED_SEARCH_TOKEN}"
                     ),
+                    "person_specific_delta": (
+                        "owner 会把横向比较、纵向核心路径验证和自动化质量门固定成闭环。"
+                    ),
                     "domain_tags": ["unity", "quality"],
+                    "transferable_application_contexts": ["Unity 功能开发"],
+                    "origin_examples": ["跨 Agent 的 Unity 方案讨论"],
                     "problem_types": ["unity_feature_quality"],
                     "question_types": ["apply_method"],
+                    "future_use_questions": [
+                        "他设计 Unity 功能时怎样比较方案并判断可以结束？"
+                    ],
                     "structured_content": {
                         "situation": "设计或重构 Unity 功能时。",
+                        "applicability": ["存在多个候选技术方案"],
+                        "non_applicability": ["已有唯一明确的局部修复"],
                         "steps": [
                             "横向比较至少三个候选方案",
                             "纵向验证候选方案的核心路径",
@@ -127,6 +142,8 @@ class DeterministicUserDistillation:
                         "decision_points": ["核心路径无法验证时停止进入实现"],
                         "quality_gates": ["核心路径与自动化测试全部通过"],
                         "failure_modes": ["只看单一方案就开始实现"],
+                        "stopping_conditions": ["核心路径与自动化测试全部通过"],
+                        "ownership_basis": "owner 在多个端点的工作记录中实际展示了该顺序。",
                     },
                     "method_components": [],
                     "relation_refs": [],
@@ -296,6 +313,19 @@ def test_automatic_user_distillation_cross_endpoint_http_round_trip(
             max_completion_tokens=max_completion_tokens,
         ),
     )
+    monkeypatch.setattr(
+        UserDistillationLLM,
+        "triage_history_windows",
+        lambda _self, windows: [
+            {
+                "binding_id": item["binding_id"],
+                "preview_digest": item["preview_digest"],
+                "decision": "relevant",
+                "reason": "owner states a reusable Unity work method",
+            }
+            for item in windows
+        ],
+    )
 
     central_team = tmp_path / "central-team"
     broker = start_broker(central_team)
@@ -304,15 +334,30 @@ def test_automatic_user_distillation_cross_endpoint_http_round_trip(
     def central_analyzer(
         payload: dict[str, Any],
         max_completion_tokens: int,
-    ) -> dict[str, str]:
+    ) -> dict[str, Any]:
         assert max_completion_tokens > 0
         central_payloads.append(payload)
         assert payload["current"] is None
         assert payload["candidates"] == []
+        manifest = dict(payload["proposal"]["manifest"])
         return {
             "decision": "new",
+            "route_classification": "person_knowledge",
             "candidate_canonical_resource_id": "",
             "canonical_content": payload["proposal"]["proposed_content_body"],
+            "canonical_projection": {
+                "title": manifest["title"],
+                "summary": manifest["summary"],
+                "person_specific_delta": manifest["person_specific_delta"],
+                "domain_tags": manifest["domain_tags"],
+                "transferable_application_contexts": manifest[
+                    "transferable_application_contexts"
+                ],
+                "origin_examples": manifest["origin_examples"],
+                "problem_types": manifest["problem_types"],
+                "question_types": manifest["question_types"],
+                "future_use_questions": manifest["future_use_questions"],
+            },
             "reason": "first canonical owner method card",
         }
 
@@ -374,7 +419,7 @@ def test_automatic_user_distillation_cross_endpoint_http_round_trip(
 
         recent_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         expired_at = (
-            datetime.now(timezone.utc) - timedelta(days=15)
+            datetime.now(timezone.utc) - timedelta(days=31)
         ).isoformat(timespec="seconds")
         configure_endpoint_history(
             sidecar_a,
@@ -405,9 +450,8 @@ def test_automatic_user_distillation_cross_endpoint_http_round_trip(
         route_b = user_route_result(trigger_b)
         for route in (route_a, route_b):
             assert route["status"] == "ok"
-            assert route["runtime_summary"]["processed"] == 2, route[
-                "deferred"
-            ]
+            assert route["runtime_summary"]["processed"] == 0
+            assert route["processing_deferred_to_durable_dispatcher"] is True
             coverage = {
                 item["agent_name"]: item
                 for item in route["adoption"]["reconcile"]["coverage"]
@@ -415,6 +459,27 @@ def test_automatic_user_distillation_cross_endpoint_http_round_trip(
             assert coverage["codex"]["source_count"] == 1
             assert coverage["codex"]["details"]["excluded_outside_lookback"] == 1
             assert coverage["claude-code"]["source_count"] == 1
+
+        durable_results = []
+        for sidecar, identity, workspace_record in (
+            (sidecar_a, identity_a, workspace_record_a),
+            (sidecar_b, identity_b, workspace_record_b),
+        ):
+            user_route = next(
+                route
+                for route in sidecar.route_registry.durable_work_routes()
+                if route.route_scope == "user_distillation"
+            )
+            durable_results.append(
+                user_route.drain_due_work(
+                    identity,
+                    workspace_record,
+                    sidecar.state.get_policies(),
+                )
+            )
+        assert [
+            len(result["processed"]) for result in durable_results
+        ] == [2, 2]
 
         llm_input = json.dumps(
             deterministic.admission_payloads + deterministic.deep_payloads,
@@ -455,8 +520,8 @@ def test_automatic_user_distillation_cross_endpoint_http_round_trip(
         assert pending_b
         submitted_a = sidecar_a.governance_sync.sync_once(identity_a)
         submitted_b = sidecar_b.governance_sync.sync_once(identity_b)
-        assert submitted_a["status"] == "ok"
-        assert submitted_b["status"] == "ok"
+        assert submitted_a["status"] == "ok", submitted_a
+        assert submitted_b["status"] == "ok", submitted_b
         assert submitted_a["generated"]["user_distillation"]["submitted"] == len(
             pending_a
         )

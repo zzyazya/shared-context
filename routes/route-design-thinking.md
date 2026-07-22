@@ -393,12 +393,12 @@ Agent / Hook 事件
   -> 立即返回，不调用治理 LLM
 
 常驻 Sidecar worker
-  -> 默认每 300 秒检查窗口活动、同步和恢复状态；timer tick 本身不是 Route 事件
+  -> 空队列默认每 300 秒检查窗口活动、同步和恢复状态；durable retry 按最早 next_due_at 精确唤醒，timer tick 本身不是 Route 事件
   -> 只消费 07 定义并由授权 producer 产生的窗口长时静默事实；当前统一事实为默认 1800 秒阈值、21600 秒重复间隔和活动后 24 小时生产 horizon，配置、authority 与 fencing 全部以 07 为准
   -> service_reconcile 的生产与节流只引用 07，不因 maintenance tick 强制绕过
   -> 长时静默与 service_reconcile 只做 adoption、history reconcile、Artifact 治理、Proposal sync 和 pending task 建立，不 claim Conversation projection、不调用 Design Conversation LLM
   -> 公共 durable dispatcher 按持久 workspace / Route 公平游标选择已经落盘且到期的 pending / retryable task
-  -> Design 仅在剩余执行窗口不少于 150 秒时一次 claim 一个 projection，读取尚未处理的增量并运行 DesignThinkingRoute
+  -> Design 获得 240 秒 durable 时间片且剩余执行窗口不少于 125 秒时启动；已有 due projection 必须先完成 Admission / Note，不得先领取新的 history triage 或 Artifact batch
   -> Route 内每次实际 provider 请求前再次要求“完整配置超时 + 5 秒提交余量”；Artifact 治理消耗时间后余量不足时保留 projection 为 pending，不扣调用次数、不制造 Timeout 或失败退避
   -> explicit_refresh 是唯一允许在事件 Route 内直接 claim 和处理 Conversation projection 的入口
   -> 成功后推进 cursor；失败则保留为 retryable
@@ -411,9 +411,9 @@ Agent / Hook 事件
 事件被节流不等于正文丢失；正文 capture 先于事件节流，消费仍按 cursor 幂等。
 事件被节流也不等于 Artifact 丢失；`.md/.mdc` 路径 capture 同样先于事件节流，并按 workspace + relative path + 当前 hash 幂等。
 后台处理慢或 LLM 暂时不可用时不影响 Agent。
-Design 单次治理 LLM 请求默认最多 120 秒，可由 `SHARED_CONTEXT_DESIGN_LLM_TIMEOUT_SECONDS` 调整；Route 声明 240 秒 durable 时间片和 125 秒最小启动 runway。历史窗口筛选单次批量判断最多 12 个窗口；进入深化后，最多 4 个 processing unit 并发完成 Admission，Admission 结果立即持久化，Note Maintenance 与 Effect 写入按对象安全串行。共享后台剩余不足时不调用 provider，已完成阶段不会重跑；Route 仍不能覆盖共享后台 300 秒总预算。
+Design 单次治理 LLM 请求默认最多 120 秒，可由 `SHARED_CONTEXT_DESIGN_LLM_TIMEOUT_SECONDS` 调整；Route 声明 240 秒 durable 时间片和 125 秒最小启动 runway。历史窗口筛选每批最多 12 个窗口，同轮最多并发两批；没有 ready projection 时，独立的历史筛选和 Artifact 分类可以重叠，任一阶段解锁 projection 后由下一次或本轮仍有完整 runway 的深化阶段优先消费。进入深化后，最多 4 个 processing unit 并发完成 Admission，Admission 结果立即持久化。工程根据 Admission 已验证的 `object_key + matched_resource_id` 把 processing unit 分为无对象冲突的 wave，同一 wave 最多并发 3 个 Note Maintenance provider 请求；同一对象或同一既有 Note 必须保持窗口顺序。Design 与 User 两条声明并发安全的 durable Route 可以同时等待 provider，但所有本机 provider 共用 endpoint 级 4 槽上限；所有 Effect、revision、Proposal 和 Conversation cursor commit 仍回到各自主控路径串行执行。共享后台剩余不足时不调用 provider，已完成阶段不会重跑；Route 仍不能覆盖共享后台 300 秒总预算。history triage provider 首次失败按 30 秒开始指数退避，最长 15 分钟，不再把偶发失败固定冻结 15 分钟。
 
-Design 每次 durable drain 只 claim 一个 conversation projection。成功后由下一次公平维护机会领取后续项；失败只 defer 当前项，不提前 claim 或续租尾部任务，因此慢 LLM 不会留下成批 `running` lease 等待过期。
+Design 每次 durable drain 最多 claim 4 个 conversation projection，并为整批维持可心跳 lease。Admission 可并发；Note 只对身份互不冲突的对象并发，Effect 串行。失败只 defer 对应 processing unit，已经完成 Admission 或 Note provider 的其它项仍可独立提交；未开始的尾部任务不提前领取，因此慢 LLM 不会留下无主的 `running` lease 等待过期。
 共享额度默认关闭，即 `llm_budget.enabled=false / unlimited`；charge 与 receipt 仍登记。启用后所有本机 Route 共用 endpoint 每日 128 次、workspace 每日 48 次硬上限，其中显式刷新分别预留 16/8 次。后台维护事件 300 秒总时限、workspace 持久化公平轮转和显式刷新 900 秒总时限始终生效。
 Sidecar 重启后仍能发现未完成任务。
 workspace 启用和 Hook 请求线程都不直接执行 LLM；显式刷新、长时静默和低频 service reconcile 才提供后台消费机会。
@@ -421,7 +421,7 @@ workspace 启用和 Hook 请求线程都不直接执行 LLM；显式刷新、长
 当前聊天增量和显式治理请求优先于历史 backfill。
 首次 30 天回补先走窗口级 triage，不直接把每个 cursor 分片送入 Admission。
 重试中的旧历史任务降低优先级并退避，不能反复占满处理批次。
-有当前可运行 backlog 且窗口仍允许后台治理时，Sidecar 每轮休息 2 秒继续排空；空队列、未来重试、窗口重新活跃或 liveness unknown 时恢复 300 秒低频周期。
+有当前可运行 backlog 且窗口仍允许后台治理时，Sidecar 每轮休息 2 秒继续排空；未来 durable retry 按 Route 返回的最早 `next_due_at_epoch` 唤醒，只有空队列、窗口重新活跃或 liveness unknown 才恢复 300 秒低频周期。
 历史处理顺序不构成时效承诺，但在有界范围内最终能够收敛。
 ```
 
@@ -507,6 +507,7 @@ SourceCollector 不直接把任意聊天目录或原始聊天交给 LLM，也不
 仅主题相似不能证明聊天属于当前 workspace。
 同一 transcript 被多个 Agent 索引或多个 workspace 引用时，按 opaque source id + cursor range + content hash 去重。
 Codex 同一消息的 `event_msg` / `response_item` 双重表示必须在 Resolver 层去重。
+同一可信 transcript / session / window 的多个 native rollout、compact 快照和 Hook 表示先归并为一个 logical cluster。Codex 冷 inventory 对 exact session 候选先做轻量 preflight，只完整解析最大 / 最新两个代表；无可靠 identity 的文件不折叠。代表与 Hook 再选一个主快照进入 triage / Projection，不重复调用 LLM。
 同一设计主题的历史和实时证据更新同一个稳定 resource_id。
 时间戳缺失的历史默认不进入 30 天自动回补，不能用文件 mtime 猜测并扩大范围。
 30 天只限制聊天原文接管，不删除已经形成的 Design Evolution Note、正式 revision 或中央持久化内容。
@@ -553,7 +554,7 @@ native summaries
   -> rejected：直接提交到本次 window high watermark，不调用 Admission / Note Maintenance
 ```
 
-triage 预览只保留上述安全小视图、role 计数、opaque source ref 和 cursor，不保存完整 transcript。窗口后续出现新内容时，曾 rejected 的 binding 只对新增 tail 重做 triage；一旦判为 relevant，后续增量进入正常 cursor 治理。`uncertain` 按 relevant 处理，宁可多做一次深化，也不能因摘要压缩造成不可恢复的误拒绝。
+triage 预览只保留上述安全小视图、role 计数、opaque source ref 和 cursor，不保存完整 transcript。预筛单位是 logical cluster 的当前主快照，不是磁盘上的每个 rollout 文件。窗口后续出现新内容时，曾 rejected 的主 binding 只对新增 tail 重做 triage；一旦判为 relevant，后续增量进入正常 cursor 治理。`uncertain` 按 relevant 处理，宁可多做一次深化，也不能因摘要压缩造成不可恢复的误拒绝。若当前 Agent 正在追加主 transcript，Runtime 最多刷新该 source 一次；仍变化时只延后该 source 并写 coverage / retry，稳定来源继续治理，不能让整个 Route 或 `workspace_enabled` 事件失败。
 
 Admission 与 Note Maintenance 是两个真实的持久阶段，而不是同一函数内的临时变量。`design-admission.v1` 固定到 processing unit 和 projection digest；时间片不足、进程重启或 Note provider 暂不可启动时，下轮直接读取该阶段继续，不再次收费、不再次判断准入。Projection 完成、失效、retention 到期或 source generation 被替换时同步清空阶段正文。
 
@@ -668,7 +669,7 @@ raw_text_included=false
 
 ### 4.1.5 公共 Conversation Governance Runtime
 
-跨 Agent Resolver、Source Catalog、安全 projection、adoption / backfill / catch-up、cursor、窗口 triage、Route 阶段、任务 lease 和崩溃恢复统一进入公共 Conversation Runtime（控制库 schema 为 `conversation_governance.v6`）；Design Route 只提供自己的 consumer policy：
+跨 Agent Resolver、Source Catalog、安全 projection、adoption / backfill / catch-up、cursor、Route-neutral 窗口 preview、Route-owned triage、Route 阶段、任务 lease 和崩溃恢复统一进入公共 Conversation Runtime（控制库 schema 为 `conversation_governance.v7`）；Design Route 只注册 `design_evolution` 预筛语义和自己的 consumer policy：
 
 ```text
 route_scope = design_thinking
@@ -841,7 +842,7 @@ WriteNegativeCache
 | 路径 | 内容 |
 |---|---|
 | `runtime/conversation-governance/source-catalog.vault` | source identity、generation、受保护 locator、owner / endpoint attribution 和 coverage；Route 只能拿 opaque ref。 |
-| `runtime/conversation-governance/control.db` | `conversation_governance.v6`；consumer binding、adoption、window triage、stage cursor、Route stage、task lease、processing unit、logical cluster alias / repair 和 Effect receipt；使用 WAL / transaction。 |
+| `runtime/conversation-governance/control.db` | `conversation_governance.v7`；consumer binding、adoption、Route-neutral window preview、Route-owned triage、stage cursor、Route stage、task lease、processing unit、logical cluster alias / repair 和 Effect receipt；使用 WAL / transaction。 |
 | `runtime/routes/design-thinking/state.db` | Design checkpoint、processed outcome、negative / unbound candidate 和受影响 local resource ref；不含聊天正文。 |
 | `registry/artifacts.db`：`artifact_records` / `artifact_bindings` | owner-private `lart` base、locator vault、完整版本和 lifecycle；不承载 Design 语义或共享 ACL。 |
 | `registry/artifacts.db`：`artifact_route_views` / `artifact_canonical_views` | Design `aview` 的语义、摘要、类型、ACL、view revision，以及 terminal receipt 建立的 `cview` binding；与 Route 1 / User sibling views 隔离。 |
@@ -1083,7 +1084,9 @@ agent_provenance
 
 只有本机 AI 判断为具有独立长期价值的上层产品、技术或美术设计产物的文档才发布为 `design_artifact`。局部模块方案进入父对象 `artifact_members`；普通 README、汇报、分享稿、执行记录、临时笔记、开发 skill / 守门 Agent / 测试工具 / 个人工作流和已完成的边缘功能留在本机 negative cache。此判定不新增权限，也不把 Artifact 自动提升为 official resource。
 
-Artifact LLM 只输出唯一分类结论 `artifact_disposition = standalone_resource | parent_member | reject`；`is_design_artifact` 仅可由工程内部从 disposition 派生，不能要求模型同时维护两个可能冲突的结论。批量返回中的单项 schema 错误只对该项执行一次受控 repair；repair 仍失败或该 observation 缺失时，仅该文档留在 Inbox 重试，同批已合法文档继续完成，不能整批回滚或一起重试。
+Artifact LLM 只输出唯一分类结论 `artifact_disposition = standalone_resource | parent_member | reject`；`is_design_artifact` 仅可由工程内部从 disposition 派生，不能要求模型同时维护两个可能冲突的结论。批量返回中的某个 observation 缺失、引用错误或未通过业务 validator 时，仅该文档留在 Inbox 重试；同批已合法文档继续完成，不能整批回滚或一起重试，也不再为非法项额外调用一次 repair LLM。
+
+插件侧 Design 调用与中央 Design 查询 / canonical 决策统一使用 Chat Completions Structured Outputs：`response_format.type=json_schema`、`strict=true`，每个 task 使用稳定静态 schema，不在 prompt 中重复维护一份伪 schema，也不回退到 `json_object`。严格 schema 负责闭合字段、必填项、对象 / 数组类型和固定枚举；工程 validator 继续负责 observation / projection / artifact / candidate 的 exact ID、完整覆盖、跨字段组合、权限、正文大小和 canonical CAS。provider refusal、token 截断或结构化输出缺失分别显式失败；业务 validator 不通过时只重试所属 processing unit，不让 LLM 猜补授权事实。
 
 落盘口径：
 
@@ -1405,7 +1408,7 @@ bbb 模块原本同时负责同步发布和 LLM 分类。由于分类调用会�
 | 有文件变化但没有设计语义 | 只记录 artifact hint，不自动声称方案发生变化。 |
 | Agent 修改了普通 README、分享稿或临时记录 | Artifact 分类器拒绝并写本机 negative cache，不生成 `design_artifact`。 |
 | 聊天或文档讨论开发 skill、变更守门 Agent、代码审查 / 测试工具或个人开发流程 | 默认不进入 Design Route；由项目资产 / 能力 Route 处理。只有明确面向最终用户的产品能力证据才允许重新判断。 |
-| Artifact 批量结果中只有一个 observation schema 非法 | 只 repair / retry 该 observation；同批合法项照常生成 member、negative cache 或 Resource。 |
+| Artifact 批量结果中只有一个 observation 缺失、引用错误或业务校验非法 | 只 retry 该 observation，不再额外调用 repair LLM；同批合法项照常生成 member、negative cache 或 Resource。 |
 | Artifact 文件真实删除 | 本机在一个 Registry 事务中把 lart/base binding 标记 missing 并持久化 `ArtifactRegistryCommand(operation=unregister_binding)`；中央不可用时保留同一 command retry。只撤当前 source binding，不能 revoke 其它 owner / endpoint 的 cart。sole-owner private 或 maintainer 明确 revoke 仍需独立权限 + canonical record CAS + 无其它有效 binding 校验。 |
 | 文件仍存在但重新判定为非 Design | 只 detach `design_thinking` claim、删除 Design aview 并停用父对象 member；lart base/source binding 与 Route 1、User 等 sibling views 保留，不发 unregister、不改变它们的 lifecycle 或 ACL。 |
 | Artifact 分类 LLM 不可用 | Artifact Inbox 保留 retryable 并指数退避，不推进为正式 Design aview/cview；确定性信号只用于收窄输入，不能替代 LLM 作设计语义结论。 |
@@ -1434,7 +1437,7 @@ bbb 模块原本同时负责同步发布和 LLM 分类。由于分类调用会�
 | 已实现 | 30 天固定历史窗口：Design consumer 以公共 Runtime 创建 adoption 的事务时间计算 `history_window_start_at`，按消息 / turn 时间戳过滤；event.created_at 不充当精确事务边界。 |
 | 已实现 | Codex 窗口安全投影：`compacted.message`、`task_started`、`task_complete.last_agent_message`、`turn_aborted`，并去除双记录、reasoning、工具、执行过程和强签名运行时注入消息。 |
 | 已实现 | 调度隔离：当前增量 / 显式请求高于历史 backfill，历史 LLM 重试降权并指数退避。 |
-| 已实现 | Design 单次 LLM 默认最多 120 秒，Route durable 时间片为 240 秒、最小启动窗口 125 秒；历史 triage 单次最多 12 个窗口，Admission 最多 4 路并发并持久化，Note / Effect 安全串行。后台事件仍受 300 秒总时限、workspace / Route 公平轮转和窗口活跃 guard 约束；只有明确 runnable backlog 才以 2 秒间隔连续排空。共享 endpoint / workspace 次数预算保留但默认不限额，可由 CLI 实时启用。 |
+| 已实现 | Design 单次 LLM 默认最多 120 秒，Route durable 时间片为 240 秒、最小启动窗口 125 秒；ready projection 优先于新 history triage / Artifact batch，没有 ready projection 时 triage 与 Artifact 分类可并行。历史 triage 每批最多 12 个窗口、同轮最多 2 批并发，首次 provider 失败从 30 秒指数退避、15 分钟封顶。Admission 最多 4 路并发并持久化，Note Maintenance 按 `object_key + matched_resource_id` 分为无冲突 wave、每 wave 最多 3 路 provider 并发；Design / User 可跨 Route 并行等待，但 endpoint provider 总并发固定受 4 槽闸门约束，Effect / revision / Proposal / cursor commit 仍串行。后台事件仍受 300 秒总时限、workspace / Route 公平轮转和窗口活跃 guard 约束；只表示近期匿名活动的弱 guard 不冻结已落盘任务，active / unknown 仍 fail-closed；只有明确 runnable backlog 才以 2 秒间隔连续排空。共享 endpoint / workspace 次数预算保留但默认不限额，可由 CLI 实时启用。 |
 | 已实现 | 首个 reconcile 处理至多 200 个历史候选后关闭 bootstrap；未读完的 durable cursor 一小时后续页，穷尽后按 24 小时周期低频 discovery 新 transcript。两次 discovery 之间只刷新已绑定 transcript delta 和 Hook inbox。 |
 | 已实现 | window/source 是发现身份；processing unit 按 cursor 默认最多 40 条安全消息、24000 字符，独立 lease / receipt / cursor commit。 |
 | 已实现 | 首次历史先以原生摘要、首尾少量 turn 和 artifact hints 做多窗口 triage；明确无关窗口直接提交 triage cursor，relevant / uncertain 才开放深度 Projection。 |
@@ -1479,14 +1482,14 @@ bbb 模块原本同时负责同步发布和 LLM 分类。由于分类调用会�
 | 增量处理 | 每次只处理未消费的窗口安全投影和同期 artifact hint。 |
 | Artifact 不因节流丢失 | 两次高频 Hook 修改不同 `.md/.mdc` 时，即使第二个路由事件被节流，两条路径也都已经写入 Artifact Inbox。 |
 | Artifact 来源真实 | 只接受 Agent 编辑 Hook、修改工具或 transcript patch/tool header；普通 workspace 文件变化提示不能进入 Artifact Inbox。 |
-| Artifact 单一分类结论 | LLM 只输出 `artifact_disposition`，工程派生内部布尔值；单项 repair 失败不会拖累同批合法文档。 |
+| Artifact 单一分类结论 | LLM 只输出 `artifact_disposition`，工程派生内部布尔值；单项业务校验失败只重试该文档，不会拖累同批合法文档或产生第二次 repair 调用。 |
 | 当前方案事实源优先 | `current_solution` 优先返回上层 `design_artifact`；命中 child member 时返回父对象与该相对路径，`design_evolution` 只作为摘要和原因补充。 |
 | 中央搜索不读全库 | Artifact view index 与 Generated postings 先在固定 candidate budget 内召回 resource/view id，再定点 hydrate compact doc 并逐个复核 exact Manifest/cview、revision、hash 和 grant；响应明确报告 `truncated`。 |
 | 非空 workspace 接管 | 启用前最近 30 天的跨 Agent 设计历史能被授权 Resolver 回补，不从当前尾游标开始，也不无限回放全部历史。 |
 | 回补与实时合流 | backfill 期间产生的新聊天最终由 catch-up 消费，历史与实时形成同一 canonical object 的 Proposal；Object Gate、Proposal dedupe 和 semantic noop 保证只有有效设计变化增版，不能用删除正式历史正文掩盖窗口级增版风暴。 |
 | 当前增量不被阻塞 | 当前聊天和显式治理任务优先于 backfill；旧历史重试不能持续占满批次。 |
 | 启用后无需人工轮询 | `workspace_enabled` 建立 adoption 并登记 pending；窗口长时静默和受节流的 `service_reconcile` 继续发现、排队与维护，公共 durable dispatcher 在后续同次或下次维护机会公平消费；显式刷新可直接处理，不承诺秒级完成。 |
-| 自动事件不旁路公平调度 | adoption 枚举出的 backfill 在同一维护 pass 已有不少于 150 秒安全窗口时可由公共 durable dispatcher 消费，否则保留为 pending；长时静默和 `service_reconcile` 本身不得直接 claim Conversation projection。 |
+| 自动事件不旁路公平调度 | adoption 枚举出的 backfill 在同一维护 pass 已有不少于 125 秒安全启动窗口时可由公共 durable dispatcher 消费，否则保留为 pending；长时静默和 `service_reconcile` 本身不得直接 claim Conversation projection。 |
 | 长调用逐次复核 | Route 获得时间片不代表后续所有 LLM 都可启动；每个 provider 请求前重新复核完整配置超时和 5 秒 effect / receipt 提交余量，不足时产生独立的 `llm_start_window_insufficient` continuation，不 charge、不 claim Conversation projection、不写失败退避，并由公平游标留到后续维护机会。 |
 | 触发不等于全量重读 | 任意 user / response / turn / silence / reconcile 事件只消费 `last_processed_cursor..high_watermark`，不重新操作整个聊天。 |
 | 当前聊天同样归一 | Hook 重放不新增 cursor；只保留 user、compact summary、assistant final，执行过程、工具输出与相邻重复不进入治理 LLM。 |

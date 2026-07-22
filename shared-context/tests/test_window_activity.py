@@ -653,6 +653,73 @@ def test_unreliable_non_operation_activity_has_bounded_suppression(
     assert admitted["reason"] == "background_admitted"
 
 
+def test_bounded_unreliable_activity_blocks_discovery_not_durable_work(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    state.register_identity("gz1001")
+    root = tmp_path / "workspace"
+    root.mkdir()
+    workspace = state.enable_workspace(root)
+    tracker = WindowActivityTracker(state)
+    observed_epoch = int(
+        datetime.fromisoformat("2026-07-14T10:00:00+00:00").timestamp()
+    )
+
+    tracker.record(
+        workspace,
+        {
+            "window_id_hash": "fallback-window",
+            "window_identity_reliable": False,
+            "agent_name": "codex",
+            "native_hook_event": "Stop",
+            "observed_at": "2026-07-14T10:00:00+00:00",
+            "observed_order": 100,
+        },
+    )
+
+    discovery = tracker.background_admission(
+        workspace.workspace_id,
+        now_epoch=observed_epoch + 1,
+    )
+    durable = tracker.durable_work_admission(
+        workspace.workspace_id,
+        now_epoch=observed_epoch + 1,
+    )
+    assert discovery["allowed"] is False
+    assert discovery["reason"] == "recent_unreliable_activity"
+    assert durable["allowed"] is True
+    assert durable["reason"] == "background_admitted"
+    assert durable["recent_unreliable_activity_count"] == 1
+    assert durable["recent_unreliable_activity_blocks"] is False
+
+
+def test_durable_work_still_fails_closed_for_anonymous_operation_start(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    state.register_identity("gz1001")
+    root = tmp_path / "workspace"
+    root.mkdir()
+    workspace = state.enable_workspace(root)
+    tracker = WindowActivityTracker(state)
+
+    tracker.record(
+        workspace,
+        {
+            "window_id_hash": "fallback-window",
+            "window_identity_reliable": False,
+            "agent_name": "codex",
+            "native_hook_event": "UserPromptSubmit",
+            "observed_order": 100,
+        },
+    )
+
+    durable = tracker.durable_work_admission(workspace.workspace_id)
+    assert durable["allowed"] is False
+    assert durable["reason"] == "operation_liveness_unknown"
+
+
 def test_reliable_new_session_on_same_native_window_resolves_stale_unknown(
     tmp_path: Path,
 ) -> None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sqlite3
+import threading
 import time
 
 import pytest
@@ -16,6 +17,7 @@ from shared_context.plugin.llm_budget import (
     assert_llm_start_window,
     charge_active_llm_call,
     llm_budget_scope,
+    llm_provider_slot,
 )
 from shared_context.contracts.models import (
     ContextEvent,
@@ -272,7 +274,7 @@ def test_durable_route_dispatch_has_activity_fence_deadline_and_fair_resume(
     attempted.clear()
     monkeypatch.setattr(
         sidecar.window_activity,
-        "background_admission",
+        "durable_work_admission",
         lambda workspace_id: {
             "allowed": False,
             "workspace_id": workspace_id,
@@ -293,7 +295,7 @@ def test_durable_route_can_declare_a_bounded_independent_time_slice() -> None:
 
     class UserRoute:
         durable_time_slice_seconds = 150.0
-        durable_minimum_start_seconds = 150.0
+        durable_minimum_start_seconds = 125.0
 
     class OversizedRoute:
         durable_time_slice_seconds = 900.0
@@ -302,7 +304,7 @@ def test_durable_route_can_declare_a_bounded_independent_time_slice() -> None:
     assert route_durable_time_slice_seconds(UserRoute()) == 150.0
     assert route_durable_time_slice_seconds(OversizedRoute()) == 300.0
     assert route_durable_minimum_start_seconds(DefaultRoute()) == 0.0
-    assert route_durable_minimum_start_seconds(UserRoute()) == 150.0
+    assert route_durable_minimum_start_seconds(UserRoute()) == 125.0
     assert route_durable_minimum_start_seconds(OversizedRoute()) == 0.0
 
 
@@ -486,6 +488,90 @@ def test_durable_route_cursor_persists_within_workspace_after_deadline(
     ]
     assert attempted[0] == "user_distillation"
     assert second["workspace_route_cursor_persisted"] is True
+
+
+def test_concurrency_safe_durable_routes_overlap_with_stable_result_order(
+    tmp_path: Path,
+) -> None:
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    identity = sidecar.state.register_identity("gz1270")
+    root = tmp_path / "workspace"
+    root.mkdir()
+    sidecar.state.enable_workspace(root, workspace_id="workspace-a")
+    barrier = threading.Barrier(2, timeout=5)
+    lock = threading.Lock()
+    active = 0
+    maximum_active = 0
+
+    class Route:
+        subscriptions = frozenset()
+        durable_concurrency_safe = True
+
+        def __init__(self, route_scope: str) -> None:
+            self.route_scope = route_scope
+
+        def accepts(self, _event):
+            return False
+
+        def drain_due_work(
+            self,
+            _identity,
+            _workspace,
+            _policies,
+            *,
+            execution_guard,
+        ):
+            nonlocal active, maximum_active
+            execution_guard()
+            with lock:
+                active += 1
+                maximum_active = max(maximum_active, active)
+            try:
+                barrier.wait()
+                time.sleep(0.03)
+                return {"status": "ok", "processed_count": 1}
+            finally:
+                with lock:
+                    active -= 1
+
+    sidecar.route_registry = RouteRegistry(
+        [Route("design_thinking"), Route("user_distillation")]
+    )
+    result = sidecar._drain_due_route_work(
+        identity,
+        maintenance_deadline=time.monotonic() + 2,
+    )
+
+    assert result["status"] == "ok"
+    assert maximum_active == 2
+    assert [
+        item["route_scope"] for item in result["route_results"]
+    ] == result["route_order_by_workspace"]["workspace-a"]
+
+
+def test_endpoint_provider_slots_cap_nested_route_concurrency() -> None:
+    barrier = threading.Barrier(8, timeout=5)
+    lock = threading.Lock()
+    active = 0
+    maximum_active = 0
+
+    def invoke_provider() -> None:
+        nonlocal active, maximum_active
+        barrier.wait()
+        with llm_provider_slot():
+            with lock:
+                active += 1
+                maximum_active = max(maximum_active, active)
+            try:
+                time.sleep(0.03)
+            finally:
+                with lock:
+                    active -= 1
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        list(executor.map(lambda _index: invoke_provider(), range(8)))
+
+    assert maximum_active == 4
 
 
 def test_background_pass_reserves_event_discovery_after_durable_routes(

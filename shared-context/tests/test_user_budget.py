@@ -270,6 +270,8 @@ def test_local_user_llm_sends_exact_reserved_output_limit_to_provider(
     assert result == {"windows": []}
     assert captured["body"]["max_completion_tokens"] == 731
     assert captured["body"]["temperature"] == 0.0
+    assert captured["body"]["response_format"]["type"] == "json_schema"
+    assert captured["body"]["response_format"]["json_schema"]["strict"] is True
 
 
 def test_central_steward_sends_explicit_user_budget_limit_to_provider(
@@ -304,15 +306,20 @@ def test_central_steward_sends_explicit_user_budget_limit_to_provider(
 
     assert result == {"decision": "new"}
     assert captured["body"]["max_completion_tokens"] == 2_000
-    serialized_messages = json.dumps(
-        captured["body"]["messages"],
+    serialized_contract = json.dumps(
+        {
+            "messages": captured["body"]["messages"],
+            "response_format": captured["body"]["response_format"],
+        },
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
     assert central_steward_input_upper_bound(task, payload) == len(
-        serialized_messages
+        serialized_contract
     )
-    assert len(serialized_messages) > len(
+    assert captured["body"]["response_format"]["type"] == "json_schema"
+    assert captured["body"]["response_format"]["json_schema"]["strict"] is True
+    assert len(serialized_contract) > len(
         json.dumps(payload, ensure_ascii=False).encode("utf-8")
     )

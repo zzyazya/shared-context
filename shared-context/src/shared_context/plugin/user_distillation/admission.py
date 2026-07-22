@@ -5,7 +5,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from ...contracts.utils import make_id, sha256_text
+from ...contracts.utils import make_id, sha256_text, stable_id
 from .models import (
     ADMISSION_EVIDENCE_GAPS,
     CARD_TYPES,
@@ -38,7 +38,7 @@ def validate_user_llm_output_limits(raw: dict[str, Any], *, task: str) -> None:
     if not isinstance(values, list):
         raise ValueError(f"user_llm_{root_name}_array_required")
     max_items = 20 if task == "admission" else MAX_DEEP_CARDS
-    if not values or len(values) > max_items:
+    if len(values) > max_items or (task == "admission" and not values):
         raise ValueError(f"user_llm_{root_name}_count_exceeded")
     _validate_llm_value_shape(raw)
     if task == "deep":
@@ -51,6 +51,10 @@ def validate_user_llm_output_limits(raw: dict[str, Any], *, task: str) -> None:
                 raise ValueError("deep_method_component_count_exceeded")
             if len(card.get("relation_refs", []) or []) > 20:
                 raise ValueError("deep_relation_count_exceeded")
+            if len(card.get("transferable_application_contexts", []) or []) > 12:
+                raise ValueError("deep_transferable_context_count_exceeded")
+            if len(card.get("origin_examples", []) or []) > 12:
+                raise ValueError("deep_origin_example_count_exceeded")
 
 
 def build_admission_alias_request(
@@ -407,6 +411,56 @@ ONE_OFF_PATTERNS = (
     "一次就结束",
 )
 GENERIC_KNOWLEDGE_PATTERNS = ("官方文档说", "教程里说", "通用定义是", "百科", "行业常识")
+# These are recall guards for the tiny deterministic history filter, not an
+# admission vocabulary.  Missing every term below must never reject a turn;
+# semantic admission belongs to the batched LLM and the Evidence Ledger.
+HISTORY_FILTER_PROTECTION_SIGNALS = (
+    "我一般",
+    "我通常",
+    "对我来说",
+    "我的方法",
+    "我的原则",
+    "我认为",
+    "我觉得",
+    "我希望",
+    "我不希望",
+    "以后",
+    "每次",
+    "原则",
+    "方法论",
+    "质量门",
+    "判断标准",
+    "适用条件",
+    "不适用",
+    "定义",
+    "意思是",
+    "意味着",
+    "本质",
+    "而不是",
+    "不能",
+    "不应该",
+    "不要",
+    "需要",
+    "应该",
+    "因为",
+    "所以",
+    "否则",
+    "为了",
+    "以便",
+    "独立",
+    "通用",
+    "复用",
+    "长期",
+    "先调研",
+    "横向",
+    "纵向",
+)
+TRANSIENT_INTERACTION_PATTERNS = (
+    r"(?:嗯|哦|好|好的|可以|行|知道了|明白了)[，。！!？?\s]*(?:你)?(?:继续)?[。！!\s]*",
+    r"(?:你)?(?:继续|再看看|再查一次|看一下|查一下|检查一下)[。！!\s]*",
+    r"(?:好像)?(?:误触(?:导致)?(?:断开)?|断开|掉线)(?:了)?(?:，?你继续)?[。！!\s]*",
+    r"(?:我)?(?:(?:已经|又|重新|完全)\s*)*(?:重测|测试|启动|启用|重启)(?:了)?(?:完成|一次|一遍)?[，。！!\s]*(?:你)?(?:再)?(?:看看|检查|查一下)?[。！!\s]*",
+)
 
 
 def deterministic_rejection_reason(text: str) -> str:
@@ -419,6 +473,40 @@ def deterministic_rejection_reason(text: str) -> str:
         return "one_off_delivery_content"
     if any(pattern.lower() in normalized for pattern in GENERIC_KNOWLEDGE_PATTERNS):
         return "generic_knowledge_not_owner_specific"
+    return ""
+
+
+def automatic_history_rejection_reason(text: str) -> str:
+    """Reject deterministic low-value history without weakening explicit teach."""
+
+    # Preserve semantically mixed work turns for the batch Admission LLM.
+    # Substrings such as "这次分享稿" or "教程里说" can occur inside a useful
+    # owner correction or reusable workflow, so one-off/generic classification
+    # is not safe enough for this zero-LLM stage.  Privacy/profile exclusions
+    # remain deterministic safety boundaries.
+    rejection = deterministic_rejection_reason(text)
+    if rejection in {
+        "profile_or_performance_inference_risk",
+        "private_life_content",
+    }:
+        return rejection
+    normalized = re.sub(
+        r"(?im)^\s*OWNER_EVIDENCE:\s*",
+        "",
+        normalize_text(text),
+    ).strip().lower()
+    if not normalized or len(normalized) > 160:
+        return ""
+    if any(
+        signal.lower() in normalized
+        for signal in HISTORY_FILTER_PROTECTION_SIGNALS
+    ):
+        return ""
+    if any(
+        re.fullmatch(pattern, normalized, flags=re.IGNORECASE)
+        for pattern in TRANSIENT_INTERACTION_PATTERNS
+    ):
+        return "transient_interaction_content"
     return ""
 
 
@@ -499,13 +587,13 @@ def deterministic_explicit_admission(
     future_questions = infer_future_questions(card_types, anchor)
     missing: list[str] = []
     if not explicit_owner_statement:
-        missing.append("owner_specific")
+        missing.append("person_difference")
     if work_domain not in WORK_DOMAINS:
         missing.append("work_scope")
     if not scopes:
         missing.append("governed_scope")
     if not anchor:
-        missing.append("owner_specific")
+        missing.append("person_difference")
     missing = list(dict.fromkeys(missing))
     if missing:
         return AdmissionDecision(
@@ -522,6 +610,7 @@ def deterministic_explicit_admission(
             candidate_anchor=candidate_subject if anchor else "",
             knowledge_candidate_ref=(knowledge_candidate_ref if anchor else ""),
             candidate_label=anchor,
+            semantic_match_terms=[anchor] if anchor else [],
             scope_applications=scopes,
             missing_evidence=missing,
             complete_card_types=(card_types if explicit_owner_statement else []),
@@ -546,6 +635,7 @@ def deterministic_explicit_admission(
         candidate_anchor=candidate_subject,
         knowledge_candidate_ref=knowledge_candidate_ref,
         candidate_label=anchor,
+        semantic_match_terms=[anchor],
         scope_applications=scopes,
         complete_card_types=card_types,
         claim_basis="explicit_owner_statement",
@@ -676,7 +766,6 @@ def validate_admission_batch(
                 scope.scope_ref: scope
                 for scope in scope_candidates.get(window_ref_id, [])
             }
-            selected_scopes: list[ScopeApplication] = []
             scope_values = item.get("scope_application_candidates", [])
             if not isinstance(scope_values, list):
                 raise ValueError("admission_scope_candidates_array_required")
@@ -687,18 +776,20 @@ def validate_admission_batch(
                 allowed_scope = allowed_scopes.get(scope_ref)
                 if allowed_scope is None:
                     raise ValueError("admission_scope_outside_candidates")
-                role = str(scope_value.get("scope_role", allowed_scope.scope_role))
-                transfer = str(scope_value.get("transfer_basis", allowed_scope.transfer_basis))
-                if role != allowed_scope.scope_role or transfer != allowed_scope.transfer_basis:
-                    raise ValueError("admission_scope_attestation_mismatch")
-                selected_scopes.append(allowed_scope)
+            # Scope identity, role, transfer basis, ACL version and lifecycle
+            # are engineering authority.  The model may echo an issued ref as
+            # a semantic hint, but cannot choose, omit or rewrite the Route 3
+            # publication scope.  Attach the complete deterministic set here.
+            selected_scopes = list(allowed_scopes.values())
             gate_results = item.get("gate_results") if isinstance(item.get("gate_results"), dict) else {}
             required_gates = {
                 "work_scope",
-                "owner_specific",
-                "future_use",
-                "reuse_horizon",
-                "actionability",
+                "real_query",
+                "person_difference",
+                "cross_context_value",
+                "action_delta",
+                "route_non_duplication",
+                "useful_structure",
                 "transfer_safety",
             }
             failed_gates = sorted(gate for gate in required_gates if gate_results.get(gate) is not True)
@@ -715,7 +806,19 @@ def validate_admission_batch(
                 )
             missing = list(dict.fromkeys([*missing, *failed_gates]))
             if card_types and set(complete_card_types) != set(card_types):
-                missing = list(dict.fromkeys([*missing, "actionability"]))
+                missing = list(dict.fromkeys([*missing, "useful_structure"]))
+            if (
+                status == "rejected"
+                and not deterministic_rejection
+                and not failed_gates
+                and card_types
+                and set(complete_card_types) == set(card_types)
+                and anchor
+                and item.get("future_use_questions")
+            ):
+                raise ValueError(
+                    "admission_rejected_positive_contract_conflict"
+                )
             if status == "admitted_work_candidate" and missing:
                 status = "unbound_work_candidate"
             if status == "unbound_work_candidate" and not missing:
@@ -752,6 +855,21 @@ def validate_admission_batch(
                     and bounded_slice_context_present
                 ):
                     raise ValueError("owner_confirmation_context_required")
+            route_classification = str(
+                item.get("route_classification", "")
+            ).strip()
+            if route_classification not in {
+                "person_knowledge",
+                "project_or_route_knowledge",
+                "generic_knowledge",
+            }:
+                raise ValueError("admission_route_classification_invalid")
+            if route_classification != "person_knowledge":
+                status = "rejected"
+                missing = []
+                card_types = []
+                complete_card_types = []
+                selected_scopes = []
             anchor_projection_digest = sha256_text(f"{source_digest}:{anchor_id}:{safe_slice_ref}")
             knowledge_candidate_ref = (
                 existing_candidate_ref
@@ -774,9 +892,13 @@ def validate_admission_batch(
                 candidate_anchor=anchor,
                 knowledge_candidate_ref=knowledge_candidate_ref,
                 candidate_label=anchor,
+                semantic_match_terms=string_list(
+                    item.get("semantic_match_terms"), 12, 100
+                ),
                 scope_applications=selected_scopes,
                 missing_evidence=missing,
                 complete_card_types=complete_card_types,
+                route_classification=route_classification,
                 claim_basis=claim_basis,
                 expires_at=unbound_expiry() if status == "unbound_work_candidate" else "",
             )
@@ -841,6 +963,8 @@ def validate_deep_cards_batch(
     source_workspace_ids: list[str],
     allowed_artifact_candidate_refs: set[str],
     allowed_relation_targets: set[str] | None = None,
+    semantic_rejections: list[dict[str, str]] | None = None,
+    allow_empty_after_safety: bool = False,
 ) -> list[KnowledgeCardDraft]:
     validate_user_llm_output_limits(raw, task="deep")
     cards_raw = raw.get("cards")
@@ -880,6 +1004,31 @@ def validate_deep_cards_batch(
         title = clean_string(item.get("title"))[:160]
         summary = clean_string(item.get("summary"))[:600]
         structured = item.get("structured_content") if isinstance(item.get("structured_content"), dict) else {}
+        person_specific_delta = clean_string(
+            item.get("person_specific_delta")
+        )[:600]
+        future_use_questions = safe_future_use_questions(
+            item.get("future_use_questions")
+        )
+        usefulness_reason = card_usefulness_rejection(
+            resource_type,
+            structured,
+            person_specific_delta=person_specific_delta,
+            future_use_questions=future_use_questions,
+        )
+        if usefulness_reason:
+            if semantic_rejections is None:
+                raise ValueError(
+                    f"deep_card_usefulness_rejected:{usefulness_reason}"
+                )
+            semantic_rejections.append(
+                {
+                    "anchor_id": anchor_id,
+                    "resource_type": resource_type,
+                    "reason": usefulness_reason,
+                }
+            )
+            continue
         components = sanitize_method_components(item.get("method_components", []))
         for component in components:
             artifact_candidate_ref = str(
@@ -893,7 +1042,14 @@ def validate_deep_cards_batch(
                 raise ValueError(
                     "deep_artifact_candidate_ref_outside_projection"
                 )
-        content_body = render_card_markdown(resource_type, title, summary, structured, components)
+        content_body = render_card_markdown(
+            resource_type,
+            title,
+            summary,
+            person_specific_delta,
+            structured,
+            components,
+        )
         if len(content_body) > MAX_CARD_BODY_CHARS:
             raise ValueError("deep_card_body_length_exceeded")
         claim_basis = str(item.get("claim_basis", admission.claim_basis)).strip()
@@ -902,7 +1058,13 @@ def validate_deep_cards_batch(
         if claim_basis != admission.claim_basis:
             raise ValueError("deep_claim_basis_mismatch")
         card = KnowledgeCardDraft(
-            local_resource_id=make_id("lcard"),
+            local_resource_id=stable_id(
+                "lcard",
+                (
+                    f"user-card.v1:{owner_user_id}:"
+                    f"{resource_type}:{candidate_identity}"
+                ),
+            ),
             owner_user_id=owner_user_id,
             resource_type=resource_type,
             title=title,
@@ -914,10 +1076,17 @@ def validate_deep_cards_batch(
             scope_applications=admission.scope_applications,
             evidence_refs=list(dict.fromkeys(evidence_refs.get((anchor_id, resource_type), []))),
             source_workspace_ids=list(dict.fromkeys(source_workspace_ids)),
+            transferable_application_contexts=safe_transferable_application_contexts(
+                item.get("transferable_application_contexts")
+            ),
+            origin_examples=safe_origin_examples(
+                item.get("origin_examples")
+            ),
+            person_specific_delta=person_specific_delta,
             domain_tags=string_list(item.get("domain_tags"), 12, 80),
             problem_types=string_list(item.get("problem_types"), 8, 100),
             question_types=string_list(item.get("question_types"), 8, 80),
-            future_use_questions=admission.future_use_questions,
+            future_use_questions=future_use_questions,
             relation_refs=sanitize_relations(item.get("relation_refs", []), allowed_relation_targets),
             method_components=components,
             claim_basis=claim_basis,
@@ -928,12 +1097,52 @@ def validate_deep_cards_batch(
         )
         reject = deterministic_rejection_reason(card.content_body)
         if reject:
-            raise ValueError(f"deep_card_safety_rejected:{reject}")
+            if semantic_rejections is None:
+                raise ValueError(f"deep_card_safety_rejected:{reject}")
+            semantic_rejections.append(
+                {
+                    "anchor_id": anchor_id,
+                    "resource_type": resource_type,
+                    "reason": reject,
+                }
+            )
+            continue
         card.validate()
         results.append(card)
     if not results:
+        if allow_empty_after_safety and (
+            semantic_rejections or not cards_raw
+        ):
+            return []
         raise ValueError("deep_cards_empty")
     return results
+
+
+def restore_deep_output_aliases(
+    raw: dict[str, Any],
+    admissions: list[AdmissionDecision],
+) -> dict[str, Any]:
+    """Resolve one short per-call alias into the two internal exact refs."""
+
+    validate_user_llm_output_limits(raw, task="deep")
+    alias_map = {
+        f"d{index}": admission
+        for index, admission in enumerate(admissions, start=1)
+    }
+    restored = json.loads(json.dumps(raw, ensure_ascii=False))
+    cards = restored.get("cards")
+    if not isinstance(cards, list):
+        raise ValueError("deep_cards_array_required")
+    for card in cards:
+        if not isinstance(card, dict):
+            raise ValueError("deep_card_object_required")
+        alias = str(card.pop("admission_alias", ""))
+        admission = alias_map.get(alias)
+        if admission is None:
+            raise ValueError("deep_admission_alias_invalid")
+        card["candidate_anchor_id"] = admission.anchor_id
+        card["admission_ref_id"] = admission.admission_id
+    return restored
 
 
 def deterministic_candidate_identity(
@@ -963,43 +1172,196 @@ def render_card_markdown(
     resource_type: str,
     title: str,
     summary: str,
+    person_specific_delta: str,
     structured: dict[str, Any],
     components: list[dict[str, Any]],
 ) -> str:
     if resource_type == "user_lexicon_entry":
         sections = [
-            ("含义", text_value(structured, "meaning", summary)),
+            ("核心含义", text_value(structured, "core_meaning", summary)),
+            ("语境义项", context_senses_markdown(structured.get("context_senses"))),
             ("可观察信号与例子", list_markdown(structured.get("signals")) or list_markdown(structured.get("examples"))),
-            ("边界与反例", list_markdown(structured.get("boundaries")) or text_value(structured, "boundary", "需要 owner 进一步限定。")),
+            ("常见误解", list_markdown(structured.get("misunderstandings"))),
+            ("边界与反例", list_markdown(structured.get("boundaries"))),
+            ("行动翻译", list_markdown(structured.get("action_implications"))),
             ("避免误解的澄清问题", list_markdown(structured.get("clarifying_questions"))),
         ]
     elif resource_type == "user_judgment_lens":
         sections = [
+            ("决策问题", text_value(structured, "decision_question", summary)),
             ("适用场景", text_value(structured, "situation", summary)),
-            ("判断信号", list_markdown(structured.get("signals"))),
-            ("权衡方式", list_markdown(structured.get("tradeoffs")) or text_value(structured, "tradeoff", "需要 owner 进一步解释。")),
+            ("判断信号优先级", numbered_markdown(structured.get("signals"))),
+            ("权衡方式", list_markdown(structured.get("tradeoffs"))),
             ("例外与反例", list_markdown(structured.get("exceptions"))),
+            ("对协作者行动的影响", list_markdown(structured.get("action_implications"))),
         ]
     elif resource_type == "user_method_playbook":
         sections = [
             ("适用场景", text_value(structured, "situation", summary)),
+            ("适用条件", list_markdown(structured.get("applicability"))),
+            ("不适用条件", list_markdown(structured.get("non_applicability"))),
             ("步骤", numbered_markdown(structured.get("steps"))),
             ("决策点与分支", list_markdown(structured.get("decision_points"))),
-            ("质量门", list_markdown(structured.get("quality_gates")) or "- 需要 owner 明确完成标准。"),
-            ("失败模式与停止条件", list_markdown(structured.get("failure_modes"))),
+            ("质量门", list_markdown(structured.get("quality_gates"))),
+            ("失败模式", list_markdown(structured.get("failure_modes"))),
+            ("停止条件", list_markdown(structured.get("stopping_conditions"))),
+            ("个人归属依据", text_value(structured, "ownership_basis", "")),
             ("方法组件", component_markdown(components)),
         ]
     else:
         sections = [
             ("适用场景", text_value(structured, "situation", summary)),
-            ("推荐做法", list_markdown(structured.get("practices"))),
-            ("确认方式", list_markdown(structured.get("confirmation_steps")) or "- 对关键含义复述并请 owner 确认。"),
+            ("触发信号", list_markdown(structured.get("trigger_signals"))),
+            ("协作意图", text_value(structured, "intended_meaning", summary)),
+            ("推荐响应", list_markdown(structured.get("practices"))),
+            ("不应采取的动作", list_markdown(structured.get("prohibited_responses"))),
+            ("失效条件", list_markdown(structured.get("invalidation_conditions"))),
+            ("澄清方式", list_markdown(structured.get("clarifying_questions"))),
             ("边界", list_markdown(structured.get("boundaries"))),
         ]
-    body = [f"# {title}", "", summary]
+    body = [
+        f"# {title}",
+        "",
+        summary,
+        "",
+        "## 人物差异",
+        "",
+        person_specific_delta,
+    ]
     for heading, content in sections:
-        body.extend(["", f"## {heading}", "", content or "- 暂无；等待更多证据。"])
+        if content:
+            body.extend(["", f"## {heading}", "", content])
     return "\n".join(body).strip() + "\n"
+
+
+def card_usefulness_rejection(
+    resource_type: str,
+    structured: dict[str, Any],
+    *,
+    person_specific_delta: str,
+    future_use_questions: list[str],
+) -> str:
+    def text(key: str) -> bool:
+        return bool(clean_string(structured.get(key)))
+
+    def values(key: str) -> list[str]:
+        raw = structured.get(key)
+        if not isinstance(raw, list):
+            return []
+        return [clean_string(item) for item in raw if clean_string(item)]
+
+    if len(clean_string(person_specific_delta)) < 8:
+        return "person_specific_delta_missing"
+    if not future_use_questions:
+        return "real_future_query_missing"
+    if resource_type == "user_lexicon_entry":
+        if not text("core_meaning"):
+            return "lexicon_meaning_missing"
+        senses = structured.get("context_senses")
+        if not isinstance(senses, list) or not any(
+            isinstance(item, dict)
+            and clean_string(item.get("context"))
+            and clean_string(item.get("meaning"))
+            and list_value(item.get("action_translation"))
+            for item in senses
+        ):
+            return "lexicon_context_sense_missing"
+        if not (values("signals") or values("examples")):
+            return "lexicon_observable_evidence_missing"
+        if not values("misunderstandings"):
+            return "lexicon_misunderstanding_missing"
+        if not values("action_implications"):
+            return "lexicon_action_translation_missing"
+        if not values("clarifying_questions"):
+            return "lexicon_clarification_missing"
+        return ""
+    if resource_type == "user_judgment_lens":
+        if not text("decision_question"):
+            return "judgment_decision_question_missing"
+        if not values("signals"):
+            return "judgment_signals_missing"
+        if not values("tradeoffs"):
+            return "judgment_tradeoffs_missing"
+        if not values("exceptions"):
+            return "judgment_exceptions_missing"
+        if not values("action_implications"):
+            return "judgment_action_delta_missing"
+        return ""
+    if resource_type == "user_method_playbook":
+        if len(values("steps")) < 2:
+            return "method_action_sequence_missing"
+        if not values("quality_gates"):
+            return "method_quality_gate_missing"
+        if not values("stopping_conditions"):
+            return "method_stop_condition_missing"
+        if not text("ownership_basis"):
+            return "method_owner_attribution_missing"
+        if not (values("decision_points") or values("failure_modes")):
+            return "method_decision_or_failure_missing"
+        return ""
+    if resource_type == "user_collaboration_protocol":
+        if not values("trigger_signals"):
+            return "protocol_trigger_missing"
+        if not text("intended_meaning"):
+            return "protocol_intent_missing"
+        if not values("practices"):
+            return "protocol_practice_missing"
+        if not values("prohibited_responses"):
+            return "protocol_prohibited_response_missing"
+        if not (
+            values("invalidation_conditions")
+            or values("clarifying_questions")
+        ):
+            return "protocol_invalidation_or_clarification_missing"
+        return ""
+    return "card_type_invalid"
+
+
+def safe_transferable_application_contexts(value: Any) -> list[str]:
+    result: list[str] = []
+    for item in string_list(value, 12, 80):
+        normalized = clean_string(item)
+        if (
+            not normalized
+            or "/" in normalized
+            or "\\" in normalized
+            or re.search(r"\b[a-zA-Z]:", normalized)
+        ):
+            continue
+        if normalized not in result:
+            result.append(normalized)
+    return result
+
+
+def safe_origin_examples(value: Any) -> list[str]:
+    return safe_transferable_application_contexts(value)
+
+
+def safe_future_use_questions(value: Any) -> list[str]:
+    result: list[str] = []
+    question_markers = (
+        "什么",
+        "如何",
+        "怎样",
+        "为什么",
+        "怎么",
+        "是否",
+        "何时",
+        "哪里",
+        "应该",
+        "该",
+        "?",
+        "？",
+    )
+    for item in string_list(value, 10, 240):
+        question = clean_string(item)
+        if len(question) < 6 or not any(
+            marker in question for marker in question_markers
+        ):
+            continue
+        if question not in result:
+            result.append(question)
+    return result[:10]
 
 
 def infer_work_domain(text: str) -> str:
@@ -1013,16 +1375,65 @@ def infer_work_domain(text: str) -> str:
     return max(scores, key=scores.get) if max(scores.values()) > 0 else ""
 
 
+def _has_defined_expression(value: str) -> bool:
+    return bool(
+        re.search(r"[“\"'‘][^”\"'’]{2,32}[”\"'’]", value)
+        or re.search(
+            r"(?:我说的|他说的|这里的|这个词|这句话|这种说法|所谓|叫做|称为|话术|口头禅).{0,24}"
+            r"(?:是|指|表示|意思是|意味着|不是|而是)",
+            value,
+        )
+        or re.search(r"(?:没有|缺少).{2,18}[，,].{0,50}(?:要|不要|应该|需要)", value)
+        or re.search(r".{1,24}(?:不是|不等于).{1,32}(?:而是|应该是|其实是)", value)
+    )
+
+
+def _has_judgment_signal(value: str) -> bool:
+    return bool(
+        re.search(
+            r"(?:判断|权衡|取舍|标准|信号|优先级|底线|例外|反例|质量|验收|评审|偏好|不接受)",
+            value,
+        )
+        or re.search(r"(?:不要|不能|不应该)让.{1,32}(?:应该|需要)", value)
+        or re.search(
+            r"(?:优先|宁可|更重要|更看重|不要默认|必须|应该|不应该|不能|不要).{0,40}"
+            r"(?:因为|否则|以便|为了|而不是|但)",
+            value,
+        )
+    )
+
+
+def _has_method_sequence(value: str) -> bool:
+    return bool(
+        re.search(r"(?:先|首先|第一步|第一).{1,80}(?:再|然后|第二|最后|之后)", value)
+        or re.search(r"(?:不要|不能|不应该).{1,40}(?:要|应该|需要).{0,40}(?:实现|开发|替换|落地|完成)", value)
+        or re.search(
+            r"(?:步骤|流程|方法|方法论|工作流|playbook|调研|对比|验证|复盘|拆解|质量门|停止条件|完成条件)",
+            value,
+        )
+    )
+
+
+def _has_collaboration_protocol(value: str) -> bool:
+    return bool(
+        re.search(
+            r"(?:协作|沟通|反馈|澄清|确认|对齐|汇报|提问|问我|告诉我|不要替我|先停|先别|暂停)",
+            value,
+        )
+        or re.search(r"(?:你|agent|ai).{0,24}(?:应该|不要|先|需要|别直接|只需要)", value)
+    )
+
+
 def infer_card_types(text: str) -> list[str]:
     value = normalize_text(text).lower()
     result: list[str] = []
-    if any(key in value for key in ("这个词", "意思是", "术语", "所谓", "心流", "调性")):
+    if _has_defined_expression(value):
         result.append("user_lexicon_entry")
-    if any(key in value for key in ("判断", "权衡", "看哪些", "标准", "为什么偏好", "信号")):
+    if _has_judgment_signal(value):
         result.append("user_judgment_lens")
-    if any(key in value for key in ("步骤", "流程", "方法", "先", "质量门", "停止条件", "工作流")):
+    if _has_method_sequence(value):
         result.append("user_method_playbook")
-    if any(key in value for key in ("协作", "沟通", "反馈", "澄清", "确认", "怎么和我")):
+    if _has_collaboration_protocol(value):
         result.append("user_collaboration_protocol")
     return result or ["user_method_playbook"]
 
@@ -1224,6 +1635,42 @@ def text_value(structured: dict[str, Any], key: str, fallback: str) -> str:
 def list_markdown(value: Any) -> str:
     items = string_list(value, 20, 500)
     return "\n".join(f"- {item}" for item in items)
+
+
+def context_senses_markdown(value: Any) -> str:
+    if not isinstance(value, list):
+        return ""
+    sections: list[str] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        context = clean_string(item.get("context"))
+        meaning = clean_string(item.get("meaning"))
+        if not context or not meaning:
+            continue
+        sections.extend([f"### {context}", "", meaning])
+        signals = list_value(item.get("selection_signals"))
+        actions = list_value(item.get("action_translation"))
+        if signals:
+            sections.extend(
+                [
+                    "",
+                    "**语境选择信号**",
+                    "",
+                    *[f"- {clean_string(signal)}" for signal in signals],
+                ]
+            )
+        if actions:
+            sections.extend(
+                [
+                    "",
+                    "**行动翻译**",
+                    "",
+                    *[f"- {clean_string(action)}" for action in actions],
+                ]
+            )
+        sections.append("")
+    return "\n".join(sections).strip()
 
 
 def numbered_markdown(value: Any) -> str:

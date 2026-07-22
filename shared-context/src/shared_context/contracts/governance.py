@@ -153,6 +153,66 @@ class GovernedScopeDirectory:
                 already_locked=True,
             )
 
+    def resolve_owner_team_handbook_scope(
+        self,
+        principal: AuthenticatedPrincipal,
+    ) -> GovernedScopeRecord:
+        """Resolve the stable team-visible publication scope for one owner.
+
+        Route 3 cards remain owner-governed canonical assets, but their normal
+        consumption scope is the owner's whole authenticated team.  The local
+        replica may only consume the centrally projected record; it never
+        invents an ACL locally.
+        """
+
+        self._require_principal(principal)
+        scope_ref = stable_id(
+            "scope",
+            f"owner-team-handbook:{principal.team_id}:{principal.user_id}",
+        )
+        existing = self.get_governed_scope(scope_ref)
+        if existing:
+            self._authorize_record(
+                principal,
+                existing,
+                "read",
+                expected_acl_version=existing.acl_version,
+                expected_lifecycle_epoch=existing.lifecycle_epoch,
+            )
+            return existing
+        if self.storage_plane != "central_authority":
+            raise GovernanceAuthorizationError(
+                "owner_team_handbook_scope_not_projected"
+            )
+        with self.store.lock():
+            existing = self.get_governed_scope(scope_ref)
+            if existing:
+                self._authorize_record(
+                    principal,
+                    existing,
+                    "read",
+                    expected_acl_version=existing.acl_version,
+                    expected_lifecycle_epoch=existing.lifecycle_epoch,
+                )
+                return existing
+            record = GovernedScopeRecord(
+                scope_ref=scope_ref,
+                scope_type="owner_team_handbook",
+                subject_id=principal.user_id,
+                owner_user_ids=[principal.user_id],
+                access_principals=[f"team:{principal.team_id}"],
+                identity_fact_refs=[
+                    f"identity:{principal.user_id}",
+                    f"team:{principal.team_id}",
+                ],
+                binding_source="authenticated_identity_team",
+            )
+            return self._upsert_projected_scope(
+                record,
+                expected_acl_version=0,
+                already_locked=True,
+            )
+
     def resolve_workspace_project_scope(
         self,
         principal: AuthenticatedPrincipal,
@@ -362,6 +422,25 @@ class GovernedScopeDirectory:
                     or f"team:{principal.team_id}" not in set(record.identity_fact_refs)
                 ):
                     raise GovernanceConflictError("owner_private_scope_projection_invalid")
+            elif record.scope_type == "owner_team_handbook":
+                expected_ref = stable_id(
+                    "scope",
+                    f"owner-team-handbook:{principal.team_id}:{record.subject_id}",
+                )
+                if (
+                    record.scope_ref != expected_ref
+                    or record.binding_source != "authenticated_identity_team"
+                    or set(record.owner_user_ids) != {record.subject_id}
+                    or set(record.access_principals)
+                    != {f"team:{principal.team_id}"}
+                    or f"identity:{record.subject_id}"
+                    not in set(record.identity_fact_refs)
+                    or f"team:{principal.team_id}"
+                    not in set(record.identity_fact_refs)
+                ):
+                    raise GovernanceConflictError(
+                        "owner_team_handbook_scope_projection_invalid"
+                    )
             elif record.scope_type == "project":
                 if (
                     record.scope_ref

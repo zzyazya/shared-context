@@ -116,7 +116,16 @@ def test_windows_powershell_shortcuts_call_current_cli_contract(
         "-WorkspacePath",
         str(workspace),
     )
-    assert any("-m pip install -e ." in line for line in install)
+    assert any(
+        "-m pip install" in line and "-e ." in line
+        for line in install
+    )
+    assert any(
+        "import importlib.util" in line
+        and "orjson" in line
+        and "shared_context" in line
+        for line in install
+    )
     assert any("-m shared_context.cli config init" in line and "--overwrite" in line for line in install)
     assert any("-m shared_context.cli mcp install --target all" in line for line in install)
     assert any("-m shared_context.cli health" in line for line in install)
@@ -133,7 +142,7 @@ def test_windows_powershell_shortcuts_call_current_cli_contract(
     install_package = next(
         index
         for index, line in enumerate(install)
-        if "-m pip install -e ." in line
+        if "-m pip install" in line and "-e ." in line
     )
     start_sidecar = next(
         index
@@ -150,6 +159,73 @@ def test_windows_powershell_shortcuts_call_current_cli_contract(
     stop = run("stop_services.ps1", "-Mode", "auto")
     assert any("-m shared_context.cli service stop sidecar" in line for line in stop)
     assert any("-m shared_context.cli service status all" in line for line in stop)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows shortcut contract")
+def test_install_stops_immediately_when_dependency_install_fails(
+    tmp_path: Path,
+) -> None:
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "python.cmd").write_text(
+        "@echo off\r\n"
+        ">>\"%SHARED_CONTEXT_SHORTCUT_LOG%\" echo %*\r\n"
+        "echo %* | %SystemRoot%\\System32\\findstr.exe /C:\"-m pip install\" >nul\r\n"
+        "if not errorlevel 1 exit /b 23\r\n"
+        "exit /b 0\r\n",
+        encoding="utf-8",
+    )
+    log = tmp_path / "calls.log"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    home = tmp_path / "home"
+    team_home = tmp_path / "team"
+    home.mkdir()
+    (home / "config.json").write_text(
+        json.dumps(
+            {
+                "central": {
+                    "url": "http://remote.shared-context.invalid:8766"
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env["PATH"] = str(shim) + os.pathsep + env.get("PATH", "")
+    env["SHARED_CONTEXT_SHORTCUT_LOG"] = str(log)
+    env["SHARED_CONTEXT_HOME"] = str(home)
+    env["SHARED_CONTEXT_TEAM_HOME"] = str(team_home)
+    env["SHARED_CONTEXT_BROKER_URL"] = (
+        "http://remote.shared-context.invalid:8766"
+    )
+
+    result = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(WINDOWS_SCRIPTS / "install_or_update.ps1"),
+            "-WorkspacePath",
+            str(workspace),
+        ],
+        cwd=ROOT,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert result.returncode != 0
+    assert "Unable to install shared-context" in (
+        result.stdout + result.stderr
+    )
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert any("-m pip install" in line for line in calls)
+    assert not any("shared_context.cli config init" in line for line in calls)
 
 
 def _write_reset_fixture(

@@ -31,6 +31,20 @@ LOCAL_HANDBOOK_CANDIDATE_BUDGET = 128
 LOCAL_HANDBOOK_QUERY_LIMIT = 20
 LOCAL_HANDBOOK_QUERY_TERM_BUDGET = SEARCH_QUERY_MAX_TERMS
 _TOKEN = re.compile(r"[^\W_][\w.+#-]{1,79}", re.UNICODE)
+HANDBOOK_CONSUMPTION_INTENTS = frozenset(
+    {
+        "interpret_expression",
+        "understand_judgment",
+        "apply_method",
+        "collaborate_with",
+    }
+)
+HANDBOOK_INTENT_CARD_TYPES = {
+    "interpret_expression": "user_lexicon_entry",
+    "understand_judgment": "user_judgment_lens",
+    "apply_method": "user_method_playbook",
+    "collaborate_with": "user_collaboration_protocol",
+}
 
 
 class LocalUserHandbookIndex:
@@ -512,6 +526,17 @@ class LocalUserHandbookIndex:
                         manifest.get("candidate_anchor", "")
                     ),
                     "domain_tags": list(manifest.get("domain_tags", [])),
+                    "transferable_application_contexts": list(
+                        manifest.get(
+                            "transferable_application_contexts", []
+                        )
+                    ),
+                    "origin_examples": list(
+                        manifest.get("origin_examples", [])
+                    ),
+                    "person_specific_delta": str(
+                        manifest.get("person_specific_delta", "")
+                    ),
                     "problem_types": list(manifest.get("problem_types", [])),
                     "question_types": list(manifest.get("question_types", [])),
                     "future_use_questions": list(
@@ -652,12 +677,15 @@ def _document_terms(document: Mapping[str, Any]) -> set[str]:
                 [
                     document.get("title", ""),
                     document.get("candidate_anchor", ""),
+                    document.get("summary", ""),
                 ],
                 [
                     document.get("resource_type", ""),
                     document.get("work_domain", ""),
                 ],
                 document.get("domain_tags", []),
+                document.get("transferable_application_contexts", []),
+                document.get("person_specific_delta", ""),
                 document.get("problem_types", []),
                 document.get("question_types", []),
                 document.get("future_use_questions", []),
@@ -871,6 +899,333 @@ def _compact_method_components(value: Any) -> list[dict[str, Any]]:
         for item in value[:50]
         if isinstance(item, Mapping)
     ]
+
+
+def build_handbook_interpretation(
+    *,
+    question_type: str,
+    question_text: str,
+    card: Mapping[str, Any],
+    content: str,
+) -> dict[str, Any]:
+    """Project one exact Handbook card into an intent-specific answer shape.
+
+    This is deliberately deterministic: the person abstraction has already
+    been governed by the local and central LLM stages.  The usage side selects
+    only fields present in the exact authorized revision and never invents a
+    missing owner belief, step, exception, or response rule.
+    """
+
+    if question_type not in HANDBOOK_CONSUMPTION_INTENTS:
+        raise ValueError("handbook_consumption_intent_invalid")
+    expected_type = HANDBOOK_INTENT_CARD_TYPES[question_type]
+    resource_type = str(card.get("resource_type", ""))
+    if resource_type != expected_type:
+        raise ValueError("handbook_consumption_card_type_mismatch")
+    sections = _handbook_markdown_sections(content)
+    person_delta = str(card.get("person_specific_delta", "")).strip()
+    if question_type == "interpret_expression":
+        senses = _handbook_context_senses(
+            sections.get("语境义项", ""),
+            question_text,
+        )
+        selected = [item for item in senses if item["selected"]]
+        actions = _unique_strings(
+            [
+                *(
+                    action
+                    for sense in selected
+                    for action in sense["action_translation"]
+                ),
+                *_handbook_list(sections.get("行动翻译", "")),
+            ]
+        )
+        clarifications = _handbook_list(
+            sections.get("避免误解的澄清问题", "")
+        )
+        if senses and not selected and not clarifications:
+            clarifications = ["这里具体是在什么工作语境中使用这个表达？"]
+        answer = {
+            "core_meaning": _handbook_text(
+                sections.get("核心含义", ""),
+                str(card.get("summary", "")),
+            ),
+            "person_specific_delta": person_delta,
+            "context_senses": senses,
+            "selected_contexts": [item["context"] for item in selected],
+            "selection_basis": _unique_strings(
+                signal
+                for item in selected
+                for signal in item["selection_signals"]
+            ),
+            "common_misunderstandings": _handbook_list(
+                sections.get("常见误解", "")
+            ),
+            "recommended_actions": actions,
+            "boundaries": _handbook_list(
+                sections.get("边界与反例", "")
+            ),
+            "clarifying_questions": clarifications,
+            "interpretation_state": (
+                "grounded_context_match"
+                if selected or not senses
+                else "context_clarification_recommended"
+            ),
+        }
+    elif question_type == "understand_judgment":
+        answer = {
+            "decision_question": _handbook_text(
+                sections.get("决策问题", ""),
+                str(card.get("summary", "")),
+            ),
+            "person_specific_delta": person_delta,
+            "applicable_situation": _handbook_text(
+                sections.get("适用场景", ""), ""
+            ),
+            "signal_priority": _handbook_list(
+                sections.get("判断信号优先级", "")
+            ),
+            "tradeoffs": _handbook_list(sections.get("权衡方式", "")),
+            "exceptions": _handbook_list(
+                sections.get("例外与反例", "")
+            ),
+            "recommended_actions": _handbook_list(
+                sections.get("对协作者行动的影响", "")
+            ),
+            "clarifying_questions": [],
+        }
+    elif question_type == "apply_method":
+        answer = {
+            "situation": _handbook_text(
+                sections.get("适用场景", ""),
+                str(card.get("summary", "")),
+            ),
+            "person_specific_delta": person_delta,
+            "applicability": _handbook_list(
+                sections.get("适用条件", "")
+            ),
+            "non_applicability": _handbook_list(
+                sections.get("不适用条件", "")
+            ),
+            "steps": _handbook_list(sections.get("步骤", "")),
+            "decision_points": _handbook_list(
+                sections.get("决策点与分支", "")
+            ),
+            "quality_gates": _handbook_list(
+                sections.get("质量门", "")
+            ),
+            "failure_modes": _handbook_list(
+                sections.get("失败模式", "")
+            ),
+            "stopping_conditions": _handbook_list(
+                sections.get("停止条件", "")
+            ),
+            "ownership_basis": _handbook_text(
+                sections.get("个人归属依据", ""), ""
+            ),
+            "method_components": [
+                dict(item)
+                for item in card.get("method_components", [])
+                if isinstance(item, Mapping)
+            ],
+            "clarifying_questions": [],
+        }
+    else:
+        clarifications = _handbook_list(sections.get("澄清方式", ""))
+        answer = {
+            "situation": _handbook_text(
+                sections.get("适用场景", ""),
+                str(card.get("summary", "")),
+            ),
+            "person_specific_delta": person_delta,
+            "trigger_signals": _handbook_list(
+                sections.get("触发信号", "")
+            ),
+            "collaboration_intent": _handbook_text(
+                sections.get("协作意图", ""),
+                str(card.get("summary", "")),
+            ),
+            "recommended_responses": _handbook_list(
+                sections.get("推荐响应", "")
+            ),
+            "prohibited_responses": _handbook_list(
+                sections.get("不应采取的动作", "")
+            ),
+            "invalidation_conditions": _handbook_list(
+                sections.get("失效条件", "")
+            ),
+            "boundaries": _handbook_list(sections.get("边界", "")),
+            "clarifying_questions": clarifications,
+        }
+    return {
+        "answer_schema": f"user_handbook_{question_type}.v1",
+        "question_type": question_type,
+        "resource_type": resource_type,
+        "answer": answer,
+        "grounded_only_in_exact_card": True,
+        "raw_evidence_read": False,
+    }
+
+
+def handbook_consumption_clarifications(question_type: str) -> list[str]:
+    return {
+        "interpret_expression": [
+            "请提供 owner 的具体原话以及它出现的工作语境。"
+        ],
+        "understand_judgment": [
+            "请说明 owner 正在判断的对象、备选方案和关键约束。"
+        ],
+        "apply_method": [
+            "请说明要复用的方法所解决的问题和当前输入条件。"
+        ],
+        "collaborate_with": [
+            "请提供 owner 的具体话术或行为信号以及当前协作阶段。"
+        ],
+    }.get(question_type, [])
+
+
+def _handbook_markdown_sections(content: str) -> dict[str, str]:
+    sections: dict[str, str] = {}
+    current = ""
+    lines: list[str] = []
+    for raw_line in str(content).splitlines():
+        line = raw_line.rstrip()
+        if line.startswith("## "):
+            if current:
+                rendered = "\n".join(lines).strip()
+                sections[current] = "\n\n".join(
+                    item
+                    for item in (sections.get(current, ""), rendered)
+                    if item
+                )
+            current = line[3:].strip()
+            lines = []
+            continue
+        if current:
+            lines.append(line)
+    if current:
+        rendered = "\n".join(lines).strip()
+        sections[current] = "\n\n".join(
+            item
+            for item in (sections.get(current, ""), rendered)
+            if item
+        )
+    return sections
+
+
+def _handbook_text(value: str, fallback: str) -> str:
+    lines = [
+        line.strip()
+        for line in str(value).splitlines()
+        if line.strip()
+        and not line.lstrip().startswith(("- ", "* "))
+        and not re.match(r"^\d+[.)]\s+", line.lstrip())
+        and not line.startswith("### ")
+        and not (line.startswith("**") and line.endswith("**"))
+    ]
+    return " ".join(lines).strip() or str(fallback).strip()
+
+
+def _handbook_list(value: str) -> list[str]:
+    items: list[str] = []
+    fallback: list[str] = []
+    for raw_line in str(value).splitlines():
+        line = raw_line.strip()
+        if line.startswith(("- ", "* ")):
+            item = line[2:].strip()
+        else:
+            match = re.match(r"^\d+[.)]\s+(.+)$", line)
+            item = match.group(1).strip() if match else ""
+        if item and item not in items:
+            items.append(item)
+        elif (
+            line
+            and not line.startswith("#")
+            and not (line.startswith("**") and line.endswith("**"))
+            and line not in fallback
+        ):
+            fallback.append(line)
+    return items or fallback
+
+
+def _handbook_context_senses(
+    value: str,
+    question_text: str,
+) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    mode = "meaning"
+    meaning: list[str] = []
+
+    def finish() -> None:
+        nonlocal current, meaning
+        if current is None:
+            return
+        current["meaning"] = " ".join(meaning).strip()
+        current["selected"] = _handbook_context_matches(
+            str(current["context"]),
+            question_text,
+        )
+        result.append(current)
+        current = None
+        meaning = []
+
+    for raw_line in str(value).splitlines():
+        line = raw_line.strip()
+        if line.startswith("### "):
+            finish()
+            current = {
+                "context": line[4:].strip(),
+                "meaning": "",
+                "selection_signals": [],
+                "action_translation": [],
+                "selected": False,
+            }
+            mode = "meaning"
+            continue
+        if current is None or not line:
+            continue
+        if line == "**语境选择信号**":
+            mode = "signals"
+            continue
+        if line == "**行动翻译**":
+            mode = "actions"
+            continue
+        if line.startswith(("- ", "* ")):
+            item = line[2:].strip()
+            if mode == "signals" and item:
+                current["selection_signals"].append(item)
+            elif mode == "actions" and item:
+                current["action_translation"].append(item)
+            continue
+        if mode == "meaning":
+            meaning.append(line)
+    finish()
+    return result
+
+
+def _handbook_context_matches(context: str, question_text: str) -> bool:
+    normalized_context = "".join(context.casefold().split())
+    normalized_question = "".join(str(question_text).casefold().split())
+    if not normalized_context or not normalized_question:
+        return False
+    if normalized_context in normalized_question:
+        return True
+    compact = re.sub(r"[^\w\u4e00-\u9fff]+", "", normalized_context)
+    return any(
+        compact[index : index + 2] in normalized_question
+        for index in range(max(0, len(compact) - 1))
+        if len(compact[index : index + 2]) == 2
+    )
+
+
+def _unique_strings(values: Any) -> list[str]:
+    result: list[str] = []
+    for value in values:
+        item = str(value).strip()
+        if item and item not in result:
+            result.append(item)
+    return result
 
 
 def _governed_scope_refs(value: Any) -> list[str]:

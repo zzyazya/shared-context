@@ -53,7 +53,10 @@ def proposal(
     owner_action: str = "none",
     change_kind: str = "create",
 ) -> dict:
-    scope = directory.resolve_owner_private_scope(owner)
+    scope = directory.resolve_owner_team_handbook_scope(owner)
+    safety_hash = sha256_text(
+        f"route3-team:{owner.team_id}:{owner.user_id}"
+    )
     value = {
         "proposal_id": proposal_id,
         "route_scope": "user_distillation",
@@ -68,21 +71,31 @@ def proposal(
         "base_canonical_revision": 0,
         "base_canonical_content_hash": "",
         "route_payload": {
-            "schema_version": "user_knowledge_change.v1",
-            "acl_partition": {"kind": "owner_private", "owner_user_id": owner.user_id},
+            "schema_version": "user_knowledge_change.v2",
+            "acl_partition": {
+                "kind": "project",
+                "scope_ref": scope.scope_ref,
+                "acl_version": scope.acl_version,
+                "lifecycle_epoch": scope.lifecycle_epoch,
+                "access_principals": [],
+            },
             "manifest": {
                 "title": "Unity 低 Bug 架构方法",
                 "summary": "通过约束、分层和质量门降低缺陷。",
+                "person_specific_delta": "owner 会把约束、分层和可验证质量门组合成稳定的架构方法。",
                 "work_domain": "technology",
                 "candidate_anchor": anchor,
                 "governed_scope_applications": [
                     {
                         "scope_ref": scope.scope_ref,
                         "scope_role": "primary",
-                        "transfer_basis": "current_work_application",
-                        "safety_generalization_hash": "",
+                        "transfer_basis": "route_team_publication",
+                        "safety_generalization_hash": safety_hash,
                     }
                 ],
+                "domain_tags": ["unity", "architecture"],
+                "transferable_application_contexts": ["Unity 架构设计"],
+                "origin_examples": ["Unity 功能开发"],
                 "problem_types": ["architecture_quality"],
                 "question_types": ["apply_method"],
                 "future_use_questions": ["他怎样设计 Unity 架构来降低 Bug？"],
@@ -94,6 +107,9 @@ def proposal(
                 "anchor": anchor,
                 "domain": "technology",
                 "problem_types": ["architecture_quality"],
+                "question_types": ["apply_method"],
+                "transferable_application_contexts": ["Unity 架构设计"],
+                "future_use_questions": ["他怎样设计 Unity 架构来降低 Bug？"],
             },
             "change_kind": change_kind,
             "claim_basis": "owner_correction" if owner_action == "correct" else "observed_pattern",
@@ -102,8 +118,8 @@ def proposal(
                 {
                     "scope_ref": scope.scope_ref,
                     "scope_role": "primary",
-                    "transfer_basis": "current_work_application",
-                    "safety_generalization_hash": "",
+                    "transfer_basis": "route_team_publication",
+                    "safety_generalization_hash": safety_hash,
                     "expected_acl_version": scope.acl_version,
                     "observed_scope_lifecycle_epoch": scope.lifecycle_epoch,
                     "coverage_digest": sha256_text("coverage"),
@@ -137,11 +153,32 @@ def process_one(engine: GeneratedProposalEngine, owner: AuthenticatedPrincipal, 
     )
 
 
-def new_analysis(payload: Mapping[str, Any]) -> dict[str, str]:
+def canonical_projection(payload: Mapping[str, Any]) -> dict[str, Any]:
+    manifest = dict(payload["proposal"]["manifest"])
+    return {
+        "title": str(manifest["title"]),
+        "summary": str(manifest["summary"]),
+        "person_specific_delta": str(manifest["person_specific_delta"]),
+        "domain_tags": list(manifest.get("domain_tags", [])),
+        "transferable_application_contexts": list(
+            manifest.get("transferable_application_contexts", [])
+        ),
+        "origin_examples": list(manifest.get("origin_examples", [])),
+        "problem_types": list(manifest.get("problem_types", [])),
+        "question_types": list(manifest.get("question_types", [])),
+        "future_use_questions": list(
+            manifest.get("future_use_questions", [])
+        ),
+    }
+
+
+def new_analysis(payload: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "decision": "new",
+        "route_classification": "person_knowledge",
         "candidate_canonical_resource_id": "",
         "canonical_content": str(payload["proposal"]["proposed_content_body"]),
+        "canonical_projection": canonical_projection(payload),
         "reason": "no existing canonical card covers this proposal",
     }
 
@@ -588,13 +625,15 @@ def test_central_user_analysis_replays_settled_result_without_second_llm_call(
     repository = CentralGeneratedAssetRepository(paths, scope_directory=directory)
     calls: list[str] = []
 
-    def analyzer(_payload: dict, max_completion_tokens: int) -> dict:
+    def analyzer(payload: dict, max_completion_tokens: int) -> dict:
         assert max_completion_tokens == 2_000
         calls.append("called")
         return {
             "decision": "new",
+            "route_classification": "person_knowledge",
             "candidate_canonical_resource_id": "",
             "canonical_content": "# 方法\n\n先调研。",
+            "canonical_projection": canonical_projection(payload),
             "reason": "first canonical card",
         }
 
@@ -765,10 +804,12 @@ def test_review_discard_repairs_post_commit_cleanup_crash_without_replaying_llm(
             return new_analysis(payload)
         return {
             "decision": "conflict",
+            "route_classification": "person_knowledge",
             "candidate_canonical_resource_id": payload["candidates"][0][
                 "canonical_resource_id"
             ],
             "canonical_content": sentinel,
+            "canonical_projection": canonical_projection(payload),
             "reason": "owner_review_required",
         }
 
@@ -899,8 +940,10 @@ def test_central_user_analysis_forwards_reserved_output_cap_to_steward(
         captured["max_completion_tokens"] = max_completion_tokens
         return {
             "decision": "new",
+            "route_classification": "person_knowledge",
             "candidate_canonical_resource_id": "",
             "canonical_content": "# 方法\n\n先调研。",
+            "canonical_projection": canonical_projection(payload),
             "reason": "first canonical card",
         }
 
@@ -940,15 +983,178 @@ def test_user_canonical_uses_dedicated_closed_llm_contract() -> None:
     )
     envelope = json.loads(messages[1]["content"])
 
-    assert envelope["task"] == "user_knowledge_canonical_maintenance.v2"
-    assert set(envelope["allowed_schema"]) == {
-        "decision",
-        "candidate_canonical_resource_id",
-        "canonical_content",
-        "reason",
-    }
+    assert envelope["task"] == "user_knowledge_canonical_maintenance.v3"
+    assert envelope["output_schema_enforced_by_provider"] is True
+    assert "allowed_schema" not in envelope
     assert "User Knowledge Canonical Steward" in messages[0]["content"]
-    assert "view_route" not in envelope["allowed_schema"]
+    assert "view_route" not in envelope
+
+
+def test_project_route_detail_is_reclassified_without_creating_handbook_card(
+    tmp_path: Path,
+) -> None:
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    directory = GovernedScopeDirectory(paths)
+    repository = CentralGeneratedAssetRepository(
+        paths,
+        scope_directory=directory,
+    )
+
+    def analyzer(
+        _payload: dict[str, Any],
+        _max_completion_tokens: int,
+    ) -> dict[str, Any]:
+        return {
+            "decision": "reclassify",
+            "route_classification": "project_or_route_knowledge",
+            "candidate_canonical_resource_id": "",
+            "canonical_content": "",
+            "canonical_projection": {
+                "title": "",
+                "summary": "",
+                "person_specific_delta": "",
+                "domain_tags": [],
+                "transferable_application_contexts": [],
+                "origin_examples": [],
+                "problem_types": [],
+                "question_types": [],
+                "future_use_questions": [],
+            },
+            "reason": "事件与钩子是当前项目架构边界，应由 Route 2 治理",
+        }
+
+    strategy = UserKnowledgeGeneratedStrategy(
+        repository,
+        scope_directory=directory,
+        analyzer=analyzer,
+    )
+    engine = GeneratedProposalEngine(
+        repository,
+        {"user_distillation": strategy},
+    )
+    owner = principal()
+    receipt = process_one(
+        engine,
+        owner,
+        proposal(
+            directory,
+            proposal_id="reclassify-event-hook",
+            local_id="local-reclassify-event-hook",
+            content="# 事件与钩子\n\n钩子只是事件派发时机的一种情况。",
+            owner=owner,
+            anchor="event and hook distinction",
+        ),
+    )
+
+    assert receipt["outcome"] == "rejected"
+    assert receipt["route_decision_code"] == "reclassify"
+    assert receipt["canonical_resource_id"] == ""
+    assert repository.list_generated_route_assets(
+        owner,
+        route_scope="user_distillation",
+    )["items"] == []
+
+
+def test_central_evolve_updates_card_body_and_person_projection_together(
+    tmp_path: Path,
+) -> None:
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    directory = GovernedScopeDirectory(paths)
+    repository = CentralGeneratedAssetRepository(
+        paths,
+        scope_directory=directory,
+    )
+
+    def analyzer(
+        payload: dict[str, Any],
+        _max_completion_tokens: int,
+    ) -> dict[str, Any]:
+        if payload["current"] is None and not payload["candidates"]:
+            return new_analysis(payload)
+        projection = canonical_projection(payload)
+        projection.update(
+            {
+                "title": "跨项目低缺陷架构方法",
+                "summary": "先缩小状态空间，再分层验证边界和结果。",
+                "person_specific_delta": (
+                    "owner 会先主动缩小状态空间，再用分层质量门验证每个边界。"
+                ),
+                "transferable_application_contexts": [
+                    "Unity 架构设计",
+                    "后端状态机设计",
+                ],
+                "origin_examples": ["Unity 功能开发", "服务端状态流转"],
+                "future_use_questions": [
+                    "他设计复杂状态框架时怎样减少实现缺陷？"
+                ],
+            }
+        )
+        return {
+            "decision": "evolve",
+            "route_classification": "person_knowledge",
+            "candidate_canonical_resource_id": payload["candidates"][0][
+                "canonical_resource_id"
+            ],
+            "canonical_content": (
+                "# 跨项目低缺陷架构方法\n\n"
+                "先缩小状态空间，再分层验证边界和结果。"
+            ),
+            "canonical_projection": projection,
+            "reason": "第二个项目案例证明了稳定的跨项目人物方法",
+        }
+
+    strategy = UserKnowledgeGeneratedStrategy(
+        repository,
+        scope_directory=directory,
+        analyzer=analyzer,
+    )
+    engine = GeneratedProposalEngine(
+        repository,
+        {"user_distillation": strategy},
+    )
+    owner = principal()
+    first = process_one(
+        engine,
+        owner,
+        proposal(
+            directory,
+            proposal_id="projection-merge-first",
+            local_id="local-projection-merge-first",
+            content="# Unity 方法\n\n先约束依赖，再逐层验证。",
+            owner=owner,
+        ),
+    )
+    second = process_one(
+        engine,
+        owner,
+        proposal(
+            directory,
+            proposal_id="projection-merge-second",
+            local_id="local-projection-merge-second",
+            content="# 服务端状态机方法\n\n先缩小状态空间，再逐层验证。",
+            owner=owner,
+        ),
+    )
+    canonical_id = first["canonical_resource_id"]
+    manifest = repository.get_manifest(canonical_id)
+    exact = repository.read(
+        owner,
+        canonical_id,
+        exact_revision=second["accepted_canonical_revision"],
+        operation="full_text",
+    )
+
+    assert second["canonical_resource_id"] == canonical_id
+    assert manifest is not None
+    assert manifest["title"] == "跨项目低缺陷架构方法"
+    assert manifest["transferable_application_contexts"] == [
+        "Unity 架构设计",
+        "后端状态机设计",
+    ]
+    assert manifest["search_projection"]["person_specific_delta"] == (
+        "owner 会先主动缩小状态空间，再用分层质量门验证每个边界。"
+    )
+    assert "先缩小状态空间" in exact["content"]
 
 
 def test_central_llm_doctor_declares_user_governance_and_usage_roles() -> None:
@@ -1000,14 +1206,16 @@ def test_user_canonical_reserves_dynamic_output_for_complete_merge(
         [candidate],
     )
 
-    def analyzer(_payload: dict[str, Any], completion_limit: int) -> dict[str, Any]:
+    def analyzer(payload: dict[str, Any], completion_limit: int) -> dict[str, Any]:
         assert completion_limit == expected_limit
         return {
             "decision": "evolve",
+            "route_classification": "person_knowledge",
             "candidate_canonical_resource_id": candidate[
                 "canonical_resource_id"
             ],
             "canonical_content": merged,
+            "canonical_projection": canonical_projection(payload),
             "reason": "merge complete long-form cards",
         }
 
@@ -1045,8 +1253,10 @@ def test_same_owner_cross_endpoint_proposals_converge_and_cross_owner_never_merg
             return new_analysis(payload)
         return {
             "decision": "evolve",
+            "route_classification": "person_knowledge",
             "candidate_canonical_resource_id": payload["candidates"][0]["canonical_resource_id"],
             "canonical_content": payload["proposal"]["proposed_content_body"],
+            "canonical_projection": canonical_projection(payload),
             "reason": "same owner and method object",
         }
 
@@ -1241,8 +1451,10 @@ def test_user_semantic_decision_closes_exact_observed_target_contract(
         assert candidate["content"] == "# 方法\n\n先调研，再实现。"
         return {
             "decision": semantic_code,
+            "route_classification": "person_knowledge",
             "candidate_canonical_resource_id": candidate["canonical_resource_id"],
             "canonical_content": "# 方法\n\n合并精确观察到的候选版本。",
+            "canonical_projection": canonical_projection(payload),
             "reason": "semantic_target_contract_test",
         }
 
@@ -1318,6 +1530,7 @@ def test_user_semantic_decision_reruns_llm_when_observed_target_advances(
         observed_revisions.append(int(current["canonical_revision"]))
         return {
             "decision": "evolve",
+            "route_classification": "person_knowledge",
             "candidate_canonical_resource_id": current[
                 "canonical_resource_id"
             ],
@@ -1325,6 +1538,7 @@ def test_user_semantic_decision_reruns_llm_when_observed_target_advances(
                 str(current["content"])
                 + "\n\nPENDING_ENDPOINT_EVIDENCE"
             ),
+            "canonical_projection": canonical_projection(payload),
             "reason": "merge against exact current user card",
         }
 
@@ -1467,10 +1681,12 @@ def test_conflict_is_review_required_and_supersede_requires_owner_correction(tmp
             return new_analysis(payload)
         return {
             "decision": "conflict",
+            "route_classification": "person_knowledge",
             "candidate_canonical_resource_id": payload["candidates"][0][
                 "canonical_resource_id"
             ],
             "canonical_content": payload["proposal"]["proposed_content_body"],
+            "canonical_projection": canonical_projection(payload),
             "reason": "same phrase, incompatible method boundary",
         }
 

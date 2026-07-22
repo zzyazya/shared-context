@@ -76,6 +76,8 @@ def _claim(sidecar: LocalSidecar, claim_id: str, card_type: str) -> EvidenceClai
         evidence_mode="explicit_owner_statement",
         claim_basis="explicit_owner_statement",
         cluster_id=f"cluster-{claim_id}",
+        episode_id=f"episode-{claim_id}",
+        episode_slice_ref=f"safe-slice-{claim_id}",
         source_ref_id=f"source-{claim_id}",
         source_generation=1,
         source_range_class="message_cursor_range",
@@ -130,18 +132,29 @@ def _install_card(
     title: str = "Local method",
     summary: str = "",
     candidate_anchor: str = "local method",
+    resource_type: str = "user_method_playbook",
+    content_body: str = "",
+    person_specific_delta: str = "",
     work_domain: str = "technology",
     domain_tags: list[str] | None = None,
+    transferable_application_contexts: list[str] | None = None,
+    origin_examples: list[str] | None = None,
     problem_types: list[str] | None = None,
     question_types: list[str] | None = None,
     scope_applications: list[ScopeApplication] | None = None,
 ) -> tuple[KnowledgeCardDraft, Any]:
-    claim = _claim(sidecar, f"claim-{local_id}", "user_method_playbook")
-    body = f"## 步骤\n{marker}\n\n## 质量门\n使用精确版本验证。"
+    claim = _claim(sidecar, f"claim-{local_id}", resource_type)
+    default_body = (
+        f"## 步骤\n{marker}\n\n"
+        "## 质量门\n使用精确版本验证。\n\n"
+        "## 停止条件\n关键结果已经验证。\n\n"
+        "## 个人归属依据\nowner 在多个工作回合中重复采用该方法。"
+    )
+    body = content_body or default_body
     card = KnowledgeCardDraft(
         local_resource_id=local_id,
         owner_user_id=OWNER,
-        resource_type="user_method_playbook",
+        resource_type=resource_type,
         title=title,
         summary=summary or f"Reusable local method {marker}",
         work_domain=work_domain,
@@ -150,6 +163,14 @@ def _install_card(
         content_body=body,
         scope_applications=list(scope_applications or [_scope(sidecar)]),
         evidence_refs=[claim.claim_id],
+        transferable_application_contexts=list(
+            transferable_application_contexts or ["技术方法协作"]
+        ),
+        origin_examples=list(
+            origin_examples or [f"{title} 的实际工作记录"]
+        ),
+        person_specific_delta=person_specific_delta
+        or "owner 会把步骤、精确质量门和停止条件组合成稳定的工作方法。",
         domain_tags=list(domain_tags or [marker]),
         problem_types=list(problem_types or ["learn_new_framework"]),
         question_types=list(question_types or ["apply_method"]),
@@ -255,6 +276,152 @@ def test_local_only_card_is_maintained_searched_and_progressively_read(
     assert ranged["line_count"] == 2
     assert ranged["end_line"] == 2
     assert "content" not in ranged
+
+
+def test_consumption_interprets_exact_lexicon_context_without_returning_body(
+    tmp_path: Path,
+) -> None:
+    sidecar = _sidecar(tmp_path)
+    sidecar.team = UnavailableCentral()
+    body = """# 心流
+
+## 人物差异
+
+这里关注跨语境的连续理解和行动路径，不是普通的专注状态。
+
+## 核心含义
+
+减少理解和行动路径中的断点，并保持连续推进。
+
+## 语境义项
+
+### 技术文档
+
+阅读结构连续、有推导且不跳跃。
+
+**语境选择信号**
+
+- 正在评价章节结构和阅读路径
+
+**行动翻译**
+
+- 重排章节并补足概念前置和转场
+
+### 产品页面
+
+用户能自然理解当前状态、动作和下一步。
+
+**语境选择信号**
+
+- 正在评价页面操作路径
+
+**行动翻译**
+
+- 强化信息层级、默认路径和操作反馈
+
+## 常见误解
+
+- 不等于长时间专注或单纯视觉流畅
+
+## 边界与反例
+
+- 必要的风险确认不属于无意义打断
+
+## 行动翻译
+
+- 先定位理解或操作路径中的断点
+
+## 避免误解的澄清问题
+
+- 这里是在说文档阅读、页面操作还是 Agent 协作？
+"""
+    _install_card(
+        sidecar,
+        local_id="lcard-heart-flow",
+        title="心流",
+        summary="跨语境保持理解和行动连续。",
+        candidate_anchor="心流",
+        resource_type="user_lexicon_entry",
+        content_body=body,
+        person_specific_delta=(
+            "这里关注跨语境的连续理解和行动路径，不是普通的专注状态。"
+        ),
+        work_domain="production_collaboration",
+        problem_types=["interpret_owner_expression"],
+        question_types=["interpret_expression"],
+    )
+    sidecar.local_user_handbook.maintenance_rebuild_if_needed(OWNER)
+
+    result = sidecar.consume_user_handbook(
+        OWNER,
+        question_type="interpret_expression",
+        text="他说这个技术文档没有心流，我应该怎么改？",
+        terms=["心流"],
+    )
+
+    assert result["status"] == "partial"
+    assert result["answer_schema"] == (
+        "user_handbook_interpret_expression.v1"
+    )
+    assert result["answer"]["selected_contexts"] == ["技术文档"]
+    assert result["answer"]["recommended_actions"] == [
+        "重排章节并补足概念前置和转场",
+        "先定位理解或操作路径中的断点",
+    ]
+    assert result["raw_card_body_returned"] is False
+    assert "content" not in result
+    assert result["evidence_contract"]["must_not_speak_as_owner"] is True
+
+
+def test_consumption_returns_unknown_and_clarification_without_owner_evidence(
+    tmp_path: Path,
+) -> None:
+    sidecar = _sidecar(tmp_path)
+    sidecar.team = UnknownCentral()
+
+    result = sidecar.consume_user_handbook(
+        OWNER,
+        question_type="collaborate_with",
+        text="他说先停，我现在应该做什么？",
+    )
+
+    assert result["status"] == "unknown"
+    assert result["answer"] == {}
+    assert result["clarification_questions"]
+    assert result["raw_evidence_read"] is False
+
+
+def test_local_origin_examples_do_not_drive_recall(
+    tmp_path: Path,
+) -> None:
+    sidecar = _sidecar(tmp_path)
+    sidecar.team = UnknownCentral()
+    _install_card(
+        sidecar,
+        local_id="lcard-origin-not-recall",
+        marker="PERSON_METHOD_SIGNAL",
+        title="低心智知识质量评估法",
+        summary="按人物差异和行动价值筛选长期工作知识。",
+        candidate_anchor="low cognitive knowledge quality review",
+        transferable_application_contexts=["团队知识质量治理"],
+        origin_examples=["共享上下文", "Route 3"],
+        problem_types=["knowledge_quality"],
+    )
+    sidecar.local_user_handbook.maintenance_rebuild_if_needed(OWNER)
+
+    by_origin = sidecar.search_user_handbook(OWNER, text="Route 3")
+    by_transferable_context = sidecar.search_user_handbook(
+        OWNER,
+        text="团队知识质量治理",
+    )
+
+    assert by_origin["status"] == "unknown"
+    assert by_origin["results"] == []
+    assert by_transferable_context["status"] == "ok"
+    assert by_transferable_context["results"][0]["origin_examples"] == [
+        "共享上下文",
+        "Route 3",
+    ]
 
 
 def test_attached_canonical_base_remains_local_when_central_is_unavailable(
@@ -443,7 +610,7 @@ def test_local_handbook_v1_state_fails_closed_then_maintenance_rebuilds_v2(
     assert unavailable["status"] == "unknown"
     assert unavailable["reason"] == "local_handbook_search_index_unavailable"
     assert maintained["status"] == "rebuilt"
-    assert maintained["schema_version"] == "local_user_handbook_index.v3"
+    assert maintained["schema_version"] == "local_user_handbook_index.v5"
     assert available["status"] == "ok"
 
 
@@ -762,7 +929,7 @@ def test_six_real_questions_rank_the_right_owner_card_first(
             "candidate_anchor": "心流",
             "work_domain": "production_collaboration",
             "problem_types": ["communication_friction"],
-            "question_types": ["explain_term"],
+            "question_types": ["interpret_expression"],
         },
         {
             "local_id": "lcard-unity",
@@ -790,7 +957,7 @@ def test_six_real_questions_rank_the_right_owner_card_first(
             "candidate_anchor": "舒适的美术调性",
             "work_domain": "art",
             "problem_types": ["align_art_direction"],
-            "question_types": ["explain_term"],
+            "question_types": ["interpret_expression"],
         },
         {
             "local_id": "lcard-research",
@@ -817,10 +984,10 @@ def test_six_real_questions_rank_the_right_owner_card_first(
     sidecar.local_user_handbook.maintenance_rebuild_if_needed(OWNER)
 
     questions = [
-        ("小张说心流是什么意思？", "explain_term", [], "lcard-heart"),
+        ("小张说心流是什么意思？", "interpret_expression", [], "lcard-heart"),
         ("他怎样设计 Unity 架构来减少 Bug？", "apply_method", ["reduce_implementation_defects"], "lcard-unity"),
         ("我想照着他的技术学习方法学一个新框架。", "apply_method", ["learn_new_framework"], "lcard-learning"),
-        ("他说舒适的美术调性，具体看什么？", "explain_term", ["align_art_direction"], "lcard-art-tone"),
+        ("他说舒适的美术调性，具体看什么？", "interpret_expression", ["align_art_direction"], "lcard-art-tone"),
         ("他做功能前怎样进行横向和纵向调研？", "apply_method", ["research_new_feature"], "lcard-research"),
         ("和他做方案评审时怎样沟通和确认？", "collaborate_with", ["review_with_owner"], "lcard-collaboration"),
     ]

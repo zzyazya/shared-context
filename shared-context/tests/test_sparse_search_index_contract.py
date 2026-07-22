@@ -229,7 +229,7 @@ def test_handbook_index_does_not_copy_terms_for_each_acl_partition(
                     "summary": "summarynoiseunique",
                     "surface_terms": ["心流"],
                     "domain_tags": ["product"],
-                    "question_types": ["explain_term"],
+                    "question_types": ["interpret_expression"],
                     "lexical_terms": ["心流"],
                 },
             }

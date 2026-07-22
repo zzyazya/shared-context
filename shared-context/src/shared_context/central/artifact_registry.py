@@ -6886,11 +6886,6 @@ def _artifact_search_recall_fields(
         [
             projection.get("central_directory_class", ""),
         ],
-        [
-            content_index.get("summary", ""),
-            source_index.get("summary", ""),
-            projection.get("central_recommend_reason", ""),
-        ],
     ]
 
 
@@ -6907,7 +6902,6 @@ def _design_artifact_member_search_signals(
         signals.append(
             [
                 raw_member.get("title", ""),
-                raw_member.get("summary", ""),
                 raw_member.get("document_role", ""),
                 raw_member.get("lifecycle_state", ""),
                 raw_member.get("binding_display", ""),

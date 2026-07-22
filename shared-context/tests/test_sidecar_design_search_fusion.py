@@ -190,9 +190,9 @@ def test_exact_route1_local_and_canonical_candidates_fuse_to_local_primary() -> 
     assert candidate["candidate_identity"] == (
         "exact_local_artifact_with_canonical_governance"
     )
-    assert candidate["central_read_fallback"]["resource_id"] == "cview_exact"
-    assert candidate["central_read_fallback"]["exact_selector"]["plane"] == (
-        "artifact"
+    assert "central_read_fallback" not in candidate
+    assert candidate["canonical_governance"]["canonical_view_id"] == (
+        "cview_exact"
     )
     assert "exact_selector" not in candidate
     assert candidate["rank_sources"] == [
@@ -278,7 +278,6 @@ def test_current_design_member_prefers_exact_local_aview_when_available() -> Non
     assert member["preferred_read"] == {
         "resource_id": "aview_exact",
         "read_path": "local_agent_file_tools_preferred",
-        "central_fallback_resource_id": "cview_exact",
         "requires_exact_local_binding": True,
     }
     assert member["exact_selector"] == selector

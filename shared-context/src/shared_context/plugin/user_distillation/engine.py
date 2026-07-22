@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from difflib import SequenceMatcher
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -21,7 +22,10 @@ from ...contracts.models import ContextEvent, Identity, LocalPolicies, Workspace
 from ...contracts.utils import make_id, now_iso, sha256_text, stable_id, to_plain
 from ..plugin_llm import PluginLLMError
 from ..conversation_identity import LOGICAL_CONVERSATION_CLUSTER_PREFIX
-from ..conversation_runtime import USER_WORK_ANCHOR_PROFILE
+from ..conversation_runtime import (
+    USER_WORK_ANCHOR_PROFILE,
+    history_triage_retry_at,
+)
 from ..event_definitions import is_hook_observation_event
 from ..llm_budget import (
     LLMDeadlineExceeded,
@@ -29,21 +33,24 @@ from ..llm_budget import (
     LLMStartWindowInsufficient,
     assert_llm_start_window,
     charge_active_llm_call,
+    llm_provider_slot,
 )
 from ..lease_heartbeat import LeaseLostError
 from ..generated_assets.proposals import proposal_payload_hash
 from ..state import LocalState
 from .admission import (
-    MAX_ADMISSION_OUTPUT_CHARS,
     MAX_CARD_BODY_CHARS,
     MAX_DEEP_CARDS,
+    automatic_history_rejection_reason,
     build_admission_alias_request,
     deterministic_candidate_identity,
     deterministic_rejection_reason,
     restore_admission_output_aliases,
+    safe_future_use_questions,
     validate_admission_batch,
     validate_deep_cards_batch,
     validate_user_llm_output_limits,
+    restore_deep_output_aliases,
 )
 from .llm import (
     UserDistillationLLM,
@@ -72,17 +79,32 @@ from .storage import (
 
 
 USER_DISTILLATION_LOOKBACK_DAYS = 30
-USER_DISTILLATION_DURABLE_TIME_SLICE_SECONDS = 150.0
+USER_DISTILLATION_DURABLE_TIME_SLICE_SECONDS = 240.0
 USER_DISTILLATION_ROUTE_SCOPE = "user_distillation"
+USER_HISTORY_TRIAGE_BATCH_SIZE = 12
+USER_HISTORY_TRIAGE_CONCURRENCY = 2
 ADMISSION_SAFE_SLICE_CHARS = 800
-OWNER_TURN_SAFE_SLICE_CHARS = 66_000
+OWNER_TURN_SAFE_SLICE_CHARS = 3_200
+ADMISSION_PROMPT_EXISTING_CANDIDATE_LIMIT = 8
 ADMISSION_MAX_SAFE_SLICES = 128
 ADMISSION_MAX_ANCHORS_PER_CALL = 8
-ADMISSION_MAX_INPUT_TOKENS_PER_CALL = 18_000
-ADMISSION_MAX_PARALLEL_CALLS = 2
+ADMISSION_MAX_INPUT_TOKENS_PER_CALL = 22_000
+ADMISSION_MAX_PARALLEL_CALLS = 3
+USER_DEEP_PROJECTION_CONCURRENCY = 3
+DEEP_MAX_INPUT_TOKENS_PER_CALL = 22_000
+DEEP_MAX_ADMISSIONS_PER_CALL = 8
+DEEP_ARTIFACT_CANDIDATE_LIMIT = 2
+USER_ARTIFACT_CANDIDATE_LIMIT = 6
+USER_ARTIFACT_SAFE_EXCERPT_CHARS = 1_200
 PROJECTED_MESSAGE_LIMIT = 100
 PROJECTED_OWNER_TEXT_LIMIT = 64_000
 PROJECTED_CONTEXT_TEXT_LIMIT = 1_200
+
+
+class UserDistillationContinuationRequired(RuntimeError):
+    """The current bounded pass committed progress and should resume promptly."""
+
+
 USER_DISTILLATION_SUBSCRIPTIONS = frozenset(
     {
         "workspace_enabled",
@@ -112,6 +134,19 @@ USER_DISTILLATION_RETRYABLE_ERRORS = (
 )
 
 
+class PreparedAdmissionBatch(dict[str, list[AdmissionDecision]]):
+    """Completed projections plus projection-scoped transient shard failures."""
+
+    def __init__(
+        self,
+        values: Mapping[str, list[AdmissionDecision]] | None = None,
+        *,
+        failures: Mapping[str, Exception] | None = None,
+    ) -> None:
+        super().__init__(values or {})
+        self.failures = dict(failures or {})
+
+
 class ConversationGovernancePort(Protocol):
     def ensure_adoption(
         self,
@@ -121,6 +156,7 @@ class ConversationGovernancePort(Protocol):
         workspace: WorkspaceRecord,
         lookback_days: int,
         policy_epoch: str,
+        boundary_at: str,
         execution_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]: ...
 
@@ -159,6 +195,53 @@ class ConversationGovernancePort(Protocol):
         workspace_id: str,
         limit: int,
     ) -> list[dict[str, Any]]: ...
+
+    def due_history_triage_work(
+        self,
+        *,
+        route_scope: str,
+        owner_user_id: str,
+        workspace_id: str,
+    ) -> dict[str, Any]: ...
+
+    def claim_history_triage_batch(
+        self,
+        *,
+        route_scope: str,
+        owner_user_id: str,
+        workspace_id: str,
+        limit: int,
+    ) -> list[dict[str, Any]]: ...
+
+    def commit_history_triage(
+        self,
+        *,
+        route_scope: str,
+        binding_id: str,
+        lease_token: str,
+        preview_digest: str,
+        decision: str,
+        reason: str,
+    ) -> dict[str, Any]: ...
+
+    def defer_history_triage(
+        self,
+        *,
+        route_scope: str,
+        binding_id: str,
+        lease_token: str,
+        reason: str,
+        retry_at: str,
+    ) -> None: ...
+
+    def continue_history_triage(
+        self,
+        *,
+        route_scope: str,
+        binding_id: str,
+        lease_token: str,
+        retry_at: str,
+    ) -> None: ...
 
     def validate_claimed_projection(
         self,
@@ -289,7 +372,8 @@ class UserDistillationRouteEngine:
     route_scope = USER_DISTILLATION_ROUTE_SCOPE
     subscriptions = USER_DISTILLATION_SUBSCRIPTIONS
     durable_time_slice_seconds = USER_DISTILLATION_DURABLE_TIME_SLICE_SECONDS
-    durable_minimum_start_seconds = 150.0
+    durable_minimum_start_seconds = 125.0
+    durable_concurrency_safe = True
 
     def __init__(
         self,
@@ -378,6 +462,7 @@ class UserDistillationRouteEngine:
             workspace=workspace,
             lookback_days=USER_DISTILLATION_LOOKBACK_DAYS,
             policy_epoch=policy_epoch(policies, workspace),
+            boundary_at=event.created_at,
             execution_guard=guard,
         )
         guard()
@@ -472,6 +557,12 @@ class UserDistillationRouteEngine:
                     "llm_calls": 0,
                 },
             }
+        history_triage = self._drain_history_triage_batch(
+            identity,
+            workspace,
+            execution_guard=guard,
+        )
+        guard()
         batch = self.conversation_runtime.claim_projection_batch(
             route_scope=self.route_scope,
             owner_user_id=identity.user_id,
@@ -496,6 +587,7 @@ class UserDistillationRouteEngine:
             "marker": marker,
             "retention": retention,
             "reconcile": reconciliation,
+            "history_triage": history_triage,
             "processed": drained["processed"],
             "deferred": drained["deferred"],
             "continuations": drained["continuations"],
@@ -508,6 +600,196 @@ class UserDistillationRouteEngine:
                 "claimed": len(batch),
                 "llm_cycle_id": cycle_id,
             },
+        }
+
+    def _drain_history_triage_batch(
+        self,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        *,
+        execution_guard: Callable[[], None],
+    ) -> dict[str, Any]:
+        """Screen native history summaries before any owner-turn Admission."""
+
+        due = self.conversation_runtime.due_history_triage_work(
+            route_scope=self.route_scope,
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+        )
+        due_count = int(due.get("due_count", 0) or 0)
+        if not due_count:
+            return {"status": "idle", "due": due, "processed": []}
+        batch: list[dict[str, Any]] = []
+        try:
+            assert_llm_start_window(
+                user_distillation_llm_timeout_seconds() + 5.0
+            )
+            batch = self.conversation_runtime.claim_history_triage_batch(
+                route_scope=self.route_scope,
+                owner_user_id=identity.user_id,
+                workspace_id=workspace.workspace_id,
+                limit=min(
+                    USER_HISTORY_TRIAGE_BATCH_SIZE
+                    * USER_HISTORY_TRIAGE_CONCURRENCY,
+                    due_count,
+                ),
+            )
+            if not batch:
+                return {
+                    "status": "idle",
+                    "due": due,
+                    "processed": [],
+                    "reason": "history_triage_claim_race",
+                }
+            shards = [
+                batch[index : index + USER_HISTORY_TRIAGE_BATCH_SIZE]
+                for index in range(
+                    0,
+                    len(batch),
+                    USER_HISTORY_TRIAGE_BATCH_SIZE,
+                )
+            ]
+            shard_results: dict[int, list[dict[str, str]]] = {}
+            shard_errors: dict[int, Exception] = {}
+            with ThreadPoolExecutor(
+                max_workers=min(
+                    USER_HISTORY_TRIAGE_CONCURRENCY,
+                    len(shards),
+                ),
+                thread_name_prefix="user-history-triage",
+            ) as executor:
+                future_by_index = {}
+                for shard_index, shard in enumerate(shards):
+                    context = copy_context()
+                    future = executor.submit(
+                        context.run,
+                        self.llm.triage_history_windows,
+                        shard,
+                    )
+                    future_by_index[future] = shard_index
+                for future in as_completed(future_by_index):
+                    shard_index = future_by_index[future]
+                    try:
+                        shard_results[shard_index] = future.result()
+                    except Exception as exc:
+                        shard_errors[shard_index] = exc
+
+            processed: list[dict[str, Any]] = []
+            deferred: list[dict[str, Any]] = []
+            continued: list[dict[str, Any]] = []
+            for shard_index, shard in enumerate(shards):
+                error = shard_errors.get(shard_index)
+                if isinstance(error, LeaseLostError):
+                    raise error
+                if isinstance(error, LLMStartWindowInsufficient):
+                    continued.append(
+                        self._continue_history_triage_batch(shard, due)
+                    )
+                    continue
+                if error is not None:
+                    deferred.append(
+                        self._defer_history_triage_batch(
+                            shard,
+                            due,
+                            error,
+                        )
+                    )
+                    continue
+                claimed_by_id = {
+                    str(item["binding_id"]): item for item in shard
+                }
+                for result in shard_results.get(shard_index, []):
+                    execution_guard()
+                    claimed = claimed_by_id[str(result["binding_id"])]
+                    processed.append(
+                        self.conversation_runtime.commit_history_triage(
+                            route_scope=self.route_scope,
+                            binding_id=str(result["binding_id"]),
+                            lease_token=str(claimed["lease_token"]),
+                            preview_digest=str(result["preview_digest"]),
+                            decision=str(result["decision"]),
+                            reason=str(result["reason"]),
+                        )
+                    )
+            return {
+                "status": (
+                    "partial"
+                    if deferred
+                    else "continued"
+                    if continued
+                    else "ok"
+                ),
+                "due": due,
+                "processed": processed,
+                "deferred_shards": deferred,
+                "continued_shards": continued,
+                "llm_concurrency": len(shards),
+            }
+        except LLMStartWindowInsufficient:
+            return {
+                "status": "continued",
+                "due": due,
+                "processed": [],
+                "reason": "insufficient_history_triage_llm_start_window",
+            }
+        except LeaseLostError:
+            raise
+        except Exception as exc:
+            return self._defer_history_triage_batch(batch, due, exc)
+
+    def _defer_history_triage_batch(
+        self,
+        batch: list[dict[str, Any]],
+        due: dict[str, Any],
+        error: Exception,
+    ) -> dict[str, Any]:
+        failure_class, failure_code = classify_user_route_failure(error)
+        reason = f"{failure_class}:{failure_code}"
+        retry_times: list[str] = []
+        for claimed in batch:
+            try:
+                retry_at = history_triage_retry_at(
+                    int(claimed.get("triage_attempts", 1) or 1)
+                )
+                self.conversation_runtime.defer_history_triage(
+                    route_scope=self.route_scope,
+                    binding_id=str(claimed.get("binding_id", "")),
+                    lease_token=str(claimed.get("lease_token", "")),
+                    reason=reason,
+                    retry_at=retry_at,
+                )
+                retry_times.append(retry_at)
+            except Exception:
+                pass
+        return {
+            "status": "retryable",
+            "due": due,
+            "processed": [],
+            "reason": reason,
+            "retry_at": min(retry_times, default=""),
+        }
+
+    def _continue_history_triage_batch(
+        self,
+        batch: list[dict[str, Any]],
+        due: dict[str, Any],
+    ) -> dict[str, Any]:
+        retry_at = (
+            datetime.now(timezone.utc) + timedelta(seconds=1)
+        ).astimezone().isoformat(timespec="seconds")
+        for claimed in batch:
+            self.conversation_runtime.continue_history_triage(
+                route_scope=self.route_scope,
+                binding_id=str(claimed.get("binding_id", "")),
+                lease_token=str(claimed.get("lease_token", "")),
+                retry_at=retry_at,
+            )
+        return {
+            "status": "continued",
+            "due": due,
+            "processed": [],
+            "reason": "insufficient_history_triage_llm_start_window",
+            "retry_at": retry_at,
         }
 
     def drain_due_work(
@@ -539,30 +821,62 @@ class UserDistillationRouteEngine:
             execution_guard=guard,
         )
         guard()
-        due_inspector = getattr(
-            self.conversation_runtime,
-            "due_projection_work",
-            None,
+        triage_due = self.conversation_runtime.due_history_triage_work(
+            route_scope=self.route_scope,
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
         )
-        if due_inspector is None:
-            raise RuntimeError("conversation_due_work_interface_required")
-        due = due_inspector(
+        due = self.conversation_runtime.due_projection_work(
             route_scope=self.route_scope,
             owner_user_id=identity.user_id,
             workspace_id=workspace.workspace_id,
         )
         guard()
-        if int(due.get("due_count", 0)) <= 0:
+        triage_result: dict[str, Any] = {
+            "status": "idle",
+            "due": triage_due,
+            "processed": [],
+        }
+        # Formal Admission/deep extraction is already unlocked work. Do not
+        # spend its provider runway on discovering more candidates first.
+        if (
+            int(due.get("due_count", 0) or 0) <= 0
+            and int(triage_due.get("due_count", 0) or 0) > 0
+        ):
+            triage_result = self._drain_history_triage_batch(
+                identity,
+                workspace,
+                execution_guard=guard,
+            )
+            guard()
+            due = self.conversation_runtime.due_projection_work(
+                route_scope=self.route_scope,
+                owner_user_id=identity.user_id,
+                workspace_id=workspace.workspace_id,
+            )
+        triage_after = self.conversation_runtime.due_history_triage_work(
+            route_scope=self.route_scope,
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+        )
+        if int(due.get("due_count", 0) or 0) <= 0:
             return {
                 "status": "idle",
                 "route_scope": self.route_scope,
-                "due": due,
+                "due": {
+                    "history_triage": triage_due,
+                    "projections": due,
+                },
+                "history_triage": triage_result,
                 "logical_cluster_repairs": cluster_repairs,
                 "processed": [],
                 "deferred": [],
                 "continuations": [],
                 "failed": [],
-                "runnable_backlog": False,
+                "runnable_backlog": bool(
+                    int(triage_after.get("due_count", 0) or 0)
+                    or triage_result.get("status") == "continued"
+                ),
             }
         batch = self.conversation_runtime.claim_projection_batch(
             route_scope=self.route_scope,
@@ -582,7 +896,12 @@ class UserDistillationRouteEngine:
             ),
             execution_guard=guard,
         )
-        due_after = due_inspector(
+        due_after = self.conversation_runtime.due_projection_work(
+            route_scope=self.route_scope,
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+        )
+        triage_after = self.conversation_runtime.due_history_triage_work(
             route_scope=self.route_scope,
             owner_user_id=identity.user_id,
             workspace_id=workspace.workspace_id,
@@ -590,13 +909,22 @@ class UserDistillationRouteEngine:
         return {
             **drained,
             "route_scope": self.route_scope,
-            "due": due,
+            "due": {
+                "history_triage": triage_due,
+                "projections": due,
+            },
+            "history_triage": triage_result,
             "claimed": len(batch),
             "logical_cluster_repairs": cluster_repairs,
-            "remaining_due": due_after,
+            "remaining_due": {
+                "history_triage": triage_after,
+                "projections": due_after,
+            },
             "runnable_backlog": bool(
-                int(due_after.get("due_count", 0) or 0)
+                int(triage_after.get("due_count", 0) or 0)
+                or int(due_after.get("due_count", 0) or 0)
                 or drained.get("continuations")
+                or triage_result.get("status") == "continued"
             ),
         }
 
@@ -616,6 +944,7 @@ class UserDistillationRouteEngine:
         continuations: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
         prepared: dict[str, list[AdmissionDecision]] = {}
+        preparation_failures: dict[str, Exception] = {}
         active_batch = list(batch)
         if active_batch:
             try:
@@ -623,12 +952,16 @@ class UserDistillationRouteEngine:
                     active_batch,
                     execution_guard=guard,
                 ) as admission_guard:
-                    prepared = self._prepare_batch_admissions(
+                    prepared_batch = self._prepare_batch_admissions(
                         active_batch,
                         principal=principal,
                         workspace=workspace,
                         cycle_id=cycle_id,
                         execution_guard=admission_guard,
+                    )
+                    prepared = dict(prepared_batch)
+                    preparation_failures = dict(
+                        getattr(prepared_batch, "failures", {})
                     )
             except LeaseLostError:
                 raise
@@ -670,6 +1003,28 @@ class UserDistillationRouteEngine:
                 if digest in prepared:
                     ready_batch.append(projection)
                     continue
+                preparation_error = preparation_failures.get(digest)
+                if isinstance(preparation_error, LLMStartWindowInsufficient):
+                    continuations.append(
+                        self._continue_projection(
+                            projection,
+                            principal=principal,
+                            reason="llm_start_window_insufficient",
+                        )
+                    )
+                    continue
+                if isinstance(
+                    preparation_error,
+                    USER_DISTILLATION_RETRYABLE_ERRORS,
+                ):
+                    deferred.append(
+                        self._defer_projection(
+                            projection,
+                            principal=principal,
+                            error=preparation_error,
+                        )
+                    )
+                    continue
                 continuations.append(
                     self._continue_projection(
                         projection,
@@ -678,58 +1033,57 @@ class UserDistillationRouteEngine:
                     )
                 )
             active_batch = ready_batch
-        for index, projection in enumerate(active_batch):
-            guard()
-            try:
-                with self.conversation_runtime.projection_batch_lease(
-                    active_batch[index:],
-                    execution_guard=guard,
-                ) as projection_guard:
-                    processed.append(
-                        self.process_projection(
-                            projection,
-                            principal=principal,
-                            workspace=workspace,
-                            policies=policies,
-                            cycle_id=cycle_id,
-                            prepared_decisions=prepared.get(
-                                str(
-                                    projection.get(
-                                        "projection_digest",
-                                        "",
-                                    )
+        if active_batch:
+            outcomes: dict[int, tuple[str, dict[str, Any]]] = {}
+            with ThreadPoolExecutor(
+                max_workers=min(
+                    USER_DEEP_PROJECTION_CONCURRENCY,
+                    len(active_batch),
+                ),
+                thread_name_prefix="user-deep-projection",
+            ) as executor:
+                future_by_index = {}
+                for index, projection in enumerate(active_batch):
+                    context = copy_context()
+                    future = executor.submit(
+                        context.run,
+                        self._process_claimed_projection_outcome,
+                        projection,
+                        principal=principal,
+                        workspace=workspace,
+                        policies=policies,
+                        cycle_id=cycle_id,
+                        prepared_decisions=prepared.get(
+                            str(
+                                projection.get(
+                                    "projection_digest",
+                                    "",
                                 )
-                            ),
-                            execution_guard=projection_guard,
-                        )
+                            )
+                        ),
+                        execution_guard=guard,
                     )
-            except LeaseLostError:
-                raise
-            except LLMStartWindowInsufficient:
-                continuations.append(
-                    self._continue_projection(
-                        projection,
-                        principal=principal,
-                        reason="llm_start_window_insufficient",
+                    future_by_index[future] = index
+                for future in as_completed(future_by_index):
+                    outcomes[future_by_index[future]] = future.result()
+
+            # Commit order in the returned summary remains deterministic even
+            # though provider calls and independent SQLite transactions run
+            # concurrently.
+            for index in range(len(active_batch)):
+                kind, value = outcomes[index]
+                if kind == "processed":
+                    processed.append(value)
+                elif kind == "deferred":
+                    deferred.append(value)
+                elif kind == "continued":
+                    continuations.append(value)
+                elif kind == "failed":
+                    failed.append(value)
+                else:
+                    raise UserDistillationConflict(
+                        "projection_batch_outcome_invalid"
                     )
-                )
-            except USER_DISTILLATION_RETRYABLE_ERRORS as exc:
-                deferred.append(
-                    self._defer_projection(
-                        projection,
-                        principal=principal,
-                        error=exc,
-                    )
-                )
-            except UserDistillationConflict:
-                failed.append(
-                    self._defer_projection(
-                        projection,
-                        principal=principal,
-                        failure_class="internal",
-                        failure_code="durable_state_conflict",
-                    )
-                )
         status = (
             "failed"
             if failed
@@ -751,6 +1105,77 @@ class UserDistillationRouteEngine:
                 "failed": len(failed),
             },
         }
+
+    def _process_claimed_projection_outcome(
+        self,
+        projection: dict[str, Any],
+        *,
+        principal: AuthenticatedPrincipal,
+        workspace: WorkspaceRecord,
+        policies: LocalPolicies,
+        cycle_id: str,
+        prepared_decisions: list[AdmissionDecision] | None,
+        execution_guard: Callable[[], None],
+    ) -> tuple[str, dict[str, Any]]:
+        """Process one independent projection behind its own lease heartbeat."""
+
+        execution_guard()
+        try:
+            with self.conversation_runtime.projection_batch_lease(
+                [projection],
+                execution_guard=execution_guard,
+            ) as projection_guard:
+                return (
+                    "processed",
+                    self.process_projection(
+                        projection,
+                        principal=principal,
+                        workspace=workspace,
+                        policies=policies,
+                        cycle_id=cycle_id,
+                        prepared_decisions=prepared_decisions,
+                        execution_guard=projection_guard,
+                    ),
+                )
+        except LeaseLostError:
+            raise
+        except LLMStartWindowInsufficient:
+            return (
+                "continued",
+                self._continue_projection(
+                    projection,
+                    principal=principal,
+                    reason="llm_start_window_insufficient",
+                ),
+            )
+        except UserDistillationContinuationRequired as exc:
+            return (
+                "continued",
+                self._continue_projection(
+                    projection,
+                    principal=principal,
+                    reason=str(exc),
+                ),
+            )
+        except USER_DISTILLATION_RETRYABLE_ERRORS as exc:
+            return (
+                "deferred",
+                self._defer_projection(
+                    projection,
+                    principal=principal,
+                    error=exc,
+                ),
+            )
+        except UserDistillationConflict:
+            return (
+                "failed",
+                self._defer_projection(
+                    projection,
+                    principal=principal,
+                    failure_class="internal",
+                    failure_code="durable_state_conflict",
+                ),
+            )
 
     def _drain_logical_cluster_repairs(
         self,
@@ -817,8 +1242,10 @@ class UserDistillationRouteEngine:
         processing_unit_id = str(
             projection.get("processing_unit_id", "")
         )
+        failure_detail_code = ""
         if error is not None:
             failure_class, failure_code = classify_user_route_failure(error)
+            failure_detail_code = user_route_failure_detail_code(error)
         processing = self.store.get_processing_unit(processing_unit_id)
         attempt_count = int(
             (processing or {}).get("payload", {}).get("retry_attempts", 0) or 0
@@ -837,6 +1264,7 @@ class UserDistillationRouteEngine:
             processing_unit_id,
             failure_class=failure_class,
             failure_code=failure_code,
+            failure_detail_code=failure_detail_code,
             retry_at=retry_at,
             retry_attempts=attempt_count + 1,
         )
@@ -851,6 +1279,7 @@ class UserDistillationRouteEngine:
             "processing_unit_id": processing_unit_id,
             "failure_class": failure_class,
             "failure_code": failure_code,
+            "failure_detail_code": failure_detail_code,
             "retry_at": retry_at,
         }
 
@@ -1099,7 +1528,7 @@ class UserDistillationRouteEngine:
                     decision.status == "unbound_work_candidate"
                     and bool(decision.missing_evidence)
                     and set(decision.missing_evidence).issubset(
-                        {"owner_specific", "reuse_horizon"}
+                        LOW_FRICTION_TEAM_HANDBOOK_GAPS
                     )
                     and threshold_met
                 )
@@ -1152,7 +1581,7 @@ class UserDistillationRouteEngine:
             )
             effective_missing = list(decision.missing_evidence)
             if eligible_types and set(effective_missing).issubset(
-                {"owner_specific", "reuse_horizon"}
+                LOW_FRICTION_TEAM_HANDBOOK_GAPS
             ):
                 effective_missing = []
             self.store.upsert_knowledge_candidate(
@@ -1177,6 +1606,32 @@ class UserDistillationRouteEngine:
                             *decision.card_types,
                         }
                     ),
+                    "semantic_match_terms": sorted(
+                        {
+                            *[
+                                str(item)
+                                for item in existing_knowledge_candidate.get(
+                                    "semantic_match_terms", []
+                                )
+                                if str(item)
+                            ],
+                            *decision.semantic_match_terms,
+                        }
+                    )[:24],
+                    "future_use_questions": list(
+                        dict.fromkeys(
+                            [
+                                *[
+                                    str(item)
+                                    for item in existing_knowledge_candidate.get(
+                                        "future_use_questions", []
+                                    )
+                                    if str(item)
+                                ],
+                                *decision.future_use_questions,
+                            ]
+                        )
+                    )[:10],
                     "missing_evidence": effective_missing,
                     "state": (
                         "ready_for_extraction"
@@ -1266,6 +1721,20 @@ class UserDistillationRouteEngine:
             execution_guard=guard,
         )
         guard()
+        if not cards:
+            return self._complete_projection(
+                processing_unit_id,
+                lease_token,
+                receipts,
+                {
+                    "processing_unit_id": processing_unit_id,
+                    "status": "deep_candidates_filtered",
+                    "cards": [],
+                    "anchors": [item.anchor_id for item in eligible],
+                    "receipts": receipts,
+                },
+                execution_guard=guard,
+            )
         resolve_card_relations(cards, candidates)
         self._materialize_cards(
             cards,
@@ -1313,7 +1782,9 @@ class UserDistillationRouteEngine:
         stored_cards = payload.get("deep_cards")
         if isinstance(stored_cards, list):
             cards = [knowledge_card_from_dict(item) for item in stored_cards]
-            if not cards:
+            if not cards and not bool(
+                payload.get("deep_terminal_no_cards", False)
+            ):
                 raise UserDistillationConflict("deep_recorded_cards_missing")
             for card in cards:
                 card.validate()
@@ -1349,6 +1820,7 @@ class UserDistillationRouteEngine:
         effect_keys: set[str] = set()
         covered_anchor_ids: set[str] = set()
         shard_cards: list[KnowledgeCardDraft] = []
+        semantic_rejections: list[dict[str, str]] = []
         for effect in self.store.list_llm_effects_for_processing_unit(
             processing_unit_id,
             owner_user_id=principal.user_id,
@@ -1356,23 +1828,30 @@ class UserDistillationRouteEngine:
         ):
             operation_key = str(effect["operation_key"])
             effect_keys.add(operation_key)
-            replay_cards, replayed_anchors = self._replay_deep_effect(
+            (
+                replay_cards,
+                replayed_anchors,
+                replayed_rejections,
+            ) = self._replay_deep_effect(
                 operation_key,
                 principal.user_id,
             )
             shard_cards.extend(replay_cards)
             covered_anchor_ids.update(replayed_anchors)
+            semantic_rejections.extend(replayed_rejections)
 
         allowed_anchor_ids = {item.anchor_id for item in admissions}
         if not covered_anchor_ids.issubset(allowed_anchor_ids):
             raise UserDistillationConflict(
                 "deep_shard_anchor_outside_current_admissions"
             )
-        remaining = [
+        remaining = self._prioritize_deep_admissions(
+            [
             item
             for item in admissions
             if item.anchor_id not in covered_anchor_ids
-        ]
+            ]
+        )
         if remaining:
             (
                 selected,
@@ -1409,62 +1888,77 @@ class UserDistillationRouteEngine:
                     "deep_covered_anchor_count": len(covered_anchor_ids),
                 },
             )
+            completion_limit = self._reserved_completion_limit(
+                reservation_id
+            )
             try:
                 guard()
-                completion_limit = self._reserved_completion_limit(
-                    reservation_id
-                )
-                self._charge_active_llm_or_defer(
-                    task="user_knowledge_deep_extraction.v1",
-                    reservation_id=reservation_id,
-                )
-                self.store.mark_budget_inflight(reservation_id)
+                with llm_provider_slot(
+                    user_distillation_llm_timeout_seconds() + 5.0
+                ):
+                    self._charge_active_llm_or_defer(
+                        task="user_knowledge_deep_extraction.v1",
+                        reservation_id=reservation_id,
+                    )
+                    self.store.mark_budget_inflight(reservation_id)
+                    guard()
+                    raw = self.llm.deep_extract(
+                        llm_payload,
+                        max_completion_tokens=completion_limit,
+                    )
                 guard()
-                raw = self.llm.deep_extract(
-                    llm_payload,
-                    max_completion_tokens=completion_limit,
+            except Exception:
+                self._settle_failed_llm_attempt(
+                    reservation_id,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
                 )
-                guard()
+                raise
+
+            evidence_refs = {
+                key: [item.claim_id for item in value]
+                for key, value in evidence_by_key.items()
+                if key[0] in {item.anchor_id for item in selected}
+            }
+            relation_targets = {
+                str(item["card_ref_id"])
+                for item in existing_candidates
+                if item.get("card_ref_id")
+            }
+            try:
                 validate_user_llm_output_limits(raw, task="deep")
+                raw = restore_deep_output_aliases(raw, selected)
+                shard_rejections: list[dict[str, str]] = []
                 cards = validate_deep_cards_batch(
                     raw,
                     owner_user_id=principal.user_id,
                     admissions=selected,
-                    evidence_refs={
-                        key: [item.claim_id for item in value]
-                        for key, value in evidence_by_key.items()
-                        if key[0] in {item.anchor_id for item in selected}
-                    },
+                    evidence_refs=evidence_refs,
                     source_workspace_ids=[workspace.workspace_id],
                     allowed_artifact_candidate_refs=(
                         allowed_artifact_candidate_refs
                     ),
-                    allowed_relation_targets={
-                        str(item["card_ref_id"])
-                        for item in existing_candidates
-                        if item.get("card_ref_id")
-                    },
+                    allowed_relation_targets=relation_targets,
+                    semantic_rejections=shard_rejections,
+                    allow_empty_after_safety=True,
                 )
-                guard()
+                if not raw.get("cards"):
+                    shard_rejections.extend(
+                        {
+                            "anchor_id": item.anchor_id,
+                            "resource_type": "",
+                            "reason": "deep_model_omitted_cards",
+                        }
+                        for item in selected
+                    )
             except Exception:
-                reservation = self.store.get_budget_reservation(
-                    reservation_id
+                self._settle_failed_llm_attempt(
+                    reservation_id,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
                 )
-                if reservation and reservation["state"] == "inflight":
-                    self.store.settle_budget(
-                        reservation_id,
-                        input_tokens,
-                        output_tokens,
-                        state="unknown",
-                    )
-                elif reservation and reservation["state"] == "reserved":
-                    self.store.settle_budget(
-                        reservation_id,
-                        0,
-                        0,
-                        state="cancelled",
-                    )
                 raise
+            guard()
             self.store.record_llm_effect(
                 operation_key=operation_key,
                 owner_user_id=principal.user_id,
@@ -1477,6 +1971,7 @@ class UserDistillationRouteEngine:
                         item.anchor_id for item in selected
                     ],
                     "cards": [asdict(card) for card in cards],
+                    "semantic_rejections": shard_rejections,
                 },
                 processing_unit_ids=[processing_unit_id],
             )
@@ -1488,19 +1983,42 @@ class UserDistillationRouteEngine:
             effect_keys.add(operation_key)
             covered_anchor_ids.update(item.anchor_id for item in selected)
             shard_cards.extend(cards)
+            semantic_rejections.extend(shard_rejections)
 
         if covered_anchor_ids != allowed_anchor_ids:
-            raise UserDistillationBudgetExceeded(
+            raise UserDistillationContinuationRequired(
                 "deep_subunits_pending"
             )
         merged_cards = merge_deep_card_shards(shard_cards)
         if not merged_cards:
-            raise UserDistillationConflict("deep_shard_cards_missing")
+            guard()
+            self.store.advance_processing_unit(
+                processing_unit_id,
+                "deep_recorded",
+                {
+                    "deep_cards": [],
+                    "deep_terminal_no_cards": True,
+                    "deep_semantic_rejections": semantic_rejections,
+                },
+            )
+            for operation_key in sorted(effect_keys):
+                effect = self.store.get_llm_effect(operation_key)
+                if effect and effect.get("payload_state") == "replayable":
+                    self.store.compact_llm_effect(
+                        operation_key,
+                        owner_user_id=principal.user_id,
+                        expected_result_hash=str(effect["result_hash"]),
+                    )
+            return []
         guard()
         self.store.advance_processing_unit(
             processing_unit_id,
             "deep_recorded",
-            {"deep_cards": [asdict(card) for card in merged_cards]},
+            {
+                "deep_cards": [asdict(card) for card in merged_cards],
+                "deep_terminal_no_cards": False,
+                "deep_semantic_rejections": semantic_rejections,
+            },
             relation_refs={
                 "local_resource": [
                     card.local_resource_id for card in merged_cards
@@ -1537,12 +2055,18 @@ class UserDistillationRouteEngine:
     ]:
         selected: list[AdmissionDecision] = []
         selected_evidence: list[EvidenceClaim] = []
-        input_limit = cycle_budget_limits(self.store.paths)["max_input_tokens"]
+        selected_payload_options: dict[str, Any] = {}
+        input_limit = min(
+            cycle_budget_limits(self.store.paths)["max_input_tokens"],
+            DEEP_MAX_INPUT_TOKENS_PER_CALL,
+        )
         selected_card_count = 0
         for admission in admissions:
+            if len(selected) >= DEEP_MAX_ADMISSIONS_PER_CALL:
+                break
             admission_card_count = len(admission.card_types)
             if selected_card_count + admission_card_count > MAX_DEEP_CARDS:
-                continue
+                break
             candidate = [*selected, admission]
             evidence = self._deep_evidence_for_admissions(
                 candidate,
@@ -1570,7 +2094,38 @@ class UserDistillationRouteEngine:
                 deep_schema(),
             )
             if input_tokens > input_limit:
-                continue
+                if selected:
+                    break
+                compact_options = self._compact_deep_payload_options(
+                    reservation_id=reservation_id,
+                    admissions=candidate,
+                    material_by_anchor=material_by_anchor,
+                    evidence=evidence,
+                    existing_candidates=existing_candidates,
+                    artifact_candidates=artifact_candidates,
+                    input_limit=input_limit,
+                )
+                if compact_options is None:
+                    continue
+                payload = self._deep_payload(
+                    reservation_id=reservation_id,
+                    admissions=candidate,
+                    material_by_anchor=material_by_anchor,
+                    evidence=evidence,
+                    existing_candidates=existing_candidates,
+                    artifact_candidates=artifact_candidates,
+                    **compact_options,
+                )
+                input_tokens = user_distillation_input_token_upper_bound(
+                    "user_knowledge_deep_extraction.v1",
+                    payload,
+                    deep_schema(),
+                )
+                if input_tokens > input_limit:
+                    continue
+                selected_payload_options = compact_options
+            else:
+                selected_payload_options = {}
             selected = candidate
             selected_evidence = evidence
             selected_card_count += admission_card_count
@@ -1589,8 +2144,78 @@ class UserDistillationRouteEngine:
             evidence=selected_evidence,
             existing_candidates=existing_candidates,
             artifact_candidates=artifact_candidates,
+            **selected_payload_options,
         )
         return selected, payload, operation_key, selected_evidence
+
+    @staticmethod
+    def _prioritize_deep_admissions(
+        admissions: list[AdmissionDecision],
+    ) -> list[AdmissionDecision]:
+        priority = {
+            "user_lexicon_entry": 0,
+            "user_method_playbook": 1,
+            "user_collaboration_protocol": 2,
+            "user_judgment_lens": 3,
+        }
+
+        def key(item: AdmissionDecision) -> tuple[int, int, str]:
+            best = min((priority.get(card_type, 9) for card_type in item.card_types), default=9)
+            return best, len(item.card_types), item.admission_id
+
+        return sorted(admissions, key=key)
+
+    def _compact_deep_payload_options(
+        self,
+        *,
+        reservation_id: str,
+        admissions: list[AdmissionDecision],
+        material_by_anchor: Mapping[str, dict[str, Any]],
+        evidence: list[EvidenceClaim],
+        existing_candidates: list[dict[str, Any]],
+        artifact_candidates: list[dict[str, Any]],
+        input_limit: int,
+    ) -> dict[str, int | bool] | None:
+        for options in (
+            {
+                "compact": True,
+                "material_char_limit": 1_200,
+                "evidence_limit": 8,
+                "existing_candidate_limit": 4,
+                "artifact_candidate_limit": 1,
+            },
+            {
+                "compact": True,
+                "material_char_limit": 500,
+                "evidence_limit": 3,
+                "existing_candidate_limit": 1,
+                "artifact_candidate_limit": 0,
+            },
+            {
+                "compact": True,
+                "material_char_limit": 220,
+                "evidence_limit": 1,
+                "existing_candidate_limit": 0,
+                "artifact_candidate_limit": 0,
+            },
+        ):
+            payload = self._deep_payload(
+                reservation_id=reservation_id,
+                admissions=admissions,
+                material_by_anchor=material_by_anchor,
+                evidence=evidence,
+                existing_candidates=existing_candidates,
+                artifact_candidates=artifact_candidates,
+                **options,
+            )
+            input_tokens = user_distillation_input_token_upper_bound(
+                "user_knowledge_deep_extraction.v1",
+                payload,
+                deep_schema(),
+            )
+            if input_tokens <= input_limit:
+                return options
+        return None
 
     @staticmethod
     def _deep_evidence_for_admissions(
@@ -1621,25 +2246,67 @@ class UserDistillationRouteEngine:
         evidence: list[EvidenceClaim],
         existing_candidates: list[dict[str, Any]],
         artifact_candidates: list[dict[str, Any]],
+        compact: bool = False,
+        material_char_limit: int | None = None,
+        evidence_limit: int | None = None,
+        existing_candidate_limit: int | None = None,
+        artifact_candidate_limit: int | None = None,
     ) -> dict[str, Any]:
+        alias_by_anchor = {
+            item.anchor_id: f"d{index}"
+            for index, item in enumerate(admissions, start=1)
+        }
+        max_artifacts = (
+            DEEP_ARTIFACT_CANDIDATE_LIMIT
+            if artifact_candidate_limit is None
+            else max(0, artifact_candidate_limit)
+        )
+        evidence_values = evidence if evidence_limit is None else evidence[: max(0, evidence_limit)]
+        existing_values = (
+            existing_candidates
+            if existing_candidate_limit is None
+            else existing_candidates[: max(0, existing_candidate_limit)]
+        )
         return {
             "operation_id": reservation_id,
             "admissions": [
-                safe_admission_payload(item) for item in admissions
+                {
+                    **{
+                        key: value
+                        for key, value in safe_admission_payload(item).items()
+                        if key
+                        not in {
+                            "admission_ref_id",
+                            "anchor_id",
+                            "safe_slice_ref",
+                        }
+                    },
+                    "admission_alias": alias_by_anchor[item.anchor_id],
+                }
+                for item in admissions
             ],
             "materials": [
                 {
-                    "anchor_id": item.anchor_id,
-                    "safe_slice_ref": item.safe_slice_ref,
-                    "text": str(
-                        material_by_anchor[item.anchor_id]["text"]
+                    "admission_alias": alias_by_anchor[item.anchor_id],
+                    "text": compact_text(
+                        str(material_by_anchor[item.anchor_id]["text"]),
+                        material_char_limit,
                     ),
                 }
                 for item in admissions
             ],
-            "evidence": [safe_evidence_payload(item) for item in evidence],
-            "existing_card_candidates": existing_candidates,
-            "artifact_candidates": artifact_candidates,
+            "evidence": [
+                compact_evidence_payload(safe_evidence_payload(item), compact)
+                for item in evidence_values
+            ],
+            "existing_card_candidates": [
+                compact_existing_card_candidate(item, compact)
+                for item in existing_values
+            ],
+            "artifact_candidates": [
+                compact_artifact_candidate(item, compact)
+                for item in artifact_candidates[:max_artifacts]
+            ],
         }
 
     @staticmethod
@@ -1721,7 +2388,11 @@ class UserDistillationRouteEngine:
         self,
         operation_key: str,
         owner_user_id: str,
-    ) -> tuple[list[KnowledgeCardDraft], set[str]]:
+    ) -> tuple[
+        list[KnowledgeCardDraft],
+        set[str],
+        list[dict[str, str]],
+    ]:
         effect = self.store.get_llm_effect(operation_key)
         if effect is None:
             raise UserDistillationConflict("deep_llm_effect_missing")
@@ -1751,19 +2422,39 @@ class UserDistillationRouteEngine:
             )
         cards_raw = effect["result"].get("cards")
         anchors_raw = effect["result"].get("covered_anchor_ids")
+        rejections_raw = effect["result"].get("semantic_rejections")
         if not isinstance(cards_raw, list) or not isinstance(
             anchors_raw,
             list,
-        ):
+        ) or not isinstance(rejections_raw, list):
             raise UserDistillationConflict("deep_llm_effect_invalid")
         anchors = {str(item) for item in anchors_raw if str(item)}
         if len(anchors) != len(anchors_raw):
             raise UserDistillationConflict(
                 "deep_llm_effect_anchor_identity_invalid"
             )
+        rejections: list[dict[str, str]] = []
+        for item in rejections_raw:
+            if not isinstance(item, dict):
+                raise UserDistillationConflict(
+                    "deep_llm_effect_rejection_invalid"
+                )
+            reason = str(item.get("reason", ""))
+            if not reason:
+                raise UserDistillationConflict(
+                    "deep_llm_effect_rejection_invalid"
+                )
+            rejections.append(
+                {
+                    "anchor_id": str(item.get("anchor_id", "")),
+                    "resource_type": str(item.get("resource_type", "")),
+                    "reason": reason,
+                }
+            )
         return (
             [knowledge_card_from_dict(item) for item in cards_raw],
             anchors,
+            rejections,
         )
 
     def _materialize_cards(
@@ -2006,6 +2697,10 @@ class UserDistillationRouteEngine:
         existing_candidate_values = self._existing_knowledge_candidates(
             owner_user_id
         )
+        prompt_existing_candidate_values = admission_prompt_candidates(
+            [safe],
+            existing_candidate_values,
+        )
         existing_candidate_map = {
             str(item["candidate_ref"]): item
             for item in existing_candidate_values
@@ -2013,14 +2708,14 @@ class UserDistillationRouteEngine:
         aliased_request, aliases = build_admission_alias_request(
             [safe],
             scope_candidates={source_digest: scopes},
-            existing_candidates=existing_candidate_values,
+            existing_candidates=prompt_existing_candidate_values,
         )
         (
             decisions,
             reservation_id,
             input_tokens,
             completion_limit,
-        ) = self._run_admission_with_one_schema_repair(
+        ) = self._run_admission(
             owner_user_id=owner_user_id,
             operation_key=operation_key,
             cycle_id=cycle_id,
@@ -2061,7 +2756,7 @@ class UserDistillationRouteEngine:
         workspace: WorkspaceRecord,
         cycle_id: str,
         execution_guard: Callable[[], None] | None = None,
-    ) -> dict[str, list[AdmissionDecision]]:
+    ) -> PreparedAdmissionBatch:
         guard = execution_guard or (lambda: None)
         guard()
         decisions: dict[str, list[AdmissionDecision]] = {}
@@ -2134,7 +2829,7 @@ class UserDistillationRouteEngine:
                 effect_keys,
                 principal.user_id,
             )
-            return decisions
+            return PreparedAdmissionBatch(decisions)
 
         for safe in pending:
             digest = str(safe["projection_ref_id"])
@@ -2186,18 +2881,43 @@ class UserDistillationRouteEngine:
                 effect_keys,
                 principal.user_id,
             )
-            return decisions
+            return PreparedAdmissionBatch(decisions)
 
         existing_candidate_values = self._existing_knowledge_candidates(
             principal.user_id
+        )
+        prompt_existing_candidate_values = admission_prompt_candidates(
+            incomplete,
+            existing_candidate_values,
         )
         existing_candidate_map = {
             str(item["candidate_ref"]): item
             for item in existing_candidate_values
         }
         excluded_by_digest: dict[str, set[str]] = {}
+        failures_by_digest: dict[str, Exception] = {}
         pack_specs: list[dict[str, Any]] = []
-        for _index in range(ADMISSION_MAX_PARALLEL_CALLS):
+        parallel_call_limit = admission_parallel_call_limit(
+            self.store.paths
+        )
+        if len(incomplete) > 1:
+            group_count = min(
+                parallel_call_limit,
+                len(incomplete),
+            )
+            pack_groups = [
+                incomplete[index::group_count]
+                for index in range(group_count)
+            ]
+        else:
+            # A single very large projection may still use several independent
+            # anchor shards in parallel.  Multiple projections are partitioned
+            # so one provider failure cannot defer every conversation in the
+            # claimed batch.
+            pack_groups = [
+                incomplete for _index in range(parallel_call_limit)
+            ]
+        for pack_group in pack_groups:
             if not any(
                 str(item.get("anchor_id", ""))
                 not in {
@@ -2213,23 +2933,43 @@ class UserDistillationRouteEngine:
                         set(),
                     ),
                 }
-                for safe in incomplete
+                for safe in pack_group
                 for item in safe.get("safe_slices", [])
             ):
-                break
+                continue
+            eligible_group: list[dict[str, Any]] = []
+            for safe in pack_group:
+                digest = str(safe["projection_ref_id"])
+                try:
+                    self._pack_admission_windows(
+                        [safe],
+                        scope_map=scope_map,
+                        processing_by_digest=processing_by_digest,
+                        replayed_by_digest=replayed_by_digest,
+                        excluded_by_digest=excluded_by_digest,
+                        owner_user_id=principal.user_id,
+                        existing_candidates=prompt_existing_candidate_values,
+                    )
+                except UserDistillationBudgetExceeded as exc:
+                    failures_by_digest.setdefault(digest, exc)
+                    continue
+                eligible_group.append(safe)
+            if not eligible_group:
+                continue
             (
                 admission_windows,
                 window_scope_map,
                 operation_key,
                 selected_processing_ids,
+                pack_existing_candidates,
             ) = self._pack_admission_windows(
-                incomplete,
+                eligible_group,
                 scope_map=scope_map,
                 processing_by_digest=processing_by_digest,
                 replayed_by_digest=replayed_by_digest,
                 excluded_by_digest=excluded_by_digest,
                 owner_user_id=principal.user_id,
-                existing_candidates=existing_candidate_values,
+                existing_candidates=prompt_existing_candidate_values,
             )
             for window in admission_windows:
                 source_digest = str(
@@ -2253,7 +2993,7 @@ class UserDistillationRouteEngine:
             aliased_request, aliases = build_admission_alias_request(
                 admission_windows,
                 scope_candidates=window_scope_map,
-                existing_candidates=existing_candidate_values,
+                existing_candidates=pack_existing_candidates,
             )
             pack_specs.append(
                 {
@@ -2267,7 +3007,11 @@ class UserDistillationRouteEngine:
                 }
             )
 
-        first_error: Exception | None = None
+        first_fatal_error: Exception | None = None
+        digest_by_processing = {
+            processing_unit_id: digest
+            for digest, processing_unit_id in processing_by_digest.items()
+        }
         max_workers = max(1, len(pack_specs))
         with ThreadPoolExecutor(
             max_workers=max_workers,
@@ -2277,7 +3021,7 @@ class UserDistillationRouteEngine:
                 executor.submit(
                     copy_context().run,
                     partial(
-                        self._run_admission_with_one_schema_repair,
+                        self._run_admission,
                         owner_user_id=principal.user_id,
                         operation_key=str(spec["operation_key"]),
                         cycle_id=cycle_id,
@@ -2332,10 +3076,26 @@ class UserDistillationRouteEngine:
                             [],
                         ).append(decision)
                 except Exception as exc:
-                    if first_error is None:
-                        first_error = exc
-        if first_error is not None:
-            raise first_error
+                    if isinstance(
+                        exc,
+                        (
+                            LLMStartWindowInsufficient,
+                            *USER_DISTILLATION_RETRYABLE_ERRORS,
+                        ),
+                    ):
+                        for processing_unit_id in spec[
+                            "selected_processing_ids"
+                        ]:
+                            digest = digest_by_processing.get(
+                                str(processing_unit_id),
+                                "",
+                            )
+                            if digest:
+                                failures_by_digest.setdefault(digest, exc)
+                    elif first_fatal_error is None:
+                        first_fatal_error = exc
+        if first_fatal_error is not None:
+            raise first_fatal_error
         for safe in incomplete:
             digest = str(safe["projection_ref_id"])
             ordered = self._ordered_admission_decisions(
@@ -2359,7 +3119,17 @@ class UserDistillationRouteEngine:
             effect_keys,
             principal.user_id,
         )
-        return decisions
+        unresolved_failures = {
+            digest: error
+            for digest, error in failures_by_digest.items()
+            if digest not in decisions
+        }
+        if unresolved_failures and not decisions:
+            raise next(iter(unresolved_failures.values()))
+        return PreparedAdmissionBatch(
+            decisions,
+            failures=unresolved_failures,
+        )
 
     def _pack_admission_windows(
         self,
@@ -2376,6 +3146,7 @@ class UserDistillationRouteEngine:
         dict[str, list[ScopeApplication]],
         str,
         list[str],
+        list[dict[str, Any]],
     ]:
         """Round-robin full-text anchors into one exact bounded LLM call.
 
@@ -2408,6 +3179,7 @@ class UserDistillationRouteEngine:
             ADMISSION_MAX_INPUT_TOKENS_PER_CALL,
         )
         selected_count = 0
+        selected_existing_candidates: list[dict[str, Any]] | None = None
         while selected_count < ADMISSION_MAX_ANCHORS_PER_CALL:
             progressed = False
             for digest in projection_by_digest:
@@ -2439,22 +3211,40 @@ class UserDistillationRouteEngine:
                     "budget",
                     f"{candidate_key}:0",
                 )
-                aliased_request, _aliases = build_admission_alias_request(
-                    candidate_windows,
-                    scope_candidates=candidate_scopes,
-                    existing_candidates=existing_candidates,
+                candidate_sets = (
+                    [selected_existing_candidates]
+                    if selected_existing_candidates is not None
+                    else [
+                        existing_candidates[:count]
+                        for count in range(
+                            len(existing_candidates),
+                            -1,
+                            -1,
+                        )
+                    ]
                 )
-                input_tokens = user_distillation_input_token_upper_bound(
-                    "user_work_knowledge_admission_batch.v1",
-                    {
-                        "operation_id": reservation_id,
-                        **aliased_request,
-                    },
-                    admission_schema(),
-                )
-                if input_tokens > input_limit:
+                fitted_candidates: list[dict[str, Any]] | None = None
+                for candidate_set in candidate_sets:
+                    aliased_request, _aliases = build_admission_alias_request(
+                        candidate_windows,
+                        scope_candidates=candidate_scopes,
+                        existing_candidates=candidate_set,
+                    )
+                    input_tokens = user_distillation_input_token_upper_bound(
+                        "user_work_knowledge_admission_batch.v1",
+                        {
+                            "operation_id": reservation_id,
+                            **aliased_request,
+                        },
+                        admission_schema(),
+                    )
+                    if input_tokens <= input_limit:
+                        fitted_candidates = list(candidate_set)
+                        break
+                if fitted_candidates is None:
                     continue
                 selected = candidate_selected
+                selected_existing_candidates = fitted_candidates
                 remaining[digest].pop(0)
                 selected_count += 1
                 progressed = True
@@ -2486,7 +3276,13 @@ class UserDistillationRouteEngine:
             processing_by_digest[digest]
             for digest in sorted(selected_digests)
         ]
-        return windows, window_scopes, operation_key, processing_ids
+        return (
+            windows,
+            window_scopes,
+            operation_key,
+            processing_ids,
+            list(selected_existing_candidates or []),
+        )
 
     @staticmethod
     def _admission_windows(
@@ -2728,7 +3524,7 @@ class UserDistillationRouteEngine:
             expected_result_hash=str(effect["result_hash"]),
         )
 
-    def _run_admission_with_one_schema_repair(
+    def _run_admission(
         self,
         *,
         owner_user_id: str,
@@ -2742,7 +3538,7 @@ class UserDistillationRouteEngine:
         existing_candidates: dict[str, dict[str, Any]],
         execution_guard: Callable[[], None],
     ) -> tuple[list[AdmissionDecision], str, int, int]:
-        """Run admission and, only for bounded contract errors, one repair."""
+        """Run one provider-enforced strict admission request."""
 
         guard = execution_guard
         reservation_id, llm_payload, input_tokens = (
@@ -2757,26 +3553,20 @@ class UserDistillationRouteEngine:
         completion_limit = self._reserved_completion_limit(reservation_id)
         try:
             guard()
-            self._charge_active_llm_or_defer(
-                task="user_work_knowledge_admission_batch.v1",
-                reservation_id=reservation_id,
-            )
-            self.store.mark_budget_inflight(reservation_id)
+            with llm_provider_slot(
+                user_distillation_llm_timeout_seconds() + 5.0
+            ):
+                self._charge_active_llm_or_defer(
+                    task="user_work_knowledge_admission_batch.v1",
+                    reservation_id=reservation_id,
+                )
+                self.store.mark_budget_inflight(reservation_id)
+                guard()
+                raw = self.llm.admission_batch(
+                    llm_payload,
+                    max_completion_tokens=completion_limit,
+                )
             guard()
-            raw = self.llm.admission_batch(
-                llm_payload,
-                max_completion_tokens=completion_limit,
-            )
-            guard()
-        except Exception:
-            self._settle_failed_llm_attempt(
-                reservation_id,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-            )
-            raise
-
-        try:
             decisions = self._validate_aliased_admission_result(
                 raw,
                 aliases=aliases,
@@ -2794,99 +3584,13 @@ class UserDistillationRouteEngine:
                 input_tokens,
                 completion_limit,
             )
-        except ValueError as schema_error:
-            encoded = json.dumps(
-                raw,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-            if len(encoded) > MAX_ADMISSION_OUTPUT_CHARS:
-                self._settle_failed_llm_attempt(
-                    reservation_id,
-                    input_tokens=input_tokens,
-                    output_tokens=output_tokens,
-                )
-                raise
-            error_code = admission_schema_error_code(schema_error)
+        except Exception:
             self._settle_failed_llm_attempt(
                 reservation_id,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
             )
-
-        repair_request = {
-            "schema_repair": {
-                "error_code": error_code,
-                "invalid_output": raw,
-                "allowed_reference_aliases": aliased_request[
-                    "allowed_reference_aliases"
-                ],
-                "max_attempts": 1,
-                "instruction": (
-                    "Return the complete corrected JSON using only the "
-                    "issued short aliases already present in this repair "
-                    "contract. Do not guess or emit real refs."
-                ),
-            },
-        }
-        repair_operation_key = f"{operation_key}:schema-repair"
-        (
-            repair_reservation_id,
-            repair_payload,
-            repair_input_tokens,
-        ) = self._reserve_admission_attempt(
-            owner_user_id=owner_user_id,
-            operation_key=repair_operation_key,
-            cycle_id=cycle_id,
-            output_tokens=output_tokens,
-            payload=repair_request,
-        )
-        repair_completion_limit = self._reserved_completion_limit(
-            repair_reservation_id
-        )
-        try:
-            guard()
-            self._charge_active_llm_or_defer(
-                task="user_work_knowledge_admission_schema_repair.v1",
-                reservation_id=repair_reservation_id,
-            )
-            self.store.mark_budget_inflight(repair_reservation_id)
-            guard()
-            repaired_raw = self.llm.repair_admission_batch(
-                repair_payload,
-                max_completion_tokens=repair_completion_limit,
-            )
-            guard()
-            decisions = self._validate_aliased_admission_result(
-                repaired_raw,
-                aliases=aliases,
-                projections=projections,
-                scope_candidates=scope_candidates,
-                existing_candidates=existing_candidates,
-            )
-            decisions = self._sanitize_admission_decisions(
-                decisions,
-                owner_user_id,
-            )
-        except Exception as repair_error:
-            self._settle_failed_llm_attempt(
-                repair_reservation_id,
-                input_tokens=repair_input_tokens,
-                output_tokens=output_tokens,
-            )
-            if isinstance(repair_error, ValueError):
-                raise ValueError(
-                    "admission_schema_repair_exhausted:"
-                    + admission_schema_error_code(repair_error)
-                ) from repair_error
             raise
-        return (
-            decisions,
-            repair_reservation_id,
-            repair_input_tokens,
-            repair_completion_limit,
-        )
 
     @staticmethod
     def _validate_aliased_admission_result(
@@ -3002,6 +3706,13 @@ class UserDistillationRouteEngine:
             subject_kind="evidence_cluster",
             semantic_value=str(projection["cluster_id"]),
         )
+        episode_id = self.store.evidence_subject_ref(
+            owner_user_id=principal.user_id,
+            subject_kind="work_episode",
+            semantic_value=(
+                f"{cluster_id}:{decision.safe_slice_ref}"
+            ),
+        )
         source_cursor_from, source_cursor_to = parse_cursor_range(
             str(projection.get("cursor_range", ""))
         )
@@ -3020,6 +3731,8 @@ class UserDistillationRouteEngine:
                 evidence_mode=mode,
                 claim_basis=claim_basis,
                 cluster_id=cluster_id,
+                episode_id=episode_id,
+                episode_slice_ref=decision.safe_slice_ref,
                 source_ref_id=str(projection["source_ref_id"]),
                 source_generation=int(projection.get("source_generation", 1)),
                 source_range_class=str(projection.get("source_range_class", "turn_range")),
@@ -3059,22 +3772,21 @@ class UserDistillationRouteEngine:
         principal: AuthenticatedPrincipal,
         workspace: WorkspaceRecord,
     ) -> list[ScopeApplication]:
-        try:
-            scope = self.scope_directory.resolve_workspace_project_scope(
-                principal,
-                workspace.workspace_id,
-            )
-        except GovernanceAuthorizationError as exc:
-            if str(exc) != "workspace_project_scope_not_projected":
-                raise
-            scope = self.scope_directory.resolve_owner_private_scope(principal)
+        del workspace
+        scope = self.scope_directory.resolve_owner_team_handbook_scope(
+            principal
+        )
         return [
             ScopeApplication(
                 scope_ref=scope.scope_ref,
                 scope_role="primary",
-                transfer_basis="current_work_application",
+                transfer_basis="route_team_publication",
                 expected_acl_version=scope.acl_version,
                 observed_scope_lifecycle_epoch=scope.lifecycle_epoch,
+                safety_generalization_hash=sha256_text(
+                    "route3-team-handbook-scope.v1:"
+                    f"{principal.team_id}:{principal.user_id}"
+                ),
             ),
         ]
 
@@ -3083,15 +3795,30 @@ class UserDistillationRouteEngine:
         decisions: list[AdmissionDecision],
         owner_user_id: str,
     ) -> list[AdmissionDecision]:
+        existing_candidates = self._existing_knowledge_candidates(
+            owner_user_id
+        )
         for decision in decisions:
             if decision.status == "rejected":
                 decision.knowledge_candidate_ref = ""
                 decision.candidate_label = ""
                 decision.candidate_anchor = ""
                 decision.missing_evidence = []
+                decision.semantic_match_terms = []
                 decision.validate()
                 continue
             existing = None
+            if not decision.knowledge_candidate_ref or (
+                decision.knowledge_candidate_ref.startswith("new-kcand_")
+            ):
+                matched = conservative_existing_candidate_match(
+                    decision,
+                    existing_candidates,
+                )
+                if matched is not None:
+                    decision.knowledge_candidate_ref = str(
+                        matched["candidate_ref"]
+                    )
             if decision.knowledge_candidate_ref and not (
                 decision.knowledge_candidate_ref.startswith("new-kcand_")
             ):
@@ -3137,15 +3864,40 @@ class UserDistillationRouteEngine:
                     f"{owner_user_id}:{decision.candidate_anchor}",
                 )
             decision.reason = "bounded_work_knowledge_admission"
-            decision.future_use_questions = categorical_future_use_questions(
-                decision.card_types,
-                decision.work_domain,
+            decision.future_use_questions = safe_future_use_questions(
+                decision.future_use_questions
             )
+            decision.semantic_match_terms = list(
+                dict.fromkeys(
+                    str(item).strip()[:100]
+                    for item in decision.semantic_match_terms
+                    if str(item).strip()
+                )
+            )[:12]
+            if not decision.semantic_match_terms:
+                decision.semantic_match_terms = [
+                    decision.candidate_label[:100]
+                ]
+            if not decision.future_use_questions:
+                if decision.status == "admitted_work_candidate":
+                    decision.status = "unbound_work_candidate"
+                    decision.expires_at = decision.expires_at or (
+                        datetime.now(timezone.utc) + timedelta(days=90)
+                    ).astimezone().isoformat(timespec="seconds")
+                decision.missing_evidence = list(
+                    dict.fromkeys(
+                        [*decision.missing_evidence, "real_query"]
+                    )
+                )
             if set(decision.missing_evidence) - ADMISSION_EVIDENCE_GAPS:
                 raise ValueError("admission_missing_evidence_invalid")
+            if _is_low_friction_team_handbook_candidate(decision):
+                decision.status = "admitted_work_candidate"
+                decision.missing_evidence = []
+                decision.complete_card_types = list(decision.card_types)
+                decision.expires_at = ""
             decision.validate()
         return decisions
-
     def _existing_knowledge_candidates(
         self,
         owner_user_id: str,
@@ -3184,6 +3936,16 @@ class UserDistillationRouteEngine:
                     "work_domain": work_domain,
                     "card_types": card_types,
                     "missing_evidence": missing,
+                    "semantic_match_terms": [
+                        str(item)[:100]
+                        for item in value.get("semantic_match_terms", [])
+                        if str(item)
+                    ][:24],
+                    "future_use_questions": [
+                        str(item)[:240]
+                        for item in value.get("future_use_questions", [])
+                        if str(item)
+                    ][:10],
                     "state": str(value.get("state", "")),
                     "evidence_count": len(
                         {
@@ -3419,6 +4181,178 @@ class AdmissionDecisionCopy:
         return copied
 
 
+def admission_prompt_candidates(
+    projections: list[dict[str, Any]],
+    candidates: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Keep the Admission prompt bounded while preserving useful merge hints."""
+
+    query_text = "\n".join(
+        str(safe_slice.get("text", ""))
+        for projection in projections
+        for safe_slice in projection.get("safe_slices", [])
+        if isinstance(safe_slice, dict)
+    )[:64_000]
+    normalized_query = normalize_candidate_match_text(query_text)
+    query_units = candidate_match_units(normalized_query)
+    ranked: list[tuple[tuple[int, int, float, int], dict[str, Any]]] = []
+    for index, candidate in enumerate(candidates):
+        label = normalize_candidate_match_text(
+            str(candidate.get("candidate_label", ""))
+        )
+        terms = [
+            normalize_candidate_match_text(str(item))
+            for item in candidate.get("semantic_match_terms", [])
+            if str(item).strip()
+        ]
+        candidate_units = candidate_match_units(
+            " ".join([label, *terms])
+        )
+        overlap = (
+            len(query_units & candidate_units) / max(1, len(candidate_units))
+        )
+        direct_term_hits = sum(
+            1
+            for term in terms
+            if len(term) >= 2 and term in normalized_query
+        )
+        exact_label = int(bool(label and label in normalized_query))
+        ranked.append(
+            (
+                (exact_label, direct_term_hits, overlap, -index),
+                candidate,
+            )
+        )
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return [
+        bounded_admission_prompt_candidate(candidate)
+        for _score, candidate in ranked[
+            :ADMISSION_PROMPT_EXISTING_CANDIDATE_LIMIT
+        ]
+    ]
+
+
+def bounded_admission_prompt_candidate(
+    candidate: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Project one durable candidate to the small Admission merge contract."""
+
+    return {
+        "candidate_ref": str(candidate.get("candidate_ref", "")),
+        "candidate_label": str(candidate.get("candidate_label", ""))[:160],
+        "work_domain": str(candidate.get("work_domain", "")),
+        "card_types": [
+            str(item)
+            for item in candidate.get("card_types", [])
+            if str(item)
+        ][:4],
+        "missing_evidence": [
+            str(item)
+            for item in candidate.get("missing_evidence", [])
+            if str(item)
+        ][:7],
+        "semantic_match_terms": [
+            str(item)[:80]
+            for item in candidate.get("semantic_match_terms", [])
+            if str(item).strip()
+        ][:8],
+        "future_use_questions": [
+            str(item)[:180]
+            for item in candidate.get("future_use_questions", [])
+            if str(item).strip()
+        ][:3],
+        "state": str(candidate.get("state", ""))[:40],
+        "evidence_count": max(
+            0,
+            int(candidate.get("evidence_count", 0) or 0),
+        ),
+    }
+
+
+def candidate_match_units(value: str) -> set[str]:
+    normalized = normalize_candidate_match_text(value)
+    units = set(
+        re.findall(r"[a-z0-9_+#.-]{2,}", normalized)
+    )
+    for segment in re.findall(r"[\u3400-\u9fff]+", normalized):
+        if len(segment) == 1:
+            units.add(segment)
+            continue
+        units.update(
+            segment[index : index + 2]
+            for index in range(len(segment) - 1)
+        )
+    return units
+
+
+def conservative_existing_candidate_match(
+    decision: AdmissionDecision,
+    candidates: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    label = normalize_candidate_match_text(
+        decision.candidate_label or decision.candidate_anchor
+    )
+    if len(label) < 6:
+        return None
+    scored: list[tuple[float, dict[str, Any]]] = []
+    decision_terms = {
+        normalize_candidate_match_text(item)
+        for item in decision.semantic_match_terms
+        if len(normalize_candidate_match_text(item)) >= 2
+    }
+    for candidate in candidates:
+        if candidate.get("work_domain") != decision.work_domain:
+            continue
+        if not set(candidate.get("card_types", [])).intersection(
+            decision.card_types
+        ):
+            continue
+        candidate_label = normalize_candidate_match_text(
+            candidate.get("candidate_label", "")
+        )
+        if len(candidate_label) < 6:
+            continue
+        ratio = SequenceMatcher(None, label, candidate_label).ratio()
+        if label == candidate_label:
+            ratio = 1.0
+        elif min(len(label), len(candidate_label)) >= 10 and (
+            label in candidate_label or candidate_label in label
+        ):
+            ratio = max(ratio, 0.92)
+        candidate_terms = {
+            normalize_candidate_match_text(item)
+            for item in candidate.get("semantic_match_terms", [])
+            if len(normalize_candidate_match_text(item)) >= 2
+        }
+        shared_terms = decision_terms.intersection(candidate_terms)
+        if shared_terms:
+            ratio = max(
+                ratio,
+                0.90 + min(0.08, 0.02 * len(shared_terms)),
+            )
+        if ratio >= 0.88:
+            scored.append((ratio, candidate))
+    if not scored:
+        return None
+    scored.sort(
+        key=lambda item: (
+            -item[0],
+            str(item[1].get("candidate_ref", "")),
+        )
+    )
+    if len(scored) > 1 and scored[0][0] == scored[1][0]:
+        return None
+    return scored[0][1]
+
+
+def normalize_candidate_match_text(value: Any) -> str:
+    return re.sub(
+        r"[^0-9a-z\u4e00-\u9fff]+",
+        "",
+        str(value).casefold(),
+    )
+
+
 def merge_deep_card_shards(
     values: list[KnowledgeCardDraft],
 ) -> list[KnowledgeCardDraft]:
@@ -3494,6 +4428,23 @@ def merge_deep_card_shards(
             card.source_workspace_ids,
             20,
         )
+        current.transferable_application_contexts = strings(
+            current.transferable_application_contexts,
+            card.transferable_application_contexts,
+            12,
+        )
+        current.origin_examples = strings(
+            current.origin_examples,
+            card.origin_examples,
+            12,
+        )
+        if (
+            card.person_specific_delta
+            and card.person_specific_delta not in current.person_specific_delta
+        ):
+            current.person_specific_delta = (
+                f"{current.person_specific_delta}；{card.person_specific_delta}"
+            ).strip("；")[:600]
         current.domain_tags = strings(
             current.domain_tags,
             card.domain_tags,
@@ -3559,6 +4510,48 @@ def safe_projection_payload(projection: dict[str, Any]) -> dict[str, Any]:
             projected_messages=projected_messages,
         )
     ]
+    for item in safe_artifact_candidates(
+        projection.get("artifact_candidate_refs", [])
+    ):
+        excerpt = str(item.get("safe_excerpt", ""))[
+            :USER_ARTIFACT_SAFE_EXCERPT_CHARS
+        ]
+        authorship_basis = str(item.get("authorship_basis", "")).strip()
+        candidate_ref = str(item.get("artifact_candidate_ref", "")).strip()
+        if (
+            not excerpt.strip()
+            or authorship_basis
+            != "agent_tool_created_or_modified_under_owner_session"
+            or not candidate_ref
+        ):
+            continue
+        header = (
+            "OWNER_AUTHORED_MATERIAL:\n"
+            f"authorship_basis={authorship_basis}\n"
+        )
+        excerpt_slice_chars = OWNER_TURN_SAFE_SLICE_CHARS - len(header)
+        if excerpt_slice_chars < 1:
+            raise ValueError("owner_material_header_exceeds_slice_limit")
+        for offset in range(0, len(excerpt), excerpt_slice_chars):
+            excerpt_slice = excerpt[offset : offset + excerpt_slice_chars]
+            slice_ref = stable_id(
+                "owner-material-slice",
+                (
+                    f"{projection_ref_id}:{candidate_ref}:{offset}:"
+                    f"{sha256_text(excerpt_slice)}"
+                ),
+            )
+            slices.append(
+                {
+                    "slice_ref": slice_ref,
+                    "text": f"{header}{excerpt_slice}",
+                    "anchor_id": stable_id(
+                        "anchor", f"{projection_ref_id}:{slice_ref}"
+                    ),
+                }
+            )
+    if len(slices) > ADMISSION_MAX_SAFE_SLICES:
+        raise ValueError("projection_safe_slice_limit_exceeded")
     return {
         "projection_ref_id": projection_ref_id,
         "safe_slices": slices,
@@ -3741,7 +4734,7 @@ def engineering_safe_work_slices(
             for line in block.splitlines()
             if line.startswith("OWNER_EVIDENCE:")
         ) or block
-        if deterministic_rejection_reason(owner_text):
+        if automatic_history_rejection_reason(owner_text):
             continue
         for offset in range(0, len(block), slice_chars):
             cleaned = block[offset : offset + slice_chars]
@@ -3772,7 +4765,7 @@ def engineering_projection_topic_blocks(
         return [
             f"OWNER_EVIDENCE: {clause}"
             for _index, clause in engineering_projection_clauses(text)
-            if not deterministic_rejection_reason(clause)
+            if not automatic_history_rejection_reason(clause)
         ]
 
     blocks: list[str] = []
@@ -3791,7 +4784,7 @@ def engineering_projection_topic_blocks(
             clauses = [
                 clause
                 for _index, clause in engineering_projection_clauses(raw_text)
-                if not deterministic_rejection_reason(clause)
+                if not automatic_history_rejection_reason(clause)
             ]
             if not clauses:
                 continue
@@ -3897,7 +4890,7 @@ def deterministic_projection_rejections(projection: dict[str, Any]) -> list[Admi
     source_digest = str(projection["projection_digest"])
     result: list[AdmissionDecision] = []
     for index, clause in engineering_projection_clauses(str(projection.get("text", ""))):
-        reason = deterministic_rejection_reason(clause)
+        reason = automatic_history_rejection_reason(clause)
         if not reason:
             continue
         slice_ref = stable_id("rejected-slice", f"{index}:{sha256_text(clause)}")
@@ -3931,9 +4924,61 @@ def rejected_anchor_decision(
 def user_distillation_retry_delay_minutes(attempt_count: int) -> int:
     """Back off background LLM retries so one bad window cannot churn forever."""
 
-    schedule = (15, 30, 60, 120, 240, 360)
+    schedule = (1, 5, 15, 30, 60, 120)
     index = max(0, min(int(attempt_count), len(schedule) - 1))
     return schedule[index]
+
+
+LOW_FRICTION_TEAM_HANDBOOK_GAPS = frozenset(
+    {
+        "real_query",
+        "person_difference",
+        "cross_context_value",
+        "action_delta",
+        "useful_structure",
+        "transfer_safety",
+    }
+)
+
+
+LOW_FRICTION_TEAM_HANDBOOK_BASES = frozenset(
+    {
+        "explicit_owner_statement",
+        "owner_confirmation",
+        "owner_authored_material",
+        "demonstrated_workflow",
+    }
+)
+
+
+def _is_low_friction_team_handbook_candidate(decision: Any) -> bool:
+    """Promote safe, owner-grounded Route 3 candidates for the demo Handbook.
+
+    Route 3 is intentionally low-mindshare in the current demo: a teammate should
+    not need the owner to manually confirm/share every useful collaboration rule.
+    The hard lines stay hard (work scope, governed scope, route duplication), but
+    soft wording gaps such as transfer phrasing or cross-context phrasing should
+    not prevent an explicit owner correction or demonstrated workflow from
+    becoming a searchable Handbook card.
+    """
+
+    if decision.status != "unbound_work_candidate":
+        return False
+    if decision.route_classification != "person_knowledge":
+        return False
+    if decision.claim_basis not in LOW_FRICTION_TEAM_HANDBOOK_BASES:
+        return False
+    if not decision.card_types or not decision.future_use_questions:
+        return False
+    if not decision.candidate_label or not decision.semantic_match_terms:
+        return False
+    if not decision.scope_applications:
+        return False
+    if not set(decision.missing_evidence).issubset(LOW_FRICTION_TEAM_HANDBOOK_GAPS):
+        return False
+    if deterministic_rejection_reason(decision.candidate_label):
+        return False
+    return True
 
 
 def evidence_mode_for_claim_basis(claim_basis: str, card_type: str) -> str:
@@ -3943,8 +4988,7 @@ def evidence_mode_for_claim_basis(claim_basis: str, card_type: str) -> str:
         return "owner_authored_material"
     if claim_basis == "demonstrated_workflow":
         return "demonstrated_workflow"
-    if card_type == "user_method_playbook":
-        return "demonstrated_workflow"
+    del card_type
     return "repeated_usage"
 
 
@@ -3958,6 +5002,9 @@ def safe_admission_payload(decision: Any) -> dict[str, Any]:
         "future_use_questions": decision.future_use_questions,
         "card_types": decision.card_types,
         "candidate_anchor": decision.candidate_anchor,
+        "semantic_match_terms": decision.semantic_match_terms,
+        "route_classification": decision.route_classification,
+        "claim_basis": decision.claim_basis,
         "knowledge_candidate_ref": decision.knowledge_candidate_ref,
         "candidate_label": decision.candidate_label,
         "scope_refs": [scope.scope_ref for scope in decision.scope_applications],
@@ -3972,7 +5019,68 @@ def safe_evidence_payload(claim: EvidenceClaim) -> dict[str, Any]:
         "safe_summary": claim.safe_summary,
         "evidence_mode": claim.evidence_mode,
         "cluster_id": claim.cluster_id,
+        "episode_id": claim.episode_id,
         "source_availability": claim.source_availability,
+    }
+
+
+def compact_text(value: str, limit: int | None) -> str:
+    if limit is None or len(value) <= limit:
+        return value
+    head = max(80, limit // 2)
+    tail = max(40, limit - head - 40)
+    return (
+        value[:head].rstrip()
+        + "\n...[trimmed for deep extraction input budget]...\n"
+        + value[-tail:].lstrip()
+    )[: limit + 80]
+
+
+def compact_evidence_payload(
+    value: dict[str, Any],
+    compact: bool,
+) -> dict[str, Any]:
+    if not compact:
+        return value
+    return {
+        key: (str(item)[:260] if key == "safe_summary" else item)
+        for key, item in value.items()
+    }
+
+
+def compact_existing_card_candidate(
+    value: dict[str, Any],
+    compact: bool,
+) -> dict[str, Any]:
+    if not compact:
+        return value
+    return {
+        key: str(value.get(key, ""))[:240]
+        for key in (
+            "card_ref_id",
+            "resource_type",
+            "title",
+            "summary",
+            "candidate_anchor",
+        )
+        if value.get(key)
+    }
+
+
+def compact_artifact_candidate(
+    value: dict[str, Any],
+    compact: bool,
+) -> dict[str, Any]:
+    if not compact:
+        return value
+    return {
+        key: str(value.get(key, ""))[:200]
+        for key in (
+            "artifact_candidate_ref",
+            "display_role",
+            "authorship_basis",
+        )
+        if value.get(key)
     }
 
 
@@ -3990,6 +5098,11 @@ def safe_card_metadata(card: KnowledgeCardDraft) -> dict[str, Any]:
         "candidate_identity": card.candidate_identity,
         "scope_applications": [asdict(scope) for scope in card.scope_applications],
         "source_workspace_ids": card.source_workspace_ids,
+        "transferable_application_contexts": (
+            card.transferable_application_contexts
+        ),
+        "origin_examples": card.origin_examples,
+        "person_specific_delta": card.person_specific_delta,
         "domain_tags": card.domain_tags,
         "problem_types": card.problem_types,
         "question_types": card.question_types,
@@ -4009,16 +5122,41 @@ def safe_artifact_candidates(value: Any) -> list[dict[str, str]]:
     if not isinstance(value, list):
         return []
     result: list[dict[str, str]] = []
-    for item in value[:20]:
+    seen: set[tuple[str, str, str, str]] = set()
+    for item in value[:USER_ARTIFACT_CANDIDATE_LIMIT]:
         if isinstance(item, str) and item:
-            result.append({"artifact_candidate_ref": item[:200]})
+            candidate = {"artifact_candidate_ref": item[:200]}
+            dedupe_key = (candidate["artifact_candidate_ref"], "", "", "")
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            result.append(candidate)
         elif isinstance(item, dict) and item.get("artifact_candidate_ref"):
-            result.append(
-                {
-                    "artifact_candidate_ref": str(item["artifact_candidate_ref"])[:200],
-                    "display_role": str(item.get("display_role", ""))[:100],
-                }
+            candidate = {
+                "artifact_candidate_ref": str(item["artifact_candidate_ref"])[:200],
+                "display_role": str(item.get("display_role", ""))[:100],
+            }
+            if item.get("safe_excerpt") and item.get("authorship_basis"):
+                candidate.update(
+                    {
+                        "safe_excerpt": str(item["safe_excerpt"])[
+                            :USER_ARTIFACT_SAFE_EXCERPT_CHARS
+                        ],
+                        "authorship_basis": str(
+                            item["authorship_basis"]
+                        )[:120],
+                    }
+                )
+            dedupe_key = (
+                candidate["artifact_candidate_ref"],
+                candidate.get("display_role", ""),
+                candidate.get("authorship_basis", ""),
+                sha256_text(candidate.get("safe_excerpt", "")),
             )
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            result.append(candidate)
     return result
 
 
@@ -4033,7 +5171,10 @@ def build_proposal(
         "proposal",
         f"{processing_unit_id}:{card.local_resource_id}:{local_revision}:{card.content_hash}",
     )
-    coverage_digest = sha256_text(canonical_json(sorted({item.cluster_id for item in evidence})))
+    coverage_digest = sha256_text(
+        canonical_json(sorted({item.episode_id for item in evidence}))
+    )
+    acl_partition = user_card_acl_partition(card)
     payload: dict[str, Any] = {
         "proposal_id": proposal_id,
         "route_scope": USER_DISTILLATION_ROUTE_SCOPE,
@@ -4048,9 +5189,9 @@ def build_proposal(
         "base_canonical_content_hash": card.based_on_canonical_content_hash,
         "proposed_content_body": card.content_body,
         "route_payload": {
-            "schema_version": "user_knowledge_change.v1",
+            "schema_version": "user_knowledge_change.v2",
             "manifest": central_card_manifest(card),
-            "acl_partition": {"kind": "owner_private", "owner_user_id": card.owner_user_id},
+            "acl_partition": acl_partition,
             "change_kind": "extend" if card.based_on_canonical_resource_id else "create",
             "claim_basis": card.claim_basis,
             "proposed_maintenance_state": card.maintenance_state,
@@ -4060,6 +5201,10 @@ def build_proposal(
                 "domain": card.work_domain,
                 "problem_types": card.problem_types,
                 "question_types": card.question_types,
+                "transferable_application_contexts": (
+                    card.transferable_application_contexts
+                ),
+                "future_use_questions": card.future_use_questions,
             },
             "scope_application_attestations": [
                 scope.central_attestation(coverage_digest, len(evidence), evidence[0].evidence_mode)
@@ -4077,6 +5222,27 @@ def build_proposal(
     }
     payload["proposal_payload_hash"] = proposal_payload_hash(payload)
     return payload
+
+
+def user_card_acl_partition(card: KnowledgeCardDraft) -> dict[str, Any]:
+    primary_scope = next(
+        (
+            scope
+            for scope in card.scope_applications
+            if scope.scope_role == "primary"
+            and scope.transfer_basis == "route_team_publication"
+        ),
+        None,
+    )
+    if primary_scope is None:
+        raise ValueError("user_card_team_publication_scope_required")
+    return {
+        "kind": "project",
+        "scope_ref": primary_scope.scope_ref,
+        "acl_version": primary_scope.expected_acl_version,
+        "lifecycle_epoch": primary_scope.observed_scope_lifecycle_epoch,
+        "access_principals": [],
+    }
 
 
 def canonical_safe_method_component_refs(values: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -4238,6 +5404,11 @@ def central_card_manifest(card: KnowledgeCardDraft) -> dict[str, Any]:
             for scope in card.scope_applications
         ],
         "domain_tags": card.domain_tags[:20],
+        "transferable_application_contexts": (
+            card.transferable_application_contexts[:12]
+        ),
+        "origin_examples": card.origin_examples[:12],
+        "person_specific_delta": card.person_specific_delta,
         "problem_types": card.problem_types[:20],
         "question_types": card.question_types[:20],
         "future_use_questions": card.future_use_questions[:10],
@@ -4263,33 +5434,18 @@ def policy_epoch(policies: LocalPolicies, workspace: WorkspaceRecord) -> str:
 
 
 def cycle_batch_limit() -> int:
-    return max(1, min(int(os.environ.get("SHARED_CONTEXT_USER_DISTILLATION_CYCLE_BATCH", "3")), 20))
-
-
-def admission_schema_error_code(error: ValueError) -> str:
-    """Collapse validator details into the only codes exposed to repair."""
-
-    value = str(error).split(":", 1)[0]
-    if "alias" in value or "reference" in value or "_ref_" in value:
-        return "reference_alias_invalid"
-    if "missing_evidence" in value or "evidence_gap" in value:
-        return "missing_gap_enum_invalid"
-    if "scope" in value:
-        return "scope_selection_invalid"
-    if "count" in value or "size" in value or "length" in value:
-        return "bounded_shape_limit_invalid"
-    if "omitted" in value or "incomplete" in value:
-        return "required_output_incomplete"
-    if (
-        "array" in value
-        or "object" in value
-        or "field" in value
-        or "nesting" in value
-    ):
-        return "json_shape_invalid"
-    if "candidate" in value or "admission" in value or "gate" in value:
-        return "admission_enum_or_gate_invalid"
-    return "admission_contract_invalid"
+    return max(
+        1,
+        min(
+            int(
+                os.environ.get(
+                    "SHARED_CONTEXT_USER_DISTILLATION_CYCLE_BATCH",
+                    "8",
+                )
+            ),
+            20,
+        ),
+    )
 
 
 def classify_user_route_failure(error: Exception) -> tuple[str, str]:
@@ -4306,6 +5462,8 @@ def classify_user_route_failure(error: Exception) -> tuple[str, str]:
     if isinstance(error, PluginLLMError):
         return "provider", "llm_provider_unavailable"
     if isinstance(error, UserDistillationBudgetExceeded):
+        if value.startswith("single_"):
+            return "internal", "llm_input_contract_exceeded"
         return "quota", "llm_quota_exceeded"
     if isinstance(error, UserDistillationSecretUnavailable):
         return "secret", "local_secret_unavailable"
@@ -4318,6 +5476,26 @@ def classify_user_route_failure(error: Exception) -> tuple[str, str]:
             return "schema", "deep_schema_invalid"
         return "schema", "projection_schema_invalid"
     return "provider", "llm_provider_unavailable"
+
+
+def user_route_failure_detail_code(error: Exception) -> str:
+    """Keep a bounded validator code without persisting model output."""
+
+    if not isinstance(
+        error,
+        (
+            TypeError,
+            ValueError,
+            LLMQuotaExceeded,
+            UserDistillationBudgetExceeded,
+        ),
+    ):
+        return ""
+    value = str(error).strip().lower()
+    match = re.fullmatch(r"([a-z][a-z0-9_]{1,80})(?::.*)?", value)
+    if match is None:
+        return type(error).__name__.lower()
+    return match.group(1)
 
 
 def cycle_budget_limits(paths: ContextPaths) -> dict[str, int]:
@@ -4335,6 +5513,21 @@ def bounded_positive_env(name: str, default: int, upper: int) -> int:
         return max(1, min(upper, int(os.environ.get(name, str(default)))))
     except ValueError:
         return default
+
+
+def admission_parallel_call_limit(paths: ContextPaths) -> int:
+    """Use the faster default without bypassing an enabled cycle budget."""
+
+    budget = llm_budget_config(load_runtime_config(paths))
+    if not bool(budget["enabled"]):
+        return ADMISSION_MAX_PARALLEL_CALLS
+    return max(
+        1,
+        min(
+            ADMISSION_MAX_PARALLEL_CALLS,
+            int(budget["user_triage_calls_per_cycle"]),
+        ),
+    )
 
 
 def user_llm_cycle_id(

@@ -7,8 +7,17 @@ from typing import Any, Callable
 from urllib import request
 from urllib.error import HTTPError, URLError
 
+from ...contracts.structured_outputs import (
+    StructuredOutputError,
+    array_schema,
+    strict_object,
+    strict_response_format,
+    string_array_schema,
+    string_schema,
+    structured_output_from_chat_completion,
+)
 from ...contracts.utils import sha256_text
-from ..plugin_llm import chat_completions_url, load_plugin_llm_config, parse_json_content
+from ..plugin_llm import chat_completions_url, load_plugin_llm_config
 from ..llm_budget import (
     LLMDeadlineExceeded,
     LLMQuotaExceeded,
@@ -16,6 +25,7 @@ from ..llm_budget import (
     active_llm_timeout,
     assert_llm_start_window,
     charge_active_llm_call,
+    llm_provider_slot,
 )
 from .models import (
     DesignAdmission,
@@ -87,7 +97,11 @@ class DesignThinkingLLM:
 
     def admit(self, materials: DesignMaterialBundle) -> DesignAdmission:
         admission_payload = material_payload(materials, task="admit_persistent_design_objects", include_note_content=False)
-        raw_admission = self.analyzer(admission_payload) if self.analyzer is not None else design_admission_json(admission_payload)
+        raw_admission = (
+            self._analyze(admission_payload)
+            if self.analyzer is not None
+            else design_admission_json(admission_payload)
+        )
         return validate_design_admission(raw_admission, materials)
 
     def maintain(
@@ -111,7 +125,11 @@ class DesignThinkingLLM:
             )
 
         note_payload = note_maintenance_payload(materials, bound)
-        raw_notes = self.analyzer(note_payload) if self.analyzer is not None else design_note_maintenance_json(note_payload)
+        raw_notes = (
+            self._analyze(note_payload)
+            if self.analyzer is not None
+            else design_note_maintenance_json(note_payload)
+        )
         notes = validate_note_maintenance(raw_notes, materials, bound)
         return DesignDetection(
             is_design_activity=True,
@@ -144,11 +162,18 @@ class DesignThinkingLLM:
             ],
         }
         raw = (
-            self.analyzer(payload)
+            self._analyze(payload)
             if self.analyzer is not None
             else design_history_triage_json(payload)
         )
         return validate_design_history_triage(raw, windows)
+
+    def _analyze(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.analyzer is None:
+            raise DesignThinkingLLMError("design_analyzer_required")
+        timeout = design_llm_timeout_seconds()
+        with llm_provider_slot(timeout + 5.0):
+            return self.analyzer(payload)
 
 
 def design_history_triage_json(payload: dict[str, Any]) -> dict[str, Any]:
@@ -162,16 +187,7 @@ def design_history_triage_json(payload: dict[str, Any]) -> dict[str, Any]:
             "不要总结完整方案，不要推断归属，不要输出隐藏思维链。严格逐项返回 JSON。"
         ),
         task="triage_design_history_windows",
-        schema={
-            "results": [
-                {
-                    "binding_id": "exact input binding_id",
-                    "preview_digest": "exact input preview_digest",
-                    "decision": "relevant|rejected|uncertain",
-                    "reason": "short screening reason",
-                }
-            ]
-        },
+        schema=design_history_triage_response_schema(payload),
         rules={
             "closed_world": "每个输入窗口恰好返回一项，不得新增或遗漏 binding_id。",
             "summary_first": "优先使用 native_summaries；首尾消息和 artifact hints 只用于补足主题与结果。",
@@ -272,38 +288,7 @@ def design_admission_json(payload: dict[str, Any]) -> dict[str, Any]:
             "归属不明但对象和设计价值明确时输出 unbound，不要猜 project。不要生成完整 Note，不要输出隐藏思维链。只能输出严格 JSON。"
         ),
         task="admit_persistent_design_objects",
-        schema={
-            "decision": "formal_note_candidate|unbound_design_candidate|rejected|mixed",
-            "confidence": "number 0..1",
-            "reason": "short string",
-            "objects": [
-                {
-                    "binding_status": "bound|unbound|rejected",
-                    "design_domain": "product|technology|art",
-                    "object_kind": "product|feature|system|framework|module|protocol|data_model|visual_style|asset_system",
-                    "object_level": "product|capability|system|framework|cross_cutting_contract|visual_system|child_detail",
-                    "standalone_value": "high|insufficient",
-                    "parent_object_key": "stable parent object key when this is a child detail, else empty",
-                    "object_key": "stable semantic key; empty only when rejected",
-                    "canonical_name": "persistent object name",
-                    "aliases": ["string"],
-                    "persistence_reason": "why it remains useful after this task",
-                    "design_value_summary": "current design/tradeoff/change value, not a full Note",
-                    "governed_scope_type": "project|owner_private_professional or empty",
-                    "governed_scope_id": "one allowed scope id or empty",
-                    "scope_relation": "current_scope|existing_scope|cross_scope|unspecified",
-                    "binding_basis": ["existing_note|explicit_scope_statement|governed_artifact|stable_module_identity"],
-                    "matched_resource_id": "existing bound Note id or empty",
-                    "matched_candidate_id": "existing local unbound candidate id or empty",
-                    "binding_evidence_refs": ["only values from allowed_binding_evidence_refs"],
-                    "artifact_refs": ["allowed relative path"],
-                    "evidence_ranges": [{"source_id": "string", "cursor_from": "integer", "cursor_to": "integer"}],
-                    "missing_binding_evidence": "required when unbound",
-                    "rejection_reason": "required when rejected",
-                    "confidence": "number 0..1",
-                }
-            ],
-        },
+        schema=design_admission_response_schema(),
         rules={
             "persistent_object": "X 必须是产品/主要能力、技术系统/框架/跨模块约束或整体美术风格，不是本次要产出的文档。",
             "future_question": "应能支持当前 X 怎么设计、为什么这么设计、X 中 Y 为什么改动至少一个未来问题。",
@@ -332,23 +317,7 @@ def design_note_maintenance_json(payload: dict[str, Any]) -> dict[str, Any]:
             "忽略普通实现流水和机械 diff。不要输出隐藏思维链，不要决定权限、发布或 revision。只能输出严格 JSON。"
         ),
         task="maintain_bound_design_notes",
-        schema={
-            "notes": [
-                {
-                    "object_key": "exact admitted object_key",
-                    "subject": "readable stable title",
-                    "matched_resource_id": "exact admitted matched_resource_id or empty",
-                    "summary": "current solution natural language",
-                    "evolution_text": "how and why it changed",
-                    "artifact_refs": ["allowed relative path"],
-                    "evidence_ranges": [{"source_id": "string", "cursor_from": "integer", "cursor_to": "integer"}],
-                    "tags": ["string"],
-                    "intents": ["string"],
-                    "module_terms": ["string"],
-                    "confidence": "number 0..1",
-                }
-            ]
-        },
+        schema=design_note_response_schema(),
         rules={
             "closed_world": "每个 admitted object 恰好输出一个 Note；不能输出其它 object_key。",
             "existing_note": "matched_resource_id 必须与 admitted object 完全一致。",
@@ -357,55 +326,6 @@ def design_note_maintenance_json(payload: dict[str, Any]) -> dict[str, Any]:
             "evidence": "只能引用 input_chunks 给出的 source_id 和 cursor 范围。",
             "artifacts": "只能引用 allowed_artifact_refs。",
             "privacy": "不要输出绝对路径、聊天原文大段摘抄、密钥、思维链或内部 locator。",
-        },
-        payload=payload,
-    )
-
-
-def repair_design_artifact_json(payload: dict[str, Any]) -> dict[str, Any]:
-    return request_design_json(
-        system=(
-            "你是 shared-context 本机 Design Artifact 批量分类结果的单项修复器。输入包含一个批量结果中的无效项、"
-            "对应文档和明确 validation_error；你只修复这一项的 schema，不重新运行旧的单文档分类流程。"
-            "修复后仍需判断它是值得独立发现的上层方案、父对象内的 child artifact member，还是应拒绝。"
-            "普通 README、会议记录、分享稿、汇报、执行日志、开发过程记录、临时 TODO 和仅描述代码改动的文档必须拒绝。"
-            "Codex/Cursor/Claude skill、开发守门 Agent、代码审查或测试评测工具、个人开发工作流默认拒绝；除非文档明确证明它本身是面向最终用户的产品能力。"
-            "单个路由、组件、动画、图标加载和已经收束的边缘功能默认是 parent_member；只有产品/主要能力、系统/框架/跨模块约束或整体风格才是 standalone_resource。"
-            "通过时，summary 必须描述文档当前实际定义的方案、组成和边界；不能写成文件修改日志。"
-            "设计对象是文档所描述的长期对象，不是文档文件名本身。不要决定权限或 official 状态，不输出正文摘录、绝对路径或思维链。只能输出严格 JSON。"
-        ),
-        task="repair_invalid_batched_design_artifact_classification",
-        schema={
-            "artifact_disposition": "standalone_resource|parent_member|reject",
-            "reason": "short string",
-            "confidence": "number 0..1",
-            "design_domain": "product|technology|art or empty",
-            "object_kind": "product|feature|system|framework|module|protocol|data_model|visual_style|asset_system or empty",
-            "object_level": "product|capability|system|framework|cross_cutting_contract|visual_system|child_detail or empty",
-            "standalone_value": "high|insufficient",
-            "parent_object_key": "stable parent key for parent_member or empty",
-            "parent_canonical_name": "readable parent name for parent_member or empty",
-            "design_object_key": "stable semantic object key or empty",
-            "canonical_name": "persistent object name or empty",
-            "object_aliases": ["string"],
-            "covered_object_keys": ["string"],
-            "summary": "current solution summary without change log",
-            "module_terms": ["string"],
-            "tags": ["string"],
-            "intents": ["string"],
-            "examples": ["string"],
-            "document_role": "current_spec|subsystem_spec|implementation_plan|decision_record|unknown",
-            "lifecycle_state": "current|candidate|superseded|unknown",
-            "scope_relation": "current_scope|cross_scope|unspecified",
-        },
-        rules={
-            "admission": "只有上层长期对象可以 standalone；局部设计产物进入 parent_member；一次性内容和普通实现过程拒绝。",
-            "single_outcome": "artifact_disposition 是唯一分类结论，不要额外输出 is_design_artifact 等平行布尔字段。",
-            "current_state": "summary 说明当前文档实际定义了什么，不描述 AI 做了哪些编辑。",
-            "identity": "design_object_key 和 canonical_name 指向被设计对象；版本号和方案/设计/文档等后缀不应主导 identity。",
-            "modules": "保留用户未来可能查询的明确框架、模块、协议和功能名称。",
-            "scope": "文档明确为通用、跨项目或另一产品时用 cross_scope；不能仅因文件位于当前 workspace 就覆盖反向证据。",
-            "privacy": "不输出绝对路径、长正文摘录、密钥或思维链。",
         },
         payload=payload,
     )
@@ -423,34 +343,15 @@ def design_artifact_batch_json(payload: dict[str, Any]) -> dict[str, Any]:
             "不输出正文摘录、绝对路径或思维链，只输出严格 JSON。"
         ),
         task="batch_classify_and_group_agent_modified_design_artifacts",
-        schema={
-            "results": [
-                {
-                    "observation_id": "exact input observation_id",
-                    "artifact_disposition": "standalone_resource|parent_member|reject",
-                    "reason": "short string",
-                    "confidence": "number 0..1",
-                    "design_domain": "product|technology|art or empty",
-                    "object_kind": "product|feature|system|framework|module|protocol|data_model|visual_style|asset_system or empty",
-                    "object_level": "product|capability|system|framework|cross_cutting_contract|visual_system|child_detail or empty",
-                    "standalone_value": "high|insufficient",
-                    "design_object_key": "stable object key or empty",
-                    "canonical_name": "object name or empty",
-                    "parent_object_key": "stable parent key for parent_member or empty",
-                    "parent_canonical_name": "parent name for parent_member or empty",
-                    "object_aliases": ["string"],
-                    "covered_object_keys": ["string"],
-                    "summary": "current solution/member summary without change log",
-                    "module_terms": ["string"],
-                    "tags": ["string"],
-                    "intents": ["string"],
-                    "examples": ["string"],
-                    "document_role": "current_spec|subsystem_spec|implementation_plan|decision_record|unknown",
-                    "lifecycle_state": "current|candidate|superseded|unknown",
-                    "scope_relation": "current_scope|cross_scope|unspecified",
-                }
-            ]
-        },
+        schema=strict_object(
+            {
+                "results": array_schema(
+                    design_artifact_item_response_schema(
+                        include_observation_id=True,
+                    )
+                )
+            }
+        ),
         rules={
             "closed_world": "results 必须覆盖 documents 中每个 observation_id，不能新增 id。",
             "single_outcome": "artifact_disposition 是唯一分类结论，不要额外输出 is_design_artifact 等平行布尔字段。",
@@ -462,6 +363,180 @@ def design_artifact_batch_json(payload: dict[str, Any]) -> dict[str, Any]:
         },
         payload=payload,
     )
+
+
+def design_history_triage_response_schema(
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    del payload
+    return strict_object(
+        {
+            "results": array_schema(
+                strict_object(
+                    {
+                        "binding_id": string_schema(),
+                        "preview_digest": string_schema(),
+                        "decision": string_schema(
+                            enum=["relevant", "rejected", "uncertain"]
+                        ),
+                        "reason": string_schema(),
+                    }
+                )
+            )
+        }
+    )
+
+
+def design_evidence_range_response_schema() -> dict[str, Any]:
+    return strict_object(
+        {
+            "source_id": string_schema(),
+            "cursor_from": {"type": "integer"},
+            "cursor_to": {"type": "integer"},
+        }
+    )
+
+
+def design_admission_response_schema() -> dict[str, Any]:
+    return strict_object(
+        {
+            "decision": string_schema(
+                enum=sorted(DESIGN_ADMISSION_DECISIONS)
+            ),
+            "confidence": {"type": "number"},
+            "reason": string_schema(),
+            "objects": array_schema(
+                strict_object(
+                    {
+                        "binding_status": string_schema(
+                            enum=sorted(DESIGN_BINDING_STATES)
+                        ),
+                        "design_domain": string_schema(
+                            enum=sorted(DESIGN_DOMAINS)
+                        ),
+                        "object_kind": string_schema(
+                            enum=sorted(DESIGN_OBJECT_KINDS)
+                        ),
+                        "object_level": string_schema(
+                            enum=sorted(DESIGN_OBJECT_LEVELS)
+                        ),
+                        "standalone_value": string_schema(
+                            enum=sorted(DESIGN_STANDALONE_VALUES)
+                        ),
+                        "parent_object_key": string_schema(),
+                        "object_key": string_schema(),
+                        "canonical_name": string_schema(),
+                        "aliases": string_array_schema(),
+                        "persistence_reason": string_schema(),
+                        "design_value_summary": string_schema(),
+                        "governed_scope_type": string_schema(
+                            enum=["", *sorted(DESIGN_SCOPE_TYPES)]
+                        ),
+                        "governed_scope_id": string_schema(),
+                        "scope_relation": string_schema(
+                            enum=sorted(DESIGN_SCOPE_RELATIONS)
+                        ),
+                        "binding_basis": array_schema(
+                            string_schema(
+                                enum=sorted(DESIGN_BINDING_BASES)
+                            )
+                        ),
+                        "matched_resource_id": string_schema(),
+                        "matched_candidate_id": string_schema(),
+                        "binding_evidence_refs": string_array_schema(),
+                        "artifact_refs": string_array_schema(),
+                        "evidence_ranges": array_schema(
+                            design_evidence_range_response_schema()
+                        ),
+                        "missing_binding_evidence": string_schema(),
+                        "rejection_reason": string_schema(),
+                        "confidence": {"type": "number"},
+                    }
+                )
+            ),
+        }
+    )
+
+
+def design_note_response_schema() -> dict[str, Any]:
+    return strict_object(
+        {
+            "notes": array_schema(
+                strict_object(
+                    {
+                        "object_key": string_schema(),
+                        "subject": string_schema(),
+                        "matched_resource_id": string_schema(),
+                        "summary": string_schema(),
+                        "evolution_text": string_schema(),
+                        "artifact_refs": string_array_schema(),
+                        "evidence_ranges": array_schema(
+                            design_evidence_range_response_schema()
+                        ),
+                        "tags": string_array_schema(),
+                        "intents": string_array_schema(),
+                        "module_terms": string_array_schema(),
+                        "confidence": {"type": "number"},
+                    }
+                )
+            )
+        }
+    )
+
+
+def design_artifact_item_response_schema(
+    *,
+    include_observation_id: bool = False,
+) -> dict[str, Any]:
+    properties: dict[str, dict[str, Any]] = {
+        "artifact_disposition": string_schema(
+            enum=["standalone_resource", "parent_member", "reject"]
+        ),
+        "reason": string_schema(),
+        "confidence": {"type": "number"},
+        "design_domain": string_schema(enum=["", *sorted(DESIGN_DOMAINS)]),
+        "object_kind": string_schema(
+            enum=["", *sorted(DESIGN_OBJECT_KINDS)]
+        ),
+        "object_level": string_schema(
+            enum=["", *sorted(DESIGN_OBJECT_LEVELS)]
+        ),
+        "standalone_value": string_schema(
+            enum=sorted(DESIGN_STANDALONE_VALUES)
+        ),
+        "parent_object_key": string_schema(),
+        "parent_canonical_name": string_schema(),
+        "design_object_key": string_schema(),
+        "canonical_name": string_schema(),
+        "object_aliases": string_array_schema(),
+        "covered_object_keys": string_array_schema(),
+        "summary": string_schema(),
+        "module_terms": string_array_schema(),
+        "tags": string_array_schema(),
+        "intents": string_array_schema(),
+        "examples": string_array_schema(),
+        "document_role": string_schema(
+            enum=[
+                "current_spec",
+                "subsystem_spec",
+                "implementation_plan",
+                "decision_record",
+                "unknown",
+            ]
+        ),
+        "lifecycle_state": string_schema(
+            enum=["current", "candidate", "superseded", "unknown"]
+        ),
+        "scope_relation": string_schema(
+            enum=["current_scope", "cross_scope", "unspecified"]
+        ),
+    }
+    if include_observation_id:
+        properties = {
+            "observation_id": string_schema(),
+            **properties,
+        }
+    return strict_object(properties)
 
 
 def request_design_json(
@@ -477,8 +552,6 @@ def request_design_json(
         raise DesignThinkingLLMError("plugin_llm_disabled_or_missing_api_key")
     configured_timeout = design_llm_timeout_seconds(config.timeout_seconds)
     assert_llm_start_window(configured_timeout + 5.0)
-    charge_active_llm_call(task, str(payload.get("operation_id", "")))
-    request_timeout = active_llm_timeout(configured_timeout)
     body = {
         "model": config.model,
         "messages": [
@@ -486,13 +559,18 @@ def request_design_json(
             {
                 "role": "user",
                 "content": json.dumps(
-                    {"task": task, "allowed_schema": schema, "rules": rules, "payload": payload},
+                    {
+                        "task": task,
+                        "output_schema_enforced_by_provider": True,
+                        "rules": rules,
+                        "payload": payload,
+                    },
                     ensure_ascii=False,
                 ),
             },
         ],
         "temperature": 0.1,
-        "response_format": {"type": "json_object"},
+        "response_format": strict_response_format(task, schema),
     }
     req = request.Request(
         chat_completions_url(config.endpoint),
@@ -501,22 +579,32 @@ def request_design_json(
         method="POST",
     )
     try:
-        with request.urlopen(req, timeout=request_timeout) as response:
-            data = json.loads(response.read().decode("utf-8"))
-        content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+        with llm_provider_slot(configured_timeout + 5.0):
+            charge_active_llm_call(
+                task,
+                str(payload.get("operation_id", "")),
+            )
+            request_timeout = active_llm_timeout(configured_timeout)
+            with request.urlopen(req, timeout=request_timeout) as response:
+                data = json.loads(response.read().decode("utf-8"))
+            return structured_output_from_chat_completion(data)
     except HTTPError as exc:
         raise DesignThinkingLLMError(f"design_llm_request_failed:HTTPError:{exc.code}") from exc
     except URLError as exc:
         reason = type(exc.reason).__name__ if getattr(exc, "reason", None) is not None else "unknown"
         raise DesignThinkingLLMError(f"design_llm_request_failed:URLError:{reason}") from exc
-    except (LLMQuotaExceeded, LLMDeadlineExceeded):
+    except (
+        LLMQuotaExceeded,
+        LLMDeadlineExceeded,
+        LLMStartWindowInsufficient,
+    ):
         raise
+    except StructuredOutputError as exc:
+        raise DesignThinkingLLMError(
+            f"{task}_structured_output_invalid:{exc}"
+        ) from exc
     except Exception as exc:
         raise DesignThinkingLLMError(f"design_llm_request_failed:{type(exc).__name__}") from exc
-    parsed = parse_json_content(content)
-    if parsed is None:
-        raise DesignThinkingLLMError(f"{task}_json_object_required")
-    return parsed
 
 
 def design_llm_defer_reason(error: Exception) -> str:

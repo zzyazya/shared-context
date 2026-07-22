@@ -3,9 +3,17 @@ from __future__ import annotations
 import json
 import os
 import stat as stat_module
+import threading
+import time
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Protocol
+
+import orjson
 from urllib.parse import unquote, urlparse
 
 from ..contracts.models import WorkspaceRecord
@@ -20,6 +28,30 @@ from .conversation_identity import (
 )
 from .conversation_models import ResolverCoverage, SourceInventory, TranscriptChunk, TranscriptMessage, TranscriptSource
 from .execution_fence import ExecutionFence, noop_execution_guard
+
+
+SHARED_HISTORY_INVENTORY_TTL_SECONDS = 15 * 60
+SHARED_HISTORY_INVENTORY_MAX_ENTRIES = 8
+SAFE_MESSAGE_CACHE_MAX_CHARS = 128 * 1024 * 1024
+HISTORY_FILE_INSPECTION_CONCURRENCY = 4
+
+
+@dataclass(frozen=True)
+class HistoryFileInspection:
+    binding_evidence: tuple[str, ...]
+    messages: tuple[TranscriptMessage, ...]
+    artifact_observations: tuple[dict[str, Any], ...]
+    conversation_identity_refs: dict[str, str]
+    modified_at_ns: int
+    size_bytes: int
+
+
+@dataclass(frozen=True)
+class HistoryFilePreflight:
+    binding_evidence: tuple[str, ...]
+    conversation_identity_refs: dict[str, str]
+    modified_at_ns: int
+    size_bytes: int
 
 
 class AgentHistoryResolver(Protocol):
@@ -59,9 +91,15 @@ class AgentHistoryResolver(Protocol):
 class JsonlAgentResolver:
     agent_name = "generic"
     projection_version = "safe_messages.v2"
+    collapse_native_session_snapshots = False
 
     def __init__(self, root: Path):
         self.root = root.expanduser()
+        self._message_cache_lock = threading.RLock()
+        self._message_cache: OrderedDict[
+            tuple[str, int, int], tuple[tuple[TranscriptMessage, ...], int]
+        ] = OrderedDict()
+        self._message_cache_chars = 0
 
     def candidate_files(
         self,
@@ -99,6 +137,102 @@ class JsonlAgentResolver:
             if evidence:
                 break
         return evidence
+
+    def inspect_file(
+        self,
+        path: Path,
+        workspace: WorkspaceRecord,
+        history_since_at: str,
+        *,
+        execution_guard: Callable[[], None],
+    ) -> HistoryFileInspection | None:
+        """Build all safe native-source facts for one stable file snapshot."""
+
+        execution_guard()
+        evidence = self.binding_evidence(
+            path,
+            workspace,
+            execution_guard=execution_guard,
+        )
+        if not evidence:
+            return None
+        stat = path.stat()
+        messages = self._projected_messages_for_snapshot(
+            path,
+            stat.st_mtime_ns,
+            stat.st_size,
+            execution_guard=execution_guard,
+        )
+        artifact_observations = (
+            _guarded_transcript_artifact_observations(
+                path,
+                self.agent_name,
+                history_since_at=history_since_at,
+                workspace_root=Path(workspace.root_path),
+                execution_guard=execution_guard,
+            )
+            if self.agent_name in {"codex", "claude-code"}
+            else []
+        )
+        conversation_identity_refs = (
+            native_conversation_identity_refs(
+                path,
+                self.agent_name,
+                execution_guard=execution_guard,
+            )
+            if self.agent_name in {"codex", "claude-code"}
+            else {}
+        )
+        current = path.stat()
+        if (
+            int(current.st_mtime_ns) != int(stat.st_mtime_ns)
+            or int(current.st_size) != int(stat.st_size)
+        ):
+            raise OSError("history_source_changed_during_inspection")
+        return HistoryFileInspection(
+            tuple(evidence),
+            messages,
+            tuple(artifact_observations),
+            conversation_identity_refs,
+            int(stat.st_mtime_ns),
+            int(stat.st_size),
+        )
+
+    def inspect_file_preflight(
+        self,
+        path: Path,
+        workspace: WorkspaceRecord,
+        *,
+        execution_guard: Callable[[], None],
+    ) -> HistoryFilePreflight | None:
+        """Read only binding and opaque identity before any full projection."""
+
+        execution_guard()
+        stat = path.stat()
+        evidence = self.binding_evidence(
+            path,
+            workspace,
+            execution_guard=execution_guard,
+        )
+        if not evidence:
+            return None
+        identities = native_conversation_identity_refs(
+            path,
+            self.agent_name,
+            execution_guard=execution_guard,
+        )
+        current = path.stat()
+        if (
+            int(current.st_mtime_ns) != int(stat.st_mtime_ns)
+            or int(current.st_size) != int(stat.st_size)
+        ):
+            raise OSError("history_source_changed_during_preflight")
+        return HistoryFilePreflight(
+            tuple(evidence),
+            identities,
+            int(stat.st_mtime_ns),
+            int(stat.st_size),
+        )
 
     def inventory(
         self,
@@ -145,27 +279,143 @@ class JsonlAgentResolver:
             else f"{self.agent_name}|{self.source_id(selected[-1])}"
         )
         guard()
+        selected_files: list[Path] = []
         for path in selected:
             guard()
             if not path.is_file():
                 continue
             inspected += 1
-            try:
-                evidence = self.binding_evidence(path, workspace, execution_guard=guard)
-                guard()
-                if not evidence:
+            selected_files.append(path)
+
+        full_scan_files = list(selected_files)
+        preflight_checked = 0
+        preflight_bound = 0
+        collapsed_snapshot_candidates = 0
+        snapshot_group_count = 0
+        if self.collapse_native_session_snapshots and len(selected_files) > 1:
+            preflights: dict[Path, HistoryFilePreflight | None] = {}
+            with ThreadPoolExecutor(
+                max_workers=min(
+                    HISTORY_FILE_INSPECTION_CONCURRENCY,
+                    len(selected_files),
+                ),
+                thread_name_prefix=f"{self.agent_name}-history-preflight",
+            ) as executor:
+                futures = {
+                    path: executor.submit(
+                        self.inspect_file_preflight,
+                        path,
+                        workspace,
+                        execution_guard=guard,
+                    )
+                    for path in selected_files
+                }
+                for path in selected_files:
+                    preflight_checked += 1
+                    try:
+                        preflights[path] = futures[path].result()
+                    except (OSError, UnicodeError, json.JSONDecodeError):
+                        unreadable += 1
+
+            groups: dict[tuple[str, str], list[tuple[Path, HistoryFilePreflight]]] = {}
+            for path in selected_files:
+                preflight = preflights.get(path)
+                if preflight is None:
                     continue
+                preflight_bound += 1
+                refs = preflight.conversation_identity_refs
+                session_ref = str(refs.get("session", ""))
+                window_ref = str(refs.get("window", ""))
+                group_key = (
+                    ("session", session_ref)
+                    if session_ref
+                    else ("window", window_ref)
+                    if window_ref
+                    else ("source", self.source_id(path))
+                )
+                groups.setdefault(group_key, []).append((path, preflight))
+
+            representatives: set[Path] = set()
+            for group in groups.values():
+                if len(group) == 1:
+                    representatives.add(group[0][0])
+                    continue
+                snapshot_group_count += 1
+                largest = max(
+                    group,
+                    key=lambda item: (
+                        item[1].size_bytes,
+                        item[1].modified_at_ns,
+                        str(item[0]),
+                    ),
+                )[0]
+                newest = max(
+                    group,
+                    key=lambda item: (
+                        item[1].modified_at_ns,
+                        item[1].size_bytes,
+                        str(item[0]),
+                    ),
+                )[0]
+                representatives.update((largest, newest))
+                collapsed_snapshot_candidates += len(group) - len(
+                    {largest, newest}
+                )
+            full_scan_files = sorted(representatives, key=candidate_key)
+
+        inspections: dict[Path, HistoryFileInspection | None] = {}
+        if len(full_scan_files) <= 1:
+            for path in full_scan_files:
+                try:
+                    inspections[path] = self.inspect_file(
+                        path,
+                        workspace,
+                        history_since_at,
+                        execution_guard=guard,
+                    )
+                except (OSError, UnicodeError, json.JSONDecodeError):
+                    unreadable += 1
+        else:
+            with ThreadPoolExecutor(
+                max_workers=min(
+                    HISTORY_FILE_INSPECTION_CONCURRENCY,
+                    len(full_scan_files),
+                ),
+                thread_name_prefix=f"{self.agent_name}-history-inspect",
+            ) as executor:
+                futures = {
+                    path: executor.submit(
+                        self.inspect_file,
+                        path,
+                        workspace,
+                        history_since_at,
+                        execution_guard=guard,
+                    )
+                    for path in full_scan_files
+                }
+                # Consume in candidate order so source ordering and partial
+                # coverage remain deterministic regardless of completion order.
+                for path in full_scan_files:
+                    try:
+                        inspections[path] = futures[path].result()
+                    except (OSError, UnicodeError, json.JSONDecodeError):
+                        unreadable += 1
+
+        guard()
+        for path in full_scan_files:
+            inspection = inspections.get(path)
+            if inspection is None:
+                continue
+            try:
+                evidence = list(inspection.binding_evidence)
+                projected_messages = inspection.messages
                 end_cursor = 0
                 retained_from_cursor = 0
                 evidence_window_start = ""
                 evidence_window_end = ""
                 logical_content_hashes: list[str] = []
                 eligible_message_count = 0
-                for message in self.iter_messages(
-                    path,
-                    history_since_at="",
-                    execution_guard=guard,
-                ):
+                for message in projected_messages:
                     guard()
                     logical_content_hashes.append(message.content_hash)
                     end_cursor = max(end_cursor, int(message.cursor))
@@ -187,7 +437,6 @@ class JsonlAgentResolver:
                         )
                         evidence_window_end = max(evidence_window_end, message.timestamp)
                 guard()
-                stat = path.stat()
             except (OSError, UnicodeError, json.JSONDecodeError):
                 unreadable += 1
                 continue
@@ -197,25 +446,11 @@ class JsonlAgentResolver:
             guard()
             source_id = self.source_id(path)
             guard()
-            artifact_observations = (
-                _guarded_transcript_artifact_observations(
-                    path,
-                    self.agent_name,
-                    history_since_at=history_since_at,
-                    workspace_root=Path(workspace.root_path),
-                    execution_guard=guard,
-                )
-                if self.agent_name in {"codex", "claude-code"}
-                else []
+            artifact_observations = list(
+                inspection.artifact_observations
             )
-            conversation_identity_refs = (
-                native_conversation_identity_refs(
-                    path,
-                    self.agent_name,
-                    execution_guard=guard,
-                )
-                if self.agent_name in {"codex", "claude-code"}
-                else {}
+            conversation_identity_refs = dict(
+                inspection.conversation_identity_refs
             )
             guard()
             sources.append(
@@ -226,8 +461,8 @@ class JsonlAgentResolver:
                     workspace_id=workspace.workspace_id,
                     end_cursor=end_cursor,
                     binding_evidence=evidence,
-                    modified_at_ns=stat.st_mtime_ns,
-                    size_bytes=stat.st_size,
+                    modified_at_ns=inspection.modified_at_ns,
+                    size_bytes=inspection.size_bytes,
                     metadata={
                         "format": "jsonl",
                         "current_os_user_only": True,
@@ -263,6 +498,18 @@ class JsonlAgentResolver:
             unavailable_reason=reason,
             details={
                 "inspected_files": inspected,
+                "fully_inspected_files": len(full_scan_files),
+                "preflight_checked_files": preflight_checked,
+                "preflight_bound_files": preflight_bound,
+                "exact_session_snapshot_groups": snapshot_group_count,
+                "exact_session_snapshot_candidates_collapsed": (
+                    collapsed_snapshot_candidates
+                ),
+                "snapshot_representative_policy": (
+                    "largest_and_newest"
+                    if self.collapse_native_session_snapshots
+                    else "disabled"
+                ),
                 "candidate_scanned": len(selected),
                 "unreadable_files": unreadable,
                 "excluded_outside_lookback": excluded_outside_lookback,
@@ -298,24 +545,23 @@ class JsonlAgentResolver:
         ):
             fence.force()
             return source
-        evidence = self.binding_evidence(
+        inspection = self.inspect_file(
             path,
             workspace,
+            history_since_at,
             execution_guard=guard,
         )
-        if not evidence:
+        if inspection is None:
             return None
+        evidence = list(inspection.binding_evidence)
         end_cursor = 0
         retained_from_cursor = 0
         evidence_window_start = ""
         evidence_window_end = ""
         logical_content_hashes: list[str] = []
         eligible_message_count = 0
-        for message in self.iter_messages(
-            path,
-            history_since_at="",
-            execution_guard=guard,
-        ):
+        projected_messages = inspection.messages
+        for message in projected_messages:
             guard()
             cursor = int(message.cursor)
             end_cursor = max(end_cursor, cursor)
@@ -340,25 +586,9 @@ class JsonlAgentResolver:
         if end_cursor <= 0 or retained_from_cursor <= 0:
             return None
         fence.force()
-        artifact_observations = (
-            _guarded_transcript_artifact_observations(
-                path,
-                self.agent_name,
-                history_since_at=history_since_at,
-                workspace_root=Path(workspace.root_path),
-                execution_guard=guard,
-            )
-            if self.agent_name in {"codex", "claude-code"}
-            else []
-        )
-        conversation_identity_refs = (
-            native_conversation_identity_refs(
-                path,
-                self.agent_name,
-                execution_guard=guard,
-            )
-            if self.agent_name in {"codex", "claude-code"}
-            else {}
+        artifact_observations = list(inspection.artifact_observations)
+        conversation_identity_refs = dict(
+            inspection.conversation_identity_refs
         )
         fence.force()
         return TranscriptSource(
@@ -368,10 +598,12 @@ class JsonlAgentResolver:
             workspace_id=workspace.workspace_id,
             end_cursor=end_cursor,
             binding_evidence=evidence,
-            modified_at_ns=stat.st_mtime_ns,
-            size_bytes=stat.st_size,
+            modified_at_ns=inspection.modified_at_ns,
+            size_bytes=inspection.size_bytes,
             metadata={
                 **dict(source.metadata),
+                "source_snapshot_deferred": False,
+                "source_snapshot_deferred_reason": "",
                 "format": "jsonl",
                 "current_os_user_only": True,
                 "projection_version": self.projection_version,
@@ -398,6 +630,97 @@ class JsonlAgentResolver:
             "history",
             f"{self.agent_name}:{path.resolve()}:{self.projection_version}",
         )
+
+    def _projected_messages_for_snapshot(
+        self,
+        path: Path,
+        modified_at_ns: int,
+        size_bytes: int,
+        *,
+        execution_guard: Callable[[], None],
+    ) -> tuple[TranscriptMessage, ...]:
+        """Return one immutable safe-message projection for a file snapshot.
+
+        Inventory, history triage and every Route projection otherwise parse
+        the same multi-megabyte JSONL from the beginning.  This cache contains
+        only the resolver's already-sanitized user/final/summary messages; it
+        never contains reasoning, tool output or raw JSONL records and is not
+        persisted.
+        """
+
+        execution_guard()
+        key = self._message_snapshot_key(
+            path,
+            modified_at_ns,
+            size_bytes,
+        )
+        cached = self._load_projected_messages(key)
+        if cached is not None:
+            return cached
+        messages = tuple(
+            self.iter_messages(
+                path,
+                history_since_at="",
+                execution_guard=execution_guard,
+            )
+        )
+        execution_guard()
+        current = path.stat()
+        if (
+            int(current.st_mtime_ns) != int(modified_at_ns)
+            or int(current.st_size) != int(size_bytes)
+        ):
+            raise OSError("history_source_changed_during_projection")
+        self._store_projected_messages(key, messages)
+        return messages
+
+    @staticmethod
+    def _message_snapshot_key(
+        path: Path,
+        modified_at_ns: int,
+        size_bytes: int,
+    ) -> tuple[str, int, int]:
+        return (
+            str(path.resolve()),
+            int(modified_at_ns),
+            int(size_bytes),
+        )
+
+    def _load_projected_messages(
+        self,
+        key: tuple[str, int, int],
+    ) -> tuple[TranscriptMessage, ...] | None:
+        with self._message_cache_lock:
+            cached = self._message_cache.get(key)
+            if cached is None:
+                return None
+            self._message_cache.move_to_end(key)
+            return cached[0]
+
+    def _store_projected_messages(
+        self,
+        key: tuple[str, int, int],
+        messages: tuple[TranscriptMessage, ...],
+    ) -> None:
+        char_count = sum(len(item.text) for item in messages)
+        # A single pathological session is still usable, but it should not
+        # evict and then duplicate the entire bounded cache.
+        if char_count <= SAFE_MESSAGE_CACHE_MAX_CHARS:
+            with self._message_cache_lock:
+                existing = self._message_cache.pop(key, None)
+                if existing is not None:
+                    self._message_cache_chars -= int(existing[1])
+                self._message_cache[key] = (messages, char_count)
+                self._message_cache_chars += char_count
+                while (
+                    self._message_cache
+                    and self._message_cache_chars
+                    > SAFE_MESSAGE_CACHE_MAX_CHARS
+                ):
+                    _old_key, (_old_messages, old_chars) = (
+                        self._message_cache.popitem(last=False)
+                    )
+                    self._message_cache_chars -= int(old_chars)
 
     def iter_messages(
         self,
@@ -443,14 +766,22 @@ class JsonlAgentResolver:
         history_since_at = str(source.metadata.get("history_since_at", ""))
         if self.source_id(path) != source.source_id:
             raise PermissionError("history_source_identity_mismatch")
+        stat = path.stat()
+        if (
+            int(stat.st_mtime_ns) != int(source.modified_at_ns)
+            or int(stat.st_size) != int(source.size_bytes)
+        ):
+            raise OSError("history_source_snapshot_changed")
+        projected_messages = self._projected_messages_for_snapshot(
+            path,
+            stat.st_mtime_ns,
+            stat.st_size,
+            execution_guard=guard,
+        )
         messages: list[TranscriptMessage] = []
         char_count = 0
         truncated = False
-        for message in self.iter_messages(
-            path,
-            history_since_at="",
-            execution_guard=guard,
-        ):
+        for message in projected_messages:
             guard()
             if not timestamp_in_window(message.timestamp, history_since_at):
                 continue
@@ -508,6 +839,7 @@ class JsonlAgentResolver:
 class CodexHistoryResolver(JsonlAgentResolver):
     agent_name = "codex"
     projection_version = "codex_native_window.v4"
+    collapse_native_session_snapshots = True
 
     def binding_evidence(
         self,
@@ -523,6 +855,55 @@ class CodexHistoryResolver(JsonlAgentResolver):
         )
         return ["codex_session_meta_cwd", *evidence] if evidence else []
 
+    def inspect_file(
+        self,
+        path: Path,
+        workspace: WorkspaceRecord,
+        history_since_at: str,
+        *,
+        execution_guard: Callable[[], None],
+    ) -> HistoryFileInspection | None:
+        """Inspect Codex messages, Artifact headers and identity in one pass."""
+
+        execution_guard()
+        evidence = self.binding_evidence(
+            path,
+            workspace,
+            execution_guard=execution_guard,
+        )
+        if not evidence:
+            return None
+        stat = path.stat()
+        messages, observations, identity_refs = self._scan_codex_file(
+            path,
+            message_history_since_at="",
+            artifact_history_since_at=history_since_at,
+            workspace_root=Path(workspace.root_path),
+            collect_artifacts=True,
+            collect_identities=True,
+            execution_guard=execution_guard,
+        )
+        current = path.stat()
+        if (
+            int(current.st_mtime_ns) != int(stat.st_mtime_ns)
+            or int(current.st_size) != int(stat.st_size)
+        ):
+            raise OSError("history_source_changed_during_inspection")
+        key = self._message_snapshot_key(
+            path,
+            stat.st_mtime_ns,
+            stat.st_size,
+        )
+        self._store_projected_messages(key, messages)
+        return HistoryFileInspection(
+            tuple(evidence),
+            messages,
+            observations,
+            identity_refs,
+            int(stat.st_mtime_ns),
+            int(stat.st_size),
+        )
+
     def iter_messages(
         self,
         path: Path,
@@ -531,20 +912,47 @@ class CodexHistoryResolver(JsonlAgentResolver):
         execution_guard: Callable[[], None] | None = None,
     ) -> Iterable[TranscriptMessage]:
         guard = execution_guard or noop_execution_guard
-        guard()
-        records: list[dict[str, Any]] = []
-        for record in iter_jsonl(path, execution_guard=guard):
+        messages, _observations, _identity_refs = self._scan_codex_file(
+            path,
+            message_history_since_at=history_since_at,
+            artifact_history_since_at="",
+            workspace_root=None,
+            collect_artifacts=False,
+            collect_identities=False,
+            execution_guard=guard,
+        )
+        for message in messages:
             guard()
-            records.append(record)
+            yield message
+
+    def _scan_codex_file(
+        self,
+        path: Path,
+        *,
+        message_history_since_at: str,
+        artifact_history_since_at: str,
+        workspace_root: Path | None,
+        collect_artifacts: bool,
+        collect_identities: bool,
+        execution_guard: Callable[[], None],
+    ) -> tuple[
+        tuple[TranscriptMessage, ...],
+        tuple[dict[str, Any], ...],
+        dict[str, str],
+    ]:
+        guard = execution_guard
         guard()
+        projected: list[TranscriptMessage] = []
+        observations: list[dict[str, Any]] = []
+        identity_refs = {
+            "native_transcript": native_transcript_ref_id(
+                self.agent_name,
+                path,
+            )
+        }
+        session_values: set[str] = set()
+        window_values: set[str] = set()
         has_native_boundary = False
-        for item in records:
-            guard()
-            if is_codex_native_turn_boundary(item):
-                has_native_boundary = True
-                break
-        if not has_native_boundary:
-            return
         cursor = 0
         pending_users: list[tuple[str, str, str]] = []
         pending_hashes: set[str] = set()
@@ -568,18 +976,79 @@ class CodexHistoryResolver(JsonlAgentResolver):
                 quoted_or_forwarded=role == "user" and is_quoted_or_forwarded_text(cleaned),
             )
 
-        for record in records:
+        for record_index, record in enumerate(
+            iter_jsonl(path, execution_guard=guard),
+            start=1,
+        ):
             guard()
+            if is_codex_native_turn_boundary(record):
+                has_native_boundary = True
             record_type = str(record.get("type", "")).lower()
             payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
             payload_type = str(payload.get("type", "")).lower()
             timestamp = str(record.get("timestamp") or record.get("created_at") or "")
 
+            if collect_identities and record_index <= 100:
+                containers: list[dict[str, Any]] = [record]
+                if record_type == "session_meta":
+                    containers.insert(0, payload)
+                for container in containers:
+                    guard()
+                    session_value = first_identity_scalar(
+                        container,
+                        (
+                            "session_id",
+                            "sessionId",
+                            "conversation_id",
+                            "conversationId",
+                            *(("id",) if record_type == "session_meta" else ()),
+                        ),
+                    )
+                    if session_value:
+                        session_values.add(session_value)
+                    window_value = first_identity_scalar(
+                        container,
+                        (
+                            "window_id",
+                            "windowId",
+                            "conversation_id",
+                            "conversationId",
+                        ),
+                    )
+                    if window_value:
+                        window_values.add(window_value)
+
+            if (
+                collect_artifacts
+                and len(observations) < 1000
+                and timestamp_in_window(
+                    timestamp,
+                    artifact_history_since_at,
+                )
+            ):
+                for observation in record_artifact_observations(
+                    record,
+                    self.agent_name,
+                    timestamp,
+                ):
+                    guard()
+                    normalized = normalize_observation_path(
+                        observation,
+                        workspace_root,
+                    )
+                    if normalized:
+                        observations.append(normalized)
+                    if len(observations) >= 1000:
+                        break
+
             if record_type == "compacted":
-                if timestamp_in_window(timestamp, history_since_at):
+                if timestamp_in_window(
+                    timestamp,
+                    message_history_since_at,
+                ):
                     message = emit("summary", str(payload.get("message", "")), timestamp)
                     if message is not None:
-                        yield message
+                        projected.append(message)
                 pending_users.clear()
                 pending_hashes.clear()
                 last_assistant = None
@@ -602,19 +1071,28 @@ class CodexHistoryResolver(JsonlAgentResolver):
                 continue
             if payload_type == "task_started":
                 turn_started_at = normalized_event_timestamp(payload.get("started_at"), timestamp)
-                turn_is_recent = timestamp_in_window(turn_started_at, history_since_at)
+                turn_is_recent = timestamp_in_window(
+                    turn_started_at,
+                    message_history_since_at,
+                )
                 last_assistant = None
                 continue
             if payload_type not in {"task_complete", "turn_aborted"}:
                 continue
 
             completed_at = normalized_event_timestamp(payload.get("completed_at"), timestamp or turn_started_at)
-            if turn_is_recent or (not turn_started_at and timestamp_in_window(completed_at, history_since_at)):
+            if turn_is_recent or (
+                not turn_started_at
+                and timestamp_in_window(
+                    completed_at,
+                    message_history_since_at,
+                )
+            ):
                 for user_text, user_timestamp, _digest in pending_users:
                     guard()
                     message = emit("user", user_text, user_timestamp or turn_started_at or completed_at)
                     if message is not None:
-                        yield message
+                        projected.append(message)
                 if payload_type == "task_complete":
                     final_text = str(payload.get("last_agent_message", "")).strip()
                     final_timestamp = completed_at
@@ -622,7 +1100,7 @@ class CodexHistoryResolver(JsonlAgentResolver):
                         final_text, final_timestamp = last_assistant
                     message = emit("assistant", final_text, final_timestamp)
                     if message is not None:
-                        yield message
+                        projected.append(message)
 
             pending_users.clear()
             pending_hashes.clear()
@@ -632,11 +1110,39 @@ class CodexHistoryResolver(JsonlAgentResolver):
 
         for user_text, user_timestamp, _digest in pending_users:
             guard()
-            if not timestamp_in_window(user_timestamp, history_since_at):
+            if not timestamp_in_window(
+                user_timestamp,
+                message_history_since_at,
+            ):
                 continue
             message = emit("user", user_text, user_timestamp)
             if message is not None:
-                yield message
+                projected.append(message)
+        guard()
+        if not has_native_boundary:
+            return (), (), {}
+        if collect_identities:
+            if len(session_values) == 1:
+                identity_refs["session"] = session_ref_id(
+                    self.agent_name,
+                    next(iter(session_values)),
+                )
+            if len(window_values) == 1:
+                identity_refs["window"] = window_ref_id(
+                    self.agent_name,
+                    next(iter(window_values)),
+                )
+        deduped_observations = (
+            tuple(_guarded_dedupe_observations(observations, guard))
+            if collect_artifacts
+            else ()
+        )
+        guard()
+        return (
+            tuple(projected),
+            deduped_observations,
+            identity_refs if collect_identities else {},
+        )
 
 class ClaudeHistoryResolver(JsonlAgentResolver):
     agent_name = "claude-code"
@@ -1148,6 +1654,16 @@ class AgentHistoryResolverRegistry:
         self._by_name = {resolver.agent_name: resolver for resolver in self.resolvers}
         if len(self._by_name) != len(self.resolvers):
             raise ValueError("history_resolver_agent_name_duplicate")
+        # A workspace event is dispatched to multiple independent Routes.  Its
+        # native-history inventory is route-neutral and may be several
+        # gigabytes, so consumers of the same exact adoption boundary share
+        # one immutable in-process snapshot.  Each caller receives a deep copy
+        # because logical clusters and Artifact candidate refs are
+        # Route-specific mutations applied later by ConversationRuntime.
+        self._inventory_cache_lock = threading.RLock()
+        self._inventory_cache: OrderedDict[
+            tuple[Any, ...], tuple[float, SourceInventory]
+        ] = OrderedDict()
 
     def inventory(
         self,
@@ -1161,6 +1677,28 @@ class AgentHistoryResolverRegistry:
         fence = ExecutionFence.coerce(execution_guard)
         fence.force()
         guard = fence.checkpoint
+        cache_key = self._shared_inventory_cache_key(
+            workspace,
+            history_since_at=history_since_at,
+            source_after=source_after,
+            source_limit=source_limit,
+        )
+        cached = self._load_shared_inventory(cache_key)
+        if cached is not None:
+            cached = self._validate_cached_inventory(
+                cached,
+                workspace,
+                history_since_at=history_since_at,
+                execution_guard=fence,
+            )
+            for item in cached.coverage:
+                if item.agent_name == "agent-history-page":
+                    item.details["shared_inventory_reused"] = True
+                    item.details["shared_inventory_scope"] = (
+                        "workspace_event_boundary"
+                    )
+            fence.force()
+            return cached
         sources: list[TranscriptSource] = []
         coverage: list[ResolverCoverage] = []
         bounded_limit = max(0, int(source_limit))
@@ -1260,11 +1798,203 @@ class AgentHistoryResolverRegistry:
                     "visited_resolvers": visited_resolvers,
                     "next_cursor": next_cursor,
                     "exhausted": exhausted,
+                    "shared_inventory_reused": False,
+                    "shared_inventory_scope": (
+                        "workspace_event_boundary"
+                    ),
                 },
             )
         )
         fence.force()
-        return SourceInventory(ordered, coverage, inventory_hash)
+        result = SourceInventory(ordered, coverage, inventory_hash)
+        self._store_shared_inventory(cache_key, result)
+        return deepcopy(result)
+
+    def _shared_inventory_cache_key(
+        self,
+        workspace: WorkspaceRecord,
+        *,
+        history_since_at: str,
+        source_after: str,
+        source_limit: int,
+    ) -> tuple[Any, ...]:
+        resolver_signature = tuple(
+            (
+                resolver.agent_name,
+                str(getattr(resolver, "projection_version", "")),
+                str(getattr(resolver, "root", "")),
+            )
+            for resolver in self.resolvers
+        )
+        return (
+            workspace.workspace_id,
+            workspace.root_path,
+            workspace.updated_at,
+            str(history_since_at or ""),
+            str(source_after or ""),
+            max(0, int(source_limit)),
+            resolver_signature,
+        )
+
+    def _load_shared_inventory(
+        self,
+        cache_key: tuple[Any, ...],
+    ) -> SourceInventory | None:
+        now_value = time.monotonic()
+        with self._inventory_cache_lock:
+            expired = [
+                key
+                for key, (expires_at, _value) in self._inventory_cache.items()
+                if expires_at <= now_value
+            ]
+            for key in expired:
+                self._inventory_cache.pop(key, None)
+            entry = self._inventory_cache.get(cache_key)
+            if entry is None:
+                return None
+            self._inventory_cache.move_to_end(cache_key)
+            return deepcopy(entry[1])
+
+    def _store_shared_inventory(
+        self,
+        cache_key: tuple[Any, ...],
+        inventory: SourceInventory,
+    ) -> None:
+        with self._inventory_cache_lock:
+            self._inventory_cache[cache_key] = (
+                time.monotonic() + SHARED_HISTORY_INVENTORY_TTL_SECONDS,
+                deepcopy(inventory),
+            )
+            self._inventory_cache.move_to_end(cache_key)
+            while (
+                len(self._inventory_cache)
+                > SHARED_HISTORY_INVENTORY_MAX_ENTRIES
+            ):
+                self._inventory_cache.popitem(last=False)
+
+    def _validate_cached_inventory(
+        self,
+        inventory: SourceInventory,
+        workspace: WorkspaceRecord,
+        *,
+        history_since_at: str,
+        execution_guard: Callable[[], None],
+    ) -> SourceInventory:
+        """Revalidate only files that changed since the shared page was built.
+
+        Design and User Routes intentionally share the expensive history page,
+        but the currently open Agent transcript can keep growing between those
+        consumers.  An unchanged source remains a cheap stat check.  A changed
+        source is refreshed once; if it changes again while being inspected we
+        retain only its opaque locator binding and defer content governance to
+        the next reconcile.
+        """
+
+        fence = ExecutionFence.coerce(execution_guard)
+        fence.force()
+        guard = fence.checkpoint
+        validated: list[TranscriptSource] = []
+        changed = 0
+        refreshed = 0
+        deferred = 0
+        missing = 0
+        permission_lost = 0
+        for source in inventory.sources:
+            guard()
+            resolver = self._by_name.get(source.agent_name)
+            if resolver is None:
+                raise ValueError("history_resolver_unavailable")
+            path = Path(source.locator)
+            try:
+                stat = path.stat()
+                source_changed = bool(
+                    int(stat.st_mtime_ns) != int(source.modified_at_ns)
+                    or int(stat.st_size) != int(source.size_bytes)
+                )
+                if not source_changed:
+                    validated.append(source)
+                    continue
+                changed += 1
+                current = resolver.refresh_source(
+                    source,
+                    workspace,
+                    history_since_at=history_since_at,
+                    execution_guard=guard,
+                )
+            except FileNotFoundError:
+                missing += 1
+                current = unavailable_bound_source(
+                    source,
+                    "missing",
+                    "cached_history_source_missing",
+                )
+            except PermissionError:
+                permission_lost += 1
+                current = unavailable_bound_source(
+                    source,
+                    "permission_lost",
+                    "cached_history_source_permission_lost",
+                )
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                deferred += 1
+                current = deferred_history_source(source, exc)
+            if current is None:
+                deferred += 1
+                current = deferred_history_source(
+                    source,
+                    OSError("history_source_refresh_deferred"),
+                )
+            elif current.access_status == "readable" and not bool(
+                current.metadata.get("source_snapshot_deferred", False)
+            ):
+                refreshed += 1
+            validated.append(current)
+
+        fence.force()
+        ordered = sorted(
+            validated,
+            key=lambda item: _guarded_source_sort_key(item, guard),
+        )
+        digest_rows: list[str] = []
+        for item in ordered:
+            guard()
+            digest_rows.append(
+                f"{item.source_id}:{item.end_cursor}:"
+                f"{item.metadata.get('source_revision_proof', '')}:{item.size_bytes}:"
+                f"{bool(item.metadata.get('source_snapshot_deferred', False))}"
+            )
+        coverage = list(inventory.coverage)
+        coverage.append(
+            ResolverCoverage(
+                "agent-history-cache-validation",
+                "partial" if deferred or missing or permission_lost else "complete",
+                source_count=len(ordered),
+                unavailable_reason=(
+                    "changed_history_source_deferred"
+                    if deferred
+                    else (
+                        "cached_history_source_unavailable"
+                        if missing or permission_lost
+                        else ""
+                    )
+                ),
+                details={
+                    "inventory_mode": "shared_page_source_validation",
+                    "checked_sources": len(inventory.sources),
+                    "changed_sources": changed,
+                    "refreshed_sources": refreshed,
+                    "deferred_sources": deferred,
+                    "missing_sources": missing,
+                    "permission_lost_sources": permission_lost,
+                },
+            )
+        )
+        fence.force()
+        return SourceInventory(
+            ordered,
+            coverage,
+            sha256_text("\n".join(digest_rows)),
+        )
 
     def refresh_sources(
         self,
@@ -1410,15 +2140,15 @@ def iter_jsonl(
 ) -> Iterable[dict[str, Any]]:
     guard = execution_guard or noop_execution_guard
     guard()
-    with path.open("r", encoding="utf-8", errors="replace") as handle:
+    with path.open("rb") as handle:
         yielded = 0
         for line in handle:
             guard()
             if not line.strip():
                 continue
             try:
-                item = json.loads(line)
-            except json.JSONDecodeError:
+                item = orjson.loads(line)
+            except orjson.JSONDecodeError:
                 continue
             if isinstance(item, dict):
                 yield item
@@ -1711,6 +2441,32 @@ def unavailable_bound_source(
         size_bytes=source.size_bytes,
         access_status=access_status,
         unavailable_reason=str(reason),
+        metadata=metadata,
+    )
+
+
+def deferred_history_source(
+    source: TranscriptSource,
+    error: BaseException,
+) -> TranscriptSource:
+    """Keep an opaque binding for a normal, actively changing transcript."""
+
+    metadata = dict(source.metadata)
+    metadata["source_snapshot_deferred"] = True
+    metadata["source_snapshot_deferred_reason"] = (
+        f"{type(error).__name__}:{str(error)}"[:300]
+    )
+    return TranscriptSource(
+        source_id=source.source_id,
+        agent_name=source.agent_name,
+        locator=source.locator,
+        workspace_id=source.workspace_id,
+        end_cursor=source.end_cursor,
+        binding_evidence=list(source.binding_evidence),
+        modified_at_ns=source.modified_at_ns,
+        size_bytes=source.size_bytes,
+        access_status="readable",
+        unavailable_reason="",
         metadata=metadata,
     )
 

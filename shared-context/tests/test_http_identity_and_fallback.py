@@ -35,6 +35,7 @@ from shared_context.contracts.sidecar_runtime import (
 )
 from shared_context.plugin.http_server import (
     background_maintenance_next_delay_seconds,
+    context_event_delivery_should_wake_durable_work,
     make_sidecar_server,
 )
 from shared_context.plugin.design_thinking.artifacts import (
@@ -43,7 +44,7 @@ from shared_context.plugin.design_thinking.artifacts import (
 from shared_context.plugin.event_admission import EVENT_ADMISSION_SCHEMA
 from shared_context.plugin.llm_budget import LLM_BUDGET_SCHEMA_VERSION
 from shared_context.plugin.owner_endpoint import OWNER_READ_CAPABILITY_SCHEMA
-from shared_context.plugin.sidecar import LocalSidecar
+from shared_context.plugin.sidecar import LocalSidecar, earliest_route_due_epoch
 
 
 def test_user_id_is_normalized_and_validated(tmp_path: Path) -> None:
@@ -80,9 +81,9 @@ def test_http_sidecar_requires_token(tmp_path: Path) -> None:
         } == expected
         assert SIDECAR_SCHEMA_VERSIONS == {
             "local_artifact_registry": "local_artifact_registry.v11",
-            "conversation_governance": "conversation_governance.v6",
+            "conversation_governance": "conversation_governance.v7",
             "conversation_inbox": "conversation_inbox.v3",
-            "user_distillation": "user_distillation.v13",
+            "user_distillation": "user_distillation.v16",
             "user_handbook_read_selector": (
                 USER_HANDBOOK_READ_SELECTOR_VERSION
             ),
@@ -163,6 +164,78 @@ def test_background_maintenance_cadence_subtracts_run_time() -> None:
         240,
         continuous_drain_recommended=True,
     ) == 2
+    assert background_maintenance_next_delay_seconds(
+        300,
+        30,
+        next_due_at_epoch=1_060,
+        now_epoch=1_000,
+    ) == 60
+    assert background_maintenance_next_delay_seconds(
+        300,
+        30,
+        next_due_at_epoch=1_010,
+        now_epoch=1_000,
+    ) == 10
+    assert background_maintenance_next_delay_seconds(
+        300,
+        30,
+        next_due_at_epoch=999,
+        now_epoch=1_000,
+    ) == 1
+
+
+def test_route_scheduler_uses_only_explicit_earliest_durable_due_epoch() -> None:
+    assert earliest_route_due_epoch(
+        [
+            {
+                "remaining_due": {
+                    "history_triage": {"next_due_at_epoch": 1_200},
+                    "projections": {"next_due_at_epoch": 1_100},
+                },
+                "retry_at": "2000-01-01T00:00:00+00:00",
+            },
+            {
+                "due": {
+                    "projections": {"next_due_at_epoch": 1_150},
+                }
+            },
+        ]
+    ) == 1_100
+    assert earliest_route_due_epoch(
+        [{"retry_at": "2000-01-01T00:00:00+00:00"}]
+    ) == 0
+
+
+def test_completed_event_delivery_wakes_generic_durable_worker() -> None:
+    assert context_event_delivery_should_wake_durable_work(
+        {
+            "results": [
+                {
+                    "event_id": "event-1",
+                    "status": "completed",
+                    "route_results": [
+                        {"route_scope": "any-route", "status": "ok"}
+                    ],
+                }
+            ]
+        }
+    ) is True
+    assert context_event_delivery_should_wake_durable_work(
+        {"results": [{"status": "retryable"}]}
+    ) is False
+    assert context_event_delivery_should_wake_durable_work(
+        {
+            "results": [
+                {
+                    "status": "retryable",
+                    "route_results": [
+                        {"route_scope": "route-a", "status": "ok"},
+                        {"route_scope": "route-b", "status": "error"},
+                    ],
+                }
+            ]
+        }
+    ) is True
 
 
 def test_fast_artifact_sync_does_not_run_routes_llm_or_full_sync(
