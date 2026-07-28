@@ -2370,7 +2370,12 @@ def _handbook_revision_posting_terms(
     )
     lexical = sparse_search_document_terms(
         [
-            [revision.get("title", ""), revision.get("surface_terms", [])],
+            # Keep the short title in its own semantic field.  A long inferred
+            # surface phrase must not consume the title's bounded CJK n-gram
+            # budget (for example "阅读心流" must remain searchable by
+            # the independently meaningful short term "心流").
+            revision.get("title", ""),
+            revision.get("surface_terms", []),
             revision.get("transferable_application_contexts", []),
             revision.get("person_specific_delta", ""),
             [

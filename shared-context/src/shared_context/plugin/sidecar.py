@@ -34,6 +34,12 @@ from ..contracts.query import (
     bounded_search_query_terms,
     validate_search_query,
 )
+from ..contracts.public_project_work import (
+    validate_progress_participation_change,
+    validate_public_project_work_filters,
+    validate_public_project_work_observation,
+    validate_public_project_work_selector,
+)
 from ..contracts.models import (
     ContentStrategy,
     ContextEvent,
@@ -72,6 +78,7 @@ from .state import LocalState, find_vcs_root, infer_workspace_id, repo_fingerpri
 from .central_client import (
     DisabledTeamClient,
     HttpTeamBrokerClient,
+    http_error_details,
     http_error_reason,
 )
 from .artifact_inbox import ArtifactInbox
@@ -97,7 +104,12 @@ from .artifact_registry import (
 from .conversation_runtime import (
     ConversationGovernanceRuntime,
     DESIGN_OWNER_DIALOGUE_PROFILE,
+    PUBLIC_PROJECT_WORK_PROGRESS_PROFILE,
     USER_WORK_ANCHOR_PROFILE,
+)
+from .public_project_work_progress import (
+    PUBLIC_PROJECT_WORK_ROUTE_SCOPE,
+    TeamClientPublicProjectWorkBackgroundPort,
 )
 from .generated_assets import GeneratedProposalOutbox, LocalGeneratedAssetRepository
 from .design_thinking.artifacts import DesignArtifactInboxObserver
@@ -129,7 +141,14 @@ from .llm_budget import (
 )
 from .window_activity import WindowActivityTracker
 from ..contracts.governance import AuthenticatedPrincipal, GovernedScopeDirectory
-from ..contracts.utils import make_id, now_iso, sha256_file, stable_id, to_plain
+from ..contracts.utils import (
+    make_id,
+    now_iso,
+    sha256_file,
+    stable_id,
+    to_plain,
+    utf8_safe_json_value,
+)
 from ..version import __version__
 
 CONTEXT_TRIGGER_SCHEMA_VERSION = "context_triggers.v1"
@@ -276,6 +295,9 @@ class LocalSidecar:
             self.state,
             projection_profiles={
                 "design_thinking": DESIGN_OWNER_DIALOGUE_PROFILE,
+                PUBLIC_PROJECT_WORK_ROUTE_SCOPE: (
+                    PUBLIC_PROJECT_WORK_PROGRESS_PROFILE
+                ),
                 "user_distillation": USER_WORK_ANCHOR_PROFILE,
             },
             artifact_observers={
@@ -314,8 +336,14 @@ class LocalSidecar:
                 )
             ),
         )
+        self.public_project_work_background = (
+            TeamClientPublicProjectWorkBackgroundPort(self.team)
+        )
         route_services = RouteRuntimeServices(
             conversation_runtime=self.conversation_runtime,
+            public_project_work_background=(
+                self.public_project_work_background
+            ),
             generated_repository=self.local_generated_assets,
             generated_outboxes=self.generated_outboxes,
             artifact_registry=self.local_artifact_registry,
@@ -323,6 +351,11 @@ class LocalSidecar:
             scope_directory=self.scope_directory,
         )
         self.route_registry = build_default_route_registry(self.state, route_services)
+        self.public_project_work_progress_route = next(
+            route
+            for route in self.route_registry.all_routes()
+            if route.route_scope == PUBLIC_PROJECT_WORK_ROUTE_SCOPE
+        )
         self.event_dispatcher = ContextEventDispatcher(
             self.route_registry,
             producer_authority_verifier=(
@@ -361,6 +394,9 @@ class LocalSidecar:
                 "url": central_url,
                 "transport": "http_broker" if central_url else "not_configured",
             },
+            "public_project_work_progress": (
+                self.public_project_work_progress_route.store.health()
+            ),
         }
 
     def inspect_background_recovery(
@@ -510,12 +546,29 @@ class LocalSidecar:
         blocked_patterns: list[str] | None = None,
         allowed_text_extensions: list[str] | None = None,
         max_read_bytes: int | None = None,
+        progress_participation: Mapping[str, Any] | None = None,
         dry_run: bool = False,
         confirmed_by_user: bool = False,
     ) -> dict[str, Any]:
         identity = self.state.get_identity()
         before = self.state.get_policies()
         proposed = deepcopy(before)
+        participation_change: dict[str, Any] | None = None
+        if progress_participation is not None:
+            try:
+                participation_change = validate_progress_participation_change(
+                    progress_participation
+                )
+            except ValueError as exc:
+                return {
+                    "status": "invalid_request",
+                    "reason": str(exc),
+                    "scope": "central_self_progress_participation",
+                    "does_not_modify_local_policies": True,
+                    "does_not_modify_team_roles": True,
+                    "does_not_modify_project_maintainers": True,
+                    "does_not_modify_central_acl": True,
+                }
         preset_name = (preset or "unchanged").strip()
         if preset_name not in PERSONAL_PERMISSION_PRESETS:
             return {
@@ -584,9 +637,21 @@ class LocalSidecar:
             proposed.max_read_bytes = int(max_read_bytes)
 
         changed = policy_diff(before, proposed)
+        changed_fields: dict[str, Any] = dict(changed)
+        if participation_change is not None:
+            changed_fields["progress_participation"] = {
+                "before": "current_exact_grant_revision",
+                "after": dict(participation_change),
+            }
         changes_route_access = "distill_enabled" in changed
+        changes_progress_participation = participation_change is not None
         base = {
             "scope": (
+                "local_and_central_personal_permissions"
+                if changed and changes_progress_participation
+                else "central_self_progress_participation"
+                if changes_progress_participation
+                else
                 "local_and_central_route_permission"
                 if changes_route_access
                 else "local_personal_only"
@@ -596,15 +661,17 @@ class LocalSidecar:
             "does_not_modify_project_maintainers": True,
             "does_not_modify_central_acl": True,
             "modifies_central_route_access": changes_route_access,
+            "modifies_progress_participation": changes_progress_participation,
             "preset": preset_name,
             "identity": identity_payload(identity),
             "before": to_plain(before),
             "after": to_plain(proposed),
-            "changed_fields": changed,
+            "changed_fields": changed_fields,
+            "requested_progress_participation": participation_change,
             "policy_logic": personal_permission_logic(proposed),
             "allowed_next_actions": ["recommend_context_resources", "doctor_context"],
         }
-        if not changed:
+        if not changed_fields:
             return {
                 **base,
                 "status": "ok",
@@ -619,6 +686,11 @@ class LocalSidecar:
                 "updated": False,
                 "requires_user_confirmation": False,
                 "ai_message": (
+                    "这是当前用户项目 Progress Participation 的变更预览，尚未写入中央；请确认后再带 confirmed_by_user=true 调用。"
+                    if changes_progress_participation and not changed
+                    else "这是本机权限与项目 Progress Participation 的联合变更预览，尚未写入；请确认后再带 confirmed_by_user=true 调用。"
+                    if changes_progress_participation
+                    else
                     "这是权限变更预览，尚未写入。Route 3 开关会同时控制自动蒸馏和团队访问；"
                     "请向用户确认后再用 confirmed_by_user=true 调用。"
                     if changes_route_access
@@ -632,13 +704,83 @@ class LocalSidecar:
                 "updated": False,
                 "requires_user_confirmation": True,
                 "ai_message": (
+                    "该操作会修改当前用户在指定公共项目中的 Progress Participation；默认 explicit_only 不观察后台来源，background_contribution 仅允许声明的 attention modes。请先取得用户明确确认。"
+                    if changes_progress_participation and not changed
+                    else "该操作会同时修改本机个人权限与当前用户的项目 Progress Participation。请先复述 changed_fields 并取得明确确认。"
+                    if changes_progress_participation
+                    else
                     "Route 3 开关会写入本机并同步中央访问状态：开启后正式卡默认团队可见，关闭后非 owner 立即不可搜索和读取。"
                     "请先向用户复述 changed_fields 并取得明确确认。"
                     if changes_route_access
                     else "这些变更只会写入本机个人权限。请先用自然语言向用户复述 changed_fields，并取得明确确认，再带 confirmed_by_user=true 调用。"
                 ),
             }
-        self.state.save_policies(proposed)
+        participation_sync: dict[str, Any] | None = None
+        if participation_change is not None:
+            if identity is None:
+                return {
+                    **base,
+                    "status": "identity_required",
+                    "updated": False,
+                    "requires_user_confirmation": False,
+                }
+            if isinstance(self.team, DisabledTeamClient):
+                return {
+                    **base,
+                    "status": "central_not_configured",
+                    "reason": "central_broker_url_required",
+                    "updated": False,
+                    "requires_user_confirmation": False,
+                }
+            registration = self._register_owner_endpoint(identity)
+            if registration.get("status") != "ok":
+                return {
+                    **base,
+                    "status": str(registration.get("status", "partial")),
+                    "reason": str(
+                        registration.get("reason", "endpoint_registration_failed")
+                    ),
+                    "updated": False,
+                    "requires_user_confirmation": False,
+                    "endpoint_registration": registration,
+                }
+            try:
+                participation_sync = dict(
+                    self.team.set_public_project_work_participation(
+                        participation_change
+                    )
+                )
+            except HTTPError as exc:
+                return {
+                    **base,
+                    "status": "request_rejected",
+                    "reason": http_error_reason(exc),
+                    "updated": False,
+                    "requires_user_confirmation": False,
+                }
+            except Exception as exc:
+                return {
+                    **base,
+                    "status": "broker_unavailable",
+                    "reason": f"{type(exc).__name__}:{exc}",
+                    "updated": False,
+                    "requires_user_confirmation": False,
+                }
+            if participation_sync.get("status") not in {"updated", "unchanged"}:
+                return {
+                    **base,
+                    "status": "partial",
+                    "reason": str(
+                        participation_sync.get("reason")
+                        or participation_sync.get("status")
+                        or "progress_participation_update_failed"
+                    ),
+                    "updated": False,
+                    "requires_user_confirmation": False,
+                    "progress_participation_sync": participation_sync,
+                }
+        if changed:
+            self.state.save_policies(proposed)
         route_permission_sync: dict[str, Any] | None = None
         if changes_route_access and identity is not None:
             registration = self._register_owner_endpoint(identity)
@@ -650,13 +792,20 @@ class LocalSidecar:
             actor_user_id=identity.user_id if identity else "local_user",
             action="manage_personal_permissions",
             decision="allow",
-            reason="local_policy_updated",
+            reason=(
+                "personal_and_progress_permissions_updated"
+                if changed and changes_progress_participation
+                else "progress_participation_updated"
+                if changes_progress_participation
+                else "local_policy_updated"
+            ),
             payload={
                 "preset": preset_name,
-                "changed_fields": list(changed),
+                "changed_fields": list(changed_fields),
                 "scope": base["scope"],
                 "not_team_permission": base["not_team_permission"],
                 "modifies_central_route_access": changes_route_access,
+                "modifies_progress_participation": changes_progress_participation,
             },
         )
         return {
@@ -671,12 +820,18 @@ class LocalSidecar:
             "updated": True,
             "requires_user_confirmation": False,
             "route_permission_sync": route_permission_sync,
+            "progress_participation_sync": participation_sync,
             "retry_required": bool(
                 route_permission_sync is not None
                 and route_permission_sync.get("status")
                 not in {"updated", "unchanged", "central_not_configured"}
             ),
             "ai_message": (
+                "已更新当前用户在该公共项目中的 Progress Participation；它不改变团队角色、项目负责人或中央 ACL。"
+                if changes_progress_participation and not changed
+                else "已更新本机个人权限和当前用户的项目 Progress Participation；团队角色、项目负责人和中央 ACL 未改变。"
+                if changes_progress_participation
+                else
                 "已更新 Route 3 权限；开启即团队共享，关闭即停止蒸馏并阻止非 owner 搜索和读取。"
                 if changes_route_access
                 else "已更新本机个人权限。团队角色、项目负责人和中央服资源 ACL 没有被修改。"
@@ -1168,7 +1323,6 @@ class LocalSidecar:
         self,
         *,
         limit: int = 1,
-        respect_background_admission: bool = True,
         include_route_details: bool = False,
     ) -> dict[str, Any]:
         """Deliver persisted facts independently of their producer request."""
@@ -1212,29 +1366,6 @@ class LocalSidecar:
                         "event_id": event_id,
                         "status": "discarded",
                         "reason": "workspace_enable_generation_superseded",
-                        "completion": completion,
-                    }
-                )
-                continue
-            background_admission = self.window_activity.background_admission(
-                workspace.workspace_id
-            )
-            if respect_background_admission and not background_admission[
-                "allowed"
-            ]:
-                completion = self.event_outbox.fail_delivery(
-                    event_id=event_id,
-                    lease_token=lease_token,
-                    error=str(background_admission["reason"]),
-                    retry_delay_seconds=30,
-                )
-                results.append(
-                    {
-                        "event_id": event_id,
-                        "workspace_id": workspace.workspace_id,
-                        "status": "deferred",
-                        "reason": background_admission["reason"],
-                        "background_admission": background_admission,
                         "completion": completion,
                     }
                 )
@@ -1669,7 +1800,7 @@ class LocalSidecar:
         window_activity_pre_recorded: bool = False,
         observed_order: int | None = None,
     ) -> dict[str, Any]:
-        payload = raw_input or {}
+        payload = utf8_safe_json_value(raw_input or {})
         identity = self.state.get_identity()
         if identity is None:
             return {
@@ -1682,8 +1813,10 @@ class LocalSidecar:
             }
         policies = self.state.get_policies()
         inferred_workspace_path = infer_workspace_path(payload, workspace_path)
-        hook_workspace = self.state.find_workspace(workspace_path=Path(inferred_workspace_path), exact=False)
-        if hook_workspace is None or not hook_workspace.enabled:
+        hook_workspace = self.state.find_enabled_hook_workspace(
+            inferred_workspace_path
+        )
+        if hook_workspace is None:
             return {
                 "status": "skipped",
                 "reason": "workspace_not_enabled",
@@ -4135,6 +4268,307 @@ class LocalSidecar:
 
     def list_context_resources(self, **kwargs: Any) -> dict[str, Any]:
         return self.recommend_context_resources(**kwargs)
+
+    def get_public_project_work_context(
+        self,
+        workspace_path: str = ".",
+        *,
+        project_id: str = "",
+        query: str | None = None,
+        limit: int | None = None,
+        filters: Mapping[str, Any] | None = None,
+        operation: str = "context",
+        selector: Mapping[str, Any] | None = None,
+        start_line: int | None = None,
+        line_count: int | None = None,
+    ) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required"}
+        policies = self.state.get_policies()
+        if not policies.team_broker_enabled:
+            return {
+                "status": "disabled",
+                "reason": "team_broker_disabled",
+            }
+        workspace = self.state.find_workspace(
+            workspace_path=Path(workspace_path),
+            exact=True,
+        )
+        if workspace is None or not workspace.enabled:
+            return {
+                "status": "workspace_not_enabled",
+                "workspace_path": workspace_path,
+            }
+        if isinstance(self.team, DisabledTeamClient):
+            return {
+                "status": "central_not_configured",
+                "reason": "central_broker_url_required",
+            }
+        registration = self._register_owner_endpoint(identity)
+        if registration.get("status") != "ok":
+            return registration
+        workspace_repo = repo_fingerprint_for_path(Path(workspace.root_path))
+        try:
+            team_projects = self.team.list_projects()
+        except Exception as exc:
+            return {
+                "status": "broker_unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "workspace_id": workspace.workspace_id,
+            }
+        projects = [
+            item
+            for item in team_projects
+            if item.governance_state == "public"
+            and item.status == "active"
+            and workspace_matches_project(workspace, workspace_repo, item)
+        ]
+        if not projects:
+            return {
+                "status": "not_public_project",
+                "reason": "workspace_public_project_not_found",
+                "workspace_id": workspace.workspace_id,
+            }
+        if len(projects) > 1:
+            return {
+                "status": "ambiguous_project_binding",
+                "reason": "multiple_active_public_projects_match_workspace",
+                "workspace_id": workspace.workspace_id,
+            }
+        project = projects[0]
+        if project_id and project_id != project.project_id:
+            return {
+                "status": "project_binding_mismatch",
+                "reason": "requested_project_does_not_match_workspace_binding",
+                "workspace_id": workspace.workspace_id,
+            }
+        exact_selector = (
+            validate_public_project_work_selector(
+                selector,
+                expected_project_id=project.project_id,
+            )
+            if selector is not None
+            else None
+        )
+        exact_filters = validate_public_project_work_filters(filters)
+        if exact_selector is not None and filters is not None:
+            raise ValueError(
+                "public_project_work_exact_read_filters_forbidden"
+            )
+        read_operation = str(operation)
+        request_payload: dict[str, Any] = {
+            "project_id": project.project_id,
+            "operation": read_operation,
+        }
+        if exact_selector is None:
+            if read_operation != "context":
+                raise ValueError(
+                    "public_project_work_context_operation_requires_selector"
+                )
+            if start_line is not None or line_count is not None:
+                raise ValueError(
+                    "public_project_work_context_read_parameters_require_selector"
+                )
+            if query is not None:
+                if not isinstance(query, str):
+                    raise ValueError(
+                        "public_project_work_context_query_string_required"
+                    )
+                request_payload["query"] = query
+            selected_limit = 20 if limit is None else limit
+            if (
+                isinstance(selected_limit, bool)
+                or not isinstance(selected_limit, int)
+                or not 1 <= selected_limit <= 50
+            ):
+                raise ValueError(
+                    "public_project_work_context_limit_range_invalid"
+                )
+            request_payload["limit"] = selected_limit
+            if filters is not None:
+                request_payload["filters"] = exact_filters
+        else:
+            if limit is not None:
+                raise ValueError(
+                    "public_project_work_exact_read_limit_forbidden"
+                )
+            kind = str(exact_selector["object_kind"])
+            note_available = kind == "work_package" and int(
+                exact_selector["note_revision"]
+            ) > 0
+            allowed_operations = (
+                {"summary", "search", "line_range", "full_text"}
+                if kind == "catalog" or note_available
+                else {"summary"}
+            )
+            if read_operation not in allowed_operations:
+                raise ValueError(
+                    f"public_project_work_{kind}_read_operation_invalid"
+                )
+            request_payload["selector"] = exact_selector
+            if read_operation == "search":
+                if not isinstance(query, str) or not query.strip():
+                    raise ValueError(
+                        "public_project_work_exact_search_query_required"
+                    )
+                request_payload["query"] = query
+            elif query is not None:
+                raise ValueError(
+                    "public_project_work_exact_read_query_forbidden"
+                )
+            start_line_allowed = (
+                kind == "catalog"
+                and read_operation in {"search", "line_range", "full_text"}
+            ) or (note_available and read_operation == "line_range")
+            if start_line is not None:
+                if not start_line_allowed:
+                    raise ValueError(
+                        "public_project_work_exact_read_start_line_forbidden"
+                    )
+                if (
+                    isinstance(start_line, bool)
+                    or not isinstance(start_line, int)
+                    or start_line < 1
+                ):
+                    raise ValueError(
+                        "public_project_work_context_start_line_positive_required"
+                    )
+                request_payload["start_line"] = start_line
+            line_count_allowed = (
+                kind == "catalog"
+                and read_operation in {"search", "line_range", "full_text"}
+            ) or (
+                note_available
+                and read_operation in {"summary", "search", "line_range"}
+            )
+            if line_count is not None:
+                maximum = 100 if kind == "catalog" else 400
+                if not line_count_allowed:
+                    raise ValueError(
+                        "public_project_work_exact_read_line_count_forbidden"
+                    )
+                if (
+                    isinstance(line_count, bool)
+                    or not isinstance(line_count, int)
+                    or not 1 <= line_count <= maximum
+                ):
+                    raise ValueError(
+                        "public_project_work_context_line_count_range_invalid"
+                    )
+                request_payload["line_count"] = line_count
+        try:
+            return self.team.public_project_work_context(request_payload)
+        except HTTPError as exc:
+            error = http_error_details(exc)
+            return {
+                "status": (
+                    error["status"]
+                    if int(exc.code) == 409
+                    and error["status"] in {"stale", "conflict"}
+                    else "request_rejected"
+                ),
+                "reason": error["reason"],
+                "project_id": project.project_id,
+            }
+        except Exception as exc:
+            return {
+                "status": "broker_unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "project_id": project.project_id,
+            }
+
+    def submit_public_project_work_observation(
+        self,
+        observation: Mapping[str, Any],
+        workspace_path: str = ".",
+    ) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required"}
+        policies = self.state.get_policies()
+        for enabled, reason in (
+            (policies.team_broker_enabled, "team_broker_disabled"),
+            (policies.upload_enabled, "upload_disabled"),
+            (policies.share_enabled, "share_disabled"),
+        ):
+            if not enabled:
+                return {"status": "disabled", "reason": reason}
+        try:
+            validated = validate_public_project_work_observation(observation)
+        except ValueError as exc:
+            return {"status": "invalid_request", "reason": str(exc)}
+        workspace = self.state.find_workspace(
+            workspace_path=Path(workspace_path),
+            exact=True,
+        )
+        if workspace is None or not workspace.enabled:
+            return {
+                "status": "workspace_not_enabled",
+                "workspace_path": workspace_path,
+            }
+        if isinstance(self.team, DisabledTeamClient):
+            return {
+                "status": "central_not_configured",
+                "reason": "central_broker_url_required",
+            }
+        registration = self._register_owner_endpoint(identity)
+        if registration.get("status") != "ok":
+            return registration
+        workspace_repo = repo_fingerprint_for_path(Path(workspace.root_path))
+        try:
+            team_projects = self.team.list_projects()
+        except Exception as exc:
+            return {
+                "status": "broker_unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "observation_id": validated["observation_id"],
+            }
+        matching_projects = [
+            item
+            for item in team_projects
+            if item.governance_state == "public"
+            and item.status == "active"
+            and workspace_matches_project(workspace, workspace_repo, item)
+        ]
+        if not matching_projects:
+            return {
+                "status": "forbidden",
+                "reason": "observation_project_workspace_mismatch",
+                "project_id": validated["project_id"],
+            }
+        if len(matching_projects) > 1:
+            return {
+                "status": "ambiguous_project_binding",
+                "reason": "multiple_active_public_projects_match_workspace",
+                "workspace_id": workspace.workspace_id,
+            }
+        if matching_projects[0].project_id != validated["project_id"]:
+            return {
+                "status": "forbidden",
+                "reason": "observation_project_workspace_mismatch",
+                "project_id": validated["project_id"],
+            }
+        try:
+            return self.team.submit_public_project_work_observation(validated)
+        except HTTPError as exc:
+            error = http_error_details(exc)
+            return {
+                "status": (
+                    error["status"]
+                    if int(exc.code) == 409
+                    and error["status"] in {"stale", "conflict"}
+                    else "request_rejected"
+                ),
+                "reason": error["reason"],
+                "observation_id": validated["observation_id"],
+            }
+        except Exception as exc:
+            return {
+                "status": "broker_unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "observation_id": validated["observation_id"],
+            }
 
     def inspect_user_context(self, target_user_id: str, workspace_path: str = ".", limit: int = 20) -> dict[str, Any]:
         identity = self.state.get_identity()
@@ -7898,7 +8332,13 @@ def merge_candidate_payloads(
     zero relevance.
     """
 
-    central = [dict(item) for item in central]
+    # The Central Artifact and Generated planes expose governed Design
+    # identity under ``source.metadata``.  Local candidates and the Generic
+    # plane already expose the same fields at the top level.  Normalize this
+    # transport difference before fusion so real Central responses follow the
+    # same object-folding path as local/search-index candidates.
+    central = [normalize_design_candidate_fields(item) for item in central]
+    local = [normalize_design_candidate_fields(item) for item in local]
     central_to_local: dict[str, str] = {}
     fused_payloads: dict[str, dict[str, Any]] = {}
     if local_artifact_registry is not None:
@@ -8010,7 +8450,7 @@ def merge_candidate_payloads(
         state = rank_state[resource_id]
         candidate["rank_score"] = round(float(state["rank_score"]), 12)
         candidate["rank_sources"] = list(state["rank_sources"])
-    return sorted(
+    ranked = sorted(
         merged.values(),
         key=lambda item: (
             -float(item.get("rank_score", 0.0)),
@@ -8032,7 +8472,169 @@ def merge_candidate_payloads(
             ),
             str(item.get("resource_id", "")),
         ),
-    )[: max(0, limit)]
+    )
+    return fold_design_candidate_groups(ranked, limit=max(0, limit))
+
+
+def fold_design_candidate_groups(
+    candidates: list[dict[str, Any]],
+    *,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Return one ranked entry per Design object with exact related resources.
+
+    Artifact current specs and local/central Evolution views are different
+    resources, but presenting them as unrelated top-level hits makes one
+    design object look like several competing answers.  The already-ranked
+    first hit stays primary (so current-solution and rationale queries keep
+    their intent-sensitive ordering); the remaining exact selectors are
+    disclosed as related resources for progressive loading.
+    """
+
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    order: list[tuple[str, str]] = []
+    passthrough: list[tuple[int, dict[str, Any]]] = []
+    for index, candidate in enumerate(candidates):
+        resource_type = str(candidate.get("resource_type", ""))
+        object_key = str(candidate.get("design_object_key", "")).strip()
+        if resource_type not in {"design_artifact", "design_evolution"} or not object_key:
+            passthrough.append((index, candidate))
+            continue
+        selector = candidate.get("exact_selector")
+        selector_scope = (
+            str(selector.get("scope_ref", ""))
+            if isinstance(selector, Mapping)
+            else ""
+        )
+        scope_key = (
+            selector_scope
+            or str(candidate.get("governed_scope_ref", ""))
+            or str(candidate.get("artifact_scope_ref", ""))
+            or str(candidate.get("local_workspace_view_ref", ""))
+            or f"owner:{candidate.get('owner_user_id', '')}"
+        )
+        key = (scope_key, object_key)
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append(candidate)
+
+    positioned: list[tuple[int, dict[str, Any]]] = list(passthrough)
+    candidate_positions = {
+        str(item.get("resource_id", "")): index
+        for index, item in enumerate(candidates)
+    }
+    for key in order:
+        values = grouped[key]
+        primary = dict(values[0])
+        if len(values) > 1:
+            primary["design_resource_group"] = {
+                "design_object_key": key[1],
+                "resource_count": len(values),
+                "primary_selection": "query_rank_primary",
+                "primary_resource_type": str(
+                    primary.get("resource_type", "")
+                ),
+                "includes_current_spec": any(
+                    str(item.get("resource_type", ""))
+                    == "design_artifact"
+                    for item in values
+                ),
+                "includes_evolution": any(
+                    str(item.get("resource_type", ""))
+                    == "design_evolution"
+                    for item in values
+                ),
+            }
+            primary["related_design_resources"] = [
+                compact_related_design_resource(item)
+                for item in values[1:]
+            ]
+        positioned.append(
+            (
+                candidate_positions.get(
+                    str(values[0].get("resource_id", "")),
+                    len(candidates),
+                ),
+                primary,
+            )
+        )
+    positioned.sort(key=lambda item: item[0])
+    return [item[1] for item in positioned[:limit]]
+
+
+def compact_related_design_resource(
+    candidate: Mapping[str, Any],
+) -> dict[str, Any]:
+    allowed_fields = (
+        "resource_id",
+        "resource_type",
+        "title",
+        "summary",
+        "access_status",
+        "exact_selector",
+        "artifact_view_id",
+        "artifact_view_authority",
+        "artifact_scope_ref",
+        "governed_scope_ref",
+        "local_workspace_view_ref",
+        "design_object_key",
+        "object_level",
+        "parent_object_key",
+        "document_role",
+        "lifecycle_state",
+        "canonical_name",
+        "recommend_reason",
+    )
+    return {
+        field: candidate[field]
+        for field in allowed_fields
+        if field in candidate
+    }
+
+
+def normalize_design_candidate_fields(
+    candidate: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Project authoritative Design identity out of plane-specific metadata."""
+
+    result = dict(candidate)
+    if str(result.get("resource_type", "")) not in {
+        "design_artifact",
+        "design_evolution",
+    }:
+        return result
+    source = result.get("source")
+    metadata = (
+        dict(source.get("metadata", {}))
+        if isinstance(source, Mapping)
+        and isinstance(source.get("metadata"), Mapping)
+        else {}
+    )
+    bundle = result.get("design_object_bundle")
+    bundle_fields = dict(bundle) if isinstance(bundle, Mapping) else {}
+    for field in (
+        "design_domain",
+        "object_kind",
+        "object_level",
+        "standalone_value",
+        "parent_object_key",
+        "design_object_key",
+        "canonical_name",
+        "object_aliases",
+        "module_terms",
+        "document_role",
+        "lifecycle_state",
+        "governed_scope_ref",
+    ):
+        if result.get(field) not in (None, "", []):
+            continue
+        value = metadata.get(field)
+        if value in (None, "", []):
+            value = bundle_fields.get(field)
+        if value not in (None, "", []):
+            result[field] = value
+    return result
 
 
 def attach_local_design_member_refs(

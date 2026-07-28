@@ -50,6 +50,9 @@ _ROUTE_MANIFEST_FIELDS = {
     "scope_lifecycle_epoch",
     "design_domain",
     "object_kind",
+    "object_level",
+    "standalone_value",
+    "parent_object_key",
     "design_object_key",
     "canonical_name",
     "object_aliases",
@@ -413,24 +416,13 @@ class CentralDesignCanonicalDecider:
                     "module_change_reason",
                 ],
             }
-        member_module_terms = [
-            str(value)
-            for member in manifest.get("artifact_members", [])
-            if isinstance(member, Mapping)
-            for value in (
-                member.get("title", ""),
-                *(
-                    member.get("module_terms", [])
-                    if isinstance(member.get("module_terms"), list)
-                    else []
-                ),
-            )
-            if isinstance(value, str) and value.strip()
-        ]
+        # Artifact members remain exact, readable related resources.  Their
+        # full vocabulary must not become the parent Evolution object's
+        # identity: a broad architecture document can otherwise make every
+        # sibling Product/subsystem Note match the same thousands of terms.
         search["module_terms"] = _unique_strings(
             search.get("module_terms", []),
             manifest.get("module_terms", []),
-            member_module_terms,
         )[:100]
 
         if code == "duplicate":

@@ -37,7 +37,11 @@ from .conversation_identity import (
     normalize_conversation_agent,
     validated_identity_refs,
 )
-from .conversation_sources import AgentHistoryResolverRegistry, HookInboxResolver
+from .conversation_sources import (
+    AgentHistoryResolverRegistry,
+    HookInboxResolver,
+    TranscriptRangeRequest,
+)
 from .execution_fence import ExecutionFence, noop_execution_guard
 from .lease_heartbeat import LeaseLostError, lease_heartbeat
 from .state import LocalState
@@ -73,10 +77,18 @@ def history_triage_retry_at(
 
 HISTORY_TRIAGE_PREVIEW_VERSION = "history-window-preview.v2"
 HISTORY_TRIAGE_KINDS = frozenset(
-    {"design_evolution", "owner_work_knowledge"}
+    {
+        "design_evolution",
+        "owner_work_knowledge",
+        "public_project_work_progress",
+    }
 )
 HISTORY_TRIAGE_OWNER_CANDIDATE_LIMIT = 12
 HISTORY_TRIAGE_OWNER_EXCERPT_CHARS = 220
+PROGRESS_HISTORY_SAMPLE_POINT_LIMIT = 12
+PROGRESS_HISTORY_SAMPLE_CURSOR_RADIUS = 8
+PROGRESS_HISTORY_SAMPLE_READ_CHARS = 64_000
+PROGRESS_HISTORY_SAMPLE_MESSAGE_CHARS = 600
 QUOTA_RETRY_REASONS = frozenset(
     {"llm_quota_exceeded", "quota:llm_quota_exceeded"}
 )
@@ -290,6 +302,14 @@ USER_WORK_ANCHOR_PROFILE = ConversationProjectionProfile(
     include_context_messages=True,
     history_triage_kind="owner_work_knowledge",
 )
+PUBLIC_PROJECT_WORK_PROGRESS_PROFILE = ConversationProjectionProfile(
+    profile_id="public-project-work-progress.v1",
+    message_mode="authenticated_owner",
+    deduplicate_content=True,
+    preserve_message_roles=True,
+    include_context_messages=True,
+    history_triage_kind="public_project_work_progress",
+)
 
 
 class ConversationGovernanceError(RuntimeError):
@@ -436,7 +456,7 @@ class ConversationGovernanceRuntime:
         if boundary.tzinfo is None:
             boundary = boundary.replace(tzinfo=timezone.utc)
         normalized_boundary = boundary.isoformat(timespec="seconds")
-        days = max(1, min(int(lookback_days), 365))
+        days = max(0, min(int(lookback_days), 365))
         created = False
         with self.transaction(execution_guard=guard) as connection:
             current = connection.execute(
@@ -596,6 +616,102 @@ class ConversationGovernanceRuntime:
             "reason": reason,
         }
 
+    def adoption_reactivation_state(
+        self,
+        *,
+        route_scope: str,
+        owner_user_id: str,
+        workspace_id: str,
+    ) -> dict[str, Any]:
+        if not route_scope or not owner_user_id or not workspace_id:
+            raise ValueError("conversation_adoption_identity_required")
+        with closing(self._connect(self.db_path)) as connection:
+            current = connection.execute(
+                """SELECT adoption_id, adoption_epoch FROM adoptions
+                   WHERE route_scope=? AND owner_user_id=? AND workspace_id=?
+                     AND is_current=1""",
+                (route_scope, owner_user_id, workspace_id),
+            ).fetchone()
+            if current is not None:
+                return {
+                    "status": "current",
+                    "ever_adopted": True,
+                    "boundary_at": "",
+                    "adoption_id": str(current["adoption_id"]),
+                    "adoption_epoch": int(current["adoption_epoch"]),
+                }
+            previous = connection.execute(
+                """SELECT adoption_id, adoption_epoch, closed_at
+                   FROM adoptions WHERE route_scope=? AND owner_user_id=?
+                     AND workspace_id=? ORDER BY adoption_epoch DESC LIMIT 1""",
+                (route_scope, owner_user_id, workspace_id),
+            ).fetchone()
+        if previous is None:
+            return {
+                "status": "first_adoption",
+                "ever_adopted": False,
+                "boundary_at": "",
+                "adoption_id": "",
+                "adoption_epoch": 0,
+            }
+        boundary_at = str(previous["closed_at"])
+        if not boundary_at:
+            raise ConversationGovernanceError(
+                "conversation_closed_adoption_boundary_required"
+            )
+        return {
+            "status": "reactivation",
+            "ever_adopted": True,
+            "boundary_at": boundary_at,
+            "adoption_id": str(previous["adoption_id"]),
+            "adoption_epoch": int(previous["adoption_epoch"]),
+        }
+
+    def is_route_backlog_caught_up(
+        self,
+        *,
+        route_scope: str,
+        owner_user_id: str,
+        workspace_id: str,
+    ) -> bool:
+        if not route_scope or not owner_user_id or not workspace_id:
+            raise ValueError("conversation_adoption_identity_required")
+        with closing(self._connect(self.db_path)) as connection:
+            adoption = connection.execute(
+                """SELECT adoption_id, bootstrap_inventory_status
+                   FROM adoptions WHERE route_scope=? AND owner_user_id=?
+                     AND workspace_id=? AND is_current=1""",
+                (route_scope, owner_user_id, workspace_id),
+            ).fetchone()
+            if (
+                adoption is None
+                or str(adoption["bootstrap_inventory_status"]) != "closed"
+            ):
+                return False
+            unsettled_binding = connection.execute(
+                """SELECT 1 FROM consumer_bindings
+                   WHERE adoption_id=? AND access_status='readable' AND (
+                       triage_status IN ('pending','retryable','running')
+                       OR (
+                           triage_status IN ('not_required','relevant')
+                           AND committed_cursor<discovered_high_watermark
+                       )
+                   ) LIMIT 1""",
+                (str(adoption["adoption_id"]),),
+            ).fetchone()
+            if unsettled_binding is not None:
+                return False
+            unsettled_task = connection.execute(
+                """SELECT 1 FROM projection_tasks task
+                   JOIN consumer_bindings binding
+                     ON binding.binding_id=task.binding_id
+                   WHERE binding.adoption_id=?
+                     AND task.status IN ('pending','retryable','running')
+                   LIMIT 1""",
+                (str(adoption["adoption_id"]),),
+            ).fetchone()
+        return unsettled_task is None
+
     def capture_event_marker(
         self,
         *,
@@ -651,7 +767,15 @@ class ConversationGovernanceRuntime:
         adoption = self._current_adoption(route_scope, identity.user_id, workspace.workspace_id)
         guard()
         if adoption is None:
-            return {"status": "no_adoption", "scheduled": 0, "coverage": []}
+            return {
+                "status": "no_adoption",
+                "scheduled": 0,
+                "coverage": [],
+                "next_history_discovery_at_epoch": 0,
+            }
+        next_history_discovery_at_epoch = int(
+            adoption["next_history_discovery_at_epoch"] or 0
+        )
         inventory_plan = self._inventory(
             workspace,
             str(adoption["history_since_at"]),
@@ -698,6 +822,9 @@ class ConversationGovernanceRuntime:
                     "scheduled": 0,
                     "filtered": 0,
                     "unavailable": 0,
+                    "next_history_discovery_at_epoch": (
+                        next_history_discovery_at_epoch
+                    ),
                     "coverage": [asdict(item) for item in inventory.coverage],
                 }
 
@@ -798,17 +925,28 @@ class ConversationGovernanceRuntime:
             guard()
             reconciled_at = now_iso()
             if inventory_plan.history_discovery_ran:
+                progress_bootstrap_closed = bool(
+                    self._projection_profile(route_scope).profile_id
+                    == PUBLIC_PROJECT_WORK_PROGRESS_PROFILE.profile_id
+                    and inventory_plan.history_discovery_exhausted
+                )
                 continuation_delay = (
                     HISTORY_DISCOVERY_INTERVAL_SECONDS
                     if inventory_plan.history_discovery_exhausted
                     else HISTORY_DISCOVERY_CONTINUATION_SECONDS
                 )
+                bootstrap_inventory_status = (
+                    "closed"
+                    if inventory_plan.history_discovery_exhausted
+                    else "pending"
+                )
                 connection.execute(
                     """
                     UPDATE adoptions SET inventory_hash=?, coverage_json=?,
-                        last_reconciled_at=?, bootstrap_inventory_status='closed',
+                        last_reconciled_at=?, bootstrap_inventory_status=?,
                         bootstrap_closed_at=CASE
-                            WHEN bootstrap_closed_at='' THEN ? ELSE bootstrap_closed_at END,
+                            WHEN ?='closed' AND bootstrap_closed_at=''
+                            THEN ? ELSE bootstrap_closed_at END,
                         history_discovery_cursor=?, next_history_discovery_at_epoch=?,
                         last_history_discovery_at=?
                     WHERE adoption_id=?
@@ -817,9 +955,15 @@ class ConversationGovernanceRuntime:
                         inventory.inventory_hash,
                         coverage_json,
                         reconciled_at,
+                        bootstrap_inventory_status,
+                        bootstrap_inventory_status,
                         reconciled_at,
                         inventory_plan.next_history_discovery_cursor,
-                        int(time.time()) + continuation_delay,
+                        (
+                            0
+                            if progress_bootstrap_closed
+                            else int(time.time()) + continuation_delay
+                        ),
                         reconciled_at,
                         adoption["adoption_id"],
                     ),
@@ -916,6 +1060,29 @@ class ConversationGovernanceRuntime:
                         adoption["adoption_id"],
                     ),
                 )
+            elif (
+                self._projection_profile(route_scope).profile_id
+                == PUBLIC_PROJECT_WORK_PROGRESS_PROFILE.profile_id
+                and (
+                    str(adoption["bootstrap_inventory_status"]) == "closed"
+                    or inventory_plan.history_discovery_exhausted
+                )
+            ):
+                connection.execute(
+                    "UPDATE adoptions SET next_history_discovery_at_epoch=0 "
+                    "WHERE adoption_id=?",
+                    (adoption["adoption_id"],),
+                )
+            discovery_schedule = connection.execute(
+                "SELECT next_history_discovery_at_epoch FROM adoptions "
+                "WHERE adoption_id=?",
+                (adoption["adoption_id"],),
+            ).fetchone()
+            if discovery_schedule is None:
+                raise ConversationProcessingConflict(
+                    "conversation_adoption_missing"
+                )
+            next_history_discovery_at_epoch = int(discovery_schedule[0] or 0)
             guard()
         fence.force()
         return {
@@ -929,11 +1096,18 @@ class ConversationGovernanceRuntime:
             "unavailable": unavailable,
             "deferred": max(inventory_deferred_count, len(deferred_source_refs)),
             "cluster_aliases": cluster_aliases,
-            "bootstrap_inventory_status": "closed"
+            "bootstrap_inventory_status": (
+                "closed"
+                if inventory_plan.history_discovery_exhausted
+                else "pending"
+            )
             if inventory_plan.history_discovery_ran
             else str(adoption["bootstrap_inventory_status"]),
             "history_discovery_ran": inventory_plan.history_discovery_ran,
             "history_discovery_exhausted": inventory_plan.history_discovery_exhausted,
+            "next_history_discovery_at_epoch": (
+                next_history_discovery_at_epoch
+            ),
             "coverage": [asdict(item) for item in inventory.coverage],
         }
 
@@ -1174,8 +1348,9 @@ class ConversationGovernanceRuntime:
         with self.transaction() as connection:
             row = connection.execute(
                 """
-                SELECT binding.*, adoption.is_current, catalog.source_generation
-                       AS catalog_generation
+                SELECT binding.*, adoption.is_current,
+                       adoption.endpoint_id AS adoption_endpoint_id,
+                       catalog.source_generation AS catalog_generation
                 FROM consumer_bindings binding
                 JOIN adoptions adoption ON adoption.adoption_id=binding.adoption_id
                 JOIN source_catalog catalog
@@ -1225,6 +1400,19 @@ class ConversationGovernanceRuntime:
                 }
             )
             if normalized in {"relevant", "uncertain"}:
+                profile = self.projection_profiles.get(route_scope)
+                if (
+                    profile is not None
+                    and profile.profile_id
+                    == PUBLIC_PROJECT_WORK_PROGRESS_PROFILE.profile_id
+                ):
+                    return self._commit_progress_history_triage_locked(
+                        connection,
+                        row=row,
+                        preview_digest=preview_digest,
+                        decision=normalized,
+                        result_json=result_json,
+                    )
                 connection.execute(
                     """
                     UPDATE consumer_bindings
@@ -1292,6 +1480,348 @@ class ConversationGovernanceRuntime:
                 "binding_id": binding_id,
                 "committed_cursor": cursor_to,
             }
+
+    def _commit_progress_history_triage_locked(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        row: sqlite3.Row,
+        preview_digest: str,
+        decision: str,
+        result_json: str,
+    ) -> dict[str, Any]:
+        """Commit the final single bounded history-preview processing unit."""
+
+        raw_preview = json.loads(str(row["triage_preview_json"]))
+        if not isinstance(raw_preview, Mapping):
+            raise ConversationProcessingConflict(
+                "progress_history_preview_mapping_required"
+            )
+        preview = dict(raw_preview)
+        raw_sampling = preview.get("sampling")
+        range_count = (
+            raw_sampling.get("resolver_range_count")
+            if isinstance(raw_sampling, Mapping)
+            else None
+        )
+        if (
+            preview.get("triage_kind")
+            != "public_project_work_progress"
+            or preview.get("bounded_sampling") is not True
+            or not isinstance(raw_sampling, Mapping)
+            or raw_sampling.get(
+                "full_window_materialized_in_preview"
+            )
+            is not False
+            or raw_sampling.get("full_window_sent_to_llm")
+            is not False
+            or raw_sampling.get("cold_snapshot_parse_limit") != 1
+            or raw_sampling.get("resolver_batch_calls") != 1
+            or raw_sampling.get("resolver_batch_call_limit") != 1
+            or raw_sampling.get("local_message_text_limit")
+            != PROGRESS_HISTORY_SAMPLE_MESSAGE_CHARS
+            or isinstance(range_count, bool)
+            or not isinstance(range_count, int)
+            or range_count < 1
+            or range_count > PROGRESS_HISTORY_SAMPLE_POINT_LIMIT + 2
+        ):
+            raise ConversationProcessingConflict(
+                "progress_history_bounded_preview_required"
+            )
+
+        cursor_from = int(row["committed_cursor"])
+        cursor_to = int(row["triage_cursor_to"])
+        if (
+            cursor_to < cursor_from
+            or int(preview.get("cursor_from", -1)) != cursor_from
+            or int(preview.get("cursor_to", -1)) != cursor_to
+            or str(preview.get("source_ref_id", ""))
+            != str(row["source_ref_id"])
+        ):
+            raise ConversationProcessingConflict(
+                "progress_history_preview_range_mismatch"
+            )
+
+        owner_turns: list[dict[str, Any]] = []
+        seen_owner: set[tuple[int, str]] = set()
+        raw_owner_turns = preview.get("owner_turn_candidates", [])
+        if not isinstance(raw_owner_turns, list):
+            raise ConversationProcessingConflict(
+                "progress_history_owner_preview_invalid"
+            )
+        for raw in raw_owner_turns:
+            if not isinstance(raw, Mapping):
+                raise ConversationProcessingConflict(
+                    "progress_history_owner_preview_invalid"
+                )
+            cursor = int(raw.get("cursor", 0) or 0)
+            content_hash = str(raw.get("content_hash", ""))
+            timestamp = str(raw.get("timestamp", ""))
+            excerpt = scrub_conversation_projection_text(
+                str(raw.get("excerpt", ""))
+            )[:HISTORY_TRIAGE_OWNER_EXCERPT_CHARS]
+            identity = (cursor, content_hash)
+            if (
+                cursor <= cursor_from
+                or cursor > cursor_to
+                or not content_hash
+                or not timestamp
+                or not excerpt.strip()
+                or bool(raw.get("quoted_or_forwarded", False))
+                or identity in seen_owner
+            ):
+                continue
+            seen_owner.add(identity)
+            owner_turns.append(
+                {
+                    "cursor": cursor,
+                    "role": "user",
+                    "text": excerpt,
+                    "content_hash": content_hash,
+                    "timestamp": timestamp,
+                }
+            )
+        owner_turns.sort(
+            key=lambda item: (int(item["cursor"]), str(item["content_hash"]))
+        )
+        owner_turns = owner_turns[:HISTORY_TRIAGE_OWNER_CANDIDATE_LIMIT]
+
+        terminal_at = now_iso()
+
+        if not owner_turns:
+            no_owner_result = json.loads(result_json)
+            no_owner_result["final_disposition"] = "no_owner_evidence"
+            binding_status = (
+                "complete"
+                if cursor_to >= int(row["discovered_high_watermark"])
+                else "active"
+            )
+            changed = connection.execute(
+                """
+                UPDATE consumer_bindings
+                SET committed_cursor=?, stage_cursor=?, status=?,
+                    triage_status='rejected', triage_result_json=?,
+                    triage_preview_json='{}', triage_lease_owner='',
+                    triage_lease_token='', triage_lease_expires_at_epoch=0,
+                    triage_last_error='', updated_at=?
+                WHERE binding_id=? AND committed_cursor=?
+                """,
+                (
+                    cursor_to,
+                    cursor_to,
+                    binding_status,
+                    canonical_json(no_owner_result),
+                    terminal_at,
+                    str(row["binding_id"]),
+                    cursor_from,
+                ),
+            ).rowcount
+            if changed != 1:
+                raise ConversationProcessingConflict(
+                    "progress_history_preview_cursor_conflict"
+                )
+            return {
+                "status": "no_owner_evidence",
+                "binding_id": str(row["binding_id"]),
+                "decision": decision,
+                "committed_cursor": cursor_to,
+            }
+
+        context_messages: list[dict[str, Any]] = []
+        seen_context: set[tuple[int, str, str]] = set()
+        for field in ("native_summaries", "first_turns", "latest_turns"):
+            values = preview.get(field, [])
+            if not isinstance(values, list):
+                raise ConversationProcessingConflict(
+                    "progress_history_context_preview_invalid"
+                )
+            for raw in values:
+                if not isinstance(raw, Mapping):
+                    raise ConversationProcessingConflict(
+                        "progress_history_context_preview_invalid"
+                    )
+                role = str(raw.get("role", ""))
+                if role not in {"assistant", "summary"}:
+                    continue
+                cursor = int(raw.get("cursor", 0) or 0)
+                content_hash = str(raw.get("content_hash", ""))
+                timestamp = str(raw.get("timestamp", ""))
+                text = scrub_conversation_projection_text(
+                    str(raw.get("text", ""))
+                )[:600]
+                identity = (cursor, role, content_hash)
+                if (
+                    cursor <= cursor_from
+                    or cursor > cursor_to
+                    or not content_hash
+                    or not text.strip()
+                    or identity in seen_context
+                ):
+                    continue
+                seen_context.add(identity)
+                context_messages.append(
+                    {
+                        "cursor": cursor,
+                        "role": role,
+                        "text": text,
+                        "content_hash": content_hash,
+                        "timestamp": timestamp,
+                        "evidence_role": "context_only",
+                    }
+                )
+        context_messages.sort(
+            key=lambda item: (int(item["cursor"]), str(item["content_hash"]))
+        )
+        context_messages = context_messages[:10]
+
+        text_value = "\n\n".join(str(item["text"]) for item in owner_turns)
+        content_digest = sha256_text(
+            canonical_json(
+                [
+                    {
+                        "role": "user",
+                        "content_hash": str(item["content_hash"]),
+                    }
+                    for item in owner_turns
+                ]
+            )
+        )
+        projection_digest = sha256_text(
+            canonical_json(
+                {
+                    "profile": (
+                        PUBLIC_PROJECT_WORK_PROGRESS_PROFILE.profile_id
+                    ),
+                    "source_ref_id": str(row["source_ref_id"]),
+                    "source_generation": int(row["source_generation"]),
+                    "cursor_from": cursor_from,
+                    "cursor_to": cursor_to,
+                    "preview_digest": preview_digest,
+                    "owner_content_hashes": [
+                        str(item["content_hash"]) for item in owner_turns
+                    ],
+                    "context_content_hashes": [
+                        str(item["content_hash"])
+                        for item in context_messages
+                    ],
+                }
+            )
+        )
+        cluster_id = stable_id(
+            "evidence-cluster", str(row["source_ref_id"])
+        )
+        processing_unit_id = stable_id(
+            "processing-unit",
+            f"{row['binding_id']}:{cursor_from}:{cursor_to}:"
+            f"{projection_digest}",
+        )
+        projection = {
+            "processing_unit_id": processing_unit_id,
+            "source_ref_id": str(row["source_ref_id"]),
+            "source_generation": int(row["source_generation"]),
+            "source_range_class": "message_cursor_range",
+            "cursor_range": f"{cursor_from + 1}:{cursor_to}",
+            "projection_digest": projection_digest,
+            "content_digest": content_digest,
+            "projection_version": (
+                PUBLIC_PROJECT_WORK_PROGRESS_PROFILE.profile_id
+            ),
+            "text": text_value,
+            "actor_user_id": str(row["owner_user_id"]),
+            "speaker_role": "user",
+            "attribution_status": "authenticated_owner",
+            "authenticated_endpoint_id": str(
+                row["adoption_endpoint_id"]
+            ),
+            "quoted_or_forwarded": False,
+            "occurred_at": max(
+                str(item["timestamp"]) for item in owner_turns
+            ),
+            "cluster_id": cluster_id,
+            "cluster_alias_refs": [],
+            "coverage": {
+                "workspace_id": str(row["workspace_id"]),
+                "adoption_epoch": int(row["adoption_epoch"]),
+                "source_ref_is_opaque": True,
+                "opaque_source_only": True,
+                "history_projection_mode": "bounded_preview",
+                "history_preview_digest": preview_digest,
+                "history_cursor_from": cursor_from,
+                "history_cursor_to": cursor_to,
+                "full_history_replayed": False,
+                "sampling": dict(preview["sampling"]),
+            },
+            "message_count": len(owner_turns),
+            "explicit_owner_statement": False,
+            "owner_authored": False,
+            "artifact_candidate_refs": [],
+            "projected_messages": context_messages,
+        }
+        assert_no_locator(projection)
+        payload = canonical_json(projection)
+        connection.execute(
+            """
+            INSERT INTO projection_tasks(
+                processing_unit_id, route_scope, owner_user_id, workspace_id,
+                binding_id, source_ref_id, source_generation, cursor_from,
+                cursor_to, projection_digest, content_digest,
+                logical_cluster_ref, projection_json, route_stage_name,
+                route_stage_json, route_stage_digest, route_stage_updated_at,
+                status, retry_at_epoch, attempts, lease_owner, lease_token,
+                acquired_at_epoch, heartbeat_at_epoch, lease_expires_at_epoch,
+                receipt_set_digest, last_error, created_at, updated_at,
+                completed_at, retention_expires_at_epoch
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'','{}','','','pending',0,0,
+                     '','',0,0,0,'','',?,?,'',0)
+            """,
+            (
+                processing_unit_id,
+                str(row["route_scope"]),
+                str(row["owner_user_id"]),
+                str(row["workspace_id"]),
+                str(row["binding_id"]),
+                str(row["source_ref_id"]),
+                int(row["source_generation"]),
+                cursor_from,
+                cursor_to,
+                projection_digest,
+                content_digest,
+                cluster_id,
+                payload,
+                terminal_at,
+                terminal_at,
+            ),
+        )
+        changed = connection.execute(
+            """
+            UPDATE consumer_bindings
+            SET stage_cursor=?, status='active', triage_status='relevant',
+                triage_result_json=?, triage_preview_json='{}',
+                triage_lease_owner='', triage_lease_token='',
+                triage_lease_expires_at_epoch=0, triage_last_error='',
+                updated_at=?
+            WHERE binding_id=? AND committed_cursor=?
+            """,
+            (
+                cursor_to,
+                result_json,
+                terminal_at,
+                str(row["binding_id"]),
+                cursor_from,
+            ),
+        ).rowcount
+        if changed != 1:
+            raise ConversationProcessingConflict(
+                "progress_history_preview_cursor_conflict"
+            )
+        return {
+            "status": "relevant",
+            "binding_id": str(row["binding_id"]),
+            "decision": decision,
+            "processing_unit_id": processing_unit_id,
+            "cursor_range": f"{cursor_from + 1}:{cursor_to}",
+            "history_projection_mode": "bounded_preview",
+        }
 
     def defer_history_triage(
         self,
@@ -1559,14 +2089,27 @@ class ConversationGovernanceRuntime:
             lease_refs.append((processing_unit_id, lease_token))
 
         def renew_batch() -> bool:
-            try:
-                for processing_unit_id, lease_token in lease_refs:
+            for processing_unit_id, lease_token in lease_refs:
+                try:
                     self.heartbeat_processing_unit(
                         processing_unit_id=processing_unit_id,
                         lease_token=lease_token,
                     )
-            except Exception:
-                return False
+                except ConversationGovernanceError:
+                    # One projection may have been completed, deliberately
+                    # continued, deferred, superseded, or expired by this
+                    # worker while slower siblings in the same batch are still
+                    # using the shared heartbeat.  A fenced release is not a
+                    # batch lease loss.  A reclaimed/stolen live lease is.
+                    if self._processing_unit_lease_was_released(
+                        processing_unit_id=processing_unit_id,
+                        lease_token=lease_token,
+                    ):
+                        continue
+                    return False
+                # Do not translate transient SQLite busy/I/O failures into a
+                # durable lease loss. lease_heartbeat retries those on its next
+                # tick; the final fenced write still verifies the live token.
             return True
 
         authority_guard()
@@ -1628,6 +2171,37 @@ class ConversationGovernanceRuntime:
             if not changed:
                 raise ConversationLeaseConflict("processing_unit_lease_not_owned")
         return now_epoch + self.lease_seconds
+
+    def _processing_unit_lease_was_released(
+        self,
+        *,
+        processing_unit_id: str,
+        lease_token: str,
+    ) -> bool:
+        """Distinguish an owned terminal/release transition from lease theft."""
+
+        with closing(self._connect(self.db_path)) as connection:
+            row = connection.execute(
+                """
+                SELECT status, lease_owner, lease_token, lease_expires_at_epoch,
+                    last_error
+                FROM projection_tasks WHERE processing_unit_id=?
+                """,
+                (processing_unit_id,),
+            ).fetchone()
+        if row is None:
+            return False
+        if (
+            str(row["status"]) == "running"
+            or str(row["lease_owner"])
+            or str(row["lease_token"])
+            or int(row["lease_expires_at_epoch"]) != 0
+        ):
+            return False
+        # Reclaim is the one token-clearing transition that proves the worker
+        # did not release the task itself. All other non-running states are
+        # already fenced and no longer need renewal by this batch.
+        return str(row["last_error"]) != "lease_expired_reclaimed"
 
     def commit_processing_unit(
         self,
@@ -2089,12 +2663,17 @@ class ConversationGovernanceRuntime:
             else SourceInventory()
         )
         fence.force()
-        discovery_ran = (
-            str(adoption["bootstrap_inventory_status"]) != "closed"
-            or int(adoption["next_history_discovery_at_epoch"] or 0)
+        progress_bootstrap_closed = bool(
+            self._projection_profile(str(adoption["route_scope"])).profile_id
+            == PUBLIC_PROJECT_WORK_PROGRESS_PROFILE.profile_id
+            and str(adoption["bootstrap_inventory_status"]) == "closed"
+        )
+        discovery_ran = bool(
+            not progress_bootstrap_closed
+            and int(adoption["next_history_discovery_at_epoch"] or 0)
             <= int(time.time())
         )
-        discovery_exhausted = False
+        discovery_exhausted = progress_bootstrap_closed
         next_cursor = str(adoption["history_discovery_cursor"] or "")
         history_sources: list[TranscriptSource] = list(refreshed.sources)
         history_coverage: list[ResolverCoverage] = list(refreshed.coverage)
@@ -2176,14 +2755,29 @@ class ConversationGovernanceRuntime:
                     )
                 )
             history_coverage = [*bootstrap_coverage, *history_coverage]
+            bootstrap_closed = (
+                str(adoption["bootstrap_inventory_status"]) == "closed"
+            )
             history_coverage.append(
                 ResolverCoverage(
                     "agent-history-discovery",
-                    "complete",
+                    "complete" if bootstrap_closed else "partial",
                     source_count=0,
+                    unavailable_reason=(
+                        ""
+                        if bootstrap_closed
+                        else "bounded_discovery_page_pending"
+                    ),
                     details={
-                        "inventory_mode": "closed_bound_sources_only",
-                        "bootstrap_inventory_closed": True,
+                        "inventory_mode": (
+                            "closed_bound_sources_only"
+                            if bootstrap_closed
+                            else "pending_discovery_continuation"
+                        ),
+                        "bootstrap_inventory_closed": bootstrap_closed,
+                        "next_cursor_present": bool(
+                            adoption["history_discovery_cursor"]
+                        ),
                     },
                 )
             )
@@ -2405,6 +2999,19 @@ class ConversationGovernanceRuntime:
         execution_guard: Callable[[], None],
     ) -> str:
         execution_guard()
+        profile = self._projection_profile(route_scope)
+        if (
+            profile.profile_id
+            == PUBLIC_PROJECT_WORK_PROGRESS_PROFILE.profile_id
+            and str(binding.get("triage_status", ""))
+            in {"pending", "retryable", "running"}
+        ):
+            # Native Progress history is represented by the bounded preview
+            # itself.  Do not construct (or cursor-advance through) an
+            # intermediate forty-message task while that preview awaits
+            # triage; commit_history_triage creates the sole processing unit
+            # spanning the complete preview window.
+            return "awaiting_history_triage"
         existing = connection.execute(
             """
             SELECT 1 FROM projection_tasks
@@ -2475,7 +3082,6 @@ class ConversationGovernanceRuntime:
                 execution_guard=execution_guard,
             )
             return "filtered"
-        profile = self._projection_profile(route_scope)
         duplicate = None
         if profile.deduplicate_content:
             execution_guard()
@@ -2784,7 +3390,9 @@ class ConversationGovernanceRuntime:
                 {
                     "artifact_candidate_ref": candidate_ref,
                     "display_role": str(item.get("display_role", ""))[:100],
-                    "safe_excerpt": str(item.get("safe_excerpt", ""))[:8_000],
+                    "safe_excerpt": scrub_conversation_projection_text(
+                        str(item.get("safe_excerpt", ""))
+                    )[:8_000],
                     "authorship_basis": str(
                         item.get("authorship_basis", "")
                     )[:120],
@@ -3522,6 +4130,32 @@ class ConversationGovernanceRuntime:
                 "attempts": int(current["triage_attempts"]),
             }
 
+        if (
+            current is not None
+            and profile.profile_id
+            == PUBLIC_PROJECT_WORK_PROGRESS_PROFILE.profile_id
+            and str(current["triage_status"])
+            in {"relevant", "rejected", "not_required"}
+            and committed_cursor >= int(current["triage_cursor_to"])
+            and incoming_high > int(current["triage_cursor_to"])
+        ):
+            previous_result = json.loads(str(current["triage_result_json"]))
+            if (
+                not isinstance(previous_result, dict)
+                or previous_result.get("decision")
+                not in {"relevant", "uncertain", "rejected"}
+            ):
+                raise ConversationGovernanceError(
+                    "progress_history_triage_terminal_result_invalid"
+                )
+            return {
+                **empty,
+                "status": "not_required",
+                "cursor_to": int(current["triage_cursor_to"]),
+                "result_json": str(current["triage_result_json"]),
+                "attempts": int(current["triage_attempts"]),
+            }
+
         try:
             preview = self._build_history_triage_preview(
                 source,
@@ -3611,6 +4245,15 @@ class ConversationGovernanceRuntime:
     ) -> dict[str, Any]:
         """Build a bounded local screening view without retaining a transcript."""
 
+        if triage_kind == "public_project_work_progress":
+            return self._build_progress_history_triage_preview(
+                source,
+                cursor_from=cursor_from,
+                cursor_to=cursor_to,
+                triage_kind=triage_kind,
+                execution_guard=execution_guard,
+            )
+
         summaries: deque[dict[str, Any]] = deque(maxlen=3)
         first_turns: list[dict[str, Any]] = []
         latest_turns: deque[dict[str, Any]] = deque(maxlen=4)
@@ -3696,6 +4339,239 @@ class ConversationGovernanceRuntime:
                 owner_turn_candidates,
                 HISTORY_TRIAGE_OWNER_CANDIDATE_LIMIT,
             )
+        assert_no_locator(preview)
+        return preview
+
+    def _build_progress_history_triage_preview(
+        self,
+        source: TranscriptSource,
+        *,
+        cursor_from: int,
+        cursor_to: int,
+        triage_kind: str,
+        execution_guard: Callable[[], None],
+    ) -> dict[str, Any]:
+        """Build length-independent Progress preview and provider material.
+
+        A cold resolver may parse the local immutable snapshot once, then it
+        extracts the head, tail and fixed cursor-centred slices through one
+        batch call.  Only those bounded slices enter the safe preview or any
+        provider request.  The same preview builds the sole historical
+        processing unit after triage, so a relevant window is never replayed
+        in forty-message chunks.
+        """
+
+        execution_guard()
+        if int(cursor_to) <= int(cursor_from):
+            raise ConversationGovernanceError(
+                "progress_history_preview_cursor_range_invalid"
+            )
+
+        range_requests = [
+            TranscriptRangeRequest(
+                cursor_from=int(cursor_from),
+                cursor_to=int(cursor_to),
+                max_messages=3,
+                max_chars=PROGRESS_HISTORY_SAMPLE_READ_CHARS,
+                max_message_chars=PROGRESS_HISTORY_SAMPLE_MESSAGE_CHARS,
+            )
+        ]
+        tail_span = max(64, PROGRESS_HISTORY_SAMPLE_CURSOR_RADIUS * 4)
+        range_requests.append(
+            TranscriptRangeRequest(
+                cursor_from=max(
+                    int(cursor_from),
+                    int(cursor_to) - tail_span,
+                ),
+                cursor_to=int(cursor_to),
+                max_messages=tail_span,
+                max_chars=PROGRESS_HISTORY_SAMPLE_READ_CHARS,
+                max_message_chars=PROGRESS_HISTORY_SAMPLE_MESSAGE_CHARS,
+            )
+        )
+        sampled_ranges: set[tuple[int, int]] = set()
+        for anchor in evenly_spaced_history_cursors(
+            int(cursor_from) + 1,
+            int(cursor_to),
+            PROGRESS_HISTORY_SAMPLE_POINT_LIMIT,
+        ):
+            execution_guard()
+            sample_from = max(
+                int(cursor_from),
+                int(anchor) - PROGRESS_HISTORY_SAMPLE_CURSOR_RADIUS - 1,
+            )
+            sample_to = min(
+                int(cursor_to),
+                int(anchor) + PROGRESS_HISTORY_SAMPLE_CURSOR_RADIUS,
+            )
+            sample_range = (sample_from, sample_to)
+            if sample_range in sampled_ranges:
+                continue
+            sampled_ranges.add(sample_range)
+            range_requests.append(
+                TranscriptRangeRequest(
+                    cursor_from=sample_from,
+                    cursor_to=sample_to,
+                    max_messages=(
+                        PROGRESS_HISTORY_SAMPLE_CURSOR_RADIUS * 2 + 1
+                    ),
+                    max_chars=PROGRESS_HISTORY_SAMPLE_READ_CHARS,
+                    max_message_chars=(
+                        PROGRESS_HISTORY_SAMPLE_MESSAGE_CHARS
+                    ),
+                )
+            )
+
+        execution_guard()
+        sampled_chunks = self.resolvers.read_sampled_ranges(
+            source,
+            range_requests,
+            execution_guard=execution_guard,
+        )
+        execution_guard()
+        first_messages = list(sampled_chunks[0].messages)
+        latest_messages = list(sampled_chunks[1].messages)
+        sampled: dict[tuple[int, str, str], TranscriptMessage] = {}
+        for chunk in sampled_chunks:
+            execution_guard()
+            for message in chunk.messages:
+                execution_guard()
+                key = (
+                    int(message.cursor),
+                    str(message.role),
+                    str(message.content_hash),
+                )
+                sampled[key] = message
+
+        ordered = sorted(
+            sampled.values(),
+            key=lambda item: (int(item.cursor), str(item.content_hash)),
+        )
+
+        def safe_turn(
+            message: TranscriptMessage,
+            *,
+            text_limit: int,
+            owner_excerpt: bool = False,
+        ) -> dict[str, Any]:
+            safe_text = scrub_conversation_projection_text(
+                message.text
+            )[: max(1, int(text_limit))]
+            value: dict[str, Any] = {
+                "cursor": int(message.cursor),
+                "role": str(message.role),
+                "content_hash": str(message.content_hash),
+                "timestamp": str(message.timestamp),
+                "quoted_or_forwarded": bool(
+                    message.quoted_or_forwarded
+                ),
+            }
+            value["excerpt" if owner_excerpt else "text"] = safe_text
+            return value
+
+        first_turns = [
+            safe_turn(message, text_limit=600)
+            for message in first_messages
+            if message.role in {"assistant", "summary"}
+            and scrub_conversation_projection_text(message.text).strip()
+        ][:3]
+        latest_turns = [
+            safe_turn(message, text_limit=600)
+            for message in latest_messages
+            if message.role in {"assistant", "summary"}
+            and scrub_conversation_projection_text(message.text).strip()
+        ][-4:]
+        summary_candidates = [
+            safe_turn(message, text_limit=600)
+            for message in ordered
+            if message.role == "summary"
+            and scrub_conversation_projection_text(message.text).strip()
+        ]
+        owner_candidates = [
+            safe_turn(
+                message,
+                text_limit=HISTORY_TRIAGE_OWNER_EXCERPT_CHARS,
+                owner_excerpt=True,
+            )
+            for message in ordered
+            if message.role == "user"
+            and not message.quoted_or_forwarded
+            and str(message.timestamp)
+            and scrub_conversation_projection_text(message.text).strip()
+        ]
+        role_counts: dict[str, int] = {}
+        for message in ordered:
+            execution_guard()
+            role = str(message.role)
+            role_counts[role] = role_counts.get(role, 0) + 1
+
+        artifact_hints: list[dict[str, Any]] = []
+        for item in source.metadata.get("artifact_candidate_refs", []):
+            execution_guard()
+            if not isinstance(item, Mapping):
+                continue
+            ref = str(item.get("artifact_candidate_ref", ""))[:200]
+            if not ref:
+                continue
+            artifact_hints.append(
+                {
+                    "artifact_candidate_ref": ref,
+                    "display_role": str(item.get("display_role", ""))[
+                        :100
+                    ],
+                    "owner_authored_material": bool(
+                        item.get("safe_excerpt")
+                        and item.get("authorship_basis")
+                    ),
+                }
+            )
+            if len(artifact_hints) >= 8:
+                break
+
+        preview = {
+            "preview_version": HISTORY_TRIAGE_PREVIEW_VERSION,
+            "triage_kind": triage_kind,
+            "source_ref_id": source.source_id,
+            "agent_name": source.agent_name,
+            "cursor_from": int(cursor_from),
+            "cursor_to": int(cursor_to),
+            "native_summaries": evenly_sample_history_items(
+                summary_candidates,
+                3,
+            ),
+            "first_turns": first_turns,
+            "latest_turns": latest_turns,
+            "artifact_hints": artifact_hints,
+            "role_counts": role_counts,
+            "role_counts_complete": False,
+            "owner_turn_candidates": evenly_sample_history_items(
+                owner_candidates,
+                HISTORY_TRIAGE_OWNER_CANDIDATE_LIMIT,
+            ),
+            "bounded_sampling": True,
+            "sampling": {
+                "mode": "head_tail_uniform_cursor_slices",
+                "full_window_materialized_in_preview": False,
+                "full_window_sent_to_llm": False,
+                "cold_snapshot_parse_limit": 1,
+                "resolver_batch_calls": 1,
+                "resolver_batch_call_limit": 1,
+                "resolver_range_count": len(range_requests),
+                "resolver_range_limit": (
+                    PROGRESS_HISTORY_SAMPLE_POINT_LIMIT + 2
+                ),
+                "uniform_cursor_point_limit": (
+                    PROGRESS_HISTORY_SAMPLE_POINT_LIMIT
+                ),
+                "cursor_radius": PROGRESS_HISTORY_SAMPLE_CURSOR_RADIUS,
+                "local_message_text_limit": (
+                    PROGRESS_HISTORY_SAMPLE_MESSAGE_CHARS
+                ),
+                "sampled_message_count": len(ordered),
+            },
+            "raw_transcript_persisted": False,
+            "screening_only": True,
+        }
         assert_no_locator(preview)
         return preview
 
@@ -4187,12 +5063,12 @@ def assert_no_locator(value: Any) -> None:
 
 
 _WINDOWS_USER_LOCATOR = re.compile(
-    r"(?i)(?:file:/+)?[a-z]:\\users\\[^\s`\"'<>]+"
+    r"(?i)(?:file:/+)?(?:[a-z]:)?(?:\\+|/+)users(?:\\+|/+)[^\s`\"']+"
 )
 _UNIX_HOME_LOCATOR = re.compile(
-    r"(?i)(?:file:/+)?/home/[^\s`\"'<>]+"
+    r"(?i)(?:file:/+)?/home/[^\s`\"']+"
 )
-_GENERIC_FILE_URI = re.compile(r"(?i)file://[^\s`\"'<>]+")
+_GENERIC_FILE_URI = re.compile(r"(?i)file://[^\s`\"']+")
 
 
 def scrub_conversation_projection_text(value: str) -> str:
@@ -4486,6 +5362,31 @@ def evenly_sample_history_items(
         for index in range(maximum)
     }
     return [dict(values[index]) for index in sorted(indexes)]
+
+
+def evenly_spaced_history_cursors(
+    cursor_first: int,
+    cursor_last: int,
+    limit: int,
+) -> list[int]:
+    """Return deterministic cursor anchors with a fixed cardinality bound."""
+
+    first = int(cursor_first)
+    last = int(cursor_last)
+    maximum = max(1, int(limit))
+    if last < first:
+        return []
+    count = last - first + 1
+    if count <= maximum:
+        return list(range(first, last + 1))
+    if maximum == 1:
+        return [last]
+    return sorted(
+        {
+            first + round(index * (count - 1) / (maximum - 1))
+            for index in range(maximum)
+        }
+    )
 
 
 CONTROL_SCHEMA = """

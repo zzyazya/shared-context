@@ -56,7 +56,6 @@ def consume_workspace_enabled_events(monkeypatch: pytest.MonkeyPatch):
         if result.get("status") == "ready":
             sidecar.drain_context_event_outbox_once(
                 limit=32,
-                respect_background_admission=False,
             )
         return result
 

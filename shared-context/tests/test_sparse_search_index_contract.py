@@ -225,12 +225,15 @@ def test_handbook_index_does_not_copy_terms_for_each_acl_partition(
                 "revision": {
                     "canonical_revision": 1,
                     "canonical_content_hash": content_hash,
-                    "title": "心流",
+                    "title": "“硬切”与“阅读心流”",
                     "summary": "summarynoiseunique",
-                    "surface_terms": ["心流"],
+                    "surface_terms": [
+                        "硬切指仅按结构边界机械拆分材料却没有重新设计连贯的阅读路径"
+                        "阅读心流要求在不丢失原设计的前提下重新编排内容"
+                    ],
                     "domain_tags": ["product"],
                     "question_types": ["interpret_expression"],
-                    "lexical_terms": ["心流"],
+                    "lexical_terms": ["阅读心流"],
                 },
             }
         ],

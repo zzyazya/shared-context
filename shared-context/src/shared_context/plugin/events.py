@@ -187,7 +187,7 @@ class ContextEventDispatcher:
                         "route_scope": route.route_scope,
                         "source_event": event.action,
                         "reason": f"{type(exc).__name__}:{exc}",
-                        "retry_required": True,
+                        "retry_required": route_exception_is_retryable(exc),
                     }
                 )
             guard()
@@ -268,6 +268,10 @@ def route_result_has_deferred_work(result: dict[str, Any]) -> bool:
             if bool(value):
                 return True
     return False
+
+
+def route_exception_is_retryable(error: BaseException) -> bool:
+    return isinstance(error, (ConnectionError, OSError, TimeoutError))
 
 
 def summarize_route_results(route_results: list[dict[str, Any]]) -> list[dict[str, Any]]:

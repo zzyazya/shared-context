@@ -24,7 +24,6 @@ from shared_context.plugin.sidecar import LocalSidecar
 def deliver_workspace_events(sidecar: LocalSidecar) -> None:
     sidecar.drain_context_event_outbox_once(
         limit=32,
-        respect_background_admission=False,
     )
 
 

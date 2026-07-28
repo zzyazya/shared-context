@@ -15,7 +15,7 @@
 | Route 1：项目上下文资产治理 | `route-1-project-context-assets.md` | 使用公共 Artifact Registry 与统一权限链 |
 | 用户蒸馏 Route | `route-user-distillation.md` | 已实现：工作知识准入、四类卡片、Owner 控制、中央治理与 Handbook |
 | 产品 / 技术 / 美术设计演进 Route | `route-design-thinking.md` | 使用公共 Conversation / Generated / Artifact 能力 |
-| 进度统计 Route | `route-progress-statistics.md` | 方案待实现 |
+| `public_project_work_progress`：公共项目工作进度 Route | `route-progress-statistics.md` | 已完整实现并注册：最终 Catalog / Contribution / Verification 控制面、Conversation 治理、绑定文档、30 天有界接管、canonical Work Package Note、Feature Progress、专用查询与 exact selector |
 
 新增或调整 Route 时：
 

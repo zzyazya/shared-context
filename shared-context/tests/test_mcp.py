@@ -114,8 +114,10 @@ def test_mcp_json_rpc_uses_package_version_and_explicit_tool_schemas() -> None:
         assert "ctx_home" not in parameters, name
         assert "team_home" not in parameters, name
     for name, schema in schemas.items():
-        assert "ctx_home" not in schema["properties"], name
-        assert "team_home" not in schema["properties"], name
+        object_schemas = [schema] if "properties" in schema else schema["oneOf"]
+        for object_schema in object_schemas:
+            assert "ctx_home" not in object_schema["properties"], name
+            assert "team_home" not in object_schema["properties"], name
 
 
 def test_fastmcp_uses_the_authoritative_closed_input_schemas_and_validates_raw_arguments() -> None:
@@ -243,22 +245,47 @@ def test_all_mcp_tools_have_actionable_descriptions_and_parameter_guidance() -> 
     listed = handle_json_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, registry, descriptions)
     schemas = {item["name"]: item["inputSchema"] for item in listed["result"]["tools"]}
 
-    assert len(registry) == 32
+    assert len(registry) == 35
     assert set(descriptions) == set(registry)
     assert set(schemas) == set(registry)
     for name, description in descriptions.items():
         assert len(description) > 120, name
-        assert any(marker in description for marker in ["Use", "Call", "Returns", "Create", "Run", "Publish", "Revoke", "Enable", "Inspect", "Check", "Build", "Progressively"]), name
+        assert any(marker in description for marker in ["Use", "Call", "Returns", "Create", "Run", "Publish", "Revoke", "Enable", "Inspect", "Check", "Build", "Progressively", "Submit", "Preferred"]), name
     for name, schema in schemas.items():
-        assert schema["additionalProperties"] is False
-        assert "kwargs" not in schema["properties"]
-        for prop_name, prop_schema in schema["properties"].items():
-            assert "description" in prop_schema, f"{name}.{prop_name}"
+        object_schemas = [schema] if "properties" in schema else schema["oneOf"]
+        for object_schema in object_schemas:
+            assert object_schema["additionalProperties"] is False
+            assert "kwargs" not in object_schema["properties"]
+            for prop_name, prop_schema in object_schema["properties"].items():
+                assert "description" in prop_schema, f"{name}.{prop_name}"
     assert schemas["read_context_resource_tool"]["properties"]["operation"]["enum"] == ["summary", "search", "line_range", "full_text"]
     assert schemas["get_context_pack_tool"]["properties"]["load_mode"]["enum"] == ["summary", "full_text"]
     assert schemas["submit_context_resource_tool"]["properties"]["visibility"]["enum"] == ["team", "project"]
     assert schemas["set_personal_permissions_tool"]["properties"]["preset"]["enum"]
     assert schemas["run_context_trigger_tool"]["properties"]["event"]["enum"]
+    catalog_observation_schema = schemas[
+        "submit_public_project_work_observation_tool"
+    ]["properties"]["observation"]["oneOf"][0]
+    catalog_upserts = [
+        branch["then"]["properties"]["patch"]["oneOf"][0][
+            "properties"
+        ]["set_fields"]
+        for branch in catalog_observation_schema["allOf"]
+    ]
+    assert [set(item["required"]) for item in catalog_upserts] == [
+        {"title"},
+        {"title", "goal_and_boundary", "verification_policy"},
+        {"title", "goal_and_boundary", "primary_owner_user_id"},
+    ]
+    assert catalog_upserts[1]["properties"]["goal_and_boundary"][
+        "minLength"
+    ] == 1
+    assert catalog_upserts[1]["allOf"][0]["then"]["required"] == [
+        "primary_owner_user_id"
+    ]
+    assert catalog_upserts[2]["properties"]["primary_owner_user_id"][
+        "pattern"
+    ]
     assert schemas["confirm_background_recovery_tool"]["required"] == [
         "workspace_path",
         "reason",
@@ -440,11 +467,14 @@ def test_run_context_trigger_tool_refreshes_enabled_workspace(tmp_path: Path) ->
 
     assert result["status"] == "ok"
     assert result["trigger_name"] == "explicit_refresh"
-    assert result["routes_executed"] == 2
+    assert result["routes_executed"] == 3
     assert result["results"][0]["event_name"] == "explicit_refresh"
     assert result["results"][0]["dispatch_result"]["event"]["action"] == "explicit_refresh"
-    assert result["results"][0]["dispatch_result"]["route_results"][0]["route_action"] == "refresh_project_context_assets"
-    assert result["results"][0]["dispatch_result"]["route_results"][1]["route_scope"] == "design_thinking"
+    route_results = result["results"][0]["dispatch_result"]["route_results"]
+    by_scope = {item["route_scope"]: item for item in route_results}
+    assert by_scope["project_context_assets"]["route_action"] == "refresh_project_context_assets"
+    assert by_scope["design_thinking"]["route_scope"] == "design_thinking"
+    assert by_scope["public_project_work_progress"]["status"] == "ok"
 
 
 def test_personal_permissions_tool_previews_and_updates_only_local_policy(tmp_path: Path) -> None:

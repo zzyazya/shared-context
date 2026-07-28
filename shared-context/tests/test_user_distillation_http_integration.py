@@ -537,6 +537,7 @@ def test_automatic_user_distillation_cross_endpoint_http_round_trip(
             "quota_deferred": 0,
             "quota_released": 0,
             "retryable": 0,
+            "failed": 0,
         }
         assert len(central_payloads) == 1
 

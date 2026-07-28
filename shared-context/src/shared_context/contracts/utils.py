@@ -13,6 +13,36 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+def utf8_safe_text(value: str) -> str:
+    """Replace unpaired Unicode surrogates at external text boundaries.
+
+    Native Agent hooks can occasionally carry a lone UTF-16 surrogate in a
+    JSON string.  Python can represent that value, but hashing or persisting
+    it as UTF-8 raises ``UnicodeEncodeError``.  Replacing only invalid scalar
+    values preserves all valid Unicode while keeping downstream identities
+    and JSONL files valid UTF-8.
+    """
+
+    return str(value).encode("utf-8", errors="replace").decode("utf-8")
+
+
+def utf8_safe_json_value(value: Any) -> Any:
+    """Recursively normalize an untrusted JSON-compatible value to UTF-8."""
+
+    if isinstance(value, str):
+        return utf8_safe_text(value)
+    if isinstance(value, list):
+        return [utf8_safe_json_value(item) for item in value]
+    if isinstance(value, tuple):
+        return [utf8_safe_json_value(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            utf8_safe_text(str(key)): utf8_safe_json_value(item)
+            for key, item in value.items()
+        }
+    return value
+
+
 def make_id(prefix: str) -> str:
     return f"{prefix}_{uuid4().hex[:12]}"
 
@@ -85,4 +115,3 @@ def text_summary(text: str, limit: int = 320) -> str:
 def safe_name(value: str, fallback: str = "default") -> str:
     safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in value).strip("_")
     return safe or fallback
-

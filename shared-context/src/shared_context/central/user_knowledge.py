@@ -1044,20 +1044,7 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
         content_complete: bool,
     ) -> dict[str, Any]:
         resource_id = str(manifest.get("canonical_resource_id", ""))
-        ref = dict(dict(manifest.get("heads", {})).get("latest_owner") or {})
-        scope_ref = ""
-        grant_id = ""
-        if not ref:
-            shared_heads = dict(
-                dict(manifest.get("heads", {})).get("latest_shared") or {}
-            )
-            for candidate_grant_id, item in sorted(shared_heads.items()):
-                if not isinstance(item, Mapping) or item.get("state") != "active":
-                    continue
-                ref = dict(item)
-                grant_id = str(candidate_grant_id)
-                scope_ref = str(item.get("scope_ref", ""))
-                break
+        ref, scope_ref, grant_id = self._candidate_head(manifest)
         revision = int(ref.get("canonical_revision", 0) or 0)
         content_hash = str(ref.get("canonical_content_hash", ""))
         if (
@@ -1094,6 +1081,31 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             }
         )
         return hydrated
+
+    @staticmethod
+    def _candidate_head(
+        candidate: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], str, str]:
+        """Resolve the exact candidate head used by stewardship and commit.
+
+        Default-shared Route 3 cards intentionally have no owner-private head.
+        In that case the active shared head is the canonical observation point.
+        Every stage must use the same fallback or a valid duplicate/evolution
+        decision becomes an endless retry after the LLM has already selected
+        the candidate.
+        """
+
+        heads = dict(candidate.get("heads", {}))
+        owner_ref = dict(heads.get("latest_owner") or {})
+        if owner_ref:
+            return owner_ref, "", ""
+        shared_heads = dict(heads.get("latest_shared") or {})
+        for grant_id, raw in sorted(shared_heads.items()):
+            if not isinstance(raw, Mapping) or raw.get("state") != "active":
+                continue
+            ref = dict(raw)
+            return ref, str(ref.get("scope_ref", "")), str(grant_id)
+        return {}, "", ""
 
     def _hydrate_steward_candidates(
         self,
@@ -1147,7 +1159,7 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
         manifest = dict(route_payload.get("manifest", {}))
         proposed_hash = str(proposal.get("local_content_hash", ""))
         if current:
-            current_ref = dict(dict(current.get("heads", {})).get("latest_owner") or {})
+            current_ref, _, _ = self._candidate_head(current)
             if current_ref.get("canonical_content_hash") == proposed_hash:
                 return self._same_content_decision(
                     proposal,
@@ -1155,7 +1167,7 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
                     engine_action="noop",
                 )
         for candidate in candidates:
-            ref = dict(dict(candidate.get("heads", {})).get("latest_owner") or {})
+            ref, _, _ = self._candidate_head(candidate)
             if ref.get("canonical_content_hash") == proposed_hash:
                 return self._same_content_decision(
                     proposal,
@@ -1731,9 +1743,7 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
         if target_bearing:
             if not candidate_id:
                 raise ValueError("user_central_target_candidate_required")
-            observed_ref = dict(
-                dict((candidate or {}).get("heads", {})).get("latest_owner") or {}
-            )
+            observed_ref, _, _ = self._candidate_head(candidate or {})
             observed_target_revision = int(
                 observed_ref.get("canonical_revision", 0) or 0
             )

@@ -199,8 +199,20 @@ def test_route_scheduler_uses_only_explicit_earliest_durable_due_epoch() -> None
                     "projections": {"next_due_at_epoch": 1_150},
                 }
             },
+            {
+                "remaining_due": {
+                    "route_jobs": {
+                        "count": 0,
+                        "next_due_at_epoch": 1_080,
+                    },
+                    "outbox": {
+                        "count": 0,
+                        "next_due_at_epoch": 1_090,
+                    },
+                }
+            },
         ]
-    ) == 1_100
+    ) == 1_080
     assert earliest_route_due_epoch(
         [{"retry_at": "2000-01-01T00:00:00+00:00"}]
     ) == 0

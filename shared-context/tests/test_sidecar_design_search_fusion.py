@@ -67,6 +67,102 @@ def test_rank_fusion_preserves_central_order_without_confidence() -> None:
     ]
 
 
+def test_design_search_folds_current_spec_and_evolution_by_object() -> None:
+    central = [
+        {
+            "resource_id": "cview_spec",
+            "resource_type": "design_artifact",
+            "design_object_key": "shared-context-architecture",
+            "title": "Shared Context Architecture current spec",
+            "exact_selector": {"scope_ref": "project:shared-context"},
+        },
+        {
+            "resource_id": "canonical_evolution",
+            "resource_type": "design_evolution",
+            "design_object_key": "shared-context-architecture",
+            "title": "Shared Context Architecture evolution",
+            "exact_selector": {"scope_ref": "project:shared-context"},
+        },
+        {
+            "resource_id": "local_evolution",
+            "resource_type": "design_evolution",
+            "design_object_key": "shared-context-architecture",
+            "title": "Local evolution projection",
+            "exact_selector": {"scope_ref": "project:shared-context"},
+        },
+        {
+            "resource_id": "canonical_broker",
+            "resource_type": "design_evolution",
+            "design_object_key": "shared-context-team-broker",
+            "title": "Team Broker",
+            "exact_selector": {"scope_ref": "project:shared-context"},
+        },
+    ]
+
+    merged = merge_candidate_payloads([], central, 10)
+
+    assert [item["resource_id"] for item in merged] == [
+        "cview_spec",
+        "canonical_broker",
+    ]
+    architecture = merged[0]
+    assert architecture["design_resource_group"] == {
+        "design_object_key": "shared-context-architecture",
+        "resource_count": 3,
+        "primary_selection": "query_rank_primary",
+        "primary_resource_type": "design_artifact",
+        "includes_current_spec": True,
+        "includes_evolution": True,
+    }
+    assert [
+        item["resource_id"]
+        for item in architecture["related_design_resources"]
+    ] == ["canonical_evolution", "local_evolution"]
+
+
+def test_design_search_folds_real_central_metadata_projections() -> None:
+    central = [
+        {
+            "resource_id": "cview_spec",
+            "resource_type": "design_artifact",
+            "title": "Shared Context current spec",
+            "source": {
+                "metadata": {
+                    "design_object_key": "shared-context-architecture",
+                    "canonical_name": "Shared Context Architecture",
+                    "object_level": "Architecture",
+                    "governed_scope_ref": "project:shared-context",
+                }
+            },
+            "exact_selector": {"scope_ref": "project:shared-context"},
+        },
+        {
+            "resource_id": "canonical_evolution",
+            "resource_type": "design_evolution",
+            "title": "Shared Context evolution",
+            "source": {
+                "metadata": {
+                    "design_object_key": "shared-context-architecture",
+                    "canonical_name": "Shared Context Architecture",
+                    "object_level": "Architecture",
+                    "governed_scope_ref": "project:shared-context",
+                }
+            },
+            "exact_selector": {"scope_ref": "project:shared-context"},
+        },
+    ]
+
+    merged = merge_candidate_payloads([], central, 10)
+
+    assert [item["resource_id"] for item in merged] == ["cview_spec"]
+    assert merged[0]["design_object_key"] == "shared-context-architecture"
+    assert merged[0]["object_level"] == "Architecture"
+    assert merged[0]["governed_scope_ref"] == "project:shared-context"
+    assert merged[0]["related_design_resources"][0][
+        "design_object_key"
+    ] == "shared-context-architecture"
+
+
 class ExactArtifactRegistry:
     def __init__(self, *, digest: str = "sha256:exact") -> None:
         self.digest = digest

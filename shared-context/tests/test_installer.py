@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
-from shared_context.cli import main as cli_main
+from shared_context.cli import cli_runtime_error_result, main as cli_main
+from shared_context.central.public_project_work import PublicProjectWorkStore
+from shared_context.contracts.paths import ContextPaths
 from shared_context.installer import (
     CODEX_HOOK_DESCRIPTION,
     CURSOR_HOOK_EVENTS,
@@ -651,6 +654,122 @@ def test_dev_reset_local_preserves_identity_policies_workspaces_unknown_files_an
     assert (ctx_home / "workspaces.json").exists()
     assert not (ctx_home / "runtime").exists()
     assert (team_home / "marker.txt").exists()
+
+
+def test_dev_clean_cutover_replaces_rejected_central_schema_and_preserves_local_facts(
+    tmp_path: Path,
+    capsys,
+) -> None:
+    ctx_home = tmp_path / "ctx-home"
+    team_home = tmp_path / "team-home"
+    paths = ContextPaths(ctx_home, team_home)
+    ctx_home.mkdir()
+    preserved = {
+        "identity.json": '{"user_id":"owner"}',
+        "device.json": '{"local_device_id":"endpoint"}',
+        "workspaces.json": '{"workspaces":[{"workspace_id":"demo"}]}',
+        "policies.local.json": '{"distill_enabled":true}',
+        "config.json": '{"central":{"url":"http://127.0.0.1:8766"}}',
+        "auth.json": '{"token":"keep"}',
+        "owner-note.txt": "keep",
+    }
+    for name, content in preserved.items():
+        (ctx_home / name).write_text(content, encoding="utf-8")
+    (ctx_home / "runtime" / "old-derived").mkdir(parents=True)
+    (ctx_home / "runtime" / "old-derived" / "marker.txt").write_text(
+        "old", encoding="utf-8"
+    )
+    current = PublicProjectWorkStore(paths)
+    (team_home / "old-central-marker.txt").write_text(
+        "old", encoding="utf-8"
+    )
+    with closing(sqlite3.connect(current.db_path)) as db:
+        db.execute("DROP INDEX contributions_package_current")
+        db.execute(
+            "ALTER TABLE contributions DROP COLUMN source_occurred_at_epoch"
+        )
+        db.commit()
+
+    code = cli_main(
+        [
+            "--home",
+            str(ctx_home),
+            "--team-home",
+            str(team_home),
+            "dev",
+            "clean-cutover",
+            "--yes",
+            "--include-central",
+            "--allow-central-reset",
+        ]
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert payload["clean_cutover_performed"] is True
+    assert payload["schema_reset_reasons"] == [
+        "public_project_work_control_schema_reset_required"
+    ]
+    assert payload["reset"]["removed_central"] is True
+    assert payload["reset"]["cleared_workspaces"] is False
+    for name, content in preserved.items():
+        assert (ctx_home / name).read_text(encoding="utf-8") == content
+    assert not (ctx_home / "runtime" / "old-derived").exists()
+    assert not (team_home / "old-central-marker.txt").exists()
+    rebuilt = PublicProjectWorkStore(paths)
+    with closing(sqlite3.connect(rebuilt.db_path)) as db:
+        columns = {
+            str(row[1])
+            for row in db.execute("PRAGMA table_info(contributions)")
+        }
+    assert "source_occurred_at_epoch" in columns
+
+
+def test_dev_clean_cutover_is_a_noop_for_current_schemas(
+    tmp_path: Path,
+    capsys,
+) -> None:
+    ctx_home = tmp_path / "ctx-home"
+    team_home = tmp_path / "team-home"
+    paths = ContextPaths(ctx_home, team_home)
+    PublicProjectWorkStore(paths)
+    ctx_home.mkdir(parents=True, exist_ok=True)
+    local_marker = ctx_home / "owner-note.txt"
+    central_marker = team_home / "current-central-marker.txt"
+    local_marker.write_text("keep", encoding="utf-8")
+    central_marker.write_text("keep", encoding="utf-8")
+
+    code = cli_main(
+        [
+            "--home",
+            str(ctx_home),
+            "--team-home",
+            str(team_home),
+            "dev",
+            "clean-cutover",
+            "--yes",
+            "--include-central",
+            "--allow-central-reset",
+        ]
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert payload["clean_cutover_performed"] is False
+    assert local_marker.read_text(encoding="utf-8") == "keep"
+    assert central_marker.read_text(encoding="utf-8") == "keep"
+
+
+def test_central_progress_schema_error_points_to_the_proven_install_flow() -> None:
+    result = cli_runtime_error_result(
+        RuntimeError("public_project_work_control_schema_reset_required")
+    )
+
+    assert result["status"] == "reset_required"
+    assert result["action"] == "scripts/windows/install_or_update.bat"
+    assert "proves the local interface, port, home, and team home" in result[
+        "next_step"
+    ]
 
 
 def test_dev_reset_refuses_user_home_before_creating_state(tmp_path: Path, monkeypatch) -> None:

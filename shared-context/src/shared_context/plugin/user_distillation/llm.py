@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from dataclasses import dataclass
 from typing import Any, Callable
 from urllib import request
 from urllib.error import HTTPError, URLError
 
+from ...contracts.http_client import read_json_response
 from ...contracts.structured_outputs import (
     StructuredOutputError,
     array_schema,
@@ -19,6 +21,9 @@ from ...contracts.structured_outputs import (
 from ...contracts.utils import sha256_text
 from ..plugin_llm import PluginLLMError, chat_completions_url, load_plugin_llm_config
 from ..llm_budget import (
+    LLMDeadlineExceeded,
+    LLMQuotaExceeded,
+    LLMStartWindowInsufficient,
     active_llm_timeout,
     assert_llm_start_window,
     charge_active_llm_call,
@@ -28,7 +33,7 @@ from ..llm_budget import (
 
 UserLLMCallable = Callable[[str, dict[str, Any], int], dict[str, Any]]
 OWNER_DRAFT_MAX_COMPLETION_TOKENS = 4_000
-USER_DISTILLATION_LLM_TIMEOUT_DEFAULT_SECONDS = 120.0
+USER_DISTILLATION_LLM_TIMEOUT_DEFAULT_SECONDS = 180.0
 USER_DISTILLATION_LLM_TIMEOUT_MAX_SECONDS = 900.0
 USER_DISTILLATION_SYSTEM_PROMPT = (
     "你是 shared-context 的用户工作知识治理器。只处理当前设备已授权的工作材料。"
@@ -49,6 +54,7 @@ USER_DISTILLATION_SYSTEM_PROMPT = (
     "不要把固定词汇当作准入条件；不同人的口头习惯、简称和动作式表达要按语义归一。"
     "若新材料与 existing_knowledge_candidates 中某项解决同类问题、采用相似步骤或判断信号，"
     "即使没有复用相同词语，也应选择该 existing candidate 以累计独立 evidence。"
+    "选择 existing candidate 时必须原样复制它的 work_domain；既有候选 identity 与 domain 由工程事实决定，不能重分类。"
     "仅有 assistant 建议、工具自主选择或 owner 没有指令、纠正、采用、确认的执行，不得冒充 owner 习惯。"
     "三态判断：admitted=person_knowledge、未来有人会自然查询、知道后会改变行动且证据完整；"
     "unbound=像人物知识但需要跨 episode 累计；rejected=生活私人、纯项目/Route 事实、"
@@ -98,6 +104,17 @@ USER_DISTILLATION_SYSTEM_PROMPT = (
     "Deep Extraction 必须先做最终安全复核：卡片正文不得包含私人生活、人格/绩效推断、"
     "一次性交付状态或未被 owner 认领的通用教程。某个 admission 无法生成安全、可迁移且"
     "owner-specific 的卡片时直接省略它；全部都不满足时返回空 cards，不要为了填满结果而改写。"
+    "还必须做中央发布价值复核：如果 future_use_question 本质是在问当前项目方案、Route、模块或技术边界，"
+    "答案应该来自 current spec/Design Route，则不要生成 User Card；不能把项目规则改写成‘owner 倾向于’来绕过。"
+    "知道卡片后必须产生可描述的行动增量：改变对 owner 话语的解释、选项判断、执行顺序或反馈方式。"
+    "只在一个项目小细节中成立的格式偏好、局部技术规则和通用正确建议，即使能写成完整结构也应省略；"
+    "它们可以留在本机 Evidence/Candidate，不能为了中央 Handbook 数量强行卡片化。"
+    "Judgment 必须包含信号优先级、真实取舍和例外；Method 必须包含可执行步骤、分支或失败处理及质量门；"
+    "Protocol 必须改变协作者响应；Lexicon 必须解释词典释义不足的个人含义。"
+    "Admission Batch 采用稀疏正例输出：每个输入 projection 必须返回一个对应 window，但 anchors 只放"
+    "person_knowledge 的 admitted 或 unbound 候选；明确应拒绝和没有把握达到人物知识门槛的 anchor 直接省略，"
+    "不要为它们生成完整 rejection 对象。工程层会把省略项确定性记为 rejected。不能因为输出稀疏而降低"
+    "Lexicon、隐性工作流、反复纠偏和低成本协作信号的召回标准。"
     "同一材料可以输出多个不同 card type，但不得输出重复的同类卡。只输出严格 JSON。"
 )
 USER_HISTORY_TRIAGE_SYSTEM_PROMPT = (
@@ -257,8 +274,13 @@ def user_distillation_json(
         with llm_provider_slot(configured_timeout + 5.0):
             charge_active_llm_call(task, operation_id)
             request_timeout = active_llm_timeout(configured_timeout)
+            started = time.monotonic()
             with request.urlopen(req, timeout=request_timeout) as response:
-                data = json.loads(response.read().decode("utf-8"))
+                data = read_json_response(
+                    response,
+                    timeout_seconds=request_timeout,
+                    started_monotonic=started,
+                )
             return structured_output_from_chat_completion(data)
     except HTTPError as exc:
         raise PluginLLMError(
@@ -321,6 +343,28 @@ def user_distillation_messages(
     payload: dict[str, Any],
     schema: dict[str, Any],
 ) -> list[dict[str, str]]:
+    task_contract: dict[str, Any] = {}
+    if task == "user_work_knowledge_admission_batch.v1":
+        task_contract = {
+            "one_window_per_input_projection": True,
+            "anchors_are_sparse_person_knowledge_candidates": True,
+            "allowed_anchor_statuses": [
+                "admitted_work_candidate",
+                "unbound_work_candidate",
+            ],
+            "omit_negative_anchors": True,
+            "omitted_anchor_engine_disposition": "rejected",
+        }
+    elif task == "user_knowledge_deep_extraction.v1":
+        task_contract = {
+            "relation_refs_are_optional": True,
+            "allowed_relation_target_refs": [
+                str(item.get("card_ref_id", ""))
+                for item in payload.get("existing_card_candidates", [])
+                if isinstance(item, dict) and item.get("card_ref_id")
+            ],
+            "unlisted_relation_targets_must_be_omitted": True,
+        }
     return [
         {
             "role": "system",
@@ -342,6 +386,7 @@ def user_distillation_messages(
                         "scope_refs_must_come_from_candidates": True,
                         "artifact_refs_must_come_from_candidates": True,
                     },
+                    "task_contract": task_contract,
                     "payload": payload,
                 },
                 ensure_ascii=False,
@@ -495,23 +540,10 @@ def admission_schema() -> dict[str, Any]:
                 enum=[
                     "admitted_work_candidate",
                     "unbound_work_candidate",
-                    "rejected",
                 ]
             ),
             "rejection_reason": string_schema(
-                enum=[
-                    "life_or_private",
-                    "unrelated_external_context",
-                    "one_off_content_production",
-                    "generic_without_person_delta",
-                    "project_or_route_knowledge",
-                    "implausible_person_query",
-                    "transient_state",
-                    "no_future_use",
-                    "not_actionable",
-                    "privacy_or_scope_risk",
-                    "none",
-                ]
+                enum=["none"]
             ),
             "work_domain": string_schema(
                 enum=[
@@ -519,7 +551,6 @@ def admission_schema() -> dict[str, Any]:
                     "technology",
                     "art",
                     "production_collaboration",
-                    "none",
                 ]
             ),
             "candidate_anchor": string_schema(),
@@ -560,14 +591,10 @@ def admission_schema() -> dict[str, Any]:
                 ]
             ),
             "route_classification": string_schema(
-                enum=[
-                    "person_knowledge",
-                    "project_or_route_knowledge",
-                    "generic_knowledge",
-                ]
+                enum=["person_knowledge"]
             ),
             "disposition": string_schema(
-                enum=["deep_extract", "accumulate_evidence", "negative"]
+                enum=["deep_extract", "accumulate_evidence"]
             ),
             "short_reason": string_schema(),
             "risk_flags": string_array_schema(),

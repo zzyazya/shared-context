@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import copy_context
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Callable, ContextManager, Mapping, Protocol
 
@@ -51,8 +52,10 @@ from .llm import (
     DesignThinkingLLMError,
     FORMAL_ADMISSION_CONFIDENCE,
     design_admission_from_stage,
+    design_identity_units,
     design_llm_timeout_seconds,
     design_llm_defer_reason,
+    normalize_design_identity_text,
 )
 from .models import (
     DesignAdmission,
@@ -1592,24 +1595,52 @@ class DesignThinkingRouteEngine:
             if item.binding_status != "bound" or item.matched_resource_id:
                 objects.append(item)
                 continue
-            matches = [
+            exact_matches = [
                 note
                 for note in notes_by_key.get(item.object_key, [])
-                if str(note.get("design_domain", "")) == item.design_domain
-                and str(note.get("object_kind", "")) == item.object_kind
-                and str(note.get("governed_scope_type", ""))
-                == item.governed_scope_type
-                and str(note.get("governed_scope_id", ""))
-                == item.governed_scope_id
+                if design_note_identity_partition_matches(item, note)
                 and note.get("resource_id")
             ]
+            semantic_matches = [
+                note
+                for note in materials.existing_notes
+                if note.get("resource_id")
+                and design_note_identity_partition_matches(item, note)
+                and design_note_semantically_matches(item, note)
+            ]
+            matches = exact_matches or semantic_matches
             if len(matches) != 1:
                 objects.append(item)
                 continue
-            resource_id = str(matches[0]["resource_id"])
+            matched = matches[0]
+            resource_id = str(matched["resource_id"])
             objects.append(
                 replace(
                     item,
+                    object_key=str(matched.get("object_key", item.object_key)),
+                    canonical_name=str(
+                        matched.get("canonical_name", item.canonical_name)
+                    ),
+                    aliases=dedupe_strings(
+                        [
+                            *[str(value) for value in matched.get("aliases", [])],
+                            *item.aliases,
+                        ],
+                        20,
+                    ),
+                    object_level=str(
+                        matched.get("object_level", item.object_level)
+                    ),
+                    standalone_value=str(
+                        matched.get(
+                            "standalone_value", item.standalone_value
+                        )
+                    ),
+                    parent_object_key=str(
+                        matched.get(
+                            "parent_object_key", item.parent_object_key
+                        )
+                    ),
                     matched_resource_id=resource_id,
                     scope_relation="existing_scope",
                     binding_basis=["existing_note"],
@@ -2576,6 +2607,9 @@ class DesignEffectApplier:
                 "design_object": {
                     "design_domain": candidate["design_domain"],
                     "object_kind": candidate["object_kind"],
+                    "object_level": candidate.get("object_level", ""),
+                    "standalone_value": candidate.get("standalone_value", ""),
+                    "parent_object_key": candidate.get("parent_object_key", ""),
                     "design_object_key": candidate["object_key"],
                     "canonical_name": candidate["canonical_name"],
                     "governed_scope_type": governed_scope_type,
@@ -2922,6 +2956,9 @@ def generated_manifest_payload(resource: ResourceManifest) -> dict[str, Any]:
         "scope_lifecycle_epoch": int(metadata.get("scope_lifecycle_epoch", 0) or 0),
         "design_domain": metadata.get("design_domain", ""),
         "object_kind": metadata.get("object_kind", ""),
+        "object_level": metadata.get("object_level", ""),
+        "standalone_value": metadata.get("standalone_value", ""),
+        "parent_object_key": metadata.get("parent_object_key", ""),
         "design_object_key": metadata.get("design_object_key", ""),
         "canonical_name": metadata.get("canonical_name", resource.title),
         "object_aliases": list(metadata.get("object_aliases", [])),
@@ -2947,23 +2984,94 @@ def stable_unbound_candidate_id(owner_user_id: str, design_domain: str, object_k
 def formal_admission_object_keys(admission: DesignAdmission) -> list[str]:
     """Return objects whose Note maintenance may read or update shared state."""
 
-    return sorted(
-        {
-            key
-            for item in admission.objects
-            if item.binding_status == "bound"
-            and item.confidence >= FORMAL_ADMISSION_CONFIDENCE
-            and item.object_key
-            for key in (
-                f"object:{item.object_key}",
-                (
-                    f"resource:{item.matched_resource_id}"
-                    if item.matched_resource_id
-                    else ""
-                ),
+    keys: set[str] = set()
+    for item in admission.objects:
+        if (
+            item.binding_status != "bound"
+            or item.confidence < FORMAL_ADMISSION_CONFIDENCE
+            or not item.object_key
+        ):
+            continue
+        keys.add(f"object:{item.object_key}")
+        if item.matched_resource_id:
+            keys.add(f"resource:{item.matched_resource_id}")
+        # Serialize admissions that share a complete normalized identity, not
+        # merely a common word/bigram.  Broad token buckets such as “系统” or
+        # “shared-context” accidentally serialized unrelated subsystems and
+        # destroyed safe LLM concurrency.  Exact keys plus canonical names and
+        # aliases catch the expected same-object drift; the later Note refresh
+        # still performs the stricter semantic comparison against committed
+        # Notes before creating anything new.
+        for value in [
+            item.object_key,
+            item.canonical_name,
+            *item.aliases,
+        ]:
+            unit = normalize_design_identity_text(value)
+            if len(unit) < 4:
+                continue
+            keys.add(
+                "semantic:"
+                f"{item.governed_scope_type}:{item.governed_scope_id}:"
+                f"{item.design_domain}:{item.object_kind}:{unit}"
             )
-            if key
-        }
+    return sorted(keys)
+
+
+def design_note_identity_partition_matches(
+    item: DesignObjectCandidate,
+    note: Mapping[str, Any],
+) -> bool:
+    return bool(
+        str(note.get("design_domain", "")) == item.design_domain
+        and str(note.get("object_kind", "")) == item.object_kind
+        and str(note.get("governed_scope_type", ""))
+        == item.governed_scope_type
+        and str(note.get("governed_scope_id", ""))
+        == item.governed_scope_id
+    )
+
+
+def design_note_semantically_matches(
+    item: DesignObjectCandidate,
+    note: Mapping[str, Any],
+) -> bool:
+    """Conservatively repair same-object key drift inside a local batch."""
+
+    incoming = {
+        normalize_design_identity_text(value)
+        for value in [item.object_key, item.canonical_name, *item.aliases]
+        if normalize_design_identity_text(value)
+    }
+    existing = {
+        normalize_design_identity_text(value)
+        for value in [
+            note.get("object_key", ""),
+            note.get("canonical_name", ""),
+            note.get("subject", ""),
+            *note.get("aliases", []),
+        ]
+        if normalize_design_identity_text(value)
+    }
+    if incoming & existing:
+        return True
+    for left in incoming:
+        for right in existing:
+            shorter, longer = sorted((left, right), key=len)
+            if (
+                len(shorter) >= 8
+                and shorter in longer
+                and len(shorter) / max(1, len(longer)) >= 0.78
+            ):
+                return True
+    incoming_units = design_identity_units(" ".join(incoming))
+    existing_units = design_identity_units(" ".join(existing))
+    shared = incoming_units & existing_units
+    union = incoming_units | existing_units
+    return bool(
+        len(shared) >= 2
+        and union
+        and len(shared) / len(union) >= 0.82
     )
 
 
@@ -2985,7 +3093,10 @@ def disjoint_design_projection_waves(
         )
         placed = False
         for index, wave in enumerate(waves):
-            if len(wave) >= maximum or wave_keys[index] & object_keys:
+            if len(wave) >= maximum or design_projection_keys_conflict(
+                wave_keys[index],
+                object_keys,
+            ):
                 continue
             wave.append(projection)
             wave_keys[index].update(object_keys)
@@ -2995,6 +3106,51 @@ def disjoint_design_projection_waves(
             waves.append([projection])
             wave_keys.append(set(object_keys))
     return waves
+
+
+def design_projection_keys_conflict(
+    left: set[str],
+    right: set[str],
+) -> bool:
+    if left & right:
+        return True
+    left_semantic = [
+        item.rsplit(":", 1)
+        for item in left
+        if item.startswith("semantic:") and ":" in item
+    ]
+    right_semantic = [
+        item.rsplit(":", 1)
+        for item in right
+        if item.startswith("semantic:") and ":" in item
+    ]
+    for left_partition, left_identity in left_semantic:
+        for right_partition, right_identity in right_semantic:
+            if left_partition != right_partition:
+                continue
+            if design_identity_values_may_conflict(
+                left_identity,
+                right_identity,
+            ):
+                return True
+    return False
+
+
+def design_identity_values_may_conflict(left: str, right: str) -> bool:
+    """Conservatively serialize only near-complete Design identities."""
+
+    if left == right:
+        return True
+    left_numbers = re.findall(r"\d+", left)
+    right_numbers = re.findall(r"\d+", right)
+    if left_numbers and right_numbers and left_numbers != right_numbers:
+        return False
+    shorter, longer = sorted((left, right), key=len)
+    if len(shorter) < 8:
+        return False
+    if shorter in longer and len(shorter) / len(longer) >= 0.82:
+        return True
+    return SequenceMatcher(None, left, right).ratio() >= 0.90
 
 
 def dedupe_strings(values: list[Any], limit: int) -> list[str]:

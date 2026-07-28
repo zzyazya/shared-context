@@ -491,7 +491,6 @@ def test_workspace_setup_automatically_projects_team_access_project_scope(
             team_id="team-a",
         )
         delivery = sidecar.drain_context_event_outbox_once(
-            respect_background_admission=False,
         )
         identity = sidecar.state.require_identity()
         workspace = sidecar.state.find_workspace(

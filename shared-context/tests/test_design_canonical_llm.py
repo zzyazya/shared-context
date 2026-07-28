@@ -9,7 +9,10 @@ import pytest
 from shared_context.central.design_canonical import (
     CentralDesignCanonicalDecider,
 )
-from shared_context.central.control_plane import CentralGovernanceControlPlane
+from shared_context.central.control_plane import (
+    CentralGovernanceControlPlane,
+    generated_proposal_lease_seconds,
+)
 from shared_context.central.generated_assets import (
     CentralGeneratedAssetRepository,
     GeneratedAssetValidationError,
@@ -27,6 +30,17 @@ from shared_context.central.design_strategy import (
     DesignGeneratedRouteStrategy,
 )
 from shared_context.plugin.generated_assets import proposal_payload_hash
+from shared_context.central.steward_llm import CentralStewardLLMUnavailable
+
+
+def test_generated_proposal_lease_tracks_canonical_timeout(
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("SHARED_CONTEXT_CENTRAL_LLM_TIMEOUT_SECONDS", raising=False)
+    assert generated_proposal_lease_seconds(8) == 1_520
+
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_TIMEOUT_SECONDS", "240.5")
+    assert generated_proposal_lease_seconds(3) == 753
 
 
 def _proposal(
@@ -51,6 +65,9 @@ def _proposal(
     design_object = {
         "design_domain": "technology",
         "object_kind": "architecture",
+        "object_level": "framework",
+        "standalone_value": "high",
+        "parent_object_key": "",
         "design_object_key": "team-workflow",
         "canonical_name": "Team workflow",
         "governed_scope_type": "owner_private_professional",
@@ -79,6 +96,9 @@ def _proposal(
         "scope_lifecycle_epoch": 1,
         "design_domain": "technology",
         "object_kind": "architecture",
+        "object_level": "framework",
+        "standalone_value": "high",
+        "parent_object_key": "",
         "design_object_key": "team-workflow",
         "canonical_name": "Team workflow",
         "object_aliases": [],
@@ -219,12 +239,16 @@ def test_first_design_note_without_central_llm_stays_retryable_and_unpublished(
         "quota_deferred": 0,
         "quota_released": 0,
         "retryable": 1,
+        "failed": 0,
     }
     assert status is not None
     assert status["phase"] == "retryable"
     assert str(status["last_error"]).startswith(
         "CentralStewardLLMUnavailable:api_key_missing:"
     )
+    assert status["attempt_started_at_epoch"] == 0.0
+    assert status["last_attempt_duration_ms"] >= 0
+    assert status["recent_errors"][-1]["duration_ms"] >= 0
     assert control.generated_repository.coordinator.read_terminal_receipt(
         value["proposal_id"],
         proposal_payload_hash=value["proposal_payload_hash"],
@@ -233,6 +257,123 @@ def test_first_design_note_without_central_llm_stays_retryable_and_unpublished(
         principal,
         route_scope="design_thinking",
     )["items"] == []
+
+
+def test_deterministic_generated_proposal_error_fails_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    credentials = EndpointCredentialRegistry(paths)
+    principal = credentials.register(
+        endpoint_id="e1",
+        user_id="gz1001",
+        team_id="team",
+        endpoint_secret="secret-e1",
+    )
+    control = CentralGovernanceControlPlane(
+        paths,
+        endpoint_credentials=credentials,
+    )
+    value = _proposal(
+        proposal_id="deterministic-invalid",
+        content="# Invalid candidate\n\nThis proposal fails deterministic validation.",
+        local_revision=1,
+        owner_user_id=principal.user_id,
+        origin_endpoint_id=principal.endpoint_id,
+    )
+    value["route_payload"]["manifest"]["artifact_refs"] = []
+    value["route_payload"]["manifest"]["artifact_members"] = []
+    value["proposal_payload_hash"] = proposal_payload_hash(value)
+    control.proposal_engine.submit(principal, value)
+    calls = []
+
+    def invalid(*_args, **_kwargs):
+        calls.append("called")
+        raise ValueError("user_central_target_candidate_head_invalid")
+
+    monkeypatch.setattr(control.proposal_engine, "process", invalid)
+    first = control.process_llm_once(limit_per_route=1, max_concurrency=1)
+    status = control.proposal_engine.get_status(
+        principal,
+        route_scope="design_thinking",
+        proposal_id=value["proposal_id"],
+        proposal_payload_hash=value["proposal_payload_hash"],
+    )
+    second = control.process_llm_once(limit_per_route=1, max_concurrency=1)
+
+    assert first["generated"]["design_thinking"]["failed"] == 1
+    assert "generated_failed" in first["partial_reasons"]
+    assert status is not None
+    assert status["phase"] == "failed"
+    assert status["attempts"] == 1
+    assert len(status["recent_errors"]) == 1
+    assert second["generated"]["design_thinking"]["claimed"] == 0
+    assert calls == ["called"]
+
+
+def test_generated_provider_failure_stops_after_five_consecutive_attempts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    credentials = EndpointCredentialRegistry(paths)
+    principal = credentials.register(
+        endpoint_id="e1",
+        user_id="gz1001",
+        team_id="team",
+        endpoint_secret="secret-e1",
+    )
+    control = CentralGovernanceControlPlane(
+        paths,
+        endpoint_credentials=credentials,
+    )
+    value = _proposal(
+        proposal_id="bounded-provider-failure",
+        content="# Provider unavailable\n\nBound transient retries.",
+        local_revision=1,
+        owner_user_id=principal.user_id,
+        origin_endpoint_id=principal.endpoint_id,
+    )
+    value["route_payload"]["manifest"]["artifact_refs"] = []
+    value["route_payload"]["manifest"]["artifact_members"] = []
+    value["proposal_payload_hash"] = proposal_payload_hash(value)
+    control.proposal_engine.submit(principal, value)
+    for attempt in range(4):
+        claimed = control.proposal_engine.claim(
+            "design_thinking",
+            f"setup-worker-{attempt}",
+            limit=1,
+            now_epoch=1_000 + attempt,
+        )[0]
+        control.proposal_engine.mark_retryable(
+            "design_thinking",
+            value["proposal_id"],
+            lease_token=claimed["status"]["lease_token"],
+            error="CentralStewardLLMUnavailable:temporary",
+            retry_after_epoch=0,
+        )
+
+    monkeypatch.setattr(
+        control.proposal_engine,
+        "process",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            CentralStewardLLMUnavailable("temporary")
+        ),
+    )
+    result = control.process_llm_once(limit_per_route=1, max_concurrency=1)
+    status = control.proposal_engine.get_status(
+        principal,
+        route_scope="design_thinking",
+        proposal_id=value["proposal_id"],
+        proposal_payload_hash=value["proposal_payload_hash"],
+    )
+
+    assert result["generated"]["design_thinking"]["failed"] == 1
+    assert status is not None
+    assert status["phase"] == "failed"
+    assert status["attempts"] == 5
+    assert len(status["recent_errors"]) == 5
 
 
 def test_same_partition_design_proposals_are_serialized_before_semantic_decision(

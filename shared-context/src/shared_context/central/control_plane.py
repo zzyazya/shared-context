@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import math
 import threading
 import time
 import uuid
@@ -28,7 +29,11 @@ from .broker import TeamBroker
 from .design_canonical import CentralDesignCanonicalDecider
 from .design_member_resolver import CentralDesignMemberResolver
 from .design_strategy import DesignGeneratedRouteStrategy
-from .generated_assets import CentralGeneratedAssetRepository, GeneratedProposalEngine
+from .generated_assets import (
+    CentralGeneratedAssetRepository,
+    GeneratedDecisionStaleError,
+    GeneratedProposalEngine,
+)
 from .user_handbook import UserCollaborationHandbook
 from .user_control import UserKnowledgeControlPlane
 from .user_knowledge import (
@@ -38,8 +43,32 @@ from .user_knowledge import (
 )
 from .user_route_permissions import UserDistillationRoutePermissionStore
 from .method_component_resolver import CentralMethodComponentResolver
+from .public_project_work import PublicProjectWorkService
 from .registry import central_steward_batch_size
-from .steward_llm import central_handbook_rerank
+from .steward_llm import (
+    DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS,
+    CentralStewardLLMInvalidResponse,
+    CentralStewardLLMUnavailable,
+    central_handbook_rerank,
+    central_llm_timeout_seconds,
+)
+
+
+CENTRAL_GENERATED_COMMIT_ALLOWANCE_SECONDS = 10
+
+
+def generated_proposal_lease_seconds(slot_count: int) -> int:
+    """Cover worst-case serialized partition waits plus one commit allowance."""
+
+    per_slot = (
+        math.ceil(
+            central_llm_timeout_seconds(
+                DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS
+            )
+        )
+        + CENTRAL_GENERATED_COMMIT_ALLOWANCE_SECONDS
+    )
+    return max(300, per_slot * max(1, int(slot_count)))
 
 
 class CentralGovernanceControlPlane:
@@ -55,6 +84,7 @@ class CentralGovernanceControlPlane:
     ) -> None:
         self.paths = paths if isinstance(paths, ContextPaths) else ContextPaths(Path(paths))
         self.broker = broker
+        supplied_projects = tuple(project_records)
         self.endpoint_credentials = endpoint_credentials or EndpointCredentialRegistry(self.paths)
         if broker is not None:
             self.scope_directory = broker.scope_directory
@@ -64,13 +94,26 @@ class CentralGovernanceControlPlane:
             self.scope_directory = GovernedScopeDirectory(self.paths)
             self.scope_projector = GovernedScopeProjector(self.scope_directory)
             self.project_service = None
-            self.scope_projector.rebuild_projects(project_records)
+            self.scope_projector.rebuild_projects(supplied_projects)
         self.artifact_registry = CentralArtifactRegistry(
             self.paths.team_root / "artifact-registry"
         )
         self.generated_repository = CentralGeneratedAssetRepository(
             self.paths,
             scope_directory=self.scope_directory,
+        )
+        standalone_projects = {
+            item.project_id: item for item in supplied_projects
+        }
+        self.public_project_work = PublicProjectWorkService(
+            self.paths,
+            scope_directory=self.scope_directory,
+            project_provider=(
+                self.project_service.registry.find_project
+                if self.project_service is not None
+                else standalone_projects.get
+            ),
+            generated_repository=self.generated_repository,
         )
         self.user_route_permissions = UserDistillationRoutePermissionStore(
             self.paths
@@ -386,15 +429,19 @@ class CentralGovernanceControlPlane:
             worker_id,
             limit=max(1, min(int(limit), 100)),
         )
-        partial_reasons = (
-            ["artifact_retryable"]
-            if int(artifact.get("retryable", 0) or 0) > 0
-            else []
+        progress = self.public_project_work.process_pending(
+            limit=max(1, min(int(limit), 100))
         )
+        partial_reasons: list[str] = []
+        if int(artifact.get("retryable", 0) or 0) > 0:
+            partial_reasons.append("artifact_retryable")
+        if progress.get("status") == "partial":
+            partial_reasons.append("public_project_work_retryable")
         return {
             "status": "partial" if partial_reasons else "ok",
             "partial_reasons": partial_reasons,
             "artifact": artifact,
+            "public_project_work": progress,
         }
 
     def process_llm_once(
@@ -441,6 +488,7 @@ class CentralGovernanceControlPlane:
                 "quota_deferred": 0,
                 "quota_released": quota_released,
                 "retryable": 0,
+                "failed": 0,
             }
 
         generic = {
@@ -482,9 +530,8 @@ class CentralGovernanceControlPlane:
                 immediately_available = 1
 
             remaining_slots = min(limit, immediately_available)
-            generated_lease_seconds = max(
-                300,
-                130 * max(1, remaining_slots),
+            generated_lease_seconds = generated_proposal_lease_seconds(
+                remaining_slots
             )
             source_order = [
                 *(
@@ -562,6 +609,7 @@ class CentralGovernanceControlPlane:
                         "completed": outcomes.count("completed"),
                         "quota_deferred": outcomes.count("quota_deferred"),
                         "retryable": outcomes.count("retryable"),
+                        "failed": outcomes.count("failed"),
                     }
                 )
             steward_outcomes = [
@@ -595,6 +643,11 @@ class CentralGovernanceControlPlane:
             for item in generated.values()
         ):
             partial_reasons.append("generated_retryable")
+        if any(
+            int(item.get("failed", 0) or 0) > 0
+            for item in generated.values()
+        ):
+            partial_reasons.append("generated_failed")
         if int(steward.get("retryable", 0) or 0) > 0:
             partial_reasons.append("artifact_steward_retryable")
         if handbook_index.get("status") == "error":
@@ -642,6 +695,7 @@ class CentralGovernanceControlPlane:
                 **dict(fast["artifact"]),
                 "steward": dict(llm["artifact_steward"]),
             },
+            "public_project_work": dict(fast["public_project_work"]),
             "max_concurrency": llm["max_concurrency"],
         }
 
@@ -755,15 +809,105 @@ class CentralGovernanceControlPlane:
                 retry_after_epoch=int(time.time()) + 3600,
             )
             return "quota_deferred"
-        except Exception as exc:
+        except CentralStewardLLMUnavailable as exc:
+            return self._retry_or_fail_generated_transient(
+                route_scope,
+                proposal_id,
+                lease_token=lease_token,
+                error=exc,
+                status=status,
+            )
+        except CentralStewardLLMInvalidResponse as exc:
+            error = f"{type(exc).__name__}:{exc}"
+            if int(status.get("attempts", 1) or 1) >= 3:
+                self.proposal_engine.mark_failed(
+                    route_scope,
+                    proposal_id,
+                    lease_token=lease_token,
+                    error=error,
+                )
+                return "failed"
             self.proposal_engine.mark_retryable(
                 route_scope,
                 proposal_id,
                 lease_token=lease_token,
-                error=f"{type(exc).__name__}:{exc}",
-                retry_after_epoch=int(time.time()) + 60,
+                error=error,
+                retry_after_epoch=self._generated_retry_after_epoch(status),
             )
             return "retryable"
+        except GeneratedDecisionStaleError as exc:
+            return self._retry_or_fail_generated_transient(
+                route_scope,
+                proposal_id,
+                lease_token=lease_token,
+                error=exc,
+                status=status,
+            )
+        except (TimeoutError, OSError) as exc:
+            return self._retry_or_fail_generated_transient(
+                route_scope,
+                proposal_id,
+                lease_token=lease_token,
+                error=exc,
+                status=status,
+            )
+        except Exception as exc:
+            self.proposal_engine.mark_failed(
+                route_scope,
+                proposal_id,
+                lease_token=lease_token,
+                error=f"{type(exc).__name__}:{exc}",
+            )
+            return "failed"
+
+    @staticmethod
+    def _generated_retry_after_epoch(status: Mapping[str, Any]) -> int:
+        attempts = max(1, int(status.get("attempts", 1) or 1))
+        delay = min(3600, 60 * (2 ** min(6, attempts - 1)))
+        return int(time.time()) + delay
+
+    def _retry_or_fail_generated_transient(
+        self,
+        route_scope: str,
+        proposal_id: str,
+        *,
+        lease_token: str,
+        error: BaseException,
+        status: Mapping[str, Any],
+        max_consecutive_attempts: int = 5,
+    ) -> str:
+        error_text = f"{type(error).__name__}:{error}"
+        error_class = error_text.split(":", 1)[0] + ":"
+        consecutive = 1
+        for item in reversed(
+            status.get("recent_errors", [])
+            if isinstance(status.get("recent_errors"), list)
+            else []
+        ):
+            previous = str(
+                item.get("error", "")
+                if isinstance(item, Mapping)
+                else ""
+            )
+            if not previous.startswith(error_class):
+                break
+            consecutive += 1
+        if consecutive >= max(1, int(max_consecutive_attempts)):
+            self.proposal_engine.mark_failed(
+                route_scope,
+                proposal_id,
+                lease_token=lease_token,
+                error=error_text,
+            )
+            return "failed"
+        self.proposal_engine.mark_retryable(
+            route_scope,
+            proposal_id,
+            lease_token=lease_token,
+            error=error_text,
+            retry_after_epoch=self._generated_retry_after_epoch(status),
+        )
+        return "retryable"
 
     def _generated_partition_key(
         self,

@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from typing import Any, Callable
 from urllib import request
 from urllib.error import HTTPError, URLError
 
+from ...contracts.http_client import read_json_response
 from ...contracts.structured_outputs import (
     StructuredOutputError,
     array_schema,
@@ -71,12 +73,6 @@ DESIGN_OBJECT_LEVELS = {
 }
 DESIGN_STANDALONE_VALUES = {"high", "insufficient"}
 DESIGN_BINDING_STATES = {"bound", "unbound", "rejected"}
-DESIGN_ADMISSION_DECISIONS = {
-    "formal_note_candidate",
-    "unbound_design_candidate",
-    "rejected",
-    "mixed",
-}
 DESIGN_SCOPE_TYPES = {"project", "owner_private_professional"}
 DESIGN_SCOPE_RELATIONS = {"current_scope", "existing_scope", "cross_scope", "unspecified"}
 DESIGN_BINDING_BASES = {
@@ -280,6 +276,9 @@ def design_admission_json(payload: dict[str, Any]) -> dict[str, Any]:
             "只有材料明确证明该对象本身是交付给最终用户使用的产品能力时，才可按其产品设计重新判断，不能因为它服务当前项目开发就准入。"
             "单个路由、页面、组件、动画、图标加载或已经收束的边缘功能也不能仅因长期存在而独立准入；"
             "应给出 parent_object_key 并作为父对象证据，只有改变主要能力、跨模块边界或高影响稳定契约时 standalone_value 才能为 high。"
+            "同一产品下允许同时存在不同层级的正式对象：产品对象回答价值与产品闭环，架构对象回答整体实现边界，"
+            "子系统对象回答局部职责与稳定接口。它们应通过 parent_object_key 建立 Product→Architecture→Subsystem 层级，"
+            "不能因为共享产品名或共同提到若干模块就合并；反过来，同一层级、同一未来问题且没有独立边界的近义对象必须匹配既有对象。"
             "先判断对象是否在本次任务结束后仍会被维护，再判断其独立检索价值、信息半衰期和上层设计影响。"
             "source workspace、session cwd、repo fingerprint 和讨论稿保存路径只说明材料从哪里读取或在哪里孵化，不能证明对象属于该 workspace。"
             "只有材料中明确的产品/项目归属陈述、已有 Note、真实受治理 artifact 或稳定模块 identity 才能 bound；主题相似不能建立归属。"
@@ -296,10 +295,15 @@ def design_admission_json(payload: dict[str, Any]) -> dict[str, Any]:
             "value_half_life": "低频但跨模块且高影响的稳定契约可通过；开发完成后查询价值很低的边缘功能拒绝。热门的一次性内容仍应拒绝。",
             "binding": "bound 必须选择 allowed_governed_scopes，给出 current_scope 或 existing_scope，并引用对象级 allowed_binding_evidence_refs；cwd/repo/source workspace 本身不是证据。",
             "binding_basis": "新对象只有 explicit_scope_statement、governed_artifact、stable_module_identity 可建立当前 scope；已有对象只能以 existing_note 延续原 scope。",
+            "domain_kind_contract": "product 只允许 product/feature；technology 只允许 system/framework/module/protocol/data_model；art 只允许 visual_style/asset_system。无法满足时直接 rejected。",
+            "new_cross_scope_object": "没有 existing_note 的新对象不能直接绑定非当前且非 owner-private 的 scope；对象有价值时必须 unbound，等待对象级归属证据。",
             "negative_scope_evidence": "通用、跨项目、任何项目均可用、不属于当前项目等明确表述优先级最高，必须 cross_scope + unbound。",
             "incubation_is_not_ownership": "在当前项目选题、讨论或写入 plan/讨论稿，只表示孵化来源；若对象被声明为通用或独立产品，不得绑定当前项目。",
             "unbound": "对象和值明确但归属证据不足或存在跨 scope 证据时 unbound；governed_scope_id 必须留空。",
             "existing": "只有确定是同一持久对象时才匹配已有 Note 或本机候选。",
+            "object_hierarchy": "产品、整体架构和子系统可以是三个不同对象；父对象负责上层闭环，子对象摘要必须写清独有职责和不覆盖的边界，并用 parent_object_key 连接。",
+            "same_level_dedup": "同 scope、同层级且回答同一未来问题的近义名称必须复用 existing note/candidate；不得仅换标题创建新对象。",
+            "pending_candidate_identity": "匹配 pending candidate 时必须原样复制其 design_domain、object_kind、object_level、standalone_value、parent_object_key、object_key 和 canonical_name；新材料只能补充 scope、binding evidence、摘要和别名，不能重命名或重分类既有候选。",
             "evidence": "只能引用 input_chunks 给出的 source_id/cursor，不能大段摘录聊天。",
             "privacy": "不输出绝对路径、密钥、思维链或内部 locator。",
         },
@@ -314,7 +318,8 @@ def design_note_maintenance_json(payload: dict[str, Any]) -> dict[str, Any]:
             "你不能新增对象、改变 design_domain/object_key/governed_scope、猜测新的项目归属或匹配未提供的资源。"
             "只为 admitted_objects 生成有界的候选摘要与演进变化，作为中央 canonical Note 的 Proposal：当前摘要说明本次证据支持的现状、主要组成和边界；"
             "演进过程说明本次证据支持的形成原因、旧方向替代和模块变化。保留明确模块名、变化动作和原因，"
-            "忽略普通实现流水和机械 diff。不要输出隐藏思维链，不要决定权限、发布或 revision。只能输出严格 JSON。"
+            "忽略普通实现流水和机械 diff。摘要必须先写该对象独有职责，再明确它不覆盖的父级/子级内容，避免产品、架构和子系统摘要"
+            "都重复整套全局组件清单。不要输出隐藏思维链，不要决定权限、发布或 revision。只能输出严格 JSON。"
         ),
         task="maintain_bound_design_notes",
         schema=design_note_response_schema(),
@@ -322,6 +327,7 @@ def design_note_maintenance_json(payload: dict[str, Any]) -> dict[str, Any]:
             "closed_world": "每个 admitted object 恰好输出一个 Note；不能输出其它 object_key。",
             "existing_note": "matched_resource_id 必须与 admitted object 完全一致。",
             "summary": "回答当前方案是什么，不写执行日志。",
+            "object_boundary": "summary 只保留该对象自身能力、输入输出和稳定边界；上层产品闭环或下层模块只作为关系提及，不展开成重复摘要。",
             "evolution_text": "回答设计原因和有意义的模块变化，不写逐行 diff。",
             "evidence": "只能引用 input_chunks 给出的 source_id 和 cursor 范围。",
             "artifacts": "只能引用 allowed_artifact_refs。",
@@ -400,9 +406,6 @@ def design_evidence_range_response_schema() -> dict[str, Any]:
 def design_admission_response_schema() -> dict[str, Any]:
     return strict_object(
         {
-            "decision": string_schema(
-                enum=sorted(DESIGN_ADMISSION_DECISIONS)
-            ),
             "confidence": {"type": "number"},
             "reason": string_schema(),
             "objects": array_schema(
@@ -585,8 +588,13 @@ def request_design_json(
                 str(payload.get("operation_id", "")),
             )
             request_timeout = active_llm_timeout(configured_timeout)
+            started = time.monotonic()
             with request.urlopen(req, timeout=request_timeout) as response:
-                data = json.loads(response.read().decode("utf-8"))
+                data = read_json_response(
+                    response,
+                    timeout_seconds=request_timeout,
+                    started_monotonic=started,
+                )
             return structured_output_from_chat_completion(data)
     except HTTPError as exc:
         raise DesignThinkingLLMError(f"design_llm_request_failed:HTTPError:{exc.code}") from exc
@@ -640,7 +648,7 @@ def material_payload(
     include_note_content: bool = False,
 ) -> dict[str, Any]:
     existing_notes: list[dict[str, Any]] = []
-    for note in materials.existing_notes[:12]:
+    for note in rank_existing_design_notes(materials, limit=12):
         item = {
             "resource_id": str(note.get("resource_id", "")),
             "subject": str(note.get("subject", ""))[:300],
@@ -712,17 +720,110 @@ def material_payload(
     }
 
 
+def rank_existing_design_notes(
+    materials: DesignMaterialBundle,
+    *,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Select semantically relevant Notes instead of truncating storage order.
+
+    The Admission model must see the closest existing identity even after a
+    workspace accumulates many objects.  This bounded deterministic ranker is
+    intentionally recall-oriented: exact names/keys dominate, token overlap is
+    secondary, and workspace locality/revision only break semantic ties.
+    """
+
+    query_text = "\n".join(
+        item.text
+        for chunk in materials.chunks
+        for item in chunk.messages
+    ).casefold()
+    query_units = design_identity_units(query_text)
+    ranked: list[tuple[tuple[int, int, float, int, int], int, dict[str, Any]]] = []
+    for index, note in enumerate(materials.existing_notes):
+        identities = [
+            str(note.get("object_key", "")),
+            str(note.get("canonical_name", "")),
+            str(note.get("subject", "")),
+            *[str(item) for item in note.get("aliases", []) if str(item)],
+        ]
+        normalized_identities = [
+            normalize_design_identity_text(item)
+            for item in identities
+            if normalize_design_identity_text(item)
+        ]
+        exact_hits = sum(
+            1 for item in normalized_identities if len(item) >= 2 and item in normalize_design_identity_text(query_text)
+        )
+        note_units = design_identity_units(" ".join(identities))
+        shared = len(query_units & note_units)
+        overlap = shared / max(1, len(note_units))
+        current_workspace = int(
+            materials.workspace_id
+            in {
+                str(item)
+                for item in note.get("source_workspace_ids", [])
+            }
+        )
+        ranked.append(
+            (
+                (
+                    int(exact_hits > 0),
+                    exact_hits,
+                    overlap,
+                    current_workspace,
+                    int(note.get("revision", 0) or 0),
+                ),
+                -index,
+                note,
+            )
+        )
+    ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in ranked[: max(0, int(limit))]]
+
+
+def normalize_design_identity_text(value: Any) -> str:
+    return re.sub(
+        r"[^0-9a-z\u3400-\u9fff]+",
+        "",
+        str(value).casefold(),
+    )
+
+
+def design_identity_units(value: Any) -> set[str]:
+    text = str(value).casefold()
+    units = set(re.findall(r"[a-z0-9_+#.-]{2,}", text))
+    for segment in re.findall(r"[\u3400-\u9fff]+", text):
+        if len(segment) == 1:
+            units.add(segment)
+            continue
+        units.update(
+            segment[index : index + 2]
+            for index in range(len(segment) - 1)
+        )
+    return units
+
+
 def note_maintenance_payload(
     materials: DesignMaterialBundle,
     admitted_objects: list[DesignObjectCandidate],
 ) -> dict[str, Any]:
-    payload = material_payload(materials, task="maintain_bound_design_notes", include_note_content=True)
-    admitted_ids = {item.matched_resource_id for item in admitted_objects if item.matched_resource_id}
+    payload = material_payload(
+        materials,
+        task="maintain_bound_design_notes",
+        include_note_content=True,
+    )
+    admitted_ids = {
+        item.matched_resource_id
+        for item in admitted_objects
+        if item.matched_resource_id
+    }
     admitted_keys = {item.object_key for item in admitted_objects}
     payload["existing_notes"] = [
         item
         for item in payload["existing_notes"]
-        if item.get("resource_id") in admitted_ids or item.get("object_key") in admitted_keys
+        if item.get("resource_id") in admitted_ids
+        or item.get("object_key") in admitted_keys
     ]
     payload["admitted_objects"] = [
         {
@@ -737,10 +838,10 @@ def note_maintenance_payload(
             "governed_scope_id": item.governed_scope_id,
             "scope_relation": item.scope_relation,
             "binding_basis": item.binding_basis,
-                    "matched_resource_id": item.matched_resource_id,
-                    "object_level": item.object_level,
-                    "standalone_value": item.standalone_value,
-                    "parent_object_key": item.parent_object_key,
+            "matched_resource_id": item.matched_resource_id,
+            "object_level": item.object_level,
+            "standalone_value": item.standalone_value,
+            "parent_object_key": item.parent_object_key,
             "matched_candidate_id": item.matched_candidate_id,
             "binding_evidence_refs": item.binding_evidence_refs,
             "artifact_refs": item.artifact_refs,
@@ -793,16 +894,11 @@ def compact_pending_candidate(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def validate_design_admission(raw: dict[str, Any], materials: DesignMaterialBundle) -> DesignAdmission:
-    decision = clean_string(raw.get("decision"))
-    if decision not in DESIGN_ADMISSION_DECISIONS:
-        raise DesignThinkingLLMError("design_admission_decision_required")
     confidence = bounded_float(raw.get("confidence"))
     reason = clean_string(raw.get("reason"))[:500]
     raw_objects = raw.get("objects", [])
     if not isinstance(raw_objects, list):
         raise DesignThinkingLLMError("design_admission_objects_array_required")
-    if decision != "rejected" and not raw_objects:
-        raise DesignThinkingLLMError("design_admission_objects_required")
 
     known_notes = {str(item.get("resource_id", "")): item for item in materials.existing_notes}
     known_candidates = {
@@ -824,7 +920,7 @@ def validate_design_admission(raw: dict[str, Any], materials: DesignMaterialBund
     }
     objects: list[DesignObjectCandidate] = []
     seen_keys: set[str] = set()
-    safety_downgraded = False
+    deterministically_downgraded = False
     for item in raw_objects[:8]:
         if not isinstance(item, dict):
             continue
@@ -837,6 +933,7 @@ def validate_design_admission(raw: dict[str, Any], materials: DesignMaterialBund
         standalone_value = clean_string(item.get("standalone_value"))
         parent_object_key = normalize_design_object_key(item.get("parent_object_key"))
         canonical_name = clean_string(item.get("canonical_name"))[:300]
+        aliases = string_list(item.get("aliases"), 12, 120)
         raw_object_key = clean_string(item.get("object_key"))
         object_key = normalize_design_object_key(raw_object_key)
         persistence_reason = clean_multiline(item.get("persistence_reason"))[:1500]
@@ -849,6 +946,68 @@ def validate_design_admission(raw: dict[str, Any], materials: DesignMaterialBund
             raise DesignThinkingLLMError("matched_resource_not_in_candidates")
         if matched_candidate_id and matched_candidate_id not in known_candidates:
             raise DesignThinkingLLMError("matched_unbound_candidate_not_in_candidates")
+        if matched_candidate_id and status != "rejected":
+            # A matched durable candidate is an exact identity reference, not
+            # a suggestion that the model may rename or reclassify.  New
+            # evidence may promote its binding and enrich its description,
+            # while the locally persisted object identity remains canonical.
+            pending = known_candidates[matched_candidate_id]
+            pending_domain = clean_string(pending.get("design_domain"))
+            pending_kind = clean_string(pending.get("object_kind"))
+            pending_object_level = clean_string(
+                pending.get("object_level")
+            )
+            pending_standalone_value = clean_string(
+                pending.get("standalone_value")
+            )
+            pending_parent_object_key = normalize_design_object_key(
+                pending.get("parent_object_key")
+            )
+            pending_raw_object_key = clean_string(
+                pending.get("object_key")
+            )
+            pending_object_key = normalize_design_object_key(
+                pending_raw_object_key
+            )
+            pending_canonical_name = clean_string(
+                pending.get("canonical_name")
+            )[:300]
+            if (
+                pending_domain not in DESIGN_DOMAINS
+                or pending_kind not in DESIGN_OBJECT_KINDS
+                or pending_kind not in DESIGN_DOMAIN_OBJECT_KINDS[
+                    pending_domain
+                ]
+                or pending_object_level not in DESIGN_OBJECT_LEVELS
+                or pending_standalone_value not in DESIGN_STANDALONE_VALUES
+                or not pending_raw_object_key
+                or not pending_object_key
+            ):
+                raise DesignThinkingLLMError(
+                    "matched_unbound_candidate_identity_invalid"
+                )
+            domain = pending_domain
+            kind = pending_kind
+            object_level = pending_object_level
+            standalone_value = pending_standalone_value
+            parent_object_key = pending_parent_object_key
+            raw_object_key = pending_raw_object_key
+            object_key = pending_object_key
+            aliases = list(
+                dict.fromkeys(
+                    [
+                        *string_list(pending.get("aliases"), 12, 120),
+                        *aliases,
+                        *(
+                            [canonical_name]
+                            if canonical_name
+                            and canonical_name != pending_canonical_name
+                            else []
+                        ),
+                    ]
+                )
+            )[:12]
+            canonical_name = pending_canonical_name or canonical_name
         evidence = validate_evidence_ranges(item.get("evidence_ranges"), ranges)
         artifacts = [value for value in string_list(item.get("artifact_refs"), 50, 500) if value in allowed_artifacts]
         binding_refs = string_list(item.get("binding_evidence_refs"), 30, 700)
@@ -856,6 +1015,28 @@ def validate_design_admission(raw: dict[str, Any], materials: DesignMaterialBund
         if invalid_binding_refs and status != "bound":
             raise DesignThinkingLLMError("binding_evidence_not_in_materials")
         binding_refs = [value for value in binding_refs if value in allowed_refs]
+
+        if status != "rejected":
+            if domain not in DESIGN_DOMAINS:
+                raise DesignThinkingLLMError("design_domain_invalid")
+            if kind not in DESIGN_OBJECT_KINDS:
+                raise DesignThinkingLLMError("design_object_kind_invalid")
+            if kind not in DESIGN_DOMAIN_OBJECT_KINDS[domain]:
+                # The provider schema can constrain each enum independently,
+                # but this cross-field relation is an engineering invariant.
+                # A mismatched pair has no safe canonical identity, so reject
+                # this object deterministically instead of retrying the same
+                # model output for days.
+                status = "rejected"
+                rejection_reason = (
+                    rejection_reason
+                    or "design_domain 与 object_kind 不符合确定性映射，已拒绝进入设计治理。"
+                )
+                binding_refs = []
+                artifacts = []
+                matched_resource_id = ""
+                matched_candidate_id = ""
+                deterministically_downgraded = True
 
         scope_type = clean_string(item.get("governed_scope_type"))
         scope_id = clean_string(item.get("governed_scope_id"))[:300]
@@ -874,12 +1055,6 @@ def validate_design_admission(raw: dict[str, Any], materials: DesignMaterialBund
             binding_basis = []
             matched_resource_id = ""
         else:
-            if domain not in DESIGN_DOMAINS:
-                raise DesignThinkingLLMError("design_domain_invalid")
-            if kind not in DESIGN_OBJECT_KINDS:
-                raise DesignThinkingLLMError("design_object_kind_invalid")
-            if kind not in DESIGN_DOMAIN_OBJECT_KINDS[domain]:
-                raise DesignThinkingLLMError("design_domain_object_kind_mismatch")
             if object_level not in DESIGN_OBJECT_LEVELS:
                 raise DesignThinkingLLMError("design_object_level_invalid")
             if standalone_value not in DESIGN_STANDALONE_VALUES:
@@ -891,12 +1066,6 @@ def validate_design_admission(raw: dict[str, Any], materials: DesignMaterialBund
             if object_key in seen_keys:
                 raise DesignThinkingLLMError("duplicate_design_object_key")
             seen_keys.add(object_key)
-            if matched_candidate_id:
-                pending = known_candidates[matched_candidate_id]
-                pending_key = normalize_design_object_key(pending.get("object_key"))
-                pending_domain = clean_string(pending.get("design_domain"))
-                if pending_key != object_key or pending_domain != domain:
-                    raise DesignThinkingLLMError("matched_unbound_candidate_identity_mismatch")
 
         if status == "unbound":
             if scope_type or scope_id or matched_resource_id:
@@ -935,14 +1104,32 @@ def validate_design_admission(raw: dict[str, Any], materials: DesignMaterialBund
                     bool(scope_record.get("current_workspace"))
                     or bool(scope_record.get("owner_private"))
                 ):
-                    raise DesignThinkingLLMError("new_design_object_cannot_bind_to_unobserved_scope")
+                    (
+                        status,
+                        scope_type,
+                        scope_id,
+                        scope_relation,
+                        binding_basis,
+                        binding_refs,
+                        matched_resource_id,
+                        missing_binding,
+                    ) = unsafe_binding_downgrade(
+                        "新对象缺少当前 workspace、owner-private 或 existing Note 的归属证据，已在本机降级。"
+                    )
+                    scope_ref = ""
+                    scope_acl_version = 0
+                    scope_lifecycle_epoch = 0
+                    deterministically_downgraded = True
 
-            if invalid_binding_refs or not validate_object_binding_contract(
-                scope_relation=scope_relation,
-                binding_basis=binding_basis,
-                binding_refs=binding_refs,
-                artifact_refs=artifacts,
-                matched_resource_id=matched_resource_id,
+            if status == "bound" and (
+                invalid_binding_refs
+                or not validate_object_binding_contract(
+                    scope_relation=scope_relation,
+                    binding_basis=binding_basis,
+                    binding_refs=binding_refs,
+                    artifact_refs=artifacts,
+                    matched_resource_id=matched_resource_id,
+                )
             ):
                 status, scope_type, scope_id, scope_relation, binding_basis, binding_refs, matched_resource_id, missing_binding = unsafe_binding_downgrade(
                     "材料来源与对象归属没有分离，缺少明确产品、artifact 或模块 identity，已在本机降级。"
@@ -950,7 +1137,7 @@ def validate_design_admission(raw: dict[str, Any], materials: DesignMaterialBund
                 scope_ref = ""
                 scope_acl_version = 0
                 scope_lifecycle_epoch = 0
-                safety_downgraded = True
+                deterministically_downgraded = True
 
         objects.append(
             DesignObjectCandidate(
@@ -959,7 +1146,7 @@ def validate_design_admission(raw: dict[str, Any], materials: DesignMaterialBund
                 object_kind=kind,
                 object_key=object_key,
                 canonical_name=canonical_name,
-                aliases=string_list(item.get("aliases"), 12, 120),
+                aliases=aliases,
                 persistence_reason=persistence_reason,
                 design_value_summary=design_value_summary,
                 object_level=object_level,
@@ -982,10 +1169,8 @@ def validate_design_admission(raw: dict[str, Any], materials: DesignMaterialBund
                 confidence=bounded_float(item.get("confidence")),
             )
         )
-    if not safety_downgraded:
-        validate_admission_decision_consistency(decision, objects)
-    elif "本机安全降级" not in reason:
-        reason = f"{reason}；本机安全降级了缺少对象级归属证据的 bound 结果".strip("；")
+    if deterministically_downgraded and "本机确定性降级" not in reason:
+        reason = f"{reason}；本机确定性降级了不满足对象级准入契约的结果".strip("；")
     return DesignAdmission(confidence=confidence, objects=objects, reason=reason)
 
 
@@ -1019,18 +1204,6 @@ def validate_object_binding_contract(
 
 def unsafe_binding_downgrade(reason: str) -> tuple[str, str, str, str, list[str], list[str], str, str]:
     return "unbound", "", "", "unspecified", [], [], "", reason
-
-
-def validate_admission_decision_consistency(decision: str, objects: list[DesignObjectCandidate]) -> None:
-    states = {item.binding_status for item in objects}
-    if decision == "formal_note_candidate" and states != {"bound"}:
-        raise DesignThinkingLLMError("formal_admission_requires_only_bound_objects")
-    if decision == "unbound_design_candidate" and states != {"unbound"}:
-        raise DesignThinkingLLMError("unbound_admission_requires_only_unbound_objects")
-    if decision == "rejected" and any(state != "rejected" for state in states):
-        raise DesignThinkingLLMError("rejected_admission_contains_accepted_object")
-    if decision == "mixed" and len(states) < 2:
-        raise DesignThinkingLLMError("mixed_admission_requires_multiple_states")
 
 
 def validate_note_maintenance(

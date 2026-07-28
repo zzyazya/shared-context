@@ -19,6 +19,7 @@ from shared_context.contracts.governance import (
 from shared_context.contracts.models import ContextEvent, Identity, LocalPolicies
 from shared_context.contracts.utils import sha256_text
 from shared_context.plugin import conversation_runtime as conversation_runtime_module
+from shared_context.plugin import conversation_sources as conversation_sources_module
 from shared_context.plugin.conversation_models import (
     ResolverCoverage,
     SourceInventory,
@@ -33,6 +34,7 @@ from shared_context.plugin.conversation_runtime import (
     DESIGN_OWNER_DIALOGUE_PROFILE,
     HISTORY_DISCOVERY_INTERVAL_SECONDS,
     HISTORY_DISCOVERY_PAGE_SIZE,
+    PUBLIC_PROJECT_WORK_PROGRESS_PROFILE,
     assert_no_locator,
     scrub_conversation_projection_text,
     USER_WORK_ANCHOR_PROFILE,
@@ -45,9 +47,11 @@ from shared_context.plugin.conversation_inbox import (
 )
 from shared_context.plugin.conversation_sources import (
     AgentHistoryResolverRegistry,
+    ClaudeHistoryResolver,
     CodexHistoryResolver,
     HistoryFileInspection,
     JsonlAgentResolver,
+    TranscriptRangeRequest,
 )
 from shared_context.plugin.hook_adapter import normalize_agent_hook
 from shared_context.plugin.sidecar import LocalSidecar
@@ -70,13 +74,18 @@ from shared_context.plugin.user_distillation.storage import (
 def test_projection_text_redacts_local_user_home_locators() -> None:
     raw = (
         r"Review C:\Users\alice\AppData\Local\Temp\note.md and "
+        r"C:\\Users\\alice\\escaped\\note.md plus "
+        "C:/Users/alice/forward/note.md and "
+        r"\Users\alice\without-drive\note.md plus "
+        r"C:\Users\<user>\placeholder\note.md plus "
         "file:///home/alice/private/note.md before continuing."
     )
     scrubbed = scrub_conversation_projection_text(raw)
 
     assert "C:\\Users\\alice" not in scrubbed
+    assert "C:/Users/alice" not in scrubbed
     assert "/home/alice" not in scrubbed
-    assert scrubbed.count("[opaque-local-ref]") == 2
+    assert scrubbed.count("[opaque-local-ref]") == 6
     assert_no_locator({"text": scrubbed})
 
 
@@ -355,22 +364,64 @@ class FakeResolverRegistry:
         *,
         execution_guard=None,
     ):
+        return self._range_chunk(
+            source,
+            TranscriptRangeRequest(
+                cursor_from=int(cursor_from),
+                cursor_to=int(cursor_to),
+                max_messages=int(max_messages),
+                max_chars=int(max_chars),
+            ),
+            execution_guard=execution_guard,
+        )
+
+    def read_sampled_ranges(
+        self,
+        source,
+        ranges,
+        *,
+        execution_guard=None,
+    ):
+        guard = execution_guard or (lambda: None)
+        guard()
+        chunks = [
+            self._range_chunk(
+                source,
+                request,
+                execution_guard=guard,
+            )
+            for request in ranges
+        ]
+        guard()
+        return chunks
+
+    def _range_chunk(
+        self,
+        source,
+        request,
+        *,
+        execution_guard=None,
+    ):
         guard = execution_guard or (lambda: None)
         guard()
         selected = [
             item
             for item in self.messages
-            if cursor_from < item.cursor <= cursor_to
-        ][:max_messages]
+            if int(request.cursor_from) < item.cursor <= int(request.cursor_to)
+        ][: int(request.max_messages)]
         guard()
-        actual_to = selected[-1].cursor if selected else cursor_from
+        actual_to = (
+            selected[-1].cursor
+            if selected
+            else int(request.cursor_from)
+        )
         return TranscriptChunk(
             source=source,
-            cursor_from=cursor_from,
+            cursor_from=int(request.cursor_from),
             cursor_to=actual_to,
             messages=selected,
             content_hash=sha256_text("\n".join(item.content_hash for item in selected)),
-            truncated=actual_to < cursor_to,
+            truncated=actual_to < int(request.cursor_to),
             coverage={"message_count": len(selected)},
         )
 
@@ -442,6 +493,7 @@ class CountingResolverRegistry(FakeResolverRegistry):
         self.inventory_calls = 0
         self.refresh_calls = 0
         self.read_calls = 0
+        self.sampled_range_calls = 0
 
     def inventory(self, *args, **kwargs):
         self.inventory_calls += 1
@@ -454,6 +506,10 @@ class CountingResolverRegistry(FakeResolverRegistry):
     def read_chunk(self, *args, **kwargs):
         self.read_calls += 1
         return super().read_chunk(*args, **kwargs)
+
+    def read_sampled_ranges(self, *args, **kwargs):
+        self.sampled_range_calls += 1
+        return super().read_sampled_ranges(*args, **kwargs)
 
 
 def runtime_fixture(tmp_path: Path):
@@ -528,6 +584,57 @@ def adopt_and_reconcile(
         route_scope=route_scope,
     )
     return adopted
+
+
+def test_zero_lookback_reactivation_uses_the_closed_adoption_boundary(
+    tmp_path: Path,
+) -> None:
+    _state, identity, workspace, runtime, _source = runtime_fixture(tmp_path)
+    first = runtime.adoption_reactivation_state(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+    )
+    assert first == {
+        "status": "first_adoption",
+        "ever_adopted": False,
+        "boundary_at": "",
+        "adoption_id": "",
+        "adoption_epoch": 0,
+    }
+
+    boundary = "2026-07-27T08:00:00+00:00"
+    adopted = runtime.ensure_adoption(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        lookback_days=0,
+        policy_epoch="stable-project-binding",
+        boundary_at=boundary,
+    )
+    assert adopted["lookback_days"] == 0
+    assert adopted["boundary_at"] == boundary
+    assert adopted["history_since_at"] == boundary
+    assert runtime.adoption_reactivation_state(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+    )["status"] == "current"
+
+    runtime.suspend_adoption(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        reason="background_authority_closed",
+    )
+    reactivation = runtime.adoption_reactivation_state(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+    )
+    assert reactivation["status"] == "reactivation"
+    assert reactivation["ever_adopted"] is True
+    assert reactivation["boundary_at"]
 
 
 def admit_pending_history_triage(
@@ -1102,6 +1209,738 @@ def test_user_history_requires_route_triage_before_projection_claim(
     assert (status, projection_json) == ("triage_rejected", "{}")
 
 
+def test_progress_ten_thousand_message_history_uses_one_bounded_preview_unit(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    locator = tmp_path / "private-progress-history.jsonl"
+    locator.write_text("opaque", encoding="utf-8")
+    observed_at = datetime.now(timezone.utc).isoformat()
+    messages = [
+        TranscriptMessage(
+            cursor=index,
+            role=(
+                "summary"
+                if index % 97 == 0
+                else "user"
+                if index % 2 == 1
+                else "assistant"
+            ),
+            text=f"bounded-progress-history-{index}",
+            content_hash=sha256_text(f"progress-history-{index}"),
+            timestamp=observed_at,
+        )
+        for index in range(1, 10_001)
+    ]
+    source = TranscriptSource(
+        source_id="history_progress_large",
+        agent_name="fake",
+        locator=str(locator.resolve()),
+        workspace_id=workspace.workspace_id,
+        end_cursor=10_000,
+        binding_evidence=["workspace_binding_verified"],
+        modified_at_ns=locator.stat().st_mtime_ns,
+        size_bytes=locator.stat().st_size,
+        metadata={
+            "current_os_user_only": True,
+            "projection_version": "fake.progress.v1",
+            "retained_from_cursor": 1,
+        },
+    )
+    resolvers = CountingResolverRegistry(source, messages)
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=resolvers,
+        projection_profiles={
+            "public_project_work_progress": (
+                PUBLIC_PROJECT_WORK_PROGRESS_PROFILE
+            )
+        },
+    )
+    runtime.ensure_adoption(
+        route_scope="public_project_work_progress",
+        identity=identity,
+        workspace=workspace,
+        lookback_days=30,
+        policy_epoch="progress-bounded-history",
+        boundary_at=workspace.enabled_at,
+    )
+
+    reconciled = runtime.reconcile(
+        route_scope="public_project_work_progress",
+        identity=identity,
+        workspace=workspace,
+    )
+
+    assert reconciled["history_discovery_exhausted"] is True
+    assert reconciled["next_history_discovery_at_epoch"] == 0
+    # Head, tail and all uniform slices are extracted from one immutable
+    # resolver snapshot; no intermediate forty-message task is constructed.
+    assert resolvers.sampled_range_calls == 1
+    assert resolvers.read_calls == 0
+    with sqlite3.connect(runtime.db_path) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM projection_tasks"
+        ).fetchone()[0] == 0
+    triage = runtime.claim_history_triage_batch(
+        route_scope="public_project_work_progress",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )
+    assert len(triage) == 1
+    preview = triage[0]["preview"]
+    assert preview["bounded_sampling"] is True
+    assert (
+        preview["sampling"]["full_window_materialized_in_preview"]
+        is False
+    )
+    assert preview["sampling"]["full_window_sent_to_llm"] is False
+    assert preview["sampling"]["cold_snapshot_parse_limit"] == 1
+    assert preview["sampling"]["resolver_batch_calls"] == 1
+    assert preview["sampling"]["resolver_batch_call_limit"] == 1
+    assert preview["sampling"]["resolver_range_count"] <= 14
+    assert preview["sampling"]["resolver_range_limit"] == 14
+    assert len(preview["native_summaries"]) <= 3
+    assert len(preview["first_turns"]) <= 3
+    assert len(preview["latest_turns"]) <= 4
+    assert len(preview["owner_turn_candidates"]) <= 12
+    assert all(
+        item["role"] in {"assistant", "summary"}
+        for item in [*preview["first_turns"], *preview["latest_turns"]]
+    )
+    owner_identities = {
+        (item["cursor"], item["content_hash"])
+        for item in preview["owner_turn_candidates"]
+    }
+    context_identities = {
+        (item["cursor"], item["content_hash"])
+        for item in [*preview["first_turns"], *preview["latest_turns"]]
+    }
+    assert owner_identities.isdisjoint(context_identities)
+    assert all(
+        item["timestamp"] and item["content_hash"]
+        for item in preview["owner_turn_candidates"]
+    )
+
+    committed = runtime.commit_history_triage(
+        route_scope="public_project_work_progress",
+        binding_id=triage[0]["binding_id"],
+        lease_token=triage[0]["lease_token"],
+        preview_digest=triage[0]["preview_digest"],
+        decision="relevant",
+        reason="sampled owner turns may contain project progress",
+    )
+
+    assert committed["history_projection_mode"] == "bounded_preview"
+    assert committed["cursor_range"] == "1:10000"
+    with sqlite3.connect(runtime.db_path) as connection:
+        rows = connection.execute(
+            """SELECT cursor_from, cursor_to, status, projection_json
+               FROM projection_tasks ORDER BY created_at, processing_unit_id"""
+        ).fetchall()
+    assert [(row[0], row[1], row[2]) for row in rows] == [
+        (0, 10_000, "pending"),
+    ]
+
+    claimed = runtime.claim_projection_batch(
+        route_scope="public_project_work_progress",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=10,
+    )
+    assert len(claimed) == 1
+    projection = claimed[0]
+    assert projection["cursor_range"] == "1:10000"
+    assert projection["message_count"] <= 12
+    assert projection["coverage"]["full_history_replayed"] is False
+    assert projection["coverage"]["history_projection_mode"] == (
+        "bounded_preview"
+    )
+    assert all(
+        item["role"] in {"assistant", "summary"}
+        and item["evidence_role"] == "context_only"
+        for item in projection["projected_messages"]
+    )
+    runtime.validate_claimed_projection(
+        projection,
+        route_scope="public_project_work_progress",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        endpoint_id=identity.local_device_id,
+        projection_version=(
+            PUBLIC_PROJECT_WORK_PROGRESS_PROFILE.profile_id
+        ),
+    )
+    runtime.commit_processing_unit(
+        route_scope="public_project_work_progress",
+        processing_unit_id=projection["processing_unit_id"],
+        lease_token=projection["lease_token"],
+        target_receipts=[],
+    )
+
+    with sqlite3.connect(runtime.db_path) as connection:
+        committed_cursor, status = connection.execute(
+            "SELECT committed_cursor, status FROM consumer_bindings"
+        ).fetchone()
+    assert (committed_cursor, status) == (10_000, "complete")
+    assert runtime.is_route_backlog_caught_up(
+        route_scope="public_project_work_progress",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+    ) is True
+
+    for index in range(10_001, 10_011):
+        messages.append(
+            TranscriptMessage(
+                cursor=index,
+                role="user" if index % 2 else "assistant",
+                text=f"incremental-progress-{index}",
+                content_hash=sha256_text(f"incremental-progress-{index}"),
+                timestamp=observed_at,
+            )
+        )
+    source.end_cursor = 10_010
+    incremental_reconcile = runtime.reconcile(
+        route_scope="public_project_work_progress",
+        identity=identity,
+        workspace=workspace,
+    )
+    assert incremental_reconcile["scheduled"] == 1
+    assert incremental_reconcile["history_discovery_ran"] is False
+    assert incremental_reconcile["next_history_discovery_at_epoch"] == 0
+    assert resolvers.inventory_calls == 1
+    assert runtime.due_history_triage_work(
+        route_scope="public_project_work_progress",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+    )["due_count"] == 0
+    incremental = runtime.claim_projection_batch(
+        route_scope="public_project_work_progress",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=10,
+    )
+    assert len(incremental) == 1
+    assert incremental[0]["cursor_range"] == "10001:10010"
+    assert incremental[0]["coverage"].get("history_projection_mode") is None
+    assert incremental[0]["coverage"].get("full_history_replayed") is None
+
+
+@pytest.mark.parametrize("agent_name", ["codex", "claude-code"])
+def test_progress_preview_cold_cache_parses_once_through_one_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agent_name: str,
+) -> None:
+    monkeypatch.setattr(
+        conversation_sources_module,
+        "SAFE_MESSAGE_CACHE_MAX_CHARS",
+        1,
+    )
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    history_root = tmp_path / "history"
+    history_root.mkdir()
+    transcript = history_root / "session.jsonl"
+    observed_at = datetime.now(timezone.utc).isoformat()
+    observed_epoch = int(datetime.now(timezone.utc).timestamp())
+
+    if agent_name == "codex":
+        rows: list[dict] = [
+            {
+                "timestamp": observed_at,
+                "type": "session_meta",
+                "payload": {
+                    "id": "progress-cold-cache-session",
+                    "cwd": str(workspace_root),
+                },
+            }
+        ]
+        for index in range(120):
+            rows.extend(
+                [
+                    {
+                        "timestamp": observed_at,
+                        "type": "response_item",
+                        "cwd": str(workspace_root),
+                        "payload": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "input_text",
+                                    "text": f"project progress owner turn {index}",
+                                }
+                            ],
+                        },
+                    },
+                    {
+                        "timestamp": observed_at,
+                        "type": "event_msg",
+                        "cwd": str(workspace_root),
+                        "payload": {
+                            "type": "task_started",
+                            "started_at": observed_epoch,
+                            "turn_id": f"turn-{index}",
+                        },
+                    },
+                    {
+                        "timestamp": observed_at,
+                        "type": "event_msg",
+                        "cwd": str(workspace_root),
+                        "payload": {
+                            "type": "task_complete",
+                            "completed_at": observed_epoch,
+                            "turn_id": f"turn-{index}",
+                            "last_agent_message": f"progress answer {index}",
+                        },
+                    },
+                ]
+            )
+
+        class ColdCodexResolver(CodexHistoryResolver):
+            def __init__(self, root: Path) -> None:
+                super().__init__(root)
+                self.full_parse_calls = 0
+                self.projected_snapshot_calls = 0
+                self.sampled_batch_calls = 0
+                self.preview_full_parse_calls = 0
+                self.preview_projected_snapshot_calls = 0
+
+            def _scan_codex_file(self, *args, **kwargs):
+                self.full_parse_calls += 1
+                return super()._scan_codex_file(*args, **kwargs)
+
+            def _projected_messages_for_snapshot(self, *args, **kwargs):
+                self.projected_snapshot_calls += 1
+                return super()._projected_messages_for_snapshot(
+                    *args,
+                    **kwargs,
+                )
+
+            def read_sampled_ranges(self, *args, **kwargs):
+                self.sampled_batch_calls += 1
+                parse_before = self.full_parse_calls
+                snapshot_before = self.projected_snapshot_calls
+                result = super().read_sampled_ranges(*args, **kwargs)
+                self.preview_full_parse_calls += (
+                    self.full_parse_calls - parse_before
+                )
+                self.preview_projected_snapshot_calls += (
+                    self.projected_snapshot_calls - snapshot_before
+                )
+                return result
+
+        resolver = ColdCodexResolver(history_root)
+    else:
+        rows = []
+        for index in range(120):
+            rows.extend(
+                [
+                    {
+                        "timestamp": observed_at,
+                        "type": "user",
+                        "cwd": str(workspace_root),
+                        "message": {
+                            "role": "user",
+                            "content": f"project progress owner turn {index}",
+                        },
+                    },
+                    {
+                        "timestamp": observed_at,
+                        "type": "assistant",
+                        "cwd": str(workspace_root),
+                        "message": {
+                            "role": "assistant",
+                            "content": f"progress answer {index}",
+                        },
+                    },
+                ]
+            )
+
+        class ColdClaudeResolver(ClaudeHistoryResolver):
+            def __init__(self, root: Path) -> None:
+                super().__init__(root)
+                self.full_parse_calls = 0
+                self.projected_snapshot_calls = 0
+                self.sampled_batch_calls = 0
+                self.preview_full_parse_calls = 0
+                self.preview_projected_snapshot_calls = 0
+
+            def iter_messages(self, *args, **kwargs):
+                self.full_parse_calls += 1
+                yield from super().iter_messages(*args, **kwargs)
+
+            def _projected_messages_for_snapshot(self, *args, **kwargs):
+                self.projected_snapshot_calls += 1
+                return super()._projected_messages_for_snapshot(
+                    *args,
+                    **kwargs,
+                )
+
+            def read_sampled_ranges(self, *args, **kwargs):
+                self.sampled_batch_calls += 1
+                parse_before = self.full_parse_calls
+                snapshot_before = self.projected_snapshot_calls
+                result = super().read_sampled_ranges(*args, **kwargs)
+                self.preview_full_parse_calls += (
+                    self.full_parse_calls - parse_before
+                )
+                self.preview_projected_snapshot_calls += (
+                    self.projected_snapshot_calls - snapshot_before
+                )
+                return result
+
+        resolver = ColdClaudeResolver(history_root)
+
+    transcript.write_text(
+        "\n".join(json.dumps(item, ensure_ascii=False) for item in rows)
+        + "\n",
+        encoding="utf-8",
+    )
+    registry = AgentHistoryResolverRegistry(resolvers=[resolver])
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=registry,
+        projection_profiles={
+            "public_project_work_progress": (
+                PUBLIC_PROJECT_WORK_PROGRESS_PROFILE
+            )
+        },
+    )
+    runtime.ensure_adoption(
+        route_scope="public_project_work_progress",
+        identity=identity,
+        workspace=workspace,
+        lookback_days=30,
+        policy_epoch=f"progress-cold-cache-{agent_name}",
+        boundary_at=workspace.enabled_at,
+    )
+
+    runtime.reconcile(
+        route_scope="public_project_work_progress",
+        identity=identity,
+        workspace=workspace,
+    )
+    triage = runtime.claim_history_triage_batch(
+        route_scope="public_project_work_progress",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )
+
+    assert len(triage) == 1
+    preview = triage[0]["preview"]
+    assert resolver.sampled_batch_calls == 1
+    assert resolver.preview_projected_snapshot_calls == 1
+    assert resolver.preview_full_parse_calls == 1
+    assert resolver._message_cache == {}
+    assert preview["sampling"]["resolver_batch_calls"] == 1
+    assert preview["sampling"]["resolver_range_count"] <= 14
+    assert len(preview["native_summaries"]) <= 3
+    assert len(preview["first_turns"]) <= 3
+    assert len(preview["latest_turns"]) <= 4
+    assert len(preview["owner_turn_candidates"]) <= 12
+    assert all(
+        len(item["excerpt"]) <= 220
+        for item in preview["owner_turn_candidates"]
+    )
+
+
+@pytest.mark.parametrize("decision", ["relevant", "uncertain"])
+def test_progress_long_owner_after_context_is_truncated_but_not_dropped(
+    tmp_path: Path,
+    decision: str,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    history_root = tmp_path / "history"
+    history_root.mkdir()
+    observed_at = datetime.now(timezone.utc).isoformat()
+    long_owner = "项目进展：" + ("进" * 70_000)
+    transcript = history_root / "long-owner.jsonl"
+    transcript.write_text(
+        "\n".join(
+            json.dumps(item, ensure_ascii=False)
+            for item in (
+                {
+                    "timestamp": observed_at,
+                    "cwd": str(workspace_root),
+                    "role": "assistant",
+                    "content": "bounded context before the owner turn",
+                },
+                {
+                    "timestamp": observed_at,
+                    "cwd": str(workspace_root),
+                    "role": "user",
+                    "content": long_owner,
+                },
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    class LongMessageResolver(JsonlAgentResolver):
+        agent_name = "long-message"
+
+        def iter_messages(
+            self,
+            path,
+            history_since_at="",
+            *,
+            execution_guard=None,
+        ):
+            del path, history_since_at
+            guard = execution_guard or (lambda: None)
+            guard()
+            yield TranscriptMessage(
+                cursor=1,
+                role="assistant",
+                text="bounded context before the owner turn",
+                content_hash=sha256_text(
+                    "assistant:bounded context before the owner turn"
+                ),
+                timestamp=observed_at,
+            )
+            guard()
+            yield TranscriptMessage(
+                cursor=2,
+                role="user",
+                text=long_owner,
+                content_hash=sha256_text(f"user:{long_owner}"),
+                timestamp=observed_at,
+            )
+
+    resolver = LongMessageResolver(history_root)
+    registry = AgentHistoryResolverRegistry(resolvers=[resolver])
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=registry,
+        projection_profiles={
+            "public_project_work_progress": (
+                PUBLIC_PROJECT_WORK_PROGRESS_PROFILE
+            )
+        },
+    )
+    adopted = runtime.ensure_adoption(
+        route_scope="public_project_work_progress",
+        identity=identity,
+        workspace=workspace,
+        lookback_days=30,
+        policy_epoch=f"progress-long-owner-{decision}",
+        boundary_at=workspace.enabled_at,
+    )
+    inventory = registry.inventory(
+        workspace,
+        history_since_at=str(adopted["history_since_at"]),
+        source_limit=200,
+    )
+    source = inventory.sources[0]
+    sampled = registry.read_sampled_ranges(
+        source,
+        [
+            TranscriptRangeRequest(
+                cursor_from=0,
+                cursor_to=source.end_cursor,
+                max_messages=2,
+                max_chars=64_000,
+                max_message_chars=600,
+            )
+        ],
+    )[0]
+    assert [message.role for message in sampled.messages] == [
+        "assistant",
+        "user",
+    ]
+    assert len(sampled.messages[1].text) == 600
+    assert sampled.messages[1].content_hash == sha256_text(
+        f"user:{long_owner}"
+    )
+    assert sampled.coverage["message_text_truncated"] is True
+    assert sampled.coverage["message_text_truncated_cursors"] == [2]
+    assert sampled.coverage[
+        "truncated_message_content_hash_preserved"
+    ] is True
+
+    runtime.reconcile(
+        route_scope="public_project_work_progress",
+        identity=identity,
+        workspace=workspace,
+    )
+    triage = runtime.claim_history_triage_batch(
+        route_scope="public_project_work_progress",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+    preview = triage["preview"]
+    assert len(preview["owner_turn_candidates"]) == 1
+    assert preview["owner_turn_candidates"][0]["cursor"] == 2
+    assert preview["owner_turn_candidates"][0]["excerpt"] == (
+        long_owner[:220]
+    )
+    assert preview["owner_turn_candidates"][0][
+        "content_hash"
+    ] == sha256_text(f"user:{long_owner}")
+
+    committed = runtime.commit_history_triage(
+        route_scope="public_project_work_progress",
+        binding_id=triage["binding_id"],
+        lease_token=triage["lease_token"],
+        preview_digest=triage["preview_digest"],
+        decision=decision,
+        reason="long owner evidence remains eligible",
+    )
+    assert committed["status"] == "relevant"
+    claimed = runtime.claim_projection_batch(
+        route_scope="public_project_work_progress",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )
+    assert len(claimed) == 1
+    assert claimed[0]["text"] == long_owner[:220]
+
+
+def test_progress_relevant_history_without_sampled_owner_evidence_is_noop(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    locator = tmp_path / "assistant-only-progress-history.jsonl"
+    locator.write_text("opaque", encoding="utf-8")
+    observed_at = datetime.now(timezone.utc).isoformat()
+    messages = [
+        TranscriptMessage(
+            index,
+            "assistant",
+            f"context-only-{index}",
+            sha256_text(f"context-only-{index}"),
+            observed_at,
+        )
+        for index in range(1, 101)
+    ]
+    source = TranscriptSource(
+        source_id="history_progress_context_only",
+        agent_name="fake",
+        locator=str(locator.resolve()),
+        workspace_id=workspace.workspace_id,
+        end_cursor=100,
+        binding_evidence=["workspace_binding_verified"],
+        modified_at_ns=locator.stat().st_mtime_ns,
+        size_bytes=locator.stat().st_size,
+        metadata={
+            "current_os_user_only": True,
+            "projection_version": "fake.progress.v1",
+            "retained_from_cursor": 1,
+        },
+    )
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=FakeResolverRegistry(source, messages),
+        projection_profiles={
+            "public_project_work_progress": (
+                PUBLIC_PROJECT_WORK_PROGRESS_PROFILE
+            )
+        },
+    )
+    runtime.ensure_adoption(
+        route_scope="public_project_work_progress",
+        identity=identity,
+        workspace=workspace,
+        lookback_days=30,
+        policy_epoch="progress-context-only-history",
+        boundary_at=workspace.enabled_at,
+    )
+    runtime.reconcile(
+        route_scope="public_project_work_progress",
+        identity=identity,
+        workspace=workspace,
+    )
+    triage = runtime.claim_history_triage_batch(
+        route_scope="public_project_work_progress",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+
+    result = runtime.commit_history_triage(
+        route_scope="public_project_work_progress",
+        binding_id=triage["binding_id"],
+        lease_token=triage["lease_token"],
+        preview_digest=triage["preview_digest"],
+        decision="uncertain",
+        reason="context cannot establish owner evidence",
+    )
+
+    assert result["status"] == "no_owner_evidence"
+    assert result["committed_cursor"] == 100
+    assert runtime.claim_projection_batch(
+        route_scope="public_project_work_progress",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=10,
+    ) == []
+
+    messages.append(
+        TranscriptMessage(
+            101,
+            "user",
+            "new incremental owner progress",
+            sha256_text("new incremental owner progress"),
+            observed_at,
+        )
+    )
+    source.end_cursor = 101
+    incremental_reconcile = runtime.reconcile(
+        route_scope="public_project_work_progress",
+        identity=identity,
+        workspace=workspace,
+    )
+    assert incremental_reconcile["scheduled"] == 1
+    assert runtime.due_history_triage_work(
+        route_scope="public_project_work_progress",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+    )["due_count"] == 0
+    incremental = runtime.claim_projection_batch(
+        route_scope="public_project_work_progress",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=10,
+    )
+    assert len(incremental) == 1
+    assert incremental[0]["cursor_range"] == "101:101"
+    assert incremental[0]["coverage"].get("history_projection_mode") is None
+
+
 def test_relevant_user_source_retriages_only_after_prior_range_commits(
     tmp_path: Path,
 ) -> None:
@@ -1295,9 +2134,15 @@ def test_history_discovery_reads_one_durable_candidate_page_then_continues(
         bootstrap_status, first_cursor, continuation_at = connection.execute(
             "SELECT bootstrap_inventory_status, history_discovery_cursor, next_history_discovery_at_epoch FROM adoptions WHERE is_current=1"
         ).fetchone()
-    assert bootstrap_status == "closed"
+    assert bootstrap_status == "pending"
     assert first_cursor == first_page["details"]["next_cursor"]
     assert continuation_at > int(datetime.now(timezone.utc).timestamp())
+    assert first["next_history_discovery_at_epoch"] == continuation_at
+    assert runtime.is_route_backlog_caught_up(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+    ) is False
 
     immediate = runtime.reconcile(
         route_scope="user_distillation",
@@ -1305,6 +2150,7 @@ def test_history_discovery_reads_one_durable_candidate_page_then_continues(
         workspace=workspace,
     )
     assert immediate["history_discovery_ran"] is False
+    assert immediate["next_history_discovery_at_epoch"] == continuation_at
     assert resolver.inventory_requests == [("", HISTORY_DISCOVERY_PAGE_SIZE)]
 
     with sqlite3.connect(runtime.db_path) as connection:
@@ -1331,10 +2177,12 @@ def test_history_discovery_reads_one_durable_candidate_page_then_continues(
     assert continued_page["details"]["candidate_scanned"] == 5
     assert continued_page["details"]["next_cursor"] == ""
     with sqlite3.connect(runtime.db_path) as connection:
-        final_cursor, next_full_discovery = connection.execute(
-            "SELECT history_discovery_cursor, next_history_discovery_at_epoch FROM adoptions WHERE is_current=1"
+        final_status, final_cursor, next_full_discovery = connection.execute(
+            "SELECT bootstrap_inventory_status, history_discovery_cursor, next_history_discovery_at_epoch FROM adoptions WHERE is_current=1"
         ).fetchone()
+    assert final_status == "closed"
     assert final_cursor == ""
+    assert continued["next_history_discovery_at_epoch"] == next_full_discovery
     assert next_full_discovery >= (
         int(datetime.now(timezone.utc).timestamp())
         + HISTORY_DISCOVERY_INTERVAL_SECONDS
@@ -1435,6 +2283,166 @@ def test_history_registry_page_cursor_follows_resolver_order_not_agent_sort(
     assert second_resolver.inventory_calls == 1
 
 
+def test_jsonl_candidate_snapshot_reuses_ordered_pages_until_sliding_expiry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    history_root = tmp_path / "history"
+    history_root.mkdir()
+    observed_at = datetime.now(timezone.utc).isoformat()
+    for index in range(5):
+        (history_root / f"session-{index}.jsonl").write_text(
+            json.dumps(
+                {
+                    "timestamp": observed_at,
+                    "cwd": str(workspace_root),
+                    "role": "user",
+                    "content": f"candidate-{index}",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    class CandidateCountingResolver(JsonlAgentResolver):
+        agent_name = "candidate-counting"
+
+        def __init__(self, root: Path) -> None:
+            super().__init__(root)
+            self.candidate_enumerations = 0
+
+        def candidate_files(self, *args, **kwargs):
+            self.candidate_enumerations += 1
+            yield from super().candidate_files(*args, **kwargs)
+
+    clock = [100.0]
+    monkeypatch.setattr(
+        conversation_sources_module.time,
+        "monotonic",
+        lambda: clock[0],
+    )
+    resolver = CandidateCountingResolver(history_root)
+    registry = AgentHistoryResolverRegistry(resolvers=[resolver])
+    history_since_at = "2000-01-01T00:00:00+00:00"
+
+    first = registry.inventory(
+        workspace,
+        history_since_at=history_since_at,
+        source_limit=2,
+    )
+    first_page = next(
+        item
+        for item in first.coverage
+        if item.agent_name == "agent-history-page"
+    )
+    first_resolver_coverage = next(
+        item
+        for item in first.coverage
+        if item.agent_name == resolver.agent_name
+    )
+    assert resolver.candidate_enumerations == 1
+    assert first_resolver_coverage.details[
+        "candidate_snapshot_reused"
+    ] is False
+    assert first_resolver_coverage.details[
+        "candidate_snapshot_ttl_seconds"
+    ] > 60 * 60
+    assert first_page.details["exhausted"] is False
+
+    cached_snapshot = next(iter(resolver._candidate_snapshots.values()))[1]
+    cached_snapshot.paths[2].unlink()
+    (history_root / "new-after-snapshot.jsonl").write_text(
+        json.dumps(
+            {
+                "timestamp": observed_at,
+                "cwd": str(workspace_root),
+                "role": "user",
+                "content": "must wait for a new candidate snapshot",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    clock[0] += 60 * 60 + 100
+    second = registry.inventory(
+        workspace,
+        history_since_at=history_since_at,
+        source_after=str(first_page.details["next_cursor"]),
+        source_limit=2,
+    )
+    second_page = next(
+        item
+        for item in second.coverage
+        if item.agent_name == "agent-history-page"
+    )
+    second_resolver_coverage = next(
+        item
+        for item in second.coverage
+        if item.agent_name == resolver.agent_name
+    )
+    assert resolver.candidate_enumerations == 1
+    assert second_resolver_coverage.details[
+        "candidate_snapshot_reused"
+    ] is True
+    assert second_resolver_coverage.details["candidate_scanned"] == 2
+    assert len(second.sources) == 1
+
+    clock[0] += 60 * 60 + 100
+    third = registry.inventory(
+        workspace,
+        history_since_at=history_since_at,
+        source_after=str(second_page.details["next_cursor"]),
+        source_limit=2,
+    )
+    third_resolver_coverage = next(
+        item
+        for item in third.coverage
+        if item.agent_name == resolver.agent_name
+    )
+    assert resolver.candidate_enumerations == 1
+    assert third_resolver_coverage.details[
+        "candidate_snapshot_reused"
+    ] is True
+    assert all(
+        source.locator != str(
+            (history_root / "new-after-snapshot.jsonl").resolve()
+        )
+        for source in third.sources
+    )
+
+    clock[0] += (
+        conversation_sources_module.HISTORY_CANDIDATE_SNAPSHOT_TTL_SECONDS
+        + 1
+    )
+    refreshed = registry.inventory(
+        workspace,
+        history_since_at=history_since_at,
+        source_limit=20,
+    )
+    refreshed_resolver_coverage = next(
+        item
+        for item in refreshed.coverage
+        if item.agent_name == resolver.agent_name
+    )
+    assert resolver.candidate_enumerations == 2
+    assert refreshed_resolver_coverage.details[
+        "candidate_snapshot_reused"
+    ] is False
+    assert any(
+        source.locator
+        == str((history_root / "new-after-snapshot.jsonl").resolve())
+        for source in refreshed.sources
+    )
+
+
 def test_exact_event_boundary_shares_inventory_and_safe_message_projection(
     tmp_path: Path,
 ) -> None:
@@ -1519,6 +2527,101 @@ def test_exact_event_boundary_shares_inventory_and_safe_message_projection(
         source_limit=200,
     )
     assert resolver.inventory_calls == 2
+
+
+@pytest.mark.parametrize("read_mode", ["chunk", "sampled_ranges"])
+def test_cached_history_read_fails_closed_when_snapshot_changes_after_precheck(
+    tmp_path: Path,
+    read_mode: str,
+) -> None:
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    history_root = tmp_path / "history"
+    history_root.mkdir()
+    transcript = history_root / "session.jsonl"
+    observed_at = datetime.now(timezone.utc).isoformat()
+    transcript.write_text(
+        json.dumps(
+            {
+                "timestamp": observed_at,
+                "cwd": str(workspace_root),
+                "role": "user",
+                "content": "stable cached owner message",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    class MutatingCacheHitResolver(JsonlAgentResolver):
+        agent_name = "mutating-cache-hit"
+
+        def __init__(self, root: Path) -> None:
+            super().__init__(root)
+            self.mutate_on_snapshot_lookup = False
+
+        def _projected_messages_for_snapshot(
+            self,
+            path,
+            *args,
+            **kwargs,
+        ):
+            if self.mutate_on_snapshot_lookup:
+                self.mutate_on_snapshot_lookup = False
+                with path.open("a", encoding="utf-8") as handle:
+                    handle.write(
+                        json.dumps(
+                            {
+                                "timestamp": observed_at,
+                                "cwd": str(workspace_root),
+                                "role": "user",
+                                "content": "changed after precheck",
+                            }
+                        )
+                        + "\n"
+                    )
+            return super()._projected_messages_for_snapshot(
+                path,
+                *args,
+                **kwargs,
+            )
+
+    resolver = MutatingCacheHitResolver(history_root)
+    registry = AgentHistoryResolverRegistry(resolvers=[resolver])
+    inventory = registry.inventory(
+        workspace,
+        history_since_at="2000-01-01T00:00:00+00:00",
+    )
+    source = inventory.sources[0]
+    assert resolver._message_cache
+    resolver.mutate_on_snapshot_lookup = True
+
+    with pytest.raises(OSError, match="history_source_snapshot_changed"):
+        if read_mode == "chunk":
+            registry.read_chunk(
+                source,
+                0,
+                source.end_cursor,
+                3,
+                1_000,
+            )
+        else:
+            registry.read_sampled_ranges(
+                source,
+                [
+                    TranscriptRangeRequest(
+                        cursor_from=0,
+                        cursor_to=source.end_cursor,
+                        max_messages=3,
+                        max_chars=1_000,
+                    )
+                ],
+            )
 
 
 def test_shared_inventory_refreshes_only_the_changed_history_file(
@@ -1881,6 +2984,96 @@ def test_projection_batch_lease_renews_during_slow_processing(
 
     assert heartbeat_calls >= 2
     assert authority_calls >= 3
+
+
+def test_projection_batch_lease_keeps_siblings_alive_after_owned_release(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    _state, identity, workspace, runtime, _source = runtime_fixture(tmp_path)
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="released-batch-member",
+    )
+    projection = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+    released_seen = threading.Event()
+    original_released = runtime._processing_unit_lease_was_released
+
+    def observed_release(**kwargs):
+        result = original_released(**kwargs)
+        if result:
+            released_seen.set()
+        return result
+
+    monkeypatch.setattr(
+        runtime,
+        "_processing_unit_lease_was_released",
+        observed_release,
+    )
+    with runtime.projection_batch_lease(
+        [projection],
+        heartbeat_interval_seconds=0.05,
+    ) as batch_guard:
+        runtime.continue_processing_unit(
+            route_scope="user_distillation",
+            processing_unit_id=str(projection["processing_unit_id"]),
+            lease_token=str(projection["lease_token"]),
+            retry_at=(datetime.now(timezone.utc) + timedelta(seconds=30))
+            .astimezone()
+            .isoformat(timespec="seconds"),
+        )
+        assert released_seen.wait(timeout=2)
+        batch_guard()
+
+
+def test_projection_batch_lease_retries_transient_heartbeat_storage_error(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    _state, identity, workspace, runtime, _source = runtime_fixture(tmp_path)
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="transient-heartbeat-error",
+    )
+    projection = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+    original_heartbeat = runtime.heartbeat_processing_unit
+    heartbeat_calls = 0
+    recovered = threading.Event()
+
+    def flaky_heartbeat(*, processing_unit_id, lease_token):
+        nonlocal heartbeat_calls
+        heartbeat_calls += 1
+        if heartbeat_calls == 2:
+            raise sqlite3.OperationalError("database is busy")
+        result = original_heartbeat(
+            processing_unit_id=processing_unit_id,
+            lease_token=lease_token,
+        )
+        if heartbeat_calls >= 3:
+            recovered.set()
+        return result
+
+    monkeypatch.setattr(runtime, "heartbeat_processing_unit", flaky_heartbeat)
+    with runtime.projection_batch_lease(
+        [projection],
+        heartbeat_interval_seconds=0.05,
+    ) as batch_guard:
+        assert recovered.wait(timeout=2)
+        batch_guard()
 
 
 def test_touching_unchanged_history_does_not_create_generation_or_replay(
@@ -2434,6 +3627,43 @@ def test_product_internal_suggestion_prompt_never_enters_conversation_inbox(
     )
     assert captured["captured_count"] == 1
     assert record["input_origin"] == "user_authored"
+
+
+def test_conversation_inbox_replaces_unpaired_surrogate_without_losing_turn(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    inbox = ConversationInbox(state)
+
+    captured = inbox.capture(
+        "codex",
+        "Stop",
+        {
+            "last_assistant_message": "valid\udcbaend",
+            "turn_id": "turn-surrogate",
+        },
+        workspace,
+        {
+            "window_id_hash": "window-a",
+            "session_id_hash": "session-a",
+        },
+        identity,
+    )
+
+    record = json.loads(
+        inbox.path_for(captured["inbox_ref_id"])
+        .read_text(encoding="utf-8")
+        .strip()
+    )
+    assert captured["status"] == "captured"
+    assert record["text"] == "valid?end"
 
 
 def test_source_access_loss_rolls_back_catalog_binding_and_task_together(
@@ -4596,7 +5826,13 @@ def test_late_verified_cross_surface_alias_atomically_repairs_evidence_and_card(
         work_domain="technology",
         candidate_anchor="subject-hmac:same-candidate",
         candidate_identity="candidate-heart-flow",
-        content_body="含义：减少切换并连续推进。\n\n边界：不等于无计划地持续工作。",
+        content_body=(
+            "核心含义：减少切换并连续推进。\n\n"
+            "语境义项：用于描述技术文档或产品交互连续、少跳跃。\n\n"
+            "行动翻译：保持结构与操作路径连贯。\n\n"
+            "常见误解：不等于无计划地持续工作。"
+        ),
+        person_specific_delta="这里的心流特指减少工作切换并保持连续推进，不是泛指专注状态。",
         scope_applications=[],
         evidence_refs=[item.claim_id for item in claims],
         future_use_questions=["他说心流时是什么意思？"],

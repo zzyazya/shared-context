@@ -191,6 +191,45 @@ class PolicyGate:
             if not is_project_maintainer(identity, project):
                 return denied(action, actor, event.resource_id, "project_maintainer_required")
             return allowed(action, actor, event.resource_id, "project_maintainer_allowed")
+        if action in {
+            "read_project_work",
+            "manage_project_work_catalog",
+            "contribute_project_work",
+            "verify_project_work",
+            "manage_progress_participation",
+        }:
+            if identity is None:
+                return denied(action, actor, event.resource_id, "identity_required")
+            if project is None:
+                return denied(action, actor, event.resource_id, "project_not_found")
+            if project.governance_state != "public" or project.status != "active":
+                return denied(action, actor, event.resource_id, "active_public_project_required")
+            if action == "read_project_work":
+                if not has_project_access(identity, project):
+                    return denied(action, actor, event.resource_id, "project_access_required")
+                return allowed(action, actor, event.resource_id, "project_read_allowed")
+            if action == "manage_project_work_catalog":
+                if not is_project_maintainer(identity, project):
+                    return denied(action, actor, event.resource_id, "project_maintainer_required")
+                return allowed(action, actor, event.resource_id, "project_maintainer_allowed")
+            if action == "manage_progress_participation":
+                if event.payload.get("principal_user_id") != identity.user_id:
+                    return denied(action, actor, event.resource_id, "progress_participation_self_only")
+                if event.payload.get("granted_by_current_user") is not True:
+                    return denied(action, actor, event.resource_id, "current_user_grant_required")
+                if not has_project_access(identity, project):
+                    return denied(action, actor, event.resource_id, "project_access_required")
+                return allowed(action, actor, event.resource_id, "progress_participation_self_allowed")
+            if event.payload.get("catalog_role_authorized") is not True:
+                reason = (
+                    "work_package_verification_role_required"
+                    if action == "verify_project_work"
+                    else "work_package_contributor_role_required"
+                )
+                return denied(action, actor, event.resource_id, reason)
+            if not has_project_access(identity, project):
+                return denied(action, actor, event.resource_id, "project_access_required")
+            return allowed(action, actor, event.resource_id, "catalog_role_allowed")
         return denied(action, actor, event.resource_id, "unknown_action")
 
     def validate_local_path(self, path: Path, roots: list[Path], workspace: WorkspaceRecord | None = None) -> None:
@@ -226,6 +265,23 @@ def is_project_maintainer(identity: Identity, project: ProjectRecord) -> bool:
 
 def is_team_admin(identity: Identity, team_admin_user_ids: list[str]) -> bool:
     return identity.user_id in set(team_admin_user_ids)
+
+
+def has_project_access(identity: Identity, project: ProjectRecord) -> bool:
+    if is_project_maintainer(identity, project):
+        return True
+    if identity.user_id in set(project.member_user_ids):
+        return True
+    principals = set(project.access_principals)
+    return bool(
+        {
+            "public",
+            "*",
+            f"user:{identity.user_id}",
+            f"team:{identity.team_id}",
+        }
+        & principals
+    )
 
 
 def can_discover(

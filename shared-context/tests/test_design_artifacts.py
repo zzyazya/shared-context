@@ -165,6 +165,164 @@ def test_artifact_inbox_result_keeps_exact_artifact_command_reference_only() -> 
     }
 
 
+def test_artifact_inbox_dedupes_current_content_across_history_operations(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    document = project / "方案.md"
+    document.write_text("# 当前方案\n\n正文没有变化。", encoding="utf-8")
+    state = LocalState(tmp_path / "home", tmp_path / "team")
+    state.register_identity("gz1270", team_id="weiguang")
+    workspace = state.enable_workspace(project, workspace_id="weiguang")
+    inbox = ArtifactInbox(state)
+
+    first = inbox.capture_path(
+        workspace,
+        str(document),
+        agent_name="codex",
+        provenance="history_reconcile",
+        change_kind="deleted",
+    )
+    claimed = inbox.claim(workspace.workspace_id)[0]
+    inbox.fail(claimed, "design_artifact_domain_or_kind_invalid")
+    with state.store.lock():
+        data = state.store.read_json(inbox.index_path, {"items": {}})
+        item = next(iter(data["items"].values()))
+        item["source_fingerprint"] = "artifact_legacy_fingerprint"
+        state.store.write_json(inbox.index_path, data)
+    document.touch()
+    duplicate = inbox.capture_path(
+        workspace,
+        str(document),
+        agent_name="cursor",
+        provenance="history_reconcile",
+        change_kind="created",
+    )
+
+    assert first["change_kind"] == "modified"
+    assert duplicate["status"] == "duplicate"
+    assert duplicate["sequence"] == 1
+    assert inbox.failed_count(workspace.workspace_id) == 1
+
+    document.write_text("# 当前方案\n\n正文已经变化。", encoding="utf-8")
+    changed = inbox.capture_path(
+        workspace,
+        str(document),
+        agent_name="codex",
+        provenance="direct_hook",
+        change_kind="modified",
+    )
+    stored = next(
+        iter(state.store.read_json(inbox.index_path, {"items": {}})["items"].values())
+    )
+
+    assert changed["status"] == "captured"
+    assert changed["sequence"] == 2
+    assert stored["attempts"] == 0
+    assert stored["status"] == "pending"
+
+
+def test_artifact_contract_failure_stops_after_three_attempts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    document = project / "方案.md"
+    document.write_text("# 方案\n\n等待模型分类。", encoding="utf-8")
+    state = LocalState(tmp_path / "home", tmp_path / "team")
+    state.register_identity("gz1270", team_id="weiguang")
+    workspace = state.enable_workspace(project, workspace_id="weiguang")
+    inbox = ArtifactInbox(state)
+    inbox.capture_path(
+        workspace,
+        str(document),
+        agent_name="codex",
+        provenance="direct_hook",
+        change_kind="modified",
+    )
+    now = [1_000]
+    monkeypatch.setattr(
+        "shared_context.plugin.artifact_inbox.time.time",
+        lambda: now[0],
+    )
+
+    outcomes = []
+    for _ in range(3):
+        observation = inbox.claim(workspace.workspace_id)[0]
+        outcomes.append(
+            inbox.retry_contract_or_fail(
+                observation,
+                "design_artifact_domain_or_kind_invalid",
+            )
+        )
+        now[0] += 4_000
+
+    assert outcomes == ["retryable", "retryable", "failed"]
+    assert inbox.pending_count(workspace.workspace_id) == 0
+    assert inbox.runnable_count(workspace.workspace_id) == 0
+    assert inbox.failed_count(workspace.workspace_id) == 1
+    assert inbox.capture_path(
+        workspace,
+        str(document),
+        agent_name="cursor",
+        provenance="history_reconcile",
+        change_kind="created",
+    )["status"] == "duplicate"
+
+
+def test_exhausted_persisted_artifact_contract_failure_skips_llm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    document = project / "方案.md"
+    document.write_text("# 方案\n\n旧任务已经耗尽重试。", encoding="utf-8")
+    state = LocalState(tmp_path / "home", tmp_path / "team")
+    identity = state.register_identity("gz1270", team_id="weiguang")
+    workspace = state.enable_workspace(project, workspace_id="weiguang")
+    inbox = ArtifactInbox(state)
+    inbox.capture_path(
+        workspace,
+        str(document),
+        agent_name="codex",
+        provenance="direct_hook",
+        change_kind="modified",
+    )
+    now = [1_000]
+    monkeypatch.setattr(
+        "shared_context.plugin.artifact_inbox.time.time",
+        lambda: now[0],
+    )
+    for _ in range(3):
+        observation = inbox.claim(workspace.workspace_id)[0]
+        inbox.retry(
+            observation,
+            "design_artifact_domain_or_kind_invalid",
+        )
+        now[0] += 4_000
+
+    monkeypatch.setattr(
+        "shared_context.plugin.design_thinking.artifacts.design_artifact_batch_json",
+        lambda _payload: (_ for _ in ()).throw(
+            AssertionError("exhausted_contract_must_not_call_llm")
+        ),
+    )
+    result = DesignArtifactIndexer(
+        state,
+        artifact_registry=LocalArtifactRegistry(state.paths.root),
+        scope_directory=GovernedScopeDirectory(state.paths),
+        inbox=inbox,
+    ).process_pending(identity, workspace, state.get_policies())
+
+    assert result["processed"] == []
+    assert result["exhausted_failed_count"] == 1
+    assert result["failed_count"] == 1
+    assert inbox.pending_count(workspace.workspace_id) == 0
+
+
 def test_unverified_workspace_file_change_does_not_enter_artifact_inbox(tmp_path: Path) -> None:
     project = tmp_path / "project"
     project.mkdir()
@@ -378,7 +536,11 @@ def test_local_sidecar_backfills_codex_design_documents_into_route2_artifacts(
     assert projections[0]["artifact_candidate_refs"] == [
         {
             "artifact_candidate_ref": observation["observation_id"],
+            "authorship_basis": "",
             "display_role": "design_document_candidate",
+            "observed_change_kind": "",
+            "provenance": "",
+            "safe_excerpt": "",
         }
     ]
     assert str(project) not in projection_text

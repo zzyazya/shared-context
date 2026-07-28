@@ -203,9 +203,12 @@ _DESIGN_ARTIFACT_MANIFEST_FIELDS = frozenset(
         "design_domain",
         "object_kind",
         "object_level",
+        "standalone_value",
         "design_object_key",
         "parent_object_key",
         "canonical_name",
+        "object_aliases",
+        "covered_object_keys",
         "summary",
         "module_terms",
         "document_role",
@@ -6517,12 +6520,31 @@ class CentralArtifactRegistry:
                     "project_context_role": str(manifest.get("project_context_role", "")),
                     "design_domain": str(manifest.get("design_domain", "")),
                     "object_kind": str(manifest.get("object_kind", "")),
+                    "object_level": str(
+                        manifest.get("object_level", "")
+                    ),
+                    "standalone_value": str(
+                        manifest.get("standalone_value", "")
+                    ),
+                    "parent_object_key": str(
+                        manifest.get("parent_object_key", "")
+                    ),
                     "design_object_key": str(
                         manifest.get("design_object_key", "")
                     ),
                     "canonical_name": str(
                         manifest.get("canonical_name", "")
                     ),
+                    "object_aliases": [
+                        str(item)
+                        for item in manifest.get("object_aliases", [])
+                    ],
+                    "covered_object_keys": [
+                        str(item)
+                        for item in manifest.get(
+                            "covered_object_keys", []
+                        )
+                    ],
                     "module_terms": [
                         str(item) for item in manifest.get("module_terms", [])
                     ],
@@ -6772,9 +6794,12 @@ def _artifact_searchable_text(
         "design_domain",
         "object_kind",
         "object_level",
+        "standalone_value",
         "design_object_key",
         "parent_object_key",
         "canonical_name",
+        "object_aliases",
+        "covered_object_keys",
         "document_role",
         "content_strategy",
         "binding_display",
@@ -6870,6 +6895,7 @@ def _artifact_search_recall_fields(
             manifest.get("document_role", ""),
             manifest.get("design_domain", ""),
             manifest.get("object_kind", ""),
+            manifest.get("object_level", ""),
         ],
         [content_index.get("tags", []), source_index.get("tags", [])],
         [
@@ -6880,6 +6906,8 @@ def _artifact_search_recall_fields(
             manifest.get("module_terms", []),
             manifest.get("design_object_key", ""),
             manifest.get("parent_object_key", ""),
+            manifest.get("object_aliases", []),
+            manifest.get("covered_object_keys", []),
             manifest.get("route_claims", []),
             member_signals,
         ],
@@ -7137,7 +7165,13 @@ def _validate_artifact_manifest(payload: Mapping[str, Any]) -> None:
                 raise CentralArtifactConflict(
                     "artifact_manifest_raw_text_attestation_required"
                 )
-        elif field not in {"content_index", "route_claims", "module_terms"}:
+        elif field not in {
+            "content_index",
+            "route_claims",
+            "module_terms",
+            "object_aliases",
+            "covered_object_keys",
+        }:
             if not isinstance(value, str):
                 raise CentralArtifactConflict(
                     f"artifact_manifest_string_required:{field}"
@@ -7153,10 +7187,15 @@ def _validate_artifact_manifest(payload: Mapping[str, Any]) -> None:
         raise CentralArtifactConflict(
             "design_artifact_unsafe_binding_display_forbidden"
         )
-    if "module_terms" in manifest:
-        _require_artifact_string_list(
-            manifest["module_terms"], "command.manifest.module_terms"
-        )
+    for field in (
+        "module_terms",
+        "object_aliases",
+        "covered_object_keys",
+    ):
+        if field in manifest:
+            _require_artifact_string_list(
+                manifest[field], f"command.manifest.{field}"
+            )
     if "content_index" in manifest:
         index = manifest["content_index"]
         if not isinstance(index, Mapping):

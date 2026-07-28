@@ -15,7 +15,7 @@ from .plugin.hook_adapter import (
 from .plugin.sidecar import LocalSidecar
 from .plugin.state import LocalState
 from .plugin.window_activity import WindowActivityTracker
-from .contracts.utils import now_iso
+from .contracts.utils import now_iso, utf8_safe_json_value
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -87,8 +87,8 @@ def record_hook_activity_early(
     if state.get_identity() is None:
         return {"status": "skipped", "reason": "identity_required", "pre_recorded": False}
     inferred = infer_workspace_path(payload, workspace_path)
-    workspace = state.find_workspace(workspace_path=Path(inferred), exact=False)
-    if workspace is None or not workspace.enabled:
+    workspace = state.find_enabled_hook_workspace(inferred)
+    if workspace is None:
         return {
             "status": "skipped",
             "reason": "workspace_not_enabled",
@@ -133,7 +133,11 @@ def parse_stdin_json(raw_text: str) -> dict[str, Any]:
         if file_payload is not None:
             return file_payload
         return {"stdin_parse_error": "invalid_json", "stdin_length": len(raw_text)}
-    return payload if isinstance(payload, dict) else {"stdin_type": type(payload).__name__}
+    return (
+        utf8_safe_json_value(payload)
+        if isinstance(payload, dict)
+        else {"stdin_type": type(payload).__name__}
+    )
 
 
 def parse_stdin_json_file(raw_text: str) -> dict[str, Any] | None:
@@ -154,7 +158,7 @@ def parse_stdin_json_file(raw_text: str) -> dict[str, Any] | None:
         return None
     if not isinstance(payload, dict):
         return {"stdin_type": type(payload).__name__, "stdin_file_path_used": True}
-    payload = dict(payload)
+    payload = utf8_safe_json_value(payload)
     payload["stdin_file_path_used"] = True
     return payload
 

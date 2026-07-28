@@ -5,10 +5,11 @@ import os
 import stat as stat_module
 import threading
 import time
+from bisect import bisect_right
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Protocol
@@ -32,6 +33,8 @@ from .execution_fence import ExecutionFence, noop_execution_guard
 
 SHARED_HISTORY_INVENTORY_TTL_SECONDS = 15 * 60
 SHARED_HISTORY_INVENTORY_MAX_ENTRIES = 8
+HISTORY_CANDIDATE_SNAPSHOT_TTL_SECONDS = 2 * 60 * 60
+HISTORY_CANDIDATE_SNAPSHOT_MAX_ENTRIES = 8
 SAFE_MESSAGE_CACHE_MAX_CHARS = 128 * 1024 * 1024
 HISTORY_FILE_INSPECTION_CONCURRENCY = 4
 
@@ -52,6 +55,33 @@ class HistoryFilePreflight:
     conversation_identity_refs: dict[str, str]
     modified_at_ns: int
     size_bytes: int
+
+
+@dataclass(frozen=True)
+class HistoryCandidateSnapshot:
+    cursors: tuple[str, ...]
+    paths: tuple[Path, ...]
+
+
+@dataclass(frozen=True)
+class TranscriptRangeRequest:
+    cursor_from: int
+    cursor_to: int
+    max_messages: int
+    max_chars: int
+    max_message_chars: int = 0
+
+    def __post_init__(self) -> None:
+        if int(self.cursor_from) < 0:
+            raise ValueError("history_range_cursor_from_invalid")
+        if int(self.cursor_to) <= int(self.cursor_from):
+            raise ValueError("history_range_cursor_to_invalid")
+        if int(self.max_messages) <= 0:
+            raise ValueError("history_range_max_messages_invalid")
+        if int(self.max_chars) <= 0:
+            raise ValueError("history_range_max_chars_invalid")
+        if int(self.max_message_chars) < 0:
+            raise ValueError("history_range_max_message_chars_invalid")
 
 
 class AgentHistoryResolver(Protocol):
@@ -78,6 +108,14 @@ class AgentHistoryResolver(Protocol):
         execution_guard: Callable[[], None] | None = None,
     ) -> TranscriptChunk: ...
 
+    def read_sampled_ranges(
+        self,
+        source: TranscriptSource,
+        ranges: list[TranscriptRangeRequest],
+        *,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> list[TranscriptChunk]: ...
+
     def refresh_source(
         self,
         source: TranscriptSource,
@@ -100,6 +138,10 @@ class JsonlAgentResolver:
             tuple[str, int, int], tuple[tuple[TranscriptMessage, ...], int]
         ] = OrderedDict()
         self._message_cache_chars = 0
+        self._candidate_snapshot_lock = threading.RLock()
+        self._candidate_snapshots: OrderedDict[
+            tuple[str, str, str], tuple[float, HistoryCandidateSnapshot]
+        ] = OrderedDict()
 
     def candidate_files(
         self,
@@ -115,6 +157,74 @@ class JsonlAgentResolver:
             guard()
             yield path
         guard()
+
+    def _ordered_candidate_snapshot(
+        self,
+        workspace: WorkspaceRecord,
+        history_since_at: str,
+        *,
+        execution_guard: Callable[[], None],
+    ) -> tuple[HistoryCandidateSnapshot, bool]:
+        """Return one stable ordered path set shared by paginated discovery."""
+
+        execution_guard()
+        cache_key = (
+            str(workspace.workspace_id),
+            str(Path(workspace.root_path).resolve()),
+            str(history_since_at or ""),
+        )
+        with self._candidate_snapshot_lock:
+            current = time.monotonic()
+            expired = [
+                key
+                for key, (expires_at, _snapshot) in self._candidate_snapshots.items()
+                if expires_at <= current
+            ]
+            for key in expired:
+                self._candidate_snapshots.pop(key, None)
+            cached = self._candidate_snapshots.get(cache_key)
+            if cached is not None:
+                snapshot = cached[1]
+                self._candidate_snapshots[cache_key] = (
+                    current + HISTORY_CANDIDATE_SNAPSHOT_TTL_SECONDS,
+                    snapshot,
+                )
+                self._candidate_snapshots.move_to_end(cache_key)
+                execution_guard()
+                return snapshot, True
+
+            candidates: list[tuple[str, Path]] = []
+            for path in self.candidate_files(
+                workspace,
+                execution_guard=execution_guard,
+            ):
+                execution_guard()
+                candidates.append(
+                    (
+                        f"{self.agent_name}|{self.source_id(path)}",
+                        path,
+                    )
+                )
+            candidates.sort(
+                key=lambda item: item[0]
+            )
+            snapshot = HistoryCandidateSnapshot(
+                cursors=tuple(item[0] for item in candidates),
+                paths=tuple(item[1] for item in candidates),
+            )
+            refreshed_at = time.monotonic()
+            self._candidate_snapshots[cache_key] = (
+                refreshed_at + HISTORY_CANDIDATE_SNAPSHOT_TTL_SECONDS,
+                snapshot,
+            )
+            self._candidate_snapshots.move_to_end(cache_key)
+            while (
+                len(self._candidate_snapshots)
+                > HISTORY_CANDIDATE_SNAPSHOT_MAX_ENTRIES
+            ):
+                self._candidate_snapshots.popitem(last=False)
+            execution_guard()
+            return snapshot, False
 
     def binding_evidence(
         self,
@@ -252,32 +362,43 @@ class JsonlAgentResolver:
         inspected = 0
         unreadable = 0
         excluded_outside_lookback = 0
-        candidates: list[Path] = []
-        for path in self.candidate_files(workspace, execution_guard=guard):
-            guard()
-            candidates.append(path)
+        candidates, candidate_snapshot_reused = (
+            self._ordered_candidate_snapshot(
+                workspace,
+                history_since_at,
+                execution_guard=guard,
+            )
+        )
         guard()
-        def candidate_key(path: Path) -> str:
-            guard()
-            return f"{self.agent_name}|{self.source_id(path)}"
-
-        candidates.sort(key=candidate_key)
-        eligible: list[Path] = []
-        for path in candidates:
-            guard()
-            if source_after and candidate_key(path) <= source_after:
-                continue
-            eligible.append(path)
+        candidate_start = (
+            bisect_right(candidates.cursors, str(source_after))
+            if source_after
+            else 0
+        )
         bounded_limit = max(0, int(source_limit))
-        selected = eligible[:bounded_limit] if bounded_limit else eligible
+        candidate_stop = (
+            min(len(candidates.paths), candidate_start + bounded_limit)
+            if bounded_limit
+            else len(candidates.paths)
+        )
+        selected = candidates.paths[candidate_start:candidate_stop]
+        selected_cursors = candidates.cursors[
+            candidate_start:candidate_stop
+        ]
         candidate_scan_exhausted = (
-            not bounded_limit or len(eligible) <= bounded_limit
+            candidate_stop >= len(candidates.paths)
         )
         candidate_scan_cursor = (
             ""
             if candidate_scan_exhausted or not selected
-            else f"{self.agent_name}|{self.source_id(selected[-1])}"
+            else selected_cursors[-1]
         )
+        selected_cursor_by_path = dict(zip(selected, selected_cursors))
+
+        def candidate_key(path: Path) -> str:
+            guard()
+            return selected_cursor_by_path[path]
+
         guard()
         selected_files: list[Path] = []
         for path in selected:
@@ -511,6 +632,12 @@ class JsonlAgentResolver:
                     else "disabled"
                 ),
                 "candidate_scanned": len(selected),
+                "candidate_snapshot_reused": candidate_snapshot_reused,
+                "candidate_snapshot_ttl_seconds": (
+                    HISTORY_CANDIDATE_SNAPSHOT_TTL_SECONDS
+                ),
+                "candidate_snapshot_sliding_expiry": True,
+                "candidate_snapshot_size": len(candidates.paths),
                 "unreadable_files": unreadable,
                 "excluded_outside_lookback": excluded_outside_lookback,
                 "history_since_at": history_since_at,
@@ -761,9 +888,61 @@ class JsonlAgentResolver:
         execution_guard: Callable[[], None] | None = None,
     ) -> TranscriptChunk:
         guard = execution_guard or noop_execution_guard
+        projected_messages = self._validated_projected_messages(
+            source,
+            execution_guard=guard,
+        )
+        return self._chunk_from_projected_messages(
+            source,
+            projected_messages,
+            TranscriptRangeRequest(
+                cursor_from=int(cursor_from),
+                cursor_to=int(cursor_to),
+                max_messages=int(max_messages),
+                max_chars=int(max_chars),
+            ),
+            execution_guard=guard,
+        )
+
+    def read_sampled_ranges(
+        self,
+        source: TranscriptSource,
+        ranges: list[TranscriptRangeRequest],
+        *,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> list[TranscriptChunk]:
+        """Read many bounded cursor ranges from one immutable safe snapshot."""
+
+        guard = execution_guard or noop_execution_guard
         guard()
+        if not ranges:
+            return []
+        projected_messages = self._validated_projected_messages(
+            source,
+            execution_guard=guard,
+        )
+        chunks: list[TranscriptChunk] = []
+        for request in ranges:
+            guard()
+            chunks.append(
+                self._chunk_from_projected_messages(
+                    source,
+                    projected_messages,
+                    request,
+                    execution_guard=guard,
+                )
+            )
+        guard()
+        return chunks
+
+    def _validated_projected_messages(
+        self,
+        source: TranscriptSource,
+        *,
+        execution_guard: Callable[[], None],
+    ) -> tuple[TranscriptMessage, ...]:
+        execution_guard()
         path = Path(source.locator)
-        history_since_at = str(source.metadata.get("history_since_at", ""))
         if self.source_id(path) != source.source_id:
             raise PermissionError("history_source_identity_mismatch")
         stat = path.stat()
@@ -776,32 +955,84 @@ class JsonlAgentResolver:
             path,
             stat.st_mtime_ns,
             stat.st_size,
-            execution_guard=guard,
+            execution_guard=execution_guard,
+        )
+        execution_guard()
+        current = path.stat()
+        if (
+            int(current.st_mtime_ns) != int(source.modified_at_ns)
+            or int(current.st_size) != int(source.size_bytes)
+        ):
+            raise OSError("history_source_snapshot_changed")
+        return projected_messages
+
+    def _chunk_from_projected_messages(
+        self,
+        source: TranscriptSource,
+        projected_messages: tuple[TranscriptMessage, ...],
+        request: TranscriptRangeRequest,
+        *,
+        execution_guard: Callable[[], None],
+    ) -> TranscriptChunk:
+        execution_guard()
+        cursor_from = int(request.cursor_from)
+        cursor_to = int(request.cursor_to)
+        max_messages = int(request.max_messages)
+        max_chars = int(request.max_chars)
+        max_message_chars = int(request.max_message_chars)
+        history_since_at = str(source.metadata.get("history_since_at", ""))
+        start_index = bisect_right(
+            projected_messages,
+            cursor_from,
+            key=lambda item: int(item.cursor),
+        )
+        stop_index = bisect_right(
+            projected_messages,
+            cursor_to,
+            lo=start_index,
+            key=lambda item: int(item.cursor),
         )
         messages: list[TranscriptMessage] = []
         char_count = 0
         truncated = False
-        for message in projected_messages:
-            guard()
+        text_truncated_cursors: list[int] = []
+        for index in range(start_index, stop_index):
+            execution_guard()
+            message = projected_messages[index]
             if not timestamp_in_window(message.timestamp, history_since_at):
                 continue
-            if message.cursor <= cursor_from:
-                continue
-            if message.cursor > cursor_to:
+            if len(messages) >= max_messages:
+                truncated = True
                 break
-            if len(messages) >= max_messages or char_count + len(message.text) > max_chars:
+            if max_message_chars and len(message.text) > max_message_chars:
+                message = replace(
+                    message,
+                    text=message.text[:max_message_chars],
+                )
+                text_truncated_cursors.append(int(message.cursor))
+                truncated = True
+            if char_count + len(message.text) > max_chars:
+                if not messages:
+                    message = replace(
+                        message,
+                        text=message.text[:max_chars],
+                    )
+                    messages.append(message)
+                    char_count = len(message.text)
+                    if int(message.cursor) not in text_truncated_cursors:
+                        text_truncated_cursors.append(int(message.cursor))
                 truncated = True
                 break
             messages.append(message)
             char_count += len(message.text)
-        guard()
+        execution_guard()
         actual_to = messages[-1].cursor if messages else cursor_from
         content_hashes: list[str] = []
         message_roles: set[str] = set()
         evidence_window_start = ""
         evidence_window_end = ""
         for message in messages:
-            guard()
+            execution_guard()
             content_hashes.append(message.content_hash)
             message_roles.add(message.role)
             if message.timestamp:
@@ -810,9 +1041,9 @@ class JsonlAgentResolver:
                     message.timestamp,
                 )
                 evidence_window_end = max(evidence_window_end, message.timestamp)
-        guard()
+        execution_guard()
         digest = sha256_text("\n".join(content_hashes))
-        guard()
+        execution_guard()
         return TranscriptChunk(
             source=source,
             cursor_from=cursor_from,
@@ -824,6 +1055,11 @@ class JsonlAgentResolver:
                 "requested_cursor_to": cursor_to,
                 "message_count": len(messages),
                 "message_roles": sorted(message_roles),
+                "message_text_truncated": bool(text_truncated_cursors),
+                "message_text_truncated_cursors": text_truncated_cursors,
+                "truncated_message_content_hash_preserved": bool(
+                    text_truncated_cursors
+                ),
                 "projection_version": str(source.metadata.get("projection_version", "")),
                 "history_since_at": history_since_at,
                 "evidence_window_start": evidence_window_start,
@@ -2130,6 +2366,29 @@ class AgentHistoryResolverRegistry:
         )
         fence.force()
         return chunk
+
+    def read_sampled_ranges(
+        self,
+        source: TranscriptSource,
+        ranges: list[TranscriptRangeRequest],
+        *,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> list[TranscriptChunk]:
+        fence = ExecutionFence.coerce(execution_guard)
+        fence.force()
+        guard = fence.checkpoint
+        resolver = self._by_name.get(source.agent_name)
+        if resolver is None:
+            raise RuntimeError("history_resolver_unavailable")
+        chunks = resolver.read_sampled_ranges(
+            source,
+            ranges,
+            execution_guard=guard,
+        )
+        fence.force()
+        if len(chunks) != len(ranges):
+            raise RuntimeError("history_sampled_range_result_count_mismatch")
+        return chunks
 
 
 def iter_jsonl(

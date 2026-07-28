@@ -3225,7 +3225,7 @@ def test_sidecar_handbook_keeps_local_results_and_marks_central_freshness_partia
             "candidate_scan_budget": 256,
             "candidate_scanned": 1,
             "truncated": False,
-            "index_kind": "local_user_handbook_index.v5",
+            "index_kind": "local_user_handbook_index.v6",
             "catalog_version": "local-v2",
         },
     )

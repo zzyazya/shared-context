@@ -19,7 +19,7 @@ from .models import (
 
 MAX_DEEP_CARDS = 6
 MAX_CARD_BODY_CHARS = 12_000
-MAX_ADMISSION_OUTPUT_CHARS = 24_000
+MAX_ADMISSION_OUTPUT_CHARS = 48_000
 MAX_DEEP_OUTPUT_CHARS = 48_000
 ADMISSION_MAX_EXISTING_CANDIDATES = 40
 
@@ -722,6 +722,13 @@ def validate_admission_batch(
             seen_anchors.add(anchor_id)
             text = str(safe_slice.get("text", ""))
             status = str(item.get("admission_status", ""))
+            if status not in {
+                "admitted_work_candidate",
+                "unbound_work_candidate",
+            }:
+                raise ValueError(
+                    "admission_sparse_positive_status_invalid"
+                )
             deterministic_rejection = deterministic_rejection_reason(text)
             if deterministic_rejection:
                 status = "rejected"
@@ -751,14 +758,11 @@ def validate_admission_batch(
                 existing_domain = str(
                     existing_candidate.get("work_domain", "")
                 )
-                if (
-                    existing_domain
-                    and work_domain
-                    and existing_domain != work_domain
-                ):
-                    raise ValueError(
-                        "admission_existing_candidate_domain_conflict"
-                    )
+                # The existing candidate ref is an exact local identity. Its
+                # domain is authoritative; a model-selected label cannot fork
+                # the same candidate merely by classifying the new episode in
+                # another broad work domain.
+                work_domain = existing_domain or work_domain
                 anchor = normalize_anchor(
                     str(existing_candidate.get("candidate_label", ""))
                 ) or anchor
@@ -1533,6 +1537,15 @@ def sanitize_method_components(value: Any) -> list[dict[str, Any]]:
 
 
 def sanitize_relations(value: Any, allowed_targets: set[str] | None = None) -> list[dict[str, Any]]:
+    """Keep only resolvable optional relations from model output.
+
+    A card is the authoritative product of Deep Extraction.  Relations are
+    optional enrichment and must never make the complete, otherwise valid
+    card batch retry when the model invents a target or emits a malformed
+    relation.  Exact target resolution remains closed to the supplied
+    candidate set.
+    """
+
     if not isinstance(value, list):
         return []
     allowed = {
@@ -1548,12 +1561,12 @@ def sanitize_relations(value: Any, allowed_targets: set[str] | None = None) -> l
     result: list[dict[str, Any]] = []
     for item in value[:20]:
         if not isinstance(item, dict) or item.get("relation_type") not in allowed:
-            raise ValueError("deep_relation_type_invalid")
+            continue
         target = clean_string(item.get("target_ref"))
         if not target:
-            raise ValueError("deep_relation_target_required")
+            continue
         if allowed_targets is not None and target not in allowed_targets:
-            raise ValueError("deep_relation_target_outside_candidates")
+            continue
         result.append({"relation_type": item["relation_type"], "target_ref": target})
     return result
 

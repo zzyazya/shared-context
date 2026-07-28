@@ -29,6 +29,10 @@ from ..contracts.http_server import JsonHandler
 from ..contracts.paths import ContextPaths
 from ..contracts.models import Identity, WorkspaceRecord
 from ..contracts.policy import GovernedWorkspaceContext
+from ..contracts.public_project_work import (
+    validate_public_project_work_filters,
+    validate_public_project_work_selector,
+)
 from ..contracts.query import validate_search_query
 from ..contracts.serde import identity_from_dict, manifest_from_dict, project_from_dict, workspace_from_dict
 from ..contracts.selectors import (
@@ -275,6 +279,9 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                     "artifact": governance.artifact_registry.storage_status(),
                     "generated": governance.generated_repository.storage_status(),
                     "generic": broker.registry.generic_storage_status(),
+                    "public_project_work": (
+                        governance.public_project_work.store.storage_status()
+                    ),
                 },
             }
         return {"status": "not_found", "path": path}
@@ -391,6 +398,112 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                     "user_distillation_route_permission_payload_invalid"
                 )
             return governance.user_route_permissions.status(principal)
+        if path == "/public-project-work/context":
+            require_closed_public_project_work_http_payload(payload, "context")
+            selector = payload.get("selector")
+            return governance.public_project_work.context(
+                principal,
+                str(payload["project_id"]),
+                query=(
+                    str(payload["query"])
+                    if "query" in payload
+                    else None
+                ),
+                limit=(
+                    int(payload["limit"])
+                    if "limit" in payload
+                    else None
+                ),
+                filters=(
+                    dict(payload["filters"])
+                    if isinstance(payload.get("filters"), Mapping)
+                    else None
+                ),
+                selector=(
+                    dict(selector) if isinstance(selector, Mapping) else None
+                ),
+                operation=str(payload.get("operation", "context")),
+                start_line=(
+                    int(payload["start_line"])
+                    if "start_line" in payload
+                    else None
+                ),
+                line_count=(
+                    int(payload["line_count"])
+                    if "line_count" in payload
+                    else None
+                ),
+            )
+        if path == "/public-project-work/observations/submit":
+            require_closed_public_project_work_http_payload(
+                payload, "observation_submit"
+            )
+            return governance.public_project_work.submit_observation(
+                principal, payload["observation"]
+            )
+        if path == "/public-project-work/participation/set":
+            require_closed_public_project_work_http_payload(
+                payload, "participation_set"
+            )
+            return governance.public_project_work.set_participation(
+                principal, payload["participation"]
+            )
+        if path == "/public-project-work/background/snapshot":
+            require_closed_public_project_work_http_payload(
+                payload, "background_snapshot"
+            )
+            workspace_id = str(payload["workspace_id"])
+            repo_fingerprint = str(payload["repo_fingerprint"])
+            candidates = [
+                item
+                for item in broker.project_service.list_authorized(principal)
+                if item.governance_state == "public"
+                and item.status == "active"
+                and (
+                    workspace_id == item.project_id
+                    or workspace_id in set(item.workspace_ids)
+                    or repo_fingerprint in set(item.repo_fingerprints)
+                )
+            ]
+            if not candidates:
+                return negative_public_project_work_background_snapshot(
+                    principal.user_id,
+                    status="not_public_project",
+                    reason="workspace_public_project_not_found",
+                )
+            if len(candidates) > 1:
+                return negative_public_project_work_background_snapshot(
+                    principal.user_id,
+                    status="ambiguous_project_binding",
+                    reason="multiple_active_public_projects_match_workspace",
+                )
+            return governance.public_project_work.fetch_background_snapshot(
+                principal, candidates[0].project_id
+            )
+        if path == "/public-project-work/background/catalog-proposals/submit":
+            require_closed_public_project_work_http_payload(
+                payload, "catalog_proposal_submit"
+            )
+            return governance.public_project_work.submit_catalog_proposal(
+                principal, payload["proposal"]
+            )
+        if path == "/public-project-work/background/contributions/submit":
+            require_closed_public_project_work_http_payload(
+                payload, "background_contribution_submit"
+            )
+            return governance.public_project_work.submit_work_package_contribution(
+                principal, payload["observation"]
+            )
+        if path == "/public-project-work/submissions/receipt":
+            require_closed_public_project_work_http_payload(
+                payload, "submission_receipt"
+            )
+            return governance.public_project_work.get_submission_receipt(
+                principal,
+                str(payload["project_id"]),
+                str(payload["submission_id"]),
+                str(payload["payload_hash"]),
+            )
         if path == "/generated/proposals/submit":
             return governance.proposal_engine.submit(principal, payload["proposal"])
         if path == "/governed-scopes/catalog":
@@ -2406,6 +2519,260 @@ def require_closed_endpoint_status_payload(payload: Mapping[str, Any]) -> None:
     for field_name in ("url", "token"):
         if field_name in supplied and not isinstance(payload.get(field_name), str):
             raise ValueError(f"endpoint_status_{field_name}_string_required")
+
+
+def negative_public_project_work_background_snapshot(
+    principal_user_id: str,
+    *,
+    status: str,
+    reason: str,
+) -> dict[str, Any]:
+    if status not in {
+        "not_public_project",
+        "ambiguous_project_binding",
+        "attention_overflow",
+    }:
+        raise ValueError("public_project_work_negative_status_invalid")
+    return {
+        "schema_version": "public_project_work_background_snapshot.v1",
+        "project": {"status": status, "reason": reason},
+        "participation": {
+            "project_id": "",
+            "principal_user_id": principal_user_id,
+            "participation_mode": "disabled",
+            "allowed_attention_modes": [],
+            "grant_revision": 0,
+            "background_enabled": False,
+            "scope_binding_current": False,
+        },
+        "attention_items": [],
+        "catalog_candidates": [],
+        "pending_clarifications": [],
+        "catalog_pointer": None,
+    }
+
+
+def require_closed_public_project_work_http_payload(
+    payload: Mapping[str, Any],
+    operation: str,
+) -> None:
+    """Reject transport drift before any Progress service can write state."""
+
+    contracts: dict[str, tuple[set[str], set[str]]] = {
+        "context": (
+            {
+                "project_id",
+                "query",
+                "limit",
+                "filters",
+                "selector",
+                "operation",
+                "start_line",
+                "line_count",
+            },
+            {"project_id"},
+        ),
+        "observation_submit": ({"observation"}, {"observation"}),
+        "participation_set": ({"participation"}, {"participation"}),
+        "background_snapshot": (
+            {"workspace_id", "repo_fingerprint"},
+            {"workspace_id", "repo_fingerprint"},
+        ),
+        "catalog_proposal_submit": ({"proposal"}, {"proposal"}),
+        "background_contribution_submit": (
+            {"observation"},
+            {"observation"},
+        ),
+        "submission_receipt": (
+            {"project_id", "submission_id", "payload_hash"},
+            {"project_id", "submission_id", "payload_hash"},
+        ),
+    }
+    contract = contracts.get(operation)
+    if contract is None:
+        raise ValueError("public_project_work_http_operation_invalid")
+    supplied = set(payload).difference(
+        {"_authenticated_principal", "actor_user_id"}
+    )
+    allowed, required = contract
+    unknown = sorted(supplied - allowed)
+    if unknown:
+        raise ValueError(
+            f"public_project_work_{operation}_unknown_fields:"
+            + ",".join(unknown)
+        )
+    missing = sorted(required - supplied)
+    if missing:
+        raise ValueError(
+            f"public_project_work_{operation}_required_fields_missing:"
+            + ",".join(missing)
+        )
+
+    object_field = {
+        "observation_submit": "observation",
+        "participation_set": "participation",
+        "catalog_proposal_submit": "proposal",
+        "background_contribution_submit": "observation",
+    }.get(operation)
+    if object_field is not None and not isinstance(
+        payload.get(object_field), Mapping
+    ):
+        raise ValueError(
+            f"public_project_work_{operation}_{object_field}_object_required"
+        )
+
+    if operation == "submission_receipt":
+        payload_hash = payload.get("payload_hash")
+        if not isinstance(payload_hash, str) or re.fullmatch(
+            r"sha256:[0-9a-f]{64}", payload_hash
+        ) is None:
+            raise ValueError(
+                "public_project_work_receipt_payload_hash_invalid"
+            )
+
+    if operation == "context":
+        for field in ("project_id", "query", "operation"):
+            if field in supplied and not isinstance(payload.get(field), str):
+                raise ValueError(
+                    f"public_project_work_context_{field}_string_required"
+                )
+        selector_supplied = "selector" in supplied
+        selector = payload.get("selector")
+        filters = payload.get("filters")
+        if "filters" in supplied and not isinstance(filters, Mapping):
+            raise ValueError(
+                "public_project_work_context_filters_object_required"
+            )
+        validate_public_project_work_filters(
+            filters if isinstance(filters, Mapping) else None
+        )
+        if selector_supplied and not isinstance(selector, Mapping):
+            raise ValueError(
+                "public_project_work_context_selector_object_required"
+            )
+        exact_selector = None
+        if isinstance(selector, Mapping):
+            exact_selector = validate_public_project_work_selector(
+                selector,
+                expected_project_id=str(payload["project_id"]),
+            )
+            if "filters" in supplied:
+                raise ValueError(
+                    "public_project_work_exact_read_filters_forbidden"
+                )
+            if "limit" in supplied:
+                raise ValueError(
+                    "public_project_work_exact_read_limit_forbidden"
+                )
+        read_operation = str(payload.get("operation", "context"))
+        if not selector_supplied and read_operation != "context":
+            raise ValueError(
+                "public_project_work_context_operation_requires_selector"
+            )
+        if not selector_supplied:
+            forbidden = sorted(
+                supplied.intersection({"start_line", "line_count"})
+            )
+            if forbidden:
+                raise ValueError(
+                    "public_project_work_context_read_parameters_require_selector"
+                )
+        else:
+            assert exact_selector is not None
+            kind = str(exact_selector["object_kind"])
+            note_available = kind == "work_package" and int(
+                exact_selector["note_revision"]
+            ) > 0
+            allowed_operations = (
+                {"summary", "search", "line_range", "full_text"}
+                if kind == "catalog" or note_available
+                else {"summary"}
+            )
+            if read_operation not in allowed_operations:
+                raise ValueError(
+                    f"public_project_work_{kind}_read_operation_invalid"
+                )
+            if read_operation == "search":
+                if (
+                    "query" not in supplied
+                    or not str(payload.get("query", "")).strip()
+                ):
+                    raise ValueError(
+                        "public_project_work_exact_search_query_required"
+                    )
+            elif "query" in supplied:
+                raise ValueError(
+                    "public_project_work_exact_read_query_forbidden"
+                )
+            start_line_allowed = (
+                kind == "catalog"
+                and read_operation in {"search", "line_range", "full_text"}
+            ) or (note_available and read_operation == "line_range")
+            if "start_line" in supplied and not start_line_allowed:
+                raise ValueError(
+                    "public_project_work_exact_read_start_line_forbidden"
+                )
+            line_count_allowed = (
+                kind == "catalog"
+                and read_operation in {"search", "line_range", "full_text"}
+            ) or (
+                note_available
+                and read_operation in {"summary", "search", "line_range"}
+            )
+            if "line_count" in supplied and not line_count_allowed:
+                raise ValueError(
+                    "public_project_work_exact_read_line_count_forbidden"
+                )
+        if selector_supplied and read_operation == "context":
+            raise ValueError(
+                "public_project_work_context_read_operation_invalid"
+            )
+        for field in ("limit", "start_line", "line_count"):
+            if field not in supplied:
+                continue
+            value = payload.get(field)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(
+                    f"public_project_work_context_{field}_integer_required"
+                )
+        if "limit" in supplied and not 1 <= int(payload["limit"]) <= 50:
+            raise ValueError("public_project_work_context_limit_range_invalid")
+        if "start_line" in supplied and int(payload["start_line"]) < 1:
+            raise ValueError(
+                "public_project_work_context_start_line_positive_required"
+            )
+        line_count_maximum = (
+            100
+            if isinstance(exact_selector, Mapping)
+            and str(exact_selector["object_kind"]) == "catalog"
+            else 400
+        )
+        if "line_count" in supplied and not 1 <= int(
+            payload["line_count"]
+        ) <= line_count_maximum:
+            raise ValueError(
+                "public_project_work_context_line_count_range_invalid"
+            )
+        return
+
+    string_fields = {
+        "background_snapshot": ("workspace_id", "repo_fingerprint"),
+        "submission_receipt": (
+            "project_id",
+            "submission_id",
+            "payload_hash",
+        ),
+    }.get(operation, ())
+    for field in string_fields:
+        value = payload.get(field)
+        if not isinstance(value, str):
+            raise ValueError(
+                f"public_project_work_{operation}_{field}_string_required"
+            )
+        if not value:
+            raise ValueError(
+                f"public_project_work_{operation}_{field}_required"
+            )
 
 
 def require_closed_artifact_command_http_payload(

@@ -97,3 +97,45 @@ def test_full_sidecar_does_not_record_early_activity_twice(tmp_path: Path) -> No
     assert window is not None
     assert window["active_operation_count"] == 1
     assert window["activity_generation"] == 1
+
+
+def test_hook_entry_records_early_activity_for_windows_ansi_mojibake_cwd(
+    tmp_path: Path,
+) -> None:
+    state, home, team, _root, _workspace = _enabled_state(tmp_path)
+    unicode_root = tmp_path / "共享上下文能力推荐插件"
+    unicode_root.mkdir()
+    workspace = state.enable_workspace(unicode_root)
+    mojibake_cwd = (
+        str(unicode_root.resolve())
+        .encode("utf-8")
+        .decode("gbk", errors="replace")
+        .replace("\ufffd", "?")
+    )
+    payload = {
+        "cwd": mojibake_cwd,
+        "prompt": "work",
+        "session_id": "session-mojibake",
+    }
+
+    early = hook_entry.record_hook_activity_early(
+        home=home,
+        team_home=team,
+        agent_name="codex",
+        native_hook_event="UserPromptSubmit",
+        payload=payload,
+        workspace_path="",
+    )
+
+    assert early["pre_recorded"] is True
+    normalized = normalize_agent_hook(
+        "codex",
+        "UserPromptSubmit",
+        payload,
+        workspace.root_path,
+    )[0]
+    window = WindowActivityTracker(state).get_window(
+        normalized.payload["window_id_hash"]
+    )
+    assert window is not None
+    assert window["workspace_ids"] == [workspace.workspace_id]

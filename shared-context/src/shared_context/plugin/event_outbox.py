@@ -201,17 +201,9 @@ class DurableContextEventOutbox:
                 for item in route_results
                 if item.get("route_scope")
                 and str(item.get("status", "")) in {"error", "failed"}
+                and bool(item.get("retry_required", False))
             }
         )
-        if str(dispatch_result.get("status", "")) in {
-            "error",
-            "rejected",
-        } and not failed_scopes:
-            failed_scopes = [
-                str(item)
-                for item in dispatch_result.get("routes_considered", [])
-                if str(item)
-            ]
         compact_result = compact_dispatch_result(dispatch_result)
         result_json = json.dumps(
             compact_result,
@@ -247,6 +239,8 @@ class DurableContextEventOutbox:
                     delivery_status=(
                         "retryable"
                         if route_scope in failed_scopes
+                        else "failed"
+                        if str(item.get("status", "")) in {"error", "failed"}
                         else "delivered"
                     ),
                     attempt_count=attempt_count,

@@ -36,8 +36,10 @@ from shared_context.plugin.user_distillation.engine import (
     canonical_safe_method_component_refs,
     safe_evidence_summary,
     safe_projection_payload,
+    user_card_central_publication_decision,
 )
 from shared_context.plugin.lease_heartbeat import LeaseLostError
+from shared_context.plugin.user_distillation.llm import admission_schema
 from shared_context.plugin.user_distillation.models import (
     EvidenceClaim,
     KnowledgeCardDraft,
@@ -52,6 +54,22 @@ from shared_context.plugin.user_distillation.storage import (
     UserDistillationStore,
     canonical_json,
 )
+
+
+def test_admission_provider_contract_is_sparse_positive_only() -> None:
+    schema = admission_schema()
+    anchor = schema["properties"]["windows"]["items"]["properties"][
+        "anchors"
+    ]["items"]["properties"]
+
+    assert anchor["admission_status"]["enum"] == [
+        "admitted_work_candidate",
+        "unbound_work_candidate",
+    ]
+    assert anchor["rejection_reason"]["enum"] == ["none"]
+    assert anchor["route_classification"]["enum"] == [
+        "person_knowledge"
+    ]
 
 
 def identity() -> Identity:
@@ -195,6 +213,57 @@ def replay_test_card(
         future_use_questions=["这个术语在技术工作中表示什么？"],
         extraction_confidence=1.0,
     )
+
+
+def test_central_publication_gate_keeps_narrow_judgment_local_but_allows_repeated_pattern(
+    tmp_path: Path,
+) -> None:
+    store = UserDistillationStore(
+        ContextPaths(tmp_path / "local", tmp_path / "team")
+    )
+    card = replay_test_card(
+        local_resource_id="lcard-publication-gate",
+        claim_id="claim-one",
+        body_marker="判断方案时先看可维护性，再看局部速度。",
+    )
+    card.resource_type = "user_judgment_lens"
+    card.content_body = (
+        "# 可维护性优先\n\n"
+        "## 决策问题\n如何取舍维护成本和局部速度？\n\n"
+        "## 判断信号优先级\n1. 维护边界\n2. 局部速度\n\n"
+        "## 权衡方式\n优先减少长期维护分叉。\n\n"
+        "## 例外与反例\n一次性实验允许短期实现。\n\n"
+        "## 对协作者行动的影响\n先说明维护代价再推荐方案。\n"
+    )
+    card.transferable_application_contexts = ["技术架构", "产品实现"]
+    card.extraction_confidence = 0.75
+    first = replay_test_claim(
+        store,
+        claim_id="claim-one",
+        summary="owner 在一次技术讨论中强调维护边界。",
+    )
+    first.card_type = "user_judgment_lens"
+    first.evidence_mode = "repeated_usage"
+    first.claim_basis = "observed_pattern"
+
+    local_only = user_card_central_publication_decision(card, [first])
+    assert local_only["eligible"] is False
+    assert local_only["reason"] == "judgment_needs_independent_episode"
+
+    second = replay_test_claim(
+        store,
+        claim_id="claim-two",
+        summary="owner 在另一项产品实现中重复同一取舍。",
+    )
+    second.card_type = "user_judgment_lens"
+    second.evidence_mode = "repeated_usage"
+    second.claim_basis = "observed_pattern"
+    shared = user_card_central_publication_decision(
+        card,
+        [first, second],
+    )
+    assert shared["eligible"] is True
+    assert shared["reason"] == "judgment_tradeoff_reusable"
 
 
 def submit_delete_evidence_command(
@@ -481,6 +550,82 @@ def test_admitted_candidate_requires_all_person_knowledge_gates(tmp_path: Path) 
         scope_candidates={"projection-a": [scope]},
     )[0]
     assert omitted_echo.scope_applications == [scope]
+
+
+def test_existing_candidate_identity_keeps_its_authoritative_work_domain(
+    tmp_path: Path,
+) -> None:
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    scope = scope_application(GovernedScopeDirectory(paths), tmp_path)
+    raw = {
+        "windows": [
+            {
+                "projection_ref_id": "projection-a",
+                "anchors": [
+                    {
+                        "anchor_id": "anchor-a",
+                        "safe_slice_ref": "slice-a",
+                        "admission_status": "admitted_work_candidate",
+                        "short_reason": "新 episode 延续既有方法",
+                        "rejection_reason": "none",
+                        "work_domain": "art",
+                        "future_use_questions": ["他实现功能前怎样形成方案？"],
+                        "likely_card_types": ["user_method_playbook"],
+                        "complete_card_types": ["user_method_playbook"],
+                        "candidate_anchor": "实现前调研与比较",
+                        "existing_candidate_ref": "kcand-existing",
+                        "semantic_match_terms": ["调研", "比较", "实现前"],
+                        "route_classification": "person_knowledge",
+                        "scope_application_candidates": [
+                            {
+                                "scope_ref": scope.scope_ref,
+                                "scope_role": scope.scope_role,
+                                "transfer_basis": scope.transfer_basis,
+                            }
+                        ],
+                        "missing_admission_evidence": [],
+                        "gate_results": {
+                            "work_scope": True,
+                            "real_query": True,
+                            "person_difference": True,
+                            "cross_context_value": True,
+                            "action_delta": True,
+                            "route_non_duplication": True,
+                            "useful_structure": True,
+                            "transfer_safety": True,
+                        },
+                    }
+                ],
+            }
+        ]
+    }
+
+    decision = validate_admission_batch(
+        raw,
+        projections=[
+            {
+                "projection_ref_id": "projection-a",
+                "safe_slices": [
+                    {
+                        "anchor_id": "anchor-a",
+                        "slice_ref": "slice-a",
+                        "text": "我仍然会先调研并比较方案，再开始实现。",
+                    }
+                ],
+            }
+        ],
+        scope_candidates={"projection-a": [scope]},
+        existing_candidates={
+            "kcand-existing": {
+                "candidate_ref": "kcand-existing",
+                "candidate_label": "实现前调研与比较",
+                "work_domain": "technology",
+            }
+        },
+    )[0]
+
+    assert decision.knowledge_candidate_ref == "kcand-existing"
+    assert decision.work_domain == "technology"
 
 
 def test_admission_missing_gap_is_a_closed_enum(tmp_path: Path) -> None:

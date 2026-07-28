@@ -3,6 +3,7 @@ from __future__ import annotations
 from .extraction import ProjectContextAssetExtractionEngine
 from .design_thinking import DesignThinkingRouteEngine
 from .design_thinking.artifacts import DesignArtifactIndexer
+from .public_project_work_progress import PublicProjectWorkProgressRoute
 from .user_distillation import UserDistillationRouteEngine
 from .user_distillation.adapters import UserArtifactRegistryAdapter, UserGeneratedAssetAdapter
 from .route_registry import RouteRegistry, RouteRuntimeServices, build_route_registry
@@ -53,10 +54,22 @@ def user_distillation_route(
     )
 
 
+def public_project_work_progress_route(
+    state: LocalState,
+    services: RouteRuntimeServices,
+) -> PublicProjectWorkProgressRoute:
+    return PublicProjectWorkProgressRoute(
+        state,
+        conversation_runtime=services.conversation_runtime,
+        background_port=services.public_project_work_background,
+    )
+
+
 DEFAULT_ROUTE_FACTORIES = (
     project_context_assets_route,
     design_thinking_route,
     user_distillation_route,
+    public_project_work_progress_route,
 )
 
 

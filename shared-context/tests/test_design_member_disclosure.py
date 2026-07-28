@@ -219,9 +219,20 @@ def _seed_member_and_parent(server, monkeypatch: pytest.MonkeyPatch):
         ),
     )
     canonical_id = str(parent_receipt["canonical_resource_id"])
-    search = client.search_resources(
+    member_search = client.search_resources(
         Identity("gz1001", "e1", "team"),
         query="damage pipeline unique",
+        scope="private",
+        limit=5,
+        rerank="off",
+    )
+    assert canonical_id not in {
+        str(item.get("resource_id", ""))
+        for item in member_search["resources"]
+    }
+    search = client.search_resources(
+        Identity("gz1001", "e1", "team"),
+        query="Team workflow",
         scope="private",
         limit=5,
         rerank="off",

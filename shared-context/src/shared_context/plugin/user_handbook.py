@@ -674,11 +674,13 @@ def _document_terms(document: Mapping[str, Any]) -> set[str]:
     return set(
         sparse_search_document_terms(
             [
-                [
-                    document.get("title", ""),
-                    document.get("candidate_anchor", ""),
-                    document.get("summary", ""),
-                ],
+                # Preserve bounded n-gram coverage for the short title even
+                # when the inferred anchor or summary is a long Chinese
+                # sentence.  These are separate semantic fields, not one
+                # serialized recall blob.
+                document.get("title", ""),
+                document.get("candidate_anchor", ""),
+                document.get("summary", ""),
                 [
                     document.get("resource_type", ""),
                     document.get("work_domain", ""),

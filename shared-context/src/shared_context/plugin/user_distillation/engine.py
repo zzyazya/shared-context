@@ -80,6 +80,7 @@ from .storage import (
 
 USER_DISTILLATION_LOOKBACK_DAYS = 30
 USER_DISTILLATION_DURABLE_TIME_SLICE_SECONDS = 240.0
+USER_DISTILLATION_DURABLE_MINIMUM_START_SECONDS = 185.0
 USER_DISTILLATION_ROUTE_SCOPE = "user_distillation"
 USER_HISTORY_TRIAGE_BATCH_SIZE = 12
 USER_HISTORY_TRIAGE_CONCURRENCY = 2
@@ -87,11 +88,11 @@ ADMISSION_SAFE_SLICE_CHARS = 800
 OWNER_TURN_SAFE_SLICE_CHARS = 3_200
 ADMISSION_PROMPT_EXISTING_CANDIDATE_LIMIT = 8
 ADMISSION_MAX_SAFE_SLICES = 128
-ADMISSION_MAX_ANCHORS_PER_CALL = 8
-ADMISSION_MAX_INPUT_TOKENS_PER_CALL = 22_000
+ADMISSION_MAX_ANCHORS_PER_CALL = 32
+ADMISSION_MAX_INPUT_TOKENS_PER_CALL = 64_000
 ADMISSION_MAX_PARALLEL_CALLS = 3
 USER_DEEP_PROJECTION_CONCURRENCY = 3
-DEEP_MAX_INPUT_TOKENS_PER_CALL = 22_000
+DEEP_MAX_INPUT_TOKENS_PER_CALL = 64_000
 DEEP_MAX_ADMISSIONS_PER_CALL = 8
 DEEP_ARTIFACT_CANDIDATE_LIMIT = 2
 USER_ARTIFACT_CANDIDATE_LIMIT = 6
@@ -372,7 +373,9 @@ class UserDistillationRouteEngine:
     route_scope = USER_DISTILLATION_ROUTE_SCOPE
     subscriptions = USER_DISTILLATION_SUBSCRIPTIONS
     durable_time_slice_seconds = USER_DISTILLATION_DURABLE_TIME_SLICE_SECONDS
-    durable_minimum_start_seconds = 125.0
+    durable_minimum_start_seconds = (
+        USER_DISTILLATION_DURABLE_MINIMUM_START_SECONDS
+    )
     durable_concurrency_safe = True
 
     def __init__(
@@ -1176,6 +1179,21 @@ class UserDistillationRouteEngine:
                     failure_code="durable_state_conflict",
                 ),
             )
+        except Exception:
+            # One unexpected projection-local failure must still release its
+            # durable public lease.  Otherwise ThreadPoolExecutor propagates
+            # the exception out of the whole batch and the unit remains
+            # `running` until lease expiry, delaying unrelated work and
+            # obscuring the original failure behind lease_expired_reclaimed.
+            return (
+                "failed",
+                self._defer_projection(
+                    projection,
+                    principal=principal,
+                    failure_class="internal",
+                    failure_code="unexpected_projection_failure",
+                ),
+            )
 
     def _drain_logical_cluster_repairs(
         self,
@@ -1246,28 +1264,46 @@ class UserDistillationRouteEngine:
         if error is not None:
             failure_class, failure_code = classify_user_route_failure(error)
             failure_detail_code = user_route_failure_detail_code(error)
-        processing = self.store.get_processing_unit(processing_unit_id)
-        attempt_count = int(
-            (processing or {}).get("payload", {}).get("retry_attempts", 0) or 0
-        )
+        local_state_defer_recorded = False
+        try:
+            processing = self.store.get_processing_unit(processing_unit_id)
+            attempt_count = int(
+                (processing or {})
+                .get("payload", {})
+                .get("retry_attempts", 0)
+                or 0
+            )
+        except Exception:
+            processing = None
+            attempt_count = 0
         retry_at = (
             datetime.now(timezone.utc)
             + timedelta(minutes=user_distillation_retry_delay_minutes(attempt_count))
         ).astimezone().isoformat(timespec="seconds")
-        if processing is None:
-            self.store.begin_processing_unit(
+        try:
+            if processing is None:
+                self.store.begin_processing_unit(
+                    processing_unit_id,
+                    owner_user_id=principal.user_id,
+                    projection_digest=str(
+                        projection.get("projection_digest", "")
+                    ),
+                )
+            self.store.mark_processing_deferred(
                 processing_unit_id,
-                owner_user_id=principal.user_id,
-                projection_digest=str(projection.get("projection_digest", "")),
+                failure_class=failure_class,
+                failure_code=failure_code,
+                failure_detail_code=failure_detail_code,
+                retry_at=retry_at,
+                retry_attempts=attempt_count + 1,
             )
-        self.store.mark_processing_deferred(
-            processing_unit_id,
-            failure_class=failure_class,
-            failure_code=failure_code,
-            failure_detail_code=failure_detail_code,
-            retry_at=retry_at,
-            retry_attempts=attempt_count + 1,
-        )
+            local_state_defer_recorded = True
+        except Exception:
+            # The route journal and route-neutral queue live in separate
+            # SQLite databases.  A local journal write failure must not stop
+            # the authoritative queue transition below; replay can rebuild
+            # the journal state from the unchanged projection on retry.
+            local_state_defer_recorded = False
         self.conversation_runtime.defer_processing_unit(
             route_scope=self.route_scope,
             processing_unit_id=processing_unit_id,
@@ -1281,6 +1317,7 @@ class UserDistillationRouteEngine:
             "failure_code": failure_code,
             "failure_detail_code": failure_detail_code,
             "retry_at": retry_at,
+            "local_state_defer_recorded": local_state_defer_recorded,
         }
 
     def _continue_projection(
@@ -1298,19 +1335,24 @@ class UserDistillationRouteEngine:
         retry_at = (
             datetime.now(timezone.utc) + timedelta(seconds=1)
         ).astimezone().isoformat(timespec="seconds")
-        if self.store.get_processing_unit(processing_unit_id) is None:
-            self.store.begin_processing_unit(
+        local_state_continuation_recorded = False
+        try:
+            if self.store.get_processing_unit(processing_unit_id) is None:
+                self.store.begin_processing_unit(
+                    processing_unit_id,
+                    owner_user_id=principal.user_id,
+                    projection_digest=str(
+                        projection.get("projection_digest", "")
+                    ),
+                )
+            self.store.mark_processing_continuation(
                 processing_unit_id,
-                owner_user_id=principal.user_id,
-                projection_digest=str(
-                    projection.get("projection_digest", "")
-                ),
+                reason=reason,
+                retry_at=retry_at,
             )
-        self.store.mark_processing_continuation(
-            processing_unit_id,
-            reason=reason,
-            retry_at=retry_at,
-        )
+            local_state_continuation_recorded = True
+        except Exception:
+            local_state_continuation_recorded = False
         self.conversation_runtime.continue_processing_unit(
             route_scope=self.route_scope,
             processing_unit_id=processing_unit_id,
@@ -1321,6 +1363,9 @@ class UserDistillationRouteEngine:
             "processing_unit_id": processing_unit_id,
             "continuation_reason": reason,
             "retry_at": retry_at,
+            "local_state_continuation_recorded": (
+                local_state_continuation_recorded
+            ),
         }
 
     def process_projection(
@@ -1867,7 +1912,12 @@ class UserDistillationRouteEngine:
                 existing_candidates=existing_candidates,
                 artifact_candidates=artifact_candidates,
             )
-            output_tokens = deep_output_token_limit()
+            output_tokens = deep_output_token_limit(self.store.paths)
+            # Do not create a durable reservation that is already known to be
+            # unable to reach the Provider and commit inside this pass.
+            assert_llm_start_window(
+                user_distillation_llm_timeout_seconds() + 5.0
+            )
             reservation_id, llm_payload, input_tokens = (
                 self._reserve_deep_attempt(
                     owner_user_id=principal.user_id,
@@ -2056,8 +2106,8 @@ class UserDistillationRouteEngine:
         selected: list[AdmissionDecision] = []
         selected_evidence: list[EvidenceClaim] = []
         selected_payload_options: dict[str, Any] = {}
-        input_limit = min(
-            cycle_budget_limits(self.store.paths)["max_input_tokens"],
+        input_limit = user_request_input_limit(
+            self.store.paths,
             DEEP_MAX_INPUT_TOKENS_PER_CALL,
         )
         selected_card_count = 0
@@ -2469,6 +2519,8 @@ class UserDistillationRouteEngine:
         execution_guard: Callable[[], None] | None = None,
     ) -> None:
         guard = execution_guard or (lambda: None)
+        publication_by_card: dict[int, dict[str, Any]] = {}
+        evidence_by_card: dict[int, list[EvidenceClaim]] = {}
         for card in cards:
             guard()
             existing = self.store.find_card_control_by_candidate(
@@ -2506,6 +2558,21 @@ class UserDistillationRouteEngine:
                     processing_unit_id=processing_unit_id,
                 )
             self._resolve_method_components(card, principal, processing_unit_id)
+            card_claim_ids = set(card.evidence_refs)
+            card_evidence = [
+                item
+                for item in evidence
+                if item.claim_id in card_claim_ids
+                and item.card_type == card.resource_type
+                and item.ledger_state != "discarded"
+            ]
+            evidence_by_card[id(card)] = card_evidence
+            publication_by_card[id(card)] = (
+                user_card_central_publication_decision(
+                    card,
+                    card_evidence,
+                )
+            )
         guard()
         self.store.advance_processing_unit(
             processing_unit_id,
@@ -2523,8 +2590,18 @@ class UserDistillationRouteEngine:
                 owner_user_id=principal.user_id,
             )
 
+            publication = publication_by_card[id(card)]
+            card_evidence = evidence_by_card[id(card)]
+            central_requested = bool(
+                policies.upload_enabled and policies.team_broker_enabled
+            )
+            publish_allowed = bool(
+                central_requested and publication["eligible"]
+            )
+
             def append_card_effect(
                 current_card: KnowledgeCardDraft = card,
+                publication_gate: Mapping[str, Any] = publication,
             ) -> dict[str, Any]:
                 return self.generated_assets.append_local_revision(
                     route_scope=self.route_scope,
@@ -2533,7 +2610,10 @@ class UserDistillationRouteEngine:
                     owner_user_id=current_card.owner_user_id,
                     content=current_card.content_body,
                     content_hash=current_card.content_hash,
-                    metadata=safe_card_metadata(current_card),
+                    metadata=safe_card_metadata(
+                        current_card,
+                        central_publication_gate=publication_gate,
+                    ),
                     based_on={
                         "canonical_resource_id": (
                             current_card.based_on_canonical_resource_id
@@ -2559,13 +2639,22 @@ class UserDistillationRouteEngine:
                 ),
                 binding_status=(
                     "pending"
-                    if policies.upload_enabled and policies.team_broker_enabled
+                    if publish_allowed
                     else "local_only"
                 ),
             )
             generated = dict(committed["generated"])
             local_revision = int(generated["local_revision"])
             receipts.append(generated)
+            receipts.append(
+                {
+                    "store": "user_distillation",
+                    "effect": "central_publication_gate",
+                    "local_resource_id": card.local_resource_id,
+                    "eligible": bool(publication["eligible"]),
+                    "reason": str(publication["reason"]),
+                }
+            )
             knowledge_candidate = (
                 self.store.find_knowledge_candidate_for_evidence(
                     principal.user_id,
@@ -2593,7 +2682,7 @@ class UserDistillationRouteEngine:
                     },
                     processing_unit_id=processing_unit_id,
                 )
-            if not (policies.upload_enabled and policies.team_broker_enabled):
+            if not publish_allowed:
                 continue
             for scope in card.scope_applications:
                 guard()
@@ -2604,13 +2693,12 @@ class UserDistillationRouteEngine:
                     scope.expected_acl_version,
                     scope.observed_scope_lifecycle_epoch,
                 )
-            card_claims = set(card.evidence_refs)
             proposal = build_proposal(
                 card,
                 local_revision,
                 processing_unit_id,
                 principal.endpoint_id,
-                [item for item in evidence if item.claim_id in card_claims],
+                card_evidence,
             )
             guard()
             receipts.append(
@@ -2987,8 +3075,8 @@ class UserDistillationRouteEngine:
                 for item in admission_windows
             )
             output_tokens = min(
-                4000,
-                600 + 400 * anchor_count,
+                8_000,
+                800 + 350 * anchor_count,
             )
             aliased_request, aliases = build_admission_alias_request(
                 admission_windows,
@@ -3174,8 +3262,8 @@ class UserDistillationRouteEngine:
         selected: dict[str, list[dict[str, Any]]] = {
             digest: [] for digest in projection_by_digest
         }
-        input_limit = min(
-            cycle_budget_limits(self.store.paths)["max_input_tokens"],
+        input_limit = user_request_input_limit(
+            self.store.paths,
             ADMISSION_MAX_INPUT_TOKENS_PER_CALL,
         )
         selected_count = 0
@@ -3541,6 +3629,12 @@ class UserDistillationRouteEngine:
         """Run one provider-enforced strict admission request."""
 
         guard = execution_guard
+        # Preflight before reserving. The provider-slot gate repeats this check
+        # after queueing because another Route may consume the remaining
+        # runway while this call waits.
+        assert_llm_start_window(
+            user_distillation_llm_timeout_seconds() + 5.0
+        )
         reservation_id, llm_payload, input_tokens = (
             self._reserve_admission_attempt(
                 owner_user_id=owner_user_id,
@@ -4300,6 +4394,9 @@ def conservative_existing_candidate_match(
         for item in decision.semantic_match_terms
         if len(normalize_candidate_match_text(item)) >= 2
     }
+    decision_question_units = candidate_match_units(
+        " ".join(decision.future_use_questions)
+    )
     for candidate in candidates:
         if candidate.get("work_domain") != decision.work_domain:
             continue
@@ -4330,6 +4427,28 @@ def conservative_existing_candidate_match(
                 ratio,
                 0.90 + min(0.08, 0.02 * len(shared_terms)),
             )
+        candidate_question_units = candidate_match_units(
+            " ".join(
+                str(item)
+                for item in candidate.get("future_use_questions", [])
+                if str(item)
+            )
+        )
+        shared_question_units = (
+            decision_question_units & candidate_question_units
+        )
+        question_union = (
+            decision_question_units | candidate_question_units
+        )
+        if (
+            len(shared_question_units) >= 3
+            and question_union
+            and len(shared_question_units) / len(question_union) >= 0.55
+        ):
+            # Candidate identity is the future collaboration question plus
+            # its action effect, not merely the title chosen by one LLM call.
+            # Card type/domain already partition the action family here.
+            ratio = max(ratio, 0.91)
         if ratio >= 0.88:
             scored.append((ratio, candidate))
     if not scored:
@@ -4931,12 +5050,9 @@ def user_distillation_retry_delay_minutes(attempt_count: int) -> int:
 
 LOW_FRICTION_TEAM_HANDBOOK_GAPS = frozenset(
     {
-        "real_query",
         "person_difference",
         "cross_context_value",
-        "action_delta",
         "useful_structure",
-        "transfer_safety",
     }
 )
 
@@ -4957,9 +5073,10 @@ def _is_low_friction_team_handbook_candidate(decision: Any) -> bool:
     Route 3 is intentionally low-mindshare in the current demo: a teammate should
     not need the owner to manually confirm/share every useful collaboration rule.
     The hard lines stay hard (work scope, governed scope, route duplication), but
-    soft wording gaps such as transfer phrasing or cross-context phrasing should
-    not prevent an explicit owner correction or demonstrated workflow from
-    becoming a searchable Handbook card.
+    Person-specificity may be established by a repeated owner pattern;
+    cross-context accumulation and structure completion are also soft here.
+    A real future query, action delta, Route 2 non-duplication, and transfer
+    safety remain hard semantic gates even in the low-mindshare demo.
     """
 
     if decision.status != "unbound_work_candidate":
@@ -4979,6 +5096,106 @@ def _is_low_friction_team_handbook_candidate(decision: Any) -> bool:
     if deterministic_rejection_reason(decision.candidate_label):
         return False
     return True
+
+
+def user_card_central_publication_decision(
+    card: KnowledgeCardDraft,
+    evidence: list[EvidenceClaim],
+) -> dict[str, Any]:
+    """Keep useful local cards while publishing only Handbook-grade knowledge.
+
+    Deep Extraction is intentionally recall-friendly.  This independent,
+    deterministic gate prevents one narrow project correction from becoming a
+    team-wide personal rule.  It never deletes the local card or Evidence
+    Ledger; later independent episodes can make the next revision publishable.
+    """
+
+    matching = [
+        item
+        for item in evidence
+        if item.card_type == card.resource_type
+        and item.ledger_state != "discarded"
+    ]
+    # Central publication requires independent conversation/work contexts.
+    # Multiple safe slices from one chat are useful local evidence but must
+    # not masquerade as repeated cross-context behavior.
+    episodes = {item.cluster_id for item in matching if item.cluster_id}
+    complete_explicit = any(
+        item.structure_complete
+        and item.evidence_mode
+        in {
+            "explicit_owner_statement",
+            "owner_authored_material",
+            "owner_correction",
+        }
+        for item in matching
+    )
+    complete_demonstration = any(
+        item.structure_complete
+        and item.evidence_mode == "demonstrated_workflow"
+        for item in matching
+    )
+
+    def result(eligible: bool, reason: str) -> dict[str, Any]:
+        return {
+            "version": "user_card_central_publication_gate.v1",
+            "eligible": eligible,
+            "reason": reason,
+            "card_type": card.resource_type,
+            "independent_episode_count": len(episodes),
+            "transferable_context_count": len(
+                card.transferable_application_contexts
+            ),
+        }
+
+    if card.lifecycle_status != "active":
+        return result(False, "card_not_active")
+    if card.maintenance_state != "clean":
+        return result(False, "card_requires_maintenance")
+    if not matching:
+        return result(False, "publication_evidence_missing")
+    if not card.future_use_questions:
+        return result(False, "natural_future_query_missing")
+    if len(card.person_specific_delta.strip()) < 12:
+        return result(False, "person_specific_action_delta_weak")
+    if not card.transferable_application_contexts:
+        return result(False, "cross_project_transfer_context_missing")
+    if card.extraction_confidence < 0.55:
+        return result(False, "extraction_confidence_too_low")
+
+    if card.resource_type == "user_lexicon_entry":
+        if complete_explicit or len(episodes) >= 2:
+            return result(True, "personal_meaning_grounded")
+        return result(False, "lexicon_meaning_needs_more_evidence")
+
+    if card.resource_type == "user_judgment_lens":
+        repeated = len(episodes) >= 2
+        exceptional_explicit = bool(
+            complete_explicit
+            and card.extraction_confidence >= 0.80
+            and len(card.transferable_application_contexts) >= 2
+        )
+        if repeated or exceptional_explicit:
+            return result(True, "judgment_tradeoff_reusable")
+        return result(False, "judgment_needs_independent_episode")
+
+    if card.resource_type == "user_method_playbook":
+        if complete_demonstration or complete_explicit or (
+            len(episodes) >= 2
+            and any(
+                item.evidence_mode == "demonstrated_workflow"
+                for item in matching
+            )
+        ):
+            return result(True, "method_workflow_reusable")
+        return result(False, "method_workflow_evidence_incomplete")
+
+    if card.resource_type == "user_collaboration_protocol":
+        if len(episodes) >= 2 or complete_explicit:
+            return result(True, "collaboration_response_reusable")
+        return result(False, "protocol_needs_pattern_or_explicit_contract")
+
+    return result(False, "publication_card_type_invalid")
 
 
 def evidence_mode_for_claim_basis(claim_basis: str, card_type: str) -> str:
@@ -5084,8 +5301,12 @@ def compact_artifact_candidate(
     }
 
 
-def safe_card_metadata(card: KnowledgeCardDraft) -> dict[str, Any]:
-    return {
+def safe_card_metadata(
+    card: KnowledgeCardDraft,
+    *,
+    central_publication_gate: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    metadata = {
         "manifest_kind": "generated_route_asset",
         "identity_kind": "local_generated_asset",
         "route_scope": USER_DISTILLATION_ROUTE_SCOPE,
@@ -5116,6 +5337,38 @@ def safe_card_metadata(card: KnowledgeCardDraft) -> dict[str, Any]:
         "lifecycle_status": card.lifecycle_status,
         "extraction_confidence": card.extraction_confidence,
     }
+    if central_publication_gate is not None:
+        metadata["central_publication_gate"] = {
+            "version": str(central_publication_gate.get("version", "")),
+            "eligible": bool(
+                central_publication_gate.get("eligible", False)
+            ),
+            "reason": str(
+                central_publication_gate.get("reason", "")
+            )[:160],
+            "card_type": str(
+                central_publication_gate.get("card_type", "")
+            ),
+            "independent_episode_count": max(
+                0,
+                int(
+                    central_publication_gate.get(
+                        "independent_episode_count", 0
+                    )
+                    or 0
+                ),
+            ),
+            "transferable_context_count": max(
+                0,
+                int(
+                    central_publication_gate.get(
+                        "transferable_context_count", 0
+                    )
+                    or 0
+                ),
+            ),
+        }
+    return metadata
 
 
 def safe_artifact_candidates(value: Any) -> list[dict[str, str]]:
@@ -5342,10 +5595,11 @@ def resolve_card_relations(
 ) -> None:
     allowed = {str(item.get("card_ref_id", "")): item for item in candidates}
     for card in cards:
+        resolved_relations: list[dict[str, Any]] = []
         for relation in card.relation_refs:
             candidate = allowed.get(str(relation.get("target_ref", "")))
             if candidate is None:
-                raise ValueError("card_relation_target_outside_candidates")
+                continue
             canonical_id = str(candidate.get("canonical_resource_id", ""))
             relation["resolved_target"] = (
                 {
@@ -5366,6 +5620,8 @@ def resolve_card_relations(
                     ),
                 }
             )
+            resolved_relations.append(relation)
+        card.relation_refs = resolved_relations
 
 
 def canonical_safe_relation_refs(values: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -5460,6 +5716,8 @@ def classify_user_route_failure(error: Exception) -> tuple[str, str]:
     if isinstance(error, LLMQuotaExceeded):
         return "quota", "llm_quota_exceeded"
     if isinstance(error, PluginLLMError):
+        if "structured_output" in value:
+            return "schema", "provider_structured_output_invalid"
         return "provider", "llm_provider_unavailable"
     if isinstance(error, UserDistillationBudgetExceeded):
         if value.startswith("single_"):
@@ -5488,10 +5746,38 @@ def user_route_failure_detail_code(error: Exception) -> str:
             ValueError,
             LLMQuotaExceeded,
             UserDistillationBudgetExceeded,
+            PluginLLMError,
         ),
     ):
         return ""
     value = str(error).strip().lower()
+    if isinstance(error, PluginLLMError):
+        structured_codes = {
+            "structured_output_incomplete:length": "structured_output_length",
+            "structured_output_incomplete:content_filter": "structured_output_content_filter",
+            "structured_output_refused": "structured_output_refused",
+            "structured_output_content_required": "structured_output_content_missing",
+            "structured_output_json_invalid": "structured_output_json_invalid",
+            "structured_output_object_required": "structured_output_object_invalid",
+        }
+        for marker, code in structured_codes.items():
+            if marker in value:
+                return code
+        http_match = re.search(r"httperror:(\d{3})", value)
+        if http_match is not None:
+            return f"provider_http_{http_match.group(1)}"
+        url_match = re.search(r"urlerror:([a-z][a-z0-9_]*)", value)
+        if url_match is not None:
+            return f"provider_url_{url_match.group(1)}"[:80]
+        request_match = re.search(
+            r"llm_request_failed:([a-z][a-z0-9_]*)",
+            value,
+        )
+        if request_match is not None:
+            return f"provider_{request_match.group(1)}"[:80]
+        if "structured_output" in value:
+            return "structured_output_invalid"
+        return "provider_unavailable"
     match = re.fullmatch(r"([a-z][a-z0-9_]{1,80})(?::.*)?", value)
     if match is None:
         return type(error).__name__.lower()
@@ -5506,6 +5792,22 @@ def cycle_budget_limits(paths: ContextPaths) -> dict[str, int]:
         "max_input_tokens": int(budget["user_input_tokens_per_cycle"]),
         "max_output_tokens": int(budget["user_output_tokens_per_cycle"]),
     }
+
+
+def user_request_input_limit(paths: ContextPaths, hard_limit: int) -> int:
+    """Bound one provider request without reviving disabled quota limits.
+
+    The cycle input setting is a quota only when quota enforcement is enabled.
+    Treating its old configured value as an always-on packing limit caused the
+    same system prompt and strict schema to be paid once per one or two owner
+    messages even in unlimited mode.
+    """
+
+    budget = llm_budget_config(load_runtime_config(paths))
+    limit = max(1, int(hard_limit))
+    if not bool(budget["enabled"]):
+        return limit
+    return min(limit, max(1, int(budget["user_input_tokens_per_cycle"])))
 
 
 def bounded_positive_env(name: str, default: int, upper: int) -> int:
@@ -5551,11 +5853,35 @@ def user_llm_cycle_id(
     )
 
 
-def deep_output_token_limit() -> int:
-    return max(
+def deep_output_token_limit(paths: ContextPaths | None = None) -> int:
+    configured = max(
         512,
-        min(4000, int(os.environ.get("SHARED_CONTEXT_USER_DISTILLATION_DEEP_OUTPUT_TOKENS", "3000"))),
+        min(
+            12_000,
+            int(
+                os.environ.get(
+                    "SHARED_CONTEXT_USER_DISTILLATION_DEEP_OUTPUT_TOKENS",
+                    "8000",
+                )
+            ),
+        ),
     )
+    if paths is None:
+        return configured
+    budget = llm_budget_config(load_runtime_config(paths))
+    if not bool(budget["enabled"]):
+        return configured
+    limits = cycle_budget_limits(paths)
+    # The cycle token pool is shared by Admission and Deep. Reserve one equal
+    # share for Admission so the advertised Deep call count remains usable
+    # under the default limited policy instead of being defeated by a single
+    # oversized completion reservation.
+    token_share = max(
+        512,
+        limits["max_output_tokens"]
+        // (max(1, limits["max_deep_calls"]) + 1),
+    )
+    return min(configured, token_share)
 
 
 def daily_budget_limits(paths: ContextPaths) -> dict[str, int]:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from ..contracts.models import WorkspaceRecord
 from ..contracts.utils import now_iso, sha256_file, stable_id
@@ -12,6 +12,7 @@ from .state import LocalState
 ARTIFACT_INBOX_SCHEMA_VERSION = "artifact_inbox.v1"
 DESIGN_DOCUMENT_SUFFIXES = frozenset({".md", ".mdc"})
 ARTIFACT_INBOX_MAX_ITEMS = 5000
+ARTIFACT_CONTRACT_MAX_ATTEMPTS = 3
 
 
 class ArtifactInbox:
@@ -83,7 +84,7 @@ class ArtifactInbox:
         normalized_change = normalize_change_kind(change_kind, exists)
         source_fingerprint = stable_id(
             "artifact_observation",
-            f"{workspace.workspace_id}:{relative.casefold()}:{exists}:{observed_content_hash}:{stat.st_mtime_ns if stat else 0}:{stat.st_size if stat else 0}:{normalized_change}",
+            f"{workspace.workspace_id}:{relative.casefold()}:{exists}:{observed_content_hash}",
         )
         observation_id = stable_id("artifact", f"{workspace.workspace_id}:{relative.casefold()}")
         observed = observed_at or now_iso()
@@ -95,8 +96,11 @@ class ArtifactInbox:
             items = dict(data.get("items", {}))
             current = dict(items.get(observation_id, {}))
             if (
-                current.get("source_fingerprint") == source_fingerprint
-                and current.get("status") in {"pending", "running", "completed", "retryable"}
+                bool(current.get("file_exists")) == exists
+                and str(current.get("observed_content_hash", ""))
+                == observed_content_hash
+                and current.get("status")
+                in {"pending", "running", "completed", "retryable", "failed"}
             ):
                 return {
                     "status": "duplicate",
@@ -125,9 +129,9 @@ class ArtifactInbox:
                 "observed_at": observed,
                 "sequence": sequence,
                 "status": "pending",
-                "attempts": int(current.get("attempts", 0) or 0),
+                "attempts": 0,
                 "not_before_epoch": 0,
-                "created_at": str(current.get("created_at") or now_iso()),
+                "created_at": now_iso(),
                 "updated_at": now_iso(),
                 "raw_file_content_stored": False,
                 "patch_content_stored": False,
@@ -229,6 +233,79 @@ class ArtifactInbox:
             not_before_epoch=int(time.time()) + delay,
         )
 
+    def retry_contract_or_fail(
+        self,
+        observation: dict[str, Any],
+        reason: str,
+        *,
+        max_attempts: int = ARTIFACT_CONTRACT_MAX_ATTEMPTS,
+    ) -> str:
+        """Retry a model-contract failure a bounded number of times."""
+
+        attempts = int(observation.get("attempts", 1) or 1)
+        if attempts >= max(1, int(max_attempts)):
+            self.fail(observation, reason)
+            return "failed"
+        self.retry(observation, reason)
+        return "retryable"
+
+    def fail(self, observation: dict[str, Any], reason: str) -> None:
+        self._finish(
+            observation,
+            "failed",
+            reason=reason[:500],
+            not_before_epoch=0,
+        )
+
+    def fail_exhausted_retryables(
+        self,
+        workspace_id: str,
+        *,
+        transient_reason: Callable[[str], bool],
+        max_attempts: int = ARTIFACT_CONTRACT_MAX_ATTEMPTS,
+    ) -> int:
+        """Stop persisted contract failures before making another LLM call."""
+
+        failed: list[dict[str, Any]] = []
+        threshold = max(1, int(max_attempts))
+        with self.store.lock():
+            data = self.store.read_json(
+                self.index_path,
+                {"schema_version": ARTIFACT_INBOX_SCHEMA_VERSION, "items": {}},
+            )
+            items = dict(data.get("items", {}))
+            for observation_id, item_value in items.items():
+                item = dict(item_value)
+                reason = str(item.get("last_error", ""))
+                if (
+                    item.get("workspace_id") != workspace_id
+                    or item.get("status") != "retryable"
+                    or int(item.get("attempts", 0) or 0) < threshold
+                    or not reason
+                    or transient_reason(reason)
+                ):
+                    continue
+                item.update(
+                    {
+                        "status": "failed",
+                        "not_before_epoch": 0,
+                        "updated_at": now_iso(),
+                    }
+                )
+                items[str(observation_id)] = item
+                failed.append(item)
+            if failed:
+                self.store.write_json(
+                    self.index_path,
+                    {**data, "updated_at": now_iso(), "items": items},
+                )
+                for item in failed:
+                    self.store.append_jsonl(
+                        self.journal_path,
+                        journal_record(item, "failed"),
+                    )
+        return len(failed)
+
     def continue_later(
         self,
         observation: dict[str, Any],
@@ -301,6 +378,17 @@ class ArtifactInbox:
             ]
         )
 
+    def failed_count(self, workspace_id: str = "") -> int:
+        data = self.store.read_json(self.index_path, {"items": {}})
+        return len(
+            [
+                item
+                for item in data.get("items", {}).values()
+                if (not workspace_id or item.get("workspace_id") == workspace_id)
+                and item.get("status") == "failed"
+            ]
+        )
+
 
 def safe_workspace_relative_path(workspace: WorkspaceRecord, raw_path: str) -> str:
     value = str(raw_path or "").strip().strip('"').strip("'")
@@ -327,6 +415,10 @@ def normalize_change_kind(value: str, exists: bool) -> str:
     normalized = aliases.get(normalized, normalized)
     if not exists:
         return "deleted"
+    if normalized == "deleted":
+        # Historical operations describe what happened then; the inbox must
+        # govern the file state that exists now.
+        return "modified"
     return normalized if normalized in {"created", "modified", "deleted", "unknown"} else "unknown"
 
 

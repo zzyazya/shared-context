@@ -25,6 +25,7 @@ from shared_context.contracts.models import (
     ProjectMaintainer,
     ProjectRecord,
 )
+from shared_context.contracts.paths import ContextPaths
 from shared_context.contracts.utils import sha256_text
 from shared_context.plugin.conversation_runtime import (
     validate_claimed_projection_envelope,
@@ -43,12 +44,17 @@ from shared_context.plugin.state import LocalState
 from shared_context.plugin.user_distillation.adapters import UserGeneratedAssetAdapter
 from shared_context.plugin.plugin_llm import PluginLLMError
 from shared_context.plugin.user_distillation.engine import (
+    ADMISSION_MAX_ANCHORS_PER_CALL,
+    ADMISSION_MAX_INPUT_TOKENS_PER_CALL,
+    DEEP_MAX_INPUT_TOKENS_PER_CALL,
     UserDistillationContinuationRequired,
     UserDistillationRouteEngine,
     admission_prompt_candidates,
     classify_user_route_failure,
+    deep_output_token_limit,
     engineering_safe_work_slices,
     safe_projection_payload,
+    user_request_input_limit,
     user_route_failure_detail_code,
 )
 from shared_context.plugin.user_distillation.admission import (
@@ -454,6 +460,27 @@ class DriftingCandidateTextLLM(MultiAnchorLLM):
         return result
 
 
+class InvalidOptionalRelationLLM(MultiAnchorLLM):
+    def deep_extract(
+        self,
+        payload: dict[str, Any],
+        *,
+        max_completion_tokens: int,
+    ) -> dict[str, Any]:
+        result = super().deep_extract(
+            payload,
+            max_completion_tokens=max_completion_tokens,
+        )
+        for card in result["cards"]:
+            card["relation_refs"] = [
+                {
+                    "relation_type": "method_uses_term",
+                    "target_ref": "invented-card-ref",
+                }
+            ]
+        return result
+
+
 class ExistingCandidateAggregationLLM(MultiAnchorLLM):
     def __init__(self) -> None:
         super().__init__()
@@ -771,7 +798,7 @@ def test_user_distillation_llm_uses_independent_background_timeout(
         "SHARED_CONTEXT_USER_DISTILLATION_LLM_TIMEOUT_SECONDS",
         raising=False,
     )
-    assert user_distillation_llm_timeout_seconds(8) == 120.0
+    assert user_distillation_llm_timeout_seconds(8) == 180.0
     assert user_distillation_llm_timeout_seconds(180) == 180.0
 
     monkeypatch.setenv(
@@ -783,7 +810,7 @@ def test_user_distillation_llm_uses_independent_background_timeout(
         "SHARED_CONTEXT_USER_DISTILLATION_LLM_TIMEOUT_SECONDS",
         "invalid",
     )
-    assert user_distillation_llm_timeout_seconds(8) == 120.0
+    assert user_distillation_llm_timeout_seconds(8) == 180.0
 
 
 def test_admission_strict_schema_closes_issued_short_aliases(
@@ -1302,6 +1329,10 @@ def test_artifact_admission_subunit_has_a_bounded_request_shape(
     engine, _repository, _runtime, _llm, _identity, _workspace = make_engine(
         tmp_path
     )
+    assert user_request_input_limit(
+        engine.store.paths,
+        ADMISSION_MAX_INPUT_TOKENS_PER_CALL,
+    ) == ADMISSION_MAX_INPUT_TOKENS_PER_CALL
     excerpt = ("这是人物方法材料，包含步骤、判断边界和质量门。" * 500)[:8_000]
     projection = safe_projection_payload(
         {
@@ -1374,7 +1405,7 @@ def test_artifact_admission_subunit_has_a_bounded_request_shape(
         "user_work_knowledge_admission_batch.v1",
         {"operation_id": "budget_a", **request},
         admission_schema(),
-    ) <= 22_000
+    ) <= ADMISSION_MAX_INPUT_TOKENS_PER_CALL
 
     for safe_slice in projection["safe_slices"]:
         window = {**projection, "safe_slices": [safe_slice]}
@@ -1392,7 +1423,7 @@ def test_artifact_admission_subunit_has_a_bounded_request_shape(
                 {"operation_id": "budget_a", **request},
                 admission_schema(),
             )
-            if input_tokens <= 22_000:
+            if input_tokens <= ADMISSION_MAX_INPUT_TOKENS_PER_CALL:
                 fitted = True
                 break
         assert fitted
@@ -1674,6 +1705,22 @@ def test_retry_clears_active_deferred_payload_and_keeps_typed_history(
     assert classify_user_route_failure(
         PluginLLMError("request_failed:ConnectionError")
     ) == ("provider", "llm_provider_unavailable")
+    structured_error = PluginLLMError(
+        "user_distillation_structured_output_invalid:"
+        "structured_output_incomplete:length"
+    )
+    assert classify_user_route_failure(structured_error) == (
+        "schema",
+        "provider_structured_output_invalid",
+    )
+    assert user_route_failure_detail_code(structured_error) == (
+        "structured_output_length"
+    )
+    assert user_route_failure_detail_code(
+        PluginLLMError(
+            "user_distillation_llm_request_failed:HTTPError:503"
+        )
+    ) == "provider_http_503"
     assert classify_user_route_failure(
         LLMQuotaExceeded("endpoint_daily_llm_call_quota_exhausted")
     ) == ("quota", "llm_quota_exceeded")
@@ -1690,6 +1737,28 @@ def test_retry_clears_active_deferred_payload_and_keeps_typed_history(
     assert classify_user_route_failure(
         LLMDeadlineExceeded("maintenance_llm_deadline_exhausted")
     ) == ("deadline", "llm_deadline_exceeded")
+
+
+def test_deep_output_limit_covers_multi_card_strict_shape(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv(
+        "SHARED_CONTEXT_USER_DISTILLATION_DEEP_OUTPUT_TOKENS",
+        raising=False,
+    )
+    assert deep_output_token_limit() == 8_000
+
+    monkeypatch.setenv(
+        "SHARED_CONTEXT_USER_DISTILLATION_DEEP_OUTPUT_TOKENS",
+        "20000",
+    )
+    assert deep_output_token_limit() == 12_000
+
+    monkeypatch.setenv("SHARED_CONTEXT_LLM_BUDGET_ENABLED", "true")
+    assert deep_output_token_limit(
+        ContextPaths(tmp_path / "local", tmp_path / "team")
+    ) == 4_000
 
 
 def test_deferred_processing_retains_bounded_validator_detail(
@@ -1902,7 +1971,7 @@ def test_due_drain_skips_discovery_and_reports_provider_deferred(
     )
 
 
-def test_due_drain_requeues_partial_admission_as_immediate_continuation(
+def test_due_drain_requeues_unfinished_route_stage_as_immediate_continuation(
     tmp_path: Path,
 ) -> None:
     engine, _repository, _runtime, llm, identity, workspace = make_engine(
@@ -1942,7 +2011,7 @@ def test_due_drain_requeues_partial_admission_as_immediate_continuation(
     runtime = DueRuntime(value)
     engine.conversation_runtime = runtime
     assert engine.durable_time_slice_seconds == 240.0
-    assert engine.durable_minimum_start_seconds == 125.0
+    assert engine.durable_minimum_start_seconds == 185.0
 
     result = engine.drain_due_work(
         identity,
@@ -1962,7 +2031,7 @@ def test_due_drain_requeues_partial_admission_as_immediate_continuation(
         "failed": 0,
     }
     assert result["continuations"][0]["continuation_reason"] == (
-        "admission_shards_remaining"
+        "deep_subunits_pending"
     )
     assert runtime.continuations[0]["retry_at"]
     assert runtime.deferrals == []
@@ -1971,7 +2040,7 @@ def test_due_drain_requeues_partial_admission_as_immediate_continuation(
         "continuation_pending"
     )
     assert "last_failure" not in processing["payload"]
-    assert llm.admission_calls == 3
+    assert llm.admission_calls == 2
     assert {
         str(engine.store.get_budget_reservation(reservation_id)["state"])
         for reservation_id, _limit in llm.admission_invocations
@@ -1980,7 +2049,7 @@ def test_due_drain_requeues_partial_admission_as_immediate_continuation(
         str(value["processing_unit_id"]),
         owner_user_id=identity.user_id,
         operation="admission_batch",
-    )) == 3
+    )) == 0
 
 
 def test_due_deep_subunit_progress_is_not_reported_as_quota(
@@ -2021,6 +2090,72 @@ def test_due_deep_subunit_progress_is_not_reported_as_quota(
     assert processing is not None
     assert processing["payload"]["attempt_status"] == "continuation_pending"
     assert "last_failure" not in processing["payload"]
+
+
+def test_unexpected_projection_failure_is_isolated_and_public_lease_is_deferred(
+    tmp_path: Path,
+) -> None:
+    engine, _repository, runtime, _llm, identity, workspace = make_engine(
+        tmp_path
+    )
+    value = numbered_projection(identity, workspace, 905)
+
+    @contextmanager
+    def projection_lease(*_args: Any, **_kwargs: Any):
+        yield lambda: None
+
+    runtime.projection_batch_lease = projection_lease  # type: ignore[attr-defined]
+
+    def fail_projection(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("unexpected_projection_bug")
+
+    engine.process_projection = fail_projection  # type: ignore[method-assign]
+
+    kind, result = engine._process_claimed_projection_outcome(
+        value,
+        principal=AuthenticatedPrincipal.from_identity(identity),
+        workspace=workspace,
+        policies=LocalPolicies(upload_enabled=False, distill_enabled=True),
+        cycle_id="unexpected-projection-cycle",
+        prepared_decisions=[],
+        execution_guard=lambda: None,
+    )
+
+    assert kind == "failed"
+    assert result["failure_class"] == "internal"
+    assert result["failure_code"] == "unexpected_projection_failure"
+    assert result["local_state_defer_recorded"] is True
+    assert len(runtime.deferrals) == 1
+    assert runtime.deferrals[0]["processing_unit_id"] == value[
+        "processing_unit_id"
+    ]
+
+
+def test_local_failure_journal_error_does_not_leave_public_projection_running(
+    tmp_path: Path,
+) -> None:
+    engine, _repository, runtime, _llm, identity, workspace = make_engine(
+        tmp_path
+    )
+    value = numbered_projection(identity, workspace, 909)
+
+    def fail_local_journal(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("local_journal_busy")
+
+    engine.store.mark_processing_deferred = fail_local_journal  # type: ignore[method-assign]
+
+    result = engine._defer_projection(
+        value,
+        principal=AuthenticatedPrincipal.from_identity(identity),
+        failure_class="provider",
+        failure_code="llm_provider_unavailable",
+    )
+
+    assert result["local_state_defer_recorded"] is False
+    assert len(runtime.deferrals) == 1
+    assert runtime.deferrals[0]["processing_unit_id"] == value[
+        "processing_unit_id"
+    ]
 
 
 def test_due_projection_runs_before_more_history_triage(
@@ -2193,6 +2328,10 @@ def test_due_drain_treats_short_start_window_as_continuation(
     )
     assert runtime.deferrals == []
     assert len(runtime.continuations) == 1
+    with sqlite3.connect(engine.store.db_path) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM budget_reservations"
+        ).fetchone()[0] == 0
 
 
 def test_route3_uses_owner_team_handbook_scope_without_project_scope(
@@ -2251,6 +2390,39 @@ def test_multi_anchor_window_uses_one_triage_and_one_deep_call(tmp_path: Path) -
     admissions = engine.store.find_admissions_by_source_projection(value["projection_digest"])
     assert {item["status"] for item in admissions} == {"admitted_work_candidate", "rejected"}
     assert any(item["reason"] == "private_life_content" for item in admissions)
+
+
+def test_invalid_optional_deep_relation_does_not_retry_valid_cards(
+    tmp_path: Path,
+) -> None:
+    engine, repository, runtime, _llm, identity, workspace = make_engine(
+        tmp_path
+    )
+    llm = InvalidOptionalRelationLLM()
+    engine.llm = llm
+    value = numbered_projection(identity, workspace, 920)
+    principal = AuthenticatedPrincipal.from_identity(identity)
+    prepared = engine._prepare_batch_admissions(
+        [value],
+        principal=principal,
+        workspace=workspace,
+        cycle_id="invalid-optional-relation-admission",
+    )
+
+    result = engine.process_projection(
+        value,
+        principal=principal,
+        workspace=workspace,
+        policies=LocalPolicies(upload_enabled=False),
+        cycle_id="invalid-optional-relation-deep",
+        prepared_decisions=prepared[value["projection_digest"]],
+    )
+
+    assert result["status"] == "formal_cards_created"
+    assert len(result["cards"]) == 2
+    assert llm.deep_calls == 1
+    assert len(repository.list_assets("user_distillation")) == 2
+    assert len(runtime.commits) == 1
 
 
 def test_repeated_admission_reuses_card_when_deep_model_changes_display_anchor(
@@ -2996,16 +3168,7 @@ def test_real_product_discussion_keeps_reusable_owner_principles_separate(
                     missing = ["transfer_safety"]
                     rejection = "none"
                 else:
-                    status = "rejected"
-                    card_types = []
-                    complete_types = []
-                    candidate = ""
-                    missing = []
-                    rejection = (
-                        "one_off_content_production"
-                        if "方案文档" in text
-                        else "project_fact_or_progress"
-                    )
+                    continue
                 transfer_safe = "transfer_safety" not in missing
                 anchors.append(
                     {
@@ -3084,7 +3247,7 @@ def test_real_product_discussion_keeps_reusable_owner_principles_separate(
     assert [item.status for item in prepared] == [
         "admitted_work_candidate",
         "admitted_work_candidate",
-        "admitted_work_candidate",
+        "unbound_work_candidate",
         "rejected",
         "rejected",
     ]
@@ -3137,9 +3300,10 @@ def test_oversized_claimed_admission_batch_makes_bounded_cross_cycle_progress(
         value["projection_digest"] for value in values
     }
     assert remaining == []
-    assert 3 < llm.admission_calls <= 12
+    assert llm.admission_calls == 3
     assert all(
-        count <= 8 for count in llm.admission_anchor_counts
+        count <= ADMISSION_MAX_ANCHORS_PER_CALL
+        for count in llm.admission_anchor_counts
     )
     with sqlite3.connect(engine.store.db_path) as connection:
         reservations = connection.execute(
@@ -3147,7 +3311,10 @@ def test_oversized_claimed_admission_batch_makes_bounded_cross_cycle_progress(
             "WHERE operation='admission_batch' ORDER BY created_at"
         ).fetchall()
     assert len(reservations) == llm.admission_calls
-    assert all(int(tokens) <= 22_000 for tokens, _state in reservations)
+    assert all(
+        int(tokens) <= ADMISSION_MAX_INPUT_TOKENS_PER_CALL
+        for tokens, _state in reservations
+    )
     assert {state for _tokens, state in reservations} == {"settled"}
 
 
@@ -3260,7 +3427,10 @@ def test_maximum_single_projection_is_full_text_sharded_without_material_loss(
             "WHERE operation='admission_batch'"
         ).fetchall()
     assert len(reservations) >= 2
-    assert all(int(row[0]) <= 48_000 for row in reservations)
+    assert all(
+        int(row[0]) <= ADMISSION_MAX_INPUT_TOKENS_PER_CALL
+        for row in reservations
+    )
 
 
 def test_large_first_projection_does_not_starve_later_small_projection(
@@ -3327,7 +3497,7 @@ def test_partial_admission_shards_replay_after_settlement_crash_without_recall(
     )
     value = numbered_projection(identity, workspace, 841)
     value["text"] = "".join(
-        "Unity 技术方法" + "甲" * 780 + "。" for _ in range(30)
+        "Unity 技术方法" + "甲" * 780 + "。" for _ in range(60)
     )
     principal = AuthenticatedPrincipal.from_identity(identity)
     first = engine._prepare_batch_admissions(
@@ -3559,7 +3729,10 @@ def test_maximum_legal_projection_deep_shards_converge_without_loss(
             "WHERE operation='deep_extraction'"
         ).fetchall()
     assert len(reservations) == len(deep_batches)
-    assert all(int(tokens) <= 48_000 for tokens, _state in reservations)
+    assert all(
+        int(tokens) <= DEEP_MAX_INPUT_TOKENS_PER_CALL
+        for tokens, _state in reservations
+    )
     assert {state for _tokens, state in reservations} == {"settled"}
     assert len(effects) == len(deep_batches)
     assert {state for state, _payload in effects} == {"compacted"}

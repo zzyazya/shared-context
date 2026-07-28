@@ -11,6 +11,7 @@ from typing import Any
 from urllib import request
 from urllib.error import HTTPError, URLError
 
+from ..contracts.http_client import read_json_response
 from ..contracts.structured_outputs import (
     StructuredOutputError,
     strict_object,
@@ -339,8 +340,13 @@ def plugin_extraction_json(task: str, payload: dict[str, Any], timeout: float | 
                 str(payload.get("operation_id", "")),
             )
             request_timeout = active_llm_timeout(configured_timeout)
+            started = time.monotonic()
             with request.urlopen(req, timeout=request_timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                data = read_json_response(
+                    resp,
+                    timeout_seconds=request_timeout,
+                    started_monotonic=started,
+                )
             return structured_output_from_chat_completion(data)
     except (
         LLMQuotaExceeded,

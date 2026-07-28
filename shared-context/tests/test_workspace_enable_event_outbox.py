@@ -73,9 +73,7 @@ def test_background_worker_delivers_workspace_event_to_subscribers(
         }
 
     monkeypatch.setattr(sidecar.event_dispatcher, "dispatch", dispatch)
-    drained = sidecar.drain_context_event_outbox_once(
-        respect_background_admission=False
-    )
+    drained = sidecar.drain_context_event_outbox_once()
 
     assert drained["status"] == "ok"
     assert drained["claimed_count"] == 1
@@ -89,6 +87,56 @@ def test_background_worker_delivers_workspace_event_to_subscribers(
         item["route_scope"]: item["delivery_status"]
         for item in stored["route_receipts"]
     } == {"route-a": "delivered", "route-b": "delivered"}
+
+
+def test_active_window_does_not_block_workspace_event_delivery(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    project = make_project(tmp_path)
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    setup = sidecar.setup_workspace(str(project), user_id="gz1270")
+    workspace = sidecar.state.find_workspace(workspace_path=project, exact=True)
+    assert workspace is not None
+    sidecar.window_activity.record(
+        workspace,
+        {
+            "window_id_hash": "active-window",
+            "agent_name": "codex",
+            "native_hook_event": "PreToolUse",
+            "observed_at": "2026-07-27T10:00:00+00:00",
+        },
+    )
+    assert sidecar.window_activity.background_admission(
+        workspace.workspace_id
+    )["allowed"] is False
+    observed = []
+
+    monkeypatch.setattr(
+        sidecar.event_dispatcher,
+        "dispatch",
+        lambda event, *_args, **_kwargs: (
+            observed.append(event.action)
+            or {
+                "status": "ok",
+                "routes_considered": [],
+                "routes_executed": 0,
+                "routes_failed": 0,
+                "routes_deferred": 0,
+                "routes_skipped": 0,
+                "route_results": [],
+                "skipped_routes": [],
+            }
+        ),
+    )
+
+    drained = sidecar.drain_context_event_outbox_once()
+    stored = sidecar.event_outbox.get(setup["event_delivery"]["event_id"])
+
+    assert drained["status"] == "ok"
+    assert observed == ["workspace_enabled"]
+    assert stored is not None
+    assert stored["delivery_status"] == "completed"
 
 
 def test_route_failure_is_retried_without_rolling_back_workspace(
@@ -120,9 +168,7 @@ def test_route_failure_is_retried_without_rolling_back_workspace(
             "skipped_routes": [],
         },
     )
-    drained = sidecar.drain_context_event_outbox_once(
-        respect_background_admission=False
-    )
+    drained = sidecar.drain_context_event_outbox_once()
 
     workspace = sidecar.state.find_workspace(
         workspace_path=project,
@@ -135,6 +181,44 @@ def test_route_failure_is_retried_without_rolling_back_workspace(
     assert stored is not None
     assert stored["delivery_status"] == "retryable"
     assert stored["pending_route_scopes"] == ["route-a"]
+
+
+def test_deterministic_route_failure_is_recorded_without_event_replay(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    project = make_project(tmp_path)
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    setup = sidecar.setup_workspace(str(project), user_id="gz1270")
+    monkeypatch.setattr(
+        sidecar.event_dispatcher,
+        "dispatch",
+        lambda *_args, **_kwargs: {
+            "status": "partial",
+            "routes_considered": ["route-a"],
+            "routes_executed": 0,
+            "routes_failed": 1,
+            "routes_deferred": 0,
+            "routes_skipped": 0,
+            "route_results": [
+                {
+                    "status": "error",
+                    "route_scope": "route-a",
+                    "reason": "ValueError:invalid_contract",
+                    "retry_required": False,
+                }
+            ],
+            "skipped_routes": [],
+        },
+    )
+
+    drained = sidecar.drain_context_event_outbox_once()
+    stored = sidecar.event_outbox.get(setup["event_delivery"]["event_id"])
+
+    assert drained["status"] == "ok"
+    assert stored is not None
+    assert stored["delivery_status"] == "completed"
+    assert stored["route_receipts"][0]["delivery_status"] == "failed"
 
 
 def test_same_enable_generation_is_idempotent_and_force_creates_new_event(
@@ -175,7 +259,6 @@ def test_real_routes_consume_workspace_enabled_only_during_background_drain(
     assert not (tmp_path / "home" / "runtime" / "route1_source_cursors.json").exists()
 
     drained = sidecar.drain_context_event_outbox_once(
-        respect_background_admission=False,
         include_route_details=True,
     )
     dispatch = drained["results"][0]["dispatch_result"]
@@ -231,7 +314,11 @@ def test_retry_delivery_targets_only_failed_route_scope(
             "routes_skipped": 0,
             "route_results": [
                 {"status": "ok", "route_scope": "route-a"},
-                {"status": "error", "route_scope": "route-b"},
+                {
+                    "status": "error",
+                    "route_scope": "route-b",
+                    "retry_required": True,
+                },
             ],
             "skipped_routes": [],
         },

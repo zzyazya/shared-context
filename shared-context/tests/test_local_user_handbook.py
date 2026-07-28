@@ -44,6 +44,51 @@ class UnknownCentral:
         return {"status": "unknown", "results": [], "count": 0}
 
 
+def test_local_index_preserves_short_title_ngrams_with_long_anchor() -> None:
+    content = _index_bytes(
+        OWNER,
+        [
+            {
+                "candidate_ref_id": "local:flow:1",
+                "owner_user_id": OWNER,
+                "resource_type": "user_lexicon_entry",
+                "title": "“硬切”与“阅读心流”",
+                "summary": "owner 使用阅读心流表达连贯且不跳跃的理解路径。",
+                "work_domain": "production_collaboration",
+                "candidate_anchor": (
+                    "硬切指仅按结构边界机械拆分材料却没有重新设计连贯的阅读路径"
+                    "阅读心流要求在不丢失原设计的前提下重新编排内容"
+                ),
+                "domain_tags": ["文档编排"],
+                "transferable_application_contexts": ["长文档拆分"],
+                "person_specific_delta": "owner 会额外检查阅读路径。",
+                "problem_types": ["阅读路径断裂"],
+                "question_types": ["interpret_expression"],
+                "future_use_questions": ["他说心流时是什么意思？"],
+                "governed_scope_refs": [],
+                "confirmation_state": "inferred",
+                "maintenance_state": "clean",
+                "method_components": [],
+                "local_resource_id": "lcard-flow",
+                "local_revision": 1,
+                "local_content_hash": sha256_text("flow"),
+                "updated_at": "2026-07-22T00:00:00+08:00",
+            }
+        ],
+    )
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.deserialize(content)
+        count = connection.execute(
+            "SELECT COUNT(*) FROM postings WHERE owner_user_id=? AND term=?",
+            (OWNER, "心流"),
+        ).fetchone()[0]
+    finally:
+        connection.close()
+
+    assert count == 1
+
+
 def _scope(sidecar: LocalSidecar, owner: str = OWNER) -> ScopeApplication:
     identity = sidecar.state.get_identity()
     assert identity is not None and identity.user_id == owner
@@ -582,7 +627,7 @@ def test_local_handbook_scope_partition_filters_before_candidate_budget(
     ]
 
 
-def test_local_handbook_v1_state_fails_closed_then_maintenance_rebuilds_v2(
+def test_local_handbook_v1_state_fails_closed_then_maintenance_rebuilds_v6(
     tmp_path: Path,
 ) -> None:
     sidecar = _sidecar(tmp_path)
@@ -610,7 +655,7 @@ def test_local_handbook_v1_state_fails_closed_then_maintenance_rebuilds_v2(
     assert unavailable["status"] == "unknown"
     assert unavailable["reason"] == "local_handbook_search_index_unavailable"
     assert maintained["status"] == "rebuilt"
-    assert maintained["schema_version"] == "local_user_handbook_index.v5"
+    assert maintained["schema_version"] == "local_user_handbook_index.v6"
     assert available["status"] == "ok"
 
 

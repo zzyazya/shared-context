@@ -10,6 +10,17 @@ from uuid import uuid4
 
 from ..plugin.sidecar import LocalSidecar
 from ..contracts.design_member import DESIGN_MEMBER_QUERY_MAX_CHARS
+from ..contracts.public_project_work import (
+    ATTENTION_MODES,
+    CATALOG_BUSINESS_LIFECYCLES,
+    CONTRIBUTOR_ROLES,
+    DELIVERY_SUBJECT_KINDS,
+    PARTICIPATION_MODES,
+    PUBLIC_PROJECT_WORK_OBSERVATION_SCHEMA,
+    PUBLIC_PROJECT_WORK_PARTICIPATION_SCHEMA,
+    PUBLIC_PROJECT_WORK_SELECTOR_VERSION,
+    PUBLIC_PROJECT_WORK_TARGET_SELECTOR_VERSION,
+)
 from ..contracts.query import SEARCH_QUERY_MAX_CHARS, SEARCH_QUERY_MAX_TERMS
 from ..contracts.utils import to_plain
 from ..version import __version__
@@ -142,6 +153,7 @@ def set_personal_permissions(
     blocked_patterns: list[str] | None = None,
     allowed_text_extensions: list[str] | None = None,
     max_read_bytes: int | None = None,
+    progress_participation: dict[str, Any] | None = None,
     dry_run: bool = False,
     confirmed_by_user: bool = False,
 ) -> dict[str, Any]:
@@ -163,8 +175,43 @@ def set_personal_permissions(
         blocked_patterns=blocked_patterns,
         allowed_text_extensions=allowed_text_extensions,
         max_read_bytes=max_read_bytes,
+        progress_participation=progress_participation,
         dry_run=dry_run,
         confirmed_by_user=confirmed_by_user,
+    )
+
+
+def get_public_project_work_context(
+    workspace_path: str = ".",
+    project_id: str = "",
+    query: str | None = None,
+    limit: int | None = None,
+    filters: dict[str, Any] | None = None,
+    operation: str = "context",
+    selector: dict[str, Any] | None = None,
+    start_line: int | None = None,
+    line_count: int | None = None,
+) -> dict[str, Any]:
+    return sidecar().get_public_project_work_context(
+        workspace_path,
+        project_id=project_id,
+        query=query,
+        limit=limit,
+        filters=filters,
+        operation=operation,
+        selector=selector,
+        start_line=start_line,
+        line_count=line_count,
+    )
+
+
+def submit_public_project_work_observation(
+    observation: dict[str, Any],
+    workspace_path: str = ".",
+) -> dict[str, Any]:
+    return sidecar().submit_public_project_work_observation(
+        observation,
+        workspace_path,
     )
 
 
@@ -609,6 +656,8 @@ def tool_registry() -> dict[str, Callable[..., dict[str, Any]]]:
         "setup_identity_tool": setup_identity,
         "setup_workspace_tool": setup_workspace,
         "set_personal_permissions_tool": set_personal_permissions,
+        "get_public_project_work_context_tool": get_public_project_work_context,
+        "submit_public_project_work_observation_tool": submit_public_project_work_observation,
         "run_context_trigger_tool": run_context_trigger,
         "inspect_background_recovery_tool": inspect_background_recovery,
         "confirm_background_recovery_tool": confirm_background_recovery,
@@ -646,12 +695,14 @@ def tool_descriptions() -> dict[str, str]:
         "ensure_workspace_ready_tool": "Read-only readiness check for the current Agent-opened project. Use only for governance flows that explicitly enable, refresh, index, or publish the current project. Do not call this before normal central search/recommend/read usage; those only require identity. It never writes state. If status is identity_required for a usage-only flow, prefer setup_identity_tool; for an explicit project-enable flow, ask for gz#### user_id and then call setup_workspace_tool.",
         "setup_identity_tool": "Use to create the immutable local owner/team identity, or later update only its display name, for usage-side central search and reads. A different owner or team requires a separate local state; this endpoint is never silently rebound. This writes identity/device state and owner endpoint registration only; it does not enable, index, publish, or govern the current project.",
         "setup_workspace_tool": "Enable the current Agent-opened directory as a private local workspace after the user_id is known. This writes only the local workspace fact and a durable workspace_enabled event, then returns without waiting for any Route, project index, or central convergence. Independent background consumers handle subscriptions and retries. It does not promote to a Git/SVN root and does not create a public project. workspace_path must be the business project the user has open; confirmed_by_user should be true only after the user has accepted this workspace path.",
-        "set_personal_permissions_tool": "Use to view, preview, or update the current user's shared-context permissions in Agent chat. Most fields are LocalPolicies on this machine. distill_enabled is the Route 3 master permission: enabling it allows automatic distillation and makes clean formal cards visible to the authenticated team; disabling it immediately blocks non-owner Handbook search and exact reads. It does not change team roles, project maintainers, or central resource ACL records. Other fields control local routing, publishing, Team Broker participation, owner read-through, workspace/Artifact indexing, snapshot fallback, authorized personal roots, text extensions, and per-response read page size. max_read_bytes never limits total authorized file visibility. For any real mutation, first explain changed_fields to the user and call again with confirmed_by_user=true; use dry_run=true for a preview.",
+        "set_personal_permissions_tool": "Use to view, preview, or update the current user's shared-context permissions in Agent chat. Most fields are LocalPolicies on this machine. progress_participation is different: it is a closed, self-only project grant stored centrally, defaults to explicit_only, and only background_contribution with declared contribute/verify attention modes permits ongoing local-source observation for that public project. disabled revokes that participation. distill_enabled is the Route 3 master permission: enabling it allows automatic distillation and makes clean formal cards visible to the authenticated team; disabling it immediately blocks non-owner Handbook search and exact reads. This tool never changes team roles, project maintainers, another user's grant, or central resource ACL records. Other fields control local routing, publishing, Team Broker participation, owner read-through, workspace/Artifact indexing, snapshot fallback, authorized personal roots, text extensions, and per-response read page size. max_read_bytes never limits total authorized file visibility. For any real mutation, first explain changed_fields to the user and call again with confirmed_by_user=true; use dry_run=true for a preview.",
+        "get_public_project_work_context_tool": "Read the current public project's role-aware Work Catalog, relevant Work Packages, pending proposals or clarifications, verification state, and exact public_project_work_selector.v1 values. Use before discussing project scope, assignments, progress, blockers, testing, acceptance, pause/resume/cancel/supersede, or completion. operation=context performs bounded project query and supports closed engineering filters for workstream, milestone, Feature, Work Package, owner, role, status, lifecycle, freshness, and dependency; stable IDs are exact strong matches. Exact read operations require copying the complete selector unchanged and do not accept filters. Scope, ACL, Catalog, Note, Feature-input, or frozen object-read material changes fail closed; an unrelated generation change does not silently advance the selected object. This tool never returns raw chats, reasoning, local paths, diffs, commands, or full test logs.",
+        "submit_public_project_work_observation_tool": "Submit one explicit bounded public-project work observation already stated by the current user in this Agent turn. The observation must be exactly one closed branch: catalog_change, work_package_contribution, or verification_attestation. Transport supplies the authenticated actor, endpoint, team, and roles; never include identity fields in the body. Catalog changes require maintainer authority and exact Catalog CAS. Contributions copy the returned submission_target_selector for a Work Package. Verification targets either a Feature or Work Package, copies that object's returned submission_target_selector plus verification_revision as expected_verification_revision, and requires authorized tester/acceptance authority, required checks, and an independent delivery_subject_selector. This call is not a ContextEvent and does not enable ongoing background contribution.",
         "run_context_trigger_tool": "Run one explicit shared-context trigger. Use explicit_refresh when the user or Agent asks to refresh project context, and service_reconcile for low-frequency Sidecar startup/recovery compensation across enabled workspaces. Observed-context events such as agent_window_long_silence_observed enter through the generic event pipeline rather than this manual trigger tool. This does not watch files, does not poll continuously, and does not enable a workspace; call setup_workspace_tool first when the workspace is not ready.",
         "inspect_background_recovery_tool": "Use to inspect the opaque fail-closed window/guard targets that currently prevent automatic background work in one enabled workspace. It returns no native identifiers or chat text and never changes liveness. Call it before asking the user whether a crashed or stale Agent window has really ended.",
         "confirm_background_recovery_tool": "Use to resolve exactly one opaque unknown window or permanent anonymous operation guard only after the user explicitly confirms that the old Agent operation ended. Copy the exact target fields from inspect_background_recovery_tool, provide a reason, and set confirmed_by_user=true. It rejects known-active work, is audited, and is not a TTL cleanup or Route-specific control.",
         "get_background_recovery_status_tool": "Use to read the durable local receipt for one exact background recovery id after a lost response or retry. It is owner-local, returns no chat text, never changes window state, and cannot be used to clear another target.",
-        "recommend_context_resources_tool": "Recommend visible Context Resource Manifests for a specific task/query. Use when the user asks whether there is an available workflow, skill, rule, method, teammate resource, example, demo flow, reusable context, or current design方案, including Chinese requests like “有没有做 demo 的工作流” and “有没有 AIMC2 的设计方案”. Requires shared-context identity but does not require the current project to be enabled; workspace_path is optional relevance context only. Returns metadata, summaries, reasons, and resource_id values only; never returns raw source text. A top-level design_artifact may include design_artifact_members: report it as one current design object plus its current/candidate subplans, not as “only one document”. Each Artifact member carries its own exact_selector. If a member also has preferred_read.read_path=local_agent_file_tools_preferred, inspect/read its local_artifact_view_id to obtain the authorized native path and use Agent file tools; otherwise load the member cview with read_context_resource_tool and its exact_selector. For “为什么/如何迭代/为何改动”, prefer a matching design_evolution result; canonical revision numbers describe Central registration, never source-design history. source_observed_at and central_indexed_at are distinct and must not be described as the source document's update time. Show candidates for the user/Agent to choose, then progressively load only what the task needs.",
+        "recommend_context_resources_tool": "Recommend visible Context Resource Manifests for a specific task/query. Use when the user asks whether there is an available workflow, skill, rule, method, teammate resource, example, demo flow, reusable context, or current design方案, including Chinese requests like “有没有做 demo 的工作流” and “有没有 AIMC2 的设计方案”. Requires shared-context identity but does not require the current project to be enabled; workspace_path is optional relevance context only. Returns metadata, summaries, reasons, and resource_id values only; never returns raw source text. Design results are folded by governed scope + design_object_key: the query-ranked current spec or evolution stays primary and same-object current/local/canonical resources appear in related_design_resources with their own exact selectors; treat them as complementary views, not competing designs. A top-level design_artifact may include design_artifact_members: report it as one current design object plus its current/candidate subplans, not as “only one document”. Each Artifact member carries its own exact_selector. If a member also has preferred_read.read_path=local_agent_file_tools_preferred, inspect/read its local_artifact_view_id to obtain the authorized native path and use Agent file tools; otherwise load the member cview with read_context_resource_tool and its exact_selector. For “为什么/如何迭代/为何改动”, prefer a matching design_evolution result; canonical revision numbers describe Central registration, never source-design history. source_observed_at and central_indexed_at are distinct and must not be described as the source document's update time. Show candidates for the user/Agent to choose, then progressively load only what the task needs.",
         "list_context_resources_tool": "List visible Context Resource Manifests with optional query/scope filters. Use for browsing or debugging available resources, not for loading content. It does not reindex and never returns raw source text or private locators. Prefer recommend_context_resources_tool when the user has a concrete task intent.",
         "inspect_user_context_tool": "Inspect one gz#### user's visible shared-context footprint across Generic resources, Artifact contributions, Design canonicals, and compact User Handbook cards. Use when the user asks what projects/resources/capabilities or reusable working knowledge a teammate has, such as “gz1188 这个用户有什么项目”. Requires identity but does not require the current project to be enabled. Every plane uses bounded permission-partitioned recall and authoritative ACL rechecks; permission-hidden resources, projects, titles, and counts are not disclosed. Handbook cards return a dedicated handbook_read_selector for the specialized exact-read tool, never a generic resource selector.",
         "search_user_handbook_tool": "Search User Collaboration Handbooks for owner-specific work terminology, judgment criteria, reusable methods, or collaboration protocols. Set owner_user_id for questions such as “他所说的心流是什么意思” or “他怎样设计 Unity 架构来减少 Bug”; leave it empty only for a real cross-member question such as “团队里谁共享过这类方法”. This is not a general user profile or personality search. Results may be system-inferred from repeated owner-directed workflows or observed patterns; use the returned claim basis, inferred marker, confidence, scope, and boundaries instead of requiring owner confirmation. It returns only ACL-filtered exact card revisions and compact component contracts, never raw evidence. If status is unknown, report insufficient evidence and use clarification_questions rather than inventing an answer.",
@@ -1376,6 +1427,972 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
             "additionalProperties": False,
         }
 
+    progress_safe_id = {
+        "type": "string",
+        "pattern": r"^[A-Za-z0-9][A-Za-z0-9._-]{0,191}$",
+    }
+    progress_safe_id_or_empty = {
+        "type": "string",
+        "pattern": r"^(?:|[A-Za-z0-9][A-Za-z0-9._-]{0,191})$",
+    }
+    progress_digest = {
+        "type": "string",
+        "pattern": r"^sha256:[0-9a-f]{64}$",
+    }
+    progress_digest_or_empty = {
+        "type": "string",
+        "pattern": r"^(?:|sha256:[0-9a-f]{64})$",
+    }
+
+    def progress_text(
+        *,
+        maximum: int = 24_000,
+        nonempty: bool = False,
+    ) -> dict[str, Any]:
+        value: dict[str, Any] = {
+            "type": "string",
+            "maxLength": maximum,
+        }
+        if nonempty:
+            value["minLength"] = 1
+            value["pattern"] = r"\S"
+        return value
+
+    def progress_opaque_locator(*, maximum: int = 512) -> dict[str, Any]:
+        return {
+            **progress_text(maximum=maximum, nonempty=True),
+            "not": {
+                "pattern": r"^\s*(?:[/\\]|[Ff][Ii][Ll][Ee]:|[A-Za-z]:[/\\])"
+            },
+        }
+
+    def progress_timestamp() -> dict[str, Any]:
+        return {
+            **progress_text(maximum=128, nonempty=True),
+            "format": "date-time",
+            "pattern": r"(?:Z|[+-]\d{2}:\d{2})$",
+        }
+
+    def progress_string_array(
+        *,
+        enum: list[str] | None = None,
+        min_items: int = 0,
+    ) -> dict[str, Any]:
+        item: dict[str, Any] = {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+        }
+        if enum is not None:
+            item["enum"] = enum
+        return {
+            "type": "array",
+            "items": item,
+            "minItems": min_items,
+            "maxItems": 100,
+            "uniqueItems": True,
+        }
+
+    progress_evidence_ref = schema(
+        {
+            "evidence_ref": progress_opaque_locator(),
+            "evidence_kind": progress_text(maximum=128, nonempty=True),
+            "digest": progress_digest,
+            "observed_at": progress_timestamp(),
+            "coverage": progress_string_array(),
+        },
+        [
+            "evidence_ref",
+            "evidence_kind",
+            "digest",
+            "observed_at",
+            "coverage",
+        ],
+    )
+    progress_evidence_refs = {
+        "type": "array",
+        "items": progress_evidence_ref,
+        "maxItems": 100,
+    }
+    progress_foreground_source = schema(
+        {
+            "source_kind": {"const": "authenticated_mcp"},
+            "source_id": progress_opaque_locator(),
+            "source_revision": progress_text(maximum=512, nonempty=True),
+            "source_hash": progress_digest,
+            "occurred_at": progress_timestamp(),
+            "risk_flags": progress_string_array(),
+        },
+        [
+            "source_kind",
+            "source_id",
+            "source_revision",
+            "source_hash",
+            "occurred_at",
+            "risk_flags",
+        ],
+    )
+    progress_target_selector_common = {
+            "selector_version": {
+                "const": PUBLIC_PROJECT_WORK_TARGET_SELECTOR_VERSION
+            },
+            "project_id": progress_safe_id,
+            "governed_scope_ref": progress_text(maximum=512, nonempty=True),
+            "acl_version": integer_prop("Exact governed-scope ACL version.", minimum=1),
+            "lifecycle_epoch": integer_prop("Exact governed-scope lifecycle epoch.", minimum=1),
+            "catalog_revision": integer_prop("Exact Work Catalog revision.", minimum=1),
+            "feature_id": progress_safe_id,
+    }
+    progress_work_package_target_selector = schema(
+        {
+            **progress_target_selector_common,
+            "work_package_id": progress_safe_id,
+        },
+        [*progress_target_selector_common, "work_package_id"],
+    )
+    progress_feature_target_selector = schema(
+        {
+            **progress_target_selector_common,
+            "work_package_id": {"const": ""},
+        },
+        [*progress_target_selector_common, "work_package_id"],
+    )
+    progress_verification_target_selector = {
+        "oneOf": [
+            progress_feature_target_selector,
+            progress_work_package_target_selector,
+        ]
+    }
+    progress_delivery_subject_selector = schema(
+        {
+            "subject_kind": {
+                "type": "string",
+                "enum": sorted(DELIVERY_SUBJECT_KINDS),
+            },
+            "subject_id": progress_opaque_locator(),
+            "subject_revision": progress_text(maximum=512, nonempty=True),
+            "subject_digest": progress_digest_or_empty,
+            "source_system": progress_text(maximum=128, nonempty=True),
+            "observed_at": progress_timestamp(),
+        },
+        [
+            "subject_kind",
+            "subject_id",
+            "subject_revision",
+            "subject_digest",
+            "source_system",
+            "observed_at",
+        ],
+    )
+    progress_check_result = schema(
+        {
+            "check_id": progress_safe_id,
+            "result": {"type": "string", "enum": ["passed", "failed"]},
+            "summary": progress_text(),
+            "evidence_refs": progress_evidence_refs,
+        },
+        ["check_id", "result", "summary", "evidence_refs"],
+    )
+    progress_required_check = schema(
+        {
+            "check_id": progress_safe_id,
+            "title": progress_text(nonempty=True),
+        },
+        ["check_id", "title"],
+    )
+    progress_delivery_subject_policy = schema(
+        {
+            "allowed_subject_kinds": progress_string_array(
+                enum=sorted(DELIVERY_SUBJECT_KINDS), min_items=1
+            ),
+            "require_subject_digest": {"type": "boolean"},
+        },
+        ["allowed_subject_kinds", "require_subject_digest"],
+    )
+
+    def progress_verification_policy(target_kind: str) -> dict[str, Any]:
+        full_properties: dict[str, Any] = {
+            "verification_kind": {
+                "type": "string",
+                "enum": [
+                    "automated_test",
+                    "manual_test",
+                    "integration_test",
+                    "acceptance",
+                ],
+            },
+            "required_checks": {
+                "type": "array",
+                "items": progress_required_check,
+                "minItems": 1,
+                "maxItems": 100,
+            },
+            "verification_owner_user_ids": progress_string_array(),
+            "verification_role": {
+                "type": "string",
+                "enum": ["", "tester", "acceptance_owner"],
+            },
+            "authorized_result_sources": {
+                "type": "array",
+                "items": {"const": "authenticated_mcp_attestation"},
+                "minItems": 1,
+                "maxItems": 1,
+                "uniqueItems": True,
+            },
+            "pass_condition": {"const": "all_required_checks_pass"},
+            "delivery_subject_policy": progress_delivery_subject_policy,
+        }
+        def full_schema(
+            properties: Mapping[str, Any],
+            *,
+            verification_role_required: bool = False,
+        ) -> dict[str, Any]:
+            result = {
+                **schema(properties, list(properties)),
+                "anyOf": [
+                    {
+                        "properties": {
+                            "verification_owner_user_ids": {"minItems": 1}
+                        }
+                    },
+                    {
+                        "properties": {
+                            "verification_role": {
+                                "enum": [
+                                    "tester",
+                                    "acceptance_owner",
+                                ]
+                            }
+                        }
+                    },
+                ],
+            }
+            if verification_role_required:
+                result.pop("anyOf")
+                result["properties"]["verification_role"] = {
+                    "type": "string",
+                    "enum": ["tester", "acceptance_owner"],
+                }
+            return result
+
+        if target_kind == "work_package":
+            return full_schema(full_properties)
+        additional_properties = {
+            **full_properties,
+            "aggregation_mode": {"const": "additional_required_checks"},
+        }
+        return {
+            "oneOf": [
+                schema(
+                    {
+                        "aggregation_mode": {
+                            "const": "derived_from_required_work_packages"
+                        }
+                    },
+                    ["aggregation_mode"],
+                ),
+                full_schema(
+                    additional_properties,
+                    verification_role_required=True,
+                ),
+            ]
+        }
+
+    progress_stage = schema(
+        {
+            "stage_id": progress_safe_id,
+            "title": progress_text(nonempty=True),
+            "sequence": integer_prop("Stable positive stage order.", minimum=1),
+        },
+        ["stage_id", "title", "sequence"],
+    )
+    progress_bound_document_ref = schema(
+        {
+            "document_ref": progress_text(maximum=512, nonempty=True),
+            "document_revision": progress_text(maximum=512, nonempty=True),
+            "content_hash": progress_digest,
+            "document_role": progress_text(maximum=128, nonempty=True),
+        },
+        [
+            "document_ref",
+            "document_revision",
+            "content_hash",
+            "document_role",
+        ],
+    )
+    progress_catalog_set_fields: dict[str, dict[str, Any]] = {
+        "workstream": {
+            "title": progress_text(),
+            "aliases": progress_string_array(),
+            "goal_and_boundary": progress_text(),
+            "milestone_id": progress_safe_id_or_empty,
+            "planned_start": progress_text(maximum=128),
+            "planned_end": progress_text(maximum=128),
+            "business_lifecycle": {
+                "type": "string",
+                "enum": sorted(CATALOG_BUSINESS_LIFECYCLES),
+            },
+        },
+        "feature": {
+            "workstream_id": progress_safe_id_or_empty,
+            "title": progress_text(),
+            "aliases": progress_string_array(),
+            "goal_and_boundary": progress_text(),
+            "milestone_id": progress_safe_id_or_empty,
+            "module_id": progress_safe_id_or_empty,
+            "area": progress_text(),
+            "release": progress_text(),
+            "planned_start": progress_text(maximum=128),
+            "planned_end": progress_text(maximum=128),
+            "primary_owner_user_id": progress_safe_id_or_empty,
+            "participant_user_ids": progress_string_array(),
+            "coordinator_user_ids": progress_string_array(),
+            "dependency_feature_ids": progress_string_array(),
+            "business_lifecycle": {
+                "type": "string",
+                "enum": sorted(CATALOG_BUSINESS_LIFECYCLES),
+            },
+            "current_stage_id": progress_safe_id_or_empty,
+            "verification_policy": progress_verification_policy("feature"),
+        },
+        "work_package": {
+            "title": progress_text(),
+            "aliases": progress_string_array(),
+            "goal_and_boundary": progress_text(),
+            "planned_start": progress_text(maximum=128),
+            "planned_end": progress_text(maximum=128),
+            "primary_owner_user_id": progress_safe_id_or_empty,
+            "contributor_user_ids": progress_string_array(),
+            "reviewer_user_ids": progress_string_array(),
+            "tester_user_ids": progress_string_array(),
+            "acceptance_owner_user_ids": progress_string_array(),
+            "dependency_work_package_ids": progress_string_array(),
+            "required": {"type": "boolean"},
+            "business_lifecycle": {
+                "type": "string",
+                "enum": sorted(CATALOG_BUSINESS_LIFECYCLES),
+            },
+            "current_stage_id": progress_safe_id_or_empty,
+            "stages": {
+                "type": "array",
+                "items": progress_stage,
+                "maxItems": 100,
+            },
+            "bound_development_document_refs": {
+                "type": "array",
+                "items": progress_bound_document_ref,
+                "maxItems": 100,
+            },
+            "verification_policy": progress_verification_policy(
+                "work_package"
+            ),
+        },
+    }
+
+    def progress_catalog_patch(target_kind: str) -> dict[str, Any]:
+        set_fields = {
+            "type": "object",
+            "properties": progress_catalog_set_fields[target_kind],
+            "minProperties": 1,
+            "additionalProperties": False,
+        }
+        upsert_properties = dict(
+            progress_catalog_set_fields[target_kind]
+        )
+        upsert_properties["title"] = progress_text(nonempty=True)
+        upsert_required = ["title"]
+        if target_kind == "feature":
+            upsert_properties["goal_and_boundary"] = progress_text(
+                nonempty=True
+            )
+            upsert_required.extend(
+                ["goal_and_boundary", "verification_policy"]
+            )
+        elif target_kind == "work_package":
+            upsert_properties["goal_and_boundary"] = progress_text(
+                nonempty=True
+            )
+            upsert_properties["primary_owner_user_id"] = progress_safe_id
+            upsert_required.extend(
+                ["goal_and_boundary", "primary_owner_user_id"]
+            )
+        upsert_set_fields = {
+            **set_fields,
+            "properties": upsert_properties,
+            "required": upsert_required,
+        }
+        if target_kind == "feature":
+            upsert_set_fields["allOf"] = [
+                {
+                    "if": {
+                        "properties": {
+                            "business_lifecycle": {"const": "active"}
+                        },
+                        "required": ["business_lifecycle"],
+                    },
+                    "then": {
+                        "properties": {
+                            "primary_owner_user_id": progress_safe_id
+                        },
+                        "required": ["primary_owner_user_id"],
+                    },
+                }
+            ]
+        return {
+            "oneOf": [
+                schema(
+                    {
+                        "change_kind": {"const": "upsert"},
+                        "set_fields": upsert_set_fields,
+                    },
+                    ["change_kind", "set_fields"],
+                ),
+                schema(
+                    {
+                        "change_kind": {"const": "patch"},
+                        "set_fields": set_fields,
+                    },
+                    ["change_kind", "set_fields"],
+                ),
+            ]
+        }
+
+    progress_catalog_targets = {
+        "workstream": schema(
+            {
+                "target_kind": {"const": "workstream"},
+                "workstream_id": progress_safe_id,
+                "feature_id": {"const": ""},
+                "work_package_id": {"const": ""},
+            },
+            ["target_kind", "workstream_id", "feature_id", "work_package_id"],
+        ),
+        "feature": schema(
+            {
+                "target_kind": {"const": "feature"},
+                "workstream_id": progress_safe_id_or_empty,
+                "feature_id": progress_safe_id,
+                "work_package_id": {"const": ""},
+            },
+            ["target_kind", "workstream_id", "feature_id", "work_package_id"],
+        ),
+        "work_package": schema(
+            {
+                "target_kind": {"const": "work_package"},
+                "workstream_id": {"const": ""},
+                "feature_id": progress_safe_id,
+                "work_package_id": progress_safe_id,
+            },
+            ["target_kind", "workstream_id", "feature_id", "work_package_id"],
+        ),
+    }
+    progress_observation_common = {
+        "observation_schema": {"const": PUBLIC_PROJECT_WORK_OBSERVATION_SCHEMA},
+        "observation_id": progress_safe_id,
+        "payload_hash": progress_digest,
+        "project_id": progress_safe_id,
+        "governed_scope_ref": progress_text(maximum=512, nonempty=True),
+        "expected_acl_version": integer_prop("Exact governed-scope ACL version.", minimum=1),
+        "observed_scope_lifecycle_epoch": integer_prop("Exact governed-scope lifecycle epoch.", minimum=1),
+    }
+    progress_observation_common_required = list(progress_observation_common)
+
+    progress_catalog_observation_properties = {
+        **progress_observation_common,
+        "observation_kind": {"const": "catalog_change"},
+        "expected_catalog_revision": integer_prop(
+            "Exact Catalog CAS revision; zero only for a new Catalog.",
+            minimum=0,
+        ),
+        "source_proposal_id": progress_safe_id_or_empty,
+        "target": {
+            "oneOf": [
+                progress_catalog_targets["workstream"],
+                progress_catalog_targets["feature"],
+                progress_catalog_targets["work_package"],
+            ]
+        },
+        "patch": {"type": "object"},
+        "source": progress_foreground_source,
+    }
+    progress_catalog_observation = schema(
+        progress_catalog_observation_properties,
+        list(progress_catalog_observation_properties),
+    )
+    progress_catalog_observation["allOf"] = [
+        {
+            "if": {
+                "properties": {
+                    "target": {
+                        "properties": {
+                            "target_kind": {"const": target_kind}
+                        },
+                        "required": ["target_kind"],
+                    }
+                }
+            },
+            "then": {
+                "properties": {
+                    "patch": progress_catalog_patch(target_kind)
+                }
+            },
+        }
+        for target_kind in ("workstream", "feature", "work_package")
+    ]
+
+    progress_contribution_properties = {
+        **progress_observation_common,
+        "observation_kind": {"const": "work_package_contribution"},
+        "catalog_revision": integer_prop("Exact current Catalog revision.", minimum=1),
+        "target_selector": progress_work_package_target_selector,
+        "contributor_role": {
+            "type": "string",
+            "enum": sorted(CONTRIBUTOR_ROLES),
+        },
+        "observed_stage": progress_text(),
+        "understanding_delta": progress_text(),
+        "approach_delta": progress_text(),
+        "execution_plan_delta": progress_text(),
+        "progress_delta": progress_text(),
+        "blocker_delta": progress_text(),
+        "next_action_delta": progress_text(),
+        "completion_claim": {"type": "boolean"},
+        "verification_claim": progress_text(),
+        "evidence_refs": progress_evidence_refs,
+        "source": progress_foreground_source,
+    }
+    progress_contribution_observation = schema(
+        progress_contribution_properties,
+        list(progress_contribution_properties),
+    )
+    progress_nonblank_text = {
+        **progress_text(nonempty=True),
+        "pattern": r".*\S.*",
+    }
+    progress_contribution_observation["anyOf"] = [
+        {"properties": {field: progress_nonblank_text}}
+        for field in (
+            "observed_stage",
+            "understanding_delta",
+            "approach_delta",
+            "execution_plan_delta",
+            "progress_delta",
+            "blocker_delta",
+            "next_action_delta",
+            "verification_claim",
+        )
+    ] + [
+        {"properties": {"completion_claim": {"const": True}}},
+        {"properties": {"evidence_refs": {"minItems": 1}}},
+    ]
+    progress_contribution_observation["allOf"] = [
+        {
+            "if": {
+                "properties": {
+                    "contributor_role": {
+                        "enum": ["acceptance_owner", "tester"]
+                    }
+                },
+                "required": ["contributor_role"],
+            },
+            "then": {
+                "properties": {
+                    "observed_stage": {"const": ""},
+                    "understanding_delta": {"const": ""},
+                    "approach_delta": {"const": ""},
+                    "execution_plan_delta": {"const": ""},
+                    "progress_delta": {"const": ""},
+                    "blocker_delta": {"const": ""},
+                    "next_action_delta": {"const": ""},
+                    "completion_claim": {"const": False},
+                    "verification_claim": progress_nonblank_text,
+                }
+            },
+        }
+    ]
+
+    progress_verification_observation_properties = {
+        **progress_observation_common,
+        "observation_kind": {"const": "verification_attestation"},
+        "catalog_revision": integer_prop("Exact current Catalog revision.", minimum=1),
+        "expected_verification_revision": integer_prop(
+            "Exact Verification CAS revision; zero before the first attestation.",
+            minimum=0,
+        ),
+        "target_selector": progress_verification_target_selector,
+        "attestation_action": {
+            "type": "string",
+            "enum": ["attest", "withdraw"],
+        },
+        "supersedes_attestation_id": progress_safe_id_or_empty,
+        "check_results": {
+            "type": "array",
+            "items": progress_check_result,
+            "minItems": 0,
+            "maxItems": 100,
+        },
+        "delivery_subject_selector": progress_delivery_subject_selector,
+        "result_source": schema(
+            {
+                "source_kind": {
+                    "const": "authenticated_mcp_attestation"
+                },
+            "source_ref": progress_opaque_locator(),
+            },
+            ["source_kind", "source_ref"],
+        ),
+        "occurred_at": progress_timestamp(),
+    }
+    progress_verification_observation = schema(
+        progress_verification_observation_properties,
+        list(progress_verification_observation_properties),
+    )
+    progress_verification_observation["allOf"] = [
+        {
+            "if": {
+                "properties": {
+                    "attestation_action": {"const": "attest"}
+                }
+            },
+            "then": {
+                "properties": {
+                    "check_results": {"minItems": 1}
+                }
+            },
+            "else": {
+                "properties": {
+                    "supersedes_attestation_id": progress_safe_id
+                }
+            },
+        }
+    ]
+
+    progress_observation = {
+        "description": "Exactly one recursively closed authenticated public-project work observation. Transport identity fields are never accepted in this body.",
+        "oneOf": [
+            progress_catalog_observation,
+            progress_contribution_observation,
+            progress_verification_observation,
+        ],
+    }
+    progress_participation = schema(
+        {
+            "participation_schema": {
+                "const": PUBLIC_PROJECT_WORK_PARTICIPATION_SCHEMA
+            },
+            "project_id": progress_safe_id,
+            "governed_scope_ref": progress_text(maximum=512, nonempty=True),
+            "expected_acl_version": integer_prop("Exact governed-scope ACL version.", minimum=1),
+            "observed_scope_lifecycle_epoch": integer_prop("Exact governed-scope lifecycle epoch.", minimum=1),
+            "participation_mode": {
+                "type": "string",
+                "enum": sorted(PARTICIPATION_MODES),
+                "default": "explicit_only",
+            },
+            "allowed_attention_modes": progress_string_array(
+                enum=sorted(ATTENTION_MODES)
+            ),
+            "expected_grant_revision": integer_prop(
+                "Exact self-owned Participation grant CAS revision.",
+                minimum=0,
+            ),
+        },
+        [
+            "participation_schema",
+            "project_id",
+            "governed_scope_ref",
+            "expected_acl_version",
+            "observed_scope_lifecycle_epoch",
+            "participation_mode",
+            "allowed_attention_modes",
+            "expected_grant_revision",
+        ],
+    )
+    progress_participation["allOf"] = [
+        {
+            "if": {
+                "properties": {
+                    "participation_mode": {"const": "background_contribution"}
+                }
+            },
+            "then": {
+                "properties": {
+                    "allowed_attention_modes": {"minItems": 1}
+                }
+            },
+            "else": {
+                "properties": {
+                    "allowed_attention_modes": {"maxItems": 0}
+                }
+            },
+        }
+    ]
+
+    progress_selector_common = {
+        "selector_version": {"const": PUBLIC_PROJECT_WORK_SELECTOR_VERSION},
+        "project_id": progress_safe_id,
+        "governed_scope_ref": progress_text(maximum=512, nonempty=True),
+        "acl_version": integer_prop("Exact governed-scope ACL version.", minimum=1),
+        "lifecycle_epoch": integer_prop("Exact governed-scope lifecycle epoch.", minimum=1),
+        "catalog_revision": integer_prop("Exact Catalog revision.", minimum=0),
+        "query_view_generation": integer_prop("Exact Progress query generation.", minimum=1),
+        "object_read_digest": {
+            **progress_digest,
+            "description": "Digest of the immutable exact-read material.",
+        },
+    }
+
+    def progress_read_selector(
+        kind: str,
+        *,
+        note_available: bool | None = None,
+    ) -> dict[str, Any]:
+        properties: dict[str, Any] = {
+            **progress_selector_common,
+            "object_kind": {"const": kind},
+            "feature_id": (
+                {"const": ""} if kind == "catalog" else progress_safe_id
+            ),
+            "work_package_id": (
+                progress_safe_id if kind == "work_package" else {"const": ""}
+            ),
+            "note_canonical_resource_id": (
+                {"oneOf": [{"const": ""}, progress_safe_id]}
+                if kind == "work_package"
+                else {"const": ""}
+            ),
+            "note_revision": (
+                integer_prop("Exact Work Package Note revision.", minimum=0)
+                if kind == "work_package"
+                else {"const": 0}
+            ),
+            "note_content_hash": (
+                progress_digest_or_empty
+                if kind == "work_package"
+                else {"const": ""}
+            ),
+            "feature_progress_revision": (
+                integer_prop("Exact Feature Progress revision.", minimum=1)
+                if kind == "feature"
+                else {"const": 0}
+            ),
+            "input_note_revision_set_digest": (
+                progress_digest if kind == "feature" else {"const": ""}
+            ),
+        }
+        result = schema(properties, list(properties))
+        if kind == "work_package":
+            if note_available is None:
+                raise ValueError(
+                    "progress_work_package_selector_note_state_required"
+                )
+            result["properties"].update(
+                {
+                    "note_canonical_resource_id": (
+                        progress_safe_id
+                        if note_available
+                        else {"const": ""}
+                    ),
+                    "note_revision": (
+                        integer_prop(
+                            "Exact Work Package Note revision.", minimum=1
+                        )
+                        if note_available
+                        else {"const": 0}
+                    ),
+                    "note_content_hash": (
+                        progress_digest
+                        if note_available
+                        else {"const": ""}
+                    ),
+                }
+            )
+        return result
+
+    progress_catalog_read_selector = progress_read_selector("catalog")
+    progress_feature_read_selector = progress_read_selector("feature")
+    progress_pre_note_work_package_read_selector = progress_read_selector(
+        "work_package", note_available=False
+    )
+    progress_note_read_selector = progress_read_selector(
+        "work_package", note_available=True
+    )
+    progress_query_filters = schema(
+        {
+            "workstream_id": progress_safe_id,
+            "milestone_id": progress_safe_id,
+            "feature_id": progress_safe_id,
+            "work_package_id": progress_safe_id,
+            "owner_user_id": progress_safe_id,
+            "role": {
+                "type": "string",
+                "enum": [
+                    "primary_owner",
+                    "participant",
+                    "contributor",
+                    "reviewer",
+                    "tester",
+                    "acceptance_owner",
+                    "coordinator",
+                    "maintainer",
+                ],
+            },
+            "status": {
+                "type": "string",
+                "enum": [
+                    "current",
+                    "not_started",
+                    "in_progress",
+                    "blocked",
+                    "ready_for_verification",
+                    "verification_failed",
+                    "done",
+                ],
+            },
+            "business_lifecycle": {
+                "type": "string",
+                "enum": [
+                    "planned",
+                    "active",
+                    "paused",
+                    "cancelled",
+                    "superseded",
+                    "archived",
+                ],
+            },
+            "freshness": {
+                "type": "string",
+                "enum": ["fresh", "pending_merge"],
+            },
+            "dependency_id": progress_safe_id,
+        }
+    )
+    progress_exact_search_query = {
+        **query,
+        "description": "Non-empty terms to find within the exact selected Catalog or Work Package Note.",
+        "minLength": 1,
+        "pattern": r"\S",
+    }
+    progress_exact_search_query.pop("default", None)
+
+    def progress_exact_read_schema(
+        *,
+        selector_schema: dict[str, Any],
+        operation: str,
+        allow_query: bool = False,
+        allow_start_line: bool = False,
+        line_count_maximum: int | None = None,
+    ) -> dict[str, Any]:
+        properties: dict[str, Any] = {
+            "workspace_path": workspace_path,
+            "project_id": project_id,
+            "operation": {
+                "const": operation,
+                "description": "Read only the frozen material supported by this exact selector shape.",
+            },
+            "selector": {
+                **selector_schema,
+                "description": "Copy the complete public_project_work_selector.v1 unchanged from the selected Progress result.",
+            },
+        }
+        required = ["operation", "selector"]
+        if allow_query:
+            properties["query"] = progress_exact_search_query
+            required.append("query")
+        if allow_start_line:
+            properties["start_line"] = integer_prop(
+                "1-based first frozen Catalog item or Note line.",
+                default=1,
+                minimum=1,
+            )
+        if line_count_maximum is not None:
+            properties["line_count"] = integer_prop(
+                "Maximum frozen Catalog items or Note lines returned.",
+                default=80,
+                minimum=1,
+                maximum=line_count_maximum,
+            )
+        return schema(properties, required)
+
+    progress_context_tool_schema = {
+        "oneOf": [
+            schema(
+                {
+                    "workspace_path": workspace_path,
+                    "project_id": project_id,
+                    "query": query,
+                    "filters": {
+                        **progress_query_filters,
+                        "description": "Optional exact Progress query filters. Supplying any filter explicitly includes matching historical terminal work.",
+                    },
+                    "limit": integer_prop(
+                        "Maximum relevant Work Catalog results.",
+                        default=20,
+                        minimum=1,
+                        maximum=50,
+                    ),
+                    "operation": {
+                        "const": "context",
+                        "default": "context",
+                        "description": "Run the bounded role-aware Progress context query.",
+                    },
+                }
+            ),
+            *[
+                progress_exact_read_schema(
+                    selector_schema=progress_catalog_read_selector,
+                    operation=read_operation,
+                    allow_query=read_operation == "search",
+                    allow_start_line=read_operation
+                    in {"search", "line_range", "full_text"},
+                    line_count_maximum=(
+                        100
+                        if read_operation
+                        in {"search", "line_range", "full_text"}
+                        else None
+                    ),
+                )
+                for read_operation in (
+                    "summary",
+                    "search",
+                    "line_range",
+                    "full_text",
+                )
+            ],
+            progress_exact_read_schema(
+                selector_schema=progress_feature_read_selector,
+                operation="summary",
+            ),
+            progress_exact_read_schema(
+                selector_schema=(
+                    progress_pre_note_work_package_read_selector
+                ),
+                operation="summary",
+            ),
+            progress_exact_read_schema(
+                selector_schema=progress_note_read_selector,
+                operation="summary",
+                line_count_maximum=400,
+            ),
+            progress_exact_read_schema(
+                selector_schema=progress_note_read_selector,
+                operation="search",
+                allow_query=True,
+                line_count_maximum=400,
+            ),
+            progress_exact_read_schema(
+                selector_schema=progress_note_read_selector,
+                operation="line_range",
+                allow_start_line=True,
+                line_count_maximum=400,
+            ),
+            progress_exact_read_schema(
+                selector_schema=progress_note_read_selector,
+                operation="full_text",
+            ),
+        ]
+    }
+
     return {
         "route_shared_context_command_tool": schema(
             {
@@ -1432,9 +2449,21 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 "blocked_patterns": string_array("Advanced: replace local blocked path patterns. Required safety patterns such as .env, .git/**, and .shared-context/** are always kept."),
                 "allowed_text_extensions": string_array("Advanced: replace allowed text extensions for local source reads, such as .md or .json. Omit to leave unchanged."),
                 "max_read_bytes": integer_prop("Advanced: maximum bytes in one source-read response page; the authorized file remains progressively addressable. Omit to leave unchanged.", minimum=1024, maximum=1048576),
+                "progress_participation": {
+                    **progress_participation,
+                    "description": "Optional exact self-owned public-project Progress Participation change. This is not a LocalPolicies field. explicit_only is the default product mode; background_contribution requires at least one allowed attention mode; disabled revokes background participation. Copy project/scope/CAS fields from current Progress context.",
+                },
                 "dry_run": boolean_prop("When true, preview changed_fields and policy_logic without writing local state.", default=False),
                 "confirmed_by_user": boolean_prop("Required true for any mutation after the Agent has explained changed_fields to the user. Not needed for read-only/no-change or dry_run preview.", default=False),
             }
+        ),
+        "get_public_project_work_context_tool": progress_context_tool_schema,
+        "submit_public_project_work_observation_tool": schema(
+            {
+                "observation": progress_observation,
+                "workspace_path": workspace_path,
+            },
+            ["observation"],
         ),
         "run_context_trigger_tool": schema(
             {

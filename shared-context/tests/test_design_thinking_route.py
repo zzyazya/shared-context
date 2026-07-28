@@ -18,6 +18,7 @@ from shared_context.plugin.design_thinking.engine import (
     DesignEffectApplier,
     disjoint_design_projection_waves,
 )
+from shared_context.plugin.design_thinking.models import DesignMaterialBundle
 from shared_context.plugin.llm_budget import (
     LLMDeadlineExceeded,
     LLMQuotaExceeded,
@@ -33,7 +34,13 @@ from shared_context.plugin.conversation_runtime import (
 )
 from shared_context.plugin.design_thinking.llm import (
     design_llm_timeout_seconds,
+    rank_existing_design_notes,
     request_design_json,
+)
+from shared_context.plugin.conversation_models import (
+    TranscriptChunk,
+    TranscriptMessage,
+    TranscriptSource,
 )
 from shared_context.plugin.design_thinking.artifacts import (
     DesignArtifactInboxObserver,
@@ -49,6 +56,64 @@ from shared_context.plugin.lease_heartbeat import LeaseLostError
 from shared_context.plugin.sidecar import LocalSidecar
 from shared_context.plugin.state import LocalState
 from shared_context.contracts.utils import now_iso
+
+
+def test_design_existing_notes_are_selected_by_semantics_not_first_twelve() -> None:
+    notes = [
+        {
+            "resource_id": f"note-{index}",
+            "object_key": f"unrelated-{index}",
+            "canonical_name": f"Unrelated object {index}",
+            "subject": f"Unrelated {index}",
+            "revision": 100 - index,
+        }
+        for index in range(20)
+    ]
+    notes.append(
+        {
+            "resource_id": "note-aimc2",
+            "object_key": "aimc2-ability-routing",
+            "canonical_name": "AIMC2 局面态势与能力路由框架",
+            "subject": "AIMC2 能力路由",
+            "aliases": ["AIMC2 Framework"],
+            "revision": 1,
+        }
+    )
+    source = TranscriptSource(
+        source_id="source-a",
+        agent_name="codex",
+        locator="opaque",
+        workspace_id="workspace-a",
+        end_cursor=1,
+    )
+    chunk = TranscriptChunk(
+        source=source,
+        cursor_from=1,
+        cursor_to=1,
+        messages=[
+            TranscriptMessage(
+                cursor=1,
+                role="user",
+                text="继续优化 AIMC2 局面态势与能力路由框架",
+                content_hash="message-hash",
+            )
+        ],
+        content_hash="chunk-hash",
+    )
+    materials = DesignMaterialBundle(
+        workspace_id="workspace-a",
+        chunks=[chunk],
+        existing_notes=notes,
+        artifact_hints=[],
+        coverage={},
+    )
+
+    ranked = rank_existing_design_notes(materials, limit=12)
+
+    assert ranked[0]["resource_id"] == "note-aimc2"
+    assert "note-aimc2" in {
+        item["resource_id"] for item in ranked
+    }
 
 
 def write_codex_transcript(path: Path, workspace: Path, messages: list[tuple[str, str]]) -> None:
@@ -507,17 +572,7 @@ def admission_object(
 
 
 def admission_output(payload, objects):
-    states = {item["binding_status"] for item in objects}
-    decision = (
-        "formal_note_candidate"
-        if states == {"bound"}
-        else "unbound_design_candidate"
-        if states == {"unbound"}
-        else "rejected"
-        if states == {"rejected"}
-        else "mixed"
-    )
-    return {"decision": decision, "confidence": 0.93, "reason": "持久对象准入判断", "objects": objects}
+    return {"confidence": 0.93, "reason": "持久对象准入判断", "objects": objects}
 
 
 def maintenance_output(payload, subject: str = "AAA 系统设计", module: str = "BBB"):
@@ -948,6 +1003,191 @@ def test_source_workspace_and_repo_only_bound_output_is_downgraded_to_unbound(tm
     assert not [item for item in state.list_resources() if item.resource_type == "design_evolution"]
 
 
+def test_new_object_bound_to_unobserved_project_is_downgraded_without_retry(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "home", tmp_path / "team")
+    identity = state.register_identity("gz1270", team_id="team-a")
+    path_a = tmp_path / "workspace-a"
+    path_b = tmp_path / "workspace-b"
+    path_a.mkdir()
+    path_b.mkdir()
+    workspace_a = state.enable_workspace(path_a, workspace_id="workspace-a")
+    state.enable_workspace(path_b, workspace_id="workspace-b")
+    codex_root = tmp_path / "codex-sessions"
+    calls: list[str] = []
+
+    def analyzer(payload):
+        calls.append(payload["task"])
+        if payload["task"] != "admit_persistent_design_objects":
+            raise AssertionError("unbound downgrade must not run Note maintenance")
+        candidate = admission_object(
+            payload,
+            design_domain="technology",
+            object_kind="system",
+            object_key="new-system-b",
+            canonical_name="尚未登记归属的新系统 B",
+            governed_scope_id="workspace-b",
+        )
+        return admission_output(payload, [candidate])
+
+    route = build_design_route(
+        state,
+        resolvers=AgentHistoryResolverRegistry(
+            codex_root=codex_root,
+            claude_root=tmp_path / "missing-claude",
+            cursor_root=tmp_path / "missing-cursor",
+        ),
+        llm=DesignThinkingLLM(analyzer=analyzer),
+    )
+    write_codex_transcript(
+        codex_root / "new-system-b.jsonl",
+        path_a,
+        [
+            ("user", "在 A 中讨论一个尚未建立归属的新系统 B"),
+            ("assistant", "系统边界已经形成，但没有 B 的既有设计记录"),
+        ],
+    )
+
+    route.run_event(
+        workspace_event(identity, workspace_a),
+        identity,
+        workspace_a,
+        state.get_policies(),
+    )
+    run_reconcile(route, identity, workspace_a, 2)
+
+    candidates = state.store.read_json(
+        state.paths.runtime_design_thinking / "unbound-candidates.json",
+        {"candidates": {}},
+    )["candidates"]
+    candidate = next(iter(candidates.values()))
+    assert candidate["binding_status"] == "unbound"
+    assert candidate.get("governed_scope_id", "") == ""
+    assert candidate["missing_binding_evidence"]
+    assert calls == ["admit_persistent_design_objects"]
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM projection_tasks "
+            "WHERE route_scope='design_thinking' AND status='retryable'"
+        ).fetchone()[0] == 0
+
+
+def test_domain_kind_mismatch_is_rejected_without_retry(
+    tmp_path: Path,
+) -> None:
+    calls: list[str] = []
+
+    def analyzer(payload):
+        calls.append(payload["task"])
+        if payload["task"] != "admit_persistent_design_objects":
+            raise AssertionError("rejected mismatch must not run Note maintenance")
+        mismatched = admission_object(
+            payload,
+            design_domain="product",
+            object_kind="system",
+            object_key="mismatched-system",
+            canonical_name="领域类型不一致的系统",
+        )
+        return admission_output(payload, [mismatched])
+
+    state, identity, workspace, route, codex_root, _ = route_fixture(
+        tmp_path,
+        analyzer,
+    )
+    write_codex_transcript(
+        codex_root / "domain-kind-mismatch.jsonl",
+        Path(workspace.root_path),
+        [
+            ("user", "设计一个长期维护的技术系统"),
+            ("assistant", "给出系统边界与演进方向"),
+        ],
+    )
+
+    route.run_event(
+        workspace_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+    run_reconcile(route, identity, workspace, 2)
+
+    assert calls == ["admit_persistent_design_objects"]
+    assert not [
+        item
+        for item in state.list_resources()
+        if item.resource_type == "design_evolution"
+    ]
+    assert route.generated_proposals.list_pending() == []
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM projection_tasks "
+            "WHERE route_scope='design_thinking' AND status='retryable'"
+        ).fetchone()[0] == 0
+
+
+def test_mixed_design_object_outcomes_do_not_require_summary_decision(
+    tmp_path: Path,
+) -> None:
+    calls: list[str] = []
+
+    def analyzer(payload):
+        calls.append(payload["task"])
+        if payload["task"] != "admit_persistent_design_objects":
+            raise AssertionError("mixed non-bound outcomes must not run Note maintenance")
+        return admission_output(
+            payload,
+            [
+                admission_object(
+                    payload,
+                    binding_status="unbound",
+                    object_key="unbound-system",
+                    canonical_name="待归属系统",
+                ),
+                admission_object(
+                    payload,
+                    binding_status="rejected",
+                    object_key="one-off-document",
+                    canonical_name="一次性说明文档",
+                ),
+            ],
+        )
+
+    state, identity, workspace, route, codex_root, _ = route_fixture(
+        tmp_path,
+        analyzer,
+    )
+    write_codex_transcript(
+        codex_root / "mixed-outcomes.jsonl",
+        Path(workspace.root_path),
+        [
+            ("user", "讨论一个归属未定的系统，同时整理一次性说明文档"),
+            ("assistant", "系统有长期价值，说明文档仅服务本次交付"),
+        ],
+    )
+
+    route.run_event(
+        workspace_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+    run_reconcile(route, identity, workspace, 2)
+
+    candidates = state.store.read_json(
+        state.paths.runtime_design_thinking / "unbound-candidates.json",
+        {"candidates": {}},
+    )["candidates"]
+    assert len(candidates) == 1
+    assert next(iter(candidates.values()))["object_key"] == "unbound-system"
+    assert calls == ["admit_persistent_design_objects"]
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM projection_tasks "
+            "WHERE route_scope='design_thinking' AND status='retryable'"
+        ).fetchone()[0] == 0
+
+
 def test_unbound_cross_project_design_stays_local_and_never_runs_note_maintenance(tmp_path: Path) -> None:
     calls = []
 
@@ -1047,6 +1287,97 @@ def test_unbound_candidate_is_promoted_only_after_later_binding_evidence(tmp_pat
     ]
     assert unbound["candidates"] == {}
     assert len([item for item in state.list_resources() if item.resource_type == "design_evolution"]) == 1
+
+
+def test_matched_unbound_candidate_keeps_durable_identity_when_model_reclassifies(
+    tmp_path: Path,
+) -> None:
+    admission_count = 0
+    tasks: list[str] = []
+
+    def analyzer(payload):
+        nonlocal admission_count
+        tasks.append(payload["task"])
+        if payload["task"] == "admit_persistent_design_objects":
+            admission_count += 1
+            if admission_count == 1:
+                return admission_output(
+                    payload,
+                    [
+                        admission_object(
+                            payload,
+                            binding_status="unbound",
+                            design_domain="technology",
+                            object_kind="system",
+                            object_key="aaa-system",
+                            canonical_name="AAA 系统",
+                        )
+                    ],
+                )
+            pending = payload["pending_candidates"][0]
+            return admission_output(
+                payload,
+                [
+                    admission_object(
+                        payload,
+                        design_domain="product",
+                        object_kind="feature",
+                        object_key="aaa-capability-renamed",
+                        canonical_name="AAA 能力",
+                        matched_candidate_id=pending["candidate_id"],
+                    )
+                ],
+            )
+        return maintenance_output(payload, subject="AAA 系统")
+
+    state, identity, workspace, route, codex_root, _ = route_fixture(
+        tmp_path,
+        analyzer,
+    )
+    write_codex_transcript(
+        codex_root / "identity.jsonl",
+        Path(workspace.root_path),
+        [
+            ("user", "AAA 是跨项目方案，归属还没有明确。"),
+            ("assistant", "先保留为有长期价值的未绑定技术系统。"),
+        ],
+    )
+    route.run_event(
+        workspace_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+    run_reconcile(route, identity, workspace, 2)
+    append_hook_inbox_messages(
+        state,
+        workspace,
+        [
+            ("user", "确认 AAA 是当前项目的核心系统。"),
+            ("assistant", "已经补齐项目和模块归属证据。"),
+        ],
+    )
+    run_reconcile(route, identity, workspace, 2)
+
+    resource = next(
+        item
+        for item in state.list_resources()
+        if item.resource_type == "design_evolution"
+    )
+    metadata = resource.source.metadata
+    assert tasks == [
+        "admit_persistent_design_objects",
+        "admit_persistent_design_objects",
+        "maintain_bound_design_notes",
+    ]
+    assert metadata["design_domain"] == "technology"
+    assert metadata["object_kind"] == "system"
+    assert metadata["design_object_key"] == "aaa-system"
+    assert metadata["canonical_name"] == "AAA 系统"
+    assert state.store.read_json(
+        state.paths.runtime_design_thinking / "unbound-candidates.json",
+        {"candidates": {}},
+    )["candidates"] == {}
 
 
 def test_unbound_and_low_confidence_candidates_expire_without_touching_formal_notes(tmp_path: Path) -> None:
@@ -1621,6 +1952,39 @@ def test_design_note_waves_preserve_conflicting_object_order() -> None:
         [item["processing_unit_id"] for item in wave]
         for wave in waves
     ] == [["a", "b", "d"], ["c"]]
+
+
+def test_design_note_waves_use_near_complete_identity_not_common_tokens() -> None:
+    semantic_prefix = "semantic:project:p:technology:system:"
+    projections = [
+        {"processing_unit_id": "architecture-a"},
+        {"processing_unit_id": "architecture-b"},
+        {"processing_unit_id": "system-1"},
+        {"processing_unit_id": "system-2"},
+    ]
+
+    waves = disjoint_design_projection_waves(
+        projections,
+        {
+            "architecture-a": {
+                semantic_prefix + "sharedcontextarchitecture"
+            },
+            "architecture-b": {
+                semantic_prefix + "sharedcontextarchitectur"
+            },
+            "system-1": {semantic_prefix + "independentsystem1"},
+            "system-2": {semantic_prefix + "independentsystem2"},
+        },
+        concurrency=4,
+    )
+
+    assert [
+        [item["processing_unit_id"] for item in wave]
+        for wave in waves
+    ] == [
+        ["architecture-a", "system-1", "system-2"],
+        ["architecture-b"],
+    ]
 
 
 @pytest.mark.parametrize(

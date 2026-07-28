@@ -228,6 +228,32 @@ def test_dispatcher_isolates_route_failure_and_continues_following_route() -> No
     assert result["status"] == "partial"
     assert result["routes_failed"] == 1
     assert result["routes_executed"] == 1
+    assert result["route_results"][0]["retry_required"] is False
+
+
+def test_dispatcher_retries_transient_route_timeout() -> None:
+    class TimeoutRoute(FakeRoute):
+        def run_event(self, *args, execution_guard, **kwargs):
+            del args, kwargs
+            execution_guard()
+            raise TimeoutError("temporary_route_timeout")
+
+    result = ContextEventDispatcher(RouteRegistry([TimeoutRoute()])).dispatch(
+        ContextEvent(
+            actor_user_id="gz1270",
+            action="workspace_opened",
+            source="test",
+            workspace_path="D:/project",
+        ),
+        Identity(user_id="gz1270", local_device_id="device-test"),
+        WorkspaceRecord(
+            workspace_id="workspace-test",
+            root_path="D:/project",
+            display_name="project",
+        ),
+        LocalPolicies(),
+    )
+
     assert result["route_results"][0]["retry_required"] is True
 
 
@@ -283,7 +309,6 @@ def test_workspace_enabled_fact_reaches_all_subscribed_routes(tmp_path) -> None:
         user_id="gz1270",
     )
     delivery = sidecar.drain_context_event_outbox_once(
-        respect_background_admission=False,
         include_route_details=True,
     )
     result = delivery["results"][0]["dispatch_result"]
@@ -291,10 +316,14 @@ def test_workspace_enabled_fact_reaches_all_subscribed_routes(tmp_path) -> None:
     assert setup["status"] == "ready"
     assert setup["route_results"] is None
     assert result["event"]["action"] == "workspace_enabled"
-    assert result["routes_executed"] == 2
+    assert result["routes_executed"] == 3
     by_scope = {item["route_scope"]: item for item in result["route_results"]}
     assert by_scope["project_context_assets"]["status"] == "ok"
     assert by_scope["design_thinking"]["status"] == "ok"
     assert by_scope["design_thinking"]["adoption"]["status"] in {"created", "current"}
     assert by_scope["design_thinking"]["marker"]["status"] == "recorded"
     assert by_scope["design_thinking"]["conversation_control_owned_by_shared_runtime"] is True
+    assert by_scope["public_project_work_progress"]["status"] == "ok"
+    assert by_scope["public_project_work_progress"]["route_action"] == (
+        "register_progress_marker"
+    )

@@ -31,6 +31,12 @@ class JsonLLMResponse:
     def read(self) -> bytes:
         return json.dumps(self.payload).encode("utf-8")
 
+    def read1(self, _size: int) -> bytes:
+        if getattr(self, "_consumed", False):
+            return b""
+        self._consumed = True
+        return self.read()
+
 
 def test_admission_shard_effects_are_queryable_by_every_bound_processing_unit(
     tmp_path: Path,

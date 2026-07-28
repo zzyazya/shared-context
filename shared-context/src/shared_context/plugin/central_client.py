@@ -375,10 +375,9 @@ class HttpTeamBrokerClient:
             }
 
     def list_projects(self) -> list[ProjectRecord]:
-        try:
-            payload = self._authenticated_post(self.base_url + "/projects/list", {}, token=self.token)
-        except Exception:
-            return []
+        payload = self._authenticated_post(
+            self.base_url + "/projects/list", {}, token=self.token
+        )
         return [project_from_dict(item) for item in payload.get("projects", [])]
 
     def set_project_maintainers(
@@ -902,6 +901,81 @@ class HttpTeamBrokerClient:
     def read_artifact_through(self, request_payload: dict[str, Any]) -> dict[str, Any]:
         return self._authenticated_post(self.base_url + "/artifacts/read-through", request_payload)
 
+    def public_project_work_context(
+        self,
+        request_payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/public-project-work/context",
+            dict(request_payload),
+        )
+
+    def submit_public_project_work_observation(
+        self,
+        observation: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/public-project-work/observations/submit",
+            {"observation": dict(observation)},
+        )
+
+    def set_public_project_work_participation(
+        self,
+        participation: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/public-project-work/participation/set",
+            {"participation": dict(participation)},
+        )
+
+    def fetch_public_project_work_background_snapshot(
+        self,
+        *,
+        workspace_id: str,
+        repo_fingerprint: str,
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/public-project-work/background/snapshot",
+            {
+                "workspace_id": str(workspace_id),
+                "repo_fingerprint": str(repo_fingerprint),
+            },
+        )
+
+    def submit_public_project_work_catalog_proposal(
+        self,
+        proposal: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/public-project-work/background/catalog-proposals/submit",
+            {"proposal": dict(proposal)},
+        )
+
+    def submit_public_project_work_package_contribution(
+        self,
+        observation: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/public-project-work/background/contributions/submit",
+            {"observation": dict(observation)},
+        )
+
+    def public_project_work_submission_receipt(
+        self,
+        *,
+        project_id: str,
+        submission_id: str,
+        payload_hash: str,
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/public-project-work/submissions/receipt",
+            {
+                "project_id": str(project_id),
+                "submission_id": str(submission_id),
+                "payload_hash": str(payload_hash),
+            },
+        )
+
     def search_user_handbook(
         self,
         query: dict[str, Any],
@@ -1069,18 +1143,82 @@ class DisabledTeamClient:
     artifact_changes = submit_generated_proposal
     resolve_artifact_read_binding = submit_generated_proposal
     read_artifact_through = submit_generated_proposal
+    def public_project_work_context(
+        self, request_payload: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        del request_payload
+        return self._not_configured()
+
+    def submit_public_project_work_observation(
+        self, observation: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        del observation
+        return self._not_configured()
+
+    def set_public_project_work_participation(
+        self, participation: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        del participation
+        return self._not_configured()
+
+    def fetch_public_project_work_background_snapshot(
+        self,
+        *,
+        workspace_id: str,
+        repo_fingerprint: str,
+    ) -> dict[str, Any]:
+        del workspace_id, repo_fingerprint
+        return self._not_configured()
+
+    def submit_public_project_work_catalog_proposal(
+        self, proposal: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        del proposal
+        return self._not_configured()
+
+    def submit_public_project_work_package_contribution(
+        self, observation: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        del observation
+        return self._not_configured()
+
+    def public_project_work_submission_receipt(
+        self,
+        *,
+        project_id: str,
+        submission_id: str,
+        payload_hash: str,
+    ) -> dict[str, Any]:
+        del project_id, submission_id, payload_hash
+        return self._not_configured()
     search_user_handbook = submit_generated_proposal
     read_user_handbook_card = submit_generated_proposal
     resolve_user_handbook_step_components = submit_generated_proposal
 
 
-def http_error_reason(exc: HTTPError) -> str:
+def http_error_details(exc: HTTPError) -> dict[str, str]:
+    cached = getattr(exc, "_shared_context_error_details", None)
+    if isinstance(cached, dict):
+        return dict(cached)
     try:
         payload = json.loads(exc.read().decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return f"HTTPError:{exc.code}"
-    return str(
-        payload.get("error")
-        or payload.get("reason")
-        or f"HTTPError:{exc.code}"
-    )
+        result = {
+            "status": "",
+            "reason": f"HTTPError:{exc.code}",
+        }
+    else:
+        result = {
+            "status": str(payload.get("status", "")),
+            "reason": str(
+                payload.get("error")
+                or payload.get("reason")
+                or f"HTTPError:{exc.code}"
+            ),
+        }
+    setattr(exc, "_shared_context_error_details", result)
+    return dict(result)
+
+
+def http_error_reason(exc: HTTPError) -> str:
+    return http_error_details(exc)["reason"]

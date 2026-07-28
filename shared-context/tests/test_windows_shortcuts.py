@@ -128,6 +128,16 @@ def test_windows_powershell_shortcuts_call_current_cli_contract(
     )
     assert any("-m shared_context.cli config init" in line and "--overwrite" in line for line in install)
     assert any("-m shared_context.cli mcp install --target all" in line for line in install)
+    clean_cutover = next(
+        line
+        for line in install
+        if "-m shared_context.cli --home" in line
+        and "dev clean-cutover --yes" in line
+    )
+    assert f"--home {isolated_home}" in clean_cutover
+    assert f"--team-home {isolated_team_home}" in clean_cutover
+    assert "--include-central" not in clean_cutover
+    assert "--allow-central-reset" not in clean_cutover
     assert any("-m shared_context.cli health" in line for line in install)
     stop_sidecar = next(
         index
@@ -149,7 +159,13 @@ def test_windows_powershell_shortcuts_call_current_cli_contract(
         for index, line in enumerate(install)
         if "-m shared_context.cli service start sidecar" in line
     )
-    assert max(stop_sidecar, stop_broker) < install_package < start_sidecar
+    clean_cutover_index = install.index(clean_cutover)
+    assert (
+        max(stop_sidecar, stop_broker)
+        < install_package
+        < clean_cutover_index
+        < start_sidecar
+    )
     assert not any(" dev reset " in f" {line} " for line in install)
 
     start = run("start_services.ps1", "-Mode", "auto")
@@ -276,6 +292,91 @@ def _write_reset_fixture(
     env["SHARED_CONTEXT_TEAM_HOME"] = str(team_home)
     env["SHARED_CONTEXT_BROKER_URL"] = central_url
     return home, team_home, workspace, env, log
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows install clean-cutover contract")
+def test_install_allows_central_clean_cutover_only_for_its_exact_local_target(
+    tmp_path: Path,
+) -> None:
+    home, team_home, workspace, env, log = _write_reset_fixture(
+        tmp_path,
+        central_url="http://127.0.0.1:8766",
+        record_port=None,
+    )
+
+    completed = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(WINDOWS_SCRIPTS / "install_or_update.ps1"),
+            "-WorkspacePath",
+            str(workspace),
+        ],
+        cwd=ROOT,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    calls = [
+        line.strip() for line in log.read_text(encoding="utf-8").splitlines()
+    ]
+    clean_cutover = next(
+        line for line in calls if "dev clean-cutover --yes" in line
+    )
+    assert f"--home {home}" in clean_cutover
+    assert f"--team-home {team_home}" in clean_cutover
+    assert "--include-central" in clean_cutover
+    assert "--allow-central-reset" in clean_cutover
+    assert (
+        "Clean cutover proof: local Broker http://127.0.0.1:8766"
+        in completed.stdout
+    )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows install clean-cutover contract")
+def test_install_refuses_local_central_reset_when_configured_port_differs(
+    tmp_path: Path,
+) -> None:
+    _home, _team_home, workspace, env, log = _write_reset_fixture(
+        tmp_path,
+        central_url="http://127.0.0.1:18766",
+        record_port=None,
+    )
+
+    completed = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(WINDOWS_SCRIPTS / "install_or_update.ps1"),
+            "-WorkspacePath",
+            str(workspace),
+        ],
+        cwd=ROOT,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    calls = [
+        line.strip() for line in log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert completed.returncode != 0
+    assert "does not match the install target 8766" in (
+        completed.stdout + completed.stderr
+    )
+    assert not any("dev clean-cutover" in line for line in calls)
+    assert not any("service start broker" in line for line in calls)
 
 
 def _run_reset_all(

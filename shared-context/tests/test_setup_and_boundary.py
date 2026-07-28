@@ -18,6 +18,12 @@ from helpers import (
 from shared_context.hook_adapter import hook_diagnostic_payload, parse_stdin_json
 from shared_context.contracts.governance import GovernedScopeProjector
 from shared_context.contracts.models import ProjectMaintainer, ProjectRecord
+from shared_context.contracts.public_project_work import (
+    PUBLIC_PROJECT_WORK_OBSERVATION_SCHEMA,
+    public_project_work_payload_hash,
+)
+from shared_context.contracts.utils import sha256_text
+from shared_context.plugin.central_client import HttpTeamBrokerClient
 from shared_context.plugin.sidecar import LocalSidecar
 from shared_context.plugin.artifact_registry import (
     LOCAL_WORKSPACE_ARTIFACT_VIEW_AUTHORITY,
@@ -28,7 +34,6 @@ from shared_context.plugin.artifact_registry import (
 
 def drain_workspace_enabled(sidecar: LocalSidecar) -> dict:
     delivery = sidecar.drain_context_event_outbox_once(
-        respect_background_admission=False,
         include_route_details=True,
     )
     assert delivery["claimed_count"] == 1
@@ -424,7 +429,11 @@ def test_explicit_refresh_trigger_runs_project_context_route(tmp_path: Path) -> 
     )
     assert {
         item["route_scope"] for item in result["index"]["skipped_routes"]
-    } == {"design_thinking", "user_distillation"}
+    } == {
+        "design_thinking",
+        "public_project_work_progress",
+        "user_distillation",
+    }
 
 
 def test_explicit_route1_workflow_uses_single_convergence_order(
@@ -636,7 +645,7 @@ def test_window_long_silence_event_runs_project_context_route(
 
     assert result["status"] == "ok"
     assert result["event"]["action"] == "agent_window_long_silence_observed"
-    assert result["routes_executed"] == 2
+    assert result["routes_executed"] == 3
     assert result["route_results"][0]["source_event"]["action"] == "agent_window_long_silence_observed"
     assert result["route_results"][0]["route_action"] == "refresh_project_context_assets"
     records = LocalArtifactRegistry(tmp_path / "home").list_records()[
@@ -987,7 +996,7 @@ def test_agent_user_input_hook_event_is_workspace_throttled_without_raw_text(tmp
     assert first["emitted_count"] == 1
     assert first["results"][0]["event_name"] == "agent_user_input_observed"
     input_dispatch = first["results"][0]["dispatch_result"]
-    assert input_dispatch["routes_executed"] == 1
+    assert input_dispatch["routes_executed"] == 2
     assert all(item["route_scope"] != "project_context_assets" for item in input_dispatch["route_results"])
     event_payload = first["results"][0]["dispatch_result"]["event"]["payload"]
     assert event_payload["input_length_bucket"] == "short"
@@ -1222,6 +1231,15 @@ def test_hook_adapter_parses_cursor_windows_temp_file_payload(tmp_path: Path) ->
     assert payload["stdin_file_path_used"] is True
 
 
+def test_hook_adapter_replaces_unpaired_surrogate_before_dispatch() -> None:
+    payload = parse_stdin_json(
+        '{"cwd":"D:/project","last_assistant_message":"valid\\udcbaend"}'
+    )
+
+    assert payload["last_assistant_message"] == "valid?end"
+    assert payload["last_assistant_message"].encode("utf-8") == b"valid?end"
+
+
 def test_agent_hook_event_can_target_existing_workspace_from_payload_cwd(tmp_path: Path) -> None:
     project = make_project(tmp_path)
     sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
@@ -1238,8 +1256,38 @@ def test_agent_hook_event_can_target_existing_workspace_from_payload_cwd(tmp_pat
     assert result["emitted_count"] == 1
     assert result["results"][0]["workspace_path"] == str(project.resolve())
     input_dispatch = result["results"][0]["dispatch_result"]
-    assert input_dispatch["routes_executed"] == 1
+    assert input_dispatch["routes_executed"] == 2
     assert all(item["route_scope"] != "project_context_assets" for item in input_dispatch["route_results"])
+    assert "SECRET_RAW_PROMPT" not in json.dumps(result, ensure_ascii=False)
+
+
+def test_agent_hook_event_recovers_unique_enabled_workspace_from_windows_ansi_mojibake(
+    tmp_path: Path,
+) -> None:
+    project = make_project(tmp_path, "共享上下文能力推荐插件")
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.setup_workspace(
+        str(project),
+        user_id="gz1270",
+        confirmed_by_user=True,
+    )
+    mojibake_cwd = (
+        str(project.resolve())
+        .encode("utf-8")
+        .decode("gbk", errors="replace")
+        .replace("\ufffd", "?")
+    )
+
+    result = sidecar.emit_agent_hook_events(
+        "codex",
+        "UserPromptSubmit",
+        {"cwd": mojibake_cwd, "prompt": "SECRET_RAW_PROMPT"},
+        "",
+    )
+
+    assert result["status"] == "ok"
+    assert result["emitted_count"] == 1
+    assert result["results"][0]["workspace_path"] == str(project.resolve())
     assert "SECRET_RAW_PROMPT" not in json.dumps(result, ensure_ascii=False)
 
 
@@ -1314,7 +1362,7 @@ def test_markdown_file_edit_hook_emits_document_candidate_event(tmp_path: Path) 
     document_dispatch = by_event["agent_document_candidate_changed"][
         "dispatch_result"
     ]
-    assert document_dispatch["routes_executed"] == 1
+    assert document_dispatch["routes_executed"] == 2
     assert all(
         item.get("route_scope") != "project_context_assets"
         for item in document_dispatch["route_results"]
@@ -1343,7 +1391,7 @@ def test_service_reconcile_trigger_runs_all_enabled_workspaces(
     assert result["trigger_name"] == "service_reconcile"
     assert result["all_workspaces"] is True
     assert result["workspace_count"] == 1
-    assert result["routes_executed"] == 2
+    assert result["routes_executed"] == 3
     assert result["results"][0]["event_name"] == "service_reconcile"
     assert result["results"][0]["dispatch_result"]["route_results"][0]["source_event"]["action"] == "service_reconcile"
     assert result["results"][0]["dispatch_result"]["route_results"][0]["route_action"] == "refresh_project_context_assets"
@@ -1581,6 +1629,83 @@ def test_context_trigger_rejects_old_aliases_instead_of_normalizing_them(tmp_pat
     assert result["reason"] == "unknown_context_trigger"
 
 
+def test_public_project_work_real_client_list_failure_is_broker_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = make_project(tmp_path)
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    identity = sidecar.state.register_identity("gz1270", team_id="team-a")
+    sidecar.state.enable_workspace(project, workspace_id="workspace-a")
+    team = HttpTeamBrokerClient("http://central.test", "broker-token")
+
+    def list_projects_offline(*_args, **_kwargs):
+        raise RuntimeError("list_projects_offline")
+
+    monkeypatch.setattr(
+        team, "_authenticated_post", list_projects_offline
+    )
+    sidecar.team = team
+    monkeypatch.setattr(
+        sidecar,
+        "_register_owner_endpoint",
+        lambda current_identity: (
+            {"status": "ok"}
+            if current_identity == identity
+            else {"status": "identity_mismatch"}
+        ),
+    )
+
+    context_result = sidecar.get_public_project_work_context(
+        workspace_path=str(project),
+    )
+    assert context_result["status"] == "broker_unavailable"
+    assert "list_projects_offline" in context_result["reason"]
+    assert context_result["workspace_id"] == "workspace-a"
+
+    observation = {
+        "observation_schema": PUBLIC_PROJECT_WORK_OBSERVATION_SCHEMA,
+        "observation_kind": "catalog_change",
+        "observation_id": "observation-catalog-a",
+        "payload_hash": "",
+        "project_id": "project-a",
+        "governed_scope_ref": "project:project-a",
+        "expected_acl_version": 1,
+        "observed_scope_lifecycle_epoch": 1,
+        "expected_catalog_revision": 0,
+        "source_proposal_id": "",
+        "target": {
+            "target_kind": "workstream",
+            "workstream_id": "workstream-a",
+            "feature_id": "",
+            "work_package_id": "",
+        },
+        "patch": {
+            "change_kind": "upsert",
+            "set_fields": {
+                "title": "AIMC2 development",
+                "business_lifecycle": "active",
+            },
+        },
+        "source": {
+            "source_kind": "authenticated_mcp",
+            "source_id": "opaque-source-a",
+            "source_revision": "revision-1",
+            "source_hash": sha256_text("public-project-work-test"),
+            "occurred_at": "2026-07-27T08:00:00+00:00",
+            "risk_flags": [],
+        },
+    }
+    observation["payload_hash"] = public_project_work_payload_hash(observation)
+    submit_result = sidecar.submit_public_project_work_observation(
+        observation,
+        workspace_path=str(project),
+    )
+    assert submit_result["status"] == "broker_unavailable"
+    assert "list_projects_offline" in submit_result["reason"]
+    assert submit_result["observation_id"] == "observation-catalog-a"
+
+
 def test_new_setup_reports_configured_central_failure_and_keeps_route1_unpublished(tmp_path: Path) -> None:
     class HealthUnavailableTeam:
         publish_calls = 0
@@ -1605,7 +1730,6 @@ def test_new_setup_reports_configured_central_failure_and_keeps_route1_unpublish
 
     result = sidecar.setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
     delivery = sidecar.drain_context_event_outbox_once(
-        respect_background_admission=False,
         include_route_details=True,
     )
     route = delivery["results"][0]["dispatch_result"]["route_results"][0]
@@ -1695,7 +1819,6 @@ def test_route1_does_not_write_obsolete_auto_publish_command_or_metadata(tmp_pat
 
     result = sidecar.setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
     delivery = sidecar.drain_context_event_outbox_once(
-        respect_background_admission=False,
         include_route_details=True,
     )
     route = delivery["results"][0]["dispatch_result"]["route_results"][0]

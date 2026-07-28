@@ -18,6 +18,7 @@ from ..contracts.governance import (
     GovernanceConflictError,
 )
 from ..contracts.paths import ContextPaths
+from ..contracts.public_project_work import PUBLIC_PROJECT_WORK_ROUTE_SCOPE
 from ..contracts.query import (
     SEARCH_DOCUMENT_MAX_TERMS,
     SEARCH_QUERY_MAX_TERMS,
@@ -329,6 +330,10 @@ class CentralGeneratedAssetRepository:
         manifest = self.get_manifest(canonical_resource_id)
         if not manifest or manifest.get("lifecycle_status", "active") != "active":
             raise FileNotFoundError("canonical_generated_asset_not_found")
+        if manifest.get("route_scope") == PUBLIC_PROJECT_WORK_ROUTE_SCOPE:
+            raise GeneratedAssetAuthorizationError(
+                "public_project_work_requires_dedicated_reader"
+            )
         self._authorize_manifest(
             principal,
             manifest,
@@ -419,6 +424,904 @@ class CentralGeneratedAssetRepository:
                 == "needs_refresh"
                 else ""
             ),
+        }
+
+    def commit_project_collective_revision(
+        self,
+        *,
+        merge_unit_id: str,
+        input_revision_set_digest: str,
+        canonical_resource_id: str,
+        project_id: str,
+        feature_id: str,
+        work_package_id: str,
+        catalog_revision: int,
+        governed_scope_ref: str,
+        scope_acl_version: int,
+        scope_lifecycle_epoch: int,
+        access_principals: Sequence[str],
+        expected_canonical_revision: int,
+        expected_canonical_content_hash: str,
+        content: str,
+        manifest_fields: Mapping[str, Any],
+        receipt_context: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Commit one project-owned Work Package Note revision.
+
+        This is an internal Generated Asset primitive, not Generated Proposal
+        ingress.  The caller has already accepted and authorized the immutable
+        Progress inputs.  A project Note has no owner head: its only visible
+        head is the exact project-scope ``latest_shared`` grant.
+        """
+
+        for field_name, value in (
+            ("merge_unit_id", merge_unit_id),
+            ("canonical_resource_id", canonical_resource_id),
+            ("project_id", project_id),
+            ("feature_id", feature_id),
+            ("work_package_id", work_package_id),
+        ):
+            self._validate_id(str(value), field_name)
+        if re.fullmatch(
+            r"sha256:[0-9a-f]{64}", str(input_revision_set_digest)
+        ) is None:
+            raise GeneratedAssetValidationError(
+                "project_collective_input_digest_invalid"
+            )
+        if int(catalog_revision) < 1:
+            raise GeneratedAssetValidationError(
+                "project_collective_catalog_revision_invalid"
+            )
+        if int(scope_acl_version) < 1 or int(scope_lifecycle_epoch) < 1:
+            raise GeneratedAssetValidationError(
+                "project_collective_scope_version_invalid"
+            )
+        if not governed_scope_ref:
+            raise GeneratedAssetValidationError(
+                "project_collective_scope_required"
+            )
+        if int(expected_canonical_revision) < 0:
+            raise GeneratedAssetValidationError(
+                "project_collective_base_revision_invalid"
+            )
+        if bool(expected_canonical_revision) != bool(
+            expected_canonical_content_hash
+        ):
+            raise GeneratedAssetValidationError(
+                "project_collective_base_ref_incomplete"
+            )
+        if expected_canonical_content_hash and re.fullmatch(
+            r"sha256:[0-9a-f]{64}", expected_canonical_content_hash
+        ) is None:
+            raise GeneratedAssetValidationError(
+                "project_collective_base_hash_invalid"
+            )
+        if not content:
+            raise GeneratedAssetValidationError(
+                "project_collective_content_required"
+            )
+        if self.scope_directory is None:
+            raise GeneratedAssetAuthorizationError(
+                "project_collective_scope_directory_required"
+            )
+        with self.scope_directory.store.lock():
+            self._require_current_project_collective_scope(
+                project_id=project_id,
+                governed_scope_ref=governed_scope_ref,
+                scope_acl_version=scope_acl_version,
+                scope_lifecycle_epoch=scope_lifecycle_epoch,
+                access_principals=access_principals,
+            )
+            terminal_receipt = (
+                self._validated_project_collective_terminal_receipt(
+                    merge_unit_id=merge_unit_id,
+                    input_revision_set_digest=input_revision_set_digest,
+                    canonical_resource_id=canonical_resource_id,
+                    project_id=project_id,
+                    feature_id=feature_id,
+                    work_package_id=work_package_id,
+                    expected_catalog_revision=catalog_revision,
+                    expected_previous_revision=(
+                        expected_canonical_revision
+                    ),
+                    expected_previous_content_hash=(
+                        expected_canonical_content_hash
+                    ),
+                    committed_scope_ref=governed_scope_ref,
+                    committed_scope_acl_version=scope_acl_version,
+                    committed_scope_lifecycle_epoch=(
+                        scope_lifecycle_epoch
+                    ),
+                    committed_access_principals=access_principals,
+                )
+            )
+            if terminal_receipt is not None:
+                return terminal_receipt
+
+        supplied_manifest = _json_clone(dict(manifest_fields))
+        forbidden_manifest_fields = {
+            "acl_partition",
+            "canonical_resource_id",
+            "heads",
+            "identity_kind",
+            "latest_canonical_revision",
+            "lifecycle_status",
+            "locator",
+            "manifest_kind",
+            "owner_user_id",
+            "path_display",
+            "relative_path",
+            "resource_ref",
+            "revision_ref",
+            "route_scope",
+            "search_projection",
+            "source",
+            "team_id",
+        }
+        if forbidden_manifest_fields.intersection(supplied_manifest):
+            raise GeneratedAssetValidationError(
+                "project_collective_manifest_authority_fields_forbidden"
+            )
+
+        manifest_before, manifest_before_hash = (
+            self._read_active_json_with_hash(
+                self._manifest_target(canonical_resource_id),
+                None,
+            )
+        )
+        heads_before, heads_before_hash = self._read_active_json_with_hash(
+            self._heads_target(canonical_resource_id),
+            {
+                "canonical_resource_id": canonical_resource_id,
+                "generation": 0,
+                "latest_owner": None,
+                "latest_owner_confirmed": None,
+                "latest_shared": {},
+            },
+        )
+        grant_id = _grant_id(governed_scope_ref)
+        if manifest_before:
+            if (
+                manifest_before.get("route_scope")
+                != PUBLIC_PROJECT_WORK_ROUTE_SCOPE
+                or manifest_before.get("resource_type")
+                != "public_project_work_package_progress"
+                or manifest_before.get("project_id") != project_id
+                or manifest_before.get("feature_id") != feature_id
+                or manifest_before.get("work_package_id") != work_package_id
+                or manifest_before.get("owner_user_id", "") != ""
+            ):
+                raise GeneratedAssetConflictError(
+                    "project_collective_canonical_identity_conflict"
+                )
+        if (
+            heads_before.get("latest_owner") is not None
+            or heads_before.get("latest_owner_confirmed") is not None
+        ):
+            raise GeneratedAssetConflictError(
+                "project_collective_owner_head_forbidden"
+            )
+        shared_before = dict(heads_before.get("latest_shared", {}))
+        if set(shared_before).difference({grant_id}):
+            raise GeneratedAssetConflictError(
+                "project_collective_foreign_shared_grant_forbidden"
+            )
+        current_ref = dict(shared_before.get(grant_id, {}))
+        current_revision = int(
+            current_ref.get("canonical_revision", 0) or 0
+        )
+        current_hash = str(
+            current_ref.get("canonical_content_hash", "")
+        )
+        if (
+            current_revision != int(expected_canonical_revision)
+            or current_hash != str(expected_canonical_content_hash)
+        ):
+            raise GeneratedAssetConflictError(
+                "project_collective_base_conflict:"
+                f"{expected_canonical_revision}:{current_revision}"
+            )
+
+        content_hash = sha256_text(content)
+        desired_access_principals = sorted(
+            {str(item) for item in access_principals if str(item)}
+        )
+        binding_changed = bool(
+            current_revision > 0
+            and (
+                str(current_ref.get("scope_ref", ""))
+                != governed_scope_ref
+                or int(current_ref.get("acl_version", 0) or 0)
+                != int(scope_acl_version)
+                or int(
+                    current_ref.get("scope_lifecycle_epoch", 0) or 0
+                )
+                != int(scope_lifecycle_epoch)
+                or sorted(
+                    str(item)
+                    for item in current_ref.get("access_principals", [])
+                    if str(item)
+                )
+                != desired_access_principals
+                or str(current_ref.get("state", "")) != "active"
+            )
+        )
+        note_changed = not (
+            current_revision > 0
+            and current_hash == content_hash
+            and not binding_changed
+        )
+        revision_number = (
+            int(
+                (manifest_before or {}).get(
+                    "latest_canonical_revision", 0
+                )
+                or 0
+            )
+            + 1
+            if note_changed
+            else current_revision
+        )
+        if revision_number < 1:
+            revision_number = 1
+        partition = {
+            "kind": "project",
+            "scope_ref": governed_scope_ref,
+            "acl_version": int(scope_acl_version),
+            "lifecycle_epoch": int(scope_lifecycle_epoch),
+            "access_principals": sorted(
+                desired_access_principals
+            ),
+        }
+        accepted_ref = CanonicalRevisionRef(revision_number, content_hash)
+        receipt = {
+            **_json_clone(dict(receipt_context or {})),
+            "merge_unit_id": merge_unit_id,
+            "input_revision_set_digest": input_revision_set_digest,
+            "route_scope": PUBLIC_PROJECT_WORK_ROUTE_SCOPE,
+            "project_id": project_id,
+            "feature_id": feature_id,
+            "work_package_id": work_package_id,
+            "catalog_revision": int(catalog_revision),
+            "canonical_resource_id": canonical_resource_id,
+            "accepted_canonical_revision": accepted_ref.canonical_revision,
+            "accepted_canonical_content_hash": (
+                accepted_ref.canonical_content_hash
+            ),
+            "previous_canonical_revision": current_revision,
+            "previous_canonical_content_hash": current_hash,
+            "scope_ref": governed_scope_ref,
+            "grant_id": grant_id,
+            "note_changed": note_changed,
+            "scope_binding_changed": binding_changed,
+            "outcome": "completed",
+            "completed_at": now_iso(),
+        }
+        objects: list[CommitObject] = []
+        if note_changed:
+            revision_metadata = {
+                "canonical_resource_id": canonical_resource_id,
+                "canonical_revision": revision_number,
+                "canonical_content_hash": content_hash,
+                "parent_canonical_revision": current_revision,
+                "base_canonical_content_hash": current_hash,
+                "project_id": project_id,
+                "feature_id": feature_id,
+                "work_package_id": work_package_id,
+                "catalog_revision": int(catalog_revision),
+                "progress_merge_unit_id": merge_unit_id,
+                "input_revision_set_digest": input_revision_set_digest,
+                "acl_partition": partition,
+                "publish_records": [
+                    {
+                        "kind": "scope_grant",
+                        "grant_id": grant_id,
+                        "scope_ref": governed_scope_ref,
+                        "acl_version": int(scope_acl_version),
+                        "scope_lifecycle_epoch": int(
+                            scope_lifecycle_epoch
+                        ),
+                        "state": "active",
+                    }
+                ],
+                "summary": str(supplied_manifest.get("summary", "")),
+                "revision_manifest_snapshot": {
+                    **supplied_manifest,
+                    "route_scope": PUBLIC_PROJECT_WORK_ROUTE_SCOPE,
+                    "resource_type": (
+                        "public_project_work_package_progress"
+                    ),
+                    "owner_user_id": "",
+                },
+                "route_decision_code": "progress_merge",
+                "generated_at": now_iso(),
+            }
+            revision_access = {
+                "canonical_revision": revision_number,
+                "canonical_content_hash": content_hash,
+                "owner_user_id": "",
+                "owner_read_state": "inactive",
+                "confirmation_state": "system_derived",
+                "publication_grants": {
+                    grant_id: {
+                        "grant_id": grant_id,
+                        "scope_ref": governed_scope_ref,
+                        "exact_revision": revision_number,
+                        "content_hash": content_hash,
+                        "acl_version": int(scope_acl_version),
+                        "scope_lifecycle_epoch": int(
+                            scope_lifecycle_epoch
+                        ),
+                        "access_principals": list(
+                            partition["access_principals"]
+                        ),
+                        "state": "active",
+                    }
+                },
+                "control_revision": 1,
+                "updated_at": now_iso(),
+            }
+            heads_after = {
+                "canonical_resource_id": canonical_resource_id,
+                "generation": int(heads_before.get("generation", 0) or 0)
+                + 1,
+                "latest_owner": None,
+                "latest_owner_confirmed": None,
+                "latest_shared": {
+                    grant_id: {
+                        **accepted_ref.as_dict(),
+                        "grant_id": grant_id,
+                        "scope_ref": governed_scope_ref,
+                        "acl_version": int(scope_acl_version),
+                        "scope_lifecycle_epoch": int(
+                            scope_lifecycle_epoch
+                        ),
+                        "access_principals": list(
+                            partition["access_principals"]
+                        ),
+                        "state": "active",
+                    }
+                },
+                "updated_at": now_iso(),
+            }
+            manifest_after = {
+                **supplied_manifest,
+                "manifest_kind": "generated_route_asset",
+                "identity_kind": "canonical_generated_asset",
+                "route_scope": PUBLIC_PROJECT_WORK_ROUTE_SCOPE,
+                "resource_type": "public_project_work_package_progress",
+                "canonical_resource_id": canonical_resource_id,
+                "resource_ref": canonical_resource_id,
+                "owner_user_id": "",
+                "project_id": project_id,
+                "feature_id": feature_id,
+                "work_package_id": work_package_id,
+                "catalog_revision": int(catalog_revision),
+                "governed_scope_ref": governed_scope_ref,
+                "acl_partition": partition,
+                "revision_ref": {
+                    "requested_head": "latest_shared",
+                    "resolved_canonical_revision": revision_number,
+                    "canonical_content_hash": content_hash,
+                },
+                "heads": {
+                    "latest_owner": None,
+                    "latest_owner_confirmed": None,
+                    "latest_shared": heads_after["latest_shared"],
+                },
+                "latest_canonical_revision": revision_number,
+                "search_projection": {},
+                "product_plane": PUBLIC_PROJECT_WORK_ROUTE_SCOPE,
+                "generic_discovery_enabled": False,
+                "requires_public_project_work_selector": True,
+                "maintenance_state": str(
+                    supplied_manifest.get("maintenance_state", "clean")
+                ),
+                "lifecycle_status": "active",
+                "lifecycle_epoch": int(
+                    (manifest_before or {}).get("lifecycle_epoch", 1) or 1
+                ),
+                "created_at": str(
+                    (manifest_before or {}).get("created_at") or now_iso()
+                ),
+                "updated_at": now_iso(),
+            }
+            objects.extend(
+                [
+                    CommitObject.from_text(
+                        self._revision_body_target(
+                            canonical_resource_id,
+                            revision_number,
+                            content_hash,
+                        ),
+                        content,
+                        role="revision_body",
+                        immutable=True,
+                    ),
+                    CommitObject.from_json(
+                        self._revision_metadata_target(
+                            canonical_resource_id, revision_number
+                        ),
+                        revision_metadata,
+                        role="revision_metadata",
+                        immutable=True,
+                    ),
+                    CommitObject.from_json(
+                        self._timeline_target(
+                            canonical_resource_id, revision_number
+                        ),
+                        revision_metadata,
+                        role="timeline",
+                        immutable=True,
+                    ),
+                    self._mutable_json_object_at_hash(
+                        self._revision_access_target(
+                            canonical_resource_id, revision_number
+                        ),
+                        revision_access,
+                        "",
+                    ),
+                    self._mutable_json_object_at_hash(
+                        self._heads_target(canonical_resource_id),
+                        heads_after,
+                        heads_before_hash,
+                    ),
+                    self._mutable_json_object_at_hash(
+                        self._manifest_target(canonical_resource_id),
+                        manifest_after,
+                        manifest_before_hash,
+                    ),
+                ]
+            )
+        plan_metadata = {
+            "route_scope": PUBLIC_PROJECT_WORK_ROUTE_SCOPE,
+            "project_id": project_id,
+            "feature_id": feature_id,
+            "work_package_id": work_package_id,
+            "note_changed": note_changed,
+        }
+        commit_id = _commit_id(
+            merge_unit_id,
+            input_revision_set_digest,
+            "progress-"
+            + _commit_variant_token(
+                objects,
+                receipt_payload=receipt,
+                canonical_base={
+                    "input_revision": int(expected_canonical_revision),
+                    "input_content_hash": expected_canonical_content_hash,
+                    "actual_revision": current_revision,
+                    "actual_content_hash": current_hash,
+                },
+                head_update={
+                    "head_name": "latest_shared",
+                    "grant_id": grant_id,
+                    **accepted_ref.as_dict(),
+                },
+                manifest_update={
+                    "canonical_resource_id": canonical_resource_id,
+                    "revision": revision_number,
+                },
+                search_generation={},
+                metadata=plan_metadata,
+            ),
+        )
+        plan = CommitPlan(
+            commit_id=commit_id,
+            proposal_id=merge_unit_id,
+            proposal_payload_hash=input_revision_set_digest,
+            objects=tuple(objects),
+            receipt_payload=receipt,
+            canonical_base={
+                "input_revision": int(expected_canonical_revision),
+                "input_content_hash": expected_canonical_content_hash,
+                "actual_revision": current_revision,
+                "actual_content_hash": current_hash,
+            },
+            head_update={
+                "head_name": "latest_shared",
+                "grant_id": grant_id,
+                **accepted_ref.as_dict(),
+            },
+            manifest_update={
+                "canonical_resource_id": canonical_resource_id,
+                "revision": revision_number,
+            },
+            metadata=plan_metadata,
+        )
+        with self.scope_directory.store.lock():
+            self._require_current_project_collective_scope(
+                project_id=project_id,
+                governed_scope_ref=governed_scope_ref,
+                scope_acl_version=scope_acl_version,
+                scope_lifecycle_epoch=scope_lifecycle_epoch,
+                access_principals=access_principals,
+            )
+            try:
+                journal = self._execute_plan(plan)
+            except CommitConflictError as exc:
+                raise GeneratedAssetConflictError(str(exc)) from exc
+        return dict(journal["receipt_payload"])
+
+    def _require_current_project_collective_scope(
+        self,
+        *,
+        project_id: str,
+        governed_scope_ref: str,
+        scope_acl_version: int,
+        scope_lifecycle_epoch: int,
+        access_principals: Sequence[str],
+    ) -> None:
+        if self.scope_directory is None:
+            raise GeneratedAssetAuthorizationError(
+                "project_collective_scope_directory_required"
+            )
+        current = self.scope_directory.get_governed_scope(
+            governed_scope_ref
+        )
+        expected_principals = sorted(
+            {str(item) for item in access_principals if str(item)}
+        )
+        if (
+            current is None
+            or current.scope_type != "project"
+            or current.subject_id != project_id
+            or current.lifecycle_status != "active"
+            or int(current.acl_version) != int(scope_acl_version)
+            or int(current.lifecycle_epoch)
+            != int(scope_lifecycle_epoch)
+            or sorted(
+                str(item)
+                for item in current.access_principals
+                if str(item)
+            )
+            != expected_principals
+        ):
+            raise GeneratedAssetConflictError(
+                "project_collective_scope_binding_stale"
+            )
+
+    def recover_project_collective_generated_base(
+        self,
+        *,
+        merge_unit_id: str,
+        input_revision_set_digest: str,
+        canonical_resource_id: str,
+        project_id: str,
+        feature_id: str,
+        work_package_id: str,
+        expected_catalog_revision: int,
+        expected_previous_revision: int,
+        expected_previous_content_hash: str,
+        committed_scope_ref: str,
+        committed_scope_acl_version: int,
+        committed_scope_lifecycle_epoch: int,
+        committed_access_principals: Sequence[str],
+        current_scope_ref: str,
+        current_scope_acl_version: int,
+        current_scope_lifecycle_epoch: int,
+        current_access_principals: Sequence[str],
+    ) -> dict[str, Any] | None:
+        """Recover only the Generated head needed after a scope race.
+
+        The old receipt is never replayed into the Progress Control Store.
+        Under the current active project authority, this method proves that
+        the immutable receipt belongs to the frozen merge and that its exact
+        accepted revision is still the Generated current head.  A replacement
+        merge can then rebind from that head without exposing the orphaned
+        revision through a Progress selector.
+        """
+
+        self._validate_id(merge_unit_id, "merge_unit_id")
+        self._validate_id(canonical_resource_id, "canonical_resource_id")
+        self._validate_id(project_id, "project_id")
+        self._validate_id(feature_id, "feature_id")
+        self._validate_id(work_package_id, "work_package_id")
+        if re.fullmatch(
+            r"sha256:[0-9a-f]{64}", str(input_revision_set_digest)
+        ) is None:
+            raise GeneratedAssetValidationError(
+                "project_collective_input_digest_invalid"
+            )
+        if int(expected_previous_revision) < 0 or bool(
+            expected_previous_revision
+        ) != bool(expected_previous_content_hash):
+            raise GeneratedAssetValidationError(
+                "project_collective_recovery_base_invalid"
+            )
+        if int(expected_catalog_revision) < 1:
+            raise GeneratedAssetValidationError(
+                "project_collective_catalog_revision_invalid"
+            )
+        if expected_previous_content_hash and re.fullmatch(
+            r"sha256:[0-9a-f]{64}", expected_previous_content_hash
+        ) is None:
+            raise GeneratedAssetValidationError(
+                "project_collective_recovery_base_hash_invalid"
+            )
+        if self.scope_directory is None:
+            raise GeneratedAssetAuthorizationError(
+                "project_collective_scope_directory_required"
+            )
+        with self.scope_directory.store.lock():
+            self._require_current_project_collective_scope(
+                project_id=project_id,
+                governed_scope_ref=current_scope_ref,
+                scope_acl_version=current_scope_acl_version,
+                scope_lifecycle_epoch=current_scope_lifecycle_epoch,
+                access_principals=current_access_principals,
+            )
+            receipt = self._validated_project_collective_terminal_receipt(
+                merge_unit_id=merge_unit_id,
+                input_revision_set_digest=input_revision_set_digest,
+                canonical_resource_id=canonical_resource_id,
+                project_id=project_id,
+                feature_id=feature_id,
+                work_package_id=work_package_id,
+                expected_catalog_revision=expected_catalog_revision,
+                expected_previous_revision=expected_previous_revision,
+                expected_previous_content_hash=(
+                    expected_previous_content_hash
+                ),
+                committed_scope_ref=committed_scope_ref,
+                committed_scope_acl_version=(
+                    committed_scope_acl_version
+                ),
+                committed_scope_lifecycle_epoch=(
+                    committed_scope_lifecycle_epoch
+                ),
+                committed_access_principals=(
+                    committed_access_principals
+                ),
+            )
+        if receipt is None:
+            return None
+        return {
+            "generated_base_note_revision": int(
+                receipt["accepted_canonical_revision"]
+            ),
+            "generated_base_note_content_hash": str(
+                receipt["accepted_canonical_content_hash"]
+            ),
+        }
+
+    def _validated_project_collective_terminal_receipt(
+        self,
+        *,
+        merge_unit_id: str,
+        input_revision_set_digest: str,
+        canonical_resource_id: str,
+        project_id: str,
+        feature_id: str,
+        work_package_id: str,
+        expected_catalog_revision: int,
+        expected_previous_revision: int,
+        expected_previous_content_hash: str,
+        committed_scope_ref: str,
+        committed_scope_acl_version: int,
+        committed_scope_lifecycle_epoch: int,
+        committed_access_principals: Sequence[str],
+    ) -> dict[str, Any] | None:
+        terminal = self.coordinator.read_terminal_receipt(
+            merge_unit_id,
+            proposal_payload_hash=input_revision_set_digest,
+        )
+        if terminal is None:
+            return None
+        receipt = dict(terminal["receipt_payload"])
+        accepted_revision = int(
+            receipt.get("accepted_canonical_revision", 0) or 0
+        )
+        accepted_hash = str(
+            receipt.get("accepted_canonical_content_hash", "")
+        )
+        grant_id = _grant_id(committed_scope_ref)
+        if (
+            str(receipt.get("merge_unit_id", "")) != merge_unit_id
+            or str(receipt.get("input_revision_set_digest", ""))
+            != input_revision_set_digest
+            or str(receipt.get("route_scope", ""))
+            != PUBLIC_PROJECT_WORK_ROUTE_SCOPE
+            or str(receipt.get("canonical_resource_id", ""))
+            != canonical_resource_id
+            or str(receipt.get("project_id", "")) != project_id
+            or str(receipt.get("feature_id", "")) != feature_id
+            or str(receipt.get("work_package_id", ""))
+            != work_package_id
+            or int(receipt.get("catalog_revision", 0) or 0)
+            != int(expected_catalog_revision)
+            or int(receipt.get("previous_canonical_revision", -1))
+            != int(expected_previous_revision)
+            or str(
+                receipt.get("previous_canonical_content_hash", "")
+            )
+            != expected_previous_content_hash
+            or str(receipt.get("scope_ref", ""))
+            != committed_scope_ref
+            or str(receipt.get("grant_id", "")) != grant_id
+            or str(receipt.get("outcome", "")) != "completed"
+            or accepted_revision < 1
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", accepted_hash)
+            is None
+        ):
+            raise GeneratedAssetConflictError(
+                "project_collective_terminal_receipt_identity_mismatch"
+            )
+        manifest, _manifest_hash = self._read_active_json_with_hash(
+            self._manifest_target(canonical_resource_id),
+            None,
+        )
+        heads, _heads_hash = self._read_active_json_with_hash(
+            self._heads_target(canonical_resource_id),
+            {
+                "canonical_resource_id": canonical_resource_id,
+                "generation": 0,
+                "latest_owner": None,
+                "latest_owner_confirmed": None,
+                "latest_shared": {},
+            },
+        )
+        manifest_value = dict(manifest) if isinstance(manifest, Mapping) else {}
+        revision_ref = dict(manifest_value.get("revision_ref", {}))
+        partition = dict(manifest_value.get("acl_partition", {}))
+        if (
+            not isinstance(manifest, Mapping)
+            or manifest.get("route_scope")
+            != PUBLIC_PROJECT_WORK_ROUTE_SCOPE
+            or manifest.get("canonical_resource_id")
+            != canonical_resource_id
+            or manifest.get("project_id") != project_id
+            or manifest.get("feature_id") != feature_id
+            or manifest.get("work_package_id") != work_package_id
+            or int(manifest.get("catalog_revision", 0) or 0)
+            != int(expected_catalog_revision)
+            or manifest.get("governed_scope_ref") != committed_scope_ref
+            or int(manifest.get("latest_canonical_revision", 0) or 0)
+            != accepted_revision
+            or int(
+                revision_ref.get("resolved_canonical_revision", 0) or 0
+            )
+            != accepted_revision
+            or str(revision_ref.get("canonical_content_hash", ""))
+            != accepted_hash
+            or partition.get("kind") != "project"
+            or partition.get("scope_ref") != committed_scope_ref
+            or int(partition.get("acl_version", 0) or 0)
+            != int(committed_scope_acl_version)
+            or int(partition.get("lifecycle_epoch", 0) or 0)
+            != int(committed_scope_lifecycle_epoch)
+            or sorted(
+                str(item)
+                for item in partition.get("access_principals", [])
+                if str(item)
+            )
+            != sorted(
+                {
+                    str(item)
+                    for item in committed_access_principals
+                    if str(item)
+                }
+            )
+            or heads.get("latest_owner") is not None
+            or heads.get("latest_owner_confirmed") is not None
+        ):
+            raise GeneratedAssetConflictError(
+                "project_collective_recovery_canonical_identity_mismatch"
+            )
+        shared = dict(heads.get("latest_shared", {}))
+        if set(shared) != {grant_id}:
+            raise GeneratedAssetConflictError(
+                "project_collective_recovery_shared_head_mismatch"
+            )
+        current_ref = dict(shared[grant_id])
+        expected_principals = sorted(
+            {
+                str(item)
+                for item in committed_access_principals
+                if str(item)
+            }
+        )
+        if (
+            int(current_ref.get("canonical_revision", 0) or 0)
+            != accepted_revision
+            or str(current_ref.get("canonical_content_hash", ""))
+            != accepted_hash
+            or str(current_ref.get("scope_ref", ""))
+            != committed_scope_ref
+            or int(current_ref.get("acl_version", 0) or 0)
+            != int(committed_scope_acl_version)
+            or int(
+                current_ref.get("scope_lifecycle_epoch", 0) or 0
+            )
+            != int(committed_scope_lifecycle_epoch)
+            or sorted(
+                str(item)
+                for item in current_ref.get("access_principals", [])
+                if str(item)
+            )
+            != expected_principals
+            or str(current_ref.get("state", "")) != "active"
+        ):
+            raise GeneratedAssetConflictError(
+                "project_collective_recovery_head_advanced"
+            )
+        return receipt
+
+    def read_project_collective_revision(
+        self,
+        principal: AuthenticatedPrincipal,
+        *,
+        canonical_resource_id: str,
+        exact_revision: int,
+        expected_content_hash: str,
+        scope_ref: str,
+        grant_id: str,
+    ) -> dict[str, Any]:
+        """Read a Progress Note only after its dedicated selector was checked."""
+
+        self._require_principal(principal)
+        manifest = self.get_manifest(canonical_resource_id)
+        if (
+            not manifest
+            or manifest.get("lifecycle_status", "active") != "active"
+            or manifest.get("route_scope")
+            != PUBLIC_PROJECT_WORK_ROUTE_SCOPE
+            or manifest.get("requires_public_project_work_selector") is not True
+        ):
+            raise FileNotFoundError("public_project_work_note_not_found")
+        self._authorize_manifest(
+            principal,
+            manifest,
+            "read",
+            scope_ref=scope_ref,
+            allow_needs_refresh=False,
+        )
+        metadata = self.get_revision_metadata(
+            canonical_resource_id, int(exact_revision)
+        )
+        access = self.get_revision_access(
+            canonical_resource_id, int(exact_revision)
+        )
+        if not metadata or not access:
+            raise FileNotFoundError(
+                "public_project_work_note_revision_not_found"
+            )
+        self._authorize_revision(
+            principal,
+            manifest,
+            metadata,
+            access,
+            scope_ref=scope_ref,
+            grant_id=grant_id,
+        )
+        content_hash = str(metadata.get("canonical_content_hash", ""))
+        if content_hash != expected_content_hash:
+            raise GeneratedAssetConflictError(
+                "public_project_work_note_selector_hash_mismatch"
+            )
+        target = self._revision_body_target(
+            canonical_resource_id, int(exact_revision), content_hash
+        )
+        try:
+            content = self.coordinator.read_committed_bytes(target).decode(
+                "utf-8"
+            )
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(
+                "public_project_work_note_body_not_committed"
+            ) from exc
+        if sha256_text(content) != content_hash:
+            raise GeneratedAssetConflictError(
+                "public_project_work_note_body_corrupt"
+            )
+        return {
+            "status": "readable_now",
+            "canonical_resource_id": canonical_resource_id,
+            "resolved_revision": int(exact_revision),
+            "content_hash": content_hash,
+            "scope_ref": scope_ref,
+            "grant_id": grant_id,
+            "content": content,
         }
 
     def list_generated_route_assets(
@@ -727,16 +1630,6 @@ class CentralGeneratedAssetRepository:
                             "evolution_excerpt", ""
                         ),
                         "module_terms": document.get("module_terms", []),
-                        "artifact_member_terms": [
-                            value
-                            for member in document.get("artifact_members", [])
-                            if isinstance(member, Mapping)
-                            for value in (
-                                member.get("title", ""),
-                                *(member.get("module_terms", []) or []),
-                            )
-                            if isinstance(value, str)
-                        ],
                         "tags": document.get("tags", []),
                         "intents": document.get("intents", []),
                         "question_types": document.get(
@@ -746,6 +1639,10 @@ class CentralGeneratedAssetRepository:
                             "design_domain", ""
                         ),
                         "object_kind": document.get("object_kind", ""),
+                        "object_level": document.get("object_level", ""),
+                        "parent_object_key": document.get(
+                            "parent_object_key", ""
+                        ),
                         "design_object_key": document.get(
                             "design_object_key", ""
                         ),
@@ -4221,6 +5118,11 @@ class CentralGeneratedAssetRepository:
                 "object_kind": projection.get(
                     "object_kind", entry.get("object_kind", "")
                 ),
+                "object_level": entry.get("object_level", ""),
+                "standalone_value": entry.get("standalone_value", ""),
+                "parent_object_key": entry.get(
+                    "parent_object_key", ""
+                ),
                 "design_object_key": projection.get(
                     "design_object_key",
                     entry.get("design_object_key", ""),
@@ -4988,6 +5890,15 @@ class CentralGeneratedAssetRepository:
                     "object_kind": str(
                         document.get("object_kind", "")
                     ),
+                    "object_level": str(
+                        document.get("object_level", "")
+                    ),
+                    "standalone_value": str(
+                        document.get("standalone_value", "")
+                    ),
+                    "parent_object_key": str(
+                        document.get("parent_object_key", "")
+                    ),
                     "design_object_key": str(
                         document.get("design_object_key", "")
                     ),
@@ -5613,6 +6524,14 @@ class GeneratedProposalEngine:
             "lease_expires_at_epoch": 0,
             "retry_after_epoch": 0,
             "last_error": "",
+            "recent_errors": [],
+            "created_at": now_iso(),
+            "first_attempt_at": "",
+            "last_attempt_at": "",
+            "attempt_started_at_epoch": 0.0,
+            "last_attempt_duration_ms": 0,
+            "completed_at": "",
+            "failed_at": "",
             "updated_at": now_iso(),
         }
         _atomic_write_json(self._status_path(route_scope, proposal_id), status)
@@ -6004,6 +6923,7 @@ class GeneratedProposalEngine:
                 )
                 if not ready:
                     continue
+                attempt_at = now_iso()
                 status.update({
                     "proposal_id": proposal_id,
                     "proposal_payload_hash": proposal["proposal_payload_hash"],
@@ -6014,8 +6934,12 @@ class GeneratedProposalEngine:
                     "lease_token": uuid.uuid4().hex,
                     "lease_expires_at_epoch": current + max(1, int(lease_seconds)),
                     "retry_after_epoch": 0,
-                    "last_error": "",
-                    "updated_at": now_iso(),
+                    "first_attempt_at": str(
+                        status.get("first_attempt_at") or attempt_at
+                    ),
+                    "last_attempt_at": attempt_at,
+                    "attempt_started_at_epoch": time.time(),
+                    "updated_at": attempt_at,
                 })
                 _atomic_write_json(self._status_path(route_scope, proposal_id), status)
                 claimed.append({"proposal": proposal, "status": status})
@@ -6050,16 +6974,19 @@ class GeneratedProposalEngine:
         if terminal is not None:
             receipt = dict(terminal["receipt_payload"])
             strategy.finalize_commit(proposal, receipt, principal)
+            if status is not None:
+                self.mark_completed(
+                    route_scope,
+                    proposal_id,
+                    lease_token=lease_token,
+                    receipt=receipt,
+                )
             try:
                 self._pending_path(
                     route_scope,
                     proposal_id,
                     str(proposal["proposal_payload_hash"]),
                 ).unlink()
-            except FileNotFoundError:
-                pass
-            try:
-                self._status_path(route_scope, proposal_id).unlink()
             except FileNotFoundError:
                 pass
             return receipt
@@ -6077,15 +7004,50 @@ class GeneratedProposalEngine:
         decision = strategy.decide(proposal, current, candidates, principal)
         receipt = self.repository.commit_revision(principal, proposal, decision)
         strategy.finalize_commit(proposal, receipt, principal)
+        if status is not None:
+            self.mark_completed(
+                route_scope,
+                proposal_id,
+                lease_token=lease_token,
+                receipt=receipt,
+            )
         try:
             self._pending_path(route_scope, proposal_id, str(proposal["proposal_payload_hash"])).unlink()
         except FileNotFoundError:
             pass
-        try:
-            self._status_path(route_scope, proposal_id).unlink()
-        except FileNotFoundError:
-            pass
         return receipt
+
+    def mark_completed(
+        self,
+        route_scope: str,
+        proposal_id: str,
+        *,
+        lease_token: str,
+        receipt: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        status = self._read_status(route_scope, proposal_id)
+        if not status:
+            raise FileNotFoundError("generated_proposal_status_not_found")
+        if status.get("lease_token") != lease_token:
+            raise GeneratedAssetConflictError("generated_proposal_lease_conflict")
+        completed_at = str(receipt.get("completed_at") or now_iso())
+        attempt_duration_ms = proposal_attempt_duration_ms(status)
+        status.update(
+            {
+                "phase": "completed",
+                "worker_id": "",
+                "lease_token": "",
+                "lease_expires_at_epoch": 0,
+                "retry_after_epoch": 0,
+                "attempt_started_at_epoch": 0.0,
+                "last_attempt_duration_ms": attempt_duration_ms,
+                "last_error": "",
+                "completed_at": completed_at,
+                "updated_at": completed_at,
+            }
+        )
+        _atomic_write_json(self._status_path(route_scope, proposal_id), status)
+        return status
 
     def mark_retryable(
         self,
@@ -6101,15 +7063,63 @@ class GeneratedProposalEngine:
             raise FileNotFoundError("generated_proposal_status_not_found")
         if status.get("lease_token") != lease_token:
             raise GeneratedAssetConflictError("generated_proposal_lease_conflict")
+        recorded_at = now_iso()
+        attempt_duration_ms = proposal_attempt_duration_ms(status)
         status.update({
             "phase": "retryable",
             "worker_id": "",
             "lease_token": "",
             "lease_expires_at_epoch": 0,
             "retry_after_epoch": int(retry_after_epoch),
+            "attempt_started_at_epoch": 0.0,
+            "last_attempt_duration_ms": attempt_duration_ms,
             "last_error": str(error)[:1000],
-            "updated_at": now_iso(),
+            "recent_errors": append_recent_error(
+                status.get("recent_errors"),
+                error,
+                recorded_at,
+                duration_ms=attempt_duration_ms,
+            ),
+            "updated_at": recorded_at,
         })
+        _atomic_write_json(self._status_path(route_scope, proposal_id), status)
+        return status
+
+    def mark_failed(
+        self,
+        route_scope: str,
+        proposal_id: str,
+        *,
+        lease_token: str,
+        error: str,
+    ) -> dict[str, Any]:
+        status = self._read_status(route_scope, proposal_id)
+        if not status:
+            raise FileNotFoundError("generated_proposal_status_not_found")
+        if status.get("lease_token") != lease_token:
+            raise GeneratedAssetConflictError("generated_proposal_lease_conflict")
+        failed_at = now_iso()
+        attempt_duration_ms = proposal_attempt_duration_ms(status)
+        status.update(
+            {
+                "phase": "failed",
+                "worker_id": "",
+                "lease_token": "",
+                "lease_expires_at_epoch": 0,
+                "retry_after_epoch": 0,
+                "attempt_started_at_epoch": 0.0,
+                "last_attempt_duration_ms": attempt_duration_ms,
+                "last_error": str(error)[:1000],
+                "recent_errors": append_recent_error(
+                    status.get("recent_errors"),
+                    error,
+                    failed_at,
+                    duration_ms=attempt_duration_ms,
+                ),
+                "failed_at": failed_at,
+                "updated_at": failed_at,
+            }
+        )
         _atomic_write_json(self._status_path(route_scope, proposal_id), status)
         return status
 
@@ -6133,6 +7143,41 @@ class GeneratedProposalEngine:
     def _read_status(self, route_scope: str, proposal_id: str) -> dict[str, Any] | None:
         path = self._status_path(route_scope, proposal_id)
         return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def append_recent_error(
+    current: Any,
+    error: str,
+    recorded_at: str,
+    *,
+    limit: int = 8,
+    duration_ms: int = 0,
+) -> list[dict[str, Any]]:
+    items = [
+        dict(item)
+        for item in (current if isinstance(current, list) else [])
+        if isinstance(item, Mapping)
+    ]
+    items.append(
+        {
+            "error": str(error)[:1000],
+            "recorded_at": str(recorded_at),
+            "duration_ms": max(0, int(duration_ms)),
+        }
+    )
+    return items[-max(1, int(limit)):]
+
+
+def proposal_attempt_duration_ms(
+    status: Mapping[str, Any],
+    *,
+    current_epoch: float | None = None,
+) -> int:
+    started = float(status.get("attempt_started_at_epoch", 0.0) or 0.0)
+    if started <= 0:
+        return 0
+    finished = time.time() if current_epoch is None else float(current_epoch)
+    return max(0, round((finished - started) * 1000))
 
 
 def _generated_route_search_enabled(route_scope: str) -> bool:
@@ -6455,16 +7500,6 @@ def _generated_search_sqlite_bytes(
                     document.get("design_object_key", ""),
                 ],
                 document.get("module_terms", []),
-                [
-                    value
-                    for member in document.get("artifact_members", [])
-                    if isinstance(member, Mapping)
-                    for value in (
-                        member.get("title", ""),
-                        *(member.get("module_terms", []) or []),
-                    )
-                    if isinstance(value, str)
-                ],
                 document.get("tags", []),
                 [
                     document.get("intents", []),

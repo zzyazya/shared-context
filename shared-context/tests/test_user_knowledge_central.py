@@ -153,6 +153,20 @@ def process_one(engine: GeneratedProposalEngine, owner: AuthenticatedPrincipal, 
     )
 
 
+def active_shared_head(
+    repository: CentralGeneratedAssetRepository,
+    canonical_resource_id: str,
+) -> tuple[str, dict[str, Any]]:
+    values = repository.get_heads(canonical_resource_id).get(
+        "latest_shared",
+        {},
+    )
+    for grant_id, value in sorted(dict(values).items()):
+        if isinstance(value, dict) and value.get("state") == "active":
+            return str(grant_id), dict(value)
+    raise AssertionError("active shared head required")
+
+
 def canonical_projection(payload: Mapping[str, Any]) -> dict[str, Any]:
     manifest = dict(payload["proposal"]["manifest"])
     return {
@@ -243,6 +257,7 @@ def test_first_user_card_without_central_llm_stays_retryable_and_unpublished(
         "quota_deferred": 0,
         "quota_released": 0,
         "retryable": 1,
+        "failed": 0,
     }
     assert status is not None
     assert status["phase"] == "retryable"
@@ -1137,11 +1152,14 @@ def test_central_evolve_updates_card_body_and_person_projection_together(
     )
     canonical_id = first["canonical_resource_id"]
     manifest = repository.get_manifest(canonical_id)
+    grant_id, shared_ref = active_shared_head(repository, canonical_id)
     exact = repository.read(
         owner,
         canonical_id,
         exact_revision=second["accepted_canonical_revision"],
         operation="full_text",
+        scope_ref=str(shared_ref["scope_ref"]),
+        grant_id=grant_id,
     )
 
     assert second["canonical_resource_id"] == canonical_id
@@ -1426,6 +1444,54 @@ def test_same_content_duplicate_creates_revision_for_new_endpoint_attestation_on
     assert analyzer_calls == ["same-content-a"]
 
 
+def test_default_shared_head_is_valid_duplicate_target(tmp_path: Path) -> None:
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    directory = GovernedScopeDirectory(paths)
+    repository = CentralGeneratedAssetRepository(
+        paths,
+        scope_directory=directory,
+    )
+    strategy = UserKnowledgeGeneratedStrategy(
+        repository,
+        scope_directory=directory,
+        analyzer=lambda _payload, _limit: {"decision": "new"},
+    )
+    owner = principal()
+    value = proposal(
+        directory,
+        proposal_id="default-shared-duplicate",
+        local_id="local-default-shared-duplicate",
+        content="# 方法\n\n不保留已废弃的兼容残留。",
+        owner=owner,
+    )
+    content_hash = sha256_text("default-shared-head")
+    candidate = {
+        "canonical_resource_id": "canonical_default_shared",
+        "heads": {
+            "latest_owner": None,
+            "latest_shared": {
+                "grant-default-team": {
+                    "state": "active",
+                    "scope_ref": "scope-default-team",
+                    "canonical_revision": 3,
+                    "canonical_content_hash": content_hash,
+                }
+            },
+        },
+    }
+
+    decision = strategy._decision(
+        "duplicate",
+        value,
+        candidate,
+        engine_action="bind_existing",
+    )
+
+    assert decision.canonical_resource_id == "canonical_default_shared"
+    assert decision.observed_target_revision == 3
+    assert decision.observed_target_content_hash == content_hash
+
+
 @pytest.mark.parametrize(
     ("semantic_code", "expects_observed_target"),
     [("evolve", True), ("conflict", False)],
@@ -1491,9 +1557,10 @@ def test_user_semantic_decision_closes_exact_observed_target_contract(
     candidates = [item for item in candidates if item is not None]
 
     decision = strategy.decide(next_proposal, None, candidates, owner)
-    expected_ref = repository.get_heads(first["canonical_resource_id"])[
-        "latest_owner"
-    ]
+    _grant_id, expected_ref = active_shared_head(
+        repository,
+        first["canonical_resource_id"],
+    )
 
     assert decision.canonical_resource_id == first["canonical_resource_id"]
     if expects_observed_target:
@@ -1578,11 +1645,17 @@ def test_user_semantic_decision_reruns_llm_when_observed_target_advances(
         nonlocal injected
         if not injected and plan.proposal_id == pending["proposal_id"]:
             injected = True
+            grant_id, shared_ref = active_shared_head(
+                repository,
+                canonical_id,
+            )
             current = repository.read(
                 owner,
                 canonical_id,
                 exact_revision=1,
                 operation="full_text",
+                scope_ref=str(shared_ref["scope_ref"]),
+                grant_id=grant_id,
             )
             concurrent_content = (
                 str(current["content"])
@@ -1657,11 +1730,17 @@ def test_user_semantic_decision_reruns_llm_when_observed_target_advances(
         route_scope="user_distillation",
         lease_token=str(retried["status"]["lease_token"]),
     )
+    final_grant_id, final_shared_ref = active_shared_head(
+        repository,
+        canonical_id,
+    )
     final = repository.read(
         owner,
         canonical_id,
         exact_revision=3,
         operation="full_text",
+        scope_ref=str(final_shared_ref["scope_ref"]),
+        grant_id=final_grant_id,
     )
 
     assert completed["accepted_canonical_revision"] == 3

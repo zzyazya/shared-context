@@ -14,6 +14,11 @@ MAX_JSON_REQUEST_BYTES = 8 * 1024 * 1024
 class RequestEntityTooLarge(ValueError):
     pass
 
+
+class HttpConflictError(ValueError):
+    response_status = "conflict"
+
+
 class JsonHandler(BaseHTTPRequestHandler):
     server_version = "shared-context-json/1.0"
 
@@ -55,6 +60,17 @@ class JsonHandler(BaseHTTPRequestHandler):
             self._send(
                 {"status": "unauthorized", "error_type": type(exc).__name__, "error": str(exc)},
                 HTTPStatus.UNAUTHORIZED,
+            )
+        except HttpConflictError as exc:
+            self._send(
+                {
+                    "status": str(
+                        getattr(exc, "response_status", "conflict")
+                    ),
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                },
+                HTTPStatus.CONFLICT,
             )
         except (KeyError, ValueError) as exc:
             self._send(

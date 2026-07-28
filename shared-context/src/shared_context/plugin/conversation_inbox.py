@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from ..contracts.models import Identity, WorkspaceRecord
-from ..contracts.utils import now_iso, sha256_text, stable_id
+from ..contracts.utils import now_iso, sha256_text, stable_id, utf8_safe_text
 from .artifact_provenance import transcript_artifact_observations
 from .conversation_attribution import is_quoted_or_forwarded_text
 from .conversation_identity import native_transcript_ref_id
@@ -670,7 +670,11 @@ def extract_text(value: Any) -> str:
 
 
 def clean_inbox_text(value: str) -> str:
-    return str(value or "").replace("\x00", "").strip()[:INBOX_TEXT_LIMIT]
+    return (
+        utf8_safe_text(str(value or ""))
+        .replace("\x00", "")
+        .strip()[:INBOX_TEXT_LIMIT]
+    )
 
 
 def record_capture_epoch(record: dict[str, Any]) -> int | None:

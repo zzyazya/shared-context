@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from typing import Iterator, Sequence
+from typing import Iterator, Mapping, Sequence
 
 
 SQLITE_BUSY_TIMEOUT_MS = 30_000
@@ -90,6 +90,77 @@ def initialize_runtime_sqlite(
             raise RuntimeError(reset_required_error)
 
 
+def assert_exact_runtime_sqlite_schema(
+    path: Path,
+    *,
+    table_columns: Mapping[str, Sequence[str]],
+    meta_table: str,
+    schema_version: str,
+    reset_required_error: str,
+) -> None:
+    """Reject a populated database that is not already the exact schema.
+
+    This read-only check deliberately runs before ``CREATE INDEX`` and other
+    schema statements.  A clean cutover can therefore report one stable reset
+    reason instead of leaking a SQLite error caused by a column that belongs
+    only to the current schema.
+    """
+
+    expected_tables = {str(name) for name in table_columns}
+    if (
+        not _SQL_IDENTIFIER.fullmatch(meta_table)
+        or meta_table not in expected_tables
+        or any(
+            _SQL_IDENTIFIER.fullmatch(table) is None
+            for table in expected_tables
+        )
+    ):
+        raise ValueError("invalid_sqlite_exact_schema_definition")
+    db_path = Path(path)
+    if not db_path.is_file():
+        return
+    try:
+        with closing(
+            sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        ) as db:
+            db.row_factory = sqlite3.Row
+            actual_tables = {
+                str(row["name"])
+                for row in db.execute(
+                    """SELECT name FROM sqlite_master
+                       WHERE type='table' AND name NOT LIKE 'sqlite_%'"""
+                ).fetchall()
+            }
+            if not actual_tables:
+                return
+            if actual_tables != expected_tables:
+                raise RuntimeError(reset_required_error)
+            actual_columns = {
+                table: tuple(
+                    str(row["name"])
+                    for row in db.execute(
+                        f"PRAGMA table_info({table})"
+                    ).fetchall()
+                )
+                for table in sorted(expected_tables)
+            }
+            expected_columns = {
+                table: tuple(str(column) for column in columns)
+                for table, columns in table_columns.items()
+            }
+            if actual_columns != expected_columns:
+                raise RuntimeError(reset_required_error)
+            current = db.execute(
+                f"SELECT value FROM {meta_table} WHERE key='schema_version'"
+            ).fetchone()
+            if current is None or str(current["value"]) != schema_version:
+                raise RuntimeError(reset_required_error)
+    except RuntimeError:
+        raise
+    except sqlite3.DatabaseError as exc:
+        raise RuntimeError(reset_required_error) from exc
+
+
 def initialize_runtime_sqlite_statements(
     path: Path,
     *,
@@ -170,6 +241,7 @@ def sqlite_schema_statements(script: str) -> tuple[str, ...]:
 
 
 __all__ = [
+    "assert_exact_runtime_sqlite_schema",
     "ensure_runtime_sqlite_wal",
     "initialize_runtime_sqlite",
     "initialize_runtime_sqlite_statements",

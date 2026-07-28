@@ -1,18 +1,18 @@
-# 公共项目任务进度 Route
+# 公共项目工作进度 Route
 
-> route_scope：`public_project_task_progress`
+> route_scope：`public_project_work_progress`
 >
-> 当前状态：全新设计稿，待产品 / 技术 Review
+> 当前状态：已按本文最终契约完整实现并注册
 >
 > 必读原则：`路由设计原则与落地清单.md`
 >
 > 事件事实源：`../确定性上下文加载MVP技术方案拆分/07-通用触发时机与路由调度.md`
 >
-> 目标实现位置：`shared_context/plugin/routes/public_project_task_progress/`
+> 实现位置：`shared_context/plugin/public_project_work_progress/`
 
 本 Route 只治理公共项目中已经进入项目关注范围的具体协作任务。它不治理私人项目，不发现或监听任意任务，也不从个人活动量推断进度。
 
-本文只定义 Route 如何理解和治理已登记事件。事件名、payload、节流、生产器状态和正式订阅矩阵仍以 07 为唯一事实源；本稿中的订阅在 Review 通过后再同步到 07 和代码级 `EventDefinitionRegistry / RouteRegistry`。
+本文定义 Route 如何理解和治理已登记事件。事件名、payload、节流、生产器状态和正式订阅矩阵仍以 07 为唯一事实源；Route 已进入代码级 `RouteRegistry`，一次性注册 13 个既有通用事件订阅，没有新增 Route 专用 `EventDefinitionRegistry` 事件。
 
 ---
 
@@ -100,30 +100,31 @@ Agent 形成的执行任务结构，以及已完成、进行中和剩余部分�
 
 | 原则 | 在本 Route 中的口径 |
 |---|---|
-| 低心智 | 成员正常聊天、开发和维护既有任务文档，不要求每次主动填报或维护结构化字段。 |
+| 低心智 | 成员可通过统一 MCP 显式提交，也可在按项目开启 Progress Participation 后正常聊天、开发和维护既有任务文档；不要求每次主动填报或维护结构化字段。 |
 | 低感知 | Hook 只捕获安全引用和增量；抽取与合并在后台异步完成，不阻塞 Agent，不频繁询问成员。 |
 | 统一跨 Agent 入口 | 不安装个人 Rule / Skill；后台 Resolver 保底提取，统一 MCP 给当前 AI 提供项目工作上下文和最小澄清。 |
 | 治理最终收敛 | 前台事件只登记新游标、文档 revision 或证据引用；后台按空闲、容量和维护周期逐步治理。 |
-| 使用端快速且准确 | 工程先按 public project、feature_id、work_package_id、人员、里程碑和依赖筛选，LLM 只处理 top K 候选，不扫描全部功能。 |
+| 使用端快速且准确 | 工程先按 public project、feature_id、work_package_id、人员、里程碑和依赖筛选；Catalog Extractor 每次最多看到 40 个工程候选，Work Package Extractor 每次最多看到 24 个工程候选，不扫描全部功能。 |
 | AI 优先 | AI 理解自然语言中的任务归属、阶段变化、阻塞和下一步；工程控制项目身份、任务集合、人员、权限、revision 和完成门。 |
-| 窗口级处理 | 聊天窗口是历史治理和稳态增量的处理单元，优先使用 Agent 原生摘要、用户输入和 turn 最终回答，不机械回放每条消息。 |
-| 有界回补 | 公共项目首次接管只回补 adoption boundary 之前滚动最近 30 天、且能确定绑定到当前公共项目和相关 Work Package 的材料；更早内容不自动治理。 |
-| 增量处理 | 稳态只处理上次成功游标之后的聊天增量和绑定任务文档的新 revision，不重复分析整个窗口或文档。 |
+| 窗口级处理 | 聊天窗口是首次接管的 Source 单元，但窗口长度不是 LLM 输入规模：每窗先建立与消息数量无关的分层有界 preview；相关历史也只形成一个覆盖整窗的 `history-preview` projection，绝不按消息块回放历史全文。 |
+| 有界回补 | 最近 30 天只定义 Source 候选的时间边界，不代表把 30 天正文整包拼成 preview 或送入 LLM；本机 Resolver 仍可为 Source snapshot / cursor index 线性解析当前候选文件。首次接管通过分页 inventory、共享缓存、单次批量采样、有界 preview 和批量 triage 筛掉无关窗口，更早内容不自动治理。 |
+| 增量处理 | 首次历史窗口在 effect 或 durable no-op 后直接越过固定的 bootstrap end；只有接管期间增长的 catch-up range 和 Hook 捕获的 live 新内容使用普通增量 projection，不重复分析整个窗口或文档。 |
+| LLM 硬预算 | 每个 Progress LLM 的完整最终序列化请求体不超过 64 KiB，并显式携带 completion cap；每轮调用数也有硬上限，剩余工作写入 durable continuation 后由 `runnable_backlog` 连续排空。 |
 | 内容自然表达 | 核心进展、阻塞和下一步保留为简洁自然语言；只把身份、关系、状态、验证门、版本和权限结构化。 |
-| 本机先行 | 原始聊天、任务文档和测试材料只在本机授权范围内读取；中央只接收治理后的任务贡献和安全证据摘要。 |
+| 本机先行 | 原始聊天、任务文档和测试材料只在本机授权范围内读取；中央只接收用户显式提交，或在项目级 Progress Participation 授权下治理完成的任务贡献和安全证据摘要。 |
 | 具体责任准入 | 只治理 Work Catalog 中的 Work Package。页面、文件、代码步骤和 Agent 待办默认留在 Execution Plan，不能自动膨胀成公共任务。 |
 | 检索价值与生命周期 | 只有会影响团队同步、协作、测试或决策的变化才形成正式进度；普通实现噪音不入库。 |
 | 来源与对象分离 | 聊天属于某 workspace 只证明可以读取，不证明内容属于某个 Feature / Work Package；归属必须有独立 binding evidence。 |
-| 生命周期与关注分离 | 静默只降低 freshness 和本地 attention，不改变完成、取消或替代等业务事实。 |
+| 生命周期与关注分离 | 静默不改变 freshness、attention、完成、取消或替代等正式事实；freshness 只表达派生投影是否追上权威输入。 |
 | 成本与对象数解耦 | 单 Route + Attention Index + top K；禁止为每个任务建立 watcher、timer 或独立 LLM 流程。 |
 
 ---
 
 ## 3. 上游前提与权威事实
 
-### 3.1 两条处理分支的前提
+### 3.1 三个治理入口的前提
 
-整个 Route 的共同硬前提只有一个：项目已经由负责人显式确认为 public project。通过后再按 actor 和材料进入两条分支：
+整个 Route 的共同硬前提只有一个：项目已经由负责人显式确认为 public project。通过后再按入口类型、actor 和材料进入三个互斥治理入口：
 
 ```text
 catalog_governance
@@ -134,7 +135,13 @@ catalog_governance
 work_progress_governance
   - Work Catalog 已经可用；
   - 当前用户存在 hot 且 contribute / verify 的 Local Attention Set；
+  - 后台观察还要求当前用户对该项目存在 active ProgressParticipationGrant；
   - 只治理这些 Work Package 的内容和进度。
+
+explicit_work_observation
+  - 当前用户通过统一 MCP 显式提交本轮已经表达的 bounded observation；
+  - 每次调用本身构成该次提交的用户授权，不要求预先开启持续后台观察；
+  - 仍必须通过 project / role / work package / verification PolicyGate。
 ```
 
 不满足对应分支时返回 no-op 并记录安全原因：
@@ -146,18 +153,13 @@ no_relevant_work_packages_for_current_user
 actor_not_project_maintainer
 ```
 
-Route 不把 private project 自动提升为 public project，不从普通成员聊天中直接创建 Feature / Work Package，也不为了产生内容扩大关注范围。普通成员没有 Attention Set 时完全不治理；maintainer 即使暂时没有具体 Work Package，也可以通过 catalog_governance 分支自然建立项目工作结构。
+Route 不把 private project 自动提升为 public project，不从普通成员聊天中直接创建 Feature / Work Package，也不为了产生内容扩大关注范围。普通成员没有 Attention Set 时完全不治理；没有 active ProgressParticipationGrant 时不运行任何后台窗口治理，但仍可查询授权摘要或通过显式 MCP 提交单次 observation。maintainer 在本人 active `background_contribution` 下，即使暂时没有具体 Work Package，也可以通过 catalog_governance 分支形成项目工作结构 Proposal。
 
 ### 3.2 Public Project Work Catalog 不是总览文档
 
-Work Catalog 是本 Route 的上游权威索引，不是一份需要把全部功能平铺出来的 Markdown 总览。它优先来自：
+Work Catalog 是本 Route 的上游权威索引，不是一份需要把全部功能平铺出来的 Markdown 总览。当前 Demo 只有两条 Catalog 输入链：项目负责人通过认证 MCP 提交的闭合 Catalog command 可以在 exact CAS 后直接形成 revision；负责人安全聊天投影经本机 LLM 抽取后只能形成 pending Proposal / Clarification，必须再由负责人显式采纳。普通成员只能从本人当前 Work Package 提出闭合 scope change / new Work Package Proposal，不能直接改 Catalog。
 
-1. 已授权任务系统中的项目任务和 revision。
-2. 项目负责人登记的官方排期 / 任务计划。
-3. 官方里程碑、人员分工和测试 / 验收计划。
-4. 负责人在自然聊天或项目流程中明确提出的功能、责任分工和临时协作任务。
-
-项目负责人只需要登记官方来源，或在日常协作中明确功能和分工，不需要维护复杂表单。AI 可以从官方排期和负责人明确表达中理解 Feature、Work Package、阶段和人员；工程必须校验来源身份、稳定引用和 revision。无法稳定识别的条目留在目录治理 pending，不下发本地监听。
+项目负责人可以在日常协作中明确功能、分工和计划，也可以让当前 Agent 在同一轮把明确表达提交为认证 command，不需要离线维护复杂表单。工程始终校验来源身份、稳定对象、目标 revision、parent anchor 和字段闭合性；无法稳定识别或缺少 Feature 完成门的条目留在 pending，不下发本地观察。
 
 Catalog 只保存用于检索、订阅和绑定的薄条目：
 
@@ -165,9 +167,9 @@ Catalog 只保存用于检索、订阅和绑定的薄条目：
 标识、标题、目标和边界
 里程碑 / 版本 / 模块 / 时间窗口
 负责人、参与人、reviewer、tester
-依赖、状态、新鲜度和最近变化时间
+依赖、当前阶段和业务 lifecycle
 绑定任务文档和 Verification Policy 引用
-catalog revision 和 lifecycle
+catalog revision 与对象更新时间
 ```
 
 负责人默认看到的是由 Catalog 派生的活跃总览，例如活跃 Feature、阻塞、待测、测试失败和本周变化。大项目不一次加载全部功能；使用端按里程碑、模块、负责人、状态、时间窗口和最近变化查询。已关闭 Feature 进入历史索引，除非查询否则不进入默认上下文。
@@ -176,47 +178,52 @@ Catalog 随官方计划增量演进，每周新增功能或多个功能并行只
 
 ### 3.3 Workstream 与 Feature
 
-Workstream 是可选目录分组，用于大项目按产品域、版本或工作流组织并行 Feature。它没有成员 Contribution、完成百分比或独立进度 Note；其状态完全由子 Feature 派生。
+Workstream 是可选目录分组，用于大项目按产品域、版本或工作流组织并行 Feature。它不分配成员角色，也没有成员 Contribution、完成百分比或独立进度 Note；其状态完全由子 Feature 派生。
 
-Feature 表示团队共同关注的功能或交付目标。每个 Feature 至少包含：
+Feature 表示团队共同关注的功能或交付目标。Catalog 与派生 current view 合起来公开：
 
 ```text
-project_id
 workstream_id             # 可选目录分组
-feature_id                 # 外部稳定 ID 优先；没有时由 Catalog 层生成并持久化
-title
+feature_id
+title / aliases
 goal_and_boundary
 area / milestone / release
 planned_start / planned_end
-coordinator_user_id
+primary_owner_user_id
 participant_user_ids[]
-work_package_refs[]
-dependencies[]
+coordinator_user_ids[]
+dependency_feature_ids[]
+current_stage_id
 feature_verification_policy
 catalog_revision
-lifecycle: active | paused | completed | cancelled | superseded | archived
+business_lifecycle: planned | active | paused | cancelled | superseded | archived
+derived overall_status: not_started | in_progress | blocked | ready_for_verification | verification_failed | done
+feature_progress_revision / freshness / review_state
 ```
 
 Feature 的粒度不由标题决定。一个对象只有能够独立说明交付目标、协作边界和验收条件，才适合作为 Feature。例如“AIMC2 开发”如果包含多个可独立交付和测试的能力，它只是 Workstream，下面应继续拆成多个 Feature；如果本身就是一个边界清晰的交付，则可以直接作为 Feature，不强制额外增加 Workstream。
 
 ### 3.4 Work Package
 
-Work Package 是 Feature 下可独立交付和验证的责任边界。每个 Work Package 至少包含：
+Work Package 是 Feature 下可独立交付和验证的责任边界。Catalog 与派生 state 合起来公开：
 
 ```text
-project_id / feature_id / work_package_id
-title
+feature_id / work_package_id
+title / aliases
 goal_and_boundary
 primary_owner_user_id
 contributor_user_ids[]
-reviewer_user_ids[] / tester_user_ids[]
+reviewer_user_ids[] / tester_user_ids[] / acceptance_owner_user_ids[]
 planned_start / planned_end
-stages[]
-dependencies[]
+current_stage_id / stages[]
+dependency_work_package_ids[]
+required: true | false
 bound_development_document_refs[]
-verification_policy
+verification_policy          # 可选；存在时必须是完整闭合 Policy，缺失时合法但永远不能 done
 catalog_revision
-lifecycle: active | paused | completed | cancelled | superseded | archived
+business_lifecycle: planned | active | paused | cancelled | superseded | archived
+derived overall_status: not_started | in_progress | blocked | ready_for_verification | verification_failed | done
+note revision / verification revision / freshness
 ```
 
 不能机械地“一个成员等于一个任务”。同一成员可以负责多个 Work Package；一个 Work Package 可以有协作者，但应保留一名主要责任人。划分依据是：
@@ -245,17 +252,17 @@ lifecycle: active | paused | completed | cancelled | superseded | archived
 项目负责人明确要求单独跟踪。
 ```
 
-普通成员的候选不能直接扩张公共 Catalog。负责人明确表达或官方计划更新可以在 AI 抽取和工程校验后形成 Catalog revision；普通成员发现的新范围进入低打扰候选，等待负责人流程或后续官方计划吸收。
+普通成员的候选不能直接扩张公共 Catalog。成员 Proposal 只能来自本人当前 `hot + contribute` 的 Work Package，并且只能在同一 Feature 内提出两种闭合变更：`scope_change` 只携带当前 Work Package 的 `goal_and_boundary`，`new_work_package` 只携带新 Work Package 的 `title + goal_and_boundary`。负责人明确表达必须由当前 Agent 的前台认证 command 采纳，并通过工程 PolicyGate、schema 和对象相关 revision 校验后形成 Catalog revision。后台 AI 抽取本身只形成 Proposal，不能自行转成 Catalog revision。采纳 `new_work_package` 时，中央以 Proposal actor 作为新包 primary owner，并从 origin Work Package 继承已经正式定义的 verification policy、tester / acceptance owner 和 stages；新包直接进入正式 `planned` lifecycle，不产生 ownerless 或不可验证的过渡对象。
 
 ### 3.6 来源优先级
 
 | 事实 | 权威来源 |
 |---|---|
-| Feature 的目标、范围、优先级和排期 | 项目负责人、官方计划或任务系统。 |
-| Work Package 的责任边界和人员 | 官方分工、负责人明确表达或任务系统。 |
+| Feature 的目标、范围、优先级和排期 | maintainer 认证 Catalog command；负责人聊天抽取只形成 pending Proposal。 |
+| Work Package 的责任边界和人员 | maintainer 认证 Catalog command；成员只能提交本人范围内的 pending Proposal。 |
 | 具体实现内容、Execution Plan 和当前开发进展 | 对应成员的本机 AI 交互和绑定开发任务文档。 |
 | 评审结果 | Catalog 指定的 reviewer。 |
-| 测试 / 验收是否通过 | tester、CI 或授权 Verification Resolver。 |
+| 测试 / 验收是否通过 | Catalog 指定的 tester / acceptance owner 通过认证 Attestation。 |
 | Feature 和项目总览 | 中央按 Work Package 与验证门派生。 |
 
 ### 3.7 示例：AIMC2 开发
@@ -294,7 +301,7 @@ Rule / Skill 不作为主入口，原因是它们需要逐用户、逐 Agent 安
 
 ### 3.9 后台 Maintainer Conversation Extractor
 
-负责人在 public project workspace 中的自然交互可以成为 Catalog 权威输入。Hook / Resolver 只捕获本机安全窗口增量；后台 `MaintainerConversationExtractor` 在工程确认 actor 是项目 maintainer 后，识别：
+负责人在 public project workspace 中的自然交互可以成为 Catalog Proposal 的可审计候选来源证据。Hook / Resolver 只捕获本机安全窗口增量；后台 `MaintainerConversationExtractor` 在工程确认 actor 是项目 maintainer 后，识别：
 
 ```text
 新增或拆分 Workstream / Feature。
@@ -307,28 +314,49 @@ Work Package 的责任边界、primary owner、协作者、reviewer 和 tester�
 输出是带来源的 `WorkCatalogProposal`，而不是由 LLM 直接写 Catalog：
 
 ```text
-proposal_id
-project_id / base_catalog_revision
-actor_user_id / actor_project_role
-source_ref / cursor_range / source_hash / occurred_at
-change_kind
-target_workstream_id / feature_id / work_package_id
-proposed_patch
-explicitness: explicit | inferred
-missing_critical_facts[]
-risk_flags[]
+proposal_schema / proposal_id / payload_hash
+project_id / governed_scope_ref / expected_acl_version / observed_scope_lifecycle_epoch
+base_catalog_revision
+proposal_kind
+origin_work_package_selector       # 成员 Proposal 必填；maintainer Proposal 禁止
+actor_user_id / actor_project_role（由中央认证上下文记录）
+target: target_kind / workstream_id / feature_id / work_package_id
+patch: change_kind / set_fields
+explicitness: inferred | ambiguous
+missing_fact
+source: source_kind / source_id / source_revision / source_hash / occurred_at / risk_flags
+expires_at
 ```
 
-同一 `source_ref + cursor_range + source_hash` 幂等。工程校验角色、项目、base revision、对象身份和字段范围；中央按 proposal identity 和对象 revision 去重、合并和审计。原始聊天不上传中央。
+Work Package target 的 `workstream_id` 固定为空，父 Workstream 只由 `feature_id` 对应 Feature 决定，避免重复身份产生分歧；Feature target 才可携带 `workstream_id`。同一 source revision、payload hash 和 proposal identity 幂等。工程校验角色、项目、origin、target 和字段白名单；中央保留认证 actor provenance。原始聊天不上传中央。
+
+只有 `input_origin=user_authored`、attribution 完整且 claim subject 确认为当前 maintainer 的用户消息可以提供变更授权。assistant final、compact summary 和其它上下文只能帮助解释用户表达，不能独立形成新增、分工、排期、取消、替代或完成事实。引用、粘贴、转述、假设讨论和 Agent 建议一律只形成 pending Proposal。
+
+后台 Extractor 始终只形成 pending Proposal。当前 Agent 在同一轮读取项目工作上下文、确认用户表达明确，并调用显式 observation 工具时，该调用可以作为前台认证命令直接进入工程校验，不要求用户再点击一次相同确认；后台 Proposal 不能冒充这条前台命令。若负责人采纳已有 Proposal，命令必须携带 `source_proposal_id`，且 target 与 patch 必须和该 Proposal 精确相等；不能用“采纳某 Proposal”顺带修改其它字段。
 
 ### 3.10 MCP 前台交互入口
 
-计划增加两个统一 MCP 工具，不要求用户理解或填写字段：
+最终产品提供两个统一 MCP 工具，不要求用户理解或填写字段：
 
 | MCP 工具 | 作用 |
 |---|---|
-| `get_public_project_work_context_tool` | 只读返回当前项目身份、用户角色、相关 top K Workstream / Feature / Work Package、最近 Catalog revision、pending proposal 和当前最关键的澄清事项。 |
-| `submit_public_project_work_observation_tool` | 当前 AI 将本轮已经明确表达的功能、分工、范围或生命周期事实提交为结构化 observation；只形成 Proposal，仍经过工程 Policy / revision / binding 校验。 |
+| `get_public_project_work_context_tool` | 只读返回当前项目身份、用户角色、按调用 limit 截断并可按 Workstream 分组 / 过滤的有界 Feature / Work Package 结果、最近 Catalog revision、pending proposal、最关键澄清事项和闭合 `public_project_work_selector.v1`；Workstream 本身仍是 Catalog 内的可选目录，不形成第四类正文 selector。 |
+| `submit_public_project_work_observation_tool` | 当前 AI 将本轮已经明确表达的 Catalog 变更、成员进度或验证结果提交为带 `observation_kind` 的闭合结构；它是认证命令而不是 ContextEvent，三类 observation 分别进入独立 Policy / revision / binding 校验。 |
+
+提交工具使用互斥闭合 payload，不把三种权限混成一套可选字段：
+
+```text
+observation_kind=catalog_change
+  -> expected_catalog_revision + target identity + whitelisted patch
+
+observation_kind=work_package_contribution
+  -> exact catalog / work package selector + bounded deltas + source identity
+
+observation_kind=verification_attestation
+  -> exact Feature 或 Work Package target + required checks + delivery subject selector + result source
+```
+
+transport 从 AuthenticatedPrincipal 注入 actor / endpoint / team；请求 body 中同名字段禁止出现。任何未知字段、raw chat、reasoning、locator、绝对路径、完整 diff / log 或超限文本在进入 pending / ledger 前递归拒绝。
 
 `get_public_project_work_context_tool` 建议返回：
 
@@ -342,9 +370,10 @@ assistant_action: continue | ask_one_question | submit_explicit_observation
 missing_critical_fact
 suggested_question
 must_not_ask_fields[]
+exact_selector
 ```
 
-MCP Tool Description 统一提示各 Agent：在 public project 中讨论计划、分工、范围、暂停、恢复、取消、测试或完成时，优先读取项目工作上下文。即使当前 AI 没有调用工具，后台 Extractor 仍会最终处理窗口增量。
+MCP Tool Description 统一提示各 Agent：在 public project 中讨论计划、分工、范围、暂停、恢复、取消、测试或完成时，优先读取项目工作上下文。最终 Route 启用后，即使当前 AI 没有调用工具，后台分支也只会在当前用户的 active `background_contribution` Participation、对应角色和本机权限门全部满足时处理窗口增量；maintainer 侧不依赖 Work Package Attention、但仍只形成 Proposal，成员侧还必须命中获权 Attention。
 
 ### 3.11 渐进完整，不要求负责人离线整理
 
@@ -352,10 +381,10 @@ MCP Tool Description 统一提示各 Agent：在 public project 中讨论计划�
 
 | 阶段 | 最低需要的信息 | 暂时不要求 |
 |---|---|---|
-| 建立 Feature candidate | 公共项目归属、大致目标、可靠来源 | 完整排期、全部成员、完整测试计划 |
+| 建立 Feature candidate | 公共项目归属、大致目标、可靠来源；Feature Policy 缺失时必须标记 ambiguous 并指出该 missing fact | 完整排期、全部成员 |
 | 进入 active Catalog | 可区分的 Feature 边界、负责人或至少一个 Work Package | 所有 Execution Plan 细节 |
 | 下发成员 Attention Set | 成员身份和责任边界 | 成员具体技术方案 |
-| 进入 `ready_for_verification` | Work Package Verification Policy 或明确待补标记 | 项目负责人重复描述开发细节 |
+| 进入 `ready_for_verification` | 实现完成声明；Work Package Policy 可以缺失，但此时只能停在该状态并显示 `verification_policy_missing` | 项目负责人重复描述开发细节 |
 | 进入 `done` | 授权测试 / 验收结果 | 额外人工状态确认 |
 
 澄清规则：
@@ -368,11 +397,11 @@ MCP Tool Description 统一提示各 Agent：在 public project 中讨论计划�
 不得把字段列表、表单或离线整理任务交给负责人。
 ```
 
-`PendingClarification` 以 `project_id + target object + missing fact` 去重，可由任意 Agent 的下一次相关 MCP 上下文读取并自然询问；过期、已由其它来源补齐或对象离开 active lifecycle 后自动关闭。
+`PendingClarification` 以 `project_id + target object + missing fact` 去重，可由该 maintainer 在任意 Agent 的下一次相关 MCP 上下文读取并自然询问；过期、已由其它来源补齐或对象离开 active lifecycle 后自动关闭。
 
 ### 3.12 明确表达与变更权限
 
-负责人本轮自然语言已经明确表达的内容，本身就是 Catalog 变更的授权来源，不再要求二次点击确认：
+负责人本轮自然语言已经明确表达的内容，可以由当前 Agent 在同一轮通过认证 observation 命令提交，不再要求对同一表达二次点击确认：
 
 ```text
 新增 Feature 或 Work Package。
@@ -381,7 +410,7 @@ MCP Tool Description 统一提示各 Agent：在 public project 中讨论计划�
 暂停、恢复、取消或声明被其它对象替代。
 ```
 
-以下情况只保留 Proposal 并由当前或后续 Agent 追问：
+后台 Extractor 以及以下情况只保留 Proposal，并由当前或后续 Agent 在相关交互中自然澄清：
 
 ```text
 存在多个同名或高度相似对象。
@@ -391,20 +420,22 @@ MCP Tool Description 统一提示各 Agent：在 public project 中讨论计划�
 普通成员提出超出自身 Work Package 的新范围。
 ```
 
-负责人说“做完了”“应该结束了”只能形成 completion claim；没有满足 Verification Policy 时仍不能进入 `done`。负责人明确“不做了”可以进入 `cancelled`，明确“由新功能替代”可以进入 `superseded`，二者不伪装成完成。
+负责人说“做完了”“应该结束了”只能形成 completion claim；没有满足 Verification Policy 时仍不能进入派生状态 `done`。Catalog lifecycle 从不包含 `completed`，`done` 只能由验证状态机派生。负责人通过官方来源或前台认证命令明确“不做了”可以进入 `cancelled`，明确“由新功能替代”可以进入 `superseded`，二者不伪装成完成。
 
 ### 3.13 跨 Agent 最终收敛
 
 ```text
 任一 Agent 窗口产生安全增量
   -> 本机 Extractor 形成 WorkCatalogProposal / PendingClarification
-  -> 权限允许时提交中央并生成新的 catalog revision
+  -> 权限允许时提交中央 pending proposal，不生成 catalog revision
+  -> 后续任一 Agent 读取 pending；maintainer 在相关交互中澄清或通过前台认证命令采纳
+  -> command 通过 PolicyGate + target-aware CAS 后才生成新的 catalog revision
   -> 同设备其它 Agent 共享本机 runtime；其它设备和 Agent 拉取中央 revision
   -> 下一次 workspace open、MCP context 或 service reconcile 获得最新 Catalog
   -> 相同 proposal 按 source hash、proposal identity 和对象 ID 去重
 ```
 
-跨 Agent 共享治理后的 Catalog、Proposal、澄清事项和 Work Package Note，不共享原始聊天。某个 Agent 没有前台调用 MCP 只影响交互及时性，不影响后台最终收敛。
+`target-aware CAS` 只比较 Proposal 真正依赖的对象：origin Work Package、目标对象及相关父 Feature。无关 Catalog 对象的 revision 增加不能使 Proposal 失效；同一 source 产生的多个不同 target Proposal 可以逐个采纳。相关对象发生变化时才把对应 pending Proposal 标为 superseded。跨 Agent 共享治理后的 Catalog、Proposal、澄清事项和 Work Package Note，不共享原始聊天。某个 Agent 没有前台调用 MCP 不会丢失 Proposal，但权威 Catalog 不会因此后台静默改变；后续相关交互或官方来源负责安全收敛。
 
 ---
 
@@ -412,14 +443,15 @@ MCP Tool Description 统一提示各 Agent：在 public project 中讨论计划�
 
 ### 4.1 Local Attention Index 与 Set
 
-每个成员只接收与自己相关的 Work Package 薄切片。`Local Attention Index` 保存相关对象的最小身份、别名、中央 revision pointer 和关注状态；其中 `attention_state=hot` 的条目组成实际进入本机治理的 `Local Attention Set`。
+每个成员从中央接收与自己相关的完整 Work Package 薄切片。中央 snapshot 对每项携带最小身份、别名、exact target selector 和最终 `hot / warm / cold`；本机 `attention_items` 只持久化当前可后台治理的 hot 项，warm / cold 不进入 LLM 或文档 reconcile，并由最小 tombstone / reactivation boundary 防止旧来源重放。
 
-每个切片项同时标记 `attention_mode`：
+实现从一开始只使用最终的 `hot / warm / cold` 模型，不引入 `active_relevant`、布尔 active 标记或其它稍后删除的过渡状态。显式 observation 不依赖 Attention Set，只执行 exact selector、Catalog role、binding 和 PolicyGate 校验；后台治理只消费最终模型中的 hot Set。
+
+每个切片项只允许两种后台 `attention_mode`：
 
 ```text
-contribute   # 本人可能提供开发、协作或协调的一手进展
-verify       # 本人负责 review、test 或 acceptance
-query        # 只需看到团队公开摘要，不读取本机来源形成贡献
+contribute   # 本人可能提供开发、协作、评审或协调的一手事实
+verify       # 本人被完整 Verification Policy 指定为 tester 或 acceptance owner
 ```
 
 来源包括：
@@ -428,28 +460,25 @@ query        # 只需看到团队公开摘要，不读取本机来源形成贡�
 本人负责的 Work Package 或阶段。
 本人作为 contributor 参与的 Work Package。
 等待本人 review / test / acceptance 的 Work Package。
-会直接阻塞本人工作的上游 Work Package 摘要。
-项目负责人或协调人按角色需要看到的活跃 Feature 摘要。
-本人或项目配置显式关注的重点 Feature / Work Package。
 ```
 
-Attention Index / Set 由工程根据 Work Catalog、人员身份、依赖关系、项目角色和 lifecycle 确定，LLM 不能扩大。它们随 `catalog_revision` 增量更新；Work Package 关闭、人员移除、关注取消或进入 cold 后停止新的本地观察，并保留薄索引、必要审计和中央历史。
+Attention snapshot 由工程只根据 Catalog 中的人员角色、父 Feature / Work Package lifecycle、正式派生 `overall_status` 和完整 Verification Policy 确定，LLM 不能扩大。相关集合最多 500 项：不超过上限时必须完整返回，不能用 top K 截断；超过上限时返回闭合 `attention_overflow` 负快照并暂停本地治理，不能用不稳定截断制造 tombstone。依赖、里程碑、聊天热度、静默时间、置顶或一次精确提及都不能自行增加后台观察权。人员移除或进入 warm / cold 后停止新的本地观察，并保留必要审计和中央历史。
 
 ### 4.2 观察范围与查询范围分离
 
-本地观察范围只包含 `attention_state=hot` 且 `attention_mode=contribute | verify` 的 Work Package。`query` 项只消费中央公开摘要，不触发本机聊天或文档治理；warm / cold 条目也不会参与日常窗口 LLM 匹配。成员可以在使用端查询依赖任务、Feature 和项目公开摘要，但“能够查询”不等于本机可以读取或分析其他成员的聊天和文档。
+本地成员后台观察范围只包含 `attention_state=hot`、`attention_mode=contribute | verify` 且当前用户对该项目存在 active ProgressParticipationGrant 的 Work Package。项目工作查询是独立的中央查询面，不是第三种 Attention mode，也不产生本地 Attention 行；warm / cold 条目不会参与成员 Work Package 内容 LLM、绑定文档 reconcile 或后台 Contribution。maintainer 的独立 Catalog governance 分支同样要求本人 current active `background_contribution`，但不要求 Work Package Attention；它只能在有界 Catalog 候选中识别既有对象并形成恢复 Proposal，不能绕过前台认证命令和 reactivation boundary。成员可以在使用端查询依赖任务、Feature 和项目授权摘要，但“能够查询”不等于本机可以读取或分析其他成员的聊天和文档，也不等于已经同意持续贡献自己的本机材料。
 
 ### 4.3 Work Package Binding Gate
 
 聊天或文档进入治理前，必须从当前 Attention Set 中完成有界匹配：
 
 ```text
-稳定 work_package_id / issue ID / bound document ref 精确命中；或
+当前 hot 候选中的稳定 work_package_id / issue ID / bound document ref 精确命中；或
 当前窗口已有已确认的 active work package binding；或
 feature、分支、排期阶段、责任边界和人员关系提供组合证据，LLM 只能在工程给出的 top K 内选择。
 ```
 
-只有 workspace 相同、主题相似、文件相邻或某人参与聊天都不足以建立 Work Package 绑定。无法区分相邻责任任务时保存短期本机 pending candidate，不更新公共状态，也不要求用户立即澄清。
+只有 workspace 相同、主题相似、文件相邻或某人参与聊天都不足以建立 Work Package 绑定。对 warm / cold 对象的裸 ID 或别名提及也不能自行恢复对象；恢复必须先由新的权威 Catalog / formal progress snapshot 使其重新进入 hot，并建立 reactivation boundary。无法区分相邻责任任务时提交幂等 no-op，不更新公共状态，也不长期保留没有消费链的候选。
 
 ---
 
@@ -461,30 +490,17 @@ feature、分支、排期阶段、责任边界和人员关系提供组合证据�
 
 ```text
 resource_type: public_project_work_package_progress
-resource_id: stable_id(project_id + feature_id + work_package_id)
-catalog_revision
-note_revision
-primary_owner_user_id
-business_lifecycle
-current_stage_id
-overall_status
-goal_and_boundary
-current_understanding
-technical_approach_summary
-execution_plan
-completed_work
-current_work
-remaining_work
-blockers
-dependencies
-pending_decisions
-next_actions
-verification_summary
-contribution_refs
-evidence_refs
-freshness
-review_state
-updated_at
+canonical_resource_id: centrally allocated opaque id
+natural_key: project_id + feature_id + work_package_id   # Progress Control Store 唯一约束，不从它计算 canonical id
+exact selector metadata：catalog_revision / note_revision / note_content_hash / project grant
+manifest：title / summary / primary_owner_user_id / business_lifecycle / current_stage_id
+manifest：overall_status / freshness / review_state / conflict_fields / updated_at
+正文 Identity and control：project / feature / work package / Catalog revision / owner / lifecycle / stage / status
+正文 Goal and boundary
+正文 Observed stage facts
+正文 Current understanding / Technical approach summary / Execution plan
+正文 Progress / Blockers / Next actions / Verification claims
+正文 Verification summary / Evidence references / Contribution ledger
 ```
 
 `goal_and_boundary / current_understanding / technical_approach_summary / execution_plan / progress / blockers / next_actions` 以自然语言为主，用来保留成员真实开发细节。工程只结构化对象身份、人员、关系、状态、阶段、完成门、revision、来源和权限。
@@ -500,7 +516,6 @@ not_started
 in_progress
 blocked
 ready_for_verification
-verifying
 verification_failed
 done
 ```
@@ -511,6 +526,7 @@ done
 开发者说“完成 / 写完 / 已提交”最多进入 ready_for_verification。
 开发任务文档勾选完成最多进入 ready_for_verification。
 Agent 回合、内部 Task、文件修改、构建成功都不能直接进入 done。
+当前 Demo 没有独立的“验证开始”权威输入，因此最终状态集不包含不可达的中间态；tester 待办统一由 ready_for_verification 表达。
 只有满足 verification_policy 后才能进入 done。
 测试失败进入 verification_failed，并保留失败范围和下一步，不把任务当作零进展。
 阻塞解除后回到排期阶段对应的状态，不自动进入 done。
@@ -536,21 +552,24 @@ source_revision / occurred_at
 
 Contribution 是中央合并 Work Package Note 的输入，不是各成员各自维护一套项目事实。中央始终按 work_package_id 合并，并保留贡献者、角色、时间和来源；主要责任人的实现细节是一手来源，但不能覆盖 tester 的验证结果，不同成员的陈述也不能相互静默覆盖。
 
+Note 事实与交付事实使用两组独立的 current source head：所有角色的当前 Contribution 都进入 canonical Note，并在正式发布后推进 Work Package 与父 Feature 的读取 selector；只有 `primary_owner / contributor / coordinator / maintainer` 当前 head 中的阶段、开发内容或 completion claim 才属于交付事实，能够改变开发状态并使旧 Attestation 失效。reviewer 可以提交只进入 Note 的 review 事实，但不能驱动交付状态；tester / acceptance owner 的普通 Contribution 必须是纯 `verification_claim`，连 `observed_stage` 也不能携带。Note 每次渲染使用 Note current heads 与 delivery current heads 的并集，并按 contribution id 去重，因此同一来源更晚的 Note-only head 不会遮蔽最近的交付 head；同一成员和角色的不同 source identity 仍是并存的当前来源，不能按 actor 再次折叠。迟到的旧 `occurred_at` revision 只保留在 ledger，不推进两组 current head、Note 或 selector。
+
 ### 5.4 Feature Progress 与项目总览
 
 Feature 不复制每个成员的完整 Note，只保存薄的派生状态：
 
 ```text
 feature_id / catalog_revision / feature_progress_revision
+input_note_revision_set_digest
 business_lifecycle
 goal_and_boundary
 active_work_packages
 status_by_work_package
 current_stage_summary
-key_blockers / cross_member_dependencies
+key_blockers
+feature_dependency_ids / work_package_dependency_edges
 ready_for_verification_items
-feature_verification_summary
-recent_material_changes
+feature_verification_summary / feature_verification_revision
 freshness / review_state / updated_at
 ```
 
@@ -562,7 +581,7 @@ Feature 状态由 Work Package 状态和 Feature Verification Policy 派生，�
 
 ### 6.1 Verification Policy
 
-每个开发 Work Package 必须具有完成门：
+每个要进入 `done` 的 Work Package 都必须具有完整完成门：
 
 ```text
 verification_kind: automated_test | manual_test | integration_test | acceptance
@@ -570,9 +589,25 @@ required_checks[]
 verification_owner_user_ids[] 或 verification_role
 authorized_result_sources[]
 pass_condition
+delivery_subject_policy
 ```
 
 开发 Work Package 必须有实际测试结果。非代码交付如果不存在自动化测试，也必须使用 Work Catalog 明确规定的验收方式，不能因为“没有测试”而自动完成。
+
+验证结果必须绑定独立的 `delivery_subject_selector`，不能把 Work Package Note revision 当作被测交付 revision：
+
+```text
+subject_kind: commit | build | artifact | deployment | document | acceptance_subject
+subject_id
+subject_revision
+subject_digest（来源支持时必填）
+source_system
+observed_at
+```
+
+Catalog 负责定义哪个 delivery subject、哪些 checks、哪些 result source 和哪些 tester / acceptance owner 构成完成门。当前 Demo 只接受这些授权人员通过认证 MCP 提交的闭合 Verification Attestation，并允许在 check result 中引用已登记的 opaque evidence ref。Work Package 只有底层开发事实已经精确处于 `ready_for_verification` 时才接受 `attest`；`not_started / in_progress / blocked` 不能凭一份通过或失败结果跳过开发完成门，`withdraw` 仍可随时撤回当前本人 Attestation。聊天里出现的 commit SHA、命令结果、“我测过了”或测试报告摘要只能进入普通 Contribution 的 verification claim / evidence，绝不自动生成 Attestation。
+
+Attestation 的 freshness 还绑定当前 Catalog verifier roster：verification policy basis 同时冻结 explicit owner 列表和 verification role，结果记录真实 attestor。后续 Catalog 删除该 explicit owner，或 attestor 不再具有当时要求的 tester / acceptance owner 角色，Work Package 与 Feature 都必须重新打开；历史 Attestation 保留，但不能继续证明当前完成门。Work Package Note 与 compact 查询必须和 overall status 使用同一套当前性派生：新交付显示 `stale_after_new_contribution`，Policy 或交付边界变化显示 `stale_after_catalog_change`，attestor 离开当前 verifier roster 显示 `stale_after_verifier_change`，不能在任务已经重新打开后继续显示当前 `passed / failed`。
 
 Work Package 缺少完成门时：
 
@@ -583,13 +618,15 @@ Route 标记 verification_policy_missing；
 不能生成 done。
 ```
 
+Work Package Policy 不是 Catalog 建立的必填字段；但只要出现，就必须一次提交完整闭合形态，任何半截 Policy 都直接拒绝，不能靠默认值补齐。
+
 如果验证工作本身需要多人协作、跨多个周期或有独立交付物，可以在同一 Feature 下建立 `verification Work Package`；但“测试工作被创建或执行”仍不等于被测 Work Package 已通过。
 
 ### 6.2 可接受的 Work Package 完成证据
 
 | 证据 | 能否产生 done |
 |---|---|
-| 与 work_package_id 精确绑定、覆盖 required checks 的 CI / 测试报告通过 | 可以，由工程验证来源、revision 和结果。 |
+| 与 work_package_id 精确绑定、覆盖 required checks 的 CI / 测试报告通过 | 报告本身不提交状态；Catalog 指定的 tester / acceptance owner 可在正式 Attestation 中引用其 opaque evidence ref。 |
 | 指定 tester 在授权测试记录中确认通过 | 可以，需满足 verification owner 和 pass condition。 |
 | 任务要求的负责人验收记录 | 仅 `verification_kind=acceptance` 且人员、来源匹配时可以。 |
 | 开发者聊天中说“我测过了” | 只形成 verification candidate，除非同时存在可验证的授权结果来源。 |
@@ -602,25 +639,31 @@ Route 标记 verification_policy_missing；
 ```text
 实现完成声明
   -> ready_for_verification
-  -> 验证任务开始：verifying
   -> required checks 失败：verification_failed
   -> required checks 全部通过：done
 ```
 
-后续发现验证结果被撤回、覆盖不足或对应 revision 已过期时，工程按 verification revision 重新打开到 `ready_for_verification / verification_failed`，记录原因，不能静默保留 done。
+后续发现验证结果被撤回、覆盖不足或对应 delivery subject 已过期时，工程按 verification revision 重新打开到 `ready_for_verification / verification_failed`，记录原因，不能静默保留 done。
 
 ### 6.4 Feature 完成门
+
+Feature Verification Policy 只允许以下两种完整闭合形态：
+
+```text
+derived_from_required_work_packages   # required Work Package 的验证已经完整覆盖 Feature 验收
+additional_required_checks            # 除 Work Package 外还需要集成 / E2E / 人工验收
+```
 
 Feature 只有同时满足以下条件才能 `done`：
 
 ```text
 Catalog 标记为 required 的 Work Package 全部 done。
 没有未解决的阻断性交接或依赖。
-Feature Verification Policy 要求的集成测试 / 端到端测试 / 验收全部通过。
-验证结果绑定当前 Feature 和当前交付 revision。
+`additional_required_checks` 模式要求的集成测试 / 端到端测试 / 验收全部通过。
+验证结果绑定当前 Feature 和当前 delivery subject selector。
 ```
 
-某个成员 Work Package 完成，只表示该责任边界完成，不代表整个 Feature 完成。Feature 没有独立验证策略时，即使所有成员都声称完成，也最高停在 `ready_for_verification`。
+某个成员 Work Package 完成，只表示该责任边界完成，不代表整个 Feature 完成。Feature Catalog upsert 必须给出上述一种完整 Policy；缺失 Policy 的后台 Proposal 只能是 `ambiguous + missing_fact`，不能被采纳。`required=false` 的可选 Work Package 可以展示 blocked / failed 风险，但不能阻止 Feature done，也不能覆盖 required Work Package、Feature dependency 和额外 Feature verification 的正式聚合语义。选择 `derived_from_required_work_packages` 时，required Work Package 全部 done 且没有阻断依赖即可派生 Feature done，不强迫 Feature 再造一套重复测试。
 
 ---
 
@@ -631,10 +674,10 @@ Feature Verification Policy 要求的集成测试 / 端到端测试 / 验收全�
 | SourceRef | 内容 | 边界 |
 |---|---|---|
 | `public_work_catalog_ref` | 公共项目 Feature、Work Package、排期、人员、依赖和验证策略 revision | 中央权威 compact 数据；本地不能改写。 |
-| `maintainer_conversation_ref` | public project maintainer 的本机窗口 opaque ref、cursor range、actor role evidence | 只读取窗口级安全投影和未处理增量，用于 Catalog Proposal；不要求先绑定现有 Work Package。 |
+| `maintainer_conversation_ref` | public project maintainer 的本机窗口 opaque ref、cursor range、actor role evidence | 只在本人 current active `background_contribution` 下读取窗口级安全投影和未处理增量，用于 Catalog Proposal；不要求先绑定现有 Work Package。 |
 | `work_package_bound_conversation_ref` | 当前用户本机窗口 opaque ref、cursor range、work package binding evidence | 只读取有界窗口投影和未处理增量。 |
 | `bound_development_document_ref` | Catalog 明确绑定到 Work Package / participant 的开发任务文档 | 只读取新 revision 的相关片段，不监听任意文档。 |
-| `verification_result_ref` | CI、测试报告、人工测试记录或验收记录 | 只通过授权 Resolver 读取完成门所需字段和摘要。 |
+| `verification_result_ref` | 认证 tester / acceptance owner 的闭合 Attestation 及其 opaque evidence ref | 不自动读取报告正文、命令输出或本机 locator。 |
 | `registered_design_decision_ref` | 已治理设计决策摘要 | 只作为 Feature / Work Package 范围、方案变化或阻塞依据。 |
 | `registered_delivery_artifact_ref` | 与 work_package_id / feature_id 稳定绑定的交付物摘要 | 只能证明交付线索，不能替代验证。 |
 
@@ -646,7 +689,7 @@ WorkCatalogMaterial
   - feature / work package top K、责任边界、人员、依赖、完成门和 catalog revision
 
 MaintainerCatalogMaterial
-  - maintainer role evidence、窗口级安全增量和 base catalog revision
+  - current active background participation、maintainer role evidence、窗口级安全增量和 base catalog revision
   - 相关 top K Workstream / Feature / Work Package；允许 new object candidate
 
 WorkCatalogProposalMaterial
@@ -666,8 +709,8 @@ BoundDevelopmentDocumentMaterial
   - technical approach / execution plan / progress / test plan 的相关变化
 
 VerificationMaterial
-  - required check、result、tested revision、tester / system identity
-  - authorized source、occurred_at、coverage
+  - 只来自显式 MCP 的 required check、result 和 delivery subject selector
+  - authenticated tester / acceptance owner、authorized source、occurred_at、coverage
 
 ExistingWorkPackageNoteMaterial
   - 当前 note revision、Feature compact state
@@ -678,23 +721,23 @@ ExistingWorkPackageNoteMaterial
 
 ---
 
-## 8. 事件订阅提案
+## 8. 已实现事件订阅
 
-第一版不新增 Route 专用事件，复用现有通用事实事件。Review 确认后在 07 登记以下计划订阅：
+显式 MCP 控制链不依赖 ContextEvent。下表是已经一次性注册的最终完整订阅矩阵，不表达实现阶段；P0 / P1 / P2 只在第 18 节定义。后台治理不新增 Route 专用事件，只复用现有通用事实订阅：
 
-| 已登记事件 | Route 内部行为 |
+| 已登记事件 | 最终 Route 行为 |
 |---|---|
-| `workspace_enabled` | 仅当 workspace 可确定匹配 public project 时固定 30 天接管边界；maintainer 可建立 catalog_governance 来源，普通成员只拉取自己的 hot Attention Set 和绑定开发文档。private project 直接 no-op。 |
-| `workspace_opened` | 刷新 public project binding、用户项目角色、Work Catalog revision、PendingClarification 和本地 Attention Index / Set；恢复未处理增量。 |
-| `agent_session_started` | 建立窗口来源绑定；maintainer 窗口可以进入 Catalog Proposal 候选，成员进度只在当前 hot Attention Set 中匹配 Work Package。 |
-| `agent_user_input_observed` | HookCollector 先捕获本机 user delta；Route 登记新 cursor，分别供 maintainer Catalog 抽取和成员 work package top K 匹配。 |
-| `agent_response_observed` | 捕获 Agent 最终回答增量；负责人分支提取功能、分工、范围和生命周期候选，成员分支提取任务理解、技术方案、Execution Plan、进展、阻塞、下一步和测试声明。 |
+| `workspace_enabled` | 仅当 workspace 可确定匹配 public project 时固定 30 天 adoption boundary、当前 high watermark 和治理前提。private project 直接 no-op。 |
+| `workspace_opened` | 刷新 public project binding、当前 principal 项目角色、Work Catalog revision、Participation Grant、PendingClarification 和最终 Attention Set；恢复未处理增量。 |
+| `agent_session_started` | 建立窗口来源绑定；maintainer 窗口只有在 current active `background_contribution` Participation 下才可进入 Catalog Proposal 候选，但不要求 Work Package Attention；成员进度还必须在相关 Attention Set 内匹配 Work Package。 |
+| `agent_user_input_observed` | HookCollector 先捕获本机 user delta；Route 登记新 cursor，分别供 maintainer Proposal 和成员 work package top K 匹配。 |
+| `agent_response_observed` | 捕获 assistant final 作为 `context_only`；不得独立提供 Catalog 授权、成员进度或验证事实。 |
 | `agent_turn_completed` | 标记窗口存在可治理增量，不因回合完成改变 Work Package 状态。 |
-| `agent_conversation_compacting / compacted` | 优先保存和消费 Agent 原生摘要，避免机械回放长窗口。 |
-| `agent_session_ended` | 将窗口剩余增量加入后台队列。 |
-| `agent_document_candidate_changed` | 仅当相对路径命中 Work Catalog 中绑定的开发任务文档时登记新 revision；其它文档对本 Route no-op。当前默认 surface 只覆盖受支持的 Agent 修改 `.md / .mdc`，其它已绑定来源由低频 reconcile 按 revision 发现，不扩成文件系统监听。 |
-| `agent_window_long_silence_observed` | 为 pending Catalog Proposal、Clarification 和 Work Package 材料提供低干扰治理机会；静默本身不改变业务 lifecycle。 |
-| `service_reconcile` | 刷新 Work Catalog、项目角色、PendingClarification、Attention State、验证结果、归档 / tombstone 和失败任务；不扫描任意聊天或文件。 |
+| `agent_conversation_compacting / compacted` | 保存 Agent 原生摘要引用，避免机械回放长窗口；摘要仍是 context_only。 |
+| `agent_session_ended` | 将窗口剩余增量加入通用后台队列。 |
+| `agent_document_candidate_changed` | 仅当相对路径命中 Work Catalog 中绑定的开发任务文档时登记新 revision；其它文档 no-op。当前默认 surface 只覆盖受支持的 Agent 修改 `.md / .mdc`，其它已绑定来源由低频 reconcile 按 revision 发现，不扩成文件系统监听。 |
+| `agent_window_long_silence_observed` | 只作为已存在增量的后台调度机会；不按静默计算 freshness、Attention 或 lifecycle。 |
+| `service_reconcile` | 刷新 Work Catalog、Participation、项目角色、PendingClarification、Attention、验证、历史接管、tombstone 和失败任务；不扫描任意聊天或文件，不执行自动 archive。 |
 | `explicit_refresh` | 提高已绑定 Proposal、Work Package 材料、Note 和 Feature 聚合优先级，不扩大对象范围。 |
 
 明确不监听：
@@ -707,7 +750,7 @@ agent_file_read_observed / agent_file_edit_observed / workspace_file_change_hint
 agent_teammate_idle_observed
 ```
 
-这些事件不能证明公共项目 Work Package 发生进展。测试结果通过授权 Verification Resolver 或已登记 artifact catalog 获取，而不是通过监听 shell、工具次数或文件变化推断。
+这些事件不能证明公共项目 Work Package 发生进展。当前 Demo 的正式测试结果只能由认证 Verification Attestation 提交，并可引用已登记 opaque evidence；不能通过监听 shell、工具次数或文件变化推断。
 
 ---
 
@@ -715,61 +758,95 @@ agent_teammate_idle_observed
 
 ### 9.1 首次接管
 
+当前已注册 Route 同时具备以下 30 天 adoption、catch-up 和 incremental。30 天只限定哪些 Source 可以进入候选 inventory，不表示把 30 天聊天正文整包拼接、持久化为 preview 或发送给 LLM；本机 Resolver 可以为不可变 Source snapshot 和 cursor index 解析当前候选文件。三者共享同一套最终 SourceRef、cursor、processing unit、outbox、receipt 和 Contribution 契约；`history-preview` 只是同一处理模型中的有界 projection kind，不是历史专用模型、第二套产品或兼容路径。
+
 ```text
 确认 public project identity
   -> 拉取项目角色、Work Catalog revision、PendingClarification 和 Attention Index / Set
-  -> 固定 adoption boundary、每个相关来源 bootstrap end 和 live high watermark
-  -> 只枚举最近 30 天且能确定绑定到项目的 Agent 窗口
-  -> maintainer 窗口进入有界 Catalog Proposal 回补，不要求先绑定 Work Package
-  -> 普通成员窗口只在 hot Attention Set top K 内判断 work package binding
-  -> 只枚举 hot Work Package 明确绑定的开发任务文档和验证来源
-  -> 分片 backfill，历史结论只形成带 occurred_at 的贡献候选
-  -> 消费接管期间增长的 catch-up range
-  -> 追平后关闭全历史 inventory，进入稳态增量
+  -> 原子固定 adoption boundary、每个候选 Source 的 bootstrap end 和本轮 live high watermark
+  -> Resolver 先枚举其可信 root 下的 JSONL locator 并一次排序为 opaque candidate cursor；locator 枚举本身不声称已满足 30 天或 workspace 归属
+  -> 同一 resolver / workspace / history_since_at 的 ordered candidate-path snapshot 使用大于一小时的 2 小时滑动 TTL、bounded LRU 和线程安全复用；后续页以 durable source_after 对缓存 cursor 做 bisect，每页最多取 200 个 locator，再只在本机 inspect / filter 该页的 workspace 归属和 30 天 lookback；缺失 locator 安全跳过，正文不形成 LLM 输入
+  -> 每页保存 durable continuation cursor；进程内 continuation 不再枚举或排序 locator；进程重启后允许重新枚举 locator snapshot，但仍以 durable cursor bisect 跳过已过页面，不重新 inspect 已过 cursor 的 Source
+  -> 相同 workspace / adoption boundary / page 的完整 inventory 结果另共享 15 分钟缓存；复用前校验 Source 身份和 revision，只刷新发生变化的 Source
+  -> 对每个首次接管窗口只生成一个与窗口消息数量无关的分层安全 preview：
+       Agent 原生 summary 最多 3 条
+       窗口首部最多 3 条、尾部最多 4 条 context-only assistant / summary
+       全窗口均匀采样 owner turn 最多 12 条，每条最多 220 字
+       相同 owner 内容去重；tool、reasoning、定位器和未授权正文不进入 preview
+       head、tail 和最多 12 个 cursor anchor 必须通过一次 resolver batch 从同一不可变 snapshot 提取；冷 cache 最多完整解析该 snapshot 一次，不能按 range 重复从文件头扫描
+  -> 按“完整最终序列化 request body <= 64 KiB”动态装箱多个 preview 后调用一次 triage；不能只按窗口个数装箱
+  -> triage=rejected：原子写入 durable triage 结果并把该 Source cursor 推进到 bootstrap end；不建立 projection，不调用 Catalog / Work Package Extractor
+  -> triage=relevant | uncertain：只建立一个覆盖整个首次窗口的 history-preview projection；后续 LLM 仍只能看到该 bounded preview
+       禁止把历史窗口改走普通 40-message / 24,000-char projection 并逐块回放全文
+  -> preview 没有 authenticated、nonquoted owner evidence：不进入 Catalog / Work Package Extractor，写入 durable no-op / rejected 结果并把 Source cursor 直达 bootstrap end
+  -> active background participation 下的 maintainer history-preview 进入 Catalog Proposal 分支，不要求先绑定 Work Package
+  -> 普通成员 history-preview 只在 hot Attention Set 内按最多 24 个 Work Package 候选判断 binding
+  -> 只枚举 hot Work Package 明确绑定的开发任务文档；正式验证不做后台枚举
+  -> history-preview 成功形成 effect 或 durable no-op 后，原子把 Source cursor 直接推进到 bootstrap end
+  -> 只有接管期间在 bootstrap end 之后增长的 catch-up range 才进入普通增量 projection
+  -> 追平后关闭全历史 Source discovery，进入稳态增量；只刷新已绑定 Source 的 revision / high watermark，并由 live Hook 接入新内容
 ```
 
-30 天窗口不因材料稀少自动扩大。Work Package 已开始超过 30 天时，当前权威状态优先来自任务系统、绑定开发文档和已有中央 Note revision；更早聊天不静默回放。
+triage、Catalog Extractor 和 Work Package Extractor 的每个请求都必须显式设置 completion cap；每轮 Progress LLM 调用数有统一硬上限。达到上限后，未处理 triage preview、history-preview projection、candidate shard 和 catch-up range 都保留为 durable continuation，由 `runnable_backlog` 立即驱动后续 drain。未穷尽的 inventory page 独立保存 durable cursor 和 `next_due_at_epoch`：只有到期时才令 `runnable_backlog=true`，未来页由通用后台调度唤醒，不能在到期前空转，也不建立 Route 专用 timer。
+
+30 天窗口不因材料稀少自动扩大。Work Package 已开始超过 30 天时，当前权威状态优先来自 Catalog、绑定开发文档、已有中央 Note revision 和正式 Attestation；更早聊天不静默回放。在候选 Source 数不变时，首次接管的 LLM 输入、LLM 调用数和历史 projection 数不随单个窗口的消息数增长；总成本仍随 inventory 页数、候选 Source 数、triage 装箱批次及 relevant / uncertain 窗口数变化。本机 inventory / safe projection 对冷 Source snapshot 仍有与候选文件大小线性相关的解析成本，但同一 preview 只允许一次 batch 解析，不能把 14 个采样 range 放大成 14 次整文件解析。
 
 ### 9.2 稳态增量
 
 ```text
-聊天：只消费 last_processed_cursor 之后的安全窗口增量。
+聊天：只消费 bootstrap end / last_processed_cursor 之后的安全 catch-up 或 live 增量；普通 projection 每片最多 40 条消息 / 24,000 字符。
 绑定开发文档：只消费 last_processed_revision 之后的新 revision 或相关片段 hash。
-验证来源：只消费新的 result revision。
+正式验证：只由认证 MCP 写入新的 Attestation revision，不经过后台来源抽取。
 Work Catalog：只处理 catalog revision 中与当前用户 Attention Set 有关的增删改。
-负责人 Catalog Proposal：只消费 maintainer 窗口新 cursor；相同 source range / hash 不重复治理。
-关注状态：只在 catalog / milestone / role / dependency / material-change revision 改变时重算，不为每个对象启动 timer。
+负责人 Catalog Proposal：只消费 current active `background_contribution` 下的 maintainer 窗口新 cursor；相同 source range / hash 不重复治理。
+关注状态：只在 Catalog 人员角色、父子 lifecycle、正式 overall status 或中央 attention snapshot revision 改变时同步；没有 timer。
 ```
 
-同一来源区间 / revision / hash 成功提交一次。失败不推进游标；Work Package 移出 Attention Set 后停止新消费；新加入 Attention Set 的 Work Package 只按该对象的接管边界做有界回补。
+同一来源区间 / revision / hash 成功提交一次。失败不推进游标；首次窗口成功 effect / durable no-op 直接推进到 bootstrap end，普通增量只推进本次实际提交的精确区间。Work Package 移出 Attention Set 后停止新消费；新加入 Attention Set 的 Work Package 只按该对象的接管边界执行上述同一套 preview-first 有界接管。
 
 ---
 
 ## 10. 标准治理链
 
 ```text
-ContextEvent
-  -> PublicProjectTaskProgressRoute.accepts(event)
+Final Background ContextEvent
+  -> PublicProjectWorkProgressRoute.accepts(event)
   -> PublicProjectGate：确认 public project
+  -> ConversationSourceGate
+       首次窗口：paged inventory -> bounded layered preview -> byte-budgeted batched triage
+         rejected：durable triage no-op + cursor 直达 bootstrap end
+         relevant / uncertain：唯一 history-preview projection，只复用已建立的 bounded preview，不再次读取或分块回放历史全文
+       catch-up / live：普通 bounded incremental projection
   -> GovernanceBranchGate
-       catalog_governance：校验 maintainer role，读取窗口增量和 base Catalog
+       catalog_governance：校验 active background participation 与 maintainer role，读取窗口增量和 base Catalog
          -> MaintainerCatalogChangeDetector
          -> MissingCriticalFactDetector
          -> WorkCatalogProposalRule
        work_progress_governance：取得当前用户 hot Work Package top K
-         -> SourceCollector：解析窗口、绑定开发文档、验证结果和已有 Work Package Note
+         -> SourceCollector：解析窗口、绑定开发文档和已有 Work Package Note / current status
          -> WorkPackageBindingDetector
          -> WorkPackageContentDeltaDetector
-         -> TeamSyncValueDetector / ExecutionPlanPromotionDetector / VerificationDetector
+         -> TeamSyncValueDetector / ExecutionPlanPromotionDetector
          -> WorkPackageProgressRule
-  -> LifecycleAttentionRule：处理 lifecycle、hot / warm / cold、retire / reactivate
-  -> RouteRule：生成 catalog proposal / clarification / note contribution / rollup / verification / pending / no-op plan
-  -> Ability：只产生 ContextEffect
-  -> EffectApplier：原子写本机游标、候选、队列、审计并提交中央
-  -> Central Work Progress Steward：提交 Catalog revision、按 work_package_id 合并 Note，并按 feature_id 生成派生进度
+  -> 只消费中央最终 hot / warm / cold 和权威 reactivation，不自行推断迁移
+  -> 闭合 LLM effect：catalog proposal / work package contribution / durable no-op
+  -> 单事务写 processing unit、outbox 或 no-op receipt；文档 cursor 以“该 revision 仍未处理”的 exact CAS 在同一事务推进，并发 loser 整体回滚
+       rejected 首次窗口在 triage 事务中直达 bootstrap end
+       relevant / uncertain 首次窗口在 history-preview effect 或 durable no-op 事务中直达 bootstrap end
+       catch-up / live 只在成功后推进本次普通增量的精确 cursor range
+  -> 中央确定性合并器：Catalog Proposal 只进入 pending；授权 Contribution 按 work_package_id 渲染 Note，再按 feature_id 派生进度
+
+Authenticated MCP Observation
+  -> closed observation_kind schema
+  -> PublicProjectGate + principal / project scope / role PolicyGate
+  -> Catalog command | Work Package Contribution | Verification Attestation
+  -> 只有通过校验的 Catalog command 才创建 Catalog revision；Contribution / Attestation 分别进入自身状态机
+  -> Progress Control Store durable status / terminal receipt
 ```
 
-事件线程只登记引用、revision 和 durable pending marker。Source Resolver、LLM 抽取、验证和中央合并由通用后台 worker 周期 claim，Route 不创建自己的定时器、跨进程 wake 协议或 Hook 系统。
+事件线程只登记安全引用、revision 和 durable Route job。Conversation inventory / triage / projection、绑定文档 reconcile、LLM 抽取、outbox 发送、中央确定性合并和投影由已有后台维护循环 claim；一次维护 drain 达到 Progress LLM 调用硬上限时必须提交 durable continuation，并返回 `runnable_backlog=true` 触发连续 drain。Route 不创建自己的定时器、跨进程 wake 协议或 Hook 系统。
+
+MCP observation 是显式控制链，不为它伪造 ContextEvent。当前最终方案不新增 `work_item_status_reported`；以后只有在任务系统、CI 或测试平台存在独立、可复核的事实生产器时，才按 07 的登记流程增加通用事件。
 
 ---
 
@@ -780,16 +857,15 @@ ContextEvent
 | Detector | 输出 | 边界 |
 |---|---|---|
 | `PublicProjectGateDetector` | `public_project_matched / rejected` | 工程根据 Project Registry 和 repo fingerprint 判断。 |
-| `GovernanceBranchDetector` | `catalog_governance / work_progress_governance / no_op` | 工程根据项目角色、Attention Set 和材料类型选择。 |
-| `MaintainerCatalogChangeDetector` | Feature / Work Package 新增、范围、分工、计划、依赖和 lifecycle proposal | 只处理工程确认的 maintainer 窗口；LLM 不直接写 Catalog。 |
+| `GovernanceBranchDetector` | `catalog_governance / work_progress_governance / no_op` | 后台工程先校验 current active Participation，再根据项目角色、Attention Set 和材料类型选择。 |
+| `MaintainerCatalogChangeDetector` | Feature / Work Package 新增、范围、分工、计划、依赖和 lifecycle proposal | 只处理 current active `background_contribution` 下、工程确认的 maintainer 窗口；LLM 不直接写 Catalog。 |
 | `MissingCriticalFactDetector` | `complete_enough / clarification_needed` | 只标记阻止当前正确动作的事实；非阻塞字段不追问。 |
-| `WorkAttentionDetector` | `attention_set_ready / no_relevant_work_package` | 工程根据 Feature、人员、依赖和角色生成。 |
+| `WorkAttentionDetector` | `attention_set_ready / no_relevant_work_package` | 工程根据 Catalog 人员角色、父子 lifecycle、正式 overall status 和中央 attention snapshot 生成。 |
 | `WorkPackageBindingDetector` | `work_package_matched / ambiguous / unrelated` | 精确 ref 工程匹配；LLM 只能选 top K work_package_id。 |
 | `WorkPackageContentDeltaDetector` | 理解、方案、Execution Plan、阶段、进展、阻塞、下一步和完成声明 | LLM 理解自然语言，不评价个人表现。 |
 | `TeamSyncValueDetector` | `note_only / feature_rollup / project_attention / execution_noise` | 任务细节可以更新 Note；只有影响协作、测试或决策的变化才上卷。 |
 | `ExecutionPlanPromotionDetector` | `stay_in_note / new_work_package_candidate / scope_change_candidate` | 只能产生候选，不能直接扩张 Catalog。 |
-| `VerificationDetector` | `pending / running / passed / failed / insufficient` | 工程先校验 policy、来源和 revision，LLM 只解释授权摘要。 |
-| `LifecycleAttentionDetector` | lifecycle proposal、`hot / warm / cold`、retire / reactivate | lifecycle 依赖权威事实；attention state 由工程确定性计算。 |
+| `LifecycleAttentionDetector` | lifecycle proposal、`hot / warm / cold`、retire / reactivate | lifecycle 只接受权威事实；attention state 只按冻结的角色 / lifecycle / overall-status 规则同步。 |
 | `ContributionConflictDetector` | `consistent / conflict / out_of_order` | 工程比较 work package、role、time 和 revision；LLM解释语义差异。 |
 
 ### 11.2 RouteRule
@@ -797,49 +873,40 @@ ContextEvent
 | 条件 | Plan |
 |---|---|
 | 非公共项目 | no-op，不建立任何进度状态。 |
-| maintainer 没有 Attention Set，但窗口包含项目计划或分工 | 走 catalog_governance，允许建立 WorkCatalogProposal。 |
+| maintainer 没有 Attention Set，但本人 active `background_contribution` 且窗口包含项目计划或分工 | 走 catalog_governance，允许建立 WorkCatalogProposal。 |
 | 普通成员当前 hot Attention Set 为空 | no-op，不接管聊天或文档。 |
-| 负责人明确表达且对象、人员和变更目标足够清楚 | 生成 explicit WorkCatalogProposal；工程校验后可提交，不二次要求确认。 |
+| 当前 Agent 收到负责人明确表达且对象、人员和变更目标足够清楚，并在同一轮调用认证 observation 工具 | 生成 explicit WorkCatalogCommand；工程校验后可提交，不二次要求相同确认。 |
+| 后台 Extractor 识别到负责人表达 | 只生成 WorkCatalogProposal；不得冒充前台认证命令。 |
 | 负责人表达存在关键歧义 | 写去重 PendingClarification；本轮最多建议一个问题，不猜 Catalog 变更。 |
 | 普通成员提出超出责任范围的新工作 | 只写 scope / new work package candidate，不直接改 Catalog。 |
-| 材料无法绑定具体 Work Package | 短期本机 pending 或 negative cache，不进入中央。 |
+| 材料无法绑定具体 Work Package | 形成带 receipt 的幂等 no-op，不进入中央，也不保存没有后续消费链的辅助状态。 |
 | 材料只包含工具、文件或 Agent 行为 | execution-noise no-op。 |
 | 材料改变任务理解、方案或执行计划，但不影响团队协作 | 更新 Work Package Note，不进入 Feature 最近变化。 |
 | 材料包含进展、阻塞、依赖、交接或测试变化 | 生成带来源的 Work Package Contribution，并标记 Feature rollup。 |
 | Execution Plan 项仍在当前责任边界内 | 留在 Note，不创建 Catalog 条目。 |
 | Execution Plan 项跨人员、跨边界或需独立验证 | 写 new_work_package / scope_change candidate，等待负责人来源确认。 |
-| 开发者声明完成但无验证结果 | 更新到 `ready_for_verification`，不能 done。 |
-| 验证开始或失败 | 更新 `verifying / verification_failed` 和对应下一步。 |
-| 所有 required checks 通过 | 生成 done candidate，经工程验证后提交。 |
+| 开发者声明完成但无正式 Attestation | Contribution 使开发状态最高进入 `ready_for_verification`，不能 done。 |
+| 认证 tester / acceptance owner 提交 failed Attestation | 中央状态机更新为 `verification_failed` 并推进 verification revision。 |
+| 认证 Attestation 覆盖当前 delivery subject 和全部 required checks | 中央工程状态机派生 done；本机 LLM 不生成 done candidate。 |
 | 不同角色或来源冲突 | 保留全部贡献，标记 review_state=conflict，不静默覆盖。 |
 | 同 source revision + 同 hash | 幂等 no-op。 |
 | Work Catalog revision 改变 | 重算 Attention Set 和阶段映射，不把旧 Note 内容自动挂到新的 Work Package。 |
-| 长时间无实质变化且没有当前里程碑 / 活跃依赖 | 只把 attention `hot -> warm -> cold` 和 freshness 标记 stale；不改变 business lifecycle。 |
-| `completed / cancelled / superseded` 已由中央确认 | 退出 hot Set，停止来源治理，写最小 tombstone 并清理可重建本机状态。 |
-| cold / archived 对象被权威事实重新激活 | 按当前 principal、ACL 和项目 grant 解析可读 named head，恢复 exact Note / Catalog revision，再建立 reactivation boundary；不回放全部旧聊天。 |
+| 派生 `overall_status=done`，或 `cancelled / superseded / archived` 已由中央确认 | 退出 hot Set，停止来源治理，写最小 tombstone 并清理可重建本机状态。 |
+| warm / cold 对象被权威 snapshot 重新置为 hot | 按当前 principal、ACL 和项目 grant 恢复 exact Note / Catalog revision，先建立 reactivation boundary，再登记来源；不回放旧聊天或 cold 期间的旧文档内容。 |
 
-### 11.3 Ability / Effect
+### 11.3 实际持久效果
 
-| Ability | Effect |
+| 触发结果 | 唯一落点 |
 |---|---|
-| `BuildWorkCatalogProposalAbility` | `AppendWorkCatalogProposal / EnqueueCentralCatalogProposal`。 |
-| `WritePendingClarificationAbility` | `UpsertPendingClarification / ResolvePendingClarification`。 |
-| `CommitWorkCatalogRevisionAbility` | 中央 `AppendWorkCatalogRevision / SetCurrentCatalogRevision`。 |
-| `SyncWorkAttentionAbility` | `SetAttentionSlice / RetireAttentionWorkPackage`。 |
-| `TransitionAttentionStateAbility` | `SetHot / SetWarm / SetCold`。 |
-| `RegisterWorkSourceAbility` | `UpsertWorkSourceCursor / UpdateCoverage`。 |
-| `WriteWorkCandidateAbility` | `UpsertLocalWorkCandidate / WriteNegativeCache`。 |
-| `BuildWorkPackageContributionAbility` | `AppendWorkPackageContribution`。 |
-| `ProposeWorkPackagePromotionAbility` | `AppendScopeChangeCandidate / AppendNewWorkPackageCandidate`。 |
-| `ValidateWorkCompletionAbility` | `AttachVerificationEvidence / SetVerificationResult`。 |
-| `SubmitWorkContributionAbility` | `EnqueueCentralWorkContribution`。 |
-| `CommitWorkPackageNoteRevisionAbility` | 中央 `AppendWorkPackageNoteRevision / SetCurrentRevision`。 |
-| `RefreshFeatureProgressAbility` | 中央 `UpsertDerivedFeatureProgress`。 |
-| `RetireLocalWorkStateAbility` | `StopSourceGovernance / PruneRebuildableState / UpsertLocalTombstone`。 |
-| `ReactivateWorkStateAbility` | `ResolveReadableHead / RecoverExactRevision / SetReactivationBoundary / RebuildHotAttention`。 |
-| `WriteWorkConflictAbility` | `AppendWorkConflict / MarkReviewState`。 |
-| `AdvanceWorkSourceAbility` | 成功后 `AdvanceCursor / AdvanceRevision`。 |
-| `WriteWorkProgressAuditAbility` | `AppendGovernanceAudit`。 |
+| 中央 background snapshot 到达 | 同步 `attention_items`；绑定文档只登记到 `document_sources`；退出热关注时写 `local_tombstones` 并按 boundary 清理可重建状态。 |
+| 通用事件到达 | `route_jobs` 只保存闭合安全 payload 和 durable 执行状态，不保存聊天或文档正文。 |
+| Conversation / 文档抽取成功 | 一个 `processing_units` 事务写入零到多个 `catalog_proposal / work_package_contribution` outbox；没有安全效果时写 `durable_no_op` receipt。 |
+| outbox 提交 | `progress_outbox` 以 authority fence、lease、retry / suspended / awaiting receipt / terminal 状态收敛；关闭 upload、share 或 team broker 时不得发送。 |
+| maintainer 显式 Catalog observation | 中央以 exact Catalog CAS 直接创建不可变 Catalog revision；后台 Catalog effect 只能形成 pending Proposal / Clarification。 |
+| 成员 Contribution | 中央写 Contribution Ledger，按 source `occurred_at` 选择同一来源的当前事实，并排入 Work Package merge unit。 |
+| tester / acceptance observation | 中央写 Feature 或 Work Package Attestation；撤回沿用原 delivery subject，状态机按当前 delivery / input digest 重新计算。 |
+| Work Package merge | 确定性渲染完整 Note，提交 Generated project collective revision，只推进项目 grant 的 `latest_shared`，随后在 Progress Control Store 固定 exact Note pointer。 |
+| Feature / 查询投影 | `projection_jobs` 按单调 source generation 生成 `feature_progress_current` 与专用 `index.sqlite3`，lease 或 generation 失效时不能发布旧 pointer。 |
 
 LLM 不能创建公共项目、冒充 maintainer、扩展 Attention Set、直接生成人员关系、改 feature_id / work_package_id、直接提升 Execution Plan、决定权限、伪造验证结果、根据静默关闭对象、直接写 done、推进游标或覆盖中央 revision。
 
@@ -853,7 +920,7 @@ LLM 不能创建公共项目、冒充 maintainer、扩展 Attention Set、直接
 
 ```text
 工程确认后的 public project 和 maintainer role
-当前窗口的有限 user / assistant final 增量
+当前窗口的有限 user 增量，以及只作 context_only 的 assistant final
 当前 Catalog revision 和语义相关 top K Workstream / Feature / Work Package
 尚未解决的相关 PendingClarification
 允许的 Catalog change kind 和字段白名单
@@ -875,14 +942,14 @@ suggested_single_question
 reason / confidence / risk_flags
 ```
 
-LLM 只能输出 Proposal。工程负责确认 actor role、解析成员身份、生成稳定 ID、校验 base Catalog revision 和提交变更。
+LLM 只能输出 Proposal。工程负责确认 actor role、输入 attribution、claim subject、解析成员身份、生成稳定 ID、校验 base Catalog revision，并把后台结果提交为 pending Proposal。只有另行通过 PolicyGate 的前台认证命令或授权官方 Resolver 才能提交 Catalog 变更；assistant final 即使复述了明确安排，也不能把 `explicitness` 提升为 explicit。
 
 ### 12.2 Work Package Content Extractor
 
 只看到：
 
 ```text
-当前窗口或绑定文档的有限增量
+当前窗口或绑定文档的有限增量，以及每段内容的 input origin / attribution / claim subject
 当前用户 Attention Set 内 top K Feature / Work Package compact definitions
 已有 Work Package Note 的相关摘要
 授权 verification summary
@@ -909,7 +976,27 @@ occurred_at
 confidence / risk_flags
 ```
 
-### 12.3 共同工程校验
+### 12.3 统一请求、输出与单轮调用预算
+
+所有 Progress LLM 调用使用同一套硬预算，不允许某个 Extractor 或首次接管路径绕开：
+
+```text
+完整最终 serialized provider JSON request body：<= 65,536 UTF-8 bytes（64 KiB）
+history triage completion：max_completion_tokens = min(4,000, 240 + 180 * 本批窗口数)
+Catalog Extractor completion：max_completion_tokens = 8,000
+Work Package Extractor completion：max_completion_tokens = 8,000
+Catalog 工程候选：每个请求最多 40 个
+Work Package 工程候选：每个请求最多 24 个
+每次 maintenance drain 的 Progress LLM 调用：最多 4 次
+```
+
+64 KiB 统计最终真正交给 provider 的完整 JSON 请求体，包含 model、system / user messages、规则、输出 schema、preview / material、候选和 completion cap；不能只统计正文或某个 payload 子树。必须在取得 provider slot、记账和发起网络请求之前完成 UTF-8 序列化与字节校验；65,537 bytes 起 fail closed，不能先发送再依赖 provider 截断。
+
+history triage 按最终 request bytes 动态装箱，而不是只按窗口数量装箱。Catalog / Work Package 候选先由工程召回，再在上述候选上限和请求字节上限内确定性装箱。stable ID / exact phrase 强命中、父链闭包和歧义闭包不能为凑预算而静默丢弃；若必选闭包无法放入单个请求，则使用稳定 operation identity 确定性分批，无法安全分批时 fail closed。completion cap 必须显式出现在每次 provider 请求中，不能使用 provider 默认值。
+
+同一个 processing unit 的所有 candidate shard 共同消耗每轮 4 次调用预算。预算耗尽不把剩余工作标成成功，也不在当前线程继续调用；未完成的 triage、projection 或 candidate shard 保持 durable continuation，并以 `runnable_backlog=true` 进入下一次连续 drain。inventory page 不消耗 LLM 预算，按自身 durable cursor 与 `next_due_at_epoch` 到期调度。
+
+### 12.4 共同工程校验
 
 工程必须拒绝：
 
@@ -918,14 +1005,15 @@ confidence / risk_flags
 根据聊天参与者推断任务负责人。
 普通成员创建 Feature / Work Package 或改变他人分工。
 maintainer 的模糊讨论被写成明确安排。
+assistant final、摘要、引用或转述被独立写成成员进度、完成声明或验证事实。
 根据文件数、工具数、消息数或耗时推断完成度。
 没有 verification evidence 的 done。
-根据静默推断 completed / cancelled / resolved。
+根据静默推断 done / cancelled / resolved。
 把普通 Execution Plan 步骤扩成公共 Work Package。
 把其它成员、其它项目或 private project 内容挂入当前 Work Package。
 ```
 
-LLM 不可用时不使用关键词把自然语言硬判成 Catalog 变更或正式进度。精确 Work Package ref、结构化任务系统 revision、负责人通过 MCP 提交的合法结构化 observation 和结构化验证结果可以由工程确定性处理，其余保持 pending。
+LLM 不可用时不使用关键词把自然语言硬判成 Catalog 变更或正式进度。精确 Work Package ref、负责人通过 MCP 提交的合法闭合 observation 和 tester / acceptance owner 的闭合 Attestation 可以由工程确定性处理，其余自然语言保持 pending。
 
 ---
 
@@ -938,11 +1026,25 @@ LLM 不可用时不使用关键词把自然语言硬判成 Catalog 变更或正�
 | `route_enabled` | 关闭后完全不运行 Route。 |
 | `hook_observation_enabled` | 控制是否从本机 Agent 窗口捕获进度增量。 |
 | `workspace_index_enabled` | 控制是否绑定 public project checkout、开发任务文档和 workspace 来源。 |
-| `artifact_index_enabled` | 控制是否读取已登记测试 / 验收 artifact 摘要。 |
-| `upload_enabled / share_enabled / team_broker_enabled` | 三者允许且项目、人员、Work Package binding 通过后，治理完成的有界 contribution 可以后台自动提交，不逐条要求用户确认。 |
+| `upload_enabled / share_enabled / team_broker_enabled` | 控制有界 Progress 内容能否离开本机并进入项目授权范围；三者不能单独表示用户同意持续从聊天自动贡献进度。 |
 | `owner_read_through_enabled / snapshot_fallback_enabled` | 只用于现有授权读取降级，不允许中央读取本机原始聊天或完整任务文档。 |
 
-本 Route 不复用 `distill_enabled`，也不新增个人权限字段。MCP 工具只是现有权限下的统一 AI 入口，不给调用它的 Agent 额外项目角色；maintainer 身份必须由中央 Project Registry 和 PolicyGate 校验。
+本 Route 不复用 `distill_enabled`。持续后台观察使用独立的项目级 `ProgressParticipationGrant`，而不是新增全局 LocalPolicies 布尔字段：
+
+```text
+principal_user_id / project_id
+participation_mode: disabled | explicit_only | background_contribution
+allowed_attention_modes[]: contribute | verify
+grant_revision / scope_acl_version / scope_lifecycle_epoch
+```
+
+Grant 的 principal 只来自认证 transport，成员只能修改自己的 Grant；持久化行不重复保存 actor 或授权时间戳。变更命令另外携带 `governed_scope_ref / expected_acl_version / observed_scope_lifecycle_epoch / expected_grant_revision` 做闭合 CAS；`disabled` 是最终撤销状态。
+
+默认是 `explicit_only`。用户可以查询授权项目摘要，也可以通过认证 MCP 显式提交一次 observation；只有 current active `background_contribution` 才允许 Conversation Runtime 持续处理该用户的本机来源。成员 Contribution 还必须命中该项目 Attention Set 和 `allowed_attention_modes`；maintainer 后台 Catalog Proposal 不依赖 Work Package Attention，`allowed_attention_modes` 也只表达 `contribute / verify`、不虚构 Catalog mode，但同样必须满足 `participation_mode=background_contribution / background_enabled=true / scope binding current`。项目负责人和团队管理员不能替其他成员开启该授权；maintainer 的前台认证 MCP Catalog command 是单次显式命令，不受后台 Participation 门影响。
+
+Progress 不自动读取 Artifact Registry 或测试产物正文。正式 Attestation 可以携带已经登记的 opaque evidence ref，但证据内容仍由原事实源与其独立权限负责。
+
+MCP 工具不给调用它的 Agent 额外项目角色。maintainer 身份、成员关系、reviewer / tester 角色和 project scope 必须由中央 Project Registry、Work Catalog 和 PolicyGate 校验；actor user id、声称的角色、endpoint 和 team 由 transport 注入且禁止在请求 body 中覆盖，目标 project / object selector 只作待校验意图，必须落在 principal 获权的 exact scope 内。
 
 ### 13.2 本机与中央边界
 
@@ -970,22 +1072,45 @@ Attention Set 之外 Work Package 的本机材料
 private project 的任何工作进度
 ```
 
-自动提交的前提是用户已有共享权限、项目已公开、当前用户属于 Work Package 人员关系且对象绑定明确。它是对已授权公共项目协作的低心智同步，不扩大 ACL。任一共享权限关闭时只保留本机临时候选和游标，不更新团队视图，并在使用端明确该成员贡献可能缺失。
+后台自动提交的共同前提是：项目治理状态为 public、当前 principal 可访问 exact project scope、LocalPolicies 允许上传和分享、当前用户存在 current active `background_contribution` ProgressParticipationGrant。成员 Contribution 还要求用户属于对应 Work Package 人员关系、对象绑定明确且所需 `contribute / verify` mode 获权；maintainer Catalog Proposal 要求当前 principal 仍是 maintainer，但不要求 Work Package Attention。Grant 撤销或 scope binding 失效后，新提取停止；每条 outbox 在发送前必须让冻结的 `authority_grant_revision` 与中央 snapshot 的 current grant revision 完全相等，因而 rev1 effect 不会在 disabled rev2 之后被 active rev3 重新放行。单纯 LocalPolicies 暂停且 grant revision 未变时，effect 保持 suspended 并可在策略恢复后按同一 authority 重新绑定。中央后台 submission 入口还要基于中央 grant 行与当前 project scope revision 独立重复校验，不能信任客户端已经做过门控。所有中央写入口从最后一次 scope / ACL / lifecycle 校验到 Progress Control Store 事务提交共同持有同一 authority lock，使撤销与写入只有一个确定顺序；显式 MCP observation / Catalog command 只授权当前 bounded payload，不能被后台复用成持续授权，也不受后台 Grant 状态影响。
 
-maintainer 明确表达形成的 Catalog Proposal 还必须通过 `project_maintainer` PolicyGate。明确表达已经构成业务授权时不要求第二次确认；模糊推断、普通成员 observation 和高风险对象冲突只保留 pending，不扩大 Catalog。
+Catalog 变更必须通过 `manage_project_work_catalog`，成员进度通过 `contribute_project_work`，验证结果通过 `verify_project_work`，读取通过 `read_project_work`，参与授权通过 `manage_progress_participation`。一个笼统的 `progress_aggregate` 动作不足以表达这些权限。当前 Agent 的前台认证命令可在同一轮承接 maintainer 明确表达；后台 Proposal、模糊推断、普通成员越界 observation 和高风险对象冲突只保留 pending，不扩大 Catalog。
 
 ---
 
 ## 14. 中央 Work Package 与 Feature 治理
 
-### 14.1 合并规则
+### 14.1 权威状态与派生状态分层
 
-中央先处理带 base revision 的 WorkCatalogProposal，再按 `project_id + feature_id + work_package_id` 合并 Work Package Note，最后按 feature_id 派生 Feature Progress：
+Progress 不能被实现成“再注册一种 Generated Markdown”或把所有状态散写到 Generic `indexes/search/by_*`。中央采用混合架构：
 
 ```text
-maintainer explicit proposal + PolicyGate + schema / base revision 通过
+Progress Control Store（结构化权威）
+  - Work Catalog immutable revision + current CAS pointer
+  - authenticated WorkCatalogCommand / WorkCatalogProposal
+  - append-only Work Package Contribution Ledger
+  - Verification Attestation / state machine
+  - ProgressParticipationGrant / role / attention input
+
+Generated Asset Core（正文权威）
+  - canonical Work Package Note full immutable revisions
+  - exact revision access / project shared head / terminal receipt
+
+Derived Progress Views（可重建）
+  - Feature Progress / maintainer overview / member dashboard / Attention slice
+  - dedicated Progress query index and compact search docs
+```
+
+Contribution 是带来源的结构化治理输入，不是独立 Generated Asset，也不为每次聊天 delta 创建一份 Markdown resource。Work Package Note 才是 Generated Asset。Catalog、Contribution Ledger 和 Verification 状态必须有自己的单一 writer、revision / CAS、幂等、lease、terminal receipt 和审计；它们不通过 Generated Proposal envelope 冒充正文 revision。
+
+### 14.2 合并规则
+
+中央先处理带 base revision 的 WorkCatalogCommand / WorkCatalogProposal，再按 `project_id + feature_id + work_package_id` 汇聚 Contribution 并提交 Work Package Note revision，最后按 feature_id 派生 Feature Progress：
+
+```text
+maintainer foreground command + PolicyGate + schema / base revision 通过
   -> 创建新的不可变 Catalog revision
-ambiguous / inferred / object conflict
+background proposal / ambiguous / inferred / object conflict
   -> pending proposal + 去重 PendingClarification
 普通成员超范围 observation
   -> scope / new work package candidate，不直接修改 Catalog
@@ -999,45 +1124,32 @@ Work Package Note 合并规则：
 主要责任人贡献任务理解、技术方案、Execution Plan、实现阶段和阻塞。
 协作者贡献自己负责部分的进展、依赖和交接。
 reviewer 贡献评审结果。
-tester / verification system 贡献验证状态。
+tester / acceptance owner 的普通 Contribution 只能贡献验证 claim；正式验证状态来自独立 Attestation Ledger。
 coordinator / maintainer 贡献范围调整和项目决策引用。
 角色权限来自 Work Catalog，不由 LLM猜测。
 ```
 
-同一成员的新 source revision 可以取代自己的旧贡献，但历史保留。不同人员或不同角色贡献并存；时间更新不自动意味着更权威。主要责任人对实现细节最有解释权，但不能覆盖 reviewer / tester 的职责事实；`done` 只由 Verification Policy 决定，maintainer 的普通进度陈述也不能绕过完成门。
+同一 source identity 的新 source revision 可以取代自己的旧 revision，但历史保留。不同 source identity、不同人员或不同角色的 current head 并存；时间更新不自动意味着跨来源更权威，也不能让较新的聊天窗口静默覆盖另一当前来源。主要责任人对实现细节最有解释权，但不能覆盖 reviewer / tester 的职责事实；`done` 只由 Verification Policy 决定，maintainer 的普通进度陈述也不能绕过完成门。
 
-### 14.2 Central Steward LLM
+### 14.3 中央确定性合并与派生
 
-可以：
-
-```text
-在工程候选集内归一 WorkCatalogProposal、发现重复对象和解释 Catalog 冲突。
-合并同一 Work Package 的授权自然语言理解、方案、执行计划和进展。
-维护 Work Package Note 的当前内容和演进 revision。
-从多个 Work Package 生成 Feature 当前阶段、近期变化、阻塞和下一步摘要。
-识别跨成员依赖、交接和需要负责人关注的范围变化。
-解释不同贡献的冲突和影响。
-按人员角色生成不同关注视图。
-关联已登记设计决策和交付 evidence summary。
-```
-
-不能：
+LLM 只存在于各 endpoint 本机，用于在工程限定的 Catalog / Attention 候选内把安全聊天投影或绑定文档增量抽取成闭合 Proposal / Contribution；中央收到闭合 payload 后完全确定性处理：
 
 ```text
-伪造 maintainer 授权或把 inferred proposal 当成 explicit。
-扫描 Work Catalog 之外的对象或成员私有材料。
-决定项目是否 public、谁是负责人或谁应该承担任务。
-把 Execution Plan 步骤直接提升成公共 Work Package。
-以成员活跃度判断进展。
-在验证条件不足时生成 done。
-在冲突中擅自评价谁更可信、谁工作更好。
+Catalog command：校验 maintainer、exact target、base Catalog revision 和 patch；只有业务字段实际变化才 CAS 生成新 Catalog revision，语义 no-op 只返回终态 receipt。
+Catalog proposal：按 proposal id / hash / target revision 幂等保存为 pending，并确定性推进 resolved / expired / superseded。
+Contribution：按 project + feature + work package + contributor + role + source identity 保存 ledger；同一来源的当前事实按 source occurred_at 选择，不按中央接受顺序覆盖；超过固定小时钟偏差的未来时间直接拒绝，不能长期压住后续事实。
+Work Package Note：按 Catalog 字段、当前角色贡献、observed stage、正式验证和 evidence ref 确定性渲染完整 Markdown。
+Work Package status：开发事实、依赖、完整 Verification Policy 和当前 Attestation 共同派生；缺 policy 永远不能 done。
+Feature Progress：只让 required Work Package、Feature dependency 和 Feature policy 进入完成门；optional Work Package 只展示。完成门 digest 与完整 view digest 分离，optional 状态、Note、阶段或展示字段变化会推进 Feature selector revision，但不会撤销已经成立的完成或 Attestation。
+Attention / clarification / role view：由当前 Catalog、Participation、scope、角色和正式状态确定性生成。
 ```
 
-工程负责 feature / work package identity、Catalog revision、角色、权限、提升门、验证门、幂等、乱序、revision 和落盘。
+中央不会归一或润色成员陈述，不把 Execution Plan 自动提升为 Catalog 对象，不读取 Artifact 或原始来源，不根据活跃度评价个人，也不在验证条件不足时生成 done。语义冲突作为多个带 attribution 的当前贡献与 `review_state=conflict` 展示，不让模型裁决谁更可信。当前确定性冲突至少包括多个不同 `observed_stage`，以及当前 delivery heads 同时存在 blocker 与 completion claim；冲突字段持久化到 Work Package pointer，并上卷到父 Feature 的 `review_state=conflict + conflict_work_package_ids`，但状态仍只由 delivery heads 和正式 Attestation 派生。
 
-### 14.3 中央落盘
+### 14.4 中央落盘
 
-复用现有顶层目录，不新增独立中央顶层仓库：
+中央只使用以下最终产品落点：
 
 ```text
 resources/generated/{canonical_resource_id}/manifest.json
@@ -1045,29 +1157,24 @@ resources/generated/{canonical_resource_id}/revisions/{revision}-{content_hash}.
 resources/generated/{canonical_resource_id}/revisions/{revision}.json
 resources/generated/{canonical_resource_id}/revision-access/{revision}.json
 resources/generated/{canonical_resource_id}/heads.json
-timeline/resource_revisions/{canonical_resource_id}/{revision}.json
-projects/{project_id}/work/catalog.json
-projects/{project_id}/work/catalog-revisions/*
-projects/{project_id}/work/proposals/pending/*
-projects/{project_id}/work/clarifications/pending/*
-projects/{project_id}/work/features/{feature_id}/current.json                      # 可重建 Feature 投影
-projects/{project_id}/work/features/{feature_id}/revisions/*
-projects/{project_id}/work/features/{feature_id}/packages/{work_package_id}/note/current.json  # 可重建 exact revision ref，不含 Note 正文
-projects/{project_id}/work/features/{feature_id}/packages/{work_package_id}/note/contributions/*
-indexes/search/by_project/*
-indexes/search/by_feature/*
-indexes/search/by_work_package/*
-indexes/search/by_milestone/*
-indexes/search/by_owner/*
-indexes/search/by_status/*
-indexes/search/by_lifecycle/*
-indexes/search/by_role/*
-indexes/search/by_freshness/*
-indexes/search/by_question_type/*
-timeline/steward_actions/*
+transactions/public-project-work-progress/control.sqlite3
+indexes/public-project-work-progress/state.json
+indexes/public-project-work-progress/generations/{generation}/index.sqlite3
 ```
 
-正式 `Work Package Note` 是中央持久化的生成型资源，每个 canonical revision 保存完整 Markdown 正文和 revision metadata；读取必须先解析 `requested_head` 或指定 `exact_revision`。Feature `current.json` 与 Note `current.json` 只保存可重建视图和 exact revision ref，不是生成正文事实源。Feature Progress 是可追溯的派生 revision，保留其输入 Work Package revision 集；compact search doc 同样可重建。
+`control.sqlite3` 的业务表固定为 `project_state / catalog_revisions / catalog_proposals / pending_clarifications / contributions / verification_attestations / feature_verification_state / participation_grants / work_package_state / merge_units / terminal_receipts / projection_jobs / feature_progress_current`，另有 `control_meta`；表名和列集合均 exact 校验。Catalog current JSON、Catalog history、Proposal、Clarification、Contribution、Attestation、Feature current view 和 exact Note pointer 都只在这一个 WAL writer 中维护，不再写第二套 JSON 文件投影。
+
+正式 `Work Package Note` 是中央持久化的 Generated project collective resource，每个 canonical revision 保存完整 Markdown 正文和 revision metadata；读取必须先按 principal、project scope、Catalog / Note revision 和 shared grant 解析 exact selector。没有 Note 的 Work Package 仍由 Catalog 与 `work_package_state` 进入 Progress 查询，并获得显式 Contribution 所需的 submission target selector。
+
+Work Package Note 是 project-scope 多贡献者 canonical，不属于首个提交者的个人对象：它只按 exact project grant 推进 `latest_shared[grant_id]`，不写任何成员的 `latest_owner / latest_owner_confirmed`。成员本机 Contribution 的 author 身份保留在 Ledger 中，但不能因此取得其它成员原始来源或绕过项目 Note ACL。
+
+Progress Control Store 与 Generated Asset Core 是两个 store，不能声称存在跨库事务。中央合并使用 `merge_unit_id + input_revision_set_digest` 幂等：先在 Progress Control Store 冻结 Catalog、Note heads 与 delivery heads 两套 exact identity、Verification revision、scope / ACL、Control base、Generated base、review/conflict snapshot 与 lease，再提交 Generated project collective revision。Control base 表示当前正式查询 pointer，Generated base 表示下一次 Generated CAS 的真实父 revision；正常时二者相同，但 Generated 已提交而 Control 尚未 finalize 时允许明确分离。
+
+Generated primitive 在 commit 和 terminal receipt replay 前都会在 authority lock 内重新核对当前 scope 仍为同一 active project、ACL version、lifecycle epoch 和 principals material；Progress finalize 也必须在当前 authority lock 内重新核对同一冻结 binding，并持锁完成 Control transaction。若 Generated 提交成功后 scope 从 S1 变为 S2，旧 receipt 绝不直接推进 Control：中央在 S2 authority 下严格验证旧 receipt identity、S1 frozen binding 和 Generated current head，创建 Control base 仍为 B、Generated base 为 N 的 replacement；replacement 从 N 写 N+1/S2，最后 Control 从 B 原子推进 N+1。scope inactive 且 Generated commit 已开始时 merge 持久进入 suspended，不删除 orphan 信息；重新 active 后按同一证明链恢复。若 inactive 发生在 Generated commit 前，旧 merge 可以 supersede，但 authority 即使以完全相同的 binding 恢复，也必须按当前 Catalog 与未合并输入幂等重建 merge，不能等待下一次无关写入。任何 receipt、canonical identity、head 或 authority material 不闭合都 fail-closed。
+
+projection worker 只消费已提交的 source generation，确定性重建 `feature_progress_current` 与专用查询 documents。发布前、写 `state.json` 前和提交 DB pointer 前都必须复核 lease 与 generation fencing；旧 worker 不能覆盖新 generation、回退 `query_view_generation` 或删除新目录。投影失败不回滚已提交 Note，查询继续返回上一正式 generation；响应层将本次返回项的 freshness 保守标为 `pending_merge`，同时保留旧 generation 的 immutable compact、selector 和读取材料，不从 current Control 行猜测受影响对象或拼接新材料。
+
+Progress 使用独立产品查询平面，不写通用 Generic search，也不加入 `/resources/search` 的 Generated 分支。查询入口先校验 exact project scope / ACL / lifecycle，再让 `index.sqlite3` 在该 project_id 内提供 catalog / feature / work package、owner、role、status、lifecycle、freshness 和 dependency 的结构化过滤与有界 lexical postings；每个 document 在 generation 构建时已经冻结闭合 `public_project_work_selector.v1` 与读取材料，查询不得再从 current Control 行或 Generated current head 重新拼接。compact docs、selector material 和整个 generation 都可从权威状态重建。
 
 ---
 
@@ -1094,7 +1201,7 @@ AIMC2 开发下面现在同时推进哪些 Feature？
 |---|---|
 | 开发者 | 本人 Work Package Note、Execution Plan、当前阶段、直接依赖、阻塞和待验证项。 |
 | reviewer | 等待评审的 Work Package、方案 / 变更摘要和评审依据。 |
-| tester | `ready_for_verification / verifying / verification_failed` Work Package 及 required checks。 |
+| tester | `ready_for_verification / verification_failed` Work Package 及 required checks。 |
 | coordinator / maintainer | 活跃 Feature 总览、成员责任切片、过期、冲突、依赖和待决策事项。 |
 | 普通项目成员 | 权限内的 Feature 和 Work Package 公开摘要，不读取其他成员原始来源。 |
 
@@ -1102,34 +1209,56 @@ AIMC2 开发下面现在同时推进哪些 Feature？
 
 ```text
 public project + current user role
-  -> milestone / feature_id / work_package_id / owner / status / dependency / freshness 工程过滤
-  -> top K compact Feature Progress / Work Package Note
-  -> 精确问题直接返回结构化结果
-  -> 歧义、变化原因和跨 Work Package / Feature 汇总由中央 LLM 解释
-  -> 必要时只读取候选对象内的授权 Note revision 或 evidence summary
+  -> exact project scope / ACL version / lifecycle epoch 与 read_project_work 权限复核；Participation 只随结果返回，不作为查询许可
+  -> 专用 Progress index 按 workstream_id / milestone_id / feature_id / work_package_id / owner_user_id / role / status / business_lifecycle / freshness / dependency_id 的闭合 filters 工程过滤
+  -> stable_object_id 裸文本、带 kind ID、alias、title 和父 Workstream title / alias 做确定性 exact / lexical recall
+  -> 在同一正式 generation 内按 exact 命中、当前用户角色关系、更新时间和稳定 object id 确定性排序，并按调用方 limit 返回有界 compact 结果
+  -> 中央直接返回结构化 Feature Progress / Work Package 摘要和闭合 exact selector，不运行查询解释 LLM
+  -> 调用 MCP 的当前 Agent 只基于返回结果回答；需要正文时原样回传 selector，读取候选对象内的授权 Note revision 或 Feature Progress
 ```
 
-回答必须展示 `feature_id、work_package_id（展开成员细节时）、catalog_revision、note / feature_progress revision、updated_at、freshness、verification_state`，并区分正式状态、成员声明、pending、conflict 和未读取证据。
+查询结果必须返回闭合 `public_project_work_selector.v1`，至少固定：
+
+```text
+project_id / governed_scope_ref / acl_version / lifecycle_epoch
+catalog_revision
+feature_id / work_package_id（按对象类型要求）
+note canonical resource id / exact revision / content hash（读取 Note 时）
+feature_progress_revision / input_note_revision_set_digest（读取 Feature 时）
+object_read_digest（固定该对象正式读取材料，覆盖无 Note Work Package 的状态与验证材料）
+query_view_generation
+```
+
+专用索引在每个正式 generation 中同时冻结 compact、闭合 selector 和该对象的读取材料；`object_read_digest` 对读取材料的 canonical JSON 求 SHA-256。Catalog 正文按 selector 指定的 Catalog revision 读取，Feature 正文直接来自该 generation 冻结的 Feature Progress，Work Package Note 正文仍按 canonical resource id、exact revision 和 content hash 读取；尚无 Note 的 Work Package 使用该 generation 冻结的 Catalog 薄条目、正式状态与验证材料。查询不得把旧 generation 的 compact 与当前 mutable Control 行拼成 selector。
+
+对象读取材料只包含会改变该对象正式读取结果或当前用户对象关系的输入，不包含项目级命令 CAS 的重复副本：Feature 固定自身 Catalog 条目、父 Workstream、按 `work_package_id` 稳定排序的直属 Work Package、Feature Progress、对象角色关系和 Feature verification revision；Work Package 固定自身 Catalog 条目、父 Feature、父 Workstream、exact Note pins（有 Note 时）或正式状态与验证材料（无 Note 时）、对象角色关系和 Work Package verification revision。无关 Feature、无关 Work Package 以及 `submission_target_selector` 不进入该对象的 `object_read_digest`。
+
+Catalog selector 的等价性继续包含项目级 `catalog_revision`；Feature / Work Package selector 判断旧对象是否仍等价时只忽略 `query_view_generation` 与项目级 `catalog_revision`，scope fence、对象 identity、Note / Feature pins 和 `object_read_digest` 必须全部一致。最新 query 的 selector 与 `submission_target_selector` 使用当前正式 Catalog CAS；旧 selector 仍等价而被 exact read 接受时，响应原样保留旧 selector 的 Catalog CAS，并由该 selector 确定性派生 submission target，禁止在读取过程中静默前进到当前 CAS。`verification_revision` 属于对象读取材料，随对应 selector 一起返回。
+
+空 query 且没有显式 filters 时只返回默认可见对象：排除自身 `overall_status=done`、自身 terminal lifecycle，以及父 Feature / Workstream terminal lifecycle 关闭的 Work Package；父 Feature 已 done 但仍未完成的 optional Work Package 可以继续展示风险。任一非空 query 或显式 filter 可以召回中央保留的历史对象。`paused` 是 warm 而非历史，仍可进入默认查询。
+
+回答必须展示 `feature_id、work_package_id（展开成员细节时）、catalog_revision、note / feature_progress revision、updated_at、freshness、verification_state`，并区分正式状态、成员声明、pending、conflict 和未读取证据。后续 inspect / read 必须原样回传 selector；ACL / scope fence 变化立即 stale。对象的新输入尚未进入正式 query generation 时，上一正式 generation 的 selector 仍精确读取旧材料，不读取 current mutable pointer；新的正式材料发布后，pins 或 `object_read_digest` 不再相等的旧 selector 返回 stale。其它项目或无关对象推进 generation、但目标对象正式材料完全相同时，不使 selector 失效；任何读取都不能按裸 ID 静默前进到新版本。
 
 ---
 
 ## 16. 生命周期、关注成本与清理
 
-### 16.1 三类状态必须分离
+### 16.1 四类状态必须分离
 
-同一个 Feature / Work Package 同时维护三类正交状态：
+同一个 Feature / Work Package 同时维护四类正交状态：
 
 ```text
-business lifecycle：对象在项目业务上是否仍存在、完成、取消或被替代。
-attention state：本地 Route 当前投入多少观察和治理成本。
-freshness：最近一次可信事实距离现在多久。
+business lifecycle：maintainer-authoritative 的 planned、active、paused、cancelled、superseded 或 archived。
+overall status：由 Contribution 与 Verification 状态机派生的 not_started 到 done。
+attention state：中央切片给出的 hot、warm 或 cold，本地只对 hot 投入观察成本。
+freshness：当前查询投影是 `fresh`，还是已有权威输入尚待合并的 `pending_merge`。
 ```
 
 不能用其中一类替代另一类。尤其是：
 
 ```text
-长时间静默不能把业务状态改成 completed / cancelled。
-stale 不表示成员懈怠、延期或失败。
+静默、里程碑、置顶、聊天热度或一次精确提及不能改变 lifecycle、overall status 或 attention state。
+pending_merge 不表示成员懈怠、延期或失败，只表示派生投影尚未追上权威输入。
 cold 只表示停止主动治理，不表示对象已经结束。
 archived 不表示删除中央历史。
 ```
@@ -1137,26 +1266,21 @@ archived 不表示删除中央历史。
 ### 16.2 Business Lifecycle
 
 ```text
+planned
 active
 paused
-completed
 cancelled
 superseded
 archived
 ```
 
-| 迁移 | 允许的事实 |
+| 设置或修正 | 唯一允许的事实 |
 |---|---|
-| `active -> paused` | 负责人明确暂停，或官方计划标记暂停。 |
-| `paused -> active` | 负责人明确恢复，或新 Catalog revision 重新进入当前计划。 |
-| `active / paused -> completed` | Work Package / Feature 满足对应 Verification Policy。单纯声明完成不可以。 |
-| `active / paused -> cancelled` | 负责人明确不再做，或官方计划明确取消。无需伪造测试完成。 |
-| `active / paused -> superseded` | 负责人或官方计划明确指出由哪个 Feature / Work Package 替代。 |
-| `completed / cancelled / superseded -> archived` | 对象超过项目配置的历史保留窗口，且没有活跃反向依赖；只移出默认活跃视图。 |
-| `completed -> active` | 测试失败、验收撤回或新交付 revision 使旧验证失效。 |
-| `cancelled / superseded / archived -> active` | 负责人或官方计划明确恢复原对象；superseded 对象默认优先引导到替代对象。 |
+| 任意 lifecycle 值变化 | 只接受 maintainer 前台认证 Catalog command，或真实存在的授权官方 Resolver。 |
+| 设置为 `paused / cancelled / superseded / archived` | 必须是明确产品事实；Route 不根据时间、静默、依赖或其它对象状态自动改变。 |
+| 回到 `planned / active` | 必须有新的权威 Catalog revision；本机不能从聊天或文档自行恢复。 |
 
-`completed / cancelled / superseded` 是三种不同结论，不能统一写成 done。历史 revision、原因和替代关系必须保留。
+`superseded` 只是负责人明确设置的 lifecycle 值，不隐含另一个对象引用。完成也不发生在 Business Lifecycle 中：Work Package / Feature 满足 Verification Policy 时派生 `overall_status=done`；测试失败、验收撤回或新的 delivery subject revision 使旧验证失效时，状态机重新打开到 `ready_for_verification / verification_failed`，business lifecycle 保持不变。当前实现没有任何基于时间、保留期或对象关系的自动 lifecycle 改写。
 
 ### 16.3 Local Attention State
 
@@ -1168,139 +1292,123 @@ cold
 
 | 状态 | 进入条件 | 本机行为 |
 |---|---|---|
-| `hot` | 当前里程碑；当前用户负责、协作、review 或 test；直接阻塞活跃工作；明确置顶。 | 进入 Attention top K；处理新窗口增量；低频检查绑定文档和验证 revision。 |
-| `warm` | business lifecycle 仍 active / paused，但不在当前工作面；近期可能恢复或仍有弱依赖。 | 不主动读取聊天；只有精确提及、Catalog 变化、依赖变化或显式刷新时进入候选。 |
-| `cold` | 长期无实质变化、已离开当前里程碑、没有活跃依赖和当前责任动作，或 business lifecycle 已进入 completed / cancelled / superseded / archived。 | 停止日常语义聊天匹配、绑定文档 reconcile 和 LLM 调用；只保留薄索引、中央 revision pointer 和 tombstone，允许稳定 ID / 唯一别名的廉价精确唤醒。 |
+| `hot` | 当前用户在 Work Package 上具有 contributor / reviewer / tester / acceptance 职责；对象及父 Feature lifecycle 允许执行；正式 overall status 仍需贡献或验证。 | 进入有界候选；处理新窗口增量；检查绑定文档 revision。只有存在完整 Work Package Policy 时才产生 verify Attention。 |
+| `warm` | 仍保留相关角色，但对象或父 Feature 明确处于 `paused`，当前不应消费来源。 | 不保留长期 Attention 行，不进入成员内容 LLM，不检查绑定文档；只等待新的权威切片。 |
+| `cold` | 正式 overall status 已 done，或对象 / 父 Feature lifecycle 为 cancelled、superseded、archived。 | 不保留长期 Attention 行，不进入成员内容 LLM，不检查绑定文档；以 tombstone 阻止旧来源重放。 |
 
-Attention State 由工程根据 Catalog lifecycle、里程碑、人员关系、依赖、最近实质变化和项目配置阈值计算，不由 LLM 根据“看起来没人做”自由判断。
-
-阈值使用团队默认策略并允许公共项目覆盖，不要求每名用户配置：
-
-```text
-hot_inactivity_days
-cold_inactivity_days
-closed_local_retention_days
-archive_after_days
-```
-
-通用后台 `service_reconcile` 按批次比较时间戳和 Catalog revision；不为每个对象启动计时器。当前里程碑、直接责任、待测试或活跃阻塞优先保持 hot，即使超过普通静默阈值也不能被错误降冷。
-
-静默只允许：
-
-```text
-fresh -> stale
-hot -> warm -> cold
-```
-
-静默绝不允许：
-
-```text
-active -> completed
-active -> cancelled
-blocked -> resolved
-ready_for_verification -> done
-```
+Attention State 只由人员角色、父子 lifecycle、正式 overall status 和中央返回的 attention state 决定；LLM、静默时长、里程碑、依赖、置顶、显式刷新和聊天提及都不能计算或提升 Attention。当前 Demo 不存在 inactivity / archive timer 或相关配置阈值。
 
 ### 16.4 只有一个 Route，不为每个任务创建监听器
 
-实现上始终只有一个 `public_project_task_progress` Route 和一个轻量 Attention Index：
+实现上始终只有一个 `public_project_work_progress` Route 和一个轻量 Attention Index：
 
 ```text
-新窗口增量
+首次接管 Source
+  -> 200 / page 的共享 inventory；只在本机建立 Source snapshot，不把 30 天正文整包送模
+  -> 每窗一次 resolver batch，从同一 snapshot 提取 constant-size layered preview
+  -> <= 64 KiB 完整请求动态装箱后批量 triage
+  -> rejected：零深化调用，cursor 直达 bootstrap end
+  -> relevant / uncertain：每窗唯一 history-preview projection，仍不回放历史全文
+
+catch-up / live 新增窗口增量
   -> public project / actor role 工程过滤
-  -> 稳定 ID / 唯一别名先在全量薄 Attention Index 做廉价精确匹配，可唤醒 warm / cold
-  -> 其余内容只在当前用户 hot Attention Index 做 lexical + identity 召回
-  -> 缩小为有上限的 feature / work package top K
-  -> LLM 只判断 top K
+  -> 只在当前用户 hot Attention slice 做 stable ID / alias / title / lexical 召回
+  -> stable_object_id 裸文本也计入 exact phrase 强命中
+  -> Catalog 每批最多 40 个工程候选；Work Package 每批最多 24 个工程候选
+  -> parent closure、歧义闭包与强命中不能静默截断；超限时确定性分批，无法安全分批则 fail closed
+  -> 每个完整请求仍必须 <= 64 KiB，并显式携带 completion cap
 ```
 
-禁止实现为“每个 Work Package 一个 watcher / timer / Hook / LLM 任务”。本地成本应近似：
+禁止实现为“每个 Work Package 一个 watcher / timer / Hook / LLM 任务”。LLM 与治理调用成本应近似：
 
 ```text
-新增窗口增量数量 × 有上限的 top K
+首次接管：inventory page 数（无 LLM）
+        + bounded preview 按完整 request bytes 装箱后的 triage 批次数
+        + relevant / uncertain 窗口数 × 有界候选批次数
+稳态：新增 catch-up / live projection 数 × 有界候选批次数
 ```
 
 而不是：
 
 ```text
-本地历史任务总数 × 所有窗口
+30 天消息总数 × LLM 调用
+或 本地历史任务总数 × 所有窗口
 ```
+
+单个首次窗口无论包含几十条还是数万条消息，preview 项数和单项长度都保持同一硬上限；它不会因为窗口更长而产生更多历史 projection。一次 drain 最多调用 4 次 Progress LLM，剩余批次通过 durable continuation 和 `runnable_backlog` 连续排空，因此不会把大项目的首次接管集中成一次无界请求或无界调用风暴。
+
+本机 I/O / parse 成本另行计算：inventory 为候选 Source 建立安全 snapshot，preview 在 cache 未命中时最多再完整解析该不可变 snapshot 一次；head、tail 和全部 uniform cursor ranges 在同一个 batch 内按 cursor index / bisect 抽取。热 cache 直接复用 safe-message projection，任何窗口长度都不能触发“每个 range 一次整文件扫描”。
 
 绑定开发文档也不创建永久文件 watcher：
 
 ```text
 hot：低频比较已绑定文档 hash / revision；未变化不调用 LLM。
-warm：只在精确提及、Catalog 或依赖变化时检查。
-cold：停止检查。
+warm / cold：停止检查，也不会因为聊天精确提及自行恢复。
 ```
 
-### 16.5 本机退出与中央归档
+### 16.5 本机退出、Tombstone 与安全清理
 
-Work Package 进入 `completed / cancelled / superseded` 并由中央确认 revision 后：
+Work Package 派生为 `overall_status=done`，或进入 `cancelled / superseded / archived` 并由中央确认 revision 后：
 
 ```text
-立即退出 hot Attention Set。
+从本机 hot Attention 行移除。
 停止新的窗口匹配和绑定文档 reconcile。
-未决本机 Proposal / Clarification 按对象状态关闭或迁移。
-按既有 retention 清理原始 conversation inbox 和临时文档片段。
-删除可重建 candidate、negative cache 和临时 LLM 输入。
+不再创建该对象的新后台 Contribution。
 保留最小 local tombstone，防止旧聊天或旧文档被重新识别成新对象。
 ```
 
 最小 tombstone 只包含：
 
 ```text
-project_id / workstream_id / feature_id / work_package_id
-aliases / stable external refs
-final lifecycle / exact catalog revision / canonical Note resource id + exact revision + content hash
-superseded_by_ref（如果存在）
-retired_at / archived_at
+project_id / user_id / workspace_id / work_package_id
+reactivation_boundary_at
+is_reactivated
 ```
 
-完整 Work Package Note、Feature Progress、Contribution 和不可变 revision 保存在中央授权资源中。本机 cache 清理或成员换设备不能删除团队历史。
+inactive tombstone 必须一直保留到权威 reactivation，不能因为一次 reconcile 或当前队列为空就删除。reactivated tombstone 也只有同时满足以下条件才可清理：conversation backlog 已越过 boundary；该 Work Package 不存在非终态 outbox；每个绑定文档都已按 boundary 后的完整 baseline / reconcile 推进。项目与 workspace 确认解绑时，才可以整体清理该旧项目的本机状态。完整 Work Package Note、Feature Progress、Contribution 和不可变 revision 保存在中央授权资源中，本机清理不能删除团队历史。
 
-### 16.6 Cold / Archived 对象恢复
+### 16.6 权威恢复与 Reactivation Boundary
 
 以下事实可以重新激活对象：
 
 ```text
-负责人明确说“恢复 / 重新开始”。
-官方排期把对象重新放入当前里程碑。
-新的 active Feature / Work Package 建立了对它的直接依赖。
-相关成员精确提到 stable feature_id / work_package_id 或唯一别名。
-测试失败、验收撤回或当前交付 revision 使已完成对象需要重新打开。
-中央 Catalog revision 把 lifecycle 改回 active。
+maintainer 认证 Catalog command 或授权官方 Resolver 产生新 revision，使对象及父 Feature lifecycle 回到 planned / active。
+测试失败、验收撤回或 delivery subject 变化使正式 overall status 重新打开，并由中央 Attention snapshot 明确返回 hot。
+角色变化使当前用户重新获得 contribute / verify 职责，并由中央 Attention snapshot 明确返回 hot。
 ```
 
-重新激活时先认证 principal，并按项目 grant 与 revision publish record 解析可读 named head，恢复其 exact Note revision 和权威 exact Catalog revision；不得读到 owner draft 或其它 grant 的 revision。随后建立新的 `reactivation_boundary`，只消费边界之后的新增量，不重新扫描全部旧聊天。若命中 tombstone 的 `superseded_by_ref`，默认引导到新对象，不复活旧对象。
+聊天中的 stable ID、唯一别名或“恢复”字样本身都不是 reactivation authority。重新激活时先认证 principal，并按项目 grant 与 revision publish record 取得权威 Catalog / Note snapshot；在登记任何来源任务前先建立新的 `reactivation_boundary`。conversation 只消费边界之后的增量；绑定文档以边界时的权威 document revision、content hash、role 和本机文件 mtime 建立完整 baseline，不能把 cold 期间积累的旧内容重新上传。旧 suspended outbox 必须先按当前 ACL、lifecycle、Catalog、grant、workspace binding 和 boundary 重新校验，不满足时进入终态，不能恢复发送。
 
 ### 16.7 新鲜度与冲突
 
-`freshness` 由 Work Package 最近实质变化、计划阶段和来源能力确定性计算，只表示团队视图多久没有新的可信事实。
+`freshness` 只表达当前查询投影是否已追上权威 Progress 状态：正式 generation 为 `fresh`，有已接收但尚未进入 Note / Feature 投影的输入时为 `pending_merge`。它不按静默时间、里程碑、计划阶段或聊天热度计算。
 
 ```text
 不同成员对同一 Work Package 的实现状态陈述冲突：并存 contribution，Note 和 Feature 状态标记 conflict。
 开发者称完成、tester 报告失败：正式状态为 verification_failed。
 旧验证结果对应旧代码 / 旧交付 revision：不能证明当前 revision 完成。
-Work Catalog 拆分或合并 Feature / Work Package：旧贡献留在旧对象 revision，等待工程迁移规则，不由 LLM自由搬运。
+Work Catalog 拆分或合并 Feature / Work Package：旧贡献留在旧对象 revision；当前 Demo 不实现迁移器，也不由 LLM 自由搬运。
 ```
 
 ### 16.8 失败降级
 
 | 失败 | 行为 |
 |---|---|
-| 当前 Agent 没有调用项目工作 MCP | 后台 Extractor 继续最终处理；只降低交互及时性。 |
-| workspace 不是 public project | Route no-op。 |
-| Work Catalog 暂时不可用或 revision 不一致 | 成员进度分支不读取新材料；maintainer 明确表达可以形成本机 Proposal 并等待 base revision 恢复，不能直接覆盖中央。catalog revision 0 的新项目仍允许正常建立首版 Proposal。 |
-| 当前用户没有相关 hot Work Package | 不建立主动来源任务，不运行治理 LLM；精确对象提及时可从薄索引恢复。 |
-| 聊天无法绑定具体 Work Package | 本机 pending / negative cache，不进入中央。 |
+| 当前 Agent 没有调用项目工作 MCP | 仅在本人 current active `background_contribution` 下，后台 Extractor 继续最终处理；否则安全 no-op。 |
+| workspace 唯一绑定到非 public project | 返回闭合 `not_public_project`，Route no-op。 |
+| workspace 项目绑定歧义 | 保持 adoption、Route job 和 outbox suspended，不选择 hint、不写负事实；唯一绑定恢复后重新校验。 |
+| Work Catalog 暂时不可用或 revision 不一致 | 成员进度分支不读取新材料；本人 active `background_contribution` 下的 maintainer 明确表达可以形成本机 Proposal 并等待 base revision 恢复，不能直接覆盖中央。catalog revision 0 的新项目仍允许正常建立首版 Proposal。 |
+| 普通成员没有相关 hot Work Package | 不建立主动来源任务，不运行成员进度 LLM；精确对象提及也不能绕过权威 reactivation。maintainer Catalog 分支另按 active Participation 与角色门判断。 |
+| 聊天无法绑定具体 Work Package | 提交本机 no-op receipt，不进入中央，不保留没有消费链的占位状态。 |
 | Maintainer 表达存在关键歧义 | 写 PendingClarification；不猜对象、人员或生命周期。 |
 | Agent Resolver 不可用 | 保存 coverage，不推进 cursor，不假装已读取。 |
-| 绑定开发任务文档被删除或不可读 | 保存 unavailable reason，已有 Note 继续但降低 freshness。 |
+| 绑定开发任务文档被删除或不可读 | 保存本机 unavailable reason，不推进文档 cursor；已有中央 Note 继续保持其正式 revision。 |
+| background snapshot 临时网络 / transport 异常 | 只把 durable route job / outbox 延后到准确的下一重试时间；不改变 adoption、Attention、tombstone、document baseline 或 authority，不把中断期间合法文档变化吞成新 baseline。只有闭合 negative snapshot 才执行撤权 / 解绑。 |
 | LLM 不可用 | 结构化 Work Catalog / verification 事实可确定性处理，自然语言保持 pending。 |
-| 验证来源不可用 | 最高停在 ready_for_verification。 |
-| Broker 不可用 | 本机 contribution / Catalog Proposal 排队，团队继续显示最近正式 revision和更新时间。 |
-| Central Steward 不可用 | 新 contribution / Proposal 等待合并，使用端返回最近正式 revision并说明 pending。 |
+| 没有当前、合法且完整的正式 Attestation | 最高停在 ready_for_verification；聊天或文档证据不能替代。 |
+| Broker 网络不可用或提交响应不确定 | 已授权的本机 outbox 保持 retryable；请求可能已经到达中央但响应丢失 / 畸形时进入 `awaiting_receipt`，先按 message id + 非空 `sha256:<64 lowercase hex>` payload hash 精确查询 terminal receipt，不能退化为仅按 ID 查询，也不能误终态为 rejected；团队继续显示最近正式 revision，网络错误不能改写为 `not_public_project`。 |
+| upload / share / team broker 被关闭 | 不提交新 payload，已有 outbox 转 suspended；重新授权后按当前 project、ACL、Catalog、Participation、workspace binding 和 reactivation boundary 逐条重新校验，禁止盲发。 |
+| 中央 merge / projection 暂时失败 | Contribution / Proposal 保持 durable pending；查询返回上一正式 generation，并在响应层把本次返回项保守标为 `pending_merge`，表示旧投影尚不能证明已追平；不修改旧 generation 的 selector / 读取材料。 |
 | Effect 写入失败 | 不推进 source cursor / revision。 |
 
 ---
@@ -1308,55 +1416,56 @@ Work Catalog 拆分或合并 Feature / Work Package：旧贡献留在旧对象 r
 ## 17. 本机状态
 
 ```text
-runtime/public-project-task-progress/project-binding.json
-runtime/public-project-task-progress/maintainer-role.json
-runtime/public-project-task-progress/attention-index.json
-runtime/public-project-task-progress/attention-set.json
-runtime/public-project-task-progress/attention-states.json
-runtime/public-project-task-progress/source-cursors.json
-runtime/public-project-task-progress/coverage.json
-queue/routes/public-project-task-progress/pending.jsonl
-queue/routes/public-project-task-progress/catalog-proposals.jsonl
-queue/routes/public-project-task-progress/pending-clarifications.jsonl
-queue/routes/public-project-task-progress/central-submit.jsonl
-cache/public-project-task-progress/work-package-candidates.jsonl
-cache/public-project-task-progress/negative-cache.jsonl
-cache/public-project-task-progress/local-tombstones.jsonl
-resources/generated/public_project_task_progress/{local_resource_id}/asset.json
-resources/generated/public_project_task_progress/{local_resource_id}/heads.json
-resources/generated/public_project_task_progress/{local_resource_id}/revisions/*
-logs/public-project-task-progress-audit.jsonl
+runtime/public-project-work-progress/control.sqlite3
+  - schema_meta                       # 最终 schema version 与每 project / user / workspace 的首次正式 snapshot boundary marker
+  - attention_items                  # 仅当前可后台治理的 hot Work Package identity
+  - route_jobs
+  - document_sources                 # revision/hash processing cursor
+  - processing_units
+  - llm_shards                       # 每个真实 provider candidate shard 的 validated result checkpoint
+  - progress_outbox                  # payload、authority fence、重试与 terminal receipt 同行保存
+  - local_tombstones
+runtime/conversation-governance/control.db
+  - 公共 SourceRef / consumer binding / cursor / coverage / projection task；不在 Progress 重复保存
 ```
 
-本机正式 Work Package contribution 未来若实现，必须复用公共 Local Generated Repository 的 `route_scope/local_resource_id` 最终目录，不得自建 `work-package-contributions` 特例或兼容 reader；cache 只保存可重建候选、negative cache 和最小 tombstone。退出 hot Attention Set 后停止主动治理；进入 completed / cancelled / superseded / archived 后按 retention 清理原始 inbox、临时候选和文档片段，但不能删除已经提交的正式 contribution revision、Catalog / Note 中央指针或审计。
+本机 Progress 状态使用单一 WAL SQLite writer。每个真实 Catalog / Work provider candidate shard 使用独立 operation id；validated result 先写入 `llm_shards`，后续 drain 精确复用已经成功的 shard，只调用尚未完成的 shard。shard identity 或 result 冲突必须 fail closed；processing unit 的 effect / durable no-op、outbox 与 receipt 原子完成时一并清空该 unit 的全部 shard。一个 processing unit、对应 outbox、terminal status / receipt 和 Route 完成标记按最终 schema 原子推进，不能用多个 JSON / JSONL 文件顺序写假装原子，也不再建立独立候选表、Proposal 表、Clarification 表、effect receipt 表或 terminal receipt 表。公共审计日志即使记录了 Progress 动作也只用于审计，不是权限、cursor、outbox 或 receipt 权威。
+
+本机 Work Package Contribution 是带 processing unit id、source revision 和 payload hash 的结构化 durable outbox 记录，不进入 Local Generated Repository，也不创建 `work-package-contributions` Markdown 资源。退出 hot Attention Set 后停止主动治理；派生 `overall_status=done`，或进入 cancelled / superseded / archived 后按 tombstone / boundary 安全条件清理可重建状态，但不能恢复发送 boundary 之前的 effect，也不能删除中央已经接收的 Contribution、Catalog / Note exact pointer 或公共审计记录。
 
 ---
 
-## 18. 实现切片
+## 18. 单一产品形态与内部实现追溯
 
-| 阶段 | 目标 |
+P0 / P1 / P2 只记录已经完成的代码依赖、评审和内部测试顺序，不是产品版本、可部署版本或兼容代际。当前对外只有本文定义的一套完整产品：Route、两个 MCP、HTTP、13 个事件订阅、中央控制面、本机 durable Route 与专用查询已经一次性注册；代码中没有按批次选择行为的开关。
+
+最终代码始终满足：
+
+```text
+只存在一个 route_scope、一个最终 schema 集和一套最终存储路径。
+从第一行代码起就使用 hot / warm / cold，不实现 active_relevant 或临时布尔状态。
+不实现 v0 / simplified schema、临时 JSON、双写、兼容 reader、迁移器、feature flag 或稍后删除的 adapter。
+某项外部集成不属于当前 Demo，就完全不写 producer、stub、表和兼容层，而不是先放一套永远用不到的占位代码。
+```
+
+| 已完成的内部顺序 | 直接形成的最终代码 |
 |---|---|
-| P0 | 建立 Public Project Work Catalog：用薄索引表达可选 Workstream、Feature、Work Package、人员、依赖和双层 Verification Policy；没有目录时 Route 不运行。 |
-| P0 | 实现 Catalog 的活跃 / 历史切片、增量 revision 和负责人默认总览，不一次加载大项目全部功能。 |
-| P0 | 实现 maintainer role gate、后台 Maintainer Conversation Extractor、WorkCatalogProposal、PendingClarification 和 Catalog revision 幂等提交。 |
-| P0 | 增加统一 `get_public_project_work_context_tool / submit_public_project_work_observation_tool`，用 Tool Description 引导各 Agent；不安装个人 Rule / Skill。 |
-| P0 | 实现渐进完整和单问题澄清：明确 maintainer 表达可直接提交 Proposal，模糊表达不猜、不要求离线填表。 |
-| P0 | 实现按用户、角色和依赖生成 Local Attention Set，并完成 public project / work package / attention 三层工程 Gate。 |
-| P0 | 实现 Local Attention Index、`hot / warm / cold` 确定性计算和 top K 召回；禁止每 Work Package 独立 watcher / timer。 |
-| P0 | 注册 `public_project_task_progress` Route，复用现有窗口、文档和维护事件；同步更新 07 的订阅矩阵，不修改 Dispatcher。 |
-| P1 | 实现 30 天有界窗口接管、当前窗口增量、绑定开发文档 revision 和本机 top K Work Package Binding。 |
-| P1 | 实现自然语言 Work Package Note：吸收成员任务理解、技术方案、Execution Plan、进展、阻塞、测试计划和下一步。 |
-| P1 | 实现 Execution Plan stay-in-note / promotion candidate Gate、幂等游标、中央自动提交和低价值 no-op。 |
-| P1 | 实现 Verification Resolver、Work Package 完成门和 `ready_for_verification -> done` 状态机。 |
-| P1 | 实现 `completed / cancelled / superseded` 退出热关注、可重建状态清理、最小 tombstone 和 cold / archived reactivation boundary。 |
-| P2 | 实现中央按 work_package_id 合并完整 Note revision，并按 feature_id 派生 Feature Progress、跨成员依赖和 Feature 完成门。 |
-| P2 | 实现 milestone / feature / work package / owner / status / role 索引、top K LLM 解释和真实大项目验收。 |
+| P0 Contract / Control | 一次冻结最终 `route_scope=public_project_work_progress`、ProgressParticipationGrant、五类权限动作、三类 observation 闭合 schema、最终 `hot / warm / cold` Attention schema、Catalog / Contribution / Verification revision、delivery subject selector、`public_project_work_selector.v1`、Progress Control Store 与投影路径。 |
+| P0 Vertical Path | 使用最终 Command、Ledger、Verification state machine、Generated Commit Coordinator、Note / Feature 派生和专用查询索引，在内部测试闭合：`maintainer 显式建立工作结构 -> 成员显式提交 Contribution -> tester 显式提交验证 -> canonical Note / Feature Progress -> exact-selector 查询`。这不是对外的“显式版产品”。 |
+| P1 Conversation / Attention | 将最终 Conversation Runtime、Maintainer Proposal、成员 background contribution、最终 `hot / warm / cold`、contribute / verify Attention、专用 query、top K binding、no-op、cursor / receipt 和撤销授权行为接入同一条正式数据链；不建立简化 Attention 或第二套 Contribution。 |
+| P1 Merge / Recovery | 完成多角色 Contribution 合并、PendingClarification、跨成员依赖、角色化视图、验证失败 / 撤回 / delivery subject 更新后的重新打开，以及跨 store receipt 恢复。所有输出继续使用 P0 已冻结的最终 revision 和 selector。 |
+| P2 Adoption / Retention | 在同一 SourceRef、cursor、processing unit、outbox 和 receipt 模型上直接形成最终首次接管结构：200 / page inventory、durable continuation、15 分钟共享 inventory cache、每窗一次 resolver batch 提取 constant-size layered preview、64 KiB request 动态 triage、rejected 直达 bootstrap end、相关窗口唯一 history-preview projection、每轮 4 次 LLM 上限，以及只对 catch-up / live 使用普通增量 projection；同时闭合绑定开发文档 revision、跨 Agent coverage、显式终态、最小 tombstone、reactivation boundary 和大项目压力验收。它不是历史专用模型或临时 backfill 产品。 |
+| Final Assembly | 在完整验收通过后一次性注册 `public_project_work_progress` Route、两个 MCP 和完整事件订阅矩阵，并执行单次 clean cutover。不安装个人 Rule / Skill，不新增事件名，不修改 Dispatcher，不保留任何内部批次开关。 |
 
-P0 的验证重点不是历史回补，而是证明“公共项目 Work Catalog → Feature / Work Package 正确粒度 → 当前成员 Attention Set → 只关注正确责任任务”的范围闭环。没有这个闭环，不进入聊天抽取开发。
+当前 Demo 的最终验证来源只有 tester / acceptance owner 通过认证 MCP 提交的 Verification Attestation。官方任务系统、CI 和测试平台不属于本产品实现，也没有对应接口层、表或后台任务。
+
+上述首次接管执行结构就是最终运行结构。代码不保留“先逐块回放、以后再换 preview”的中间实现，也不增加旧回补 reader、兼容 schema、迁移器、双写、feature flag 或历史路径 adapter。
 
 ---
 
 ## 19. 验收清单
+
+本章所有条目共同构成唯一最终产品的持续回归门槛。Route 与 MCP 已在整套验收闭合后进入正式 Registry；后续修改仍必须整体满足这些条目，不能重新引入 P0 产品、P1 产品、部分链路部署或兼容分支。
 
 ### 19.1 对象和范围
 
@@ -1377,7 +1486,8 @@ source workspace 绑定不能代替具体 Work Package binding。
 不为负责人或成员安装个人 Rule / Skill；Cursor、Codex、Claude Code 复用统一 MCP 和中央 Catalog。
 负责人在任意 Agent 自然表达功能、分工、暂停、恢复、取消或替代时，后台 Extractor 即使没有 MCP 调用也能形成幂等 Proposal。
 当前 AI 调用 MCP 后能看到 role-aware top K Catalog、pending proposal 和最关键 PendingClarification。
-明确 maintainer 表达经过工程 Policy / revision 校验后可更新 Catalog，不要求第二次填表或确认。
+当前 Agent 在同一轮把明确 maintainer 表达提交为认证 command 后，经过工程 Policy / revision 校验可更新 Catalog，不要求第二次填表或确认；后台 Extractor 永远只产 Proposal。
+assistant final、摘要、引用和转述不能独立成为 Catalog 授权来源。
 模糊表达一次最多追问一个关键问题，非阻塞字段等待后续自然补齐。
 普通成员超出责任范围的表达只形成 candidate，不能直接创建 Feature / Work Package 或分配他人。
 同一负责人内容经多个 Agent 观察不会重复创建对象；相同 source / hash / proposal identity 幂等。
@@ -1387,26 +1497,37 @@ source workspace 绑定不能代替具体 Work Package binding。
 ### 19.3 生命周期与成本
 
 ```text
-business lifecycle、attention state 和 freshness 三者独立。
-长时间静默只能 stale 和 hot -> warm -> cold，不能 completed / cancelled / resolved。
-completed 必须通过验证；cancelled / superseded 必须来自负责人或官方计划的明确事实。
+business lifecycle、overall status、attention state 和 freshness 四者独立。
+静默、里程碑、置顶和聊天提及不能改变 attention、lifecycle 或 overall status。
+done 必须通过验证状态机派生；cancelled / superseded / archived 必须来自 maintainer 或授权官方来源的明确事实。
 cold Work Package 不进入日常窗口 top K，不检查绑定文档，不调用治理 LLM。
 实现中只有一个 Route 和 Attention Index，不为每个 Work Package 创建 watcher、timer、Hook 或独立 LLM 任务。
-hot 文档只比较 hash / revision，内容未变化不调用 LLM；warm / cold 按规则进一步降级。
-completed / cancelled / superseded / archived 对象退出热关注并清理可重建本机状态，中央完整 Note / Catalog revision 不删除。
+201 个候选 locator 必须按 200 + 1 分成两页；同一进程的第二页复用 2 小时滑动 TTL 的 ordered candidate-path snapshot，`candidate_files` 枚举 / 排序总计一次并用 `source_after` bisect 定位。第一页提交 durable continuation cursor 后，进程重启可以重新枚举 / 排序 locator，但必须以该 cursor 跳过已过 locator，不能重新 inspect 第一页 Source。
+相同 workspace / adoption boundary / page 在 15 分钟内跨 Progress、User、Design 等消费方复用同一 inventory；复用时只重新读取 identity / revision 变化的 Source，缓存不能跨 workspace、boundary 或 page 泄漏。
+所有 Progress LLM 最终 provider request body 均 <= 65,536 UTF-8 bytes；65,537 bytes 必须在 provider slot、记账和网络调用前 fail closed。triage、Catalog、Work completion cap 分别符合 `min(4,000, 240 + 180 * window_count)`、8,000、8,000。
+Catalog 请求最多 40 个工程候选，Work Package 请求最多 24 个；exact 强命中、父链和歧义闭包不能静默丢失，无法安全分批时 fail closed。
+一次 maintenance drain 最多发生 4 次 Progress LLM 调用；存在未完成 triage / projection / candidate shard 时必须持久化 continuation 并返回 `runnable_backlog=true`，连续 drain 后最终排空。未来才到期的 inventory continuation 必须通过 `remaining_due.history_discovery.next_due_at_epoch` 唤醒，到期前 `runnable_backlog=false`。
+hot 文档只比较 hash / revision，内容未变化不调用 LLM；warm / cold 完全不进入文档治理。
+overall_status=done，或 lifecycle=cancelled / superseded / archived 的对象退出热关注并清理可重建本机状态，中央完整 Note / Catalog revision 不删除。
 最小 tombstone 能阻止旧聊天和旧文档把关闭对象重新创建成新任务。
-恢复对象先读取中央 latest 并建立 reactivation boundary，不回放全部旧聊天。
+恢复对象必须由权威 snapshot 重新置 hot，先读取中央 latest 并建立 reactivation boundary，不回放旧聊天或 cold 期间旧文档内容；同一 project / user / workspace 已经应用过正式 snapshot 后，后来因新增角色首次进入 hot 的 Work Package 也必须先为绑定文档建立授权基线，即使 Hook 当前关闭且本机没有该 Work Package 的旧 Attention 行。
 ```
 
 ### 19.4 低心智与增量
 
 ```text
-成员不填写结构化日报也能从自然聊天和既有开发任务文档维护 Work Package Note。
+成员不填写结构化日报也能通过显式 MCP，或在主动开启项目级 background contribution 后从自然聊天和既有开发任务文档维护 Work Package Note。
 成员与 AI 形成的任务理解、技术方案、Execution Plan、进展和测试计划能够增量进入 Note。
 Hook 线程不运行 LLM，不阻塞 Agent。
-首次回补严格限制最近 30 天和当前 Attention Set，更早历史不自动扩窗。
-窗口使用 Agent 原生摘要、用户输入和最终回答，不机械回放工具、reasoning 和过程消息。
-聊天只消费新 cursor，绑定开发文档和验证结果只消费新 revision。
+首次接管的最近 30 天只限制 Source 候选时间；本机可以为 Source snapshot / cursor index 解析候选文件，但不能把 30 天聊天全文整包拼成 preview、持久化到 processing unit 或发送给 LLM，更早历史也不自动扩窗。
+一个超长窗口与一个短窗口都只生成一份相同上限的 layered preview：native summary <= 3、context-only assistant / summary head <= 3、tail <= 4、全窗均匀 owner turn <= 12 且每条 <= 220 字；每窗 resolver batch 调用必须恰好为 1，range 数不得超过 14，冷 cache 下 safe projection 完整解析次数不得超过 1，窗口增长不能增加 preview 项数或历史 projection 数。
+多个窗口 triage 必须按完整最终序列化 request <= 64 KiB 动态装箱；不是固定塞入 N 个窗口后再由 provider 截断。
+triage=rejected 时 Catalog / Work Package 深化 LLM 调用数为 0，并在同一 durable 事务把 Source cursor 直达固定 bootstrap end。
+preview 没有 authenticated、nonquoted owner evidence 时，即使 triage 返回 relevant / uncertain 也不能进入 Extractor；必须 durable no-op / rejected 并把 Source cursor 直达 bootstrap end。
+triage=relevant / uncertain 时每个 Source 恰好建立一个覆盖整窗的 history-preview processing unit；Extractor 只看到 bounded preview，不能按普通 40-message / 24,000-char projection 对历史全文分片回放。
+history-preview 成功产生 effect 或 durable no-op 后，Source cursor 在同一事务直达 bootstrap end；中途失败则 cursor 不推进。每个 provider candidate shard 的 validated result 以独立 operation id 持久 checkpoint，重启只调用未完成 shard；unit 完成时原子清理 checkpoint，identity / result 冲突 fail closed。
+只有 bootstrap end 之后的 catch-up range 和 live Hook 新内容使用普通 40-message / 24,000-char 增量 projection；绑定开发文档和验证结果仍只消费新 revision。
+owner 文本在同一 history-preview 中不能同时作为 owner sample 和 projected message 重复计费；context-only assistant / summary 不能提供成员授权或正式事实。
 失败不推进游标，重启可恢复，成功区间不重复提交。
 ```
 
@@ -1415,11 +1536,12 @@ Hook 线程不运行 LLM，不阻塞 Agent。
 ```text
 开发者说“完成”、Agent Task 完成、文件修改或开发文档勾选都不能生成 done。
 Work Package 没有 Verification Policy 时最高只能到 ready_for_verification。
-测试结果必须绑定正确 work_package_id、required checks 和被测 revision。
+Work Package 在底层开发状态进入 ready_for_verification 前拒绝 attest；withdraw 不受此门限制。
+测试结果必须绑定正确 work_package_id、required checks 和闭合 delivery subject selector；Note revision 不能冒充被测 revision。
 测试失败进入 verification_failed，并保留失败事实和下一步。
 全部 required checks 通过后才能 done。
-过期或撤回的验证结果会重新打开任务，不静默保留 done。
-Feature 必须等 required Work Package 全部完成且 Feature 集成 / 验收门通过后才能 done。
+过期、撤回、被新 delivery 覆盖或 attestor 已不在当前 verifier roster 的验证结果会重新打开任务，不静默保留 done。
+Feature 必须等 required Work Package 全部完成；`additional_required_checks` 模式还必须通过 Feature 集成 / 验收门，`derived_from_required_work_packages` 模式不得强迫重复测试。
 ```
 
 ### 19.6 人员与聚合
@@ -1428,9 +1550,11 @@ Feature 必须等 required Work Package 全部完成且 Feature 集成 / 验收�
 Feature / Work Package 人员关系来自 Work Catalog，不从聊天参与者推断。
 开发者、reviewer、tester 和 maintainer 得到不同 Attention / Query View。
 主要责任人的实现细节进入 Work Package Note；reviewer / tester 的职责事实不被其覆盖。
+tester / acceptance owner 的普通 Contribution 只能提交 verification claim，不能提交 observed stage、开发进度、blocker 或 completion claim。
 不同成员贡献按 work_package_id 汇聚但保留来源，不相互覆盖。
+Note current heads 与 delivery current heads 的并集不丢交付事实；多阶段或 blocker/completion 冲突同时在 Work Package 和 Feature 暴露。
 Feature Progress 能由相关 Work Package 和验证门重建，不依赖负责人手工重复维护。
-Central LLM 不能越过角色、权限和验证门。
+中央确定性合并、派生和查询不能越过角色、权限和验证门；调用 MCP 的当前 Agent也只能使用授权结果。
 不得生成个人速度、效率、工作量、排名或责任评价。
 ```
 
@@ -1438,10 +1562,11 @@ Central LLM 不能越过角色、权限和验证门。
 
 ```text
 原始聊天、完整任务文档、命令、diff、测试日志和本机绝对路径不上传中央。
-共享权限关闭时不提交 contribution，团队视图明确可能缺失。
+共享权限关闭、ProgressParticipationGrant 不允许后台贡献或 project scope 授权失效时不自动提交 contribution，团队视图明确可能缺失。
 中央正式 Work Package Note 每个 revision 保存完整正文，Feature 派生 revision 可追溯，compact index 可重建。
-权限过滤和 Attention / Query 候选筛选发生在中央 LLM 前。
-LLM 只能引用 top K feature_id / work_package_id 和候选内 evidence ref。
+中央在返回结果前完成权限过滤、Attention 计算、Query filters、确定性召回和 exact selector 生成；查询链只做确定性工程处理。
+本机抽取 LLM 只能看到工程给出的有界 hot Attention / Catalog 候选和安全 evidence ref；调用 MCP 的当前 Agent 只能继续读取返回候选中的授权 exact revision。
+Progress 查询返回闭合 exact selector；stale selector 不能按裸 ID 自动前进到新 Catalog 或 Note revision。
 ```
 
 ### 19.8 真实问题验收
@@ -1463,25 +1588,38 @@ AIMC2 Workstream 下有哪些并行 Feature，各自处于什么状态？
 
 ---
 
-## 20. 本轮 Review 需要确认
+## 20. 本轮已收敛的方案决策
 
-1. Route 只服务负责人确认的 public project，private project 完全不运行。
-2. Work Catalog 是 Feature / Work Package 的可检索薄索引；负责人总览是派生视图，不是一份平铺全部功能的文档。
-3. Feature 是团队共同关注的交付目标；Work Package 是可交付、可验证的成员责任边界，也是 Route 的正式治理对象。
-4. 成员与 Agent 形成的任务理解、技术方案、执行任务和测试计划进入 Work Package Note，不要求负责人掌握或重录全部细节。
-5. Agent Execution Plan 默认留在 Note；只有跨人员、跨边界、独立交付 / 验证或负责人明确关注时才产生公共 Work Package 候选。
-6. Feature / Work Package 边界、人员和完成门来自官方排期、任务系统或负责人明确表达，不由普通成员聊天直接创建。
-7. 本地成员进度只观察当前用户 hot Attention Set，不监听公共项目全部 Feature / Work Package；maintainer 另有有界 catalog_governance 分支处理项目计划表达。
-8. 主要内容来源是自然聊天和绑定开发任务文档，不要求成员逐条显式填报。
-9. Work Package 开发完成声明最高进入 `ready_for_verification`；测试通过才能完成，Feature 还需全部 required Work Package 和 Feature 验收门通过。
-10. 权限允许时，治理后的有界 contribution 自动提交公共项目，不逐条要求用户确认；它可以保留完成 Work Package Note 所需的任务细节，但原始材料永不上传。
-11. 第一版复用现有窗口、文档和维护事件，不新增显式状态填报事件，也不监听 Agent Task、工具、shell 和任意文件事件。
-12. 首次聊天回补严格限制最近 30 天、当前 Attention Set 和确定性 Work Package 绑定，稳态只做增量。
-13. 中央按 work_package_id 形成正式 Work Package Note，再按 feature_id 派生 Feature Progress，保留各角色贡献和验证证据。
-14. 不向负责人或普通成员安装个人 Rule / Skill；后台 Extractor 负责最终不漏，统一 MCP 负责当前 Agent 的上下文与自然澄清。
-15. 增加只读项目工作上下文和 observation 提交两个 MCP 工具；当前 AI 不调用 MCP 时后台链仍可收敛。
-16. Catalog 渐进完整，一次最多询问一个阻塞当前动作的关键事实，不要求负责人离线整理完整表格。
-17. maintainer 的明确自然语言表达就是 Catalog 变更授权来源；工程校验后无需二次确认，模糊表达和普通成员越界表达只留 Proposal / Clarification。
-18. business lifecycle、`hot / warm / cold` attention state 和 freshness 正交；静默只能降关注和标 stale，不能完成或取消任务。
-19. cold 或 completed / cancelled / superseded / archived 对象停止主动监听并清理可重建本机状态，中央完整历史不删除；本机保留 tombstone，恢复时从新 reactivation boundary 增量继续。
-20. 实现始终只有一个 Route 和 Attention Index，不为每个 Work Package 创建 watcher / timer / Hook；窗口和文档都先做工程索引与 hash 过滤，再对 top K 调用 LLM。
+1. 唯一正式 Route scope 是 `public_project_work_progress`；当前文档文件名只是既有导航名称，不是产品 identifier，代码、权限、outbox、索引和 receipt 只使用正式 scope。
+2. Route 只服务负责人确认的 public project；private project 完全不运行。public 是治理状态，真实访问仍由 exact project scope / ACL 决定。
+3. Work Catalog 是 Feature / Work Package 的可检索薄索引；负责人总览是派生视图，不是一份平铺全部功能的文档。
+4. Feature 是团队共同关注的交付目标；Work Package 是可交付、可验证的成员责任边界，也是 Route 的正式治理对象。Workstream 是最终模型中的可选分组，不要求出现在普通交互中，也不是临时占位层。
+5. 成员与 Agent 形成的任务理解、技术方案、Execution Plan 和测试计划进入 Work Package Note；Execution Plan 只有跨人员、跨边界或独立验证时才产生提升候选。
+6. Feature / Work Package 边界、人员和完成门来自官方来源或 maintainer 前台认证命令，不由普通成员聊天直接创建。
+7. 后台 Maintainer Extractor 只产 Proposal，并要求 maintainer 本人的 current active `background_contribution` Participation；它不依赖 Work Package Attention，`allowed_attention_modes` 只用于成员 `contribute / verify`。assistant final、摘要、引用和转述不能提供授权。当前 Agent 在同一轮通过前台认证 MCP 提交 maintainer 明确表达时，不要求重复确认，也不受后台 Participation 门影响。
+8. 持续成员聊天观察必须由本人按项目开启 `background_contribution` ProgressParticipationGrant；默认 `explicit_only`，maintainer / admin 不能替成员开启。
+9. 本地成员进度只观察当前用户相关 Attention Set，不监听公共项目全部 Feature / Work Package；能够查询不等于允许分析本机来源。
+10. Work Package 开发完成声明最高进入 `ready_for_verification`；测试结果必须绑定 delivery subject selector。`done` 只能由验证状态机派生，Catalog lifecycle 不存在 `completed`，Catalog patch 不能直接写完成状态。
+11. Feature Verification Policy 可选择由 required Work Package 派生，或要求额外集成 / 验收 checks；不强迫重复验证。
+12. 当前最终方案复用现有窗口和维护事件，不新增 `work_item_status_reported`，也不监听 Agent Task、工具、shell 和任意文件事件。显式 MCP observation 是认证命令，不是 ContextEvent。
+13. P0 / P1 / P2 只是已完成的内部实现顺序，不形成中间产品、临时 schema 或分阶段部署；Route、两个 MCP 和完整事件矩阵已在全部最终验收通过后一次性注册。
+14. 中央使用 Progress Control Store 保存 Catalog、Contribution、Verification、Participation 和 receipts；Work Package Note 才使用 Generated Asset Core，Feature Progress 与 Attention 是派生视图。
+15. Contribution 是结构化 ledger 输入，不为每次聊天 delta 创建 Generated Markdown resource。
+16. Progress 使用独立产品查询平面，不写 Generic search，也不默认加入 `/resources/search`；查询和读取固定 `public_project_work_selector.v1`。
+17. 中央按 work_package_id 形成正式 Work Package Note，再按 feature_id 派生 Feature Progress，保留各角色贡献、验证证据和输入 revision 集。
+18. 增加只读项目工作上下文和 observation 提交两个 MCP；提交工具内部使用 Catalog / Contribution / Verification 三种闭合 observation schema 和不同 PolicyGate。
+19. Catalog 渐进完整，一次最多询问一个阻塞当前动作的关键事实，不要求负责人离线整理完整表格。
+20. business lifecycle、overall status、attention state 和 freshness 正交；Attention 只依赖人员角色、父子 lifecycle、正式 overall status 和中央 hot / warm / cold，静默、里程碑、置顶或聊天提及都不能改变它。
+21. warm / cold、overall_status=done，或 lifecycle=cancelled / superseded / archived 的对象停止主动观察；恢复必须由权威 snapshot 重新置 hot，并从新的 reactivation boundary 增量继续。
+22. 实现始终只有一个 Route 和 Attention Index，不为每个 Work Package 创建 watcher / timer / Hook；窗口和文档先做工程索引与 hash 过滤，再对 top K 调用 LLM。
+23. 当前 Demo 只实现认证 tester / acceptance owner 的 Verification Attestation；官方任务系统、CI 和测试平台没有真实生产器时完全不创建 stub、专用表、后台任务或兼容层。
+24. 专用查询 generation 一次冻结 compact、角色关系、命令 CAS、exact selector 与读取材料摘要；partial 继续精确读取上一正式材料并逐项标记 `pending_merge`，不得拼接 current mutable 行。ACL / scope fence 变化立即 fail-closed；其它输入只有在新的正式对象材料发布后才使相关 selector stale。
+25. 默认空查询只展示非 cold 的当前对象；done、terminal lifecycle 及被 terminal 父级关闭的对象保留在同一历史索引中，仅由显式 query / filter 召回。Workstream 只作为 Catalog 分组和过滤维度，不新增第四类正文 selector。
+26. Merge unit 永久区分 Control base 与 Generated base；Generated 成功后的 scope race 通过严格 head recovery 和新 binding replacement 收敛，不重放旧 scope receipt，也不回退或跳过 Generated revision。
+27. tester / acceptance owner 的普通 Contribution 是 verification-only；Attestation 只能从 ready_for_verification 开始，并且必须由当前 Catalog verifier roster 中的 attestor 持续满足完成门。
+28. Note 使用 Note heads 与 delivery heads 并集渲染；多个 observed stage 或当前 blocker/completion 并存形成确定性 conflict，并上卷 Feature。
+29. 本机 snapshot transport 异常不是撤权事实；它只延后工作。outbox 的 frozen grant revision 必须与 current grant revision exact 相等，后续重新授权不能复活旧 grant effect。
+30. current delivery source head 不按成员或角色二次折叠；同一 actor 的不同来源也必须并存并参与状态、冲突和 Feature stage summary。
+31. Work Package overall status、Note 和 compact 共用同一 Attestation 当前性判断；新交付、Catalog delivery / Policy 变化或 verifier roster 变化都会把历史 `passed / failed` 显示为对应 stale 状态。
+32. terminal receipt 外部查询始终要求 message id 与合法 payload hash 精确闭合；pre-commit authority 暂停即使以相同 binding 恢复，也会幂等重建未完成 merge。
+33. 首次接管性能结构一次冻结为最终形态：30 天仅是 Source 候选边界；inventory 固定 200 / page，同 resolver / workspace / history_since_at 的 ordered locator candidate snapshot 以 2 小时滑动 TTL 跨页复用并按 cursor bisect，durable continuation 在重启后允许重枚举 locator 但不重新 inspect 已过 cursor，完整 page result 另由同 workspace / boundary / page 的 15 分钟 cache 共享；本机允许为 Source snapshot / cursor index 线性解析当前页候选文件，但每窗 head / tail / uniform anchors 必须以一次 resolver batch 从同一 safe projection 抽取，冷 cache 下该 preview 最多完整解析一次；每条 sampled message 在本机先限制为 600 字，每窗 preview 固定为 native summary <= 3、context-only head <= 3、tail <= 4、均匀 owner turn <= 12 × 220 字；triage 按完整 64 KiB request 动态装箱，rejected 零深化并直达 bootstrap end，relevant / uncertain 只产生一个整窗 history-preview projection，effect / durable no-op 后同样直达 bootstrap end；普通 40-message / 24,000-char projection 只处理 catch-up / live；Catalog / Work 候选分别 <= 40 / 24，每轮 Progress LLM <= 4 次，剩余 LLM 工作由 durable continuation + `runnable_backlog` 连续排空，未来 inventory page 只在 `next_due_at_epoch` 到期时唤醒。它属于唯一 SourceRef / cursor / processing / outbox / receipt 产品模型，不存在历史兼容层、中间版本、迁移器、双写或 feature flag。

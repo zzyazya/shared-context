@@ -53,7 +53,7 @@ Route 1 不按 `workspace_enabled` 这类触发事件定义，而按产品目的
 | 项目内生上下文 | 是 | 项目本身沉淀的规则、skill、workflow、Agent 资产。 |
 | 项目适配上下文 | 是 | 某人为了当前项目定制的工具、流程、调试 checklist、部署 skill。 |
 | 项目引用的个人方法 | 部分是 | Route 1 记录“当前项目引用或适配了某方法”；用户稳定方法本体归用户蒸馏 Route。 |
-| 项目相关观点 / 经验 | 默认否 | 成员对功能的看法、踩坑、review 结论如果体现设计推理，走产品 / 技术设计理念 Route；如果体现状态推进，走进度统计 Route。 |
+| 项目相关观点 / 经验 | 默认否 | 成员对功能的看法、踩坑、review 结论如果体现设计推理，走产品 / 技术设计理念 Route；如果体现 public project 的状态推进，走 `public_project_work_progress`。 |
 | 普通业务文档 | 否 | 方案、PRD、需求、报告、设计文档默认不属于 Route 1；只有包含明确设计推理或项目上下文资产时才进入对应 Route。 |
 | 完整项目源码 | 否 | 不属于 shared-context 资源治理目标。 |
 
@@ -643,7 +643,7 @@ Route 1 结果：
 | `AGENTS.md` | `project_rule`，本机 Route 1 aview + 中央 cview metadata。 |
 | `.cursor/rules/backend.mdc` | `project_rule`，本机 Route 1 aview + 中央 cview metadata。 |
 | `.cursor/skills/deploy-checklist/SKILL.md` | `project_skill` 或 `project_tooling`，本机 Route 1 aview + 中央 cview metadata。 |
-| `docs/release-note.md` | 默认不是 Route 1；如果用于进度恢复，可由进度统计 Route 显式处理。 |
+| `docs/release-note.md` | 默认不是 Route 1；如果用于 public project 进度恢复，可由 `public_project_work_progress` 显式处理。 |
 | `docs/feature-opinion.md` | 默认不是 Route 1；如果包含设计推理，可由产品 / 技术设计理念 Route 显式处理。 |
 
 ## 13. LLM 边界

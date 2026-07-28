@@ -42,7 +42,7 @@
 | Conversation | native transcript 与 Hook Inbox 只按可信 opaque transcript / session / window ref 折叠为逻辑会话 cluster；不做跨任务全局内容去重。 |
 | 模块边界 | `DesignGeneratedRouteStrategy` 只在 `shared_context/central/design_strategy.py`；跨中央 / 插件的 User 与 Proposal 纯契约只在 `shared_context/contracts/`，中央与 plugin 业务包不互相 import。 |
 | Health | Broker / Sidecar `/health` 发布 service、build、package 与完整 schema map；Generic health 读取 O(1) maintained hint，不扫描权威目录或重建索引。旧进程显示 `restart_required`。 |
-| 进度 / 统计 | 方案未明确，本轮不实现 `progress_aggregate` 或相关 MCP / CLI 能力。 |
+| 公共项目工作进度 | `public_project_work_progress` 已直接使用最终 Progress Control Store、MCP、后台治理和查询契约完整实现并一次性注册；开发批次只用于内部追溯，不发布中间产品。 |
 | 表现层 | 当前只保留 CLI + MCP，不实现设置页 UI。 |
 
 ## 1. 设计边界

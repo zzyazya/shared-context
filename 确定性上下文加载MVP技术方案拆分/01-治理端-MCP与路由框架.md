@@ -330,7 +330,7 @@ flowchart TD
 | Route 1：项目上下文资产治理 | `routes/route-1-project-context-assets.md` | 已落地；旧 `workspace_enabled` 触发型语义不保留兼容 |
 | 用户蒸馏 route | `routes/route-user-distillation.md` | 已实现；首次接管最近 30 天授权 owner 工作消息，具备 Owner 控制与 Handbook 闭环 |
 | 产品 / 技术设计理念 route | `routes/route-design-thinking.md` | 已实现；复用公共 Conversation、Generated 与 Artifact 底座 |
-| 进度统计 route | `routes/route-progress-statistics.md` | 已有方案，待实现；不得演变成人效监控 |
+| `public_project_work_progress` | `routes/route-progress-statistics.md` | 已按最终契约一次性装配并注册；内部批次不形成中间产品，不得演变成人效监控 |
 
 新增 route 时必须遵守：
 

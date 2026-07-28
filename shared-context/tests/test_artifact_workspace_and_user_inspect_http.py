@@ -873,7 +873,7 @@ def test_http_user_inspect_keeps_healthy_planes_when_one_plane_fails(
                 "candidate_scanned": 0,
                 "truncated": False,
                 "catalog_version": "handbook-inspect",
-                "index_kind": "user_collaboration_handbook_index.v10",
+                "index_kind": "user_collaboration_handbook_index.v11",
             },
         )
 
@@ -1182,7 +1182,6 @@ def test_load_current_project_rules_runs_route1_sync_search_and_pack(
         )
         assert setup["status"] == "ready"
         sidecar.drain_context_event_outbox_once(
-            respect_background_admission=False,
         )
 
         result = sidecar.route_shared_context_command(
@@ -1267,7 +1266,6 @@ def test_same_endpoint_artifact_in_another_workspace_uses_native_absolute_path(
         )
         assert setup["status"] == "ready"
         sidecar.drain_context_event_outbox_once(
-            respect_background_admission=False,
         )
         identity = sidecar.state.require_identity()
         for _ in range(40):
@@ -1419,7 +1417,6 @@ def test_route1_three_real_questions_hit_exact_cviews_and_load_boundaries(
         )
         assert setup["status"] == "ready"
         sidecar.drain_context_event_outbox_once(
-            respect_background_admission=False,
         )
         identity = sidecar.state.require_identity()
         workspace = sidecar.state.find_workspace(

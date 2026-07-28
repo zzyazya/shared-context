@@ -190,7 +190,22 @@ Admission 只决定“值得继续看什么”；Deep Extraction 负责生成卡
 
 当前实现已经 clean cutover：卡片、Proposal、中央 revision 和本机/中央索引只使用 `transferable_application_contexts` 与 `origin_examples`，不再读取、双写或迁移旧 `application_contexts`。来源项目词不能因为频率高就主导人物卡搜索投影。
 
-近重复候选只有在 work domain 相同、card type 有交集且 label 高相似或明确包含时才收敛。不能把不同方法、不同义项或不同适用边界为了减少卡片数量而宽泛合并。
+近重复候选只有在 work domain 相同、card type 有交集，并且 label / semantic terms 足够相似，或“未来同事问题”具有稳定语义重叠时才收敛。身份比较的是未来问题和会改变的行动类型，不是某次 LLM 取的标题；不同方法、不同义项或不同适用边界不能为了减少卡片数量而宽泛合并。
+
+### 7.1 本机正式卡与中央发布门
+
+Deep Extraction 采用召回优先：结构完整但证据仍偏窄的卡可以形成本机 formal revision，供 owner 使用并继续累计；这不等于它已经值得进入团队中央 Handbook。提交 Proposal 前必须再经过独立发布门：
+
+| 卡片 | 中央发布条件 |
+|---|---|
+| Lexicon | 个人化含义有完整显式证据，或在至少两个独立逻辑会话/工作语境中稳定出现。 |
+| Judgment | 默认要求至少两个独立逻辑会话中的相同判断模式；只有高置信、结构完整且明确跨场景的显式原则可以单次发布。 |
+| Method | 至少一个完整的 owner 明确方法或 demonstrated workflow，并具有脱离来源项目仍成立的应用场景；残缺动作继续本机累计。 |
+| Protocol | 明确长期协作契约，或至少两个独立逻辑会话中出现相同触发和推荐响应。 |
+
+共同硬门槛包括：真实自然查询、人物差异、可描述的行动增量、不能被 Route 2/current spec 完整替代、迁移安全、`clean + active` 和最低置信度。`person_difference / cross_context_value / useful_structure` 可以被后续重复证据补齐；`real_query / action_delta / route_non_duplication / transfer_safety` 不能被“低心智自动放行”绕过。
+
+发布门拒绝只代表 `local_only`：不删除卡片、不删除 Evidence、不要求 owner 确认。每张本机 revision 都记录 `central_publication_gate` 的版本、结果、原因、独立逻辑会话数和迁移场景数；以后出现新证据时重新抽取和评估，达到门槛后再提交中央。独立性按修复 alias 后的 logical conversation cluster 计算；同一聊天被切成多个 safe slice 不能伪装成跨场景重复。
 
 ## 8. 标准治理链
 
@@ -206,6 +221,7 @@ Admission 只决定“值得继续看什么”；Deep Extraction 负责生成卡
   -> Deep Extraction
   -> 卡片结构、真实查询、行动增量与安全门槛
   -> 本机不可变 formal revision
+  -> 中央发布价值门（不通过则 local_only 继续累计）
   -> User Knowledge Change Proposal
   -> 中央同 owner canonical 归并与跨项目人物抽象
   -> 自动发布到 owner-team Handbook scope
@@ -284,7 +300,7 @@ Owner 可以自然语言 teach/correct，也可以 review、revoke、delete 或�
 
 ## 12. 搜索与消费
 
-中央 Handbook 使用 `user_collaboration_handbook_index.v10`，本机 Handbook 使用 `local_user_handbook_index.v5`。索引只保存有界召回字段，不复制完整卡片正文；完整正文始终从 exact Generated revision 读取。
+中央 Handbook 使用 `user_collaboration_handbook_index.v11`，本机 Handbook 使用 `local_user_handbook_index.v6`。索引只保存有界召回字段，不复制完整卡片正文；完整正文始终从 exact Generated revision 读取。
 
 搜索顺序：
 
@@ -335,13 +351,20 @@ Handbook 消费的默认产品不是“把卡片原文展示出来”，而是�
 ## 13. 成本与失败语义
 
 - 30 天历史先做工程 inventory 和批量语义 triage，不逐消息调用 LLM；
-- 默认预算不限额，但调用账本、单请求 token 上限、后台 deadline 和 endpoint provider 并发上限始终生效；
-- 历史 owner 长消息和可靠归属的 owner-authored Artifact excerpt 都无损切成总长不超过 3,200 字符的 Admission 子片；每次准入只携带最多 8 个语义最相关的既有人物候选，每项只保留合并判断所需的有界字段，本机全候选匹配和中央 canonical 合并不因此缩小；
+- 默认预算不限额，但调用账本、单请求硬上限、后台 deadline 和 endpoint provider 并发上限始终生效；关闭额度后，旧的 cycle token 配置不再暗中充当单请求打包限制；
+- 历史 owner 长消息和可靠归属的 owner-authored Artifact excerpt 都无损切成总长不超过 3,200 字符的 Admission 子片；单次 pack 最多容纳 32 个 anchors / 64K 保守 input units，并只携带最多 8 个语义最相关的既有人物候选；
+- 模型选择 exact existing candidate 时，候选 identity、label 与 work domain 以本机既有事实为准；新 episode 的粗领域分类不能把同一人物候选分叉，也不会触发整批 schema retry；
+- Deep 的 `relation_refs` 只是可选增强，只能引用本次输入 `existing_card_candidates` 中的 exact `card_ref_id`；模型发明、遗漏或越界的关系由工程层局部丢弃，不能让已经合格的卡片整批失败并重复消耗 LLM；
+- Admission 使用稀疏正例契约：每个输入 window 必须回显，但只输出 admitted / unbound 人物知识候选，负例和未达到人物知识门槛的 anchor 由工程层按省略项确定性记为 rejected，不再要求 LLM 为大量负例生成完整对象；本机全候选匹配和中央 canonical 合并不因此缩小；
 - Admission 可批量并发，独立候选可并发 Deep；Evidence、revision、Proposal 和索引写入保持确定性串行/CAS；
 - 已提交部分 Deep 分片但仍有剩余属于立即 continuation，不得伪装成 quota 并进入分钟级退避；
 - 单个 Admission / Deep 子片连空候选请求都超过输入契约属于 `internal:llm_input_contract_exceeded`，保留具体 detail code，不得伪装成额度耗尽；
 - quota、deadline、provider、schema、permission、stale 和 central unavailable 使用不同失败码；
-- Schema 冲突、无效 JSON 或中央拒绝不能静默当作“没有画像”；processing unit 保持 retryable 或进入明确 review；
+- 本机 User Admission / Deep 单次 provider 默认允许 180 秒；durable dispatcher 给 Route 3 一个 240 秒时间片，并只在至少剩余 185 秒时启动新的 User LLM 阶段；
+- 不限额时 Deep 默认允许 8,000 output tokens，以容纳最多 6 张 strict 多卡结果；启用额度时按 cycle 输出池为 Admission 和配置的 Deep 调用数预留份额，避免单次预约反过来使调用次数配置失效；
+- Admission 和 Deep 都可能各自占满一次完整 provider 窗口，因此不要求它们在同一个 240 秒 pass 内连跑。Admission 已提交而 Deep 尚未启动时保留为无错误 continuation，由下一次公平时间片继续，不创建注定取消的预算预约；
+- 中央 Design / User canonical 长内容请求默认允许 180 秒；Proposal 审计记录每次 attempt duration、最近错误和完成/失败时间，避免只看到 `TimeoutError` 而不知道实际等待多久；
+- Schema 冲突、无效 JSON 或中央拒绝不能静默当作“没有画像”；processing unit 保持 retryable 或进入明确 review。HTTP 状态、URL 错误类型、strict length / content filter / refusal 等只记录无正文的稳定 detail code，不再全部压成 `provider unavailable`；
 - `distill_enabled=false`、没有新材料和整批安全过滤为空属于正常 no-op，不重试 LLM。
 
 ## 14. 当前实现与下一次验收
@@ -351,6 +374,7 @@ Handbook 消费的默认产品不是“把卡片原文展示出来”，而是�
 - [x] work episode 证据门槛及 alias repair。
 - [x] 隐性 demonstrated workflow 不要求 owner 明确自述。
 - [x] 四类卡片专用 usefulness gate，拒绝空泛画像和占位卡。
+- [x] 本机 formal revision 与中央发布资格分离；窄场景卡保留本机，中央发布门按卡片类型、独立逻辑会话、行动增量和 Route 2 非重复复核。
 - [x] `transferable_application_contexts / origin_examples / person_specific_delta` 从本机卡贯通 Proposal、中央 revision 和本机/中央索引。
 - [x] 同 owner 跨端 canonical 收敛，不同 owner 隔离。
 - [x] `owner_team_handbook + route_team_publication` 默认团队发布。
@@ -369,6 +393,7 @@ Handbook 消费的默认产品不是“把卡片原文展示出来”，而是�
 - [x] owner-authored Artifact 使用 3,200 字符独立子片和 offset/hash identity；Admission 按 Projection 预检隔离，单个异常输入不牵连同批任务。
 - [x] schema clean cutover：拆分 `transferable_application_contexts` 与 `origin_examples`，不保留兼容双写或旧字段读取。
 - [x] 中央合并从“近重复文本归并”升级为 Route 归属复核、跨项目人物抽象和人物增量复核。
+- [x] 近义候选匹配除 label / semantic terms 外，加入未来问题语义重叠；重复证据更新既有候选，不按新标题分叉。
 - [ ] 清理或重新治理当前 canonical 卡：项目方案卡移回 Route 2，人物卡按新结构重新生成；Demo 数据直接 reset 后重建，不做迁移兼容。
 - [x] 使用端支持 `interpret_expression / understand_judgment / apply_method / collaborate_with` 的解释型返回，而不只是搜索并展开卡片正文。
 

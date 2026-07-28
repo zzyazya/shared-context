@@ -11,6 +11,7 @@ from .state import LocalState
 @dataclass(frozen=True)
 class RouteRuntimeServices:
     conversation_runtime: Any
+    public_project_work_background: Any
     generated_repository: Any
     generated_outboxes: dict[str, Any]
     artifact_registry: Any

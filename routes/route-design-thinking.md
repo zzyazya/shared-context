@@ -97,6 +97,16 @@ binding_evidence_refs
 
 这些字段只用于后台准入、对象匹配、归属、检索和审计，不要求出现在用户阅读的 Note 正文中，也不把设计过程改造成强工程 schema。
 
+同一产品允许同时存在不同层级的正式对象，但每层必须回答不同问题，并通过 `parent_object_key` 形成对象图：
+
+```text
+Shared Context Product                 # 产品价值、用户闭环和能力边界
+  -> Shared Context Architecture       # 治理端—中央—使用端整体实现
+       -> Shared Context Team Broker   # 中央服子系统职责和稳定接口
+```
+
+共享产品名、共同引用一份高层 Artifact 或共同出现若干模块名，不构成 duplicate；同 Scope、同层级、同未来问题且没有独有职责的近义对象才必须归并。Note 当前摘要先写本对象独有职责和不覆盖的边界，不重复展开整套父级/子级组件清单。
+
 一个候选必须同时通过以下判断，才可能形成正式中央对象：
 
 1. 有明确、稳定、长期存在的设计对象，而不是“这次要产出的一份东西”。
@@ -162,6 +172,10 @@ Design Evolution Note
 当前 workspace、聊天主题相似或“看起来像这个项目”不能单独作为归属证据。新产品、跨项目对象或暂时无法确定归属的对象进入本机 `unbound_design_candidate`，等待后续证据，不错误挂到当前 workspace。
 
 `session cwd`、repo fingerprint、历史窗口和讨论稿保存路径都属于来源证据。一个方向可能在 A 项目的选题或 `plan/` 中被孵化，随后成为独立产品或迁移到 B；这些线索不能自动成为对象归属。材料明确出现“通用能力”“任何项目均可使用”“不要求具体项目”“不属于当前项目”时，该反向语义优先于来源位置，当前 scope 必须判为 `cross_scope + unbound`。工程校验层不接受 repo fingerprint 作为新对象的 binding basis；LLM 仍误报 bound 时，本机强制降级为 unbound，不运行 Note Maintenance、不上传中央。
+
+`design_domain / object_kind` 使用闭集映射：product 只接受 product / feature，technology 只接受 system / framework / module / protocol / data_model，art 只接受 visual_style / asset_system。模型返回跨域组合时，该对象由工程层直接 rejected；新对象绑定到非当前、非 owner-private 且没有 existing Note 的 Scope 时直接降级为 unbound。Admission 不再要求模型额外输出一个与对象明细重复的顶层 decision；每个对象的 bound / unbound / rejected 就是唯一事实。模型选择 exact pending candidate 时，本机既有 `design_domain / object_kind / object_level / standalone_value / parent_object_key / object_key / canonical_name` 是权威身份；新证据只补充归属、描述和别名，不能因模型改写名称或粗分类而分叉候选或整批重试。以上确定性准入结果都不进入 provider retry，也不会因同一语义错误反复运行数天。
+
+本机已有对象不再按存储顺序截前 12 条。每次 Admission 先用当前材料对 `object_key / canonical_name / aliases` 做有界语义 Top-K，再交给 LLM；同批并行 Admission 还会按 Scope、domain、kind 和对象语义桶划分冲突 wave。前一 wave 创建 Note 后，后一 wave 会重新读取本机对象并做保守同义匹配，修复轻微 key 漂移，避免两个窗口同时把同一对象各创建一次。Product、Architecture、Subsystem 因层级或 kind 不同不会被该逻辑错误合并。
 
 ### 2.2 Observation Window
 
@@ -1195,7 +1209,9 @@ Generated postings 最多接收 24 个查询 term，每个 generation 固定 256
 | `design_rationale` | `design_evolution` | 同对象 `design_artifact` |
 | `module_change_reason` | 模块命中的 `design_evolution` | 同对象或同模块 `design_artifact` |
 
-Artifact cview 与 Generated Note 都把 `governed scope + design_domain + design_object_key + canonical name / aliases + artifact member terms` 写入各自 search projection。同一对象通过这些稳定字段在两个有界候选分支中共同命中，再交给中央 LLM 判断；不存在 `by_design_object` / `by_artifact_member` 目录，也不能为了补齐对象扫描全部 cview、catalog 或 Manifest。
+Artifact cview 把 `governed scope + design_domain + design_object_key + canonical name / aliases + 当前成员强关联词` 写入自己的 search projection，因此查询具体子方案仍能召回当前方案父对象。Generated Design Evolution 只索引自身对象 identity、摘要边界和对象专属 `module_terms`，不再继承 `artifact_members` 的全部标题和模块词；成员仍随 exact revision 作为 related resources 披露。这样同一份高层 Artifact 被多个 Note 引用时，不会让每个 Product / Architecture / Subsystem Note 都匹配整份文档词表。
+
+Sidecar 聚合本机与中央结果后，再按 `governed scope + design_object_key` 折叠展示：已排序第一项保持主结果，保证 `current_solution` 仍优先 current spec、`design_rationale` 仍优先 Evolution；同对象的本机 Evolution、中央 Evolution 和 current spec 进入 `related_design_resources`，各自保留 exact selector，不再平铺成几个看似竞争的方案。
 
 第二阶段是条件式中央 LLM，而不是每个设计问题都同步调用。方案类问题不先运行面向异构资源的通用 rerank：
 
@@ -1437,7 +1453,7 @@ bbb 模块原本同时负责同步发布和 LLM 分类。由于分类调用会�
 | 已实现 | 30 天固定历史窗口：Design consumer 以公共 Runtime 创建 adoption 的事务时间计算 `history_window_start_at`，按消息 / turn 时间戳过滤；event.created_at 不充当精确事务边界。 |
 | 已实现 | Codex 窗口安全投影：`compacted.message`、`task_started`、`task_complete.last_agent_message`、`turn_aborted`，并去除双记录、reasoning、工具、执行过程和强签名运行时注入消息。 |
 | 已实现 | 调度隔离：当前增量 / 显式请求高于历史 backfill，历史 LLM 重试降权并指数退避。 |
-| 已实现 | Design 单次 LLM 默认最多 120 秒，Route durable 时间片为 240 秒、最小启动窗口 125 秒；ready projection 优先于新 history triage / Artifact batch，没有 ready projection 时 triage 与 Artifact 分类可并行。历史 triage 每批最多 12 个窗口、同轮最多 2 批并发，首次 provider 失败从 30 秒指数退避、15 分钟封顶。Admission 最多 4 路并发并持久化，Note Maintenance 按 `object_key + matched_resource_id` 分为无冲突 wave、每 wave 最多 3 路 provider 并发；Design / User 可跨 Route 并行等待，但 endpoint provider 总并发固定受 4 槽闸门约束，Effect / revision / Proposal / cursor commit 仍串行。后台事件仍受 300 秒总时限、workspace / Route 公平轮转和窗口活跃 guard 约束；只表示近期匿名活动的弱 guard 不冻结已落盘任务，active / unknown 仍 fail-closed；只有明确 runnable backlog 才以 2 秒间隔连续排空。共享 endpoint / workspace 次数预算保留但默认不限额，可由 CLI 实时启用。 |
+| 已实现 | Design 单次 LLM 默认最多 120 秒，Route durable 时间片为 240 秒、最小启动窗口 125 秒；ready projection 优先于新 history triage / Artifact batch，没有 ready projection 时 triage 与 Artifact 分类可并行。历史 triage 每批最多 12 个窗口、同轮最多 2 批并发，首次 provider 失败从 30 秒指数退避、15 分钟封顶。Admission 最多 4 路并发并持久化；已有 Note 按当前材料做语义 Top-K，不截存储前 12 条；Note Maintenance 按 `object_key + matched_resource_id + 同分区语义桶` 分为无冲突 wave，前一 wave 的新 Note 可被后一 wave 保守同义匹配，每 wave 最多 3 路 provider 并发。Design / User 可跨 Route 并行等待，但 endpoint provider 总并发固定受 4 槽闸门约束，Effect / revision / Proposal / cursor commit 仍串行。后台事件仍受 300 秒总时限、workspace / Route 公平轮转和窗口活跃 guard 约束；只表示近期匿名活动的弱 guard 不冻结已落盘任务，active / unknown 仍 fail-closed；只有明确 runnable backlog 才以 2 秒间隔连续排空。共享 endpoint / workspace 次数预算保留但默认不限额，可由 CLI 实时启用。 |
 | 已实现 | 首个 reconcile 处理至多 200 个历史候选后关闭 bootstrap；未读完的 durable cursor 一小时后续页，穷尽后按 24 小时周期低频 discovery 新 transcript。两次 discovery 之间只刷新已绑定 transcript delta 和 Hook inbox。 |
 | 已实现 | window/source 是发现身份；processing unit 按 cursor 默认最多 40 条安全消息、24000 字符，独立 lease / receipt / cursor commit。 |
 | 已实现 | 首次历史先以原生摘要、首尾少量 turn 和 artifact hints 做多窗口 triage；明确无关窗口直接提交 triage cursor，relevant / uncertain 才开放深度 Projection。 |
@@ -1456,6 +1472,8 @@ bbb 模块原本同时负责同步发布和 LLM 分类。由于分类调用会�
 | 已实现 | 只有上层 `design_artifact` 成为独立 Resource；局部文档作为父对象 `artifact_members`，当前方案可经稳定 Artifact ref 回到父对象，再解析当前授权 binding display。 |
 | 已实现 | Design Generated search schema v8、原子 generation pointer、稀疏 term posting 与独立 ACL partition、versioned governed-scope partition 和候选 ID 定点 hydrate；使用端不逐请求扫描 route catalog、全部 Manifest 或全部 search docs。Artifact cview 使用独立的有界 search index。 |
 | 已实现 | 中央搜索支持按项目、用户、主题、模块和原因召回。 |
+| 已实现 | Product / Architecture / Subsystem 层级及 `parent_object_key` 从本机 Note 贯通 Proposal、canonical Manifest 和 Generated compact doc；中央不因共同产品名前缀或共同 Artifact 错合并。 |
+| 已实现 | Generated Evolution 不继承成员 Artifact 全量检索词；使用端按设计对象折叠 current spec、本机 Evolution 与中央 Evolution，并保留每项 exact selector。 |
 | 已实现 | Central Steward 在同 scope 内归并跨窗口、跨 Agent、跨 endpoint 的 Proposal，维护一个 canonical Note；Proposal-base CAS 与 observed-target revision/hash CAS 同时保护并发，冲突不静默覆盖。 |
 | 已实现 | `design_member_read.v1` 与 `canonical_generated_exact_read_response.v1` 闭合读取响应；availability / denied / stale 不夹带正文，selector echo 不一致 fail-closed。 |
 | 已实现 | `Persistent Design Object` 独立价值闸门：只允许产品 / 主要能力、系统 / 框架 / 跨模块约束和整体风格成为中央对象。 |

@@ -214,6 +214,10 @@ class DesignArtifactIndexer:
         processed: list[dict[str, Any]] = []
         artifact_ids: list[str] = []
         command_ids: list[str] = []
+        exhausted_failed_count = self.inbox.fail_exhausted_retryables(
+            workspace.workspace_id,
+            transient_reason=artifact_classification_failure_is_transient,
+        )
         observations = self.inbox.claim(workspace.workspace_id, self.batch_size)
         guard()
         precomputed: dict[str, dict[str, Any]] = {}
@@ -243,16 +247,22 @@ class DesignArtifactIndexer:
                     self.inbox.continue_later(observation)
                     processed.append({"observation_id": observation_id, "status": "continued", "reason": item_error})
                 else:
-                    self.inbox.retry(observation, item_error)
-                    processed.append({"observation_id": observation_id, "status": "retryable", "reason": item_error})
+                    status = self._retry_classification_failure(
+                        observation,
+                        item_error,
+                    )
+                    processed.append({"observation_id": observation_id, "status": status, "reason": item_error})
                 continue
             if batch_error and needs_classification and observation_id not in precomputed:
                 if batch_error == "llm_start_window_insufficient":
                     self.inbox.continue_later(observation)
                     processed.append({"observation_id": observation_id, "status": "continued", "reason": batch_error})
                 else:
-                    self.inbox.retry(observation, batch_error)
-                    processed.append({"observation_id": observation_id, "status": "retryable", "reason": batch_error})
+                    status = self._retry_classification_failure(
+                        observation,
+                        batch_error,
+                    )
+                    processed.append({"observation_id": observation_id, "status": status, "reason": batch_error})
                 continue
             try:
                 result = self._process_one(
@@ -283,11 +293,14 @@ class DesignArtifactIndexer:
                     }
                 )
             except DesignThinkingLLMError as exc:
-                self.inbox.retry(observation, str(exc))
+                status = self._retry_classification_failure(
+                    observation,
+                    str(exc),
+                )
                 processed.append(
                     {
                         "observation_id": observation.get("observation_id", ""),
-                        "status": "retryable",
+                        "status": status,
                         "reason": str(exc),
                     }
                 )
@@ -307,8 +320,20 @@ class DesignArtifactIndexer:
             "local_artifact_ids": sorted(set(artifact_ids)),
             "artifact_command_ids": sorted(set(command_ids)),
             "pending_count": self.inbox.pending_count(workspace.workspace_id),
+            "failed_count": self.inbox.failed_count(workspace.workspace_id),
+            "exhausted_failed_count": exhausted_failed_count,
             "classification_mode": "batched_parent_grouping",
         }
+
+    def _retry_classification_failure(
+        self,
+        observation: dict[str, Any],
+        reason: str,
+    ) -> str:
+        if artifact_classification_failure_is_transient(reason):
+            self.inbox.retry(observation, reason)
+            return "retryable"
+        return self.inbox.retry_contract_or_fail(observation, reason)
 
     def _batch_classifications(
         self,
@@ -800,8 +825,17 @@ class DesignArtifactIndexer:
                     "design_domain": classification.get("design_domain", ""),
                     "object_kind": classification.get("object_kind", ""),
                     "object_level": classification.get("object_level", ""),
+                    "standalone_value": classification.get(
+                        "standalone_value", ""
+                    ),
                     "design_object_key": classification.get("design_object_key", ""),
                     "parent_object_key": classification.get("parent_object_key", ""),
+                    "object_aliases": classification.get(
+                        "object_aliases", []
+                    ),
+                    "covered_object_keys": classification.get(
+                        "covered_object_keys", []
+                    ),
                     "document_role": classification.get("document_role", "unknown"),
                     "lifecycle_state": classification.get("lifecycle_state", "unknown"),
                     "module_terms": classification.get("module_terms", []),
@@ -853,9 +887,14 @@ class DesignArtifactIndexer:
             "design_domain": classification.get("design_domain", ""),
             "object_kind": classification.get("object_kind", ""),
             "object_level": classification.get("object_level", ""),
+            "standalone_value": classification.get("standalone_value", ""),
             "design_object_key": classification.get("design_object_key", ""),
             "parent_object_key": classification.get("parent_object_key", ""),
             "canonical_name": classification.get("canonical_name", ""),
+            "object_aliases": classification.get("object_aliases", []),
+            "covered_object_keys": classification.get(
+                "covered_object_keys", []
+            ),
             "summary": str(classification.get("summary", ""))[:12000],
             "module_terms": classification.get("module_terms", []),
             "document_role": classification.get("document_role", "unknown"),
@@ -1100,6 +1139,19 @@ class DesignArtifactIndexer:
                 "raw_file_content_stored": False,
             }
             self.state.store.write_json(self.negative_cache_path, {"updated_at": now_iso(), "items": items})
+
+
+def artifact_classification_failure_is_transient(reason: str) -> bool:
+    value = str(reason or "")
+    return value.startswith(
+        (
+            "plugin_llm_disabled_or_missing_api_key",
+            "plugin_llm_unavailable",
+            "design_llm_request_failed:",
+            "llm_quota_exceeded",
+            "llm_deadline_exceeded",
+        )
+    )
 
 
 def validate_artifact_classification(raw: dict[str, Any]) -> dict[str, Any]:

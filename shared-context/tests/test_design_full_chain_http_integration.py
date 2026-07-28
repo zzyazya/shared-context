@@ -368,11 +368,9 @@ def test_design_route_full_http_mcp_round_trip_is_exact_and_fail_closed(
         assert setup_a["status"] == "ready", setup_a
         assert setup_b["status"] == "ready", setup_b
         delivery_a = sidecar_a.drain_context_event_outbox_once(
-            respect_background_admission=False,
             include_route_details=True,
         )
         sidecar_b.drain_context_event_outbox_once(
-            respect_background_admission=False,
         )
         setup_design = next(
             item
@@ -472,6 +470,7 @@ def test_design_route_full_http_mcp_round_trip_is_exact_and_fail_closed(
             "quota_deferred": 0,
             "quota_released": 0,
             "retryable": 0,
+            "failed": 0,
         }, proposal_status
         assert len(central_decisions) == 1
 

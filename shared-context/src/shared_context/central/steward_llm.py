@@ -9,6 +9,7 @@ from typing import Any, Mapping
 from urllib import request
 from urllib.error import HTTPError, URLError
 
+from ..contracts.http_client import read_json_response
 from ..contracts.query import validate_search_query
 from ..contracts.structured_outputs import (
     StructuredOutputError,
@@ -24,6 +25,7 @@ CENTRAL_STEWARD_SCHEMA_VERSION = "central_steward.v2"
 DEFAULT_CENTRAL_STEWARD_MAX_COMPLETION_TOKENS = 4_000
 DEFAULT_DESIGN_CANONICAL_MAX_COMPLETION_TOKENS = 32_000
 DEFAULT_USER_KNOWLEDGE_MAX_COMPLETION_TOKENS = 32_000
+DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS = 180.0
 USER_KNOWLEDGE_CANONICAL_CONTRACT = (
     "user_knowledge_canonical_maintenance.v3"
 )
@@ -42,6 +44,13 @@ def _provider_failure_kind(exc: Exception) -> str:
         )
         return f"URLError:{reason}"
     return type(exc).__name__
+
+
+def _provider_failure_diagnostic(exc: Exception, started: float) -> str:
+    """Keep the transport class and bounded latency, never the response body."""
+
+    elapsed_ms = max(0, round((time.monotonic() - started) * 1000))
+    return f"{_provider_failure_kind(exc)}:elapsed_ms={elapsed_ms}"
 
 CENTRAL_STEWARD_SYSTEM_PROMPT = (
     "你是 shared-context 的 Central Steward（中央仓库管理员）。"
@@ -545,9 +554,14 @@ def central_steward_json(
         },
         method="POST",
     )
+    started = time.monotonic()
     try:
         with request.urlopen(req, timeout=request_timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = read_json_response(
+                resp,
+                timeout_seconds=request_timeout,
+                started_monotonic=started,
+            )
         return structured_output_from_chat_completion(data)
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
@@ -636,9 +650,14 @@ def central_search_rerank_json(query: str, query_plan: dict[str, Any], candidate
         },
         method="POST",
     )
+    started = time.monotonic()
     try:
         with request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = read_json_response(
+                resp,
+                timeout_seconds=timeout,
+                started_monotonic=started,
+            )
         return structured_output_from_chat_completion(data)
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
@@ -755,9 +774,14 @@ def central_design_search_json(
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {config.api_key}"},
         method="POST",
     )
+    started = time.monotonic()
     try:
         with request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = read_json_response(
+                resp,
+                timeout_seconds=timeout,
+                started_monotonic=started,
+            )
         return structured_output_from_chat_completion(data)
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
@@ -784,7 +808,9 @@ def central_design_canonical_json(
     if completion_limit <= 0:
         raise ValueError("design_canonical_completion_token_limit_required")
     request_timeout = (
-        timeout if timeout is not None else central_llm_timeout_seconds(90.0)
+        timeout
+        if timeout is not None
+        else central_llm_timeout_seconds(DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS)
     )
     body = {
         "model": config.model,
@@ -799,6 +825,10 @@ def central_design_canonical_json(
                     "只有 content_complete=true 的 target 才能用于 evolve/supersede；合并必须保留提案和"
                     "现有正文中仍有价值且不冲突的信息，无法安全合并就输出 conflict。duplicate 只绑定"
                     "现有候选，不创建正文。不要输出推理过程，严格输出 JSON。"
+                    "同一产品可以同时有产品、整体架构、子系统三个层级：共同产品名前缀和共同引用 Artifact 不是 duplicate 证据。"
+                    "只有对象层级、未来问题和独有职责都相同才归并；产品回答价值闭环，架构回答整体实现，子系统回答局部职责。"
+                    "normalized/search_projection 只能保留目标对象自身的名称、别名、职责、边界与专属模块词，"
+                    "不得把 artifact_members 的全量标题和 module_terms 复制成父对象检索词。"
                 ),
             },
             {
@@ -837,15 +867,20 @@ def central_design_canonical_json(
         },
         method="POST",
     )
+    started = time.monotonic()
     try:
         with request.urlopen(req, timeout=request_timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = read_json_response(
+                resp,
+                timeout_seconds=request_timeout,
+                started_monotonic=started,
+            )
         return structured_output_from_chat_completion(data)
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
     except Exception as exc:
         raise CentralStewardLLMUnavailable(
-            f"design_canonical_failed:{_provider_failure_kind(exc)}"
+            f"design_canonical_failed:{_provider_failure_diagnostic(exc, started)}"
         ) from exc
 
 
@@ -918,7 +953,9 @@ def central_user_knowledge_json(
     if completion_limit <= 0:
         raise ValueError("user_knowledge_completion_token_limit_required")
     request_timeout = (
-        timeout if timeout is not None else central_llm_timeout_seconds(90.0)
+        timeout
+        if timeout is not None
+        else central_llm_timeout_seconds(DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS)
     )
     body = {
         "model": config.model,
@@ -939,15 +976,21 @@ def central_user_knowledge_json(
         },
         method="POST",
     )
+    started = time.monotonic()
     try:
         with request.urlopen(req, timeout=request_timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = read_json_response(
+                resp,
+                timeout_seconds=request_timeout,
+                started_monotonic=started,
+            )
         return structured_output_from_chat_completion(data)
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
     except Exception as exc:
         raise CentralStewardLLMUnavailable(
-            f"user_knowledge_canonical_failed:{_provider_failure_kind(exc)}"
+            "user_knowledge_canonical_failed:"
+            f"{_provider_failure_diagnostic(exc, started)}"
         ) from exc
 
 

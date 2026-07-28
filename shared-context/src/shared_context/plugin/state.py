@@ -131,6 +131,51 @@ class LocalState:
                 return sorted(matches, key=lambda item: len(item.root_path), reverse=True)[0]
         return None
 
+    def find_enabled_hook_workspace(
+        self,
+        workspace_path: str,
+    ) -> WorkspaceRecord | None:
+        """Resolve an untrusted native Hook cwd to one enabled workspace.
+
+        Some Windows Agent hook launchers pass UTF-8 JSON through an ANSI
+        command boundary before Python receives it.  A non-ASCII cwd can then
+        arrive as deterministic mojibake (and the final incomplete character
+        may already be ``?``).  Direct filesystem resolution remains the
+        primary path.  The fallback only accepts an alias generated from a
+        workspace that is already enabled locally, and fails closed when the
+        lossy alias is ambiguous.
+        """
+
+        direct = self.find_workspace(
+            workspace_path=Path(workspace_path),
+            exact=False,
+        )
+        if direct is not None and direct.enabled:
+            return direct
+
+        candidate_key = hook_path_alias_key(workspace_path)
+        if not candidate_key:
+            return None
+        matches: list[tuple[int, WorkspaceRecord]] = []
+        for workspace in self.list_workspaces():
+            if not workspace.enabled:
+                continue
+            alias = windows_ansi_hook_path_alias(workspace.root_path)
+            alias_key = hook_path_alias_key(alias)
+            if not alias_key:
+                continue
+            if candidate_key == alias_key or candidate_key.startswith(
+                alias_key + "/"
+            ):
+                matches.append((len(alias_key), workspace))
+        if not matches:
+            return None
+        longest = max(length for length, _workspace in matches)
+        best = [workspace for length, workspace in matches if length == longest]
+        if len(best) != 1:
+            return None
+        return best[0]
+
     def enable_workspace(
         self,
         workspace_path: Path,
@@ -720,6 +765,29 @@ def workspace_matches(path: Path, workspace: WorkspaceRecord, exact: bool) -> bo
         return True
     except ValueError:
         return False
+
+
+def windows_ansi_hook_path_alias(value: str) -> str:
+    """Model the UTF-8 -> Windows ANSI corruption seen at native Hook input."""
+
+    try:
+        return str(value).encode("utf-8").decode("gbk", errors="replace")
+    except (LookupError, UnicodeError):
+        return ""
+
+
+def hook_path_alias_key(value: str) -> str:
+    # ``?`` cannot be a Windows path component character.  Treat it and the
+    # Unicode replacement scalar identically so the lossy terminal byte can
+    # still be matched against one authoritative enabled root.
+    return (
+        str(value)
+        .strip()
+        .replace("\\", "/")
+        .rstrip("/")
+        .replace("\ufffd", "?")
+        .casefold()
+    )
 
 
 def infer_workspace_id(path: Path) -> str:
