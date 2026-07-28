@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -35,10 +36,19 @@ from ..contracts.query import (
     validate_search_query,
 )
 from ..contracts.public_project_work import (
-    validate_progress_participation_change,
+    PUBLIC_PROJECT_WORK_CATALOG_TRANSACTION_SCHEMA,
+    PUBLIC_PROJECT_WORK_CONTRIBUTION_COMMAND_SCHEMA,
+    PUBLIC_PROJECT_WORK_PARTICIPATION_COMMAND_SCHEMA,
+    PUBLIC_PROJECT_WORK_PARTICIPATION_PREVIEW_SELECTOR_VERSION,
+    PUBLIC_PROJECT_WORK_VERIFICATION_COMMAND_SCHEMA,
+    public_project_work_payload_hash,
+    validate_public_project_work_catalog_transaction,
+    validate_public_project_work_contribution_command,
     validate_public_project_work_filters,
-    validate_public_project_work_observation,
+    validate_public_project_work_participation_command,
     validate_public_project_work_selector,
+    validate_public_project_work_target_selector,
+    validate_public_project_work_verification_command,
 )
 from ..contracts.models import (
     ContentStrategy,
@@ -145,6 +155,7 @@ from ..contracts.utils import (
     make_id,
     now_iso,
     sha256_file,
+    sha256_text,
     stable_id,
     to_plain,
     utf8_safe_json_value,
@@ -546,29 +557,12 @@ class LocalSidecar:
         blocked_patterns: list[str] | None = None,
         allowed_text_extensions: list[str] | None = None,
         max_read_bytes: int | None = None,
-        progress_participation: Mapping[str, Any] | None = None,
         dry_run: bool = False,
         confirmed_by_user: bool = False,
     ) -> dict[str, Any]:
         identity = self.state.get_identity()
         before = self.state.get_policies()
         proposed = deepcopy(before)
-        participation_change: dict[str, Any] | None = None
-        if progress_participation is not None:
-            try:
-                participation_change = validate_progress_participation_change(
-                    progress_participation
-                )
-            except ValueError as exc:
-                return {
-                    "status": "invalid_request",
-                    "reason": str(exc),
-                    "scope": "central_self_progress_participation",
-                    "does_not_modify_local_policies": True,
-                    "does_not_modify_team_roles": True,
-                    "does_not_modify_project_maintainers": True,
-                    "does_not_modify_central_acl": True,
-                }
         preset_name = (preset or "unchanged").strip()
         if preset_name not in PERSONAL_PERMISSION_PRESETS:
             return {
@@ -638,20 +632,9 @@ class LocalSidecar:
 
         changed = policy_diff(before, proposed)
         changed_fields: dict[str, Any] = dict(changed)
-        if participation_change is not None:
-            changed_fields["progress_participation"] = {
-                "before": "current_exact_grant_revision",
-                "after": dict(participation_change),
-            }
         changes_route_access = "distill_enabled" in changed
-        changes_progress_participation = participation_change is not None
         base = {
             "scope": (
-                "local_and_central_personal_permissions"
-                if changed and changes_progress_participation
-                else "central_self_progress_participation"
-                if changes_progress_participation
-                else
                 "local_and_central_route_permission"
                 if changes_route_access
                 else "local_personal_only"
@@ -661,13 +644,11 @@ class LocalSidecar:
             "does_not_modify_project_maintainers": True,
             "does_not_modify_central_acl": True,
             "modifies_central_route_access": changes_route_access,
-            "modifies_progress_participation": changes_progress_participation,
             "preset": preset_name,
             "identity": identity_payload(identity),
             "before": to_plain(before),
             "after": to_plain(proposed),
             "changed_fields": changed_fields,
-            "requested_progress_participation": participation_change,
             "policy_logic": personal_permission_logic(proposed),
             "allowed_next_actions": ["recommend_context_resources", "doctor_context"],
         }
@@ -686,11 +667,6 @@ class LocalSidecar:
                 "updated": False,
                 "requires_user_confirmation": False,
                 "ai_message": (
-                    "这是当前用户项目 Progress Participation 的变更预览，尚未写入中央；请确认后再带 confirmed_by_user=true 调用。"
-                    if changes_progress_participation and not changed
-                    else "这是本机权限与项目 Progress Participation 的联合变更预览，尚未写入；请确认后再带 confirmed_by_user=true 调用。"
-                    if changes_progress_participation
-                    else
                     "这是权限变更预览，尚未写入。Route 3 开关会同时控制自动蒸馏和团队访问；"
                     "请向用户确认后再用 confirmed_by_user=true 调用。"
                     if changes_route_access
@@ -704,81 +680,12 @@ class LocalSidecar:
                 "updated": False,
                 "requires_user_confirmation": True,
                 "ai_message": (
-                    "该操作会修改当前用户在指定公共项目中的 Progress Participation；默认 explicit_only 不观察后台来源，background_contribution 仅允许声明的 attention modes。请先取得用户明确确认。"
-                    if changes_progress_participation and not changed
-                    else "该操作会同时修改本机个人权限与当前用户的项目 Progress Participation。请先复述 changed_fields 并取得明确确认。"
-                    if changes_progress_participation
-                    else
                     "Route 3 开关会写入本机并同步中央访问状态：开启后正式卡默认团队可见，关闭后非 owner 立即不可搜索和读取。"
                     "请先向用户复述 changed_fields 并取得明确确认。"
                     if changes_route_access
                     else "这些变更只会写入本机个人权限。请先用自然语言向用户复述 changed_fields，并取得明确确认，再带 confirmed_by_user=true 调用。"
                 ),
             }
-        participation_sync: dict[str, Any] | None = None
-        if participation_change is not None:
-            if identity is None:
-                return {
-                    **base,
-                    "status": "identity_required",
-                    "updated": False,
-                    "requires_user_confirmation": False,
-                }
-            if isinstance(self.team, DisabledTeamClient):
-                return {
-                    **base,
-                    "status": "central_not_configured",
-                    "reason": "central_broker_url_required",
-                    "updated": False,
-                    "requires_user_confirmation": False,
-                }
-            registration = self._register_owner_endpoint(identity)
-            if registration.get("status") != "ok":
-                return {
-                    **base,
-                    "status": str(registration.get("status", "partial")),
-                    "reason": str(
-                        registration.get("reason", "endpoint_registration_failed")
-                    ),
-                    "updated": False,
-                    "requires_user_confirmation": False,
-                    "endpoint_registration": registration,
-                }
-            try:
-                participation_sync = dict(
-                    self.team.set_public_project_work_participation(
-                        participation_change
-                    )
-                )
-            except HTTPError as exc:
-                return {
-                    **base,
-                    "status": "request_rejected",
-                    "reason": http_error_reason(exc),
-                    "updated": False,
-                    "requires_user_confirmation": False,
-                }
-            except Exception as exc:
-                return {
-                    **base,
-                    "status": "broker_unavailable",
-                    "reason": f"{type(exc).__name__}:{exc}",
-                    "updated": False,
-                    "requires_user_confirmation": False,
-                }
-            if participation_sync.get("status") not in {"updated", "unchanged"}:
-                return {
-                    **base,
-                    "status": "partial",
-                    "reason": str(
-                        participation_sync.get("reason")
-                        or participation_sync.get("status")
-                        or "progress_participation_update_failed"
-                    ),
-                    "updated": False,
-                    "requires_user_confirmation": False,
-                    "progress_participation_sync": participation_sync,
-                }
         if changed:
             self.state.save_policies(proposed)
         route_permission_sync: dict[str, Any] | None = None
@@ -792,20 +699,13 @@ class LocalSidecar:
             actor_user_id=identity.user_id if identity else "local_user",
             action="manage_personal_permissions",
             decision="allow",
-            reason=(
-                "personal_and_progress_permissions_updated"
-                if changed and changes_progress_participation
-                else "progress_participation_updated"
-                if changes_progress_participation
-                else "local_policy_updated"
-            ),
+            reason="local_policy_updated",
             payload={
                 "preset": preset_name,
                 "changed_fields": list(changed_fields),
                 "scope": base["scope"],
                 "not_team_permission": base["not_team_permission"],
                 "modifies_central_route_access": changes_route_access,
-                "modifies_progress_participation": changes_progress_participation,
             },
         )
         return {
@@ -820,18 +720,12 @@ class LocalSidecar:
             "updated": True,
             "requires_user_confirmation": False,
             "route_permission_sync": route_permission_sync,
-            "progress_participation_sync": participation_sync,
             "retry_required": bool(
                 route_permission_sync is not None
                 and route_permission_sync.get("status")
                 not in {"updated", "unchanged", "central_not_configured"}
             ),
             "ai_message": (
-                "已更新当前用户在该公共项目中的 Progress Participation；它不改变团队角色、项目负责人或中央 ACL。"
-                if changes_progress_participation and not changed
-                else "已更新本机个人权限和当前用户的项目 Progress Participation；团队角色、项目负责人和中央 ACL 未改变。"
-                if changes_progress_participation
-                else
                 "已更新 Route 3 权限；开启即团队共享，关闭即停止蒸馏并阻止非 owner 搜索和读取。"
                 if changes_route_access
                 else "已更新本机个人权限。团队角色、项目负责人和中央服资源 ACL 没有被修改。"
@@ -4273,11 +4167,26 @@ class LocalSidecar:
         self,
         workspace_path: str = ".",
         *,
-        project_id: str = "",
         query: str | None = None,
         limit: int | None = None,
         filters: Mapping[str, Any] | None = None,
-        operation: str = "context",
+    ) -> dict[str, Any]:
+        return self._request_public_project_work(
+            workspace_path,
+            query=query,
+            limit=limit,
+            filters=filters,
+            operation="context",
+        )
+
+    def _request_public_project_work(
+        self,
+        workspace_path: str,
+        *,
+        query: str | None = None,
+        limit: int | None = None,
+        filters: Mapping[str, Any] | None = None,
+        operation: str,
         selector: Mapping[str, Any] | None = None,
         start_line: int | None = None,
         line_count: int | None = None,
@@ -4337,12 +4246,6 @@ class LocalSidecar:
                 "workspace_id": workspace.workspace_id,
             }
         project = projects[0]
-        if project_id and project_id != project.project_id:
-            return {
-                "status": "project_binding_mismatch",
-                "reason": "requested_project_does_not_match_workspace_binding",
-                "workspace_id": workspace.workspace_id,
-            }
         exact_selector = (
             validate_public_project_work_selector(
                 selector,
@@ -4478,79 +4381,624 @@ class LocalSidecar:
                 "project_id": project.project_id,
             }
 
-    def submit_public_project_work_observation(
+    def read_public_project_work_item(
         self,
-        observation: Mapping[str, Any],
+        selector: Mapping[str, Any],
         workspace_path: str = ".",
+        *,
+        operation: str = "summary",
+        query: str | None = None,
+        start_line: int | None = None,
+        line_count: int | None = None,
     ) -> dict[str, Any]:
+        return self._request_public_project_work(
+            workspace_path,
+            selector=selector,
+            operation=operation,
+            query=query,
+            start_line=start_line,
+            line_count=line_count,
+        )
+
+    def apply_public_project_work_catalog(
+        self,
+        *,
+        workspace_path: str = ".",
+        expected_catalog_revision: int,
+        confirmed_by_user: bool,
+        dry_run: bool = False,
+        workstream_creates: list[Mapping[str, Any]] | None = None,
+        workstream_updates: list[Mapping[str, Any]] | None = None,
+        feature_creates: list[Mapping[str, Any]] | None = None,
+        feature_updates: list[Mapping[str, Any]] | None = None,
+        work_package_creates: list[Mapping[str, Any]] | None = None,
+        work_package_updates: list[Mapping[str, Any]] | None = None,
+        proposal_acceptances: list[str] | None = None,
+        proposal_rejections: list[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        if not dry_run and not confirmed_by_user:
+            return {
+                "status": "confirmation_required",
+                "reason": "catalog_transaction_user_confirmation_required",
+                "allowed_next_actions": ["ask_user_confirmation"],
+            }
+        command_context = self._public_project_work_command_context(
+            workspace_path, require_explicit_write=True
+        )
+        if command_context.get("status") not in {"ok", "partial"}:
+            return command_context
         identity = self.state.get_identity()
-        if identity is None:
-            return {"status": "identity_required"}
-        policies = self.state.get_policies()
-        for enabled, reason in (
-            (policies.team_broker_enabled, "team_broker_disabled"),
-            (policies.upload_enabled, "upload_disabled"),
-            (policies.share_enabled, "share_disabled"),
-        ):
-            if not enabled:
-                return {"status": "disabled", "reason": reason}
+        assert identity is not None
+        project = dict(command_context["project"])
+        business_request = {
+            "expected_catalog_revision": int(expected_catalog_revision),
+            "workstream_creates": [
+                dict(item) for item in (workstream_creates or [])
+            ],
+            "workstream_updates": [
+                dict(item) for item in (workstream_updates or [])
+            ],
+            "feature_creates": [dict(item) for item in (feature_creates or [])],
+            "feature_updates": [dict(item) for item in (feature_updates or [])],
+            "work_package_creates": [
+                dict(item) for item in (work_package_creates or [])
+            ],
+            "work_package_updates": [
+                dict(item) for item in (work_package_updates or [])
+            ],
+            "proposal_acceptances": [
+                str(item) for item in (proposal_acceptances or [])
+            ],
+            "proposal_rejections": [
+                dict(item) for item in (proposal_rejections or [])
+            ],
+        }
         try:
-            validated = validate_public_project_work_observation(observation)
+            compiled = _compile_progress_catalog_business_request(
+                project_id=str(project["project_id"]),
+                principal_user_id=identity.user_id,
+                request=business_request,
+            )
+            command_material = {
+                "kind": "catalog",
+                "project_id": str(project["project_id"]),
+                "principal_user_id": identity.user_id,
+                "business_request": business_request,
+                "compiled_changes": compiled["changes"],
+                "dry_run": bool(dry_run),
+            }
+            command_id = stable_id(
+                "pwpcmd", _progress_canonical_json(command_material)
+            )
+            transaction: dict[str, Any] = {
+                "transaction_schema": (
+                    PUBLIC_PROJECT_WORK_CATALOG_TRANSACTION_SCHEMA
+                ),
+                "command_id": command_id,
+                "payload_hash": "",
+                "project_id": str(project["project_id"]),
+                "governed_scope_ref": str(project["governed_scope_ref"]),
+                "expected_acl_version": int(project["acl_version"]),
+                "observed_scope_lifecycle_epoch": int(
+                    project["lifecycle_epoch"]
+                ),
+                "expected_catalog_revision": int(expected_catalog_revision),
+                "changes": compiled["changes"],
+                "proposal_acceptance_ids": business_request[
+                    "proposal_acceptances"
+                ],
+                "proposal_rejections": business_request[
+                    "proposal_rejections"
+                ],
+                "dry_run": bool(dry_run),
+            }
+            transaction["payload_hash"] = public_project_work_payload_hash(
+                transaction
+            )
+            validated = validate_public_project_work_catalog_transaction(
+                transaction
+            )
+            validated["payload_hash"] = public_project_work_payload_hash(
+                validated
+            )
+            validated = validate_public_project_work_catalog_transaction(
+                validated
+            )
         except ValueError as exc:
             return {"status": "invalid_request", "reason": str(exc)}
-        workspace = self.state.find_workspace(
-            workspace_path=Path(workspace_path),
-            exact=True,
+        return self._call_public_project_work_command(
+            "catalog",
+            validated,
+            project_id=str(project["project_id"]),
         )
-        if workspace is None or not workspace.enabled:
-            return {
-                "status": "workspace_not_enabled",
-                "workspace_path": workspace_path,
-            }
-        if isinstance(self.team, DisabledTeamClient):
-            return {
-                "status": "central_not_configured",
-                "reason": "central_broker_url_required",
-            }
-        registration = self._register_owner_endpoint(identity)
-        if registration.get("status") != "ok":
-            return registration
-        workspace_repo = repo_fingerprint_for_path(Path(workspace.root_path))
+
+    def submit_public_project_work_contribution(
+        self,
+        *,
+        submission_target_selector: Mapping[str, Any],
+        workspace_path: str = ".",
+        observed_stage: str = "",
+        understanding_delta: str = "",
+        approach_delta: str = "",
+        execution_plan_delta: str = "",
+        progress_delta: str = "",
+        blockers: list[str] | None = None,
+        next_actions: list[str] | None = None,
+        completion_claim: bool = False,
+        verification_claims: list[str] | None = None,
+        opaque_evidence_refs: list[str] | None = None,
+    ) -> dict[str, Any]:
+        command_context = self._public_project_work_command_context(
+            workspace_path, require_explicit_write=True
+        )
+        if command_context.get("status") not in {"ok", "partial"}:
+            return command_context
+        identity = self.state.get_identity()
+        assert identity is not None
+        project = dict(command_context["project"])
         try:
-            team_projects = self.team.list_projects()
-        except Exception as exc:
+            target = validate_public_project_work_target_selector(
+                submission_target_selector
+            )
+        except ValueError as exc:
+            return {"status": "invalid_request", "reason": str(exc)}
+        if str(target["project_id"]) != str(project["project_id"]):
             return {
-                "status": "broker_unavailable",
-                "reason": f"{type(exc).__name__}:{exc}",
-                "observation_id": validated["observation_id"],
+                "status": "conflict",
+                "reason": "submission_target_project_binding_mismatch",
             }
-        matching_projects = [
-            item
-            for item in team_projects
-            if item.governance_state == "public"
-            and item.status == "active"
-            and workspace_matches_project(workspace, workspace_repo, item)
-        ]
-        if not matching_projects:
-            return {
-                "status": "forbidden",
-                "reason": "observation_project_workspace_mismatch",
-                "project_id": validated["project_id"],
-            }
-        if len(matching_projects) > 1:
-            return {
-                "status": "ambiguous_project_binding",
-                "reason": "multiple_active_public_projects_match_workspace",
-                "workspace_id": workspace.workspace_id,
-            }
-        if matching_projects[0].project_id != validated["project_id"]:
-            return {
-                "status": "forbidden",
-                "reason": "observation_project_workspace_mismatch",
-                "project_id": validated["project_id"],
-            }
+        facts = {
+            "observed_stage": str(observed_stage),
+            "understanding_delta": str(understanding_delta),
+            "approach_delta": str(approach_delta),
+            "execution_plan_delta": str(execution_plan_delta),
+            "progress_delta": str(progress_delta),
+            "blockers": [str(item) for item in (blockers or [])],
+            "next_actions": [str(item) for item in (next_actions or [])],
+            "completion_claim": bool(completion_claim),
+            "verification_claims": [
+                str(item) for item in (verification_claims or [])
+            ],
+            "opaque_evidence_refs": [
+                str(item) for item in (opaque_evidence_refs or [])
+            ],
+        }
+        role_result = self._public_project_work_contributor_role(
+            workspace_path,
+            target,
+            verification_only=_progress_contribution_is_verification_only(
+                facts
+            ),
+        )
+        if "role" not in role_result:
+            return role_result
+        command_id = stable_id(
+            "pwpcmd",
+            _progress_canonical_json(
+                {
+                    "kind": "contribution",
+                    "principal_user_id": identity.user_id,
+                    "target": target,
+                    "facts": facts,
+                }
+            ),
+        )
+        command: dict[str, Any] = {
+            "command_schema": PUBLIC_PROJECT_WORK_CONTRIBUTION_COMMAND_SCHEMA,
+            "command_id": command_id,
+            "payload_hash": "",
+            "project_id": str(project["project_id"]),
+            "governed_scope_ref": str(project["governed_scope_ref"]),
+            "expected_acl_version": int(project["acl_version"]),
+            "observed_scope_lifecycle_epoch": int(project["lifecycle_epoch"]),
+            "catalog_revision": int(target["catalog_revision"]),
+            "target_selector": target,
+            "contributor_role": str(role_result["role"]),
+            "observed_stage": facts["observed_stage"],
+            "understanding_delta": facts["understanding_delta"],
+            "approach_delta": facts["approach_delta"],
+            "execution_plan_delta": facts["execution_plan_delta"],
+            "progress_delta": facts["progress_delta"],
+            "blocker_delta": "\n".join(facts["blockers"]),
+            "next_action_delta": "\n".join(facts["next_actions"]),
+            "completion_claim": facts["completion_claim"],
+            "verification_claim": "\n".join(facts["verification_claims"]),
+            "evidence_refs": _progress_evidence_refs(
+                facts["opaque_evidence_refs"]
+            ),
+        }
+        command["payload_hash"] = public_project_work_payload_hash(command)
         try:
-            return self.team.submit_public_project_work_observation(validated)
+            validated = validate_public_project_work_contribution_command(
+                command
+            )
+            validated["payload_hash"] = public_project_work_payload_hash(
+                validated
+            )
+            validated = validate_public_project_work_contribution_command(
+                validated
+            )
+        except ValueError as exc:
+            return {"status": "invalid_request", "reason": str(exc)}
+        return self._call_public_project_work_command(
+            "contribution",
+            validated,
+            project_id=str(project["project_id"]),
+        )
+
+    def submit_public_project_work_verification(
+        self,
+        *,
+        action: str,
+        submission_target_selector: Mapping[str, Any],
+        expected_verification_revision: int,
+        workspace_path: str = ".",
+        attestation_selector: str = "",
+        delivery_subject_selector: Mapping[str, Any] | None = None,
+        check_results: list[Mapping[str, Any]] | None = None,
+        opaque_evidence_refs: list[str] | None = None,
+    ) -> dict[str, Any]:
+        command_context = self._public_project_work_command_context(
+            workspace_path, require_explicit_write=True
+        )
+        if command_context.get("status") not in {"ok", "partial"}:
+            return command_context
+        identity = self.state.get_identity()
+        assert identity is not None
+        project = dict(command_context["project"])
+        try:
+            target = validate_public_project_work_target_selector(
+                submission_target_selector
+            )
+        except ValueError as exc:
+            return {"status": "invalid_request", "reason": str(exc)}
+        if str(target["project_id"]) != str(project["project_id"]):
+            return {
+                "status": "conflict",
+                "reason": "submission_target_project_binding_mismatch",
+            }
+        delivery = dict(delivery_subject_selector or {})
+        delivery_command = {
+            "subject_kind": str(delivery.get("subject_kind", "")),
+            "subject_id": str(delivery.get("subject_id", "")),
+            "subject_revision": str(delivery.get("subject_revision", "")),
+            "subject_digest": str(delivery.get("subject_digest", "")),
+            "source_system": str(delivery.get("source_system", "")),
+        }
+        common_evidence = [str(item) for item in (opaque_evidence_refs or [])]
+        normalized_checks = []
+        for item in check_results or []:
+            normalized_checks.append(
+                {
+                    "check_id": str(item.get("check_id", "")),
+                    "result": str(item.get("result", "")),
+                    "summary": str(item.get("summary", "")),
+                    "evidence_refs": _progress_evidence_refs(
+                        [
+                            *common_evidence,
+                            *[
+                                str(value)
+                                for value in item.get(
+                                    "opaque_evidence_refs", []
+                                )
+                            ],
+                        ]
+                    ),
+                }
+            )
+        business_material = {
+            "action": str(action),
+            "target": target,
+            "expected_verification_revision": int(
+                expected_verification_revision
+            ),
+            "attestation_selector": str(attestation_selector),
+            "delivery_subject": delivery_command,
+            "check_results": normalized_checks,
+        }
+        command_id = stable_id(
+            "pwpcmd",
+            _progress_canonical_json(
+                {
+                    "kind": "verification",
+                    "principal_user_id": identity.user_id,
+                    **business_material,
+                }
+            ),
+        )
+        command: dict[str, Any] = {
+            "command_schema": PUBLIC_PROJECT_WORK_VERIFICATION_COMMAND_SCHEMA,
+            "command_id": command_id,
+            "payload_hash": "",
+            "project_id": str(project["project_id"]),
+            "governed_scope_ref": str(project["governed_scope_ref"]),
+            "expected_acl_version": int(project["acl_version"]),
+            "observed_scope_lifecycle_epoch": int(project["lifecycle_epoch"]),
+            "catalog_revision": int(target["catalog_revision"]),
+            "expected_verification_revision": int(
+                expected_verification_revision
+            ),
+            "target_selector": target,
+            "attestation_action": str(action),
+            "supersedes_attestation_id": str(attestation_selector),
+            "check_results": normalized_checks,
+            "delivery_subject": delivery_command,
+            "result_source_ref": (
+                f"mcp-verification:{command_id}"
+                if str(action) == "attest"
+                else ""
+            ),
+        }
+        command["payload_hash"] = public_project_work_payload_hash(command)
+        try:
+            validated = validate_public_project_work_verification_command(
+                command
+            )
+            validated["payload_hash"] = public_project_work_payload_hash(
+                validated
+            )
+            validated = validate_public_project_work_verification_command(
+                validated
+            )
+        except ValueError as exc:
+            return {"status": "invalid_request", "reason": str(exc)}
+        return self._call_public_project_work_command(
+            "verification",
+            validated,
+            project_id=str(project["project_id"]),
+        )
+
+    def set_public_project_work_participation(
+        self,
+        *,
+        target_mode: str,
+        allowed_attention_modes: list[str] | None = None,
+        workspace_path: str = ".",
+        dry_run: bool = True,
+        confirmed_by_user: bool = False,
+        participation_preview_selector: str = "",
+    ) -> dict[str, Any]:
+        command_context = self._public_project_work_command_context(
+            workspace_path, require_explicit_write=False
+        )
+        if command_context.get("status") not in {"ok", "partial"}:
+            return command_context
+        identity = self.state.get_identity()
+        assert identity is not None
+        project = dict(command_context["project"])
+        participation = dict(command_context.get("participation", {}))
+        target_modes = sorted({str(item) for item in (allowed_attention_modes or [])})
+        preview_material = self._progress_participation_preview_material(
+            project=project,
+            participation=participation,
+            target_mode=str(target_mode),
+            allowed_attention_modes=target_modes,
+        )
+        preview_selector = (
+            PUBLIC_PROJECT_WORK_PARTICIPATION_PREVIEW_SELECTOR_VERSION
+            + ":"
+            + sha256_text(_progress_canonical_json(preview_material))[7:]
+        )
+        preview = {
+            "status": "preview",
+            "project": {
+                "project_id": str(project["project_id"]),
+                "display_name": str(project.get("display_name", "")),
+            },
+            "current": {
+                "participation_mode": str(
+                    participation.get("participation_mode", "explicit_only")
+                ),
+                "allowed_attention_modes": list(
+                    participation.get("allowed_attention_modes", [])
+                ),
+                "grant_revision": int(participation.get("grant_revision", 0)),
+            },
+            "target": {
+                "participation_mode": str(target_mode),
+                "allowed_attention_modes": target_modes,
+            },
+            "participation_preview_selector": preview_selector,
+            "will_read": [
+                "本机已授权 Agent 窗口的新安全增量",
+                "contribute 模式下已绑定开发文档的新 revision",
+            ],
+            "will_submit": [
+                "maintainer 的 pending Catalog Proposal",
+                "本人 hot Work Package 的有界 Contribution 或 verification claim",
+            ],
+            "will_not_submit": [
+                "原始聊天、完整文档、思维链、命令、diff、完整测试日志或本机绝对路径"
+            ],
+            "will_not_do": [
+                "创建角色、扩大 ACL、自动正式 Attestation、自动 done 或替其他成员授权"
+            ],
+            "local_gate_gaps": preview_material["local_gate_gaps"],
+            "requires_user_confirmation": True,
+            "allowed_next_actions": ["ask_user_confirmation"],
+        }
+        if dry_run:
+            return preview
+        if not confirmed_by_user:
+            return {
+                **preview,
+                "status": "confirmation_required",
+                "reason": "participation_user_confirmation_required",
+            }
+        if participation_preview_selector != preview_selector:
+            return {
+                **preview,
+                "status": "conflict",
+                "reason": "participation_preview_stale",
+            }
+        command_material = {
+            "kind": "participation",
+            "principal_user_id": identity.user_id,
+            "preview_selector": preview_selector,
+            "target_mode": str(target_mode),
+            "allowed_attention_modes": target_modes,
+        }
+        command_id = stable_id(
+            "pwpcmd", _progress_canonical_json(command_material)
+        )
+        command: dict[str, Any] = {
+            "command_schema": PUBLIC_PROJECT_WORK_PARTICIPATION_COMMAND_SCHEMA,
+            "command_id": command_id,
+            "payload_hash": "",
+            "project_id": str(project["project_id"]),
+            "governed_scope_ref": str(project["governed_scope_ref"]),
+            "expected_acl_version": int(project["acl_version"]),
+            "observed_scope_lifecycle_epoch": int(project["lifecycle_epoch"]),
+            "participation_mode": str(target_mode),
+            "allowed_attention_modes": target_modes,
+            "expected_grant_revision": int(
+                participation.get("grant_revision", 0)
+            ),
+        }
+        command["payload_hash"] = public_project_work_payload_hash(command)
+        try:
+            validated = validate_public_project_work_participation_command(
+                command
+            )
+            validated["payload_hash"] = public_project_work_payload_hash(
+                validated
+            )
+            validated = validate_public_project_work_participation_command(
+                validated
+            )
+        except ValueError as exc:
+            return {"status": "invalid_request", "reason": str(exc)}
+        return self._call_public_project_work_command(
+            "participation",
+            validated,
+            project_id=str(project["project_id"]),
+        )
+
+    def _public_project_work_command_context(
+        self,
+        workspace_path: str,
+        *,
+        require_explicit_write: bool,
+    ) -> dict[str, Any]:
+        if require_explicit_write:
+            policies = self.state.get_policies()
+            for enabled, reason in (
+                (policies.team_broker_enabled, "team_broker_disabled"),
+                (policies.upload_enabled, "upload_disabled"),
+                (policies.share_enabled, "share_disabled"),
+            ):
+                if not enabled:
+                    return {"status": "disabled", "reason": reason}
+        return self.get_public_project_work_context(
+            workspace_path,
+            query="",
+            limit=20,
+        )
+
+    def _public_project_work_contributor_role(
+        self,
+        workspace_path: str,
+        target: Mapping[str, Any],
+        *,
+        verification_only: bool,
+    ) -> dict[str, Any]:
+        result = self.get_public_project_work_context(
+            workspace_path,
+            query=str(target["work_package_id"]),
+            filters={"work_package_id": str(target["work_package_id"])},
+            limit=5,
+        )
+        if result.get("status") not in {"ok", "partial"}:
+            return result
+        item = next(
+            (
+                value
+                for value in result.get("relevant_work_items", [])
+                if str(value.get("feature_id", ""))
+                == str(target["feature_id"])
+                and str(value.get("work_package_id", ""))
+                == str(target["work_package_id"])
+            ),
+            None,
+        )
+        if item is None:
+            return {
+                "status": "not_found",
+                "reason": "public_project_work_target_not_visible",
+            }
+        roles = {str(value) for value in item.get("roles", [])}
+        preference = (
+            ("tester", "acceptance_owner")
+            if verification_only
+            else (
+                "primary_owner",
+                "contributor",
+                "coordinator",
+                "reviewer",
+                "maintainer",
+            )
+        )
+        role = next((value for value in preference if value in roles), "")
+        if not role:
+            return {
+                "status": "rejected",
+                "reason": "public_project_work_contributor_role_not_authorized",
+                "current_roles": sorted(roles),
+            }
+        return {"role": role}
+
+    def _progress_participation_preview_material(
+        self,
+        *,
+        project: Mapping[str, Any],
+        participation: Mapping[str, Any],
+        target_mode: str,
+        allowed_attention_modes: list[str],
+    ) -> dict[str, Any]:
+        policies = self.state.get_policies()
+        gates = {
+            "team_broker_enabled": bool(policies.team_broker_enabled),
+            "upload_enabled": bool(policies.upload_enabled),
+            "share_enabled": bool(policies.share_enabled),
+            "hook_observation_enabled": bool(
+                policies.hook_observation_enabled
+            ),
+            "workspace_index_enabled": bool(
+                policies.workspace_index_enabled
+            ),
+        }
+        return {
+            "selector_version": (
+                PUBLIC_PROJECT_WORK_PARTICIPATION_PREVIEW_SELECTOR_VERSION
+            ),
+            "project_id": str(project["project_id"]),
+            "governed_scope_ref": str(project["governed_scope_ref"]),
+            "acl_version": int(project["acl_version"]),
+            "lifecycle_epoch": int(project["lifecycle_epoch"]),
+            "grant_revision": int(participation.get("grant_revision", 0)),
+            "target_mode": target_mode,
+            "allowed_attention_modes": allowed_attention_modes,
+            "local_gates": gates,
+            "local_gate_gaps": [
+                name for name, enabled in gates.items() if not enabled
+            ],
+        }
+
+    def _call_public_project_work_command(
+        self,
+        kind: str,
+        command: Mapping[str, Any],
+        *,
+        project_id: str,
+    ) -> dict[str, Any]:
+        method = {
+            "catalog": self.team.apply_public_project_work_catalog,
+            "contribution": self.team.submit_public_project_work_contribution,
+            "verification": self.team.submit_public_project_work_verification,
+            "participation": self.team.set_public_project_work_participation,
+        }[kind]
+        try:
+            return method(command)
         except HTTPError as exc:
             error = http_error_details(exc)
             return {
@@ -4561,13 +5009,15 @@ class LocalSidecar:
                     else "request_rejected"
                 ),
                 "reason": error["reason"],
-                "observation_id": validated["observation_id"],
+                "command_id": str(command["command_id"]),
+                "project_id": project_id,
             }
         except Exception as exc:
             return {
                 "status": "broker_unavailable",
                 "reason": f"{type(exc).__name__}:{exc}",
-                "observation_id": validated["observation_id"],
+                "command_id": str(command["command_id"]),
+                "project_id": project_id,
             }
 
     def inspect_user_context(self, target_user_id: str, workspace_path: str = ".", limit: int = 20) -> dict[str, Any]:
@@ -9908,6 +10358,665 @@ def workspace_matches_project(workspace: Any, workspace_repo: str, project: Proj
         or workspace.workspace_id in project.workspace_ids
         or (workspace_repo and workspace_repo in project.repo_fingerprints)
     )
+
+
+def _progress_canonical_json(value: Any) -> str:
+    return json.dumps(
+        utf8_safe_json_value(value),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _progress_require_business_item(
+    value: Mapping[str, Any],
+    *,
+    allowed: set[str],
+    required: set[str],
+    label: str,
+) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label}_object_required")
+    unknown = sorted(set(value) - allowed)
+    if unknown:
+        raise ValueError(f"{label}_unknown_fields:" + ",".join(unknown))
+    missing = sorted(required - set(value))
+    if missing:
+        raise ValueError(f"{label}_required_fields_missing:" + ",".join(missing))
+    return {str(key): utf8_safe_json_value(item) for key, item in value.items()}
+
+
+def _progress_catalog_object_id(
+    prefix: str,
+    *,
+    project_id: str,
+    principal_user_id: str,
+    expected_catalog_revision: int,
+    client_ref: str,
+    item: Mapping[str, Any],
+) -> str:
+    return stable_id(
+        prefix,
+        _progress_canonical_json(
+            {
+                "project_id": project_id,
+                "principal_user_id": principal_user_id,
+                "expected_catalog_revision": expected_catalog_revision,
+                "client_ref": client_ref,
+                "item": item,
+            }
+        ),
+    )
+
+
+def _progress_standard_stages() -> list[dict[str, Any]]:
+    return [
+        {"stage_id": "planning", "title": "方案与边界确认", "sequence": 1},
+        {"stage_id": "implementation", "title": "开发实现", "sequence": 2},
+        {"stage_id": "verification", "title": "测试验证", "sequence": 3},
+        {"stage_id": "acceptance", "title": "验收完成", "sequence": 4},
+    ]
+
+
+def _progress_required_checks(
+    value: Any,
+    *,
+    standard: bool,
+) -> list[dict[str, str]]:
+    if standard:
+        return [
+            {
+                "check_id": "implementation-complete",
+                "title": "实现内容与任务边界完整交付",
+            },
+            {
+                "check_id": "tests-pass",
+                "title": "相关自动化或人工测试通过",
+            },
+            {
+                "check_id": "acceptance-confirmed",
+                "title": "验收条件由负责人确认",
+            },
+        ]
+    if not isinstance(value, list):
+        raise ValueError("required_checks_array_required")
+    result: list[dict[str, str]] = []
+    for raw in value:
+        item = _progress_require_business_item(
+            raw,
+            allowed={"check_id", "title"},
+            required={"check_id", "title"},
+            label="required_check",
+        )
+        result.append(
+            {
+                "check_id": str(item["check_id"]),
+                "title": str(item["title"]),
+            }
+        )
+    return result
+
+
+def _progress_feature_policy(item: Mapping[str, Any]) -> dict[str, Any]:
+    profile = str(
+        item.get(
+            "verification_profile_id", "derived_required_work_packages"
+        )
+    )
+    if profile == "derived_required_work_packages":
+        return {"aggregation_mode": "derived_from_required_work_packages"}
+    if profile != "additional_required_checks":
+        raise ValueError("feature_verification_profile_invalid")
+    return {
+        "aggregation_mode": "additional_required_checks",
+        "verification_kind": str(
+            item.get("verification_kind", "acceptance")
+        ),
+        "required_checks": _progress_required_checks(
+            item.get("required_checks", []), standard=False
+        ),
+        "verification_owner_user_ids": [
+            str(value)
+            for value in item.get("verification_owner_user_ids", [])
+        ],
+        "verification_role": str(
+            item.get("verification_role", "acceptance_owner")
+        ),
+        "authorized_result_sources": ["authenticated_mcp_attestation"],
+        "pass_condition": "all_required_checks_pass",
+        "delivery_subject_policy": {
+            "allowed_subject_kinds": [
+                str(value)
+                for value in item.get(
+                    "allowed_delivery_subject_kinds",
+                    ["commit", "build", "artifact", "document", "acceptance_subject"],
+                )
+            ],
+            "require_subject_digest": bool(
+                item.get("require_subject_digest", True)
+            ),
+        },
+    }
+
+
+def _progress_work_package_policy(
+    item: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    profile = str(
+        item.get(
+            "verification_profile_id", "implementation_test_acceptance"
+        )
+    )
+    if not profile:
+        return None
+    if profile not in {"implementation_test_acceptance", "custom"}:
+        raise ValueError("work_package_verification_profile_invalid")
+    acceptance_owners = [
+        str(value) for value in item.get("acceptance_owner_user_ids", [])
+    ]
+    testers = [str(value) for value in item.get("tester_user_ids", [])]
+    default_role = "acceptance_owner" if acceptance_owners else "tester"
+    role = str(item.get("verification_role", default_role))
+    owners = [
+        str(value)
+        for value in item.get(
+            "verification_owner_user_ids",
+            acceptance_owners if role == "acceptance_owner" else testers,
+        )
+    ]
+    return {
+        "verification_kind": str(
+            item.get("verification_kind", "acceptance")
+        ),
+        "required_checks": _progress_required_checks(
+            item.get("required_checks", []),
+            standard=profile == "implementation_test_acceptance",
+        ),
+        "verification_owner_user_ids": owners,
+        "verification_role": role,
+        "authorized_result_sources": ["authenticated_mcp_attestation"],
+        "pass_condition": "all_required_checks_pass",
+        "delivery_subject_policy": {
+            "allowed_subject_kinds": [
+                str(value)
+                for value in item.get(
+                    "allowed_delivery_subject_kinds",
+                    ["commit", "build", "artifact", "document", "acceptance_subject"],
+                )
+            ],
+            "require_subject_digest": bool(
+                item.get("require_subject_digest", True)
+            ),
+        },
+    }
+
+
+_PROGRESS_POLICY_INPUT_FIELDS = {
+    "verification_profile_id",
+    "verification_kind",
+    "required_checks",
+    "verification_owner_user_ids",
+    "verification_role",
+    "allowed_delivery_subject_kinds",
+    "require_subject_digest",
+}
+
+
+def _compile_progress_catalog_business_request(
+    *,
+    project_id: str,
+    principal_user_id: str,
+    request: Mapping[str, Any],
+) -> dict[str, Any]:
+    expected_revision = int(request["expected_catalog_revision"])
+    workstream_creates = [dict(item) for item in request["workstream_creates"]]
+    feature_creates = [dict(item) for item in request["feature_creates"]]
+    package_creates = [dict(item) for item in request["work_package_creates"]]
+    total = sum(
+        len(request[name])
+        for name in (
+            "workstream_creates",
+            "workstream_updates",
+            "feature_creates",
+            "feature_updates",
+            "work_package_creates",
+            "work_package_updates",
+        )
+    )
+    if total > 100:
+        raise ValueError("catalog_transaction_changes_too_many")
+    if total == 0 and not request["proposal_acceptances"] and not request[
+        "proposal_rejections"
+    ]:
+        raise ValueError("catalog_transaction_change_required")
+
+    client_refs: set[str] = set()
+    id_maps: dict[str, dict[str, str]] = {
+        "workstream": {},
+        "feature": {},
+        "work_package": {},
+    }
+    for kind, prefix, items in (
+        ("workstream", "workstream", workstream_creates),
+        ("feature", "feature", feature_creates),
+        ("work_package", "wp", package_creates),
+    ):
+        for raw in items:
+            client_ref = str(raw.get("client_ref", ""))
+            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,191}", client_ref) is None:
+                raise ValueError(f"{kind}_client_ref_invalid")
+            if client_ref in client_refs:
+                raise ValueError("catalog_client_ref_duplicate:" + client_ref)
+            client_refs.add(client_ref)
+            id_maps[kind][client_ref] = _progress_catalog_object_id(
+                prefix,
+                project_id=project_id,
+                principal_user_id=principal_user_id,
+                expected_catalog_revision=expected_revision,
+                client_ref=client_ref,
+                item=raw,
+            )
+
+    def resolve_ref(kind: str, value: Any) -> str:
+        ref = str(value)
+        return id_maps[kind].get(ref, ref)
+
+    changes: list[dict[str, Any]] = []
+    workstream_create_allowed = {
+        "client_ref",
+        "title",
+        "goal_and_boundary",
+        "milestone_id",
+        "planned_start",
+        "planned_end",
+        "business_lifecycle",
+    }
+    for raw in workstream_creates:
+        item = _progress_require_business_item(
+            raw,
+            allowed=workstream_create_allowed,
+            required={"client_ref", "title", "goal_and_boundary"},
+            label="workstream_create",
+        )
+        client_ref = str(item["client_ref"])
+        fields = {
+            "title": str(item["title"]),
+            "aliases": [],
+            "goal_and_boundary": str(item["goal_and_boundary"]),
+            "milestone_id": str(item.get("milestone_id", "")),
+            "planned_start": str(item.get("planned_start", "")),
+            "planned_end": str(item.get("planned_end", "")),
+            "business_lifecycle": str(
+                item.get("business_lifecycle", "planned")
+            ),
+        }
+        changes.append(
+            {
+                "client_ref": client_ref,
+                "target": {
+                    "target_kind": "workstream",
+                    "workstream_id": id_maps["workstream"][client_ref],
+                    "feature_id": "",
+                    "work_package_id": "",
+                },
+                "patch": {"change_kind": "upsert", "set_fields": fields},
+            }
+        )
+
+    feature_create_allowed = {
+        "client_ref",
+        "title",
+        "goal_and_boundary",
+        "workstream_ref",
+        "primary_owner_user_id",
+        "participant_user_ids",
+        "coordinator_user_ids",
+        "dependency_feature_refs",
+        "business_lifecycle",
+        "current_stage_id",
+        "milestone_id",
+        "module_id",
+        "area",
+        "release",
+        "planned_start",
+        "planned_end",
+        *_PROGRESS_POLICY_INPUT_FIELDS,
+    }
+    for raw in feature_creates:
+        item = _progress_require_business_item(
+            raw,
+            allowed=feature_create_allowed,
+            required={"client_ref", "title", "goal_and_boundary"},
+            label="feature_create",
+        )
+        client_ref = str(item["client_ref"])
+        workstream_id = resolve_ref(
+            "workstream", item.get("workstream_ref", "")
+        )
+        fields = {
+            "workstream_id": workstream_id,
+            "title": str(item["title"]),
+            "aliases": [],
+            "goal_and_boundary": str(item["goal_and_boundary"]),
+            "milestone_id": str(item.get("milestone_id", "")),
+            "module_id": str(item.get("module_id", "")),
+            "area": str(item.get("area", "")),
+            "release": str(item.get("release", "")),
+            "planned_start": str(item.get("planned_start", "")),
+            "planned_end": str(item.get("planned_end", "")),
+            "primary_owner_user_id": str(
+                item.get("primary_owner_user_id", "")
+            ),
+            "participant_user_ids": [
+                str(value) for value in item.get("participant_user_ids", [])
+            ],
+            "coordinator_user_ids": [
+                str(value) for value in item.get("coordinator_user_ids", [])
+            ],
+            "dependency_feature_ids": [
+                resolve_ref("feature", value)
+                for value in item.get("dependency_feature_refs", [])
+            ],
+            "business_lifecycle": str(
+                item.get("business_lifecycle", "planned")
+            ),
+            "current_stage_id": str(
+                item.get("current_stage_id", "planning")
+            ),
+            "verification_policy": _progress_feature_policy(item),
+        }
+        changes.append(
+            {
+                "client_ref": client_ref,
+                "target": {
+                    "target_kind": "feature",
+                    "workstream_id": workstream_id,
+                    "feature_id": id_maps["feature"][client_ref],
+                    "work_package_id": "",
+                },
+                "patch": {"change_kind": "upsert", "set_fields": fields},
+            }
+        )
+
+    package_create_allowed = {
+        "client_ref",
+        "parent_feature_ref",
+        "title",
+        "goal_and_boundary",
+        "primary_owner_user_id",
+        "contributor_user_ids",
+        "reviewer_user_ids",
+        "tester_user_ids",
+        "acceptance_owner_user_ids",
+        "dependency_work_package_refs",
+        "required",
+        "business_lifecycle",
+        "current_stage_id",
+        "stage_profile_id",
+        "stages",
+        "planned_start",
+        "planned_end",
+        "bound_development_document_refs",
+        *_PROGRESS_POLICY_INPUT_FIELDS,
+    }
+    for raw in package_creates:
+        item = _progress_require_business_item(
+            raw,
+            allowed=package_create_allowed,
+            required={
+                "client_ref",
+                "parent_feature_ref",
+                "title",
+                "goal_and_boundary",
+                "primary_owner_user_id",
+            },
+            label="work_package_create",
+        )
+        client_ref = str(item["client_ref"])
+        feature_id = resolve_ref("feature", item["parent_feature_ref"])
+        stage_profile = str(item.get("stage_profile_id", "standard_delivery"))
+        if stage_profile not in {"standard_delivery", "custom"}:
+            raise ValueError("work_package_stage_profile_invalid")
+        stages = (
+            _progress_standard_stages()
+            if stage_profile == "standard_delivery"
+            else [dict(value) for value in item.get("stages", [])]
+        )
+        fields: dict[str, Any] = {
+            "title": str(item["title"]),
+            "aliases": [],
+            "goal_and_boundary": str(item["goal_and_boundary"]),
+            "planned_start": str(item.get("planned_start", "")),
+            "planned_end": str(item.get("planned_end", "")),
+            "primary_owner_user_id": str(item["primary_owner_user_id"]),
+            "contributor_user_ids": [
+                str(value) for value in item.get("contributor_user_ids", [])
+            ],
+            "reviewer_user_ids": [
+                str(value) for value in item.get("reviewer_user_ids", [])
+            ],
+            "tester_user_ids": [
+                str(value) for value in item.get("tester_user_ids", [])
+            ],
+            "acceptance_owner_user_ids": [
+                str(value)
+                for value in item.get("acceptance_owner_user_ids", [])
+            ],
+            "dependency_work_package_ids": [
+                resolve_ref("work_package", value)
+                for value in item.get("dependency_work_package_refs", [])
+            ],
+            "required": bool(item.get("required", True)),
+            "business_lifecycle": str(
+                item.get("business_lifecycle", "planned")
+            ),
+            "current_stage_id": str(
+                item.get("current_stage_id", "planning")
+            ),
+            "stages": stages,
+            "bound_development_document_refs": [
+                dict(value)
+                for value in item.get("bound_development_document_refs", [])
+            ],
+        }
+        policy = _progress_work_package_policy(item)
+        if policy is not None:
+            fields["verification_policy"] = policy
+        changes.append(
+            {
+                "client_ref": client_ref,
+                "target": {
+                    "target_kind": "work_package",
+                    "workstream_id": "",
+                    "feature_id": feature_id,
+                    "work_package_id": id_maps["work_package"][client_ref],
+                },
+                "patch": {"change_kind": "upsert", "set_fields": fields},
+            }
+        )
+
+    def compile_updates(
+        items: list[Mapping[str, Any]],
+        *,
+        kind: str,
+        allowed_fields: set[str],
+    ) -> None:
+        for raw in items:
+            item = _progress_require_business_item(
+                raw,
+                allowed={"submission_target_selector", *allowed_fields},
+                required={"submission_target_selector"},
+                label=f"{kind}_update",
+            )
+            selector = validate_public_project_work_target_selector(
+                item["submission_target_selector"]
+            )
+            if str(selector["project_id"]) != project_id:
+                raise ValueError(f"{kind}_update_project_mismatch")
+            fields = {
+                key: utf8_safe_json_value(value)
+                for key, value in item.items()
+                if key != "submission_target_selector"
+            }
+            if "dependency_feature_refs" in fields:
+                fields["dependency_feature_ids"] = [
+                    resolve_ref("feature", value)
+                    for value in fields.pop("dependency_feature_refs")
+                ]
+            if "dependency_work_package_refs" in fields:
+                fields["dependency_work_package_ids"] = [
+                    resolve_ref("work_package", value)
+                    for value in fields.pop("dependency_work_package_refs")
+                ]
+            if kind == "feature" and any(
+                key in fields for key in _PROGRESS_POLICY_INPUT_FIELDS
+            ):
+                fields["verification_policy"] = _progress_feature_policy(fields)
+                for key in _PROGRESS_POLICY_INPUT_FIELDS:
+                    fields.pop(key, None)
+            if kind == "work_package":
+                if "stage_profile_id" in fields:
+                    stage_profile = str(fields.pop("stage_profile_id"))
+                    if stage_profile == "standard_delivery":
+                        fields["stages"] = _progress_standard_stages()
+                    elif stage_profile != "custom":
+                        raise ValueError("work_package_stage_profile_invalid")
+                if any(key in fields for key in _PROGRESS_POLICY_INPUT_FIELDS):
+                    policy = _progress_work_package_policy(fields)
+                    for key in _PROGRESS_POLICY_INPUT_FIELDS:
+                        fields.pop(key, None)
+                    if policy is None:
+                        raise ValueError(
+                            "work_package_update_policy_removal_not_supported"
+                        )
+                    fields["verification_policy"] = policy
+            if not fields:
+                raise ValueError(f"{kind}_update_empty")
+            changes.append(
+                {
+                    "client_ref": "",
+                    "target": {
+                        "target_kind": kind,
+                        "workstream_id": "",
+                        "feature_id": str(selector["feature_id"]),
+                        "work_package_id": (
+                            str(selector["work_package_id"])
+                            if kind == "work_package"
+                            else ""
+                        ),
+                    },
+                    "patch": {"change_kind": "patch", "set_fields": fields},
+                }
+            )
+
+    compile_updates(
+        request["feature_updates"],
+        kind="feature",
+        allowed_fields={
+            "title",
+            "goal_and_boundary",
+            "primary_owner_user_id",
+            "participant_user_ids",
+            "coordinator_user_ids",
+            "dependency_feature_refs",
+            "business_lifecycle",
+            "current_stage_id",
+            "milestone_id",
+            "module_id",
+            "area",
+            "release",
+            "planned_start",
+            "planned_end",
+            *_PROGRESS_POLICY_INPUT_FIELDS,
+        },
+    )
+    compile_updates(
+        request["work_package_updates"],
+        kind="work_package",
+        allowed_fields={
+            "title",
+            "goal_and_boundary",
+            "primary_owner_user_id",
+            "contributor_user_ids",
+            "reviewer_user_ids",
+            "tester_user_ids",
+            "acceptance_owner_user_ids",
+            "dependency_work_package_refs",
+            "required",
+            "business_lifecycle",
+            "current_stage_id",
+            "stage_profile_id",
+            "stages",
+            "planned_start",
+            "planned_end",
+            "bound_development_document_refs",
+            *_PROGRESS_POLICY_INPUT_FIELDS,
+        },
+    )
+    for raw in request["workstream_updates"]:
+        item = _progress_require_business_item(
+            raw,
+            allowed={
+                "workstream_id",
+                "title",
+                "goal_and_boundary",
+                "milestone_id",
+                "planned_start",
+                "planned_end",
+                "business_lifecycle",
+            },
+            required={"workstream_id"},
+            label="workstream_update",
+        )
+        fields = {
+            key: value for key, value in item.items() if key != "workstream_id"
+        }
+        if not fields:
+            raise ValueError("workstream_update_empty")
+        changes.append(
+            {
+                "client_ref": "",
+                "target": {
+                    "target_kind": "workstream",
+                    "workstream_id": str(item["workstream_id"]),
+                    "feature_id": "",
+                    "work_package_id": "",
+                },
+                "patch": {"change_kind": "patch", "set_fields": fields},
+            }
+        )
+    return {"changes": changes, "id_maps": id_maps}
+
+
+def _progress_contribution_is_verification_only(
+    facts: Mapping[str, Any],
+) -> bool:
+    return bool(facts.get("verification_claims")) and not (
+        str(facts.get("observed_stage", "")).strip()
+        or str(facts.get("understanding_delta", "")).strip()
+        or str(facts.get("approach_delta", "")).strip()
+        or str(facts.get("execution_plan_delta", "")).strip()
+        or str(facts.get("progress_delta", "")).strip()
+        or facts.get("blockers")
+        or facts.get("next_actions")
+        or bool(facts.get("completion_claim"))
+    )
+
+
+def _progress_evidence_refs(values: list[str]) -> list[dict[str, Any]]:
+    observed_at = now_iso()
+    return [
+        {
+            "evidence_ref": value,
+            "evidence_kind": "opaque_reference",
+            "digest": sha256_text(value),
+            "observed_at": observed_at,
+            "coverage": [],
+        }
+        for value in dict.fromkeys(values)
+        if value.strip()
+    ]
 
 
 def resource_matches_project(resource: ResourceManifest, project: ProjectRecord) -> bool:

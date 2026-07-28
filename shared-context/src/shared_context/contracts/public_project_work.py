@@ -10,11 +10,26 @@ from .utils import sha256_text, utf8_safe_json_value
 
 PUBLIC_PROJECT_WORK_ROUTE_SCOPE = "public_project_work_progress"
 PUBLIC_PROJECT_WORK_OBSERVATION_SCHEMA = "public_project_work_observation.v1"
+PUBLIC_PROJECT_WORK_CATALOG_TRANSACTION_SCHEMA = (
+    "public_project_work_catalog_transaction.v1"
+)
+PUBLIC_PROJECT_WORK_CONTRIBUTION_COMMAND_SCHEMA = (
+    "public_project_work_contribution_command.v1"
+)
+PUBLIC_PROJECT_WORK_VERIFICATION_COMMAND_SCHEMA = (
+    "public_project_work_verification_command.v1"
+)
+PUBLIC_PROJECT_WORK_PARTICIPATION_COMMAND_SCHEMA = (
+    "public_project_work_participation_command.v1"
+)
+PUBLIC_PROJECT_WORK_APPLICATION_RECEIPT_SCHEMA = (
+    "public_project_work_application_receipt.v1"
+)
+PUBLIC_PROJECT_WORK_PARTICIPATION_PREVIEW_SELECTOR_VERSION = (
+    "public_project_work_participation_preview.v1"
+)
 PUBLIC_PROJECT_WORK_CATALOG_PROPOSAL_SCHEMA = (
     "public_project_work_catalog_proposal.v1"
-)
-PUBLIC_PROJECT_WORK_PARTICIPATION_SCHEMA = (
-    "public_project_work_participation.v1"
 )
 PUBLIC_PROJECT_WORK_SELECTOR_VERSION = "public_project_work_selector.v1"
 PUBLIC_PROJECT_WORK_TARGET_SELECTOR_VERSION = (
@@ -69,7 +84,6 @@ PUBLIC_PROJECT_WORK_ACTIONS = frozenset(
 )
 OBSERVATION_KINDS = frozenset(
     {
-        "catalog_change",
         "work_package_contribution",
         "verification_attestation",
     }
@@ -111,6 +125,8 @@ MAX_PUBLIC_PROJECT_WORK_PAYLOAD_BYTES = 256_000
 MAX_PUBLIC_PROJECT_WORK_TEXT_BYTES = 24_000
 MAX_PUBLIC_PROJECT_WORK_ARRAY_ITEMS = 100
 MAX_PUBLIC_PROJECT_WORK_DEPTH = 8
+MAX_PUBLIC_PROJECT_WORK_PROJECT_ID_BYTES = 192
+MAX_PUBLIC_PROJECT_WORK_CATALOG_CHANGES = 100
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,191}$")
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -202,6 +218,29 @@ class PublicProjectWorkContractError(ValueError):
     pass
 
 
+def validate_public_project_work_project_id(value: Any) -> str:
+    if not isinstance(value, str):
+        raise PublicProjectWorkContractError(
+            "public_project_work_project_id_invalid"
+        )
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise PublicProjectWorkContractError(
+            "public_project_work_project_id_invalid"
+        ) from exc
+    if (
+        not value
+        or value != value.strip()
+        or not value.isprintable()
+        or len(encoded) > MAX_PUBLIC_PROJECT_WORK_PROJECT_ID_BYTES
+    ):
+        raise PublicProjectWorkContractError(
+            "public_project_work_project_id_invalid"
+        )
+    return value
+
+
 def validate_public_project_work_filters(
     value: Mapping[str, Any] | None,
 ) -> dict[str, str]:
@@ -273,6 +312,502 @@ def public_project_work_payload_hash(
     )
 
 
+def validate_public_project_work_catalog_transaction(
+    value: Mapping[str, Any],
+) -> dict[str, Any]:
+    transaction = _mapping(value, "catalog_transaction")
+    _validate_json_bounds(transaction, "catalog_transaction")
+    _assert_no_forbidden_fields(transaction)
+    expected = {
+        "transaction_schema",
+        "command_id",
+        "payload_hash",
+        "project_id",
+        "governed_scope_ref",
+        "expected_acl_version",
+        "observed_scope_lifecycle_epoch",
+        "expected_catalog_revision",
+        "changes",
+        "proposal_acceptance_ids",
+        "proposal_rejections",
+        "dry_run",
+    }
+    _require_exact_fields(
+        transaction, expected, "public_project_work_catalog_transaction"
+    )
+    if (
+        transaction["transaction_schema"]
+        != PUBLIC_PROJECT_WORK_CATALOG_TRANSACTION_SCHEMA
+    ):
+        raise PublicProjectWorkContractError(
+            "public_project_work_catalog_transaction_schema_invalid"
+        )
+    command_id = _string(transaction, "command_id")
+    _safe_id(command_id, "command_id")
+    project_id = validate_public_project_work_project_id(
+        _string(transaction, "project_id")
+    )
+    scope_ref = _nonempty_string(transaction, "governed_scope_ref")
+    if not isinstance(transaction["dry_run"], bool):
+        raise PublicProjectWorkContractError(
+            "public_project_work_catalog_transaction_dry_run_boolean_required"
+        )
+    changes_raw = _list(transaction["changes"], "changes")
+    if len(changes_raw) > MAX_PUBLIC_PROJECT_WORK_CATALOG_CHANGES:
+        raise PublicProjectWorkContractError(
+            "public_project_work_catalog_transaction_changes_too_many"
+        )
+    changes: list[dict[str, Any]] = []
+    client_refs: set[str] = set()
+    for raw in changes_raw:
+        change = _mapping(raw, "catalog_transaction_change")
+        _require_exact_fields(
+            change,
+            {"client_ref", "target", "patch"},
+            "public_project_work_catalog_transaction_change",
+        )
+        client_ref = _bounded_text(
+            change["client_ref"], "client_ref", maximum=192
+        )
+        if client_ref:
+            _safe_id(client_ref, "client_ref")
+            if client_ref in client_refs:
+                raise PublicProjectWorkContractError(
+                    "public_project_work_catalog_transaction_client_ref_duplicate"
+                )
+            client_refs.add(client_ref)
+        target = validate_catalog_target(change["target"])
+        changes.append(
+            {
+                "client_ref": client_ref,
+                "target": target,
+                "patch": validate_catalog_patch(
+                    change["patch"], target_kind=target["target_kind"]
+                ),
+            }
+        )
+    acceptance_ids = _string_list(
+        transaction["proposal_acceptance_ids"],
+        "proposal_acceptance_ids",
+    )
+    for proposal_id in acceptance_ids:
+        _safe_id(proposal_id, "proposal_acceptance_id")
+    proposal_rejections: list[dict[str, str]] = []
+    rejection_ids: set[str] = set()
+    for raw in _list(transaction["proposal_rejections"], "proposal_rejections"):
+        rejection = _mapping(raw, "proposal_rejection")
+        _require_exact_fields(
+            rejection,
+            {"proposal_id", "reason"},
+            "public_project_work_proposal_rejection",
+        )
+        proposal_id = _string(rejection, "proposal_id")
+        _safe_id(proposal_id, "proposal_id")
+        if proposal_id in rejection_ids:
+            raise PublicProjectWorkContractError(
+                "public_project_work_proposal_rejection_duplicate"
+            )
+        rejection_ids.add(proposal_id)
+        proposal_rejections.append(
+            {
+                "proposal_id": proposal_id,
+                "reason": _bounded_text(
+                    rejection["reason"], "reason", maximum=2_000
+                ),
+            }
+        )
+    if set(acceptance_ids).intersection(rejection_ids):
+        raise PublicProjectWorkContractError(
+            "public_project_work_proposal_decision_conflict"
+        )
+    if not changes and not acceptance_ids and not proposal_rejections:
+        raise PublicProjectWorkContractError(
+            "public_project_work_catalog_transaction_change_required"
+        )
+    _validate_payload_hash(transaction)
+    return {
+        **_json_clone(transaction),
+        "command_id": command_id,
+        "project_id": project_id,
+        "governed_scope_ref": scope_ref,
+        "expected_acl_version": _positive_int(
+            transaction, "expected_acl_version"
+        ),
+        "observed_scope_lifecycle_epoch": _positive_int(
+            transaction, "observed_scope_lifecycle_epoch"
+        ),
+        "expected_catalog_revision": _nonnegative_int(
+            transaction, "expected_catalog_revision"
+        ),
+        "changes": changes,
+        "proposal_acceptance_ids": sorted(set(acceptance_ids)),
+        "proposal_rejections": proposal_rejections,
+        "dry_run": bool(transaction["dry_run"]),
+    }
+
+
+def validate_public_project_work_contribution_command(
+    value: Mapping[str, Any],
+) -> dict[str, Any]:
+    command = _mapping(value, "contribution_command")
+    _validate_json_bounds(command, "contribution_command")
+    _assert_no_forbidden_fields(command)
+    expected = {
+        "command_schema",
+        "command_id",
+        "payload_hash",
+        "project_id",
+        "governed_scope_ref",
+        "expected_acl_version",
+        "observed_scope_lifecycle_epoch",
+        "catalog_revision",
+        "target_selector",
+        "contributor_role",
+        "observed_stage",
+        "understanding_delta",
+        "approach_delta",
+        "execution_plan_delta",
+        "progress_delta",
+        "blocker_delta",
+        "next_action_delta",
+        "completion_claim",
+        "verification_claim",
+        "evidence_refs",
+    }
+    _require_exact_fields(
+        command, expected, "public_project_work_contribution_command"
+    )
+    if (
+        command["command_schema"]
+        != PUBLIC_PROJECT_WORK_CONTRIBUTION_COMMAND_SCHEMA
+    ):
+        raise PublicProjectWorkContractError(
+            "public_project_work_contribution_command_schema_invalid"
+        )
+    command_id = _string(command, "command_id")
+    _safe_id(command_id, "command_id")
+    project_id = validate_public_project_work_project_id(
+        _string(command, "project_id")
+    )
+    target = validate_public_project_work_target_selector(
+        command["target_selector"]
+    )
+    _require_target_project(target, project_id)
+    if not target["work_package_id"]:
+        raise PublicProjectWorkContractError(
+            "public_project_work_contribution_work_package_required"
+        )
+    role = _string(command, "contributor_role")
+    if role not in CONTRIBUTOR_ROLES:
+        raise PublicProjectWorkContractError(
+            "public_project_work_contributor_role_invalid"
+        )
+    result = _json_clone(command)
+    for field in (
+        "observed_stage",
+        "understanding_delta",
+        "approach_delta",
+        "execution_plan_delta",
+        "progress_delta",
+        "blocker_delta",
+        "next_action_delta",
+        "verification_claim",
+    ):
+        result[field] = _bounded_text(command[field], field)
+    if not isinstance(command["completion_claim"], bool):
+        raise PublicProjectWorkContractError(
+            "public_project_work_completion_claim_boolean_required"
+        )
+    result["completion_claim"] = bool(command["completion_claim"])
+    result["evidence_refs"] = validate_evidence_refs(command["evidence_refs"])
+    if role in {"tester", "acceptance_owner"} and (
+        not result["verification_claim"].strip()
+        or result["observed_stage"].strip()
+        or result["completion_claim"]
+        or any(
+            result[field].strip()
+            for field in (
+                "understanding_delta",
+                "approach_delta",
+                "execution_plan_delta",
+                "progress_delta",
+                "blocker_delta",
+                "next_action_delta",
+            )
+        )
+    ):
+        raise PublicProjectWorkContractError(
+            "public_project_work_verification_only_contribution_required"
+        )
+    if not (
+        result["observed_stage"].strip()
+        or result["completion_claim"]
+        or result["evidence_refs"]
+        or any(
+            result[field].strip()
+            for field in (
+                "understanding_delta",
+                "approach_delta",
+                "execution_plan_delta",
+                "progress_delta",
+                "blocker_delta",
+                "next_action_delta",
+                "verification_claim",
+            )
+        )
+    ):
+        raise PublicProjectWorkContractError(
+            "public_project_work_contribution_fact_required"
+        )
+    _validate_payload_hash(command)
+    return {
+        **result,
+        "command_id": command_id,
+        "project_id": project_id,
+        "governed_scope_ref": _nonempty_string(
+            command, "governed_scope_ref"
+        ),
+        "expected_acl_version": _positive_int(
+            command, "expected_acl_version"
+        ),
+        "observed_scope_lifecycle_epoch": _positive_int(
+            command, "observed_scope_lifecycle_epoch"
+        ),
+        "catalog_revision": _positive_int(command, "catalog_revision"),
+        "target_selector": target,
+        "contributor_role": role,
+    }
+
+
+def validate_public_project_work_verification_command(
+    value: Mapping[str, Any],
+) -> dict[str, Any]:
+    command = _mapping(value, "verification_command")
+    _validate_json_bounds(command, "verification_command")
+    _assert_no_forbidden_fields(command)
+    expected = {
+        "command_schema",
+        "command_id",
+        "payload_hash",
+        "project_id",
+        "governed_scope_ref",
+        "expected_acl_version",
+        "observed_scope_lifecycle_epoch",
+        "catalog_revision",
+        "expected_verification_revision",
+        "target_selector",
+        "attestation_action",
+        "supersedes_attestation_id",
+        "check_results",
+        "delivery_subject",
+        "result_source_ref",
+    }
+    _require_exact_fields(
+        command, expected, "public_project_work_verification_command"
+    )
+    if (
+        command["command_schema"]
+        != PUBLIC_PROJECT_WORK_VERIFICATION_COMMAND_SCHEMA
+    ):
+        raise PublicProjectWorkContractError(
+            "public_project_work_verification_command_schema_invalid"
+        )
+    command_id = _string(command, "command_id")
+    _safe_id(command_id, "command_id")
+    project_id = validate_public_project_work_project_id(
+        _string(command, "project_id")
+    )
+    target = validate_public_project_work_target_selector(
+        command["target_selector"]
+    )
+    _require_target_project(target, project_id)
+    action = _string(command, "attestation_action")
+    if action not in {"attest", "withdraw"}:
+        raise PublicProjectWorkContractError(
+            "public_project_work_attestation_action_invalid"
+        )
+    supersedes = _bounded_text(
+        command["supersedes_attestation_id"],
+        "supersedes_attestation_id",
+        maximum=192,
+    )
+    if action == "withdraw" and not supersedes:
+        raise PublicProjectWorkContractError(
+            "public_project_work_withdrawal_target_required"
+        )
+    if supersedes:
+        _safe_id(supersedes, "supersedes_attestation_id")
+    checks = validate_verification_check_results(
+        command["check_results"], allow_empty=action == "withdraw"
+    )
+    delivery = _mapping(command["delivery_subject"], "delivery_subject")
+    _require_exact_fields(
+        delivery,
+        {
+            "subject_kind",
+            "subject_id",
+            "subject_revision",
+            "subject_digest",
+            "source_system",
+        },
+        "public_project_work_delivery_subject_command",
+    )
+    normalized_delivery = {
+        "subject_kind": _bounded_text(
+            delivery["subject_kind"], "subject_kind", maximum=128
+        ),
+        "subject_id": _bounded_text(
+            delivery["subject_id"], "subject_id", maximum=512
+        ),
+        "subject_revision": _bounded_text(
+            delivery["subject_revision"], "subject_revision", maximum=512
+        ),
+        "subject_digest": _digest_or_empty(
+            delivery["subject_digest"], "subject_digest"
+        ),
+        "source_system": _bounded_text(
+            delivery["source_system"], "source_system", maximum=128
+        ),
+    }
+    if action == "attest":
+        if normalized_delivery["subject_kind"] not in DELIVERY_SUBJECT_KINDS:
+            raise PublicProjectWorkContractError(
+                "public_project_work_delivery_subject_kind_invalid"
+            )
+        for field in (
+            "subject_id",
+            "subject_revision",
+            "source_system",
+        ):
+            if not normalized_delivery[field]:
+                raise PublicProjectWorkContractError(
+                    f"public_project_work_{field}_required"
+                )
+            if field == "subject_id" and _looks_like_absolute_path(
+                normalized_delivery[field]
+            ):
+                raise PublicProjectWorkContractError(
+                    "public_project_work_subject_id_local_path_forbidden"
+                )
+    elif any(normalized_delivery.values()):
+        raise PublicProjectWorkContractError(
+            "public_project_work_withdrawal_delivery_subject_forbidden"
+        )
+    result_source_ref = _bounded_text(
+        command["result_source_ref"], "result_source_ref", maximum=512
+    )
+    if action == "attest" and (
+        not result_source_ref or _looks_like_absolute_path(result_source_ref)
+    ):
+        raise PublicProjectWorkContractError(
+            "public_project_work_result_source_ref_invalid"
+        )
+    if action == "withdraw" and result_source_ref:
+        raise PublicProjectWorkContractError(
+            "public_project_work_withdrawal_result_source_forbidden"
+        )
+    _validate_payload_hash(command)
+    return {
+        **_json_clone(command),
+        "command_id": command_id,
+        "project_id": project_id,
+        "governed_scope_ref": _nonempty_string(
+            command, "governed_scope_ref"
+        ),
+        "expected_acl_version": _positive_int(
+            command, "expected_acl_version"
+        ),
+        "observed_scope_lifecycle_epoch": _positive_int(
+            command, "observed_scope_lifecycle_epoch"
+        ),
+        "catalog_revision": _positive_int(command, "catalog_revision"),
+        "expected_verification_revision": _nonnegative_int(
+            command, "expected_verification_revision"
+        ),
+        "target_selector": target,
+        "attestation_action": action,
+        "supersedes_attestation_id": supersedes,
+        "check_results": checks,
+        "delivery_subject": normalized_delivery,
+        "result_source_ref": result_source_ref,
+    }
+
+
+def validate_public_project_work_participation_command(
+    value: Mapping[str, Any],
+) -> dict[str, Any]:
+    command = _mapping(value, "participation_command")
+    _validate_json_bounds(command, "participation_command")
+    _assert_no_forbidden_fields(command)
+    expected = {
+        "command_schema",
+        "command_id",
+        "payload_hash",
+        "project_id",
+        "governed_scope_ref",
+        "expected_acl_version",
+        "observed_scope_lifecycle_epoch",
+        "participation_mode",
+        "allowed_attention_modes",
+        "expected_grant_revision",
+    }
+    _require_exact_fields(
+        command, expected, "public_project_work_participation_command"
+    )
+    if (
+        command["command_schema"]
+        != PUBLIC_PROJECT_WORK_PARTICIPATION_COMMAND_SCHEMA
+    ):
+        raise PublicProjectWorkContractError(
+            "public_project_work_participation_command_schema_invalid"
+        )
+    command_id = _string(command, "command_id")
+    _safe_id(command_id, "command_id")
+    project_id = validate_public_project_work_project_id(
+        _string(command, "project_id")
+    )
+    mode = _string(command, "participation_mode")
+    if mode not in PARTICIPATION_MODES:
+        raise PublicProjectWorkContractError(
+            "public_project_work_participation_mode_invalid"
+        )
+    attention_modes = _string_list(
+        command["allowed_attention_modes"], "allowed_attention_modes"
+    )
+    if not set(attention_modes).issubset(ATTENTION_MODES):
+        raise PublicProjectWorkContractError(
+            "public_project_work_attention_mode_invalid"
+        )
+    if mode != "background_contribution" and attention_modes:
+        raise PublicProjectWorkContractError(
+            "public_project_work_attention_modes_require_background"
+        )
+    if mode == "background_contribution" and not attention_modes:
+        raise PublicProjectWorkContractError(
+            "public_project_work_background_attention_mode_required"
+        )
+    _validate_payload_hash(command)
+    return {
+        **_json_clone(command),
+        "command_id": command_id,
+        "project_id": project_id,
+        "governed_scope_ref": _nonempty_string(
+            command, "governed_scope_ref"
+        ),
+        "expected_acl_version": _positive_int(
+            command, "expected_acl_version"
+        ),
+        "observed_scope_lifecycle_epoch": _positive_int(
+            command, "observed_scope_lifecycle_epoch"
+        ),
+        "participation_mode": mode,
+        "allowed_attention_modes": sorted(set(attention_modes)),
+        "expected_grant_revision": _nonnegative_int(
+            command, "expected_grant_revision"
+        ),
+    }
+
+
 def validate_public_project_work_observation(
     value: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -295,13 +830,6 @@ def validate_public_project_work_observation(
         "observed_scope_lifecycle_epoch",
     }
     branch_fields = {
-        "catalog_change": {
-            "expected_catalog_revision",
-            "source_proposal_id",
-            "target",
-            "patch",
-            "source",
-        },
         "work_package_contribution": {
             "catalog_revision",
             "target_selector",
@@ -340,33 +868,16 @@ def validate_public_project_work_observation(
             "public_project_work_observation_schema_invalid"
         )
     _safe_id(_string(observation, "observation_id"), "observation_id")
-    _safe_id(_string(observation, "project_id"), "project_id")
+    validate_public_project_work_project_id(
+        _string(observation, "project_id")
+    )
     _nonempty_string(observation, "governed_scope_ref")
     _positive_int(observation, "expected_acl_version")
     _positive_int(observation, "observed_scope_lifecycle_epoch")
     _validate_payload_hash(observation)
 
     result = _json_clone(observation)
-    if kind == "catalog_change":
-        result["expected_catalog_revision"] = _nonnegative_int(
-            observation, "expected_catalog_revision"
-        )
-        result["source_proposal_id"] = _bounded_text(
-            observation["source_proposal_id"],
-            "source_proposal_id",
-            maximum=192,
-        )
-        if result["source_proposal_id"]:
-            _safe_id(result["source_proposal_id"], "source_proposal_id")
-        result["target"] = validate_catalog_target(observation["target"])
-        result["patch"] = validate_catalog_patch(
-            observation["patch"],
-            target_kind=result["target"]["target_kind"],
-        )
-        result["source"] = validate_public_project_work_source(
-            observation["source"]
-        )
-    elif kind == "work_package_contribution":
+    if kind == "work_package_contribution":
         result["catalog_revision"] = _positive_int(
             observation, "catalog_revision"
         )
@@ -589,7 +1100,7 @@ def validate_work_catalog_proposal(value: Mapping[str, Any]) -> dict[str, Any]:
             "public_project_work_catalog_proposal_schema_invalid"
         )
     _safe_id(_string(proposal, "proposal_id"), "proposal_id")
-    _safe_id(_string(proposal, "project_id"), "project_id")
+    validate_public_project_work_project_id(_string(proposal, "project_id"))
     _nonempty_string(proposal, "governed_scope_ref")
     _positive_int(proposal, "expected_acl_version")
     _positive_int(proposal, "observed_scope_lifecycle_epoch")
@@ -701,68 +1212,6 @@ def validate_work_catalog_proposal(value: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def validate_progress_participation_change(
-    value: Mapping[str, Any],
-) -> dict[str, Any]:
-    change = _mapping(value, "participation")
-    _validate_json_bounds(change, "participation")
-    _assert_no_forbidden_fields(change)
-    expected = {
-        "participation_schema",
-        "project_id",
-        "governed_scope_ref",
-        "expected_acl_version",
-        "observed_scope_lifecycle_epoch",
-        "participation_mode",
-        "allowed_attention_modes",
-        "expected_grant_revision",
-    }
-    _require_exact_fields(change, expected, "progress_participation")
-    if change["participation_schema"] != PUBLIC_PROJECT_WORK_PARTICIPATION_SCHEMA:
-        raise PublicProjectWorkContractError(
-            "public_project_work_participation_schema_invalid"
-        )
-    project_id = _string(change, "project_id")
-    _safe_id(project_id, "project_id")
-    scope_ref = _nonempty_string(change, "governed_scope_ref")
-    mode = _string(change, "participation_mode")
-    if mode not in PARTICIPATION_MODES:
-        raise PublicProjectWorkContractError(
-            "public_project_work_participation_mode_invalid"
-        )
-    attention_modes = _string_list(
-        change["allowed_attention_modes"], "allowed_attention_modes"
-    )
-    if not set(attention_modes).issubset(ATTENTION_MODES):
-        raise PublicProjectWorkContractError(
-            "public_project_work_attention_mode_invalid"
-        )
-    if mode != "background_contribution" and attention_modes:
-        raise PublicProjectWorkContractError(
-            "public_project_work_attention_modes_require_background"
-        )
-    if mode == "background_contribution" and not attention_modes:
-        raise PublicProjectWorkContractError(
-            "public_project_work_background_attention_mode_required"
-        )
-    return {
-        **_json_clone(change),
-        "project_id": project_id,
-        "governed_scope_ref": scope_ref,
-        "expected_acl_version": _positive_int(
-            change, "expected_acl_version"
-        ),
-        "observed_scope_lifecycle_epoch": _positive_int(
-            change, "observed_scope_lifecycle_epoch"
-        ),
-        "participation_mode": mode,
-        "allowed_attention_modes": sorted(set(attention_modes)),
-        "expected_grant_revision": _nonnegative_int(
-            change, "expected_grant_revision"
-        ),
-    }
-
-
 def validate_public_project_work_target_selector(
     value: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -775,9 +1224,11 @@ def validate_public_project_work_target_selector(
             "public_project_work_target_selector_version_invalid"
         )
     result = _json_clone(selector)
-    for field in ("project_id", "feature_id"):
-        result[field] = _string(selector, field)
-        _safe_id(result[field], field)
+    result["project_id"] = validate_public_project_work_project_id(
+        _string(selector, "project_id")
+    )
+    result["feature_id"] = _string(selector, "feature_id")
+    _safe_id(result["feature_id"], "feature_id")
     result["work_package_id"] = _bounded_text(
         selector["work_package_id"], "work_package_id", maximum=192
     )
@@ -811,8 +1262,9 @@ def validate_public_project_work_selector(
             "public_project_work_selector_object_kind_invalid"
         )
     result["object_kind"] = kind
-    project_id = _string(selector, "project_id")
-    _safe_id(project_id, "project_id")
+    project_id = validate_public_project_work_project_id(
+        _string(selector, "project_id")
+    )
     if expected_project_id and project_id != expected_project_id:
         raise PublicProjectWorkContractError(
             "public_project_work_selector_project_mismatch"
@@ -1758,14 +2210,19 @@ __all__ = [
     "DELIVERY_SUBJECT_KINDS",
     "OBSERVATION_KINDS",
     "PARTICIPATION_MODES",
+    "PUBLIC_PROJECT_WORK_APPLICATION_RECEIPT_SCHEMA",
     "PUBLIC_PROJECT_WORK_ACTIONS",
+    "PUBLIC_PROJECT_WORK_CATALOG_TRANSACTION_SCHEMA",
     "PUBLIC_PROJECT_WORK_CATALOG_PROPOSAL_SCHEMA",
+    "PUBLIC_PROJECT_WORK_CONTRIBUTION_COMMAND_SCHEMA",
     "PUBLIC_PROJECT_WORK_OBSERVATION_SCHEMA",
-    "PUBLIC_PROJECT_WORK_PARTICIPATION_SCHEMA",
+    "PUBLIC_PROJECT_WORK_PARTICIPATION_COMMAND_SCHEMA",
+    "PUBLIC_PROJECT_WORK_PARTICIPATION_PREVIEW_SELECTOR_VERSION",
     "PUBLIC_PROJECT_WORK_ROUTE_SCOPE",
     "PUBLIC_PROJECT_WORK_QUERY_FILTER_FIELDS",
     "PUBLIC_PROJECT_WORK_SELECTOR_VERSION",
     "PUBLIC_PROJECT_WORK_TARGET_SELECTOR_VERSION",
+    "PUBLIC_PROJECT_WORK_VERIFICATION_COMMAND_SCHEMA",
     "PublicProjectWorkContractError",
     "catalog_proposal_formal_missing_fields",
     "catalog_proposal_missing_fact",
@@ -1775,12 +2232,15 @@ __all__ = [
     "validate_bound_development_document_refs",
     "validate_delivery_subject_selector",
     "validate_evidence_refs",
-    "validate_progress_participation_change",
+    "validate_public_project_work_catalog_transaction",
+    "validate_public_project_work_contribution_command",
     "validate_public_project_work_filters",
     "validate_public_project_work_observation",
+    "validate_public_project_work_participation_command",
     "validate_public_project_work_selector",
     "validate_public_project_work_source",
     "validate_public_project_work_target_selector",
+    "validate_public_project_work_verification_command",
     "validate_verification_policy",
     "validate_work_package_stages",
     "validate_work_catalog_proposal",

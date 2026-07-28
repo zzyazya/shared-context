@@ -2,7 +2,7 @@
   "version": 1,
   "central": {
     "enabled": true,
-    "url": "http://10.3.151.53:8766",
+    "url": "http://10.3.151.93:8766",
     "token": "shared-context-local-trial"
   },
   "owner_endpoint": {

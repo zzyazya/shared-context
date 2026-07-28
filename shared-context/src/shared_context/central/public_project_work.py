@@ -24,15 +24,22 @@ from ..contracts.http_server import HttpConflictError
 from ..contracts.models import ProjectRecord
 from ..contracts.paths import ContextPaths
 from ..contracts.public_project_work import (
+    PUBLIC_PROJECT_WORK_APPLICATION_RECEIPT_SCHEMA,
+    PUBLIC_PROJECT_WORK_OBSERVATION_SCHEMA,
     PUBLIC_PROJECT_WORK_ROUTE_SCOPE,
     PUBLIC_PROJECT_WORK_SELECTOR_VERSION,
     PUBLIC_PROJECT_WORK_TARGET_SELECTOR_VERSION,
     PublicProjectWorkContractError,
-    validate_progress_participation_change,
+    public_project_work_payload_hash,
+    validate_public_project_work_catalog_transaction,
+    validate_public_project_work_contribution_command,
     validate_public_project_work_filters,
     validate_public_project_work_observation,
+    validate_public_project_work_participation_command,
+    validate_public_project_work_project_id,
     validate_public_project_work_selector,
     validate_public_project_work_target_selector,
+    validate_public_project_work_verification_command,
     validate_work_catalog_proposal,
 )
 from ..contracts.query import bounded_search_query_terms, sparse_search_document_terms
@@ -56,7 +63,6 @@ PUBLIC_PROJECT_WORK_MERGE_LEASE_SECONDS = 300
 PUBLIC_PROJECT_WORK_PROJECTION_LEASE_SECONDS = 120
 PUBLIC_PROJECT_WORK_PROPOSAL_TTL_SECONDS = 30 * 24 * 60 * 60
 PUBLIC_PROJECT_WORK_MAX_FUTURE_CLOCK_SKEW_SECONDS = 5 * 60
-_SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,191}$")
 _TERMINAL_CATALOG_LIFECYCLES = frozenset(
     {"cancelled", "superseded", "archived"}
 )
@@ -1169,6 +1175,29 @@ class PublicProjectWorkService:
             raise PublicProjectWorkStaleError(
                 "public_project_work_context_scope_changed"
             )
+        project_role = self._project_role(principal, project)
+        is_member = (
+            principal.user_id in set(project.member_user_ids)
+            or project_role == "maintainer"
+        )
+        principal_capabilities = {
+            "current_roles": [project_role],
+            "can_read": True,
+            "can_manage_catalog": project_role == "maintainer",
+            "can_contribute": is_member,
+            "can_verify": is_member,
+            "can_manage_own_participation": True,
+        }
+        allowed_next_actions = ["query_project_work"]
+        if items:
+            allowed_next_actions.append("read_exact_work_item")
+        if principal_capabilities["can_manage_catalog"]:
+            allowed_next_actions.append("apply_catalog_transaction")
+        if principal_capabilities["can_contribute"]:
+            allowed_next_actions.append("submit_contribution")
+        if principal_capabilities["can_verify"]:
+            allowed_next_actions.append("submit_verification")
+        allowed_next_actions.append("preview_participation_change")
         return {
             "status": (
                 "partial" if projection_pending else "ok"
@@ -1177,7 +1206,7 @@ class PublicProjectWorkService:
             "project": {
                 "project_id": project.project_id,
                 "display_name": project.display_name,
-                "role": self._project_role(principal, project),
+                "role": project_role,
                 "governed_scope_ref": scope.scope_ref,
                 "acl_version": scope.acl_version,
                 "lifecycle_epoch": scope.lifecycle_epoch,
@@ -1192,125 +1221,400 @@ class PublicProjectWorkService:
             "participation": self._participation_status(
                 principal.user_id, project_id
             ),
+            "principal_capabilities": principal_capabilities,
+            "catalog_command_defaults": {
+                "stage_profiles": ["standard_delivery", "custom"],
+                "default_stage_profile_id": "standard_delivery",
+                "feature_verification_profiles": [
+                    "derived_required_work_packages",
+                    "additional_required_checks",
+                ],
+                "default_feature_verification_profile_id": (
+                    "derived_required_work_packages"
+                ),
+                "work_package_verification_profiles": [
+                    "",
+                    "implementation_test_acceptance",
+                    "custom",
+                ],
+                "default_work_package_verification_profile_id": (
+                    "implementation_test_acceptance"
+                ),
+                "catalog_business_lifecycles": [
+                    "planned",
+                    "active",
+                    "paused",
+                    "cancelled",
+                    "superseded",
+                    "archived",
+                ],
+            },
+            "command_limits": {
+                "max_catalog_changes": 100,
+                "max_array_items": 100,
+                "max_payload_bytes": 256_000,
+            },
+            "allowed_next_actions": allowed_next_actions,
             **assistant_guidance,
         }
 
-    def submit_observation(
+    def apply_catalog_transaction(
         self,
         principal: AuthenticatedPrincipal,
-        observation: Mapping[str, Any],
+        transaction: Mapping[str, Any],
     ) -> dict[str, Any]:
         with self.scope_directory.store.lock():
-            return self._submit_observation_locked(principal, observation)
+            value = validate_public_project_work_catalog_transaction(
+                transaction
+            )
+            project, scope = self._authorize_project(
+                principal,
+                str(value["project_id"]),
+                action="manage_project_work_catalog",
+                expected_scope_ref=str(value["governed_scope_ref"]),
+                expected_acl_version=int(value["expected_acl_version"]),
+                expected_lifecycle_epoch=int(
+                    value["observed_scope_lifecycle_epoch"]
+                ),
+            )
+            self._ensure_project_state(project, scope)
+            return self._apply_catalog_transaction_locked(
+                principal, project, value
+            )
 
-    def _submit_observation_locked(
+    def submit_contribution_command(
         self,
         principal: AuthenticatedPrincipal,
-        observation: Mapping[str, Any],
+        command: Mapping[str, Any],
     ) -> dict[str, Any]:
-        value = validate_public_project_work_observation(observation)
-        _assert_ingress_timestamps_not_future(value)
-        kind = str(value["observation_kind"])
-        if kind in {"catalog_change", "work_package_contribution"} and str(
-            value["source"]["source_kind"]
-        ) != "authenticated_mcp":
-            raise PublicProjectWorkAuthorizationError(
-                "public_project_work_foreground_authenticated_mcp_required"
+        with self.scope_directory.store.lock():
+            value = validate_public_project_work_contribution_command(command)
+            project, scope = self._authorize_project(
+                principal,
+                str(value["project_id"]),
+                action="contribute_project_work",
+                expected_scope_ref=str(value["governed_scope_ref"]),
+                expected_acl_version=int(value["expected_acl_version"]),
+                expected_lifecycle_epoch=int(
+                    value["observed_scope_lifecycle_epoch"]
+                ),
             )
-        action = {
-            "catalog_change": "manage_project_work_catalog",
-            "work_package_contribution": "contribute_project_work",
-            "verification_attestation": "verify_project_work",
-        }[kind]
-        project, scope = self._authorize_project(
-            principal,
-            str(value["project_id"]),
-            action=action,
-            expected_scope_ref=str(value["governed_scope_ref"]),
-            expected_acl_version=int(value["expected_acl_version"]),
-            expected_lifecycle_epoch=int(
-                value["observed_scope_lifecycle_epoch"]
-            ),
-        )
-        self._ensure_project_state(project, scope)
-        if kind == "catalog_change":
-            return self._submit_catalog_change(principal, project, value)
-        if kind == "work_package_contribution":
+            self._ensure_project_state(project, scope)
+            observation = self._contribution_command_observation(value)
             return self._submit_contribution(
-                principal, project, value, background=False
+                principal,
+                project,
+                observation,
+                background=False,
+                application_command=value,
             )
-        return self._submit_verification(principal, project, value)
 
-    def set_participation(
+    def submit_verification_command(
         self,
         principal: AuthenticatedPrincipal,
-        change: Mapping[str, Any],
+        command: Mapping[str, Any],
     ) -> dict[str, Any]:
         with self.scope_directory.store.lock():
-            return self._set_participation_locked(principal, change)
+            value = validate_public_project_work_verification_command(command)
+            project, scope = self._authorize_project(
+                principal,
+                str(value["project_id"]),
+                action="verify_project_work",
+                expected_scope_ref=str(value["governed_scope_ref"]),
+                expected_acl_version=int(value["expected_acl_version"]),
+                expected_lifecycle_epoch=int(
+                    value["observed_scope_lifecycle_epoch"]
+                ),
+            )
+            self._ensure_project_state(project, scope)
+            observation = self._verification_command_observation(value)
+            return self._submit_verification(
+                principal,
+                project,
+                observation,
+                application_command=value,
+            )
 
-    def _set_participation_locked(
+    def set_participation_command(
         self,
         principal: AuthenticatedPrincipal,
-        change: Mapping[str, Any],
+        command: Mapping[str, Any],
     ) -> dict[str, Any]:
-        value = validate_progress_participation_change(change)
-        project, scope = self._authorize_project(
-            principal,
-            str(value["project_id"]),
-            action="manage_progress_participation",
-            expected_scope_ref=str(value["governed_scope_ref"]),
-            expected_acl_version=int(value["expected_acl_version"]),
-            expected_lifecycle_epoch=int(
-                value["observed_scope_lifecycle_epoch"]
+        with self.scope_directory.store.lock():
+            value = validate_public_project_work_participation_command(command)
+            project, scope = self._authorize_project(
+                principal,
+                str(value["project_id"]),
+                action="manage_progress_participation",
+                expected_scope_ref=str(value["governed_scope_ref"]),
+                expected_acl_version=int(value["expected_acl_version"]),
+                expected_lifecycle_epoch=int(
+                    value["observed_scope_lifecycle_epoch"]
+                ),
+            )
+            self._ensure_project_state(project, scope)
+            return self._set_participation_command_locked(
+                principal, project, scope, value
+            )
+
+    @staticmethod
+    def _contribution_command_observation(
+        command: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        occurred_at = now_iso()
+        observation: dict[str, Any] = {
+            "observation_schema": PUBLIC_PROJECT_WORK_OBSERVATION_SCHEMA,
+            "observation_kind": "work_package_contribution",
+            "observation_id": str(command["command_id"]),
+            "payload_hash": "",
+            "project_id": str(command["project_id"]),
+            "governed_scope_ref": str(command["governed_scope_ref"]),
+            "expected_acl_version": int(command["expected_acl_version"]),
+            "observed_scope_lifecycle_epoch": int(
+                command["observed_scope_lifecycle_epoch"]
             ),
+            "catalog_revision": int(command["catalog_revision"]),
+            "target_selector": _json_clone(command["target_selector"]),
+            "contributor_role": str(command["contributor_role"]),
+            "observed_stage": str(command["observed_stage"]),
+            "understanding_delta": str(command["understanding_delta"]),
+            "approach_delta": str(command["approach_delta"]),
+            "execution_plan_delta": str(command["execution_plan_delta"]),
+            "progress_delta": str(command["progress_delta"]),
+            "blocker_delta": str(command["blocker_delta"]),
+            "next_action_delta": str(command["next_action_delta"]),
+            "completion_claim": bool(command["completion_claim"]),
+            "verification_claim": str(command["verification_claim"]),
+            "evidence_refs": _json_clone(command["evidence_refs"]),
+            "source": {
+                "source_kind": "authenticated_mcp",
+                "source_id": f"mcp-command:{command['command_id']}",
+                "source_revision": str(command["command_id"]),
+                "source_hash": str(command["payload_hash"]),
+                "occurred_at": occurred_at,
+                "risk_flags": [],
+            },
+        }
+        observation["payload_hash"] = public_project_work_payload_hash(
+            observation
         )
-        self._ensure_project_state(project, scope)
+        return validate_public_project_work_observation(observation)
+
+    def _verification_command_observation(
+        self,
+        command: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        occurred_at = now_iso()
+        action = str(command["attestation_action"])
+        if action == "withdraw":
+            with closing(self.store.connect()) as db:
+                prior = db.execute(
+                    """SELECT delivery_subject_json
+                       FROM verification_attestations
+                       WHERE attestation_id=? AND project_id=?""",
+                    (
+                        str(command["supersedes_attestation_id"]),
+                        str(command["project_id"]),
+                    ),
+                ).fetchone()
+            if prior is None:
+                raise PublicProjectWorkConflictError(
+                    "public_project_work_superseded_attestation_not_found"
+                )
+            delivery_subject = json.loads(
+                str(prior["delivery_subject_json"])
+            )
+        else:
+            delivery_subject = {
+                **_json_clone(command["delivery_subject"]),
+                "observed_at": occurred_at,
+            }
+        observation: dict[str, Any] = {
+            "observation_schema": PUBLIC_PROJECT_WORK_OBSERVATION_SCHEMA,
+            "observation_kind": "verification_attestation",
+            "observation_id": str(command["command_id"]),
+            "payload_hash": "",
+            "project_id": str(command["project_id"]),
+            "governed_scope_ref": str(command["governed_scope_ref"]),
+            "expected_acl_version": int(command["expected_acl_version"]),
+            "observed_scope_lifecycle_epoch": int(
+                command["observed_scope_lifecycle_epoch"]
+            ),
+            "catalog_revision": int(command["catalog_revision"]),
+            "expected_verification_revision": int(
+                command["expected_verification_revision"]
+            ),
+            "target_selector": _json_clone(command["target_selector"]),
+            "attestation_action": action,
+            "supersedes_attestation_id": str(
+                command["supersedes_attestation_id"]
+            ),
+            "check_results": _json_clone(command["check_results"]),
+            "delivery_subject_selector": delivery_subject,
+            "result_source": {
+                "source_kind": "authenticated_mcp_attestation",
+                "source_ref": (
+                    str(command["result_source_ref"])
+                    if action == "attest"
+                    else f"withdraw-command:{command['command_id']}"
+                ),
+            },
+            "occurred_at": occurred_at,
+        }
+        observation["payload_hash"] = public_project_work_payload_hash(
+            observation
+        )
+        return validate_public_project_work_observation(observation)
+
+    def _submit_internal_observation(
+        self,
+        principal: AuthenticatedPrincipal,
+        observation: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        with self.scope_directory.store.lock():
+            value = validate_public_project_work_observation(observation)
+            _assert_ingress_timestamps_not_future(value)
+            kind = str(value["observation_kind"])
+            if kind not in {
+                "work_package_contribution",
+                "verification_attestation",
+            }:
+                raise PublicProjectWorkContractError(
+                    "public_project_work_internal_observation_kind_invalid"
+                )
+            if (
+                kind == "work_package_contribution"
+                and str(value["source"]["source_kind"])
+                != "authenticated_mcp"
+            ):
+                raise PublicProjectWorkAuthorizationError(
+                    "public_project_work_foreground_authenticated_mcp_required"
+                )
+            action = {
+                "work_package_contribution": "contribute_project_work",
+                "verification_attestation": "verify_project_work",
+            }[kind]
+            project, scope = self._authorize_project(
+                principal,
+                str(value["project_id"]),
+                action=action,
+                expected_scope_ref=str(value["governed_scope_ref"]),
+                expected_acl_version=int(value["expected_acl_version"]),
+                expected_lifecycle_epoch=int(
+                    value["observed_scope_lifecycle_epoch"]
+                ),
+            )
+            self._ensure_project_state(project, scope)
+            if kind == "work_package_contribution":
+                return self._submit_contribution(
+                    principal, project, value, background=False
+                )
+            return self._submit_verification(principal, project, value)
+
+    def _set_participation_command_locked(
+        self,
+        principal: AuthenticatedPrincipal,
+        project: ProjectRecord,
+        scope: GovernedScopeRecord,
+        command: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        command_id = str(command["command_id"])
+        payload_hash = str(command["payload_hash"])
         with self.store.transaction() as db:
+            duplicate = self._observation_receipt_locked(
+                db,
+                command_id,
+                payload_hash,
+                principal_user_id=principal.user_id,
+            )
+            if duplicate is not None:
+                return {**duplicate, "idempotent": True}
             current = db.execute(
-                "SELECT * FROM participation_grants WHERE project_id=? AND principal_user_id=?",
+                """SELECT * FROM participation_grants
+                   WHERE project_id=? AND principal_user_id=?""",
                 (project.project_id, principal.user_id),
             ).fetchone()
             current_revision = int(current["grant_revision"] if current else 0)
-            if int(value["expected_grant_revision"]) != current_revision:
+            expected_revision = int(command["expected_grant_revision"])
+            if expected_revision != current_revision:
                 raise PublicProjectWorkConflictError(
-                    "public_project_work_participation_revision_conflict"
+                    "public_project_work_participation_revision_conflict:"
+                    f"{expected_revision}:{current_revision}"
                 )
-            next_revision = current_revision + 1
-            mode = str(value["participation_mode"])
-            now = now_iso()
-            db.execute(
-                """INSERT INTO participation_grants(
-                       project_id, principal_user_id, participation_mode,
-                       allowed_attention_modes_json, grant_revision,
-                       scope_acl_version, scope_lifecycle_epoch
-                   ) VALUES(?,?,?,?,?,?,?)
-                   ON CONFLICT(project_id,principal_user_id) DO UPDATE SET
-                       participation_mode=excluded.participation_mode,
-                       allowed_attention_modes_json=excluded.allowed_attention_modes_json,
-                       grant_revision=excluded.grant_revision,
-                       scope_acl_version=excluded.scope_acl_version,
-                       scope_lifecycle_epoch=excluded.scope_lifecycle_epoch""",
-                (
-                    project.project_id,
-                    principal.user_id,
-                    mode,
-                    _canonical_json(value["allowed_attention_modes"]),
-                    next_revision,
-                    scope.acl_version,
-                    scope.lifecycle_epoch,
-                ),
+            current_mode = (
+                str(current["participation_mode"])
+                if current is not None
+                else "explicit_only"
             )
-        return {
-            "status": "updated",
-            "project_id": project.project_id,
-            "principal_user_id": principal.user_id,
-            "participation_mode": mode,
-            "allowed_attention_modes": value["allowed_attention_modes"],
-            "grant_revision": next_revision,
-            "granted_by_current_user": True,
-            "updated_at": now,
-        }
+            current_attention_modes = (
+                sorted(json.loads(str(current["allowed_attention_modes_json"])))
+                if current is not None
+                else []
+            )
+            target_mode = str(command["participation_mode"])
+            target_attention_modes = sorted(command["allowed_attention_modes"])
+            changed = (
+                current_mode != target_mode
+                or current_attention_modes != target_attention_modes
+                or (
+                    current is not None
+                    and (
+                        int(current["scope_acl_version"]) != int(scope.acl_version)
+                        or int(current["scope_lifecycle_epoch"])
+                        != int(scope.lifecycle_epoch)
+                    )
+                )
+            )
+            completed_at = now_iso()
+            next_revision = current_revision
+            if changed:
+                next_revision += 1
+                db.execute(
+                    """INSERT INTO participation_grants(
+                           project_id, principal_user_id, participation_mode,
+                           allowed_attention_modes_json, grant_revision,
+                           scope_acl_version, scope_lifecycle_epoch
+                       ) VALUES(?,?,?,?,?,?,?)
+                       ON CONFLICT(project_id,principal_user_id) DO UPDATE SET
+                           participation_mode=excluded.participation_mode,
+                           allowed_attention_modes_json=excluded.allowed_attention_modes_json,
+                           grant_revision=excluded.grant_revision,
+                           scope_acl_version=excluded.scope_acl_version,
+                           scope_lifecycle_epoch=excluded.scope_lifecycle_epoch""",
+                    (
+                        project.project_id,
+                        principal.user_id,
+                        target_mode,
+                        _canonical_json(target_attention_modes),
+                        next_revision,
+                        int(scope.acl_version),
+                        int(scope.lifecycle_epoch),
+                    ),
+                )
+            business_result = {
+                "participation_mode": target_mode,
+                "allowed_attention_modes": target_attention_modes,
+                "grant_revision": next_revision,
+                "granted_by_current_user": True,
+                "updated_at": completed_at,
+            }
+            receipt = self._application_receipt(
+                project,
+                command,
+                business_result,
+                status="committed" if changed else "no_op",
+                base_revision=current_revision,
+                committed_revision=next_revision,
+                projection_pending=False,
+            )
+            self._record_terminal_receipt_locked(
+                db,
+                receipt_id=command_id,
+                payload_hash=payload_hash,
+                principal=principal,
+                receipt=receipt,
+            )
+            return receipt
 
     def submit_catalog_proposal(
         self,
@@ -1835,11 +2139,10 @@ class PublicProjectWorkService:
         return project, scope
 
     def _require_project(self, project_id: str) -> ProjectRecord:
-        if _SAFE_ID.fullmatch(str(project_id)) is None:
-            raise PublicProjectWorkContractError(
-                "public_project_work_project_id_invalid"
-            )
-        project = self.project_provider(str(project_id))
+        validated_project_id = validate_public_project_work_project_id(
+            project_id
+        )
+        project = self.project_provider(validated_project_id)
         if project is None:
             raise FileNotFoundError("public_project_work_project_not_found")
         return project
@@ -2018,18 +2321,18 @@ class PublicProjectWorkService:
                     work_package_id,
                 )
 
-    def _submit_catalog_change(
+    def _apply_catalog_transaction_locked(
         self,
         principal: AuthenticatedPrincipal,
         project: ProjectRecord,
-        value: Mapping[str, Any],
+        transaction: Mapping[str, Any],
     ) -> dict[str, Any]:
-        observation_id = str(value["observation_id"])
-        payload_hash = str(value["payload_hash"])
+        command_id = str(transaction["command_id"])
+        payload_hash = str(transaction["payload_hash"])
         with self.store.transaction() as db:
             duplicate = self._observation_receipt_locked(
                 db,
-                observation_id,
+                command_id,
                 payload_hash,
                 principal_user_id=principal.user_id,
             )
@@ -2037,231 +2340,323 @@ class PublicProjectWorkService:
                 return {**duplicate, "idempotent": True}
             state = self._project_state_locked(db, project.project_id)
             current_revision = int(state["catalog_revision"])
-            self._refresh_proposal_states_locked(db, state)
-            expected_revision = int(value["expected_catalog_revision"])
+            expected_revision = int(transaction["expected_catalog_revision"])
             if current_revision != expected_revision:
                 raise PublicProjectWorkConflictError(
                     "public_project_work_catalog_revision_conflict:"
                     f"{expected_revision}:{current_revision}"
                 )
-            source_proposal_id = str(value["source_proposal_id"])
-            application_defaults: dict[str, Any] = {}
-            if source_proposal_id:
+            current_catalog = json.loads(str(state["catalog_json"]))
+            next_catalog = _json_clone(current_catalog)
+            affected_packages: set[tuple[str, str]] = set()
+            accepted_proposals: list[sqlite3.Row] = []
+
+            for proposal_id in transaction["proposal_acceptance_ids"]:
                 proposal = db.execute(
                     """SELECT * FROM catalog_proposals
                        WHERE proposal_id=? AND project_id=?""",
-                    (source_proposal_id, project.project_id),
+                    (str(proposal_id), project.project_id),
                 ).fetchone()
                 if proposal is None:
                     raise PublicProjectWorkConflictError(
-                        "public_project_work_source_proposal_not_found"
+                        "public_project_work_source_proposal_not_found:"
+                        + str(proposal_id)
                     )
                 if str(proposal["state"]) != "pending":
                     raise PublicProjectWorkConflictError(
-                        "public_project_work_source_proposal_not_pending"
+                        "public_project_work_source_proposal_not_pending:"
+                        + str(proposal_id)
+                    )
+                if _timestamp_epoch(str(proposal["expires_at"])) <= time.time():
+                    raise PublicProjectWorkConflictError(
+                        "public_project_work_source_proposal_expired:"
+                        + str(proposal_id)
                     )
                 if not self._proposal_target_safe_locked(
                     db,
                     project.project_id,
                     proposal,
-                    current_catalog=json.loads(str(state["catalog_json"])),
+                    current_catalog=current_catalog,
                 ):
                     raise PublicProjectWorkConflictError(
-                        "public_project_work_source_proposal_target_stale"
+                        "public_project_work_source_proposal_target_stale:"
+                        + str(proposal_id)
                     )
-                if (
-                    json.loads(str(proposal["target_json"]))
-                    != value["target"]
-                    or json.loads(str(proposal["patch_json"]))
-                    != value["patch"]
-                ):
-                    raise PublicProjectWorkConflictError(
-                        "public_project_work_source_proposal_content_mismatch"
+                target = json.loads(str(proposal["target_json"]))
+                patch = json.loads(str(proposal["patch_json"]))
+                application_defaults = (
+                    self._proposal_application_defaults_locked(
+                        db,
+                        project,
+                        current_catalog,
+                        proposal,
                     )
-                if str(proposal["proposal_kind"]) == (
-                    "member_new_work_package"
-                ):
-                    origin = json.loads(
-                        str(proposal["origin_selector_json"])
-                    )
-                    current_catalog = json.loads(
-                        str(state["catalog_json"])
-                    )
-                    origin_work_package = _find_catalog_item(
-                        current_catalog.get("work_packages", []),
-                        "work_package_id",
-                        str(origin["work_package_id"]),
-                        feature_id=str(origin["feature_id"]),
-                    )
-                    if origin_work_package is None:
-                        raise PublicProjectWorkConflictError(
-                            "public_project_work_member_proposal_origin_missing"
-                        )
-                    application_defaults = {
-                        "primary_owner_user_id": str(
-                            proposal["actor_user_id"]
-                        ),
-                        "tester_user_ids": list(
-                            origin_work_package.get(
-                                "tester_user_ids", []
-                            )
-                        ),
-                        "acceptance_owner_user_ids": list(
-                            origin_work_package.get(
-                                "acceptance_owner_user_ids", []
-                            )
-                        ),
-                        "stages": _json_clone(
-                            origin_work_package.get("stages", [])
-                        ),
-                        "current_stage_id": str(
-                            origin_work_package.get(
-                                "current_stage_id", ""
-                            )
-                        ),
-                    }
-                    if isinstance(
-                        origin_work_package.get("verification_policy"),
-                        Mapping,
-                    ):
-                        application_defaults["verification_policy"] = (
-                            _json_clone(
-                                origin_work_package[
-                                    "verification_policy"
-                                ]
-                            )
-                        )
-            current_catalog = json.loads(str(state["catalog_json"]))
-            next_catalog, affected_packages = self._apply_catalog_patch_locked(
-                db,
-                project,
-                current_catalog,
-                value["target"],
-                value["patch"],
-                application_defaults=application_defaults,
-            )
-            if _catalog_semantic_material(
-                next_catalog
-            ) == _catalog_semantic_material(current_catalog):
-                completed_at = now_iso()
-                if source_proposal_id:
-                    db.execute(
-                        """UPDATE catalog_proposals SET state='resolved',
-                               updated_at=? WHERE proposal_id=?""",
-                        (completed_at, source_proposal_id),
-                    )
-                    db.execute(
-                        """UPDATE pending_clarifications
-                           SET state='resolved', updated_at=?
-                           WHERE source_proposal_id=? AND state='pending'""",
-                        (completed_at, source_proposal_id),
-                    )
-                receipt = {
-                    "status": "no_change",
-                    "submission_id": observation_id,
-                    "observation_id": observation_id,
-                    "observation_kind": "catalog_change",
-                    "project_id": project.project_id,
-                    "catalog_revision": current_revision,
-                    "source_proposal_id": source_proposal_id,
-                    "target": _json_clone(value["target"]),
-                    "merge_unit_ids": [],
-                    "principal_user_id": principal.user_id,
-                    "completed_at": completed_at,
-                }
-                self._record_observation_and_receipt_locked(
-                    db,
-                    value,
-                    principal,
-                    receipt,
                 )
-                return receipt
-            next_revision = current_revision + 1
-            committed_at = now_iso()
-            next_catalog.update(
-                {
-                    "catalog_revision": next_revision,
-                    "updated_at": committed_at,
+                next_catalog, affected = self._apply_catalog_patch_material(
+                    project,
+                    next_catalog,
+                    target,
+                    patch,
+                    application_defaults=application_defaults,
+                )
+                affected_packages.update(affected)
+                accepted_proposals.append(proposal)
+
+            mappings: list[dict[str, Any]] = []
+            for change in transaction["changes"]:
+                target = change["target"]
+                next_catalog, affected = self._apply_catalog_patch_material(
+                    project,
+                    next_catalog,
+                    target,
+                    change["patch"],
+                )
+                affected_packages.update(affected)
+                if str(change["client_ref"]):
+                    mappings.append(
+                        {
+                            "client_ref": str(change["client_ref"]),
+                            "object_kind": str(target["target_kind"]),
+                            "workstream_id": str(target["workstream_id"]),
+                            "feature_id": str(target["feature_id"]),
+                            "work_package_id": str(target["work_package_id"]),
+                        }
+                    )
+
+            self._validate_complete_catalog(project, next_catalog)
+            catalog_changed = _catalog_semantic_material(
+                next_catalog
+            ) != _catalog_semantic_material(current_catalog)
+            decision_count = len(accepted_proposals) + len(
+                transaction["proposal_rejections"]
+            )
+            committed_revision = current_revision + (1 if catalog_changed else 0)
+            completed_at = now_iso()
+            if bool(transaction["dry_run"]):
+                preview_result = {
+                    "catalog_changed": catalog_changed,
+                    "proposed_catalog_revision": committed_revision,
+                    "change_count": len(transaction["changes"]),
+                    "accepted_proposal_ids": [
+                        str(row["proposal_id"]) for row in accepted_proposals
+                    ],
+                    "rejected_proposal_ids": [
+                        str(item["proposal_id"])
+                        for item in transaction["proposal_rejections"]
+                    ],
+                    "dry_run": True,
                 }
+                return self._application_receipt(
+                    project,
+                    transaction,
+                    preview_result,
+                    status="no_op",
+                    base_revision=current_revision,
+                    committed_revision=current_revision,
+                    projection_pending=False,
+                    object_mappings=self._catalog_receipt_mappings(
+                        state, committed_revision, mappings
+                    ),
+                    allowed_next_actions=["confirm_catalog_transaction"],
+                )
+
+            self._ensure_catalog_state_rows_locked(
+                db,
+                project.project_id,
+                next_catalog,
             )
-            generation = self._next_source_generation_locked(db)
-            db.execute(
-                """INSERT INTO catalog_revisions(
-                       project_id, catalog_revision, catalog_json
-                   ) VALUES(?,?,?)""",
-                (
-                    project.project_id,
-                    next_revision,
-                    _canonical_json(next_catalog),
-                ),
-            )
-            db.execute(
-                """UPDATE project_state SET catalog_revision=?, catalog_json=?,
-                       source_generation=? WHERE project_id=?""",
-                (
-                    next_revision,
-                    _canonical_json(next_catalog),
-                    generation,
-                    project.project_id,
-                ),
-            )
-            if source_proposal_id:
+            generation = int(state["source_generation"])
+            if catalog_changed:
+                next_catalog.update(
+                    {
+                        "catalog_revision": committed_revision,
+                        "updated_at": completed_at,
+                    }
+                )
+                generation = self._next_source_generation_locked(db)
+                db.execute(
+                    """INSERT INTO catalog_revisions(
+                           project_id, catalog_revision, catalog_json
+                       ) VALUES(?,?,?)""",
+                    (
+                        project.project_id,
+                        committed_revision,
+                        _canonical_json(next_catalog),
+                    ),
+                )
+                db.execute(
+                    """UPDATE project_state SET catalog_revision=?,
+                           catalog_json=?, source_generation=?
+                       WHERE project_id=?""",
+                    (
+                        committed_revision,
+                        _canonical_json(next_catalog),
+                        generation,
+                        project.project_id,
+                    ),
+                )
+
+            for proposal in accepted_proposals:
+                proposal_id = str(proposal["proposal_id"])
                 db.execute(
                     """UPDATE catalog_proposals SET state='resolved',
-                           updated_at=? WHERE proposal_id=?""",
-                    (committed_at, source_proposal_id),
+                           updated_at=? WHERE proposal_id=? AND state='pending'""",
+                    (completed_at, proposal_id),
                 )
                 db.execute(
                     """UPDATE pending_clarifications SET state='resolved',
                            updated_at=? WHERE source_proposal_id=?
                            AND state='pending'""",
-                    (committed_at, source_proposal_id),
+                    (completed_at, proposal_id),
                 )
-            next_state = db.execute(
-                "SELECT * FROM project_state WHERE project_id=?",
-                (project.project_id,),
-            ).fetchone()
-            if next_state is None:
-                raise PublicProjectWorkConflictError(
-                    "public_project_work_project_state_missing"
+            for rejection in transaction["proposal_rejections"]:
+                proposal_id = str(rejection["proposal_id"])
+                proposal = db.execute(
+                    """SELECT state FROM catalog_proposals
+                       WHERE proposal_id=? AND project_id=?""",
+                    (proposal_id, project.project_id),
+                ).fetchone()
+                if proposal is None:
+                    raise PublicProjectWorkConflictError(
+                        "public_project_work_source_proposal_not_found:"
+                        + proposal_id
+                    )
+                if str(proposal["state"]) != "pending":
+                    raise PublicProjectWorkConflictError(
+                        "public_project_work_source_proposal_not_pending:"
+                        + proposal_id
+                    )
+                db.execute(
+                    """UPDATE catalog_proposals SET state='rejected',
+                           updated_at=? WHERE proposal_id=? AND state='pending'""",
+                    (completed_at, proposal_id),
                 )
-            self._refresh_proposal_states_locked(db, next_state)
-            affected_packages.update(
-                self._recalculate_project_work_package_statuses_locked(
-                    db, project.project_id, next_catalog
+                db.execute(
+                    """UPDATE pending_clarifications SET state='rejected',
+                           updated_at=? WHERE source_proposal_id=?
+                           AND state='pending'""",
+                    (completed_at, proposal_id),
                 )
-            )
+
             merge_unit_ids: list[str] = []
-            for feature_id, work_package_id in sorted(affected_packages):
-                merge_id = self._ensure_merge_unit_locked(
-                    db,
-                    project.project_id,
-                    feature_id,
-                    work_package_id,
+            if catalog_changed:
+                refreshed_state = self._project_state_locked(db, project.project_id)
+                self._refresh_proposal_states_locked(db, refreshed_state)
+                affected_packages.update(
+                    self._recalculate_project_work_package_statuses_locked(
+                        db, project.project_id, next_catalog
+                    )
                 )
-                if merge_id:
-                    merge_unit_ids.append(merge_id)
-            self._enqueue_projection_locked(db, generation)
-            receipt = {
-                "status": "committed",
-                "submission_id": observation_id,
-                "observation_id": observation_id,
-                "observation_kind": "catalog_change",
-                "project_id": project.project_id,
-                "catalog_revision": next_revision,
-                "source_proposal_id": source_proposal_id,
-                "target": _json_clone(value["target"]),
+                for feature_id, work_package_id in sorted(affected_packages):
+                    merge_id = self._ensure_merge_unit_locked(
+                        db,
+                        project.project_id,
+                        feature_id,
+                        work_package_id,
+                    )
+                    if merge_id:
+                        merge_unit_ids.append(merge_id)
+                self._enqueue_projection_locked(db, generation)
+            business_result = {
+                "catalog_changed": catalog_changed,
+                "catalog_revision": committed_revision,
+                "change_count": len(transaction["changes"]),
+                "proposal_decision_count": decision_count,
+                "accepted_proposal_ids": [
+                    str(row["proposal_id"]) for row in accepted_proposals
+                ],
+                "rejected_proposal_ids": [
+                    str(item["proposal_id"])
+                    for item in transaction["proposal_rejections"]
+                ],
                 "merge_unit_ids": merge_unit_ids,
-                "principal_user_id": principal.user_id,
-                "completed_at": committed_at,
             }
-            self._record_observation_and_receipt_locked(
-                db,
-                value,
-                principal,
-                receipt,
+            receipt = self._application_receipt(
+                project,
+                transaction,
+                business_result,
+                status=(
+                    "committed"
+                    if catalog_changed or decision_count
+                    else "no_op"
+                ),
+                base_revision=current_revision,
+                committed_revision=committed_revision,
+                projection_pending=bool(catalog_changed),
+                object_mappings=self._catalog_receipt_mappings(
+                    state, committed_revision, mappings
+                ),
             )
-        return receipt
+            self._record_terminal_receipt_locked(
+                db,
+                receipt_id=command_id,
+                payload_hash=payload_hash,
+                principal=principal,
+                receipt=receipt,
+            )
+            return receipt
+
+    def _proposal_application_defaults_locked(
+        self,
+        db: sqlite3.Connection,
+        project: ProjectRecord,
+        current_catalog: Mapping[str, Any],
+        proposal: sqlite3.Row,
+    ) -> dict[str, Any]:
+        if str(proposal["proposal_kind"]) != "member_new_work_package":
+            return {}
+        origin = json.loads(str(proposal["origin_selector_json"]))
+        origin_work_package = _find_catalog_item(
+            current_catalog.get("work_packages", []),
+            "work_package_id",
+            str(origin["work_package_id"]),
+            feature_id=str(origin["feature_id"]),
+        )
+        if origin_work_package is None:
+            raise PublicProjectWorkConflictError(
+                "public_project_work_member_proposal_origin_missing"
+            )
+        defaults: dict[str, Any] = {
+            "primary_owner_user_id": str(proposal["actor_user_id"]),
+            "tester_user_ids": list(
+                origin_work_package.get("tester_user_ids", [])
+            ),
+            "acceptance_owner_user_ids": list(
+                origin_work_package.get("acceptance_owner_user_ids", [])
+            ),
+            "stages": _json_clone(origin_work_package.get("stages", [])),
+            "current_stage_id": str(
+                origin_work_package.get("current_stage_id", "")
+            ),
+        }
+        if isinstance(origin_work_package.get("verification_policy"), Mapping):
+            defaults["verification_policy"] = _json_clone(
+                origin_work_package["verification_policy"]
+            )
+        return defaults
+
+    @staticmethod
+    def _catalog_receipt_mappings(
+        state: sqlite3.Row,
+        catalog_revision: int,
+        mappings: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
+        for mapping in mappings:
+            item = _json_clone(mapping)
+            if str(item["object_kind"]) in {"feature", "work_package"}:
+                item["submission_target_selector"] = {
+                    "selector_version": PUBLIC_PROJECT_WORK_TARGET_SELECTOR_VERSION,
+                    "project_id": str(state["project_id"]),
+                    "governed_scope_ref": str(state["governed_scope_ref"]),
+                    "acl_version": int(state["scope_acl_version"]),
+                    "lifecycle_epoch": int(state["scope_lifecycle_epoch"]),
+                    "catalog_revision": int(catalog_revision),
+                    "feature_id": str(item["feature_id"]),
+                    "work_package_id": str(item["work_package_id"]),
+                }
+            result.append(item)
+        return result
 
     def _submit_contribution(
         self,
@@ -2270,17 +2665,28 @@ class PublicProjectWorkService:
         value: Mapping[str, Any],
         *,
         background: bool,
+        application_command: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         observation_id = str(value["observation_id"])
         payload_hash = str(value["payload_hash"])
+        receipt_id = (
+            str(application_command["command_id"])
+            if application_command is not None
+            else observation_id
+        )
+        receipt_payload_hash = (
+            str(application_command["payload_hash"])
+            if application_command is not None
+            else payload_hash
+        )
         target = dict(value["target_selector"])
         feature_id = str(target["feature_id"])
         work_package_id = str(target["work_package_id"])
         with self.store.transaction() as db:
             duplicate = self._observation_receipt_locked(
                 db,
-                observation_id,
-                payload_hash,
+                receipt_id,
+                receipt_payload_hash,
                 principal_user_id=principal.user_id,
             )
             if duplicate is not None:
@@ -2398,11 +2804,19 @@ class PublicProjectWorkService:
                     "idempotent_source_revision": True,
                     "completed_at": now_iso(),
                 }
-                self._record_observation_and_receipt_locked(
+                if application_command is not None:
+                    receipt = self._application_receipt(
+                        project,
+                        application_command,
+                        receipt,
+                        projection_pending=False,
+                    )
+                self._record_terminal_receipt_locked(
                     db,
-                    value,
-                    principal,
-                    receipt,
+                    receipt_id=receipt_id,
+                    payload_hash=receipt_payload_hash,
+                    principal=principal,
+                    receipt=receipt,
                 )
                 return receipt
             source_occurred_at_epoch = _timestamp_epoch(
@@ -2586,11 +3000,19 @@ class PublicProjectWorkService:
             }
             if merge_unit_id:
                 receipt["merge_unit_id"] = merge_unit_id
-            self._record_observation_and_receipt_locked(
+            if application_command is not None:
+                receipt = self._application_receipt(
+                    project,
+                    application_command,
+                    receipt,
+                    projection_pending=bool(merge_unit_id),
+                )
+            self._record_terminal_receipt_locked(
                 db,
-                value,
-                principal,
-                receipt,
+                receipt_id=receipt_id,
+                payload_hash=receipt_payload_hash,
+                principal=principal,
+                receipt=receipt,
             )
         return receipt
 
@@ -2599,9 +3021,21 @@ class PublicProjectWorkService:
         principal: AuthenticatedPrincipal,
         project: ProjectRecord,
         value: Mapping[str, Any],
+        *,
+        application_command: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         observation_id = str(value["observation_id"])
         payload_hash = str(value["payload_hash"])
+        receipt_id = (
+            str(application_command["command_id"])
+            if application_command is not None
+            else observation_id
+        )
+        receipt_payload_hash = (
+            str(application_command["payload_hash"])
+            if application_command is not None
+            else payload_hash
+        )
         target = dict(value["target_selector"])
         feature_id = str(target["feature_id"])
         work_package_id = str(target["work_package_id"])
@@ -2609,8 +3043,8 @@ class PublicProjectWorkService:
         with self.store.transaction() as db:
             duplicate = self._observation_receipt_locked(
                 db,
-                observation_id,
-                payload_hash,
+                receipt_id,
+                receipt_payload_hash,
                 principal_user_id=principal.user_id,
             )
             if duplicate is not None:
@@ -3099,11 +3533,19 @@ class PublicProjectWorkService:
                 if target_kind == "work_package"
                 else "feature_status"
             ] = resulting_status
-            self._record_observation_and_receipt_locked(
+            if application_command is not None:
+                receipt = self._application_receipt(
+                    project,
+                    application_command,
+                    receipt,
+                    projection_pending=bool(merge_unit_id),
+                )
+            self._record_terminal_receipt_locked(
                 db,
-                value,
-                principal,
-                receipt,
+                receipt_id=receipt_id,
+                payload_hash=receipt_payload_hash,
+                principal=principal,
+                receipt=receipt,
             )
         return receipt
 
@@ -4519,6 +4961,75 @@ class PublicProjectWorkService:
         return row
 
     @staticmethod
+    def _application_receipt(
+        project: ProjectRecord,
+        command: Mapping[str, Any],
+        business_result: Mapping[str, Any],
+        *,
+        projection_pending: bool,
+        status: str | None = None,
+        base_revision: int | None = None,
+        committed_revision: int | None = None,
+        object_mappings: Sequence[Mapping[str, Any]] = (),
+        pending_clarifications: Sequence[Mapping[str, Any]] = (),
+        field_errors: Sequence[Mapping[str, Any]] = (),
+        allowed_next_actions: Sequence[str] = ("query_project_work",),
+    ) -> dict[str, Any]:
+        raw_status = str(business_result.get("status", "committed"))
+        normalized_status = status or (
+            "no_op" if raw_status in {"no_change", "no_op"} else "committed"
+        )
+        if base_revision is None:
+            if "expected_catalog_revision" in command:
+                base_revision = int(command["expected_catalog_revision"])
+            elif "expected_verification_revision" in command:
+                base_revision = int(command["expected_verification_revision"])
+            elif "expected_grant_revision" in command:
+                base_revision = int(command["expected_grant_revision"])
+            else:
+                base_revision = int(command.get("catalog_revision", 0))
+        if committed_revision is None:
+            if "ledger_revision" in business_result:
+                committed_revision = int(business_result["ledger_revision"])
+            elif "verification_revision" in business_result:
+                committed_revision = int(
+                    business_result["verification_revision"]
+                )
+            elif "grant_revision" in business_result:
+                committed_revision = int(business_result["grant_revision"])
+            else:
+                committed_revision = int(
+                    business_result.get("catalog_revision", base_revision)
+                )
+        return {
+            "receipt_schema": PUBLIC_PROJECT_WORK_APPLICATION_RECEIPT_SCHEMA,
+            "status": normalized_status,
+            "command_id": str(command["command_id"]),
+            "payload_digest": str(command["payload_hash"]),
+            "project": {
+                "project_id": project.project_id,
+                "display_name": project.display_name,
+            },
+            "base_revision": int(base_revision),
+            "committed_revision": int(committed_revision),
+            "normalized_business_result": _json_clone(business_result),
+            "created_or_updated_object_mappings": [
+                _json_clone(item) for item in object_mappings
+            ],
+            "pending_clarifications": [
+                _json_clone(item) for item in pending_clarifications
+            ],
+            "field_errors": [_json_clone(item) for item in field_errors],
+            "projection_status": (
+                "pending" if projection_pending else "ready"
+            ),
+            "allowed_next_actions": [str(item) for item in allowed_next_actions],
+            "completed_at": str(
+                business_result.get("completed_at", now_iso())
+            ),
+        }
+
+    @staticmethod
     def _observation_receipt_locked(
         db: sqlite3.Connection,
         observation_id: str,
@@ -4551,18 +5062,32 @@ class PublicProjectWorkService:
         principal: AuthenticatedPrincipal,
         receipt: Mapping[str, Any],
     ) -> None:
-        observation_id = str(observation["observation_id"])
-        payload_hash = str(observation["payload_hash"])
-        receipt_json = _canonical_json(receipt)
+        PublicProjectWorkService._record_terminal_receipt_locked(
+            db,
+            receipt_id=str(observation["observation_id"]),
+            payload_hash=str(observation["payload_hash"]),
+            principal=principal,
+            receipt=receipt,
+        )
+
+    @staticmethod
+    def _record_terminal_receipt_locked(
+        db: sqlite3.Connection,
+        *,
+        receipt_id: str,
+        payload_hash: str,
+        principal: AuthenticatedPrincipal,
+        receipt: Mapping[str, Any],
+    ) -> None:
         db.execute(
             """INSERT INTO terminal_receipts(
                    receipt_id, payload_hash, principal_user_id, receipt_json
                ) VALUES(?,?,?,?)""",
             (
-                observation_id,
+                receipt_id,
                 payload_hash,
                 principal.user_id,
-                receipt_json,
+                _canonical_json(receipt),
             ),
         )
 
@@ -4590,9 +5115,8 @@ class PublicProjectWorkService:
             )
         return json.loads(str(state["catalog_json"]))
 
-    def _apply_catalog_patch_locked(
+    def _apply_catalog_patch_material(
         self,
-        db: sqlite3.Connection,
         project: ProjectRecord,
         catalog: Mapping[str, Any],
         target: Mapping[str, Any],
@@ -4653,7 +5177,6 @@ class PublicProjectWorkService:
         if kind == "work_package":
             item["feature_id"] = str(target["feature_id"])
         item["updated_at"] = now_iso()
-        self._validate_catalog_item(project, result, kind, item)
         if existing_index is None:
             collection.append(item)
         else:
@@ -4665,60 +5188,12 @@ class PublicProjectWorkService:
             )
         )
         result[collection_name] = collection
-        self._validate_resultant_catalog(result)
         affected: set[tuple[str, str]] = set()
         if kind == "work_package":
-            feature_id = str(item["feature_id"])
-            work_package_id = str(item["work_package_id"])
-            affected.add((feature_id, work_package_id))
-            current_state = db.execute(
-                """SELECT canonical_resource_id FROM work_package_state
-                   WHERE project_id=? AND feature_id=? AND work_package_id=?""",
-                (project.project_id, feature_id, work_package_id),
-            ).fetchone()
-            if current_state is None:
-                canonical_resource_id = f"pwpnote-{uuid.uuid4().hex}"
-                db.execute(
-                    """INSERT INTO work_package_state(
-                           project_id, feature_id, work_package_id,
-                           canonical_resource_id, note_revision,
-                           note_content_hash, note_grant_id,
-                           note_verification_revision,
-                           note_contribution_high_watermark,
-                           contribution_high_watermark, verification_revision,
-                           verification_state_json, status, note_status,
-                           note_review_state, note_conflict_fields_json,
-                           last_input_revision_set_digest, updated_at
-                       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (
-                        project.project_id,
-                        feature_id,
-                        work_package_id,
-                        canonical_resource_id,
-                        0,
-                        "",
-                        "",
-                        0,
-                        0,
-                        0,
-                        0,
-                        _canonical_json({}),
-                        "not_started",
-                        "not_started",
-                        "current",
-                        _canonical_json([]),
-                        "",
-                        now_iso(),
-                    ),
-                )
-        elif kind == "feature":
-            db.execute(
-                """INSERT OR IGNORE INTO feature_verification_state(
-                       project_id, feature_id, verification_revision,
-                       verification_state_json
-                   ) VALUES(?,?,0,'{}')""",
-                (project.project_id, identity),
+            affected.add(
+                (str(item["feature_id"]), str(item["work_package_id"]))
             )
+        elif kind == "feature":
             affected.update(
                 (
                     str(value["feature_id"]),
@@ -4728,6 +5203,102 @@ class PublicProjectWorkService:
                 if str(value["feature_id"]) == identity
             )
         return result, affected
+
+    def _validate_complete_catalog(
+        self,
+        project: ProjectRecord,
+        catalog: Mapping[str, Any],
+    ) -> None:
+        for feature in catalog.get("features", []):
+            if str(feature["feature_id"]) in {
+                str(value)
+                for value in feature.get("dependency_feature_ids", [])
+            }:
+                raise PublicProjectWorkConflictError(
+                    "public_project_work_feature_self_dependency"
+                )
+        for work_package in catalog.get("work_packages", []):
+            if str(work_package["work_package_id"]) in {
+                str(value)
+                for value in work_package.get(
+                    "dependency_work_package_ids", []
+                )
+            }:
+                raise PublicProjectWorkConflictError(
+                    "public_project_work_package_self_dependency"
+                )
+        for kind, collection_name in (
+            ("workstream", "workstreams"),
+            ("feature", "features"),
+            ("work_package", "work_packages"),
+        ):
+            for item in catalog.get(collection_name, []):
+                self._validate_catalog_item(project, catalog, kind, item)
+        self._validate_resultant_catalog(catalog)
+
+    @staticmethod
+    def _ensure_catalog_state_rows_locked(
+        db: sqlite3.Connection,
+        project_id: str,
+        catalog: Mapping[str, Any],
+    ) -> None:
+        for feature in catalog.get("features", []):
+            db.execute(
+                """INSERT OR IGNORE INTO feature_verification_state(
+                       project_id, feature_id, verification_revision,
+                       verification_state_json
+                   ) VALUES(?,?,0,'{}')""",
+                (project_id, str(feature["feature_id"])),
+            )
+        for work_package in catalog.get("work_packages", []):
+            feature_id = str(work_package["feature_id"])
+            work_package_id = str(work_package["work_package_id"])
+            existing = db.execute(
+                """SELECT canonical_resource_id FROM work_package_state
+                   WHERE project_id=? AND feature_id=? AND work_package_id=?""",
+                (project_id, feature_id, work_package_id),
+            ).fetchone()
+            if existing is not None:
+                continue
+            canonical_resource_id = (
+                "pwpnote-"
+                + sha256_text(
+                    f"{project_id}\n{feature_id}\n{work_package_id}"
+                )[7:39]
+            )
+            db.execute(
+                """INSERT INTO work_package_state(
+                       project_id, feature_id, work_package_id,
+                       canonical_resource_id, note_revision,
+                       note_content_hash, note_grant_id,
+                       note_verification_revision,
+                       note_contribution_high_watermark,
+                       contribution_high_watermark, verification_revision,
+                       verification_state_json, status, note_status,
+                       note_review_state, note_conflict_fields_json,
+                       last_input_revision_set_digest, updated_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    project_id,
+                    feature_id,
+                    work_package_id,
+                    canonical_resource_id,
+                    0,
+                    "",
+                    "",
+                    0,
+                    0,
+                    0,
+                    0,
+                    _canonical_json({}),
+                    "not_started",
+                    "not_started",
+                    "current",
+                    _canonical_json([]),
+                    "",
+                    now_iso(),
+                ),
+            )
 
     @staticmethod
     def _validate_resultant_catalog(catalog: Mapping[str, Any]) -> None:

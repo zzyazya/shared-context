@@ -910,22 +910,40 @@ class HttpTeamBrokerClient:
             dict(request_payload),
         )
 
-    def submit_public_project_work_observation(
+    def apply_public_project_work_catalog(
         self,
-        observation: Mapping[str, Any],
+        transaction: Mapping[str, Any],
     ) -> dict[str, Any]:
         return self._authenticated_post(
-            self.base_url + "/public-project-work/observations/submit",
-            {"observation": dict(observation)},
+            self.base_url + "/public-project-work/catalog/apply",
+            {"transaction": dict(transaction)},
+        )
+
+    def submit_public_project_work_contribution(
+        self,
+        command: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/public-project-work/contributions/submit",
+            {"command": dict(command)},
+        )
+
+    def submit_public_project_work_verification(
+        self,
+        command: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/public-project-work/verifications/submit",
+            {"command": dict(command)},
         )
 
     def set_public_project_work_participation(
         self,
-        participation: Mapping[str, Any],
+        command: Mapping[str, Any],
     ) -> dict[str, Any]:
         return self._authenticated_post(
             self.base_url + "/public-project-work/participation/set",
-            {"participation": dict(participation)},
+            {"command": dict(command)},
         )
 
     def fetch_public_project_work_background_snapshot(
@@ -1149,16 +1167,28 @@ class DisabledTeamClient:
         del request_payload
         return self._not_configured()
 
-    def submit_public_project_work_observation(
-        self, observation: Mapping[str, Any]
+    def apply_public_project_work_catalog(
+        self, transaction: Mapping[str, Any]
     ) -> dict[str, Any]:
-        del observation
+        del transaction
+        return self._not_configured()
+
+    def submit_public_project_work_contribution(
+        self, command: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        del command
+        return self._not_configured()
+
+    def submit_public_project_work_verification(
+        self, command: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        del command
         return self._not_configured()
 
     def set_public_project_work_participation(
-        self, participation: Mapping[str, Any]
+        self, command: Mapping[str, Any]
     ) -> dict[str, Any]:
-        del participation
+        del command
         return self._not_configured()
 
     def fetch_public_project_work_background_snapshot(

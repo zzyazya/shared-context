@@ -434,19 +434,33 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                     else None
                 ),
             )
-        if path == "/public-project-work/observations/submit":
+        if path == "/public-project-work/catalog/apply":
             require_closed_public_project_work_http_payload(
-                payload, "observation_submit"
+                payload, "catalog_apply"
             )
-            return governance.public_project_work.submit_observation(
-                principal, payload["observation"]
+            return governance.public_project_work.apply_catalog_transaction(
+                principal, payload["transaction"]
+            )
+        if path == "/public-project-work/contributions/submit":
+            require_closed_public_project_work_http_payload(
+                payload, "contribution_submit"
+            )
+            return governance.public_project_work.submit_contribution_command(
+                principal, payload["command"]
+            )
+        if path == "/public-project-work/verifications/submit":
+            require_closed_public_project_work_http_payload(
+                payload, "verification_submit"
+            )
+            return governance.public_project_work.submit_verification_command(
+                principal, payload["command"]
             )
         if path == "/public-project-work/participation/set":
             require_closed_public_project_work_http_payload(
                 payload, "participation_set"
             )
-            return governance.public_project_work.set_participation(
-                principal, payload["participation"]
+            return governance.public_project_work.set_participation_command(
+                principal, payload["command"]
             )
         if path == "/public-project-work/background/snapshot":
             require_closed_public_project_work_http_payload(
@@ -2572,8 +2586,10 @@ def require_closed_public_project_work_http_payload(
             },
             {"project_id"},
         ),
-        "observation_submit": ({"observation"}, {"observation"}),
-        "participation_set": ({"participation"}, {"participation"}),
+        "catalog_apply": ({"transaction"}, {"transaction"}),
+        "contribution_submit": ({"command"}, {"command"}),
+        "verification_submit": ({"command"}, {"command"}),
+        "participation_set": ({"command"}, {"command"}),
         "background_snapshot": (
             {"workspace_id", "repo_fingerprint"},
             {"workspace_id", "repo_fingerprint"},
@@ -2609,8 +2625,10 @@ def require_closed_public_project_work_http_payload(
         )
 
     object_field = {
-        "observation_submit": "observation",
-        "participation_set": "participation",
+        "catalog_apply": "transaction",
+        "contribution_submit": "command",
+        "verification_submit": "command",
+        "participation_set": "command",
         "catalog_proposal_submit": "proposal",
         "background_contribution_submit": "observation",
     }.get(operation)

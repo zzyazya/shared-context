@@ -48,9 +48,10 @@ from shared_context.contracts.models import (
 )
 from shared_context.contracts.paths import ContextPaths
 from shared_context.contracts.public_project_work import (
+    PUBLIC_PROJECT_WORK_CATALOG_TRANSACTION_SCHEMA,
     PUBLIC_PROJECT_WORK_CATALOG_PROPOSAL_SCHEMA,
     PUBLIC_PROJECT_WORK_OBSERVATION_SCHEMA,
-    PUBLIC_PROJECT_WORK_PARTICIPATION_SCHEMA,
+    PUBLIC_PROJECT_WORK_PARTICIPATION_COMMAND_SCHEMA,
     PUBLIC_PROJECT_WORK_TARGET_SELECTOR_VERSION,
     PublicProjectWorkContractError,
     public_project_work_payload_hash,
@@ -90,6 +91,132 @@ REVIEWER_ID = "gz1004"
 TESTER_ID = "gz1005"
 ACCEPTANCE_ID = "gz1006"
 TEAM_ID = "team-a"
+
+
+class InternalObservationTestService(PublicProjectWorkService):
+    """Test-only adapter for exercising internal observations after clean cutover."""
+
+    def submit_observation(
+        self,
+        authenticated_principal: AuthenticatedPrincipal,
+        observation: dict[str, Any],
+    ) -> dict[str, Any]:
+        if observation["observation_kind"] != "catalog_change":
+            return self._submit_internal_observation(
+                authenticated_principal, observation
+            )
+        source_proposal_id = str(observation["source_proposal_id"])
+        target = dict(observation["target"])
+        transaction: dict[str, Any] = {
+            "transaction_schema": PUBLIC_PROJECT_WORK_CATALOG_TRANSACTION_SCHEMA,
+            "command_id": str(observation["observation_id"]),
+            "payload_hash": "",
+            "project_id": str(observation["project_id"]),
+            "governed_scope_ref": str(observation["governed_scope_ref"]),
+            "expected_acl_version": int(observation["expected_acl_version"]),
+            "observed_scope_lifecycle_epoch": int(
+                observation["observed_scope_lifecycle_epoch"]
+            ),
+            "expected_catalog_revision": int(
+                observation["expected_catalog_revision"]
+            ),
+            "changes": (
+                []
+                if source_proposal_id
+                else [
+                    {
+                        "client_ref": str(
+                            target[
+                                {
+                                    "workstream": "workstream_id",
+                                    "feature": "feature_id",
+                                    "work_package": "work_package_id",
+                                }[str(target["target_kind"])]
+                            ]
+                        ),
+                        "target": target,
+                        "patch": dict(observation["patch"]),
+                    }
+                ]
+            ),
+            "proposal_acceptance_ids": (
+                [source_proposal_id] if source_proposal_id else []
+            ),
+            "proposal_rejections": [],
+            "dry_run": False,
+        }
+        transaction["payload_hash"] = public_project_work_payload_hash(
+            transaction
+        )
+        receipt = self.apply_catalog_transaction(
+            authenticated_principal, transaction
+        )
+        business = dict(receipt["normalized_business_result"])
+        return {
+            "status": (
+                "no_change" if receipt["status"] == "no_op" else "committed"
+            ),
+            "submission_id": str(observation["observation_id"]),
+            "observation_id": str(observation["observation_id"]),
+            "observation_kind": "catalog_change",
+            "project_id": str(observation["project_id"]),
+            "catalog_revision": int(receipt["committed_revision"]),
+            "source_proposal_id": source_proposal_id,
+            "target": target,
+            "merge_unit_ids": list(business.get("merge_unit_ids", [])),
+            "principal_user_id": authenticated_principal.user_id,
+            "completed_at": str(receipt["completed_at"]),
+            **(
+                {"idempotent": True}
+                if bool(receipt.get("idempotent", False))
+                else {}
+            ),
+        }
+
+    def set_participation(
+        self,
+        authenticated_principal: AuthenticatedPrincipal,
+        change: dict[str, Any],
+    ) -> dict[str, Any]:
+        command: dict[str, Any] = {
+            "command_schema": PUBLIC_PROJECT_WORK_PARTICIPATION_COMMAND_SCHEMA,
+            "command_id": "testpart-"
+            + sha256_text(
+                json.dumps(
+                    {
+                        "principal_user_id": authenticated_principal.user_id,
+                        "change": change,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+            )[7:39],
+            "payload_hash": "",
+            "project_id": str(change["project_id"]),
+            "governed_scope_ref": str(change["governed_scope_ref"]),
+            "expected_acl_version": int(change["expected_acl_version"]),
+            "observed_scope_lifecycle_epoch": int(
+                change["observed_scope_lifecycle_epoch"]
+            ),
+            "participation_mode": str(change["participation_mode"]),
+            "allowed_attention_modes": list(change["allowed_attention_modes"]),
+            "expected_grant_revision": int(change["expected_grant_revision"]),
+        }
+        command["payload_hash"] = public_project_work_payload_hash(command)
+        receipt = self.set_participation_command(
+            authenticated_principal, command
+        )
+        return {
+            **dict(receipt["normalized_business_result"]),
+            "project_id": str(change["project_id"]),
+            "principal_user_id": authenticated_principal.user_id,
+            **(
+                {"idempotent": True}
+                if bool(receipt.get("idempotent", False))
+                else {}
+            ),
+        }
 DIGEST = sha256_text("public-project-work-control-test")
 
 
@@ -346,7 +473,6 @@ def participation_change(
 ) -> dict[str, Any]:
     scope = system["scope"]
     return {
-        "participation_schema": PUBLIC_PROJECT_WORK_PARTICIPATION_SCHEMA,
         "project_id": PROJECT_ID,
         "governed_scope_ref": scope.scope_ref,
         "expected_acl_version": scope.acl_version,
@@ -455,7 +581,7 @@ def central_system(tmp_path: Path) -> dict[str, Any]:
         paths,
         scope_directory=scope_directory,
     )
-    service = PublicProjectWorkService(
+    service = InternalObservationTestService(
         paths,
         scope_directory=scope_directory,
         project_provider=lambda project_id: project if project_id == PROJECT_ID else None,
@@ -469,6 +595,206 @@ def central_system(tmp_path: Path) -> dict[str, Any]:
         "generated": generated,
         "service": service,
     }
+
+
+def catalog_transaction(
+    system: dict[str, Any],
+    *,
+    command_id: str,
+    expected_revision: int,
+    changes: list[dict[str, Any]],
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    scope = system["scope"]
+    return with_payload_hash(
+        {
+            "transaction_schema": PUBLIC_PROJECT_WORK_CATALOG_TRANSACTION_SCHEMA,
+            "command_id": command_id,
+            "payload_hash": "",
+            "project_id": PROJECT_ID,
+            "governed_scope_ref": scope.scope_ref,
+            "expected_acl_version": scope.acl_version,
+            "observed_scope_lifecycle_epoch": scope.lifecycle_epoch,
+            "expected_catalog_revision": expected_revision,
+            "changes": changes,
+            "proposal_acceptance_ids": [],
+            "proposal_rejections": [],
+            "dry_run": dry_run,
+        }
+    )
+
+
+def transaction_feature_change(
+    feature_id: str,
+    *,
+    owner_user_id: str = OWNER_ID,
+    dependency_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "client_ref": feature_id,
+        "target": {
+            "target_kind": "feature",
+            "workstream_id": "",
+            "feature_id": feature_id,
+            "work_package_id": "",
+        },
+        "patch": {
+            "change_kind": "upsert",
+            "set_fields": {
+                "title": f"Feature {feature_id}",
+                "goal_and_boundary": f"Deliver {feature_id}.",
+                "primary_owner_user_id": owner_user_id,
+                "participant_user_ids": [owner_user_id],
+                "coordinator_user_ids": [MAINTAINER_ID],
+                "dependency_feature_ids": list(dependency_ids or []),
+                "business_lifecycle": "planned",
+                "current_stage_id": "planning",
+                "verification_policy": verification_policy(feature=True),
+            },
+        },
+    }
+
+
+def transaction_work_package_change(
+    feature_id: str,
+    work_package_id: str,
+    *,
+    dependency_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "client_ref": work_package_id,
+        "target": {
+            "target_kind": "work_package",
+            "workstream_id": "",
+            "feature_id": feature_id,
+            "work_package_id": work_package_id,
+        },
+        "patch": {
+            "change_kind": "upsert",
+            "set_fields": {
+                "title": f"Work package {work_package_id}",
+                "goal_and_boundary": f"Deliver {work_package_id}.",
+                "primary_owner_user_id": OWNER_ID,
+                "contributor_user_ids": [OWNER_ID],
+                "reviewer_user_ids": [REVIEWER_ID],
+                "tester_user_ids": [TESTER_ID],
+                "acceptance_owner_user_ids": [ACCEPTANCE_ID],
+                "dependency_work_package_ids": list(dependency_ids or []),
+                "required": True,
+                "business_lifecycle": "planned",
+                "current_stage_id": "planning",
+                "stages": [
+                    {"stage_id": "planning", "title": "Plan", "sequence": 1},
+                    {
+                        "stage_id": "implementation",
+                        "title": "Implement",
+                        "sequence": 2,
+                    },
+                    {"stage_id": "verification", "title": "Verify", "sequence": 3},
+                    {"stage_id": "acceptance", "title": "Accept", "sequence": 4},
+                ],
+                "bound_development_document_refs": [],
+                "verification_policy": verification_policy(),
+            },
+        },
+    }
+
+
+def test_catalog_transaction_creates_full_demo_in_one_revision_and_replays(
+    central_system: dict[str, Any],
+) -> None:
+    service: PublicProjectWorkService = central_system["service"]
+    changes: list[dict[str, Any]] = []
+    package_count = 0
+    for feature_index in range(7):
+        feature_id = f"feature-batch-{feature_index + 1}"
+        changes.append(transaction_feature_change(feature_id))
+        count = 4 if feature_index == 0 else 3
+        previous = ""
+        for package_index in range(count):
+            package_count += 1
+            work_package_id = f"work-package-batch-{package_count}"
+            changes.append(
+                transaction_work_package_change(
+                    feature_id,
+                    work_package_id,
+                    dependency_ids=[previous] if previous else [],
+                )
+            )
+            previous = work_package_id
+    assert package_count == 22
+    command = catalog_transaction(
+        central_system,
+        command_id="catalog-batch-command",
+        expected_revision=0,
+        changes=changes,
+    )
+
+    receipt = service.apply_catalog_transaction(
+        principal(MAINTAINER_ID), command
+    )
+    replay = service.apply_catalog_transaction(
+        principal(MAINTAINER_ID), command
+    )
+
+    assert receipt["status"] == "committed"
+    assert receipt["base_revision"] == 0
+    assert receipt["committed_revision"] == 1
+    assert replay == {**receipt, "idempotent": True}
+    state = service.store.current_project_state(PROJECT_ID)
+    assert state is not None
+    catalog = json.loads(str(state["catalog_json"]))
+    assert int(state["catalog_revision"]) == 1
+    assert len(catalog["features"]) == 7
+    assert len(catalog["work_packages"]) == 22
+    with service.store.connect() as db:
+        revisions = db.execute(
+            "SELECT catalog_revision FROM catalog_revisions WHERE project_id=? ORDER BY catalog_revision",
+            (PROJECT_ID,),
+        ).fetchall()
+    assert [int(row["catalog_revision"]) for row in revisions] == [0, 1]
+
+
+@pytest.mark.parametrize("invalid_index", [0, 1, 2])
+def test_catalog_transaction_any_invalid_change_rolls_back_all_business_state(
+    central_system: dict[str, Any],
+    invalid_index: int,
+) -> None:
+    service: PublicProjectWorkService = central_system["service"]
+    changes = [
+        transaction_feature_change(f"feature-atomic-{index}")
+        for index in range(3)
+    ]
+    changes[invalid_index] = transaction_feature_change(
+        f"feature-atomic-{invalid_index}", owner_user_id="gz9999"
+    )
+    command = catalog_transaction(
+        central_system,
+        command_id=f"catalog-atomic-failure-{invalid_index}",
+        expected_revision=0,
+        changes=changes,
+    )
+
+    with pytest.raises(
+        PublicProjectWorkAuthorizationError,
+        match="public_project_work_catalog_user_outside_project",
+    ):
+        service.apply_catalog_transaction(principal(MAINTAINER_ID), command)
+
+    state = service.store.current_project_state(PROJECT_ID)
+    assert state is not None
+    catalog = json.loads(str(state["catalog_json"]))
+    assert int(state["catalog_revision"]) == 0
+    assert catalog["features"] == []
+    with service.store.connect() as db:
+        assert db.execute(
+            "SELECT COUNT(*) FROM feature_verification_state WHERE project_id=?",
+            (PROJECT_ID,),
+        ).fetchone()[0] == 0
+        assert db.execute(
+            "SELECT COUNT(*) FROM terminal_receipts WHERE receipt_id=?",
+            (str(command["command_id"]),),
+        ).fetchone()[0] == 0
 
 
 def establish_catalog(
@@ -1592,6 +1918,115 @@ def test_empty_catalog_projection_is_readable_and_revision_zero_bootstraps(
     feature_receipt, package_receipt = establish_catalog(central_system)
     assert feature_receipt["catalog_revision"] == 1
     assert package_receipt["catalog_revision"] == 2
+
+
+def test_unicode_workspace_project_identity_is_bootstrap_readable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_id = "共享上下文能力推荐插件"
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    project = ProjectRecord(
+        project_id=project_id,
+        display_name=project_id,
+        workspace_ids=[project_id],
+        governance_state="public",
+        access_principals=[f"team:{TEAM_ID}"],
+        maintainers=[ProjectMaintainer(MAINTAINER_ID)],
+        member_user_ids=[MAINTAINER_ID],
+        created_by=MAINTAINER_ID,
+    )
+    scope_directory = GovernedScopeDirectory(paths)
+    scope = GovernedScopeProjector(scope_directory).project_project_record(
+        project
+    )
+    service = InternalObservationTestService(
+        paths,
+        scope_directory=scope_directory,
+        project_provider=lambda requested_id: (
+            project if requested_id == project_id else None
+        ),
+        generated_repository=CentralGeneratedAssetRepository(
+            paths,
+            scope_directory=scope_directory,
+        ),
+    )
+
+    context = service.context(
+        principal(MAINTAINER_ID),
+        project_id,
+        query="",
+        limit=20,
+    )
+
+    assert context["status"] == "ok"
+    assert context["project"]["project_id"] == project_id
+    assert context["catalog_revision"] == 0
+    catalog_item = context["relevant_work_items"][0]
+    assert catalog_item["object_kind"] == "catalog"
+    assert catalog_item["exact_selector"]["project_id"] == project_id
+    assert catalog_item["exact_selector"]["governed_scope_ref"] == (
+        scope.scope_ref
+    )
+
+    class UnicodeProjectTeam:
+        def list_projects(self) -> list[ProjectRecord]:
+            return [project]
+
+        def public_project_work_context(
+            self, payload: dict[str, Any]
+        ) -> dict[str, Any]:
+            return service.context(
+                principal(MAINTAINER_ID),
+                str(payload["project_id"]),
+                query=payload.get("query"),
+                limit=payload.get("limit"),
+                filters=payload.get("filters"),
+                operation=str(payload.get("operation", "context")),
+            )
+
+    workspace_root = tmp_path / project_id
+    workspace_root.mkdir()
+    sidecar = LocalSidecar(tmp_path / "sidecar-local", tmp_path / "sidecar-team")
+    sidecar.state.register_identity(MAINTAINER_ID, team_id=TEAM_ID)
+    sidecar.state.enable_workspace(workspace_root, workspace_id=project_id)
+    sidecar.team = UnicodeProjectTeam()  # type: ignore[assignment]
+    monkeypatch.setattr(
+        sidecar,
+        "_register_owner_endpoint",
+        lambda _identity: {"status": "ok"},
+    )
+    sidecar_context = sidecar.get_public_project_work_context(
+        workspace_path=str(workspace_root),
+    )
+    assert sidecar_context["status"] == "ok"
+    assert sidecar_context["project"]["project_id"] == project_id
+
+    observation = catalog_change(
+        {"scope": scope},
+        observation_id="unicode-project-workstream",
+        expected_revision=0,
+        target={
+            "target_kind": "workstream",
+            "workstream_id": "workstream-a",
+            "feature_id": "",
+            "work_package_id": "",
+        },
+        set_fields={
+            "title": "Task routing",
+            "aliases": ["Progress Route"],
+            "business_lifecycle": "active",
+        },
+    )
+    observation["project_id"] = project_id
+    observation["payload_hash"] = public_project_work_payload_hash(observation)
+    receipt = service.submit_observation(
+        principal(MAINTAINER_ID),
+        observation,
+    )
+    assert receipt["status"] == "committed"
+    assert receipt["project_id"] == project_id
+    assert receipt["catalog_revision"] == 1
 
 
 def test_partial_query_freezes_material_roles_commands_and_freshness_filters(
@@ -3123,7 +3558,6 @@ def test_all_structured_filters_flow_through_service_http_and_mcp(
 
     mcp_result = public_project_work_mcp_module.get_public_project_work_context(
         workspace_path=str(workspace_root),
-        project_id=PROJECT_ID,
         filters=filters,
         limit=20,
     )
@@ -3132,23 +3566,16 @@ def test_all_structured_filters_flow_through_service_http_and_mcp(
     assert mcp_result["relevant_work_items"][0]["work_package_id"] == (
         WORK_PACKAGE_ID
     )
-    exact_result = (
-        public_project_work_mcp_module.get_public_project_work_context(
-            workspace_path=str(workspace_root),
-            project_id=PROJECT_ID,
-            operation="summary",
-            selector=selector,
-        )
+    exact_result = public_project_work_mcp_module.read_public_project_work_item(
+        workspace_path=str(workspace_root),
+        operation="summary",
+        selector=selector,
     )
     assert exact_result["status"] == "readable_now"
     assert set(team.payload) == {"project_id", "operation", "selector"}
-    with pytest.raises(
-        ValueError,
-        match="public_project_work_exact_read_filters_forbidden",
-    ):
-        public_project_work_mcp_module.get_public_project_work_context(
+    with pytest.raises(TypeError, match="unexpected keyword argument 'filters'"):
+        public_project_work_mcp_module.read_public_project_work_item(
             workspace_path=str(workspace_root),
-            project_id=PROJECT_ID,
             filters={"feature_id": FEATURE_ID},
             operation="summary",
             selector=selector,
@@ -3952,37 +4379,21 @@ def test_member_proposal_is_hot_anchored_visible_and_resolved_by_exact_adoption(
         )["pending_catalog_proposals"]
     } == {"member-scope-proposal", "member-new-package-proposal"}
 
-    mismatched = catalog_change(
+    adopted = catalog_transaction(
         central_system,
-        observation_id="adopt-member-proposal-mismatch",
+        command_id="adopt-member-scope-proposal",
         expected_revision=2,
-        source_proposal_id="member-scope-proposal",
-        target=scope_target,
-        set_fields={
-            "goal_and_boundary": "A different, unauthorized change."
-        },
-        change_kind="patch",
+        changes=[],
     )
-    with pytest.raises(
-        PublicProjectWorkConflictError,
-        match="public_project_work_source_proposal_content_mismatch",
-    ):
-        service.submit_observation(principal(MAINTAINER_ID), mismatched)
-
-    adopted = catalog_change(
-        central_system,
-        observation_id="adopt-member-scope-proposal",
-        expected_revision=2,
-        source_proposal_id="member-scope-proposal",
-        target=scope_target,
-        set_fields=scope_patch["set_fields"],
-        change_kind="patch",
-    )
-    receipt = service.submit_observation(
+    adopted["proposal_acceptance_ids"] = ["member-scope-proposal"]
+    adopted["payload_hash"] = public_project_work_payload_hash(adopted)
+    receipt = service.apply_catalog_transaction(
         principal(MAINTAINER_ID), adopted
     )
-    assert receipt["source_proposal_id"] == "member-scope-proposal"
-    assert receipt["catalog_revision"] == 3
+    assert receipt["normalized_business_result"]["accepted_proposal_ids"] == [
+        "member-scope-proposal"
+    ]
+    assert receipt["committed_revision"] == 3
     with service.store.connect() as db:
         states = {
             str(row["proposal_id"]): str(row["state"])

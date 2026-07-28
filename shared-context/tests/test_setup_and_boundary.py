@@ -1663,47 +1663,22 @@ def test_public_project_work_real_client_list_failure_is_broker_unavailable(
     assert "list_projects_offline" in context_result["reason"]
     assert context_result["workspace_id"] == "workspace-a"
 
-    observation = {
-        "observation_schema": PUBLIC_PROJECT_WORK_OBSERVATION_SCHEMA,
-        "observation_kind": "catalog_change",
-        "observation_id": "observation-catalog-a",
-        "payload_hash": "",
-        "project_id": "project-a",
-        "governed_scope_ref": "project:project-a",
-        "expected_acl_version": 1,
-        "observed_scope_lifecycle_epoch": 1,
-        "expected_catalog_revision": 0,
-        "source_proposal_id": "",
-        "target": {
-            "target_kind": "workstream",
-            "workstream_id": "workstream-a",
-            "feature_id": "",
-            "work_package_id": "",
-        },
-        "patch": {
-            "change_kind": "upsert",
-            "set_fields": {
-                "title": "AIMC2 development",
-                "business_lifecycle": "active",
-            },
-        },
-        "source": {
-            "source_kind": "authenticated_mcp",
-            "source_id": "opaque-source-a",
-            "source_revision": "revision-1",
-            "source_hash": sha256_text("public-project-work-test"),
-            "occurred_at": "2026-07-27T08:00:00+00:00",
-            "risk_flags": [],
-        },
-    }
-    observation["payload_hash"] = public_project_work_payload_hash(observation)
-    submit_result = sidecar.submit_public_project_work_observation(
-        observation,
+    submit_result = sidecar.apply_public_project_work_catalog(
         workspace_path=str(project),
+        expected_catalog_revision=0,
+        confirmed_by_user=True,
+        workstream_creates=[
+            {
+                "client_ref": "workstream-a",
+                "title": "AIMC2 development",
+                "goal_and_boundary": "Group delivery work.",
+                "business_lifecycle": "active",
+            }
+        ],
     )
     assert submit_result["status"] == "broker_unavailable"
     assert "list_projects_offline" in submit_result["reason"]
-    assert submit_result["observation_id"] == "observation-catalog-a"
+    assert submit_result["workspace_id"] == "workspace-a"
 
 
 def test_new_setup_reports_configured_central_failure_and_keeps_route1_unpublished(tmp_path: Path) -> None:

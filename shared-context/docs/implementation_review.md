@@ -1,6 +1,6 @@
-# shared-context 最终实现 Review
+# shared-context 实现 Review
 
-> Review 日期：2026-07-27
+> Review 日期：2026-07-28
 > Review 范围：公共治理底座、Route 1、Design Route、User Distillation Route、Public Project Work Progress Route，以及它们的中央服与使用端闭环
 > 文档用途：说明当前产品能力、工程边界与验收口径。
 
@@ -8,7 +8,7 @@
 
 公共事件与 Route 框架、Conversation Governance Runtime、Generated Asset Repository / Proposal Engine、Artifact Registry、Governed Scope Directory、Route 1、Design Route、User Distillation Route 和 Public Project Work Progress Route 使用同一套身份、权限、版本、任务与回执契约。
 
-`public_project_work_progress` 已按单一最终产品形态完整实现并注册。P0 / P1 / P2 仅是内部依赖和评审顺序；代码中不存在为中间产品保留的 v0 schema、兼容 reader、迁移器、双写、feature flag、占位 adapter、假 CI / 任务系统生产器或第二套 Progress 投影。
+`public_project_work_progress` 的 Route、后台抽取、Control Store、Contribution / Verification、Note / Feature 派生和专用查询基座已经实现，但本轮真实 Agent 测试推翻了“完整产品已经验收”的旧结论：客户端无法消费现有复杂 MCP 写 schema，也没有原子批量 Catalog application command，因此从自然语言正式建立任务的关键链路未完成。P0 / P1 / P2 仍只表示内部依赖和评审顺序，不据此发布中间产品；后续直接 clean cutover 到六工具 Application Command 最终面，不保留现有两工具写入口的兼容 reader、别名、双写或 feature flag。
 
 ## 2. 用户现在得到什么
 
@@ -17,7 +17,7 @@
 | 项目上下文资产 | Agent 可以发现当前项目中真正有用的 rules、skills、workflows、Agent assets 和 project tooling；本地优先使用原生文件工具，中央只登记安全 Manifest 与索引。 |
 | 设计演进 | 从受控聊天投影与可信 Artifact 变更中维护产品、技术和美术持久设计对象，回答“当前方案是什么、为什么这样设计、某模块为什么改变”。 |
 | 用户蒸馏 | 将 owner 的工作术语、判断框架、领域方法和协作约定沉淀为可修订、默认团队可见的独立卡片；关闭 Route 3 权限即可统一关闭非 owner 消费。 |
-| 公共项目工作进度 | 围绕 public project 的 Feature / Work Package 查询当前责任、进展、阻塞、待验证和完成门；成员可显式提交，授权后也可从安全聊天投影和绑定开发文档形成后台 Contribution，tester / acceptance owner 通过独立 Attestation 决定正式完成。 |
+| 公共项目工作进度 | Route 内部治理和只读查询基座可用，但前台任务初始化 / 显式提交 / Participation 的 MCP 产品 schema 尚未通过真实 Agent 黑盒验收，当前不能宣称完整。目标最终面围绕 public project 的 Feature / Work Package 提供原子 Catalog、Contribution、Verification、Participation 与 exact query/read。 |
 | 跨 Agent / 跨设备 | Cursor、Codex、Claude Code 共用稳定 Source / Artifact / Generated Asset 身份；中央以权限过滤后的 catalog、change feed、exact revision 和 receipt 收敛。 |
 | 按需使用 | 搜索先做权限与工程候选过滤，再在小候选集内判断；读取固定到 exact revision、hash、scope 和 grant，不把整库内容注入 Agent。 |
 
@@ -246,7 +246,11 @@ User Proposal 的 scope 唯一来自 manifest `governed_scope_applications[]` �
 
 ### 4.4 Public Project Work Progress Route：公共项目工作进度
 
-Progress Route 已作为第四条正式 Route 注册，固定订阅 13 个既有通用事件；显式查询和提交分别通过 `get_public_project_work_context_tool` 与 `submit_public_project_work_observation_tool`，不伪造 Route 专用事件。查询先唯一解析当前 workspace 对应的 public project，再按 Catalog revision、scope、ACL、角色和 exact selector 复核；`project_id` 只作一致性校验。后台项目绑定存在歧义时保持 suspended，中央网络异常与 `not_public_project` 分开处理，不能选择 hint、丢弃任务或写入负事实。
+Progress Route 的后台基座已作为第四条 Route 注册，固定订阅 13 个既有通用事件，不伪造 Route 专用事件。2026-07-28 的首次真实 Agent 黑盒测试曾暴露旧前台产品面不可消费：复杂 schema 经 MCP bridge 退化为 `unknown`，新窗口必须读取源码才能拼出 observation，7 个 Feature + 22 个 Work Package 又会退化为 29 次顺序 Catalog CAS。该次测试在正式提交前停止，未污染 Catalog 或 Participation；随后已按下述最终产品面完成 clean cutover。
+
+Progress MCP 现已 clean cutover 为六个同时发布的业务工具：`get_public_project_work_context_tool`、`read_public_project_work_item_tool`、`apply_public_project_work_catalog_tool`、`submit_public_project_work_contribution_tool`、`submit_public_project_work_verification_tool`、`set_public_project_work_participation_tool`。`submit_public_project_work_observation_tool` 已退出产品 Registry，不保留别名或兼容入口；内部 Contribution / Verification Observation 继续作为工程协议，Catalog 唯一写路径是一次携带整批 change items 的闭合 Transaction，旧单条 `catalog_change` writer 已删除。六个客户端 schema 不使用 `oneOf / allOf / anyOf / if-then` 表达业务分支，FastMCP `list_tools()` 与 fallback `tools/list` 的递归闭合检查均已通过。
+
+AI 与未来 UI 统一调用同一 Application Query / Command Handler。handler 从认证 transport 与当前 workspace binding 补齐 project、scope、ACL、principal、source、hash 和 receipt identity；Catalog apply 接收整批业务对象，先验证完整 resultant Catalog，再用一个 expected revision、一个 Control Store transaction 和一个 immutable Catalog revision 原子提交，任一项失败整批零写入。查询仍先唯一解析当前 workspace 对应的 public project，再按 Catalog revision、scope、ACL、角色和 exact selector 复核；`project_id` 原样复用可含 Unicode 的 `ProjectRecord` 身份，不套用 Feature / Work Package 等内部对象的 ASCII safe-id 规则。后台项目绑定存在歧义时保持 suspended，中央网络异常与 `not_public_project` 分开处理，不能选择 hint、丢弃任务或写入负事实。
 
 本机唯一持久状态是 `runtime/public-project-work-progress/control.sqlite3`，业务表固定为 `attention_items / route_jobs / document_sources / processing_units / progress_outbox / local_tombstones`，另有 `schema_meta`；表名和列集合均 exact 校验。中央后台 snapshot 顶层固定为 `schema_version / project / participation / attention_items / catalog_candidates / pending_clarifications / catalog_pointer` 七个字段，负结果只在 `project` 内携带闭合状态。Attention 相关集合在 500 项以内必须完整返回，超过上限时用 `attention_overflow` 负快照暂停，不能 top-K 截断。聊天来源由 `hook_observation_enabled` 控制，绑定文档由 `workspace_index_enabled` 独立控制；关闭任一来源、Route、workspace、上传、分享或 team broker 时停止新提交并建立重新授权 baseline，恢复后只处理新边界之后的材料。warm / cold 不进入 LLM，重新进入 hot 只能来自权威 Catalog、角色或正式状态变化。
 
@@ -276,7 +280,7 @@ Progress Route 已作为第四条正式 Route 注册，固定订阅 13 个既有
 | 项目规则、团队 skill、workflow、project tooling | `project_context_assets` |
 | 当前方案、设计原因、模块演进 | `design_thinking` |
 | owner-specific 术语、判断、方法、协作约定 | `user_distillation` |
-| public project 的 Feature / Work Package 当前状态、阻塞、验证、下一步与恢复点 | `public_project_work_progress`，已完整实现并注册 |
+| public project 的 Feature / Work Package 当前状态、阻塞、验证、下一步与恢复点 | `public_project_work_progress`；后台、六工具前台产品面和原子 Catalog application command 已 clean cutover，待全新 Agent 窗口做最终人工交互验收 |
 
 Route 间通过稳定 Artifact base ref、明确的 `aview/cview`、Generated binding 和受控 relation 建立联系，不复制正文，不合并 sibling view ACL，也不复用另一条 Route 的 negative cache 代替自身判断。
 
@@ -284,7 +288,7 @@ Route 间通过稳定 Artifact base ref、明确的 `aview/cview`、Generated bi
 
 | 检查项 | 结论 |
 |---|---|
-| 单一运行路径 | 公共 Runtime、Artifact、Generated、Scope 与四条已实现 Route 使用同一契约和 writer。 |
+| 单一运行路径 | 公共 Runtime、Artifact、Generated、Scope 与四条 Route 共用底座；Progress 前台将直接替换为一个 Application Command 路径，不能并存旧 observation 产品入口。 |
 | 权限与身份 | principal 由 transport 绑定；scope / ACL / lifecycle / exact grant 在读取、搜索、命令和提交前校验。 |
 | 身份不可重绑 | 本机 owner / team / device 创建后不可变；并发首次注册只能产生一个 authority。 |
 | 跨 Route Artifact | 同一物理文件只有一个 base/source binding；Route / Scope views 独立保存语义与 ACL。 |
@@ -294,6 +298,7 @@ Route 间通过稳定 Artifact base ref、明确的 `aview/cview`、Generated bi
 | 四平面用户概览 | `central_user_inspect.v1` 分别报告 Generic、Artifact、Design、Handbook 的 budget/scanned/truncated/version；不可见资源和项目不通过计数、标题或摘要侧漏。 |
 | 运行态契约 | Broker / Sidecar health 的 service/build/package/schema map 完整匹配；Generic health 为 O(1) maintained hint，旧进程必须 restart。 |
 | 数据最小化 | 外部文件正文与原始聊天不上中央；生成资产正文按正式 revision 受控保存。 |
+| Progress MCP 产品面 | **实现与自动化验收通过，待人工交互复验**：最终六工具 Registry、真实 FastMCP schema、7 Feature + 22 Work Package 单 revision Transaction、失败零写入、幂等重放、权限分离和 Participation preview/confirm 均已通过；仍需重启最新服务后在不读取源码的新 Agent 窗口完成一次真实使用端黑盒。 |
 | 自动化验证 | 开发迭代使用编译、精准回归、测试 collect、diff 与契约静态扫描；只有发布验收或跨公共底座的大改最终收口时才跑一次全量测试。 |
 
 ## 8. 当前未实现的内容
@@ -306,5 +311,6 @@ Route 间通过稳定 Artifact base ref、明确的 `aview/cview`、Generated bi
 ## 9. 后续产品验证
 
 1. 用真实问题验收 Route 1、Design、Handbook 与 Progress 的价值、噪音、权限降级和跨设备恢复。
-2. 用多人 public project 验收 Catalog CAS、成员 Proposal、Contribution 合并、required / optional Work Package、Feature / Work Package Attestation、撤回与重新打开、绑定文档重新授权边界，以及项目切换后的 outbox / tombstone 收敛。
-3. UI、云文档与外部任务 / CI Resolver 只在确定进入产品且存在真实生产器时直接接入最终契约，不预留中间实现。
+2. 重启并安装最新服务后，在不读取本地源码 / contracts / tests 的全新 Agent 窗口完成最后一轮人工 MCP 黑盒验收：工具 schema 不得出现 `unknown`；从 revision 0 拆解用户 MD，在一次确认后用一次 Catalog application command 原子建立真实任务，并继续验证查询、Contribution、Verification 与 Participation 的自然语言交互。7 Feature + 22 Work Package、失败零写入和同 receipt 重放已经由 Application API 自动化黑盒覆盖。
+3. 再用多人 public project 验收成员 Proposal、Contribution 合并、required / optional Work Package、Feature / Work Package Attestation、撤回与重新打开、Participation preview、绑定文档重新授权边界，以及项目切换后的 outbox / tombstone 收敛。
+4. 设置页、任务树和验收面板通过 HTTP facade 复用与 MCP 相同的 Application Query / Command DTO、handler、PolicyGate、事务和 receipt；UI不另建 writer。云文档与外部任务 / CI Resolver 只在存在真实生产器时接入最终契约，不预留中间实现。

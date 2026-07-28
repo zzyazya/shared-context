@@ -17,16 +17,18 @@ from shared_context.contracts.public_project_work import (
     OBSERVATION_KINDS,
     PARTICIPATION_MODES,
     PUBLIC_PROJECT_WORK_ACTIONS,
+    PUBLIC_PROJECT_WORK_CATALOG_TRANSACTION_SCHEMA,
     PUBLIC_PROJECT_WORK_CATALOG_PROPOSAL_SCHEMA,
     PUBLIC_PROJECT_WORK_OBSERVATION_SCHEMA,
-    PUBLIC_PROJECT_WORK_PARTICIPATION_SCHEMA,
+    PUBLIC_PROJECT_WORK_PARTICIPATION_COMMAND_SCHEMA,
     PUBLIC_PROJECT_WORK_ROUTE_SCOPE,
     PUBLIC_PROJECT_WORK_SELECTOR_VERSION,
     PUBLIC_PROJECT_WORK_TARGET_SELECTOR_VERSION,
     PublicProjectWorkContractError,
     public_project_work_payload_hash,
-    validate_progress_participation_change,
-    validate_public_project_work_observation,
+    validate_public_project_work_catalog_transaction,
+    validate_public_project_work_observation as validate_internal_observation,
+    validate_public_project_work_participation_command,
     validate_public_project_work_selector,
     validate_work_catalog_proposal,
 )
@@ -103,6 +105,67 @@ def verification_policy(*, feature: bool = False) -> dict[str, Any]:
 def with_payload_hash(value: dict[str, Any]) -> dict[str, Any]:
     result = deepcopy(value)
     result["payload_hash"] = public_project_work_payload_hash(result)
+    return result
+
+
+def validate_public_project_work_observation(
+    value: dict[str, Any],
+) -> dict[str, Any]:
+    if value.get("observation_kind") != "catalog_change":
+        return validate_internal_observation(value)
+    expected_fields = {
+        "observation_schema",
+        "observation_kind",
+        "observation_id",
+        "payload_hash",
+        "project_id",
+        "governed_scope_ref",
+        "expected_acl_version",
+        "observed_scope_lifecycle_epoch",
+        "expected_catalog_revision",
+        "source_proposal_id",
+        "target",
+        "patch",
+        "source",
+    }
+    if set(value) != expected_fields:
+        raise PublicProjectWorkContractError(
+            "public_project_work_observation_unknown_fields"
+        )
+    target = dict(value["target"])
+    identity_field = {
+        "workstream": "workstream_id",
+        "feature": "feature_id",
+        "work_package": "work_package_id",
+    }[str(target["target_kind"])]
+    transaction = with_payload_hash(
+        {
+            "transaction_schema": PUBLIC_PROJECT_WORK_CATALOG_TRANSACTION_SCHEMA,
+            "command_id": str(value["observation_id"]),
+            "payload_hash": "",
+            "project_id": str(value["project_id"]),
+            "governed_scope_ref": str(value["governed_scope_ref"]),
+            "expected_acl_version": value["expected_acl_version"],
+            "observed_scope_lifecycle_epoch": value[
+                "observed_scope_lifecycle_epoch"
+            ],
+            "expected_catalog_revision": value["expected_catalog_revision"],
+            "changes": [
+                {
+                    "client_ref": str(target[identity_field]),
+                    "target": target,
+                    "patch": value["patch"],
+                }
+            ],
+            "proposal_acceptance_ids": [],
+            "proposal_rejections": [],
+            "dry_run": False,
+        }
+    )
+    validated = validate_public_project_work_catalog_transaction(transaction)
+    result = deepcopy(value)
+    result["target"] = validated["changes"][0]["target"]
+    result["patch"] = validated["changes"][0]["patch"]
     return result
 
 
@@ -270,8 +333,10 @@ def participation_change(
     mode: str = "explicit_only",
     attention_modes: list[str] | None = None,
 ) -> dict[str, Any]:
-    return {
-        "participation_schema": PUBLIC_PROJECT_WORK_PARTICIPATION_SCHEMA,
+    return with_payload_hash({
+        "command_schema": PUBLIC_PROJECT_WORK_PARTICIPATION_COMMAND_SCHEMA,
+        "command_id": "participation-command-a",
+        "payload_hash": "",
         "project_id": PROJECT_ID,
         "governed_scope_ref": SCOPE_REF,
         "expected_acl_version": 1,
@@ -279,7 +344,7 @@ def participation_change(
         "participation_mode": mode,
         "allowed_attention_modes": list(attention_modes or []),
         "expected_grant_revision": 0,
-    }
+    })
 
 
 def catalog_selector() -> dict[str, Any]:
@@ -325,10 +390,79 @@ def work_package_selector() -> dict[str, Any]:
     }
 
 
+def test_unicode_project_identity_is_accepted_across_progress_contracts() -> None:
+    unicode_project_id = "共享上下文能力推荐插件"
+
+    for payload_factory in (
+        catalog_observation,
+        contribution_observation,
+        verification_observation,
+    ):
+        payload = payload_factory()
+        payload["project_id"] = unicode_project_id
+        if "target_selector" in payload:
+            payload["target_selector"]["project_id"] = unicode_project_id
+        payload["payload_hash"] = public_project_work_payload_hash(payload)
+        assert validate_public_project_work_observation(payload)[
+            "project_id"
+        ] == unicode_project_id
+
+    proposal = catalog_proposal()
+    proposal["project_id"] = unicode_project_id
+    proposal["payload_hash"] = public_project_work_payload_hash(proposal)
+    assert validate_work_catalog_proposal(proposal)["project_id"] == (
+        unicode_project_id
+    )
+
+    participation = participation_change()
+    participation["project_id"] = unicode_project_id
+    participation["payload_hash"] = public_project_work_payload_hash(
+        participation
+    )
+    assert validate_public_project_work_participation_command(participation)[
+        "project_id"
+    ] == unicode_project_id
+
+    target = target_selector()
+    target["project_id"] = unicode_project_id
+    assert progress_contracts.validate_public_project_work_target_selector(
+        target
+    )["project_id"] == unicode_project_id
+
+    selector = catalog_selector()
+    selector["project_id"] = unicode_project_id
+    assert validate_public_project_work_selector(
+        selector,
+        expected_project_id=unicode_project_id,
+    )["project_id"] == unicode_project_id
+
+
+def test_unicode_project_identity_does_not_relax_internal_id_contracts() -> None:
+    payload = contribution_observation()
+    payload["project_id"] = "共享上下文能力推荐插件"
+    payload["target_selector"]["project_id"] = payload["project_id"]
+    payload["target_selector"]["feature_id"] = "中文功能"
+    payload["payload_hash"] = public_project_work_payload_hash(payload)
+
+    with pytest.raises(
+        PublicProjectWorkContractError,
+        match="public_project_work_feature_id_invalid",
+    ):
+        validate_public_project_work_observation(payload)
+
+    payload = catalog_observation()
+    payload["project_id"] = "   "
+    payload["payload_hash"] = public_project_work_payload_hash(payload)
+    with pytest.raises(
+        PublicProjectWorkContractError,
+        match="public_project_work_project_id_invalid",
+    ):
+        validate_public_project_work_observation(payload)
+
+
 def test_final_public_project_work_contract_names_are_single_and_exact() -> None:
     assert PUBLIC_PROJECT_WORK_ROUTE_SCOPE == "public_project_work_progress"
     assert OBSERVATION_KINDS == {
-        "catalog_change",
         "work_package_contribution",
         "verification_attestation",
     }
@@ -1051,13 +1185,13 @@ def test_all_ordering_and_audit_timestamps_require_offsets() -> None:
 
 
 def test_participation_contract_has_no_implicit_background_permission() -> None:
-    explicit_only = validate_progress_participation_change(
+    explicit_only = validate_public_project_work_participation_command(
         participation_change()
     )
     assert explicit_only["participation_mode"] == "explicit_only"
     assert explicit_only["allowed_attention_modes"] == []
 
-    background = validate_progress_participation_change(
+    background = validate_public_project_work_participation_command(
         participation_change(
             "background_contribution",
             ["verify", "contribute"],
@@ -1069,14 +1203,14 @@ def test_participation_contract_has_no_implicit_background_permission() -> None:
         PublicProjectWorkContractError,
         match="public_project_work_attention_modes_require_background",
     ):
-        validate_progress_participation_change(
+        validate_public_project_work_participation_command(
             participation_change("explicit_only", ["contribute"])
         )
     with pytest.raises(
         PublicProjectWorkContractError,
         match="public_project_work_background_attention_mode_required",
     ):
-        validate_progress_participation_change(
+        validate_public_project_work_participation_command(
             participation_change("background_contribution")
         )
 
@@ -1089,7 +1223,7 @@ def test_participation_body_cannot_carry_an_actor_identity() -> None:
         PublicProjectWorkContractError,
         match="public_project_work_transport_identity_forbidden",
     ):
-        validate_progress_participation_change(change)
+        validate_public_project_work_participation_command(change)
 
 
 @pytest.mark.parametrize(
@@ -1162,7 +1296,7 @@ def test_progress_http_identity_is_authenticated_and_body_identity_is_closed() -
         # The HTTP route overwrites this internal convenience field before
         # validation; principal extraction must never consult it.
         "actor_user_id": "gz9999",
-        "observation": contribution_observation(),
+        "command": {},
     }
 
     principal = authenticated_principal_payload(envelope)
@@ -1172,7 +1306,7 @@ def test_progress_http_identity_is_authenticated_and_body_identity_is_closed() -
     assert principal.team_id == authenticated["team_id"]
     require_closed_public_project_work_http_payload(
         envelope,
-        "observation_submit",
+        "contribution_submit",
     )
 
     for forged_transport_field in (
@@ -1188,24 +1322,17 @@ def test_progress_http_identity_is_authenticated_and_body_identity_is_closed() -
         }
         with pytest.raises(
             ValueError,
-            match="public_project_work_observation_submit_unknown_fields",
+            match="public_project_work_contribution_submit_unknown_fields",
         ):
             require_closed_public_project_work_http_payload(
                 forged_envelope,
-                "observation_submit",
+                "contribution_submit",
             )
 
     forged_observation = contribution_observation()
     forged_observation["actor_user_id"] = "gz9999"
     forged_observation["payload_hash"] = public_project_work_payload_hash(
         forged_observation
-    )
-    require_closed_public_project_work_http_payload(
-        {
-            "_authenticated_principal": authenticated,
-            "observation": forged_observation,
-        },
-        "observation_submit",
     )
     with pytest.raises(
         PublicProjectWorkContractError,
@@ -1214,10 +1341,14 @@ def test_progress_http_identity_is_authenticated_and_body_identity_is_closed() -
         validate_public_project_work_observation(forged_observation)
 
 
-def test_progress_mcp_surface_is_registered_and_has_three_closed_branches() -> None:
+def test_progress_mcp_surface_is_final_six_closed_business_tools() -> None:
     progress_tools = {
         "get_public_project_work_context_tool",
-        "submit_public_project_work_observation_tool",
+        "read_public_project_work_item_tool",
+        "apply_public_project_work_catalog_tool",
+        "submit_public_project_work_contribution_tool",
+        "submit_public_project_work_verification_tool",
+        "set_public_project_work_participation_tool",
     }
     registry = tool_registry()
     descriptions = tool_descriptions()
@@ -1226,81 +1357,32 @@ def test_progress_mcp_surface_is_registered_and_has_three_closed_branches() -> N
     assert progress_tools <= set(registry)
     assert progress_tools <= set(descriptions)
     assert progress_tools <= set(schemas)
-    assert all(callable(registry[name]) for name in progress_tools)
-    assert all(descriptions[name].strip() for name in progress_tools)
-
-    submit_schema = schemas["submit_public_project_work_observation_tool"]
-    assert submit_schema["additionalProperties"] is False
-    assert set(submit_schema["required"]) == {"observation"}
-    observation_schema = submit_schema["properties"]["observation"]
-    branches = observation_schema["oneOf"]
-    assert len(branches) == 3
-    assert {
-        branch["properties"]["observation_kind"]["const"]
-        for branch in branches
-    } == set(OBSERVATION_KINDS)
-    assert all(branch["additionalProperties"] is False for branch in branches)
-
-    Draft202012Validator.check_schema(observation_schema)
-    validator = Draft202012Validator(observation_schema)
-    for valid in (
-        catalog_observation(),
-        contribution_observation(),
-        verification_observation(),
-    ):
-        validator.validate(valid)
-    with pytest.raises(JsonSchemaValidationError):
-        validator.validate(empty_contribution_observation())
-    stage_only = empty_contribution_observation()
-    stage_only["observed_stage"] = "implementation"
-    stage_only["payload_hash"] = public_project_work_payload_hash(
-        stage_only
-    )
-    validator.validate(stage_only)
-
-    tester_claim = empty_contribution_observation()
-    tester_claim["contributor_role"] = "tester"
-    tester_claim["verification_claim"] = "The bounded scenario passed."
-    tester_claim["payload_hash"] = public_project_work_payload_hash(
-        tester_claim
-    )
-    validator.validate(tester_claim)
-    tester_stage = deepcopy(tester_claim)
-    tester_stage["observed_stage"] = "implementation"
-    tester_stage["payload_hash"] = public_project_work_payload_hash(
-        tester_stage
-    )
-    with pytest.raises(JsonSchemaValidationError):
-        validator.validate(tester_stage)
-
-    for identity_field in (
-        "actor_user_id",
-        "requester",
-        "identity",
-        "origin_endpoint_id",
-        "endpoint_id",
-        "team_id",
-    ):
-        forged = contribution_observation()
-        forged[identity_field] = "forged-transport-identity"
-        forged["payload_hash"] = public_project_work_payload_hash(forged)
-        with pytest.raises(JsonSchemaValidationError):
-            validator.validate(forged)
+    assert "submit_public_project_work_observation_tool" not in registry
+    assert "progress_participation" not in schemas[
+        "set_personal_permissions_tool"
+    ]["properties"]
+    for name in progress_tools:
+        assert callable(registry[name])
+        assert descriptions[name].strip()
+        current = schemas[name]
+        Draft202012Validator.check_schema(current)
+        assert current["type"] == "object"
+        assert current["additionalProperties"] is False
+        serialized = str(current)
+        for keyword in ("'oneOf'", "'allOf'", "'anyOf'", "'if'", "'then'"):
+            assert keyword not in serialized
 
 
 def test_progress_exact_read_schema_is_object_and_operation_closed() -> None:
-    schema = tool_schemas()["get_public_project_work_context_tool"]
-    Draft202012Validator.check_schema(schema)
-    validator = Draft202012Validator(schema)
-    pre_note_selector = {
-        **work_package_selector(),
-        "note_canonical_resource_id": "",
-        "note_revision": 0,
-        "note_content_hash": "",
-    }
+    query_schema = tool_schemas()["get_public_project_work_context_tool"]
+    read_schema = tool_schemas()["read_public_project_work_item_tool"]
+    Draft202012Validator.check_schema(query_schema)
+    Draft202012Validator.check_schema(read_schema)
+    query_validator = Draft202012Validator(query_schema)
+    read_validator = Draft202012Validator(read_schema)
 
-    valid_requests = (
-        {"operation": "context", "query": "", "limit": 20, "filters": {}},
+    query_validator.validate({"query": "", "limit": 20, "filters": {}})
+    for request in (
         {"operation": "summary", "selector": catalog_selector()},
         {
             "operation": "search",
@@ -1309,139 +1391,62 @@ def test_progress_exact_read_schema_is_object_and_operation_closed() -> None:
             "start_line": 1,
             "line_count": 100,
         },
-        {
-            "operation": "line_range",
-            "selector": catalog_selector(),
-            "start_line": 2,
-            "line_count": 100,
-        },
-        {
-            "operation": "full_text",
-            "selector": catalog_selector(),
-            "start_line": 1,
-            "line_count": 100,
-        },
         {"operation": "summary", "selector": feature_selector()},
-        {"operation": "summary", "selector": pre_note_selector},
-        {
-            "operation": "summary",
-            "selector": work_package_selector(),
-            "line_count": 80,
-        },
-        {
-            "operation": "search",
-            "selector": work_package_selector(),
-            "query": "verification",
-            "line_count": 400,
-        },
-        {
-            "operation": "line_range",
-            "selector": work_package_selector(),
-            "start_line": 2,
-            "line_count": 400,
-        },
-        {"operation": "full_text", "selector": work_package_selector()},
-    )
-    for request in valid_requests:
-        validator.validate(request)
+        {"operation": "summary", "selector": work_package_selector()},
+    ):
+        read_validator.validate(request)
+    unicode_selector = catalog_selector()
+    unicode_selector["project_id"] = "共享上下文能力推荐插件"
+    read_validator.validate({"operation": "summary", "selector": unicode_selector})
 
-    invalid_requests = (
-        {"operation": "context", "start_line": 1},
-        {"operation": "context", "selector": None},
-        {"operation": "search", "selector": feature_selector(), "query": "x"},
-        {"operation": "line_range", "selector": pre_note_selector},
-        {"operation": "search", "selector": catalog_selector()},
-        {"operation": "search", "selector": catalog_selector(), "query": ""},
-        {"operation": "search", "selector": catalog_selector(), "query": "   "},
-        {
-            "operation": "search",
-            "selector": catalog_selector(),
-            "query": "x",
-            "line_count": 101,
-        },
-        {"operation": "summary", "selector": catalog_selector(), "line_count": 1},
-        {"operation": "summary", "selector": feature_selector(), "query": ""},
-        {
-            "operation": "search",
-            "selector": work_package_selector(),
-            "query": "x",
-            "start_line": 1,
-        },
-        {
-            "operation": "full_text",
-            "selector": work_package_selector(),
-            "line_count": 80,
-        },
-    )
-    for request in invalid_requests:
+    for request in (
+        {"operation": "summary"},
+        {"operation": "summary", "selector": None},
+        {"operation": "invalid", "selector": catalog_selector()},
+        {"operation": "summary", "selector": {**catalog_selector(), "extra": 1}},
+        {"operation": "summary", "selector": catalog_selector(), "line_count": 401},
+    ):
         with pytest.raises(JsonSchemaValidationError):
-            validator.validate(request)
+            read_validator.validate(request)
+    with pytest.raises(JsonSchemaValidationError):
+        query_validator.validate({"selector": catalog_selector()})
 
 
 def test_progress_mcp_schema_rejects_nonfinal_transport_material() -> None:
-    observation_schema = tool_schemas()[
-        "submit_public_project_work_observation_tool"
-    ]["properties"]["observation"]
-    validator = Draft202012Validator(observation_schema)
-
-    invalid_contributions: list[dict[str, Any]] = []
-    for field, value in (
-        ("source_id", r"C:\\private\\workspace\\source.json"),
-        ("source_revision", "   "),
-        ("occurred_at", "2026-07-27T08:00:00"),
-    ):
-        payload = contribution_observation()
-        payload["source"][field] = value
-        invalid_contributions.append(payload)
-    payload = contribution_observation()
-    payload["evidence_refs"][0]["evidence_ref"] = "/private/evidence.log"
-    invalid_contributions.append(payload)
-    payload = contribution_observation()
-    payload["evidence_refs"][0]["observed_at"] = "not-a-timestamp"
-    invalid_contributions.append(payload)
-
-    for payload in invalid_contributions:
-        with pytest.raises(JsonSchemaValidationError):
-            validator.validate(payload)
-
-    invalid_verifications: list[dict[str, Any]] = []
-    payload = verification_observation()
-    payload["delivery_subject_selector"]["subject_id"] = "file:///private/repo"
-    invalid_verifications.append(payload)
-    payload = verification_observation()
-    payload["delivery_subject_selector"]["observed_at"] = (
-        "2026-07-27T08:10:00"
-    )
-    invalid_verifications.append(payload)
-    payload = verification_observation()
-    payload["result_source"]["source_ref"] = r"\\server\private\result.json"
-    invalid_verifications.append(payload)
-    payload = verification_observation()
-    payload["occurred_at"] = "not-a-timestamp"
-    invalid_verifications.append(payload)
-
-    for payload in invalid_verifications:
-        with pytest.raises(JsonSchemaValidationError):
-            validator.validate(payload)
-
-    feature = catalog_observation()
-    feature["target"] = {
-        "target_kind": "feature",
-        "workstream_id": "workstream-a",
-        "feature_id": FEATURE_ID,
-        "work_package_id": "",
-    }
-    feature["patch"] = {
-        "change_kind": "upsert",
-        "set_fields": {
-            "title": "Context protocol integration",
-            "goal_and_boundary": "Deliver the final protocol boundary.",
-            "verification_policy": verification_policy(feature=True),
+    schemas = tool_schemas()
+    business_requests = {
+        "apply_public_project_work_catalog_tool": {
+            "expected_catalog_revision": 0,
+            "confirmed_by_user": True,
+        },
+        "submit_public_project_work_contribution_tool": {
+            "submission_target_selector": target_selector(),
+        },
+        "submit_public_project_work_verification_tool": {
+            "action": "attest",
+            "submission_target_selector": target_selector(),
+            "expected_verification_revision": 0,
+        },
+        "set_public_project_work_participation_tool": {
+            "target_mode": "explicit_only",
         },
     }
-    validator.validate(feature)
-    feature["patch"]["set_fields"]["verification_policy"][
-        "verification_role"
-    ] = ""
-    with pytest.raises(JsonSchemaValidationError):
-        validator.validate(feature)
+    forbidden_transport_fields = {
+        "project_id": PROJECT_ID,
+        "governed_scope_ref": SCOPE_REF,
+        "expected_acl_version": 1,
+        "observed_scope_lifecycle_epoch": 1,
+        "actor_user_id": OWNER_ID,
+        "endpoint_id": "endpoint-a",
+        "command_id": "command-a",
+        "payload_hash": DIGEST,
+        "source": source(),
+        "occurred_at": "2026-07-27T08:00:00+00:00",
+    }
+
+    for tool_name, business_request in business_requests.items():
+        validator = Draft202012Validator(schemas[tool_name])
+        validator.validate(business_request)
+        for field, value in forbidden_transport_fields.items():
+            with pytest.raises(JsonSchemaValidationError):
+                validator.validate({**business_request, field: value})

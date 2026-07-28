@@ -17,7 +17,7 @@ from shared_context.contracts.paths import ContextPaths
 from shared_context.contracts.public_project_work import (
     PUBLIC_PROJECT_WORK_CATALOG_PROPOSAL_SCHEMA,
     PUBLIC_PROJECT_WORK_OBSERVATION_SCHEMA,
-    PUBLIC_PROJECT_WORK_PARTICIPATION_SCHEMA,
+    PUBLIC_PROJECT_WORK_PARTICIPATION_COMMAND_SCHEMA,
     PUBLIC_PROJECT_WORK_ROUTE_SCOPE,
     PUBLIC_PROJECT_WORK_SELECTOR_VERSION,
     PUBLIC_PROJECT_WORK_TARGET_SELECTOR_VERSION,
@@ -53,6 +53,11 @@ RETIRED_IDENTIFIERS = {
     "active_relevant",
     "work_item_status_reported",
     "work-package-contributions",
+    "submit_public_project_work_observation_tool",
+    "_submit_catalog_change",
+    "_apply_catalog_patch_locked",
+    "_set_participation_locked",
+    "public_project_work_participation.v1",
 }
 COMPATIBILITY_PATTERNS = {
     "compatibility": re.compile(r"\bcompatibility\b", re.IGNORECASE),
@@ -132,7 +137,7 @@ def test_only_the_final_route_contract_and_attention_model_are_exposed() -> None
     assert {
         PUBLIC_PROJECT_WORK_OBSERVATION_SCHEMA,
         PUBLIC_PROJECT_WORK_CATALOG_PROPOSAL_SCHEMA,
-        PUBLIC_PROJECT_WORK_PARTICIPATION_SCHEMA,
+        PUBLIC_PROJECT_WORK_PARTICIPATION_COMMAND_SCHEMA,
         PUBLIC_PROJECT_WORK_SELECTOR_VERSION,
         PUBLIC_PROJECT_WORK_TARGET_SELECTOR_VERSION,
         PUBLIC_PROJECT_WORK_CONTROL_SCHEMA,
@@ -142,7 +147,7 @@ def test_only_the_final_route_contract_and_attention_model_are_exposed() -> None
     } == {
         "public_project_work_observation.v1",
         "public_project_work_catalog_proposal.v1",
-        "public_project_work_participation.v1",
+        "public_project_work_participation_command.v1",
         "public_project_work_selector.v1",
         "public_project_work_target_selector.v1",
         "public_project_work_control.v1",

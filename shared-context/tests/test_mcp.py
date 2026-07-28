@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 from pathlib import Path
 
 import pytest
@@ -128,6 +129,40 @@ def test_fastmcp_uses_the_authoritative_closed_input_schemas_and_validates_raw_a
         }
         assert runtime_schemas == tool_schemas()
 
+        progress_names = {
+            "get_public_project_work_context_tool",
+            "read_public_project_work_item_tool",
+            "apply_public_project_work_catalog_tool",
+            "submit_public_project_work_contribution_tool",
+            "submit_public_project_work_verification_tool",
+            "set_public_project_work_participation_tool",
+        }
+
+        def assert_portable_progress_schema(
+            node: dict[str, Any], path: str
+        ) -> None:
+            for keyword in ("oneOf", "allOf", "anyOf", "if", "then"):
+                assert keyword not in node, (path, keyword)
+            if node.get("type") == "object":
+                assert isinstance(node.get("properties"), dict), path
+                assert node.get("additionalProperties") is False, path
+            if node.get("type") == "array":
+                item_schema = node.get("items")
+                assert isinstance(item_schema, dict), path
+                assert "type" in item_schema, path
+            for key, value in node.items():
+                if isinstance(value, dict):
+                    assert_portable_progress_schema(value, f"{path}.{key}")
+                elif isinstance(value, list):
+                    for index, item in enumerate(value):
+                        if isinstance(item, dict):
+                            assert_portable_progress_schema(
+                                item, f"{path}.{key}[{index}]"
+                            )
+
+        for name in progress_names:
+            assert_portable_progress_schema(runtime_schemas[name], name)
+
         component_schema = runtime_schemas[
             "resolve_user_handbook_step_components_tool"
         ]
@@ -245,7 +280,7 @@ def test_all_mcp_tools_have_actionable_descriptions_and_parameter_guidance() -> 
     listed = handle_json_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, registry, descriptions)
     schemas = {item["name"]: item["inputSchema"] for item in listed["result"]["tools"]}
 
-    assert len(registry) == 35
+    assert len(registry) == 39
     assert set(descriptions) == set(registry)
     assert set(schemas) == set(registry)
     for name, description in descriptions.items():
@@ -263,28 +298,37 @@ def test_all_mcp_tools_have_actionable_descriptions_and_parameter_guidance() -> 
     assert schemas["submit_context_resource_tool"]["properties"]["visibility"]["enum"] == ["team", "project"]
     assert schemas["set_personal_permissions_tool"]["properties"]["preset"]["enum"]
     assert schemas["run_context_trigger_tool"]["properties"]["event"]["enum"]
-    catalog_observation_schema = schemas[
-        "submit_public_project_work_observation_tool"
-    ]["properties"]["observation"]["oneOf"][0]
-    catalog_upserts = [
-        branch["then"]["properties"]["patch"]["oneOf"][0][
-            "properties"
-        ]["set_fields"]
-        for branch in catalog_observation_schema["allOf"]
-    ]
-    assert [set(item["required"]) for item in catalog_upserts] == [
-        {"title"},
-        {"title", "goal_and_boundary", "verification_policy"},
-        {"title", "goal_and_boundary", "primary_owner_user_id"},
-    ]
-    assert catalog_upserts[1]["properties"]["goal_and_boundary"][
-        "minLength"
-    ] == 1
-    assert catalog_upserts[1]["allOf"][0]["then"]["required"] == [
-        "primary_owner_user_id"
-    ]
-    assert catalog_upserts[2]["properties"]["primary_owner_user_id"][
-        "pattern"
+    progress_names = {
+        "get_public_project_work_context_tool",
+        "read_public_project_work_item_tool",
+        "apply_public_project_work_catalog_tool",
+        "submit_public_project_work_contribution_tool",
+        "submit_public_project_work_verification_tool",
+        "set_public_project_work_participation_tool",
+    }
+    assert progress_names.issubset(schemas)
+    assert "submit_public_project_work_observation_tool" not in schemas
+    assert "progress_participation" not in schemas[
+        "set_personal_permissions_tool"
+    ]["properties"]
+    for name in progress_names:
+        assert schemas[name]["type"] == "object"
+        assert schemas[name]["additionalProperties"] is False
+        serialized = json.dumps(schemas[name], ensure_ascii=False)
+        for keyword in ('"oneOf"', '"allOf"', '"anyOf"', '"if"', '"then"'):
+            assert keyword not in serialized, (name, keyword)
+    catalog_schema = schemas["apply_public_project_work_catalog_tool"]
+    assert catalog_schema["properties"]["feature_creates"]["items"][
+        "required"
+    ] == ["client_ref", "title", "goal_and_boundary"]
+    assert catalog_schema["properties"]["work_package_creates"]["items"][
+        "required"
+    ] == [
+        "client_ref",
+        "parent_feature_ref",
+        "title",
+        "goal_and_boundary",
+        "primary_owner_user_id",
     ]
     assert schemas["confirm_background_recovery_tool"]["required"] == [
         "workspace_path",
