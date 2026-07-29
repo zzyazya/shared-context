@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import inspect
 import sys
@@ -2536,12 +2537,22 @@ def validate_mcp_tool_arguments(
     )
 
 
-def make_fastmcp_tool(name: str, callback: Callable[..., dict[str, Any]], description: str) -> Callable[..., dict[str, Any]]:
+def make_fastmcp_tool(name: str, callback: Callable[..., dict[str, Any]], description: str) -> Callable[..., Any]:
     signature = inspect.signature(callback, eval_str=True)
 
-    def tool(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        bound = signature.bind_partial(*args, **kwargs)
-        return logged_tool_call(name, callback, dict(bound.arguments))
+    if name == "run_context_trigger_tool":
+        async def tool(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            bound = signature.bind_partial(*args, **kwargs)
+            return await asyncio.to_thread(
+                logged_tool_call,
+                name,
+                callback,
+                dict(bound.arguments),
+            )
+    else:
+        def tool(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            bound = signature.bind_partial(*args, **kwargs)
+            return logged_tool_call(name, callback, dict(bound.arguments))
 
     tool.__name__ = name
     tool.__qualname__ = name

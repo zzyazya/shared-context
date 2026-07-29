@@ -16,6 +16,8 @@ from ...contracts.public_project_work import (
     PUBLIC_PROJECT_WORK_CATALOG_PROPOSAL_SCHEMA,
     PUBLIC_PROJECT_WORK_OBSERVATION_SCHEMA,
     PUBLIC_PROJECT_WORK_TARGET_SELECTOR_VERSION,
+    PublicProjectWorkContractError,
+    catalog_patch_allowed_fields,
     catalog_proposal_formal_missing_fields,
     catalog_proposal_missing_fact,
     public_project_work_payload_hash,
@@ -35,6 +37,7 @@ from .central_port import PublicProjectWorkBackgroundPort
 from .llm import (
     PROGRESS_LLM_MAX_INPUT_BYTES,
     PublicProjectWorkProgressLLM,
+    PublicProjectWorkProgressLLMError,
     progress_analysis_input_bytes,
     progress_history_triage_input_bytes,
     progress_llm_defer_reason,
@@ -67,6 +70,12 @@ PROGRESS_OWNER_MATERIAL_BYTES = 12_000
 PROGRESS_CONTEXT_MATERIAL_BYTES = 4_000
 PROGRESS_DOCUMENT_MATERIAL_BYTES = 16_000
 PROGRESS_MESSAGE_EXCERPT_BYTES = 2_400
+AGENT_PROGRESS_EVIDENCE_ROLE = "agent_progress_report"
+AGENT_REPORTED_PROGRESS_RISK = "agent_reported_progress"
+AGENT_REPORTED_COMPLETION_RISK = "agent_reported_completion_unverified"
+MOJIBAKE_SIGNAL_CHARS = frozenset(
+    "锛銆鈥鐢璺鎴鍙浠灏鏈杩鍚姝鍦鎺"
+)
 
 SAFE_EVENT_PAYLOAD_FIELDS = frozenset(
     {
@@ -1661,6 +1670,21 @@ class PublicProjectWorkProgressRoute:
         if completed_receipts is not None:
             return {"receipts": completed_receipts}
         raw_material = projection_material(projection)
+        if not progress_material_has_factual_evidence(raw_material):
+            receipts = self.store.record_processing_effects(
+                processing_unit_id=str(projection["processing_unit_id"]),
+                owner_user_id=identity.user_id,
+                workspace_id=workspace.workspace_id,
+                project_id=snapshot.project.project_id,
+                source_kind="conversation_window",
+                source_ref_id=str(projection["source_ref_id"]),
+                source_revision=str(projection["cursor_range"]),
+                source_hash=str(projection["projection_digest"]),
+                projection_digest=str(projection["projection_digest"]),
+                outbox_messages=[],
+                no_op_reason="no_reliable_progress_evidence",
+            )
+            return {"receipts": receipts}
         outbox: list[dict[str, Any]] = []
         catalog_authorized = bool(
             snapshot.project.is_maintainer
@@ -1734,18 +1758,9 @@ class PublicProjectWorkProgressRoute:
                 workspace=workspace,
                 snapshot=snapshot,
                 llm_run_budget=llm_run_budget,
-                invoke=lambda: self.llm.extract_catalog_proposals(
-                    material=catalog_material,
-                    catalog_candidates=catalog_candidate_payloads,
-                    pending_clarifications=pending_clarifications,
-                ),
-            )
-            execution_guard()
-            outbox.extend(
-                authority_outbox_message(
-                    "catalog_proposal",
+                validate_effects=lambda effects: [
                     build_maintainer_catalog_proposal(
-                        catalog_result,
+                        effect,
                         processing_unit_id=str(
                             projection["processing_unit_id"]
                         ),
@@ -1754,11 +1769,39 @@ class PublicProjectWorkProgressRoute:
                         source_hash=str(projection["projection_digest"]),
                         occurred_at=str(projection["occurred_at"]),
                         snapshot=snapshot,
+                    )
+                    for effect in effects
+                ],
+                invoke=lambda: self.llm.extract_catalog_proposals(
+                    material=catalog_material,
+                    catalog_candidates=catalog_candidate_payloads,
+                    pending_clarifications=pending_clarifications,
+                ),
+            )
+            execution_guard()
+            for catalog_result in catalog_results:
+                proposal = build_maintainer_catalog_proposal(
+                    catalog_result,
+                    processing_unit_id=str(
+                        projection["processing_unit_id"]
                     ),
+                    source_ref_id=str(projection["source_ref_id"]),
+                    source_revision=str(projection["cursor_range"]),
+                    source_hash=str(projection["projection_digest"]),
+                    occurred_at=str(projection["occurred_at"]),
                     snapshot=snapshot,
                 )
-                for catalog_result in catalog_results
-            )
+                if catalog_proposal_is_resultant_no_op(
+                    proposal, snapshot
+                ):
+                    continue
+                outbox.append(
+                    authority_outbox_message(
+                        "catalog_proposal",
+                        proposal,
+                        snapshot=snapshot,
+                    )
+                )
         if candidate_batches:
             work_result = self._extract_work_effects(
                 processing_unit_id=str(projection["processing_unit_id"]),
@@ -1807,6 +1850,7 @@ class PublicProjectWorkProgressRoute:
         workspace: WorkspaceRecord,
         snapshot: BackgroundSnapshot,
         llm_run_budget: ProgressLLMRunBudget,
+        validate_effects: Callable[[list[dict[str, Any]]], Any],
         invoke: Callable[[], list[dict[str, Any]]],
     ) -> list[dict[str, Any]]:
         if snapshot.project is None:
@@ -1833,18 +1877,42 @@ class PublicProjectWorkProgressRoute:
             candidate_digest=candidate_digest,
         )
         if stored is not None:
-            effects = stored.get("effects")
-            if not isinstance(effects, list) or any(
-                not isinstance(item, dict) for item in effects
+            try:
+                effects = stored.get("effects")
+                if not isinstance(effects, list) or any(
+                    not isinstance(item, dict) for item in effects
+                ):
+                    raise ValueError("progress_llm_shard_effects_invalid")
+                replayed_effects = [dict(item) for item in effects]
+                validate_effects(replayed_effects)
+            except (
+                KeyError,
+                TypeError,
+                ValueError,
+                PublicProjectWorkContractError,
+                PublicProjectWorkProgressLLMError,
             ):
-                raise ValueError("progress_llm_shard_effects_invalid")
-            return [dict(item) for item in effects]
+                self.store.discard_llm_shard(
+                    shard_id=shard_id,
+                    processing_unit_id=processing_unit_id,
+                    owner_user_id=identity.user_id,
+                    workspace_id=workspace.workspace_id,
+                    project_id=snapshot.project.project_id,
+                    projection_digest=projection_digest,
+                    phase=phase,
+                    operation_id=operation_id,
+                    candidate_digest=candidate_digest,
+                )
+            else:
+                return replayed_effects
         llm_run_budget.consume()
         effects = invoke()
         if not isinstance(effects, list) or any(
             not isinstance(item, dict) for item in effects
         ):
             raise ValueError("progress_llm_shard_effects_invalid")
+        normalized_effects = [dict(item) for item in effects]
+        validate_effects(normalized_effects)
         recorded = self.store.record_llm_shard(
             shard_id=shard_id,
             processing_unit_id=processing_unit_id,
@@ -1855,12 +1923,14 @@ class PublicProjectWorkProgressRoute:
             phase=phase,
             operation_id=operation_id,
             candidate_digest=candidate_digest,
-            result={"effects": [dict(item) for item in effects]},
+            result={"effects": normalized_effects},
         )
         replay = recorded.get("effects")
         if not isinstance(replay, list):
             raise ValueError("progress_llm_shard_effects_invalid")
-        return [dict(item) for item in replay]
+        replayed_effects = [dict(item) for item in replay]
+        validate_effects(replayed_effects)
+        return replayed_effects
 
     def _extract_work_effects(
         self,
@@ -1955,6 +2025,20 @@ class PublicProjectWorkProgressRoute:
                     workspace=workspace,
                     snapshot=snapshot,
                     llm_run_budget=llm_run_budget,
+                    validate_effects=lambda effects,
+                    candidate_batch=candidate_batch: (
+                        self._build_work_outbox_messages(
+                            extractions=effects,
+                            material=material,
+                            selected_candidates=candidate_batch,
+                            processing_unit_id=processing_unit_id,
+                            source_kind=source_kind,
+                            source_ref_id=source_ref_id,
+                            source_revision=source_revision,
+                            source_hash=source_hash,
+                            snapshot=snapshot,
+                        )
+                    ),
                     invoke=lambda candidate_payloads=candidate_payloads,
                     call_material=call_material: (
                         self.llm.extract_work_package_contributions(
@@ -1965,6 +2049,48 @@ class PublicProjectWorkProgressRoute:
                 )
             )
         guard()
+        outbox_messages = self._build_work_outbox_messages(
+            extractions=extractions,
+            material=material,
+            selected_candidates=selected_candidates,
+            processing_unit_id=processing_unit_id,
+            source_kind=source_kind,
+            source_ref_id=source_ref_id,
+            source_revision=source_revision,
+            source_hash=source_hash,
+            snapshot=snapshot,
+        )
+        guard()
+        if not persist:
+            return {"outbox_messages": outbox_messages}
+        receipts = self.store.record_processing_effects(
+            processing_unit_id=processing_unit_id,
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+            project_id=snapshot.project.project_id,
+            source_kind=source_kind,
+            source_ref_id=source_ref_id,
+            source_revision=source_revision,
+            source_hash=source_hash,
+            projection_digest=projection_digest,
+            outbox_messages=outbox_messages,
+            no_op_reason="document_has_no_safe_progress_delta",
+        )
+        return {"receipts": receipts}
+
+    def _build_work_outbox_messages(
+        self,
+        *,
+        extractions: Sequence[Mapping[str, Any]],
+        material: Mapping[str, Any],
+        selected_candidates: Sequence[AttentionItem],
+        processing_unit_id: str,
+        source_kind: str,
+        source_ref_id: str,
+        source_revision: str,
+        source_hash: str,
+        snapshot: BackgroundSnapshot,
+    ) -> list[dict[str, Any]]:
         identities = [
             (
                 str(item["matched_feature_id"]),
@@ -1974,6 +2100,10 @@ class PublicProjectWorkProgressRoute:
         ]
         if len(set(identities)) != len(identities):
             raise ValueError("progress_work_effect_duplicate_across_batches")
+        candidate_by_identity = {
+            (item.feature_id, item.work_package_id): item
+            for item in selected_candidates
+        }
         outbox_messages: list[dict[str, Any]] = []
         evidence_by_id = {
             str(item.get("evidence_ref", "")): dict(item)
@@ -1981,12 +2111,13 @@ class PublicProjectWorkProgressRoute:
             if isinstance(item, Mapping) and item.get("evidence_ref")
         }
         for extraction in extractions:
-            attention = next(
-                item
-                for item in selected_candidates
-                if item.feature_id == extraction["matched_feature_id"]
-                and item.work_package_id == extraction["matched_work_package_id"]
+            extraction_identity = (
+                str(extraction["matched_feature_id"]),
+                str(extraction["matched_work_package_id"]),
             )
+            attention = candidate_by_identity.get(extraction_identity)
+            if attention is None:
+                raise ValueError("progress_work_effect_candidate_out_of_bounds")
             unknown_evidence = set(extraction["evidence_ref_ids"]) - set(
                 evidence_by_id
             )
@@ -2003,6 +2134,13 @@ class PublicProjectWorkProgressRoute:
             has_promotion = extraction["promotion_kind"] != "stay_in_note"
             if not has_contribution and not has_promotion:
                 raise ValueError("progress_work_effect_empty")
+            validate_progress_effect_evidence(
+                extraction,
+                source_kind=source_kind,
+                evidence_refs=evidence_refs,
+                has_contribution=has_contribution,
+                has_promotion=has_promotion,
+            )
             if has_contribution:
                 observation = build_contribution_observation(
                     extraction,
@@ -2035,6 +2173,10 @@ class PublicProjectWorkProgressRoute:
                     occurred_at=str(material.get("occurred_at", "")),
                     snapshot=snapshot,
                 )
+                if catalog_proposal_is_resultant_no_op(
+                    proposal, snapshot
+                ):
+                    continue
                 outbox_messages.append(
                     authority_outbox_message(
                         "catalog_proposal",
@@ -2042,23 +2184,7 @@ class PublicProjectWorkProgressRoute:
                         snapshot=snapshot,
                     )
                 )
-        guard()
-        if not persist:
-            return {"outbox_messages": outbox_messages}
-        receipts = self.store.record_processing_effects(
-            processing_unit_id=processing_unit_id,
-            owner_user_id=identity.user_id,
-            workspace_id=workspace.workspace_id,
-            project_id=snapshot.project.project_id,
-            source_kind=source_kind,
-            source_ref_id=source_ref_id,
-            source_revision=source_revision,
-            source_hash=source_hash,
-            projection_digest=projection_digest,
-            outbox_messages=outbox_messages,
-            no_op_reason="document_has_no_safe_progress_delta",
-        )
-        return {"receipts": receipts}
+        return outbox_messages
 
     def _rebind_current_outbox(
         self,
@@ -2408,28 +2534,132 @@ def safe_event_payload(event: ContextEvent) -> dict[str, Any]:
 
 
 def projection_material(projection: Mapping[str, Any]) -> dict[str, Any]:
-    projected_messages = []
-    for item in projection.get("projected_messages", []):
+    projection_digest = str(projection["projection_digest"])
+    occurred_at = str(projection["occurred_at"])
+    projected_messages: list[dict[str, Any]] = []
+    evidence_refs: list[dict[str, Any]] = []
+    text_evidence_ref_ids: list[str] = []
+    raw_projected_messages = projection.get("projected_messages", [])
+    has_projected_message_records = bool(
+        isinstance(raw_projected_messages, list)
+        and any(isinstance(item, Mapping) for item in raw_projected_messages)
+    )
+    for item in raw_projected_messages:
         if not isinstance(item, Mapping):
             continue
+        role = str(item.get("role", ""))
+        claimed_evidence_role = str(
+            item.get("evidence_role", "context_only")
+        )
+        evidence_role = (
+            AGENT_PROGRESS_EVIDENCE_ROLE
+            if role == "assistant"
+            else "owner_statement"
+            if role == "user" and claimed_evidence_role == "owner_statement"
+            else "context_only"
+        )
+        text = str(item.get("text", ""))
+        if not progress_message_text_is_reliable(text):
+            continue
+        cursor = int(item.get("cursor", 0) or 0)
+        content_hash = str(item.get("content_hash", "")) or sha256_text(text)
+        timestamp = str(item.get("timestamp", "")) or occurred_at
+        evidence_ref = stable_id(
+            "conversation-message-evidence",
+            f"{projection_digest}:{cursor}:{content_hash}:{evidence_role}",
+        )
         projected_messages.append(
             {
-                "cursor": int(item.get("cursor", 0) or 0),
-                "role": str(item.get("role", "")),
-                "text": str(item.get("text", "")),
-                "content_hash": str(item.get("content_hash", "")),
-                "timestamp": str(item.get("timestamp", "")),
-                "evidence_role": str(item.get("evidence_role", "context_only")),
+                "cursor": cursor,
+                "role": role,
+                "text": text,
+                "content_hash": content_hash,
+                "timestamp": timestamp,
+                "evidence_role": evidence_role,
+                "evidence_ref": evidence_ref,
+            }
+        )
+        evidence_refs.append(
+            {
+                "evidence_ref": evidence_ref,
+                "evidence_kind": "conversation_message",
+                "digest": sha256_text(text),
+                "observed_at": timestamp,
+                "coverage": [
+                    f"evidence_role:{evidence_role}",
+                    f"speaker_role:{role or 'unknown'}",
+                ],
+            }
+        )
+        if evidence_role == "owner_statement":
+            text_evidence_ref_ids.append(evidence_ref)
+    owner_text = "\n\n".join(
+        str(item["text"])
+        for item in projected_messages
+        if str(item.get("evidence_role", "")) == "owner_statement"
+    ).strip()
+    if not has_projected_message_records:
+        fallback_owner_text = str(projection["text"])
+        if progress_message_text_is_reliable(fallback_owner_text):
+            owner_text = fallback_owner_text.strip()
+    if owner_text and not text_evidence_ref_ids:
+        evidence_ref = stable_id(
+            "conversation-owner-evidence",
+            f"{projection_digest}:{sha256_text(owner_text)}",
+        )
+        text_evidence_ref_ids.append(evidence_ref)
+        evidence_refs.append(
+            {
+                "evidence_ref": evidence_ref,
+                "evidence_kind": "conversation_owner_projection",
+                "digest": sha256_text(owner_text),
+                "observed_at": occurred_at,
+                "coverage": [
+                    "evidence_role:owner_statement",
+                    "speaker_role:user",
+                ],
             }
         )
     return {
-        "projection_digest": str(projection["projection_digest"]),
+        "projection_digest": projection_digest,
         "source_kind": "conversation_window",
-        "text": str(projection["text"]),
+        "text": owner_text,
+        "text_evidence_ref_ids": text_evidence_ref_ids,
         "projected_messages": projected_messages,
-        "occurred_at": str(projection["occurred_at"]),
-        "evidence_refs": [],
+        "occurred_at": occurred_at,
+        "evidence_refs": evidence_refs,
     }
+
+
+def progress_message_text_is_reliable(text: str) -> bool:
+    """Reject damaged conversation text before it can become factual evidence."""
+
+    value = str(text).strip()
+    if not value or "\ufffd" in value or "\x00" in value:
+        return False
+    cjk_question_edges = len(
+        re.findall(r"[\u3400-\u9fff]\?|\?[\u3400-\u9fff]", value)
+    )
+    mojibake_signals = {
+        character
+        for character in value
+        if character in MOJIBAKE_SIGNAL_CHARS
+    }
+    return not (
+        cjk_question_edges >= 2
+        and len(mojibake_signals) >= 2
+    )
+
+
+def progress_material_has_factual_evidence(
+    material: Mapping[str, Any],
+) -> bool:
+    return any(
+        str(item.get("evidence_role", ""))
+        in {"owner_statement", AGENT_PROGRESS_EVIDENCE_ROLE}
+        for item in material.get("projected_messages", [])
+        if isinstance(item, Mapping)
+    ) or bool(material.get("text_evidence_ref_ids"))
 
 
 def bounded_progress_material(
@@ -2440,8 +2670,10 @@ def bounded_progress_material(
     """Build the only material shape allowed to cross the LLM boundary.
 
     Candidate recall runs against the complete local projection first.  The
-    provider receives only bounded owner excerpts plus separate context-only
-    excerpts; owner text is never duplicated in ``projected_messages``.
+    provider receives bounded owner excerpts plus separately attributed Agent
+    reports and context-only excerpts. Every factual conversation excerpt has
+    an opaque evidence ref so the engineering layer, rather than the LLM, owns
+    the final provenance and risk flags.
     """
 
     phrases = tuple(
@@ -2497,18 +2729,47 @@ def bounded_progress_material(
                 PROGRESS_MESSAGE_EXCERPT_BYTES,
             ),
         )
+    selected_text_ref_ids = (
+        [
+            str(item.get("evidence_ref", ""))
+            for item in selected_owner
+            if str(item.get("evidence_ref", ""))
+        ]
+        if source_kind != "bound_document" and selected_owner
+        else [
+            str(item)
+            for item in material.get("text_evidence_ref_ids", [])
+            if str(item)
+        ]
+    )
+    selected_message_ref_ids = {
+        str(item.get("evidence_ref", ""))
+        for item in context_messages
+        if str(item.get("evidence_ref", ""))
+    }
+    selected_evidence_ref_ids = {
+        *selected_text_ref_ids,
+        *selected_message_ref_ids,
+    }
+    evidence_refs = [
+        dict(item)
+        for item in material.get("evidence_refs", [])
+        if isinstance(item, Mapping)
+        and (
+            source_kind == "bound_document"
+            or str(item.get("evidence_ref", ""))
+            in selected_evidence_ref_ids
+        )
+    ][:20]
     bounded = {
         "projection_digest": str(material.get("projection_digest", "")),
         "source_kind": source_kind,
         "text": owner_text,
+        "text_evidence_ref_ids": selected_text_ref_ids,
         "projected_messages": context_messages,
         "occurred_at": str(material.get("occurred_at", "")),
-        "evidence_refs": [
-            dict(item)
-            for item in material.get("evidence_refs", [])
-            if isinstance(item, Mapping)
-        ][:20],
-        "material_policy": "bounded_owner_excerpts.v1",
+        "evidence_refs": evidence_refs,
+        "material_policy": "bounded_progress_evidence.v2",
     }
     if material.get("operation_id"):
         bounded["operation_id"] = str(material["operation_id"])
@@ -2678,13 +2939,21 @@ def progress_llm_call_material(
     candidate_digest = sha256_text(
         canonical_json(sorted(str(item) for item in candidate_ids))
     )
-    return {
+    result = {
         **dict(material),
         "operation_id": stable_id(
             "progress-llm-operation",
             f"{projection_digest}:{phase}:{candidate_digest}",
         ),
     }
+    if phase == "catalog":
+        result["catalog_patch_allowed_fields"] = {
+            target_kind: sorted(
+                catalog_patch_allowed_fields(target_kind)
+            )
+            for target_kind in ("workstream", "feature", "work_package")
+        }
+    return result
 
 
 def fit_progress_analysis_material(
@@ -2702,6 +2971,25 @@ def fit_progress_analysis_material(
         (2_400, 800),
         (800, 0),
     ):
+        bounded_messages = _bounded_message_excerpts(
+            [
+                dict(item)
+                for item in material.get("projected_messages", [])
+                if isinstance(item, Mapping)
+            ],
+            phrases=(),
+            total_bytes=context_bytes,
+            per_message_bytes=min(800, max(1, context_bytes)),
+        )
+        kept_evidence_ref_ids = {
+            str(item)
+            for item in material.get("text_evidence_ref_ids", [])
+            if str(item)
+        } | {
+            str(item.get("evidence_ref", ""))
+            for item in bounded_messages
+            if str(item.get("evidence_ref", ""))
+        }
         candidate_material = {
             **dict(material),
             "text": _bounded_relevant_excerpt(
@@ -2709,16 +2997,17 @@ def fit_progress_analysis_material(
                 (),
                 owner_bytes,
             ),
-            "projected_messages": _bounded_message_excerpts(
-                [
-                    dict(item)
-                    for item in material.get("projected_messages", [])
-                    if isinstance(item, Mapping)
-                ],
-                phrases=(),
-                total_bytes=context_bytes,
-                per_message_bytes=min(800, max(1, context_bytes)),
-            ),
+            "projected_messages": bounded_messages,
+            "evidence_refs": [
+                dict(item)
+                for item in material.get("evidence_refs", [])
+                if isinstance(item, Mapping)
+                and (
+                    str(material.get("source_kind", "")) == "bound_document"
+                    or str(item.get("evidence_ref", ""))
+                    in kept_evidence_ref_ids
+                )
+            ],
         }
         if (
             progress_analysis_input_bytes(
@@ -2747,7 +3036,9 @@ def catalog_llm_candidate(
         ],
         "goal_and_boundary": _clip_utf8(item.goal_and_boundary, 256),
         "business_lifecycle": item.business_lifecycle,
-        "participant_roles": {},
+        "allowed_set_fields": sorted(
+            catalog_patch_allowed_fields(item.object_kind)
+        ),
         "planned_stage_ids": [
             _clip_utf8(value, 64) for value in item.planned_stage_ids[:8]
         ],
@@ -3319,6 +3610,71 @@ def build_maintainer_catalog_proposal(
     return validate_work_catalog_proposal(proposal)
 
 
+def catalog_proposal_is_resultant_no_op(
+    proposal: Mapping[str, Any],
+    snapshot: BackgroundSnapshot,
+) -> bool:
+    target = proposal.get("target")
+    patch = proposal.get("patch")
+    if not isinstance(target, Mapping) or not isinstance(patch, Mapping):
+        raise ValueError("progress_catalog_proposal_shape_invalid")
+    target_kind = str(target.get("target_kind", ""))
+    candidate = next(
+        (
+            item
+            for item in snapshot.catalog_candidates
+            if item.object_kind == target_kind
+            and item.workstream_id
+            == str(target.get("workstream_id", ""))
+            and item.feature_id == str(target.get("feature_id", ""))
+            and item.work_package_id
+            == str(target.get("work_package_id", ""))
+        ),
+        None,
+    )
+    if candidate is None:
+        return False
+    role_fields = {
+        "primary_owner_user_id": (
+            candidate.participant_roles.get("primary_owner", ("",))[0]
+            if candidate.participant_roles.get("primary_owner")
+            else ""
+        ),
+        "participant_user_ids": list(
+            candidate.participant_roles.get("participant", ())
+        ),
+        "coordinator_user_ids": list(
+            candidate.participant_roles.get("coordinator", ())
+        ),
+        "contributor_user_ids": list(
+            candidate.participant_roles.get("contributor", ())
+        ),
+        "reviewer_user_ids": list(
+            candidate.participant_roles.get("reviewer", ())
+        ),
+        "tester_user_ids": list(
+            candidate.participant_roles.get("tester", ())
+        ),
+        "acceptance_owner_user_ids": list(
+            candidate.participant_roles.get("acceptance_owner", ())
+        ),
+    }
+    current_fields: dict[str, Any] = {
+        "title": candidate.title,
+        "aliases": list(candidate.aliases),
+        "goal_and_boundary": candidate.goal_and_boundary,
+        "business_lifecycle": candidate.business_lifecycle,
+        **role_fields,
+    }
+    set_fields = patch.get("set_fields")
+    if not isinstance(set_fields, Mapping) or not set_fields:
+        raise ValueError("progress_catalog_proposal_patch_invalid")
+    return all(
+        field in current_fields and current_fields[field] == value
+        for field, value in set_fields.items()
+    )
+
+
 def build_member_promotion_proposal(
     extraction: Mapping[str, Any],
     *,
@@ -3436,6 +3792,63 @@ def work_effect_has_contribution(extraction: Mapping[str, Any]) -> bool:
     )
 
 
+def progress_evidence_roles(
+    evidence_refs: Sequence[Mapping[str, Any]],
+) -> set[str]:
+    roles: set[str] = set()
+    for evidence in evidence_refs:
+        for raw in evidence.get("coverage", []):
+            value = str(raw)
+            if value.startswith("evidence_role:"):
+                role = value.partition(":")[2].strip()
+                if role:
+                    roles.add(role)
+    return roles
+
+
+def validate_progress_effect_evidence(
+    extraction: Mapping[str, Any],
+    *,
+    source_kind: str,
+    evidence_refs: Sequence[Mapping[str, Any]],
+    has_contribution: bool,
+    has_promotion: bool,
+) -> None:
+    if source_kind != "conversation_window":
+        return
+    if not evidence_refs:
+        raise ValueError("progress_conversation_evidence_required")
+    evidence_roles = progress_evidence_roles(evidence_refs)
+    factual_roles = evidence_roles.intersection(
+        {"owner_statement", AGENT_PROGRESS_EVIDENCE_ROLE}
+    )
+    if (has_contribution or has_promotion) and not factual_roles:
+        raise ValueError("progress_conversation_factual_evidence_required")
+    if has_promotion and factual_roles != {"owner_statement"}:
+        raise ValueError("progress_agent_report_catalog_promotion_forbidden")
+    if (
+        str(extraction.get("verification_claim", "")).strip()
+        and AGENT_PROGRESS_EVIDENCE_ROLE in factual_roles
+    ):
+        raise ValueError("progress_agent_report_verification_claim_forbidden")
+
+
+def contribution_source_risk_flags(
+    extraction: Mapping[str, Any],
+    evidence_refs: Sequence[Mapping[str, Any]],
+) -> list[str]:
+    flags = {
+        str(item).strip()
+        for item in extraction.get("risk_flags", [])
+        if str(item).strip()
+    }
+    if AGENT_PROGRESS_EVIDENCE_ROLE in progress_evidence_roles(evidence_refs):
+        flags.add(AGENT_REPORTED_PROGRESS_RISK)
+        if bool(extraction.get("completion_claim", False)):
+            flags.add(AGENT_REPORTED_COMPLETION_RISK)
+    return sorted(flags)
+
+
 def build_contribution_observation(
     extraction: Mapping[str, Any],
     *,
@@ -3540,7 +3953,10 @@ def build_contribution_observation(
             "source_revision": source_revision,
             "source_hash": source_hash,
             "occurred_at": str(occurred_at or now_iso()),
-            "risk_flags": list(extraction["risk_flags"]),
+            "risk_flags": contribution_source_risk_flags(
+                extraction,
+                evidence_refs,
+            ),
         },
     }
     observation["payload_hash"] = public_project_work_payload_hash(observation)
@@ -3779,6 +4195,7 @@ def validate_outbox_terminal_receipt(
             "resolved",
             "expired",
             "superseded",
+            "no_op",
         }:
             raise ValueError("progress_terminal_receipt_proposal_state_invalid")
         if terminal_status == "rejected" and proposal_state != "expired":

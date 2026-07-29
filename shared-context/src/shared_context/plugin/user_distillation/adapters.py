@@ -44,6 +44,9 @@ class UserGeneratedAssetAdapter:
         self.repository = repository
         self.outbox = outbox
 
+    def list_assets(self, route_scope: str) -> list[Any]:
+        return self.repository.list_assets(route_scope)
+
     def append_local_revision(
         self,
         *,

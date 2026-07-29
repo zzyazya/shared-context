@@ -559,23 +559,6 @@ class PublicProjectWorkProgressStore:
             }
         )
         with self.transaction() as db:
-            snapshot_marker = stable_id(
-                "progress-project-snapshot",
-                canonical_json(
-                    {
-                        "project_id": project.project_id,
-                        "owner_user_id": owner_user_id,
-                        "workspace_id": workspace_id,
-                    }
-                ),
-            )
-            project_snapshot_previously_applied = (
-                db.execute(
-                    "SELECT 1 FROM schema_meta WHERE key=?",
-                    (snapshot_marker,),
-                ).fetchone()
-                is not None
-            )
             for table in (
                 "attention_items",
                 "document_sources",
@@ -641,15 +624,16 @@ class PublicProjectWorkProgressStore:
                 tombstone = tombstones.get(item.work_package_id)
                 is_active = item.work_package_id in active_ids
                 if not is_active:
-                    self._set_tombstone_locked(
-                        db,
-                        project_id=project.project_id,
-                        user_id=owner_user_id,
-                        workspace_id=workspace_id,
-                        work_package_id=item.work_package_id,
-                        boundary_at=observed_at,
-                        is_reactivated=False,
-                    )
+                    if was_hot or tombstone is not None or not item.is_hot:
+                        self._set_tombstone_locked(
+                            db,
+                            project_id=project.project_id,
+                            user_id=owner_user_id,
+                            workspace_id=workspace_id,
+                            work_package_id=item.work_package_id,
+                            boundary_at=observed_at,
+                            is_reactivated=False,
+                        )
                     db.execute(
                         """DELETE FROM attention_items
                            WHERE project_id=? AND user_id=? AND workspace_id=?
@@ -684,8 +668,8 @@ class PublicProjectWorkProgressStore:
                         or (
                             tombstone is None
                             and (
-                                bool(new_hot_requires_boundary)
-                                or project_snapshot_previously_applied
+                                bool(existing)
+                                or bool(new_hot_requires_boundary)
                             )
                         )
                     )
@@ -788,11 +772,6 @@ class PublicProjectWorkProgressStore:
                             item.work_package_id,
                         ),
                     )
-            db.execute(
-                """INSERT INTO schema_meta(key,value) VALUES(?,?)
-                   ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
-                (snapshot_marker, str(project.catalog_revision)),
-            )
             self._prune_terminal_locked(db)
         return {
             "status": "applied",
@@ -1252,6 +1231,61 @@ class PublicProjectWorkProgressStore:
                 "progress_llm_shard_result_conflict"
             )
         return replay
+
+    def discard_llm_shard(
+        self,
+        *,
+        shard_id: str,
+        processing_unit_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        project_id: str,
+        projection_digest: str,
+        phase: str,
+        operation_id: str,
+        candidate_digest: str,
+    ) -> bool:
+        """Discard only the exact cached shard that failed final validation."""
+
+        with self.transaction() as db:
+            row = db.execute(
+                "SELECT * FROM llm_shards WHERE shard_id=?",
+                (shard_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            expected = (
+                processing_unit_id,
+                owner_user_id,
+                workspace_id,
+                project_id,
+                projection_digest,
+                phase,
+                operation_id,
+                candidate_digest,
+            )
+            actual = tuple(
+                str(row[field])
+                for field in (
+                    "processing_unit_id",
+                    "owner_user_id",
+                    "workspace_id",
+                    "project_id",
+                    "projection_digest",
+                    "phase",
+                    "operation_id",
+                    "candidate_digest",
+                )
+            )
+            if actual != expected:
+                raise PublicProjectWorkProgressConflict(
+                    "progress_llm_shard_identity_conflict"
+                )
+            deleted = db.execute(
+                "DELETE FROM llm_shards WHERE shard_id=?",
+                (shard_id,),
+            ).rowcount
+        return deleted == 1
 
     def record_processing_effects(
         self,

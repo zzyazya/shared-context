@@ -2,7 +2,7 @@
 
 > route_scope：`public_project_work_progress`
 >
-> 当前状态：Route 后台与数据基座已注册；本轮黑盒测试发现前台 MCP 产品面不闭合，需按本文六工具 Application Command 最终契约 clean cutover 后重新验收
+> 当前状态：六工具 MCP、后台监听、Agent 进度抽取、中央 Note 合并和负责人 exact read 已完成 clean cutover，并通过真实窗口数据与专项回归；上层使用端产品化不属于当前基座验收
 >
 > 必读原则：`路由设计原则与落地清单.md`
 >
@@ -864,7 +864,7 @@ ExistingWorkPackageNoteMaterial
 | `workspace_opened` | 刷新 public project binding、当前 principal 项目角色、Work Catalog revision、Participation Grant、PendingClarification 和最终 Attention Set；恢复未处理增量。 |
 | `agent_session_started` | 建立窗口来源绑定；maintainer 窗口只有在 current active `background_contribution` Participation 下才可进入 Catalog Proposal 候选，但不要求 Work Package Attention；成员进度还必须在相关 Attention Set 内匹配 Work Package。 |
 | `agent_user_input_observed` | HookCollector 先捕获本机 user delta；Route 登记新 cursor，分别供 maintainer Proposal 和成员 work package top K 匹配。 |
-| `agent_response_observed` | 捕获 assistant final 作为 `context_only`；不得独立提供 Catalog 授权、成员进度或验证事实。 |
+| `agent_response_observed` | 捕获 assistant final 作为 `agent_progress_report`。它可在当前 hot Attention 内形成带 Agent 来源与未验证风险标记的实施进度、阻塞、下一步和开发完成声明；不得提供 Catalog 授权、正式 Verification Attestation 或 `done`。 |
 | `agent_turn_completed` | 标记窗口存在可治理增量，不因回合完成改变 Work Package 状态。 |
 | `agent_conversation_compacting / compacted` | 保存 Agent 原生摘要引用，避免机械回放长窗口；摘要仍是 context_only。 |
 | `agent_session_ended` | 将窗口剩余增量加入通用后台队列。 |
@@ -1053,7 +1053,7 @@ LLM 不能创建公共项目、冒充 maintainer、扩展 Attention Set、直接
 
 ```text
 工程确认后的 public project 和 maintainer role
-当前窗口的有限 user 增量，以及只作 context_only 的 assistant final
+当前窗口的有限 user 增量，以及单独标为 agent_progress_report 的 assistant final
 当前 Catalog revision 和语义相关 top K Workstream / Feature / Work Package
 尚未解决的相关 PendingClarification
 允许的 Catalog change kind 和字段白名单
@@ -1075,7 +1075,7 @@ suggested_single_question
 reason / confidence / risk_flags
 ```
 
-LLM 只能输出 Proposal。工程负责确认 actor role、输入 attribution、claim subject、解析成员身份、生成稳定 ID、校验 base Catalog revision，并把后台结果提交为 pending Proposal。只有另行通过 PolicyGate 的前台认证命令或授权官方 Resolver 才能提交 Catalog 变更；assistant final 即使复述了明确安排，也不能把 `explicitness` 提升为 explicit。
+LLM 只能输出 Proposal。工程负责确认 actor role、输入 attribution、claim subject、解析成员身份、生成稳定 ID、校验 base Catalog revision，并把后台结果提交为 pending Proposal。只有另行通过 PolicyGate 的前台认证命令或授权官方 Resolver 才能提交 Catalog 变更；`agent_progress_report` 即使复述了明确安排，也不能产生 Catalog effect 或把 `explicitness` 提升为 explicit。
 
 ### 12.2 Work Package Content Extractor
 
@@ -1083,6 +1083,7 @@ LLM 只能输出 Proposal。工程负责确认 actor role、输入 attribution�
 
 ```text
 当前窗口或绑定文档的有限增量，以及每段内容的 input origin / attribution / claim subject
+conversation_window 中每段 owner_statement / agent_progress_report 的 opaque evidence ref；summary / 引用仍为 context_only
 当前用户 Attention Set 内 top K Feature / Work Package compact definitions
 已有 Work Package Note 的相关摘要
 授权 verification summary
@@ -1138,7 +1139,8 @@ history triage 按最终 request bytes 动态装箱，而不是只按窗口数�
 根据聊天参与者推断任务负责人。
 普通成员创建 Feature / Work Package 或改变他人分工。
 maintainer 的模糊讨论被写成明确安排。
-assistant final、摘要、引用或转述被独立写成成员进度、完成声明或验证事实。
+agent_progress_report 被写成 Catalog 变化、正式 verification claim / Attestation 或 done；或没有工程强制 Agent provenance / risk flag 就写入进度。
+summary、引用、转述或其它 context_only 内容被独立写成成员进度、完成声明或验证事实。
 根据文件数、工具数、消息数或耗时推断完成度。
 没有 verification evidence 的 done。
 根据静默推断 done / cancelled / resolved。
@@ -1698,14 +1700,14 @@ overall_status=done，或 lifecycle=cancelled / superseded / archived 的对象�
 成员与 AI 形成的任务理解、技术方案、Execution Plan、进展和测试计划能够增量进入 Note。
 Hook 线程不运行 LLM，不阻塞 Agent。
 首次接管的最近 30 天只限制 Source 候选时间；本机可以为 Source snapshot / cursor index 解析候选文件，但不能把 30 天聊天全文整包拼成 preview、持久化到 processing unit 或发送给 LLM，更早历史也不自动扩窗。
-一个超长窗口与一个短窗口都只生成一份相同上限的 layered preview：native summary <= 3、context-only assistant / summary head <= 3、tail <= 4、全窗均匀 owner turn <= 12 且每条 <= 220 字；每窗 resolver batch 调用必须恰好为 1，range 数不得超过 14，冷 cache 下 safe projection 完整解析次数不得超过 1，窗口增长不能增加 preview 项数或历史 projection 数。
+一个超长窗口与一个短窗口都只生成一份相同上限的 layered preview：native summary <= 3、assistant / summary head <= 3、tail <= 4、全窗均匀 owner turn <= 12 且每条 <= 220 字；assistant final 投影为 agent_progress_report，summary 仍为 context_only。每窗 resolver batch 调用必须恰好为 1，range 数不得超过 14，冷 cache 下 safe projection 完整解析次数不得超过 1，窗口增长不能增加 preview 项数或历史 projection 数。
 多个窗口 triage 必须按完整最终序列化 request <= 64 KiB 动态装箱；不是固定塞入 N 个窗口后再由 provider 截断。
 triage=rejected 时 Catalog / Work Package 深化 LLM 调用数为 0，并在同一 durable 事务把 Source cursor 直达固定 bootstrap end。
-preview 没有 authenticated、nonquoted owner evidence 时，即使 triage 返回 relevant / uncertain 也不能进入 Extractor；必须 durable no-op / rejected 并把 Source cursor 直达 bootstrap end。
+preview 同时没有 authenticated、nonquoted owner evidence 和 assistant agent_progress_report 时，即使 triage 返回 relevant / uncertain 也不能进入 Extractor；必须 durable no-op / rejected 并把 Source cursor 直达 bootstrap end。只有 Agent 报告时仍可进入 Work Package Extractor，但 Catalog Extractor 对它保持零授权。
 triage=relevant / uncertain 时每个 Source 恰好建立一个覆盖整窗的 history-preview processing unit；Extractor 只看到 bounded preview，不能按普通 40-message / 24,000-char projection 对历史全文分片回放。
 history-preview 成功产生 effect 或 durable no-op 后，Source cursor 在同一事务直达 bootstrap end；中途失败则 cursor 不推进。每个 provider candidate shard 的 validated result 以独立 operation id 持久 checkpoint，重启只调用未完成 shard；unit 完成时原子清理 checkpoint，identity / result 冲突 fail closed。
 只有 bootstrap end 之后的 catch-up range 和 live Hook 新内容使用普通 40-message / 24,000-char 增量 projection；绑定开发文档和验证结果仍只消费新 revision。
-owner 文本在同一 history-preview 中不能同时作为 owner sample 和 projected message 重复计费；context-only assistant / summary 不能提供成员授权或正式事实。
+owner 文本在同一 history-preview 中不能同时作为 owner sample 和 projected message 重复计费；agent_progress_report 必须携带工程生成的 opaque message evidence ref，并在 Contribution source 强制标记 `agent_reported_progress`，其 completion claim 另标记 `agent_reported_completion_unverified`；summary 等 context_only 内容不能提供正式事实。
 失败不推进游标，重启可恢复，成功区间不重复提交。
 ```
 
@@ -1777,6 +1779,8 @@ catalog revision 0 时，AI读取 context、拆解 MD、只问缺失成员；用
 在第 1、任意中间项和最后一项注入非法角色、依赖环、缺 policy、权限变化或持久化失败，结果都必须是零对象改变、零 revision 推进；不能出现半成品 Catalog。
 提交成功但 MCP 响应丢失后，用同一规范化业务 payload 重试返回原 receipt，不创建第二个 revision。
 另一 Agent 或未来 UI 随后通过 context/query + exact read 看到同一 revision、对象、人员、验证门和 allowed actions，不需要客户端重建内部 envelope。
+真实成员窗口中，用户只下达“继续实现”一类指令、assistant final 汇报具体实现/测试/阻塞/下一步时，生产 Conversation Runtime 必须投影为 `agent_progress_report`，Work Extractor 必须引用工程生成的 message evidence ref，中央 Contribution / Note 与负责人 compact query 必须显示 `agent_reported` provenance；自动化测试不得把 assistant 消息伪装成 owner_statement。
+Agent 报告可以把开发完成声明推进到 `ready_for_verification`，但 Catalog revision、Verification Attestation 和 `done` 均不得因此改变；负责人 exact read 必须明确显示 Agent 报告不是权威验收。
 Contribution 与 Verification 的工具和权限互不代替；普通 verification claim 不能通过 Contribution 变成正式 Attestation。
 Participation dry-run 准确说明本机来源、中央提交内容、明确不做的动作和当前 LocalPolicies 缺口；未确认时 grant 不变，确认后只修改当前用户当前项目 Grant。
 HTTP facade 与 MCP adapter 对相同 Query / Command DTO 产出相同业务状态、field errors、id mappings 与 receipt；两端不存在各自的 Catalog writer。
@@ -1790,12 +1794,12 @@ HTTP facade 与 MCP adapter 对相同 Query / Command DTO 产出相同业务状�
 2. Route 只服务负责人确认的 public project；private project 完全不运行。public 是治理状态，真实访问仍由 exact project scope / ACL 决定。
 3. Work Catalog 是 Feature / Work Package 的可检索薄索引；负责人总览是派生视图，不是一份平铺全部功能的文档。
 4. Feature 是团队共同关注的交付目标；Work Package 是可交付、可验证的成员责任边界，也是 Route 的正式治理对象。Workstream 是最终模型中的可选分组，不要求出现在普通交互中，也不是临时占位层。
-5. 成员与 Agent 形成的任务理解、技术方案、Execution Plan 和测试计划进入 Work Package Note；Execution Plan 只有跨人员、跨边界或独立验证时才产生提升候选。
+5. 成员与 Agent 形成的任务理解、技术方案、Execution Plan、实施进度、阻塞、下一步和开发完成声明可以进入 Work Package Note；Agent 报告必须显式显示未验证 provenance，不能产生 Catalog 提升候选或正式验证。Execution Plan 只有 owner_statement 跨人员、跨边界或独立验证时才产生提升候选。
 6. Feature / Work Package 边界、人员和完成门来自官方来源或 maintainer 的原子 Catalog application command，不由普通成员聊天直接创建。
-7. 后台 Maintainer Extractor 只产 Proposal，并要求 maintainer 本人的 current active `background_contribution` Participation；它不依赖 Work Package Attention，`allowed_attention_modes` 只用于成员 `contribute / verify`。assistant final、摘要、引用和转述不能提供授权。当前 Agent 在同一轮通过 `apply_public_project_work_catalog_tool` 提交 maintainer 已确认表达时，不要求重复确认，也不受后台 Participation 门影响。
+7. 后台 Maintainer Extractor 只产 Proposal，并要求 maintainer 本人的 current active `background_contribution` Participation；它不依赖 Work Package Attention，`allowed_attention_modes` 只用于成员 `contribute / verify`。agent_progress_report、摘要、引用和转述不能提供 Catalog 授权。当前 Agent 在同一轮通过 `apply_public_project_work_catalog_tool` 提交 maintainer 已确认表达时，不要求重复确认，也不受后台 Participation 门影响。
 8. 持续成员聊天观察必须由本人按项目开启 `background_contribution` ProgressParticipationGrant；默认 `explicit_only`，maintainer / admin 不能替成员开启。
 9. 本地成员进度只观察当前用户相关 Attention Set，不监听公共项目全部 Feature / Work Package；能够查询不等于允许分析本机来源。
-10. Work Package 开发完成声明最高进入 `ready_for_verification`；测试结果必须绑定 delivery subject selector。`done` 只能由验证状态机派生，Catalog lifecycle 不存在 `completed`，Catalog patch 不能直接写完成状态。
+10. owner 或 Agent 的 Work Package 开发完成声明最高进入 `ready_for_verification`；Agent completion 还必须显示 `agent_reported_completion_unverified`。正式测试结果必须绑定 delivery subject selector。`done` 只能由验证状态机派生，Catalog lifecycle 不存在 `completed`，Catalog patch 不能直接写完成状态。
 11. Feature Verification Policy 可选择由 required Work Package 派生，或要求额外集成 / 验收 checks；不强迫重复验证。
 12. 当前最终方案复用现有窗口和维护事件，不新增 `work_item_status_reported`，也不监听 Agent Task、工具、shell 和任意文件事件。显式 Application Command 不是 ContextEvent；内部 Observation 不暴露为产品工具。
 13. P0 / P1 / P2 只是内部实现顺序，不形成中间产品、临时 schema 或分阶段部署；Route、六个产品 MCP 工具和完整事件矩阵只能在全部最终验收通过后一次性 clean cutover。
@@ -1818,7 +1822,7 @@ HTTP facade 与 MCP adapter 对相同 Query / Command DTO 产出相同业务状�
 30. current delivery source head 不按成员或角色二次折叠；同一 actor 的不同来源也必须并存并参与状态、冲突和 Feature stage summary。
 31. Work Package overall status、Note 和 compact 共用同一 Attestation 当前性判断；新交付、Catalog delivery / Policy 变化或 verifier roster 变化都会把历史 `passed / failed` 显示为对应 stale 状态。
 32. terminal receipt 外部查询始终要求 message id 与合法 payload hash 精确闭合；pre-commit authority 暂停即使以相同 binding 恢复，也会幂等重建未完成 merge。
-33. 首次接管性能结构一次冻结为最终形态：30 天仅是 Source 候选边界；inventory 固定 200 / page，同 resolver / workspace / history_since_at 的 ordered locator candidate snapshot 以 2 小时滑动 TTL 跨页复用并按 cursor bisect，durable continuation 在重启后允许重枚举 locator 但不重新 inspect 已过 cursor，完整 page result 另由同 workspace / boundary / page 的 15 分钟 cache 共享；本机允许为 Source snapshot / cursor index 线性解析当前页候选文件，但每窗 head / tail / uniform anchors 必须以一次 resolver batch 从同一 safe projection 抽取，冷 cache 下该 preview 最多完整解析一次；每条 sampled message 在本机先限制为 600 字，每窗 preview 固定为 native summary <= 3、context-only head <= 3、tail <= 4、均匀 owner turn <= 12 × 220 字；triage 按完整 64 KiB request 动态装箱，rejected 零深化并直达 bootstrap end，relevant / uncertain 只产生一个整窗 history-preview projection，effect / durable no-op 后同样直达 bootstrap end；普通 40-message / 24,000-char projection 只处理 catch-up / live；Catalog / Work 候选分别 <= 40 / 24，每轮 Progress LLM <= 4 次，剩余 LLM 工作由 durable continuation + `runnable_backlog` 连续排空，未来 inventory page 只在 `next_due_at_epoch` 到期时唤醒。它属于唯一 SourceRef / cursor / processing / outbox / receipt 产品模型，不存在历史兼容层、中间版本、迁移器、双写或 feature flag。
+33. 首次接管性能结构一次冻结为最终形态：30 天仅是 Source 候选边界；inventory 固定 200 / page，同 resolver / workspace / history_since_at 的 ordered locator candidate snapshot 以 2 小时滑动 TTL 跨页复用并按 cursor bisect，durable continuation 在重启后允许重枚举 locator 但不重新 inspect 已过 cursor，完整 page result 另由同 workspace / boundary / page 的 15 分钟 cache 共享；本机允许为 Source snapshot / cursor index 线性解析当前页候选文件，但每窗 head / tail / uniform anchors 必须以一次 resolver batch 从同一 safe projection 抽取，冷 cache 下该 preview 最多完整解析一次；每条 sampled message 在本机先限制为 600 字，每窗 preview 固定为 native summary <= 3、assistant / summary head <= 3、tail <= 4、均匀 owner turn <= 12 × 220 字，assistant final 按 agent_progress_report 进入 Work 抽取、summary 保持 context_only；triage 按完整 64 KiB request 动态装箱，rejected 零深化并直达 bootstrap end，relevant / uncertain 只产生一个整窗 history-preview projection，effect / durable no-op 后同样直达 bootstrap end；普通 40-message / 24,000-char projection 只处理 catch-up / live；Catalog / Work 候选分别 <= 40 / 24，每轮 Progress LLM <= 4 次，剩余 LLM 工作由 durable continuation + `runnable_backlog` 连续排空，未来 inventory page 只在 `next_due_at_epoch` 到期时唤醒。它属于唯一 SourceRef / cursor / processing / outbox / receipt 产品模型，不存在历史兼容层、中间版本、迁移器、双写或 feature flag。
 34. MCP 客户端可见 schema 不使用组合条件表达业务分支；真实客户端发现结果出现任何 `unknown` 即发布失败，不能靠工具描述、源码或临时脚本补契约。
 35. Catalog 初始化和批量修改使用一个 expected revision、完整 resultant-state validation、一个 Control Store transaction 和一个 Catalog revision；任一项失败整批零写入，不存在逐对象 CAS 或半成品恢复流程。
 36. Application Command Handler 从认证 transport 与 workspace binding 补齐 project、scope、ACL、principal、source、hash、authority fence 和 command identity；AI / UI 只提供业务事实和查询返回的 selector。
@@ -1840,7 +1844,46 @@ HTTP facade 与 MCP adapter 对相同 Query / Command DTO 产出相同业务状�
 4. Participation 必须先 dry-run，错误 target 或旧 preview selector 返回 `participation_preview_stale`，只有当前用户对同一 preview 明确确认后才推进 Grant revision；旧 preview 不能重放授权。
 5. 真实 FastMCP `list_tools()` 与 fallback `tools/list` 使用同一权威 schema。六工具递归检查无 `oneOf / allOf / anyOf / if / then`，每层 object 都有明确 `properties + additionalProperties=false`，每个 array item 类型明确，Registry 不含旧 observation 工具，`set_personal_permissions_tool` 不含 Progress Participation。
 6. 实际 Application API 黑盒测试暴露并修复了两项仅靠单元测试无法发现的问题：规范化命令发送前必须重新计算 payload hash；Sidecar 不能在中央幂等 receipt 查询前抢先拒绝旧 Catalog CAS，否则“提交成功但响应丢失”无法安全重试。
+7. Conversation Runtime 按真实 speaker role 投影事实：用户消息是 `owner_statement`，assistant final 是 `agent_progress_report`，summary、引用和转述保持 `context_only`。每条可靠事实消息生成 opaque evidence ref；每个业务 effect 必须引用实际支撑它的 ref。工程不信任旧投影自带的 evidence 标签。
+8. 损坏编码在进入 LLM 前由工程事实门拒绝。包含典型 CJK 问号替换与乱码信号的消息不生成事实 evidence；整条 projection 没有可靠 owner / Agent 事实时不调用 LLM，直接形成 reason=`no_reliable_progress_evidence` 的 durable no-op。TypeScript `?.`、`??` 等正常问号不受影响。
+9. Agent 报告可以形成任务理解、技术方案、执行计划、进度、阻塞、下一步和 `completion_claim`，并自动带 `agent_reported_progress` / `agent_reported_completion_unverified` 风险；它不能生成 Catalog 变更、正式 Verification Attestation 或 `done`。compact 与 Note 都返回 `progress_provenance`。
+10. exact read 的非 search 操作接受客户端 schema 默认产生的空字符串 `query=""`，同时继续拒绝任何非空 query；MCP 客户端无需省略一个 schema 已声明默认值的字段才能成功读取。
 
-Progress / MCP 专项组合回归 244 项全部通过。全仓回归共收集 1346 项，结果为 1326 passed、20 failed；20 项全部位于既有 Artifact / User Handbook / User Knowledge 路由，抽样单独运行仍可稳定复现，与本次 Progress 改动无关，因此不在本任务中越界修改，也不能把全仓状态表述为全绿。
+本轮只运行任务路由相关回归，没有运行全仓：`test_public_project_work_progress_route.py`、`test_public_project_work_contracts.py`、`test_public_project_work_clean_cutover.py`、`test_conversation_runtime.py`、`test_public_project_work_application_api.py`、`test_public_project_work_control_store.py`、`test_mcp.py`、`test_llm_budget.py`、`test_setup_and_boundary.py` 共 431 项，全部通过。
 
-当前剩余的是 19.9 定义的真实使用端人工黑盒验收：重启并安装最新服务后，在一个完全不读取源码、contracts、tests、SQLite 的新 Agent 窗口中，只使用 MCP、用户消息和用户提供的任务 MD 完成一次真实建任务、查询、Contribution、Verification 与 Participation 交互。该步骤验证客户端交互质量与服务部署状态，不再用于弥补协议字段或底层写能力。
+### 21.1 真实成员窗口到负责人查询的闭环记录
+
+本轮使用生产 Hook 已监听到的一条真实开发窗口，不把测试字符串伪装成成员事实。该窗口中用户下达任务，assistant final 报告具体实现、测试、阻塞和下一步；Route 从四条可靠 message evidence 形成唯一 Contribution `work-progress-observation_e2a0e0da73416b49598e`，中央为 Work Package `wp_9ea96ba60f383180d3c0` 生成唯一 `note_revision=1`。
+
+实际抽取结果包括：
+
+```text
+任务理解：Route 2 占满公共 LLM 并发槽，Route 3 排队并耗尽启动窗口；Route 4 只是放大既有调度缺陷。
+技术方案：并发槽公平分配、启动时计算截止时间、按 Route 公平切片、未执行 Route 延续调度。
+完成进度：Agent 报告 Route 2 / 3 调度修复已完成，并声称 38 + 11、合计 49 项测试以及编译、diff 检查通过。
+阻塞：服务尚未重启，缺少运行态复测。
+下一步：重启服务并复测 Route 3 在共享调度和并发竞争下能否正常完成。
+```
+
+中央治理结果没有把“代码写完”误判为产品完成：Work Package 为 `blocked`、`review_state=conflict`、`verification_state=missing`，`progress_provenance.kind=agent_reported`，并明确 `agent_completion_unverified=true`；Catalog revision 仍为 1，没有产生 Attestation，也没有变成 `done`。
+
+随后用全新 MCP 子进程完成黑盒反查：`tools/list` 只出现最终六个 Progress 工具，旧 Observation 工具不存在；`get_public_project_work_context_tool` 约 304 ms 返回 compact、完整 exact selector 与 submission selector，`read_public_project_work_item_tool(operation=summary, query="")` 约 259 ms 返回同一 Note revision 的完成内容、测试声明、阻塞、下一步、evidence 与未验证状态。负责人或未来 UI 因而可以先用 compact 掌握状态，再按需 exact read 细节，无需读取本机代码、数据库或原始聊天。
+
+一次测试污染清理曾只移除 Generated 对象文件、遗漏 Commit Coordinator 的 active target / commit 控制行，导致中央 merge worker 持续返回 `retryable`。在严格删除同一批污染事务后，唯一可靠 Contribution 正常合并，专用 query generation 同步推进；后台 `process_pending` 现在还会把 merge / projection 异常类型与堆栈写入 Broker 日志，避免以后只看到超时而没有根因。
+
+当前基座验收结论是：真实监听、事实抽取、中央治理、负责人查询和未验收边界均已闭合。后续产品化只需在同一六工具 Application API 上设计列表、详情、筛选、提醒与验收交互，不需要另建任务状态模型或第二套 writer。完整多人长期运行、正式 tester Attestation 与产品 UI 体验仍应按 19.8 / 19.9 持续做真实场景验收，但不再是当前 MCP 基座缺失能力。
+
+### 21.2 2026-07-29 第二轮真实 1–4 验证暴露的问题与修复
+
+第二轮从全新 Codex 窗口执行 1–4 黑盒流程时，公共项目、原子 Catalog、Participation 和查询均正常，但首次后台处理没有产生任何 Work Package Contribution / Note。中央 Catalog 已是 7 个 Feature、22 个 Work Package，Participation 已开启 `background_contribution`，30 天历史 inventory、重复快照折叠、有界 preview 与 triage 也都实际执行；失败不在“把 30 天全文交给 LLM”，而在本地 Source boundary：22 个 Work Package 在首次获权时被统一写成 reactivation，所有历史候选都早于该边界，因此 Work Package Extractor 根本没有获得 candidate batch。
+
+根因是本地 snapshot 状态把“首次授权前已经看见 Catalog 中的 hot 任务”与“曾经监听、后来撤权或重新激活”混为一谈。最终规则已收口为：
+
+1. 项目第一次获得一组 hot Work Package 时不建立 reactivation boundary，允许首次接管按既定 30 天 Source 候选边界做有界历史抽取；此前的空 snapshot 或尚未开启后台 Participation 的 hot Attention 不能改变这个语义。
+2. 已经在监听其它 Work Package 后新增的 hot Work Package 必须从分配时刻建立边界，不能读取新分配前的历史。
+3. cold / warm 任务重新变 hot、已实际 active 后撤销 Participation 再恢复、以及已有 tombstone 的对象仍建立新的 per-Work-Package reactivation boundary；绑定文档同时要求新的授权 baseline。
+4. 不保留旧 snapshot marker、兼容分支或污染状态迁移。第二轮真实运行已经写入的 22 个错误 tombstone 必须在下一次黑盒复测前通过干净 reset 清除，不能让生产逻辑猜测或修补历史错误状态。
+
+同一次运行还发现 Catalog Proposal 噪声：多数 pending Proposal 的 target patch 与当前 Catalog 逐项相同。现在使用双层最终规则处理：本机在候选 snapshot 足以证明 resultant 不变时直接过滤，不创建 outbox；中央对全部允许字段再次以当前 Catalog 判断 resultant no-op，并把新提交或历史仍 pending 的纯 no-op Proposal 终结为 `proposal_state=no_op`。`no_op` 行继续保留 proposal ID、payload hash 和幂等回执，用于响应丢失后的安全查询，但不进入 pending Proposal、Pending Clarification 或 Catalog revision。
+
+本轮只运行并通过三个任务路由相关测试文件：`test_public_project_work_progress_route.py`、`test_public_project_work_control_store.py`、`test_public_project_work_application_api.py`，没有运行全仓。回归覆盖首次授权前已有 hot Attention、首次接管、later assignment、cold / revoke reactivation、绑定文档 baseline、本机 no-op 过滤、中央 no-op 持久化与幂等回执。下一次真实验收仍必须在干净 reset 后确认 Work Extractor 实际被调用、中央 `Contribution > 0`、`Note > 0`，并由负责人通过 context + exact read 看到真实任务理解、完成进度、阻塞、下一步和未验证完成边界；自动化通过不能替代这项黑盒结果。

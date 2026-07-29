@@ -20,7 +20,7 @@ DEFAULT_WORKSPACE_DAILY_CALLS = 48
 DEFAULT_ENDPOINT_EXPLICIT_RESERVED_CALLS = 16
 DEFAULT_WORKSPACE_EXPLICIT_RESERVED_CALLS = 8
 DEFAULT_BACKGROUND_EVENT_SECONDS = 300.0
-DEFAULT_EXPLICIT_EVENT_SECONDS = 900.0
+DEFAULT_EXPLICIT_EVENT_SECONDS = 60.0
 DEFAULT_ENDPOINT_LLM_CONCURRENCY = 4
 
 
@@ -395,6 +395,7 @@ class LLMBudgetScope:
     route_scope: str = ""
     event_action: str = ""
     deadline_monotonic: float | None = None
+    provider_limiter: "LLMProviderLimiter | None" = None
     run_state: "LLMBudgetRunState" = field(
         default_factory=lambda: LLMBudgetRunState()
     )
@@ -403,6 +404,14 @@ class LLMBudgetScope:
 @dataclass
 class LLMBudgetRunState:
     deferral_reasons: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class LLMProviderLimiter:
+    """A Route-local share of the endpoint provider concurrency."""
+
+    limit: int
+    slots: threading.BoundedSemaphore
 
 
 _ACTIVE_LLM_BUDGET: ContextVar[LLMBudgetScope | None] = ContextVar(
@@ -424,7 +433,23 @@ def llm_budget_scope(
     route_scope: str = "",
     event_action: str = "",
     deadline_monotonic: float | None = None,
+    provider_concurrency_limit: int = 0,
 ) -> Iterator[LLMBudgetScope]:
+    normalized_provider_limit = max(
+        1,
+        min(
+            _ENDPOINT_LLM_CONCURRENCY,
+            int(provider_concurrency_limit or 0),
+        ),
+    )
+    provider_limiter = (
+        LLMProviderLimiter(
+            limit=normalized_provider_limit,
+            slots=threading.BoundedSemaphore(normalized_provider_limit),
+        )
+        if int(provider_concurrency_limit or 0) > 0
+        else None
+    )
     current = _ACTIVE_LLM_BUDGET.get()
     if current is not None and current.ledger is ledger:
         deadline = earlier_deadline(current.deadline_monotonic, deadline_monotonic)
@@ -435,6 +460,7 @@ def llm_budget_scope(
             route_scope=route_scope or current.route_scope,
             event_action=event_action or current.event_action,
             deadline_monotonic=deadline,
+            provider_limiter=provider_limiter or current.provider_limiter,
         )
     else:
         value = LLMBudgetScope(
@@ -444,6 +470,7 @@ def llm_budget_scope(
             route_scope=route_scope,
             event_action=event_action,
             deadline_monotonic=deadline_monotonic,
+            provider_limiter=provider_limiter,
         )
     token = _ACTIVE_LLM_BUDGET.set(value)
     try:
@@ -555,30 +582,68 @@ def llm_provider_slot(
             _ACTIVE_LLM_PROVIDER_SLOT_DEPTH.reset(token)
         return
     minimum = max(0.0, float(minimum_completion_seconds))
-    acquired = False
-    if scope is None or scope.deadline_monotonic is None:
-        _ENDPOINT_LLM_SLOTS.acquire()
-        acquired = True
-    else:
-        latest_start = scope.deadline_monotonic - minimum
-        wait_seconds = latest_start - time.monotonic()
-        if wait_seconds <= 0:
-            reason = "maintenance_llm_start_window_insufficient"
-            mark_llm_deferral(scope, reason)
-            raise LLMStartWindowInsufficient(reason)
-        acquired = _ENDPOINT_LLM_SLOTS.acquire(timeout=wait_seconds)
-        if not acquired:
-            reason = "maintenance_llm_provider_concurrency_deferred"
-            mark_llm_deferral(scope, reason)
-            raise LLMStartWindowInsufficient(reason)
+    route_acquired = False
+    endpoint_acquired = False
+    route_limiter = scope.provider_limiter if scope is not None else None
+    if route_limiter is not None:
+        route_acquired = acquire_provider_semaphore(
+            route_limiter.slots,
+            scope=scope,
+            minimum_completion_seconds=minimum,
+            deferred_reason="maintenance_llm_route_concurrency_deferred",
+        )
+    try:
+        endpoint_acquired = acquire_provider_semaphore(
+            _ENDPOINT_LLM_SLOTS,
+            scope=scope,
+            minimum_completion_seconds=minimum,
+            deferred_reason="maintenance_llm_provider_concurrency_deferred",
+        )
+    except BaseException:
+        if route_acquired and route_limiter is not None:
+            route_limiter.slots.release()
+        raise
     depth_token = _ACTIVE_LLM_PROVIDER_SLOT_DEPTH.set(1)
     try:
         assert_llm_time_remaining(scope)
         yield
     finally:
         _ACTIVE_LLM_PROVIDER_SLOT_DEPTH.reset(depth_token)
-        if acquired:
+        if endpoint_acquired:
             _ENDPOINT_LLM_SLOTS.release()
+        if route_acquired and route_limiter is not None:
+            route_limiter.slots.release()
+
+
+def acquire_provider_semaphore(
+    semaphore: threading.BoundedSemaphore,
+    *,
+    scope: LLMBudgetScope | None,
+    minimum_completion_seconds: float,
+    deferred_reason: str,
+) -> bool:
+    """Acquire one provider gate without spending its completion runway."""
+
+    if scope is None or scope.deadline_monotonic is None:
+        semaphore.acquire()
+        return True
+    latest_start = scope.deadline_monotonic - minimum_completion_seconds
+    wait_seconds = latest_start - time.monotonic()
+    if wait_seconds <= 0:
+        reason = "maintenance_llm_start_window_insufficient"
+        mark_llm_deferral(scope, reason)
+        raise LLMStartWindowInsufficient(reason)
+    acquired = semaphore.acquire(timeout=wait_seconds)
+    if acquired:
+        return True
+    mark_llm_deferral(scope, deferred_reason)
+    raise LLMStartWindowInsufficient(deferred_reason)
+
+
+def endpoint_llm_concurrency() -> int:
+    """Expose the effective endpoint capacity to the common Route scheduler."""
+
+    return _ENDPOINT_LLM_CONCURRENCY
 
 
 def mark_llm_deferral(
@@ -674,6 +739,7 @@ __all__ = [
     "assert_llm_time_remaining",
     "assert_llm_start_window",
     "charge_active_llm_call",
+    "endpoint_llm_concurrency",
     "event_llm_time_budget_seconds",
     "llm_budget_scope",
     "llm_provider_slot",

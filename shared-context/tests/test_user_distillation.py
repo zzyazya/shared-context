@@ -940,13 +940,13 @@ def test_explicit_owner_method_can_be_admitted_and_deep_extract_multiple_card_ty
         owner_user_id="gz1001",
         resource_type="user_lexicon_entry",
         work_domain=decision.work_domain,
-        admission_anchor=decision.candidate_anchor,
+        semantic_anchor="心流",
     )
     assert cards[1].candidate_identity == deterministic_candidate_identity(
         owner_user_id="gz1001",
         resource_type="user_method_playbook",
         work_domain=decision.work_domain,
-        admission_anchor=decision.candidate_anchor,
+        semantic_anchor="unity-feature-research",
     )
 
 
@@ -1139,7 +1139,7 @@ def test_deep_usefulness_gate_filters_empty_method_without_losing_valid_card(
     ]
 
 
-def test_deep_model_display_text_cannot_merge_or_split_candidate_identity(
+def test_distinct_deep_semantic_claims_do_not_share_formal_identity(
     tmp_path: Path,
 ) -> None:
     directory = GovernedScopeDirectory(
@@ -1220,15 +1220,173 @@ def test_deep_model_display_text_cannot_merge_or_split_candidate_identity(
     )[0]
 
     assert first.candidate_anchor != second.candidate_anchor
-    assert first.candidate_identity == second.candidate_identity
+    assert first.candidate_identity != second.candidate_identity
+    assert first.local_resource_id != second.local_resource_id
 
     other_domain_identity = deterministic_candidate_identity(
         owner_user_id="gz1001",
         resource_type="user_method_playbook",
         work_domain="art",
-        admission_anchor=base.candidate_anchor,
+        semantic_anchor=first.candidate_anchor,
     )
     assert other_domain_identity != first.candidate_identity
+
+
+def test_one_wide_admission_can_emit_two_same_type_formal_cards(
+    tmp_path: Path,
+) -> None:
+    directory = GovernedScopeDirectory(
+        ContextPaths(tmp_path / "local", tmp_path / "team")
+    )
+    scope = scope_application(directory, tmp_path)
+    decision = deterministic_explicit_admission(
+        owner_user_id="gz1001",
+        text=(
+            "可以推断的工作由 AI 完成；但主动介入必须以收益、打扰和可撤销性判断。"
+        ),
+        projection_digest=sha256_text("two-judgment-cards"),
+        scopes=[scope],
+        explicit_owner_statement=True,
+    )
+    decision.card_types = ["user_judgment_lens"]
+    decision.work_domain = "production_collaboration"
+
+    def card(
+        normalized_candidate: str,
+        title: str,
+        decision_question: str,
+        tradeoff: str,
+    ) -> dict[str, Any]:
+        return {
+            "candidate_card_type": "user_judgment_lens",
+            "candidate_anchor_id": decision.anchor_id,
+            "admission_ref_id": decision.admission_id,
+            "normalized_candidate": normalized_candidate,
+            "title": title,
+            "summary": tradeoff,
+            "person_specific_delta": tradeoff,
+            "future_use_questions": [decision_question],
+            "structured_content": {
+                "decision_question": decision_question,
+                "signals": ["信息可从现有材料可靠推断", "错误可以低成本撤销"],
+                "tradeoffs": [tradeoff],
+                "exceptions": ["关键权限或不可逆选择仍需询问"],
+                "action_implications": ["先完成可推断部分，只询问关键缺口"],
+                "boundaries": ["不替 owner 决定高风险事项"],
+            },
+        }
+
+    cards = validate_deep_cards_batch(
+        {
+            "cards": [
+                card(
+                    "AI 做可推断工作，只追问关键缺口",
+                    "AI 做可推断工作，只追问关键缺口",
+                    "什么时候应该直接做，什么时候必须追问 owner？",
+                    "减少无价值确认，同时保留关键决策权。",
+                ),
+                card(
+                    "用可控主动判断 AI 应何时介入",
+                    "用可控主动判断 AI 应何时介入",
+                    "AI 什么时候主动介入不会打断 owner？",
+                    "主动收益必须高于打扰成本，并且行为可撤销。",
+                ),
+            ]
+        },
+        owner_user_id="gz1001",
+        admissions=[decision],
+        evidence_refs={
+            (decision.anchor_id, "user_judgment_lens"): ["claim-a"]
+        },
+        source_workspace_ids=["project-a"],
+        allowed_artifact_candidate_refs=set(),
+    )
+
+    assert len(cards) == 2
+    assert len({item.candidate_identity for item in cards}) == 2
+    assert len({item.local_resource_id for item in cards}) == 2
+
+
+def test_deep_exact_existing_card_ref_reuses_identity_and_rejects_overwrite(
+    tmp_path: Path,
+) -> None:
+    directory = GovernedScopeDirectory(
+        ContextPaths(tmp_path / "local", tmp_path / "team")
+    )
+    scope = scope_application(directory, tmp_path)
+    decision = deterministic_explicit_admission(
+        owner_user_id="gz1001",
+        text="做技术设计时先收集证据，再决定是否进入实现。",
+        projection_digest=sha256_text("exact-existing-card-ref"),
+        scopes=[scope],
+        explicit_owner_statement=True,
+    )
+    decision.card_types = ["user_method_playbook"]
+    existing_identity = deterministic_candidate_identity(
+        owner_user_id="gz1001",
+        resource_type="user_method_playbook",
+        work_domain=decision.work_domain,
+        semantic_anchor="证据先行的技术设计方法",
+    )
+    existing = [
+        {
+            "card_ref_id": "card-ref-existing",
+            "resource_type": "user_method_playbook",
+            "work_domain": decision.work_domain,
+            "candidate_anchor": "证据先行的技术设计方法",
+            "candidate_identity": existing_identity,
+        }
+    ]
+    raw_card = {
+        "candidate_card_type": "user_method_playbook",
+        "candidate_anchor_id": decision.anchor_id,
+        "admission_ref_id": decision.admission_id,
+        "existing_card_ref_id": "card-ref-existing",
+        "normalized_candidate": "证据先行的技术设计方法",
+        "title": "证据先行的技术设计方法",
+        "summary": "先收集关键证据，再决定是否进入实现。",
+        "person_specific_delta": "owner 把证据充分度作为进入实现前的明确门槛。",
+        "future_use_questions": ["他做技术设计时怎样判断可以开始实现？"],
+        "structured_content": {
+            "situation": "存在多种技术路线时",
+            "applicability": ["关键假设尚未验证"],
+            "non_applicability": ["修复方式唯一且风险很低"],
+            "steps": ["收集证据", "比较路线", "进入实现"],
+            "decision_points": ["关键证据不足时继续调研"],
+            "quality_gates": ["关键假设已有可验证证据"],
+            "failure_modes": ["证据不足就直接实现"],
+            "stopping_conditions": ["核心风险已验证"],
+            "ownership_basis": "owner 明确以证据充分度约束实现时机。",
+        },
+    }
+    card = validate_deep_cards_batch(
+        {"cards": [raw_card]},
+        owner_user_id="gz1001",
+        admissions=[decision],
+        evidence_refs={(decision.anchor_id, "user_method_playbook"): ["claim-a"]},
+        source_workspace_ids=["project-a"],
+        allowed_artifact_candidate_refs=set(),
+        existing_card_candidates=existing,
+    )[0]
+    assert card.candidate_identity == existing_identity
+
+    with pytest.raises(ValueError, match="deep_existing_card_anchor_mismatch"):
+        validate_deep_cards_batch(
+            {
+                "cards": [
+                    {
+                        **raw_card,
+                        "normalized_candidate": "可控主动介入方法",
+                    }
+                ]
+            },
+            owner_user_id="gz1001",
+            admissions=[decision],
+            evidence_refs={(decision.anchor_id, "user_method_playbook"): ["claim-b"]},
+            source_workspace_ids=["project-b"],
+            allowed_artifact_candidate_refs=set(),
+            existing_card_candidates=existing,
+        )
 
 
 @pytest.mark.parametrize(

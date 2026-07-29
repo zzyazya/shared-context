@@ -9,6 +9,7 @@ from urllib.error import HTTPError, URLError
 
 from ...contracts.http_client import read_json_response
 from ...contracts.public_project_work import (
+    catalog_patch_allowed_fields,
     catalog_proposal_formal_missing_fields,
     catalog_proposal_missing_fact,
 )
@@ -51,17 +52,18 @@ _HISTORY_TRIAGE_SYSTEM = (
     "你是公共项目工作进度 Route 的历史窗口筛选器。输入只有安全预览。"
     "relevant 表示窗口可能包含 maintainer 对 Feature/Work Package 的计划、范围或分工表达，"
     "或当前成员对具体交付任务的理解、方案、阻塞、进展、下一步；rejected 只用于明确无关；"
-    "证据不足必须 uncertain。assistant final、summary、引用和转述只能提供上下文，不能单独提供授权或进度事实。"
+    "证据不足必须 uncertain。assistant final 可作为带 Agent 来源的实施进度报告，"
+    "但不能提供 Catalog 授权或正式验证；summary、引用和转述只能提供上下文。"
     "不得输出原始聊天、路径或隐藏思维链。"
 )
 _HISTORY_TRIAGE_RULES = {
     "closed_world": "每个输入 binding_id 恰好返回一项。",
-    "owner_authority": "优先检查 owner_turn_candidates；context-only 内容不能单独判为正式事实。",
+    "evidence_roles": "owner turn 可提供成员表达；assistant turn 可提示 Agent 实施进度；summary/context-only 不能单独提供事实。",
     "false_negative": "可能属于项目计划或具体 Work Package 时 relevant；不确定时 uncertain。",
 }
 _CATALOG_ANALYSIS_SYSTEM = (
     "你是公共项目 Work Catalog 的后台 Proposal 抽取器。输入已由工程确认属于当前 public project 且 actor 是 maintainer。"
-    "只有 user-authored owner_statement 能提供变更表达；assistant、summary、引用、粘贴和转述一律 context_only。"
+    "只有 user-authored owner_statement 能提供变更表达；agent_progress_report、summary、引用、粘贴和转述都不能授权 Catalog 变化。"
     "你的输出永远只是 inferred 或 ambiguous Proposal，绝不能声称前台 explicit command。"
     "现有对象 ID 只能从 catalog_candidates 选择；新对象只描述 target_kind 与安全字段，稳定 ID 由工程生成。"
     "模糊时只给一个真正阻塞当前动作的 missing_fact。不要输出聊天原文或思维链。"
@@ -69,15 +71,17 @@ _CATALOG_ANALYSIS_SYSTEM = (
 _CATALOG_ANALYSIS_RULES = {
     "proposal_only": "explicitness 只能 inferred 或 ambiguous。",
     "candidate_bound": "已有对象 ID 必须逐字来自候选集。",
-    "closed_patch": "每个 effect 的 set_fields_json 必须是单个 JSON object，字段由最终 Catalog contract 再校验。",
+    "closed_patch": "每个 effect 的 set_fields_json 必须是单个 JSON object，只能使用输入 catalog_patch_allowed_fields 中对应 target_kind 的字段。角色必须分别写入 participant_user_ids、coordinator_user_ids、contributor_user_ids、reviewer_user_ids、tester_user_ids 或 acceptance_owner_user_ids，绝不能输出 participant_roles。",
     "formal_catalog_gate": "新 Feature 必须有 goal_and_boundary 和 verification_policy，active Feature 还必须有 primary_owner_user_id；新 Work Package 必须有 goal_and_boundary 和 primary_owner_user_id。缺少任一事实时必须 explicitness=ambiguous，并只输出一个 missing_fact。",
     "complete_set": "同一材料可产生多个互不重复的对象 effect；不得只返回第一项。无安全变化时 effects 为空。",
-    "context_only": "assistant/summary/quoted 内容不能单独触发 contains_project_work_change。",
+    "catalog_authority": "agent_progress_report 与 context_only 内容都不能单独触发 contains_project_work_change。",
 }
 _WORK_ANALYSIS_SYSTEM = (
     "你是公共项目 Work Package 内容增量抽取器。只能在工程提供的 hot Attention 候选内绑定。"
-    "主 text 是认证 user-authored 内容；projected_messages 中 assistant final 和 summary 仅 context_only，"
-    "不能独立形成成员进度、完成或验证事实。不要根据工具、文件数、消息数、耗时或静默推断进度。"
+    "主 text 是认证 user-authored 内容；projected_messages 中 evidence_role=agent_progress_report 的 assistant final "
+    "可以独立形成带 Agent 来源标记的实施进度、阻塞、下一步和 completion_claim，"
+    "但不能形成 Catalog 变化或 verification_claim；evidence_role=context_only 不能独立形成任何事实。"
+    "Agent 声称测试通过时写入 progress_delta，并保留待正式验证语义。不要根据工具、文件数、消息数、耗时或静默推断进度。"
     "开发者完成声明只能 completion_claim=true，中央最高推进 ready_for_verification；你不能输出 done。"
     "若当前 hot contribute 工作暴露真实责任边界变化，promotion 只能是："
     "scope_change_candidate（只建议当前 Work Package 的 goal_and_boundary），或"
@@ -89,7 +93,10 @@ _WORK_ANALYSIS_SYSTEM = (
 _WORK_ANALYSIS_RULES = {
     "candidate_bound": "feature_id/work_package_id 必须来自同一个候选。",
     "stage_bound": "observed_stage 只能来自候选 planned_stage_ids，无法确认则空字符串。",
-    "verification": "自然语言测试声称只能放 verification_claim，不能伪造 attestation。",
+    "verification": "owner_statement 或绑定文档中的自然语言测试声称只能放 verification_claim，不能伪造 attestation。",
+    "agent_verification": "agent_progress_report 中的测试或验收声称只能作为 progress_delta，verification_claim 必须仅引用 owner_statement 或绑定文档证据。",
+    "evidence_binding": "conversation_window 的每个 effect 必须在 evidence_ref_ids 引用 material.evidence_refs 中实际支撑该 effect 的 owner_statement 或 agent_progress_report；context_only ref 不得作为事实依据。",
+    "agent_catalog_boundary": "引用 agent_progress_report 的 effect 必须 promotion_kind=stay_in_note。",
     "effective_modes": "候选 attention_modes 已是 Attention 与本人 Participation 的交集；verify-only 只能输出 verification_claim。",
     "promotion": "promotion_title/promotion_goal_and_boundary 只服务受限成员 Catalog Proposal；stay_in_note 时两者必须为空。",
     "complete_set": "不得只返回第一个匹配；没有安全增量时 effects 为空。",
@@ -552,6 +559,14 @@ def _validate_catalog_effect(
         ) from exc
     if not isinstance(set_fields, dict) or not set_fields:
         raise PublicProjectWorkProgressLLMError("progress_catalog_set_fields_invalid")
+    unknown_fields = sorted(
+        set(set_fields) - catalog_patch_allowed_fields(kind)
+    )
+    if unknown_fields:
+        raise PublicProjectWorkProgressLLMError(
+            "progress_catalog_set_fields_unknown_fields:"
+            + ",".join(unknown_fields)
+        )
     existing = {
         (
             str(item.get("object_kind", "")),

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from pathlib import Path
 import sqlite3
 import threading
@@ -391,6 +392,7 @@ def test_long_route_waits_for_full_llm_runway_without_blocking_short_route(
         }
     ]
     assert result["route_results"][0]["route_scope"] == "b_short"
+    assert result["continuous_drain_recommended"] is True
 
 
 def test_durable_route_cursor_persists_within_workspace_after_deadline(
@@ -470,6 +472,7 @@ def test_durable_route_cursor_persists_within_workspace_after_deadline(
         }
     ]
     assert first["route_results"][0]["failure_class"] == "deadline"
+    assert first["continuous_drain_recommended"] is True
 
     # Re-open the ledger from the same local runtime: the Route cursor is not
     # process memory and User starts before the Route that consumed the prior
@@ -572,6 +575,222 @@ def test_endpoint_provider_slots_cap_nested_route_concurrency() -> None:
         list(executor.map(lambda _index: invoke_provider(), range(8)))
 
     assert maximum_active == 4
+
+
+def test_concurrent_routes_receive_independent_provider_shares(
+    tmp_path: Path,
+) -> None:
+    ledger = LocalLLMBudgetLedger(tmp_path)
+    start = threading.Barrier(8, timeout=5)
+    lock = threading.Lock()
+    active_by_route = {"design_thinking": 0, "user_distillation": 0}
+    maximum_by_route = {"design_thinking": 0, "user_distillation": 0}
+    maximum_global = 0
+
+    def run_route(route_scope: str) -> None:
+        with llm_budget_scope(
+            ledger,
+            owner_user_id="gz1270",
+            workspace_id="workspace-a",
+            route_scope=route_scope,
+            provider_concurrency_limit=2,
+        ):
+            def invoke_provider() -> None:
+                nonlocal maximum_global
+                start.wait()
+                with llm_provider_slot():
+                    with lock:
+                        active_by_route[route_scope] += 1
+                        maximum_by_route[route_scope] = max(
+                            maximum_by_route[route_scope],
+                            active_by_route[route_scope],
+                        )
+                        maximum_global = max(
+                            maximum_global,
+                            sum(active_by_route.values()),
+                        )
+                    try:
+                        time.sleep(0.03)
+                    finally:
+                        with lock:
+                            active_by_route[route_scope] -= 1
+
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                futures = []
+                for _index in range(4):
+                    context = copy_context()
+                    futures.append(executor.submit(context.run, invoke_provider))
+                for future in futures:
+                    future.result()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(run_route, "design_thinking"),
+            executor.submit(run_route, "user_distillation"),
+        ]
+        for future in futures:
+            future.result()
+
+    assert maximum_by_route == {
+        "design_thinking": 2,
+        "user_distillation": 2,
+    }
+    assert maximum_global == 4
+
+
+def test_queued_durable_route_receives_a_fresh_wave_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    identity = sidecar.state.register_identity("gz1270")
+    root = tmp_path / "workspace"
+    root.mkdir()
+    sidecar.state.enable_workspace(root, workspace_id="workspace-a")
+    first_wave = threading.Barrier(2, timeout=5)
+    lock = threading.Lock()
+
+    class Clock:
+        value = 1_000.0
+        advanced = False
+
+        def monotonic(self) -> float:
+            with lock:
+                return self.value
+
+        def advance_once(self, seconds: float) -> None:
+            with lock:
+                if self.advanced:
+                    return
+                self.value += seconds
+                self.advanced = True
+
+    clock = Clock()
+    monkeypatch.setattr(
+        "shared_context.plugin.sidecar.time.monotonic",
+        clock.monotonic,
+    )
+    monkeypatch.setattr(
+        "shared_context.plugin.llm_budget.time.monotonic",
+        clock.monotonic,
+    )
+    attempted: list[str] = []
+
+    class Route:
+        subscriptions = frozenset()
+        durable_concurrency_safe = True
+        durable_time_slice_seconds = 150.0
+        durable_minimum_start_seconds = 100.0
+
+        def __init__(self, route_scope: str) -> None:
+            self.route_scope = route_scope
+
+        def accepts(self, _event):
+            return False
+
+        def drain_due_work(
+            self,
+            _identity,
+            _workspace,
+            _policies,
+            *,
+            execution_guard,
+        ):
+            execution_guard()
+            if self.route_scope != "user_distillation":
+                first_wave.wait()
+                clock.advance_once(60.0)
+            else:
+                assert_llm_start_window(100.0)
+            attempted.append(self.route_scope)
+            return {"status": "ok", "processed_count": 1}
+
+    sidecar.route_registry = RouteRegistry(
+        [
+            Route("design_thinking"),
+            Route("project_context_assets"),
+            Route("user_distillation"),
+        ]
+    )
+    result = sidecar._drain_due_route_work(
+        identity,
+        maintenance_deadline=1_500.0,
+    )
+
+    assert set(attempted[:2]) == {
+        "design_thinking",
+        "project_context_assets",
+    }
+    assert attempted[2] == "user_distillation"
+    assert [
+        item["status"] for item in result["route_results"]
+    ] == ["ok", "ok", "ok"]
+    assert result["deadline_deferred_routes"] == []
+
+
+def test_event_routes_receive_fair_time_slices(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("SHARED_CONTEXT_EXPLICIT_LLM_SECONDS_PER_EVENT", "900")
+    ledger = LocalLLMBudgetLedger(tmp_path)
+
+    class Clock:
+        value = 1_000.0
+
+        def monotonic(self) -> float:
+            return self.value
+
+        def advance(self, seconds: float) -> None:
+            self.value += seconds
+
+    clock = Clock()
+    monkeypatch.setattr(
+        "shared_context.plugin.events.time.monotonic",
+        clock.monotonic,
+    )
+    monkeypatch.setattr(
+        "shared_context.plugin.llm_budget.time.monotonic",
+        clock.monotonic,
+    )
+    calls: list[str] = []
+
+    class ExpensiveRoute:
+        route_scope = "design_thinking"
+        subscriptions = frozenset({"explicit_refresh"})
+        durable_time_slice_seconds = 240.0
+
+        def accepts(self, _event):
+            return True
+
+        def run_event(self, *_args, execution_guard, **_kwargs):
+            execution_guard()
+            calls.append(self.route_scope)
+            clock.advance(active_llm_timeout(800.0))
+            return {"status": "ok", "route_scope": self.route_scope}
+
+    class FollowingRoute(ExpensiveRoute):
+        route_scope = "user_distillation"
+
+        def run_event(self, *_args, execution_guard, **_kwargs):
+            execution_guard()
+            assert_llm_start_window(185.0)
+            calls.append(self.route_scope)
+            return {"status": "ok", "route_scope": self.route_scope}
+
+    result = ContextEventDispatcher(
+        RouteRegistry([ExpensiveRoute(), FollowingRoute()]),
+        llm_budget=ledger,
+    ).dispatch(
+        ContextEvent("gz1270", "explicit_refresh", "test"),
+        Identity("gz1270", "device-a"),
+        WorkspaceRecord("workspace-a", str(tmp_path), "workspace"),
+        LocalPolicies(),
+    )
+
+    assert calls == ["design_thinking", "user_distillation"]
+    assert result["status"] == "ok"
+    assert result["routes_executed"] == 2
 
 
 def test_background_pass_reserves_event_discovery_after_durable_routes(

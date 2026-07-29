@@ -966,6 +966,7 @@ def validate_deep_cards_batch(
     evidence_refs: dict[tuple[str, str], list[str]],
     source_workspace_ids: list[str],
     allowed_artifact_candidate_refs: set[str],
+    existing_card_candidates: list[dict[str, Any]] | None = None,
     allowed_relation_targets: set[str] | None = None,
     semantic_rejections: list[dict[str, str]] | None = None,
     allow_empty_after_safety: bool = False,
@@ -979,6 +980,11 @@ def validate_deep_cards_batch(
         raise ValueError("deep_admitted_anchors_required")
     results: list[KnowledgeCardDraft] = []
     seen: set[tuple[str, str]] = set()
+    existing_by_ref = {
+        str(item.get("card_ref_id", "")): item
+        for item in (existing_card_candidates or [])
+        if isinstance(item, dict) and item.get("card_ref_id")
+    }
     for item in cards_raw:
         if not isinstance(item, dict):
             raise ValueError("deep_card_object_required")
@@ -994,13 +1000,43 @@ def validate_deep_cards_batch(
         normalized_candidate = normalize_anchor(str(item.get("normalized_candidate", "")))
         if not normalized_candidate:
             raise ValueError("deep_normalized_candidate_required")
-        anchor = normalized_candidate
-        candidate_identity = deterministic_candidate_identity(
-            owner_user_id=owner_user_id,
-            resource_type=resource_type,
-            work_domain=admission.work_domain,
-            admission_anchor=admission.candidate_anchor,
-        )
+        existing_ref = str(item.get("existing_card_ref_id", ""))
+        if existing_ref:
+            existing = existing_by_ref.get(existing_ref)
+            if existing is None:
+                raise ValueError("deep_existing_card_ref_invalid")
+            if (
+                str(existing.get("resource_type", "")) != resource_type
+                or str(existing.get("work_domain", ""))
+                != admission.work_domain
+            ):
+                raise ValueError("deep_existing_card_identity_partition_mismatch")
+            existing_anchor = normalize_anchor(
+                str(existing.get("candidate_anchor", ""))
+            )
+            existing_identity = str(
+                existing.get("candidate_identity", "")
+            )
+            # Updating an existing card is an exact identity assertion.  The
+            # model must copy the governed semantic anchor; a broad Admission
+            # is never enough authority to overwrite a nearby but different
+            # person-knowledge card.
+            if (
+                not existing_anchor
+                or normalized_candidate != existing_anchor
+                or not existing_identity
+            ):
+                raise ValueError("deep_existing_card_anchor_mismatch")
+            anchor = existing_anchor
+            candidate_identity = existing_identity
+        else:
+            anchor = normalized_candidate
+            candidate_identity = deterministic_candidate_identity(
+                owner_user_id=owner_user_id,
+                resource_type=resource_type,
+                work_domain=admission.work_domain,
+                semantic_anchor=anchor,
+            )
         unique_key = (resource_type, candidate_identity)
         if unique_key in seen:
             continue
@@ -1146,6 +1182,7 @@ def restore_deep_output_aliases(
             raise ValueError("deep_admission_alias_invalid")
         card["candidate_anchor_id"] = admission.anchor_id
         card["admission_ref_id"] = admission.admission_id
+        card.setdefault("existing_card_ref_id", "")
     return restored
 
 
@@ -1154,9 +1191,9 @@ def deterministic_candidate_identity(
     owner_user_id: str,
     resource_type: str,
     work_domain: str,
-    admission_anchor: str,
+    semantic_anchor: str,
 ) -> str:
-    """Build semantic identity only from facts fixed before deep extraction."""
+    """Build the formal card identity from its normalized knowledge claim."""
 
     if not owner_user_id:
         raise ValueError("candidate_identity_owner_required")
@@ -1164,10 +1201,39 @@ def deterministic_candidate_identity(
         raise ValueError("candidate_identity_card_type_invalid")
     if work_domain not in WORK_DOMAINS:
         raise ValueError("candidate_identity_work_domain_invalid")
-    if not admission_anchor:
-        raise ValueError("candidate_identity_admission_anchor_required")
+    normalized_anchor = normalize_anchor(semantic_anchor)
+    if not normalized_anchor:
+        raise ValueError("candidate_identity_semantic_anchor_required")
     return "sense_" + sha256_text(
-        "user-candidate-identity.v1:"
+        "user-candidate-identity.v2:"
+        f"{owner_user_id}:{resource_type}:{work_domain}:{normalized_anchor}"
+    )[-24:]
+
+
+def deterministic_admission_candidate_identity(
+    *,
+    owner_user_id: str,
+    resource_type: str,
+    work_domain: str,
+    admission_anchor: str,
+) -> str:
+    """Build a provisional Evidence/Candidate identity before extraction.
+
+    One Admission can legitimately yield multiple formal cards.  Keeping this
+    identity in the pre-extraction ledger prevents that broad grouping key
+    from becoming a card identity and overwriting a sibling knowledge claim.
+    """
+
+    if not owner_user_id:
+        raise ValueError("admission_candidate_identity_owner_required")
+    if resource_type not in CARD_TYPES:
+        raise ValueError("admission_candidate_identity_card_type_invalid")
+    if work_domain not in WORK_DOMAINS:
+        raise ValueError("admission_candidate_identity_work_domain_invalid")
+    if not admission_anchor:
+        raise ValueError("admission_candidate_identity_anchor_required")
+    return "admit-sense_" + sha256_text(
+        "user-admission-candidate-identity.v1:"
         f"{owner_user_id}:{resource_type}:{work_domain}:{admission_anchor}"
     )[-24:]
 

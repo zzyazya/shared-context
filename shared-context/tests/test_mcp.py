@@ -4,8 +4,13 @@ import asyncio
 import inspect
 import json
 from pathlib import Path
+import threading
+import time
+from typing import Any
 
 import pytest
+
+import shared_context.mcp.server as mcp_server
 
 from helpers import make_project
 from shared_context.mcp.server import (
@@ -272,6 +277,76 @@ def test_fastmcp_uses_the_authoritative_closed_input_schemas_and_validates_raw_a
                 await owner_control.run(arguments)
 
     asyncio.run(inspect_runtime())
+
+
+def test_fastmcp_long_context_trigger_does_not_block_other_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_trigger(
+        event: str = "explicit_refresh",
+        workspace_path: str = ".",
+        all_workspaces: bool = False,
+        min_interval_seconds: int | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        del event, workspace_path, all_workspaces, min_interval_seconds, force
+        started.set()
+        release.wait(timeout=2)
+        return {"status": "ok"}
+
+    def quick_doctor(
+        workspace_path: str = ".",
+        check_llm: bool = False,
+    ) -> dict[str, Any]:
+        del workspace_path, check_llm
+        return {"status": "ok", "checks": []}
+
+    monkeypatch.setattr(mcp_server, "run_context_trigger", slow_trigger)
+    monkeypatch.setattr(mcp_server, "doctor_context", quick_doctor)
+
+    async def exercise() -> None:
+        server = build_fastmcp_server()
+        trigger = server._tool_manager.get_tool(  # noqa: SLF001
+            "run_context_trigger_tool"
+        )
+        doctor = server._tool_manager.get_tool(  # noqa: SLF001
+            "doctor_context_tool"
+        )
+        assert trigger is not None
+        assert doctor is not None
+        trigger_task = asyncio.create_task(
+            trigger.run(
+                {
+                    "event": "explicit_refresh",
+                    "workspace_path": ".",
+                    "all_workspaces": False,
+                    "force": True,
+                }
+            )
+        )
+        try:
+            for _ in range(100):
+                if started.is_set():
+                    break
+                await asyncio.sleep(0.005)
+            assert started.is_set()
+            doctor_started = time.monotonic()
+            doctor_result = await asyncio.wait_for(
+                doctor.run({"workspace_path": ".", "check_llm": False}),
+                timeout=0.25,
+            )
+            assert doctor_result["status"] == "ok"
+            assert time.monotonic() - doctor_started < 0.25
+            trigger_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await trigger_task
+        finally:
+            release.set()
+
+    asyncio.run(exercise())
 
 
 def test_all_mcp_tools_have_actionable_descriptions_and_parameter_guidance() -> None:

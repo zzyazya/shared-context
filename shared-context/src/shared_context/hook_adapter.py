@@ -19,6 +19,7 @@ from .contracts.utils import now_iso, utf8_safe_json_value
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_utf8_stdio()
     parser = argparse.ArgumentParser(prog="shared-context-hook-adapter")
     parser.add_argument("--agent", required=True)
     parser.add_argument("--event", required=True)
@@ -69,6 +70,23 @@ def main(argv: list[str] | None = None) -> int:
     output = result if args.print_result else no_op_hook_output(args.event)
     print(json.dumps(output, ensure_ascii=False))
     return 0
+
+
+def configure_utf8_stdio() -> None:
+    """Use the hook JSON wire encoding instead of the Windows console code page."""
+
+    for stream, errors in (
+        (sys.stdin, "replace"),
+        (sys.stdout, "backslashreplace"),
+        (sys.stderr, "backslashreplace"),
+    ):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors=errors)
+        except (OSError, ValueError):
+            continue
 
 
 def record_hook_activity_early(

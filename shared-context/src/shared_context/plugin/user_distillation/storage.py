@@ -1448,14 +1448,14 @@ class UserDistillationStore:
                 values.append(value)
         return values
 
-    def find_knowledge_candidate_for_evidence(
+    def list_knowledge_candidates_for_evidence(
         self,
         owner_user_id: str,
         claim_ids: list[str],
-    ) -> dict[str, Any] | None:
+    ) -> list[dict[str, Any]]:
         normalized = sorted({str(item) for item in claim_ids if str(item)})
         if not normalized:
-            return None
+            return []
         placeholders = ",".join("?" for _ in normalized)
         with self._connection() as connection:
             rows = connection.execute(
@@ -1471,16 +1471,15 @@ class UserDistillationStore:
                 (owner_user_id, *normalized),
             ).fetchall()
         refs = [str(row["candidate_ref"]) for row in rows]
-        if len(refs) > 1:
-            raise UserDistillationConflict(
-                "card_evidence_spans_knowledge_candidates"
+        results: list[dict[str, Any]] = []
+        for candidate_ref in refs:
+            value = self.get_knowledge_candidate(
+                candidate_ref,
+                owner_user_id=owner_user_id,
             )
-        if not refs:
-            return None
-        return self.get_knowledge_candidate(
-            refs[0],
-            owner_user_id=owner_user_id,
-        )
+            if value is not None:
+                results.append(value)
+        return results
 
     def record_card_control(
         self,

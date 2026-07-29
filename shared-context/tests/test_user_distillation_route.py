@@ -453,10 +453,19 @@ class DriftingCandidateTextLLM(MultiAnchorLLM):
             payload,
             max_completion_tokens=max_completion_tokens,
         )
+        existing_by_type = {
+            str(item.get("resource_type", "")): item
+            for item in payload.get("existing_card_candidates", [])
+        }
         for card in result["cards"]:
-            card["normalized_candidate"] = (
-                f"{card['normalized_candidate']}-model-wording-{self.deep_calls}"
+            existing = existing_by_type.get(
+                str(card.get("candidate_card_type", ""))
             )
+            if existing:
+                card["existing_card_ref_id"] = existing["card_ref_id"]
+                card["normalized_candidate"] = existing[
+                    "candidate_anchor"
+                ]
         return result
 
 
@@ -2425,7 +2434,7 @@ def test_invalid_optional_deep_relation_does_not_retry_valid_cards(
     assert len(runtime.commits) == 1
 
 
-def test_repeated_admission_reuses_card_when_deep_model_changes_display_anchor(
+def test_repeated_admission_reuses_card_through_exact_existing_card_ref(
     tmp_path: Path,
 ) -> None:
     engine, repository, runtime, _llm, identity, workspace = make_engine(tmp_path)
@@ -3662,10 +3671,23 @@ def test_maximum_legal_projection_deep_shards_converge_without_loss(
                 ),
             }
         )
-        return original_deep(
+        raw = original_deep(
             payload,
             max_completion_tokens=max_completion_tokens,
         )
+        # Formal identities are derived from the deep semantic claim, not
+        # the broad Admission group.  Keep this capacity test's promised
+        # 81 claims distinct at that authoritative layer as well.
+        candidate_anchor_by_alias = {
+            str(item["admission_alias"]): str(item["candidate_anchor"])
+            for item in payload["admissions"]
+        }
+        for card in raw["cards"]:
+            card["normalized_candidate"] = (
+                f"{card['normalized_candidate']}:"
+                f"{candidate_anchor_by_alias[card['admission_alias']]}"
+            )
+        return raw
 
     llm.deep_extract = capture_deep  # type: ignore[method-assign]
     result: dict[str, Any] | None = None

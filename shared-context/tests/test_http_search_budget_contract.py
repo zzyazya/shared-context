@@ -8,7 +8,12 @@ import pytest
 from shared_context.central.broker import TeamBroker
 from shared_context.central.http_server import (
     apply_design_search_judgment,
+    design_judgment_representatives,
+    design_search_plane_limit,
     make_broker_server,
+)
+from shared_context.central.steward_llm import (
+    CentralStewardLLMUnavailable,
 )
 from shared_context.central.registry import (
     CENTRAL_SEARCH_INDEX_KIND,
@@ -118,6 +123,112 @@ def test_exact_current_design_query_ignores_intent_ngrams_and_skips_llm(
         "semantic_judgment_completed": False,
         "candidate_count": 2,
     }
+
+
+def test_design_search_timeout_keeps_current_spec_and_evolution_together(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def timeout(*_args, **_kwargs):
+        raise CentralStewardLLMUnavailable(
+            "design_search_failed:TimeoutError"
+        )
+
+    monkeypatch.setattr(
+        "shared_context.central.http_server.central_design_search_json",
+        timeout,
+    )
+    key = "shared-context-event-routing-contract"
+    scope_ref = "project:shared-context"
+    resources = [
+        {
+            "resource_id": "local_event_evolution",
+            "resource_type": "design_evolution",
+            "title": "事件路由演进本机投影",
+            "score": 9.0,
+            "source": {
+                "metadata": {
+                    "design_object_key": key,
+                    "governed_scope_ref": scope_ref,
+                }
+            },
+        },
+        {
+            "resource_id": "canonical_event_evolution",
+            "resource_type": "design_evolution",
+            "title": "事件路由演进中央版本",
+            "score": 9.0,
+            "source": {
+                "metadata": {
+                    "design_object_key": key,
+                    "governed_scope_ref": scope_ref,
+                }
+            },
+        },
+        {
+            "resource_id": "cview_event_spec",
+            "resource_type": "design_artifact",
+            "title": "共享上下文通用事件与路由调度契约",
+            "score": 8.0,
+            "source": {
+                "metadata": {
+                    "design_object_key": key,
+                    "governed_scope_ref": scope_ref,
+                }
+            },
+        },
+        *[
+            {
+                "resource_id": f"canonical_other_{index}",
+                "resource_type": "design_evolution",
+                "title": f"其它设计 {index}",
+                "score": 1.0,
+                "source": {
+                    "metadata": {
+                        "design_object_key": f"other-{index}",
+                        "governed_scope_ref": scope_ref,
+                    }
+                },
+            }
+            for index in range(10)
+        ],
+    ]
+
+    representatives = design_judgment_representatives(
+        resources,
+        limit=8,
+    )
+    ids = [item["resource_id"] for item in representatives]
+    assert "canonical_event_evolution" in ids
+    assert "local_event_evolution" not in ids
+    assert "cview_event_spec" in ids
+    assert design_search_plane_limit(
+        8,
+        "这个架构经历了什么变化，当前方案是什么？",
+        {"question_types": []},
+    ) == 24
+
+    cache_store = JsonStore(
+        ContextPaths(tmp_path / "home", tmp_path / "team")
+    )
+    ranked, judgment = apply_design_search_judgment(
+        query="事件驱动多 Route 架构经历了什么变化，当前方案是什么？",
+        query_plan={
+            "terms": ["事件", "路由", "变化", "当前方案"],
+            "question_types": [],
+        },
+        resources=resources,
+        rerank="auto",
+        permission_version="permission-v1",
+        cache_root=tmp_path / "cache",
+        cache_store=cache_store,
+    )
+
+    assert [item["resource_id"] for item in ranked[:2]] == [
+        "canonical_event_evolution",
+        "cview_event_spec",
+    ]
+    assert judgment["reason"] == "design_search_failed:TimeoutError"
 
 
 def _generic_manifest(resource_id: str, owner: Identity) -> ResourceManifest:

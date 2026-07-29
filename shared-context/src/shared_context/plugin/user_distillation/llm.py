@@ -101,6 +101,10 @@ USER_DISTILLATION_SYSTEM_PROMPT = (
     "“不用于绩效监控”的专业协作边界可做 protocol 或 unbound，但不要做人格评价。"
     "只能引用输入中的 scope_ref、evidence_ref、artifact_candidate_ref 和 card_ref；不能发明 ID、权限或路径。"
     "Deep Extraction 的每张卡只复制 admissions 中单一的 admission_alias；不要输出或重建 anchor/admission 的真实 ID。"
+    "normalized_candidate 是正式知识身份，不是本批材料的宽泛主题：同一 admission 中若包含两个不同判断或方法，"
+    "必须输出两个不同 normalized_candidate。若卡片与 existing_card_candidates 中某张是同一人物知识，"
+    "必须原样复制其 candidate_anchor 并填写对应 existing_card_ref_id；否则 existing_card_ref_id 留空。"
+    "不能只因来自同一 admission、领域或证据就复用既有卡，不能用近似新表述覆盖另一条知识。"
     "Deep Extraction 必须先做最终安全复核：卡片正文不得包含私人生活、人格/绩效推断、"
     "一次性交付状态或未被 owner 认领的通用教程。某个 admission 无法生成安全、可迁移且"
     "owner-specific 的卡片时直接省略它；全部都不满足时返回空 cards，不要为了填满结果而改写。"
@@ -357,6 +361,10 @@ def user_distillation_messages(
         }
     elif task == "user_knowledge_deep_extraction.v1":
         task_contract = {
+            "existing_card_identity": (
+                "同一知识必须复制候选 candidate_anchor 并填写其 card_ref_id；"
+                "不同知识 existing_card_ref_id 留空"
+            ),
             "relation_refs_are_optional": True,
             "allowed_relation_target_refs": [
                 str(item.get("card_ref_id", ""))
@@ -733,6 +741,7 @@ def deep_schema() -> dict[str, Any]:
                 ]
             ),
             "admission_alias": string_schema(),
+            "existing_card_ref_id": string_schema(),
             "normalized_candidate": string_schema(),
             "title": string_schema(),
             "summary": string_schema(),

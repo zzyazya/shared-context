@@ -1359,14 +1359,25 @@ def test_progress_ten_thousand_message_history_uses_one_bounded_preview_unit(
     assert len(claimed) == 1
     projection = claimed[0]
     assert projection["cursor_range"] == "1:10000"
-    assert projection["message_count"] <= 12
+    assert projection["message_count"] <= 22
     assert projection["coverage"]["full_history_replayed"] is False
     assert projection["coverage"]["history_projection_mode"] == (
         "bounded_preview"
     )
+    assert any(
+        item["role"] == "user"
+        and item["evidence_role"] == "owner_statement"
+        for item in projection["projected_messages"]
+    )
     assert all(
-        item["role"] in {"assistant", "summary"}
-        and item["evidence_role"] == "context_only"
+        item["evidence_role"]
+        == (
+            "owner_statement"
+            if item["role"] == "user"
+            else "agent_progress_report"
+            if item["role"] == "assistant"
+            else "context_only"
+        )
         for item in projection["projected_messages"]
     )
     runtime.validate_claimed_projection(
@@ -1823,7 +1834,7 @@ def test_progress_long_owner_after_context_is_truncated_but_not_dropped(
     assert claimed[0]["text"] == long_owner[:220]
 
 
-def test_progress_relevant_history_without_sampled_owner_evidence_is_noop(
+def test_progress_relevant_history_with_agent_report_is_projected(
     tmp_path: Path,
 ) -> None:
     state = LocalState(tmp_path / "local", tmp_path / "team")
@@ -1900,14 +1911,25 @@ def test_progress_relevant_history_without_sampled_owner_evidence_is_noop(
         reason="context cannot establish owner evidence",
     )
 
-    assert result["status"] == "no_owner_evidence"
-    assert result["committed_cursor"] == 100
-    assert runtime.claim_projection_batch(
+    assert result["status"] == "relevant"
+    agent_projection = runtime.claim_projection_batch(
         route_scope="public_project_work_progress",
         owner_user_id=identity.user_id,
         workspace_id=workspace.workspace_id,
         limit=10,
-    ) == []
+    )
+    assert len(agent_projection) == 1
+    assert agent_projection[0]["text"] == ""
+    assert all(
+        item["evidence_role"] == "agent_progress_report"
+        for item in agent_projection[0]["projected_messages"]
+    )
+    runtime.commit_processing_unit(
+        route_scope="public_project_work_progress",
+        processing_unit_id=agent_projection[0]["processing_unit_id"],
+        lease_token=agent_projection[0]["lease_token"],
+        target_receipts=[],
+    )
 
     messages.append(
         TranscriptMessage(
@@ -5055,6 +5077,71 @@ def test_sidecar_user_work_profile_projects_authenticated_owner_only(tmp_path: P
     ] == [
         ("user", "owner_statement", "用户明确说先比较三个框架"),
         ("assistant", "context_only", "助手建议直接实现"),
+    ]
+
+
+def test_progress_profile_projects_assistant_final_as_agent_report(
+    tmp_path: Path,
+) -> None:
+    sidecar = LocalSidecar(tmp_path / "local", tmp_path / "team")
+    identity = sidecar.state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = sidecar.state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    inbox = ConversationInbox(sidecar.state)
+    refs = {"window_id_hash": "window-a", "session_id_hash": "session-a"}
+    inbox.capture(
+        "codex",
+        "beforeSubmitPrompt",
+        {"prompt": "继续完成任务路由工作包", "turn_id": "turn-1"},
+        workspace,
+        refs,
+        identity,
+    )
+    inbox.capture(
+        "codex",
+        "afterAgentResponse",
+        {
+            "text": "任务路由已实现，专项测试通过，等待负责人验收。",
+            "turn_id": "turn-1",
+        },
+        workspace,
+        refs,
+        identity,
+    )
+
+    sidecar.conversation_runtime.ensure_adoption(
+        route_scope="public_project_work_progress",
+        identity=identity,
+        workspace=workspace,
+        lookback_days=30,
+        policy_epoch="progress-agent-report-profile",
+        boundary_at=workspace.enabled_at,
+    )
+    sidecar.conversation_runtime.reconcile(
+        route_scope="public_project_work_progress",
+        identity=identity,
+        workspace=workspace,
+    )
+    projection = sidecar.conversation_runtime.claim_projection_batch(
+        route_scope="public_project_work_progress",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+
+    assert projection["projection_version"] == (
+        PUBLIC_PROJECT_WORK_PROGRESS_PROFILE.profile_id
+    )
+    assert [
+        (item["role"], item["evidence_role"])
+        for item in projection["projected_messages"]
+    ] == [
+        ("user", "owner_statement"),
+        ("assistant", "agent_progress_report"),
     ]
 
 

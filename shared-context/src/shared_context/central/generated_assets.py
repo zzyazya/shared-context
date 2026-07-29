@@ -18,7 +18,11 @@ from ..contracts.governance import (
     GovernanceConflictError,
 )
 from ..contracts.paths import ContextPaths
-from ..contracts.public_project_work import PUBLIC_PROJECT_WORK_ROUTE_SCOPE
+from ..contracts.public_project_work import (
+    PUBLIC_PROJECT_WORK_ROUTE_SCOPE,
+    PublicProjectWorkContractError,
+    validate_public_project_work_project_id,
+)
 from ..contracts.query import (
     SEARCH_DOCUMENT_MAX_TERMS,
     SEARCH_QUERY_MAX_TERMS,
@@ -454,10 +458,10 @@ class CentralGeneratedAssetRepository:
         head is the exact project-scope ``latest_shared`` grant.
         """
 
+        self._validate_public_project_id(project_id)
         for field_name, value in (
             ("merge_unit_id", merge_unit_id),
             ("canonical_resource_id", canonical_resource_id),
-            ("project_id", project_id),
             ("feature_id", feature_id),
             ("work_package_id", work_package_id),
         ):
@@ -1014,7 +1018,7 @@ class CentralGeneratedAssetRepository:
 
         self._validate_id(merge_unit_id, "merge_unit_id")
         self._validate_id(canonical_resource_id, "canonical_resource_id")
-        self._validate_id(project_id, "project_id")
+        self._validate_public_project_id(project_id)
         self._validate_id(feature_id, "feature_id")
         self._validate_id(work_package_id, "work_package_id")
         if re.fullmatch(
@@ -6279,6 +6283,13 @@ class CentralGeneratedAssetRepository:
     def _validate_id(self, value: str, field_name: str) -> None:
         if not _SAFE_ID.fullmatch(value or ""):
             raise GeneratedAssetValidationError(f"{field_name}_invalid")
+
+    @staticmethod
+    def _validate_public_project_id(value: str) -> None:
+        try:
+            validate_public_project_work_project_id(value)
+        except PublicProjectWorkContractError as exc:
+            raise GeneratedAssetValidationError("project_id_invalid") from exc
 
     @staticmethod
     def _manifest_target(canonical_resource_id: str) -> str:

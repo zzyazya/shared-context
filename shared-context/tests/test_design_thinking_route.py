@@ -34,8 +34,10 @@ from shared_context.plugin.conversation_runtime import (
 )
 from shared_context.plugin.design_thinking.llm import (
     design_llm_timeout_seconds,
+    material_payload,
     rank_existing_design_notes,
     request_design_json,
+    validate_design_admission,
 )
 from shared_context.plugin.conversation_models import (
     TranscriptChunk,
@@ -114,6 +116,121 @@ def test_design_existing_notes_are_selected_by_semantics_not_first_twelve() -> N
     assert "note-aimc2" in {
         item["resource_id"] for item in ranked
     }
+
+
+def test_design_evolution_reuses_authoritative_current_artifact_identity() -> None:
+    source = TranscriptSource(
+        source_id="source-event-routing",
+        agent_name="codex",
+        locator="opaque",
+        workspace_id="workspace-a",
+        end_cursor=1,
+    )
+    chunk = TranscriptChunk(
+        source=source,
+        cursor_from=1,
+        cursor_to=1,
+        messages=[
+            TranscriptMessage(
+                cursor=1,
+                role="user",
+                text=(
+                    "事件来源与 Route 已解耦，idle_tick 改为窗口长时静默事件。"
+                ),
+                content_hash="message-event-routing",
+            )
+        ],
+        content_hash="chunk-event-routing",
+    )
+    artifact_path = "确定性上下文加载MVP技术方案拆分/07-通用触发时机与路由调度.md"
+    artifact = {
+        "relative_path": artifact_path,
+        "design_domain": "technology",
+        "object_kind": "protocol",
+        "object_level": "cross_cutting_contract",
+        "standalone_value": "high",
+        "parent_object_key": "shared-context-architecture",
+        "design_object_key": "shared-context-event-routing-contract",
+        "canonical_name": "共享上下文通用事件与路由调度契约",
+        "object_aliases": ["事件驱动多 Route 治理架构"],
+        "document_role": "current_spec",
+        "lifecycle_state": "current",
+        "governed_artifact": True,
+    }
+    materials = DesignMaterialBundle(
+        workspace_id="workspace-a",
+        chunks=[chunk],
+        existing_notes=[],
+        artifact_hints=[artifact],
+        coverage={},
+        governed_scope_candidates=[
+            {
+                "scope_type": "project",
+                "scope_id": "project-a",
+                "scope_ref": "project:project-a",
+                "acl_version": 1,
+                "lifecycle_epoch": 1,
+                "current_workspace": True,
+                "binding_evidence_refs": [f"artifact:{artifact_path}"],
+            }
+        ],
+    )
+    payload = material_payload(materials)
+    assert payload["artifact_identity_candidates"][0][
+        "design_object_key"
+    ] == "shared-context-event-routing-contract"
+
+    admission = validate_design_admission(
+        {
+            "confidence": 0.91,
+            "reason": "事件与 Route 解耦是长期架构演进。",
+            "objects": [
+                {
+                    "binding_status": "bound",
+                    "design_domain": "technology",
+                    "object_kind": "framework",
+                    "object_level": "framework",
+                    "standalone_value": "high",
+                    "parent_object_key": "shared-context-architecture",
+                    "object_key": "shared-context-route-architecture",
+                    "canonical_name": "Shared Context 事件驱动多 Route 治理架构",
+                    "aliases": [],
+                    "persistence_reason": "决定所有 Route 的触发边界。",
+                    "design_value_summary": "通用事件事实由 Route 独立监听。",
+                    "governed_scope_type": "project",
+                    "governed_scope_id": "project-a",
+                    "scope_relation": "current_scope",
+                    "binding_basis": ["governed_artifact"],
+                    "matched_resource_id": "",
+                    "matched_candidate_id": "",
+                    "binding_evidence_refs": [f"artifact:{artifact_path}"],
+                    "artifact_refs": [artifact_path],
+                    "evidence_ranges": [
+                        {
+                            "source_id": "source-event-routing",
+                            "cursor_from": 1,
+                            "cursor_to": 1,
+                        }
+                    ],
+                    "missing_binding_evidence": "",
+                    "rejection_reason": "",
+                    "confidence": 0.91,
+                }
+            ],
+        },
+        materials,
+    )
+
+    assert len(admission.objects) == 1
+    result = admission.objects[0]
+    assert result.object_key == (
+        "shared-context-event-routing-contract"
+    )
+    assert result.canonical_name == (
+        "共享上下文通用事件与路由调度契约"
+    )
+    assert result.object_kind == "protocol"
+    assert "Shared Context 事件驱动多 Route 治理架构" in result.aliases
 
 
 def write_codex_transcript(path: Path, workspace: Path, messages: list[tuple[str, str]]) -> None:

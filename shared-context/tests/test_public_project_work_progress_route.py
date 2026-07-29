@@ -15,7 +15,7 @@ from shared_context.contracts.models import ContextEvent, Identity, WorkspaceRec
 from shared_context.contracts.public_project_work import (
     PUBLIC_PROJECT_WORK_TARGET_SELECTOR_VERSION,
 )
-from shared_context.contracts.utils import sha256_text
+from shared_context.contracts.utils import sha256_text, stable_id
 from shared_context.plugin.public_project_work_progress.models import (
     AttentionItem,
     BackgroundSnapshot,
@@ -51,7 +51,10 @@ from shared_context.plugin.public_project_work_progress.route import (
     build_contribution_observation,
     build_maintainer_catalog_proposal,
     build_member_promotion_proposal,
+    catalog_proposal_is_resultant_no_op,
+    catalog_llm_candidate,
     classify_outbox_http_error,
+    contribution_source_risk_flags,
     eligible_background_attention,
     outbox_authority_failure,
     outbox_authority_failure_is_terminal,
@@ -59,13 +62,19 @@ from shared_context.plugin.public_project_work_progress.route import (
     normalize_receipt_lookup,
     normalize_submission_response,
     progress_adoption_lookback_days,
+    progress_llm_call_material,
+    progress_material_has_factual_evidence,
+    progress_message_text_is_reliable,
+    projection_material,
     recall_attention_candidate_batches,
     recall_catalog_candidates,
+    validate_progress_effect_evidence,
     validate_outbox_terminal_receipt,
 )
 from shared_context.plugin.public_project_work_progress.storage import (
     PublicProjectWorkProgressConflict,
     PublicProjectWorkProgressStore,
+    canonical_json,
 )
 from shared_context.plugin.state import LocalState
 
@@ -230,6 +239,61 @@ def test_verify_only_background_produces_claim_only_contribution() -> None:
     assert observation["verification_claim"]
     assert "attestation_action" not in observation
     assert "check_results" not in observation
+
+
+def test_agent_report_can_supply_progress_but_not_catalog_or_verification() -> None:
+    evidence_refs = [
+        {
+            "evidence_ref": "conversation-message-evidence_agent",
+            "evidence_kind": "conversation_message",
+            "digest": sha256_text("agent implementation report"),
+            "observed_at": "2026-07-27T08:10:00+00:00",
+            "coverage": [
+                "evidence_role:agent_progress_report",
+                "speaker_role:assistant",
+            ],
+        }
+    ]
+    effect = extracted_work_effect()
+    effect["progress_delta"] = "Implementation and route tests completed."
+    effect["completion_claim"] = True
+
+    validate_progress_effect_evidence(
+        effect,
+        source_kind="conversation_window",
+        evidence_refs=evidence_refs,
+        has_contribution=True,
+        has_promotion=False,
+    )
+    assert contribution_source_risk_flags(effect, evidence_refs) == [
+        "agent_reported_completion_unverified",
+        "agent_reported_progress",
+    ]
+
+    with pytest.raises(
+        ValueError,
+        match="progress_agent_report_catalog_promotion_forbidden",
+    ):
+        validate_progress_effect_evidence(
+            effect,
+            source_kind="conversation_window",
+            evidence_refs=evidence_refs,
+            has_contribution=True,
+            has_promotion=True,
+        )
+
+    effect["verification_claim"] = "Tests passed."
+    with pytest.raises(
+        ValueError,
+        match="progress_agent_report_verification_claim_forbidden",
+    ):
+        validate_progress_effect_evidence(
+            effect,
+            source_kind="conversation_window",
+            evidence_refs=evidence_refs,
+            has_contribution=True,
+            has_promotion=False,
+        )
 
 
 def test_tester_role_rejects_delivery_facts_even_with_contribute_mode() -> None:
@@ -895,6 +959,13 @@ def test_inactive_bound_document_requires_baseline_when_reactivated(
         verify_snapshot(),
         attention_items=(bound_item,),
     )
+    if inactive_kind == "grant_revoked":
+        store.apply_snapshot(
+            owner_user_id="gz1001",
+            workspace_id="workspace-a",
+            snapshot=inactive_snapshot,
+            active_work_package_ids=[bound_item.work_package_id],
+        )
     store.apply_snapshot(
         owner_user_id="gz1001",
         workspace_id="workspace-a",
@@ -1141,6 +1212,120 @@ def test_warm_to_hot_and_pruned_history_still_create_reactivation_boundary(
             work_package_ids=["work-package-a"],
         )
     ) == {"work-package-a"}
+
+
+def test_pregrant_snapshot_does_not_turn_first_takeover_into_reactivation(
+    tmp_path: Path,
+) -> None:
+    store = PublicProjectWorkProgressStore(
+        ContextPaths(tmp_path / "local", tmp_path / "team")
+    )
+    hot = verify_snapshot()
+    store.apply_snapshot(
+        owner_user_id="gz1001",
+        workspace_id="workspace-a",
+        snapshot=replace(
+            hot,
+            participation=replace(
+                hot.participation,
+                participation_mode="explicit_only",
+                allowed_attention_modes=(),
+                background_enabled=False,
+            ),
+        ),
+        active_work_package_ids=[],
+    )
+    assert store.reactivation_boundaries(
+        project_id="project-a",
+        owner_user_id="gz1001",
+        workspace_id="workspace-a",
+        work_package_ids=["work-package-a"],
+    ) == {}
+
+    store.apply_snapshot(
+        owner_user_id="gz1001",
+        workspace_id="workspace-a",
+        snapshot=hot,
+        new_hot_requires_boundary=False,
+        active_work_package_ids=["work-package-a"],
+    )
+
+    assert store.reactivation_boundaries(
+        project_id="project-a",
+        owner_user_id="gz1001",
+        workspace_id="workspace-a",
+        work_package_ids=["work-package-a"],
+    ) == {}
+
+
+def test_catalog_resultant_no_op_is_filtered_against_snapshot() -> None:
+    candidate = CatalogObjectCandidate(
+        object_kind="feature",
+        workstream_id="",
+        feature_id="feature-a",
+        work_package_id="",
+        title="Feature A",
+        aliases=("feature alias",),
+        goal_and_boundary="Deliver the final feature boundary.",
+        business_lifecycle="active",
+        participant_roles={
+            "primary_owner": ("gz1001",),
+            "participant": ("gz1001", "gz1002"),
+            "coordinator": ("gz1001",),
+        },
+    )
+    snapshot = replace(
+        maintainer_snapshot(),
+        catalog_candidates=(candidate,),
+    )
+    proposal = {
+        "target": {
+            "target_kind": "feature",
+            "workstream_id": "",
+            "feature_id": "feature-a",
+            "work_package_id": "",
+        },
+        "patch": {
+            "change_kind": "patch",
+            "set_fields": {
+                "title": "Feature A",
+                "aliases": ["feature alias"],
+                "goal_and_boundary": "Deliver the final feature boundary.",
+                "business_lifecycle": "active",
+                "primary_owner_user_id": "gz1001",
+                "participant_user_ids": ["gz1001", "gz1002"],
+                "coordinator_user_ids": ["gz1001"],
+            },
+        },
+    }
+
+    assert catalog_proposal_is_resultant_no_op(proposal, snapshot) is True
+    assert (
+        catalog_proposal_is_resultant_no_op(
+            {
+                **proposal,
+                "patch": {
+                    "change_kind": "patch",
+                    "set_fields": {"title": "Feature A revised"},
+                },
+            },
+            snapshot,
+        )
+        is False
+    )
+    assert (
+        catalog_proposal_is_resultant_no_op(
+            {
+                **proposal,
+                "patch": {
+                    "change_kind": "patch",
+                    "set_fields": {"planned_end": "2026-08-10"},
+                },
+            },
+            snapshot,
+        )
+        is False
+    )
 
 
 @pytest.mark.parametrize(
@@ -1790,6 +1975,177 @@ def test_new_catalog_objects_missing_formal_facts_are_forced_to_clarification() 
     assert "primary owner" in work_package[0]["missing_fact"]
 
 
+def test_catalog_extraction_rejects_fields_outside_the_target_contract() -> None:
+    with pytest.raises(
+        PublicProjectWorkProgressLLMError,
+        match=(
+            "progress_catalog_set_fields_unknown_fields:participant_roles"
+        ),
+    ):
+        validate_catalog_extractions(
+            {
+                "effects": [
+                    {
+                        "target_kind": "feature",
+                        "workstream_id": "",
+                        "feature_id": "feature-a",
+                        "work_package_id": "",
+                        "change_kind": "patch",
+                        "set_fields_json": json.dumps(
+                            {
+                                "participant_roles": {
+                                    "developer": ["gz1001"]
+                                }
+                            }
+                        ),
+                        "explicitness": "inferred",
+                        "missing_fact": "",
+                        "risk_flags": [],
+                    }
+                ]
+            },
+            [
+                {
+                    "object_kind": "feature",
+                    "workstream_id": "",
+                    "feature_id": "feature-a",
+                    "work_package_id": "",
+                }
+            ],
+        )
+
+
+def test_catalog_provider_material_discloses_the_exact_patch_field_contract() -> None:
+    candidate = CatalogObjectCandidate(
+        object_kind="feature",
+        workstream_id="workstream-a",
+        feature_id="feature-a",
+        work_package_id="",
+        title="Feature A",
+    )
+    payload = catalog_llm_candidate(candidate)
+    material = progress_llm_call_material(
+        {"projection_digest": sha256_text("catalog-field-contract")},
+        phase="catalog",
+        candidate_ids=[canonical_json(payload)],
+    )
+
+    assert "participant_roles" not in payload
+    assert "participant_roles" not in payload["allowed_set_fields"]
+    assert "participant_user_ids" in payload["allowed_set_fields"]
+    assert "tester_user_ids" in material[
+        "catalog_patch_allowed_fields"
+    ]["work_package"]
+
+
+def test_invalid_cached_catalog_shard_is_discarded_and_reextracted(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    route = PublicProjectWorkProgressRoute(
+        state,
+        conversation_runtime=object(),  # type: ignore[arg-type]
+        background_port=object(),  # type: ignore[arg-type]
+    )
+    snapshot = maintainer_snapshot()
+    identity = Identity("gz1001", "device-a", team_id="team-a")
+    workspace = WorkspaceRecord(
+        workspace_id="workspace-a",
+        root_path=str(tmp_path / "workspace"),
+        display_name="Workspace A",
+    )
+    processing_unit_id = "processing-unit-poisoned-catalog"
+    projection_digest = sha256_text("poisoned-catalog-projection")
+    operation_id = "progress-llm-operation-poisoned"
+    candidate_payloads = [
+        {
+            "object_kind": "feature",
+            "workstream_id": "",
+            "feature_id": "feature-a",
+            "work_package_id": "",
+        }
+    ]
+    candidate_digest = sha256_text(
+        canonical_json(
+            sorted(canonical_json(item) for item in candidate_payloads)
+        )
+    )
+    shard_id = stable_id(
+        "progress-llm-shard",
+        f"{processing_unit_id}:catalog:{candidate_digest}",
+    )
+    invalid_effect = {
+        "target_kind": "feature",
+        "workstream_id": "",
+        "feature_id": "feature-a",
+        "work_package_id": "",
+        "change_kind": "patch",
+        "set_fields": {
+            "participant_roles": {"developer": ["gz1001"]}
+        },
+        "explicitness": "inferred",
+        "missing_fact": "",
+        "risk_flags": [],
+    }
+    valid_effect = {
+        **invalid_effect,
+        "set_fields": {"primary_owner_user_id": "gz1001"},
+    }
+    shard_identity = {
+        "shard_id": shard_id,
+        "processing_unit_id": processing_unit_id,
+        "owner_user_id": identity.user_id,
+        "workspace_id": workspace.workspace_id,
+        "project_id": "project-a",
+        "projection_digest": projection_digest,
+        "phase": "catalog",
+        "operation_id": operation_id,
+        "candidate_digest": candidate_digest,
+    }
+    route.store.record_llm_shard(
+        **shard_identity,
+        result={"effects": [invalid_effect]},
+    )
+    llm_calls = 0
+
+    def validate_effects(effects: list[dict[str, object]]) -> None:
+        for effect in effects:
+            build_maintainer_catalog_proposal(
+                effect,
+                processing_unit_id=processing_unit_id,
+                source_ref_id="window-a",
+                source_revision="1:2",
+                source_hash=projection_digest,
+                occurred_at="2026-07-27T08:00:00+00:00",
+                snapshot=snapshot,
+            )
+
+    def invoke() -> list[dict[str, object]]:
+        nonlocal llm_calls
+        llm_calls += 1
+        return [valid_effect]
+
+    replay = route._load_or_run_llm_shard(
+        processing_unit_id=processing_unit_id,
+        projection_digest=projection_digest,
+        phase="catalog",
+        material={"operation_id": operation_id},
+        candidate_payloads=candidate_payloads,
+        identity=identity,
+        workspace=workspace,
+        snapshot=snapshot,
+        llm_run_budget=ProgressLLMRunBudget(),
+        validate_effects=validate_effects,
+        invoke=invoke,
+    )
+
+    assert replay == [valid_effect]
+    assert llm_calls == 1
+    assert route.store.load_llm_shard(**shard_identity) == {
+        "effects": [valid_effect]
+    }
+
+
 def test_outbox_reactivation_and_http_classification_are_fail_closed() -> None:
     outbox = {
         "message_kind": "work_package_contribution",
@@ -1891,6 +2247,10 @@ def test_catalog_terminal_receipt_requires_complete_final_identity() -> None:
     validate_outbox_terminal_receipt(
         outbox,
         {**accepted, "status": "rejected", "proposal_state": "expired"},
+    )
+    validate_outbox_terminal_receipt(
+        outbox,
+        {**accepted, "proposal_state": "no_op"},
     )
 
     for field, invalid in (
@@ -2581,7 +2941,12 @@ def test_projection_llm_receives_bounded_material_without_owner_duplication(
     assert owner_marker not in "".join(
         str(item["text"]) for item in context_messages
     )
-    assert all(item["evidence_role"] == "context_only" for item in context_messages)
+    assert all(
+        item["evidence_role"] == "agent_progress_report"
+        for item in context_messages
+    )
+    assert material["text_evidence_ref_ids"]
+    assert context_messages[0]["evidence_ref"]
     assert sum(
         len(str(item["text"]).encode("utf-8")) for item in context_messages
     ) <= PROGRESS_CONTEXT_MATERIAL_BYTES
@@ -2591,6 +2956,144 @@ def test_projection_llm_receives_bounded_material_without_owner_duplication(
         llm.calls[0]["catalog_candidates"],
         pending_clarifications=llm.calls[0]["pending_clarifications"],
     ) <= PROGRESS_LLM_MAX_INPUT_BYTES
+
+
+def test_projection_material_rejects_mojibake_as_factual_evidence() -> None:
+    damaged = (
+        "浣犲厛鏀?锛屾垜浠?闇?瑕佹?鏌ョ湅浠诲姟瀹屾垚鎯呭喌锛?"
+        "Agent 鎶ュ憡璺?鐢卞凡瀹屾垚锛屾祴璇?閫氳繃銆?"
+    )
+    projection = {
+        "projection_digest": sha256_text("damaged-projection"),
+        "occurred_at": "2026-07-28T20:00:00+08:00",
+        "text": damaged,
+        "projected_messages": [
+            {
+                "cursor": 1,
+                "role": "user",
+                "text": damaged,
+                "content_hash": sha256_text(damaged),
+                "timestamp": "2026-07-28T20:00:00+08:00",
+                "evidence_role": "owner_statement",
+            },
+            {
+                "cursor": 2,
+                "role": "assistant",
+                "text": damaged,
+                "content_hash": sha256_text("assistant:" + damaged),
+                "timestamp": "2026-07-28T20:01:00+08:00",
+                "evidence_role": "agent_progress_report",
+            },
+        ],
+    }
+
+    material = projection_material(projection)
+
+    assert progress_message_text_is_reliable(damaged) is False
+    assert material["text"] == ""
+    assert material["projected_messages"] == []
+    assert material["evidence_refs"] == []
+    assert progress_material_has_factual_evidence(material) is False
+
+
+def test_projection_material_keeps_valid_code_question_marks() -> None:
+    owner_text = "任务已完成：使用 value?.result ?? fallback，并等待负责人验收。"
+    projection = {
+        "projection_digest": sha256_text("valid-question-marks"),
+        "occurred_at": "2026-07-28T20:00:00+08:00",
+        "text": owner_text,
+        "projected_messages": [
+            {
+                "cursor": 1,
+                "role": "user",
+                "text": owner_text,
+                "content_hash": sha256_text(owner_text),
+                "timestamp": "2026-07-28T20:00:00+08:00",
+                "evidence_role": "owner_statement",
+            }
+        ],
+    }
+
+    material = projection_material(projection)
+
+    assert progress_message_text_is_reliable(owner_text) is True
+    assert material["text"] == owner_text
+    assert len(material["projected_messages"]) == 1
+    assert progress_material_has_factual_evidence(material) is True
+
+
+def test_projection_with_only_mojibake_is_durable_no_op_without_llm(
+    tmp_path: Path,
+) -> None:
+    class LLMmustNotRun:
+        def __getattr__(self, name: str):
+            raise AssertionError(f"mojibake_started_llm:{name}")
+
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    route = PublicProjectWorkProgressRoute(
+        state,
+        conversation_runtime=object(),  # type: ignore[arg-type]
+        background_port=object(),  # type: ignore[arg-type]
+        llm=LLMmustNotRun(),  # type: ignore[arg-type]
+    )
+    damaged = (
+        "浣犲厛鏀?锛屾垜浠?闇?瑕佹?鏌ョ湅浠诲姟瀹屾垚鎯呭喌锛?"
+        "Agent 鎶ュ憡璺?鐢卞凡瀹屾垚锛屾祴璇?閫氳繃銆?"
+    )
+    digest = sha256_text("mojibake-no-op")
+    budget = ProgressLLMRunBudget()
+
+    result = route._process_projection(
+        {
+            "processing_unit_id": "mojibake-no-op-unit",
+            "source_ref_id": "mojibake-window",
+            "cursor_range": "1:2",
+            "projection_digest": digest,
+            "text": damaged,
+            "projected_messages": [
+                {
+                    "cursor": 1,
+                    "role": "user",
+                    "text": damaged,
+                    "content_hash": sha256_text(damaged),
+                    "timestamp": "2026-07-28T20:00:00+08:00",
+                    "evidence_role": "owner_statement",
+                },
+                {
+                    "cursor": 2,
+                    "role": "assistant",
+                    "text": damaged,
+                    "content_hash": sha256_text("assistant:" + damaged),
+                    "timestamp": "2026-07-28T20:01:00+08:00",
+                    "evidence_role": "agent_progress_report",
+                },
+            ],
+            "occurred_at": "2026-07-28T20:01:00+08:00",
+        },
+        identity=identity,
+        workspace=workspace,
+        snapshot=maintainer_snapshot(),
+        reactivation_boundaries={},
+        llm_run_budget=budget,
+        execution_guard=lambda: None,
+    )
+
+    assert result["receipts"] == [
+        {
+            "receipt_schema": "public_project_work_local_effect.v1",
+            "processing_unit_id": "mojibake-no-op-unit",
+            "effect_kind": "durable_no_op",
+            "reason": "no_reliable_progress_evidence",
+        }
+    ]
+    assert budget.used == 0
 
 
 def test_history_triage_dynamic_box_never_sends_oversized_request(
@@ -3281,7 +3784,9 @@ def test_route_emits_stage_contribution_but_promotion_only_proposal(
         def extract_work_package_contributions(self, **_kwargs):
             return [dict(self.effect)]
 
+    evidence_ref_id = "conversation-message-evidence_owner"
     stage_effect = extracted_work_effect(observed_stage="verification")
+    stage_effect["evidence_ref_ids"] = [evidence_ref_id]
     llm = FixedLLM(stage_effect)
     state = LocalState(tmp_path / "local", tmp_path / "team")
     route = PublicProjectWorkProgressRoute(
@@ -3313,7 +3818,18 @@ def test_route_emits_stage_contribution_but_promotion_only_proposal(
         "text": "work-package-a",
         "projected_messages": [],
         "occurred_at": "2026-07-27T10:00:00+00:00",
-        "evidence_refs": [],
+        "evidence_refs": [
+            {
+                "evidence_ref": evidence_ref_id,
+                "evidence_kind": "conversation_message",
+                "digest": sha256_text("work-package-a"),
+                "observed_at": "2026-07-27T10:00:00+00:00",
+                "coverage": [
+                    "evidence_role:owner_statement",
+                    "speaker_role:user",
+                ],
+            }
+        ],
     }
     stage_digest = sha256_text("stage-projection")
 
@@ -3344,6 +3860,7 @@ def test_route_emits_stage_contribution_but_promotion_only_proposal(
         promotion_title="Split the independent delivery",
         promotion_goal_and_boundary="Deliver and verify it independently.",
     )
+    llm.effect["evidence_ref_ids"] = [evidence_ref_id]
     promotion_digest = sha256_text("promotion-projection")
     promotion_result = route._extract_work_effects(
         processing_unit_id="promotion-unit",

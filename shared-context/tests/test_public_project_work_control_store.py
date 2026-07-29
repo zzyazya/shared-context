@@ -3230,6 +3230,12 @@ def test_work_package_default_visibility_matrix(
         selector={},
         read_material={},
         development_status="not_started",
+        progress_provenance={
+            "kind": "none",
+            "agent_reported_current_heads": 0,
+            "member_reported_current_heads": 0,
+            "agent_completion_unverified": False,
+        },
         pending_merge=False,
     )
     assert document["default_visible"] is expected_visible
@@ -4132,6 +4138,127 @@ def test_maintainer_background_scope_is_current_and_foreground_is_independent(
     )
     assert foreground["catalog_revision"] == 3
 
+
+def test_resultant_catalog_no_op_is_terminal_and_not_pending(
+    central_system: dict[str, Any],
+) -> None:
+    service: PublicProjectWorkService = central_system["service"]
+    establish_catalog(central_system)
+    enable_background_participation(central_system)
+    proposal = catalog_proposal(
+        central_system,
+        proposal_id="resultant-no-op",
+        patch={
+            "change_kind": "patch",
+            "set_fields": {"planned_end": "2026-08-10"},
+        },
+        missing_fact="This clarification must not be created for a no-op.",
+    )
+
+    accepted = service.submit_catalog_proposal(
+        principal(MAINTAINER_ID), proposal
+    )
+    replayed = service.submit_catalog_proposal(
+        principal(MAINTAINER_ID), proposal
+    )
+
+    assert accepted == {
+        "status": "accepted",
+        "proposal_id": "resultant-no-op",
+        "project_id": PROJECT_ID,
+        "payload_hash": proposal["payload_hash"],
+        "proposal_state": "no_op",
+        "does_not_create_catalog_revision": True,
+    }
+    assert replayed == {
+        "status": "accepted",
+        "proposal_id": "resultant-no-op",
+        "project_id": PROJECT_ID,
+        "payload_hash": proposal["payload_hash"],
+        "proposal_state": "no_op",
+        "idempotent": True,
+    }
+    assert service.store.current_catalog(PROJECT_ID)["catalog_revision"] == 2
+    context = service.context(
+        principal(MAINTAINER_ID), PROJECT_ID, query="", limit=20
+    )
+    assert all(
+        item["proposal_id"] != "resultant-no-op"
+        for item in context["pending_catalog_proposals"]
+    )
+    assert all(
+        item["source_proposal_id"] != "resultant-no-op"
+        for item in context["pending_clarifications"]
+    )
+    with service.store.connect() as db:
+        assert db.execute(
+            "SELECT state FROM catalog_proposals WHERE proposal_id=?",
+            ("resultant-no-op",),
+        ).fetchone()[0] == "no_op"
+        assert db.execute(
+            "SELECT COUNT(*) FROM pending_clarifications "
+            "WHERE source_proposal_id=?",
+            ("resultant-no-op",),
+        ).fetchone()[0] == 0
+
+
+def test_pending_catalog_proposal_becomes_no_op_after_equivalent_change(
+    central_system: dict[str, Any],
+) -> None:
+    service: PublicProjectWorkService = central_system["service"]
+    establish_catalog(central_system)
+    enable_background_participation(central_system)
+    proposal = catalog_proposal(
+        central_system,
+        proposal_id="pending-then-no-op",
+        patch={
+            "change_kind": "patch",
+            "set_fields": {"planned_end": "2026-08-12"},
+        },
+        missing_fact="Confirm the proposed delivery date.",
+    )
+    assert service.submit_catalog_proposal(
+        principal(MAINTAINER_ID), proposal
+    )["proposal_state"] == "pending"
+
+    receipt = service.submit_observation(
+        principal(MAINTAINER_ID),
+        catalog_change(
+            central_system,
+            observation_id="equivalent-independent-change",
+            expected_revision=2,
+            target={
+                "target_kind": "feature",
+                "workstream_id": "",
+                "feature_id": FEATURE_ID,
+                "work_package_id": "",
+            },
+            set_fields={"planned_end": "2026-08-12"},
+            change_kind="patch",
+        ),
+    )
+    assert receipt["catalog_revision"] == 3
+    context = service.context(
+        principal(MAINTAINER_ID), PROJECT_ID, query="", limit=20
+    )
+    assert all(
+        item["proposal_id"] != "pending-then-no-op"
+        for item in context["pending_catalog_proposals"]
+    )
+    assert all(
+        item["source_proposal_id"] != "pending-then-no-op"
+        for item in context["pending_clarifications"]
+    )
+    with service.store.connect() as db:
+        assert db.execute(
+            "SELECT state FROM catalog_proposals WHERE proposal_id=?",
+            ("pending-then-no-op",),
+        ).fetchone()[0] == "no_op"
+        assert db.execute(
+            "SELECT state FROM pending_clarifications "
+            "WHERE source_proposal_id=?",
+            ("pending-then-no-op",),
+        ).fetchone()[0] == "no_op"
 
 def test_same_source_proposals_for_sibling_targets_are_adopted_independently(
     central_system: dict[str, Any],
@@ -8868,7 +8995,9 @@ class ShardCheckpointLLM:
                 "next_action_delta": "",
                 "completion_claim": False,
                 "verification_claim": "",
-                "evidence_ref_ids": [],
+                "evidence_ref_ids": [
+                    str(material["evidence_refs"][0]["evidence_ref"])
+                ],
                 "promotion_kind": "stay_in_note",
                 "promotion_title": "",
                 "promotion_goal_and_boundary": "",
@@ -8954,9 +9083,40 @@ def test_llm_shards_resume_only_unfinished_batches_and_clear_on_completion(
         "material": {
             "projection_digest": projection_digest,
             "text": "Each recalled work package has a concrete update.",
-            "projected_messages": [],
+            "projected_messages": [
+                {
+                    "cursor": 1,
+                    "role": "user",
+                    "text": (
+                        "Each recalled work package has a concrete update."
+                    ),
+                    "content_hash": sha256_text(
+                        "Each recalled work package has a concrete update."
+                    ),
+                    "timestamp": "2026-07-28T08:30:00+00:00",
+                    "evidence_role": "owner_statement",
+                    "evidence_ref": (
+                        "conversation-message-evidence_checkpoint"
+                    ),
+                }
+            ],
             "occurred_at": "2026-07-28T08:30:00+00:00",
-            "evidence_refs": [],
+            "evidence_refs": [
+                {
+                    "evidence_ref": (
+                        "conversation-message-evidence_checkpoint"
+                    ),
+                    "evidence_kind": "conversation_message",
+                    "digest": sha256_text(
+                        "Each recalled work package has a concrete update."
+                    ),
+                    "observed_at": "2026-07-28T08:30:00+00:00",
+                    "coverage": [
+                        "evidence_role:owner_statement",
+                        "speaker_role:user",
+                    ],
+                }
+            ],
         },
         "identity": identity,
         "workspace": workspace,
@@ -9061,7 +9221,9 @@ class VerifyClaimOnlyLLM:
             "verification_claim": (
                 "The local integration scenario passed in this window."
             ),
-            "evidence_ref_ids": [],
+            "evidence_ref_ids": [
+                str(material["evidence_refs"][0]["evidence_ref"])
+            ],
             "promotion_kind": "stay_in_note",
             "promotion_title": "",
             "promotion_goal_and_boundary": "",
@@ -9140,9 +9302,38 @@ def test_verify_only_background_participation_emits_claim_not_attestation(
         material={
             "projection_digest": sha256_text("verify-only-projection"),
             "text": "The integration scenario passed.",
-            "projected_messages": [],
+            "projected_messages": [
+                {
+                    "cursor": 10,
+                    "role": "user",
+                    "text": "The integration scenario passed.",
+                    "content_hash": sha256_text(
+                        "The integration scenario passed."
+                    ),
+                    "timestamp": "2026-07-27T08:30:00+00:00",
+                    "evidence_role": "owner_statement",
+                    "evidence_ref": (
+                        "conversation-message-evidence_verify-only"
+                    ),
+                }
+            ],
             "occurred_at": "2026-07-27T08:30:00+00:00",
-            "evidence_refs": [],
+            "evidence_refs": [
+                {
+                    "evidence_ref": (
+                        "conversation-message-evidence_verify-only"
+                    ),
+                    "evidence_kind": "conversation_message",
+                    "digest": sha256_text(
+                        "The integration scenario passed."
+                    ),
+                    "observed_at": "2026-07-27T08:30:00+00:00",
+                    "coverage": [
+                        "evidence_role:owner_statement",
+                        "speaker_role:user",
+                    ],
+                }
+            ],
         },
         identity=Identity(TESTER_ID, "device-tester", team_id=TEAM_ID),
         workspace=WorkspaceRecord(

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -18,6 +20,13 @@ from shared_context.contracts.governance import (
 from shared_context.contracts.models import ProjectMaintainer, ProjectRecord
 from shared_context.contracts.paths import ContextPaths
 from shared_context.contracts.utils import sha256_text
+from shared_context.plugin.public_project_work_progress.models import (
+    coerce_background_snapshot,
+)
+from shared_context.plugin.public_project_work_progress.route import (
+    ProgressLLMRunBudget,
+    PublicProjectWorkProgressRoute,
+)
 from shared_context.plugin.sidecar import LocalSidecar
 
 
@@ -407,3 +416,302 @@ def test_business_permissions_and_participation_preview_are_closed(
     )
     assert replaying_old_preview["status"] == "conflict"
     assert replaying_old_preview["reason"] == "participation_preview_stale"
+
+
+def test_listened_conversation_progress_reaches_owner_query_and_exact_note(
+    application_system: dict[str, Any],
+) -> None:
+    """Exercise the production Route -> central merge -> owner read closure."""
+
+    maintainer: LocalSidecar = application_system["maintainer_sidecar"]
+    service: PublicProjectWorkService = application_system["service"]
+    workspace_path = str(application_system["workspace_root"])
+    catalog_receipt = maintainer.apply_public_project_work_catalog(
+        workspace_path=workspace_path,
+        expected_catalog_revision=0,
+        confirmed_by_user=True,
+        **full_demo_business_catalog(),
+    )
+    target_mapping = next(
+        item
+        for item in catalog_receipt["created_or_updated_object_mappings"]
+        if item["object_kind"] == "work_package"
+    )
+    target = dict(target_mapping["submission_target_selector"])
+
+    preview = maintainer.set_public_project_work_participation(
+        workspace_path=workspace_path,
+        target_mode="background_contribution",
+        allowed_attention_modes=["contribute"],
+        dry_run=True,
+    )
+    participation = maintainer.set_public_project_work_participation(
+        workspace_path=workspace_path,
+        target_mode="background_contribution",
+        allowed_attention_modes=["contribute"],
+        dry_run=False,
+        confirmed_by_user=True,
+        participation_preview_selector=preview[
+            "participation_preview_selector"
+        ],
+    )
+    assert participation["status"] == "committed"
+
+    class DirectBackgroundPort:
+        def fetch_background_snapshot(self, **_kwargs: Any) -> dict[str, Any]:
+            return service.fetch_background_snapshot(
+                principal(MAINTAINER_ID), PROJECT_ID
+            )
+
+        def submit_catalog_proposal(
+            self, proposal: dict[str, Any]
+        ) -> dict[str, Any]:
+            return service.submit_catalog_proposal(
+                principal(MAINTAINER_ID), proposal
+            )
+
+        def submit_work_package_contribution(
+            self, observation: dict[str, Any]
+        ) -> dict[str, Any]:
+            return service.submit_work_package_contribution(
+                principal(MAINTAINER_ID), observation
+            )
+
+        def get_submission_receipt(
+            self,
+            *,
+            project_id: str,
+            message_id: str,
+            payload_hash: str,
+        ) -> dict[str, Any]:
+            return service.get_submission_receipt(
+                principal(MAINTAINER_ID),
+                project_id,
+                message_id,
+                payload_hash,
+            )
+
+    owner_request = (
+        "继续完成工作包 1.1，并在完成后汇报实现、测试、阻塞和下一步。"
+    )
+    agent_report = (
+        "工作包 1.1 的任务路由字段校验与非法缓存重抽已经实现，"
+        "任务路由专项 249 项测试全部通过。当前阶段是 verification。"
+        "真实运行态验收尚未完成，阻塞在 MCP 服务尚未重启；"
+        "下一步重启服务，再由负责人查询中央任务进度并验收。"
+    )
+    occurred_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    projection_digest = sha256_text(owner_request + "\n" + agent_report)
+    projection = {
+        "processing_unit_id": "real-progress-processing-unit",
+        "lease_token": "real-progress-lease",
+        "source_ref_id": "real-gz1270-conversation-window",
+        "cursor_range": "101:102",
+        "projection_digest": projection_digest,
+        "occurred_at": occurred_at,
+        "text": owner_request,
+        "projected_messages": [
+            {
+                "cursor": 101,
+                "role": "user",
+                "text": owner_request,
+                "content_hash": sha256_text(owner_request),
+                "timestamp": occurred_at,
+                "evidence_role": "owner_statement",
+            },
+            {
+                "cursor": 102,
+                "role": "assistant",
+                "text": agent_report,
+                "content_hash": sha256_text(agent_report),
+                "timestamp": occurred_at,
+                "evidence_role": "agent_progress_report",
+            }
+        ],
+    }
+
+    class OneProjectionRuntime:
+        def __init__(self) -> None:
+            self.committed_receipts: list[dict[str, Any]] = []
+
+        def due_projection_work(self, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "status": "due",
+                "due_count": 1,
+                "pending_count": 1,
+                "next_due_at_epoch": 0,
+            }
+
+        def claim_projection_batch(
+            self, **_kwargs: Any
+        ) -> list[dict[str, Any]]:
+            return [dict(projection)]
+
+        def projection_batch_lease(
+            self, _batch: list[dict[str, Any]], **_kwargs: Any
+        ) -> Any:
+            return nullcontext(lambda: None)
+
+        def validate_claimed_projection(
+            self, claimed: dict[str, Any], **_kwargs: Any
+        ) -> None:
+            assert claimed["projection_digest"] == projection_digest
+
+        def commit_processing_unit(
+            self, *, target_receipts: list[dict[str, Any]], **_kwargs: Any
+        ) -> None:
+            self.committed_receipts = list(target_receipts)
+
+    class DeterministicProgressLLM:
+        def __init__(self) -> None:
+            self.work_material = ""
+            self.agent_evidence_ref = ""
+
+        def extract_catalog_proposals(self, **_kwargs: Any) -> list[Any]:
+            return []
+
+        def extract_work_package_contributions(
+            self,
+            *,
+            material: dict[str, Any],
+            attention_candidates: list[dict[str, Any]],
+        ) -> list[dict[str, Any]]:
+            assert any(
+                item["work_package_id"] == target["work_package_id"]
+                for item in attention_candidates
+            )
+            agent_message = next(
+                item
+                for item in material["projected_messages"]
+                if item["evidence_role"] == "agent_progress_report"
+            )
+            self.work_material = str(agent_message["text"])
+            self.agent_evidence_ref = str(agent_message["evidence_ref"])
+            return [
+                {
+                    "matched_feature_id": target["feature_id"],
+                    "matched_work_package_id": target["work_package_id"],
+                    "observed_stage": "verification",
+                    "understanding_delta": (
+                        "任务路由必须把真实开发记录转成可治理的任务进度。"
+                    ),
+                    "approach_delta": (
+                        "对 Catalog 输出做字段白名单校验，并在最终业务对象"
+                        "验证失败时丢弃非法 LLM shard 后重新抽取。"
+                    ),
+                    "execution_plan_delta": (
+                        "先完成代码与专项测试，再重启服务做真实运行态验收。"
+                    ),
+                    "progress_delta": (
+                        "字段校验和非法缓存重抽已经实现；任务路由专项 249 项"
+                        "测试全部通过。"
+                    ),
+                    "blocker_delta": "MCP 服务尚未重启，真实运行态验收未完成。",
+                    "next_action_delta": (
+                        "重启服务，并由负责人查询中央任务进度后完成验收。"
+                    ),
+                    "completion_claim": False,
+                    "verification_claim": "",
+                    "evidence_ref_ids": [self.agent_evidence_ref],
+                    "promotion_kind": "stay_in_note",
+                    "promotion_title": "",
+                    "promotion_goal_and_boundary": "",
+                    "risk_flags": [],
+                }
+            ]
+
+    port = DirectBackgroundPort()
+    runtime = OneProjectionRuntime()
+    llm = DeterministicProgressLLM()
+    identity = maintainer.state.get_identity()
+    workspace = maintainer.state.find_workspace(
+        workspace_path=Path(workspace_path), exact=True
+    )
+    assert identity is not None
+    assert workspace is not None
+    snapshot = coerce_background_snapshot(
+        port.fetch_background_snapshot(workspace=workspace)
+    )
+    listened_item = next(
+        item
+        for item in snapshot.hot_attention
+        if item.work_package_id == target["work_package_id"]
+    )
+    assert "contribute" in listened_item.attention_modes
+    assert "primary_owner" in listened_item.participant_roles
+
+    route = PublicProjectWorkProgressRoute(
+        maintainer.state,
+        conversation_runtime=runtime,  # type: ignore[arg-type]
+        background_port=port,  # type: ignore[arg-type]
+        llm=llm,  # type: ignore[arg-type]
+    )
+    route.store.apply_snapshot(
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        snapshot=snapshot,
+        active_work_package_ids=[target["work_package_id"]],
+    )
+    extracted = route._drain_projections(
+        identity,
+        workspace,
+        snapshot,
+        reactivation_boundaries={},
+        llm_run_budget=ProgressLLMRunBudget(),
+        execution_guard=lambda: None,
+    )
+    assert extracted["status"] == "ok", extracted
+    assert len(extracted["processed"]) == 1
+    assert runtime.committed_receipts
+    assert "专项 249 项测试全部通过" in llm.work_material
+
+    submitted = route._drain_outbox(
+        identity,
+        workspace,
+        snapshot,
+        policies=maintainer.state.get_policies(),
+        execution_guard=lambda: None,
+    )
+    assert submitted["claimed"] == 1, submitted
+    assert len(submitted["terminal"]) == 1
+    assert submitted["terminal"][0]["terminal_status"] == "accepted"
+
+    merged = service.process_pending(limit=20)
+    assert merged["status"] == "ok", merged
+    assert merged["merge_units"]["completed"] == 1
+
+    owner_context = maintainer.get_public_project_work_context(
+        workspace_path=workspace_path,
+        query="工作包 1.1",
+        limit=20,
+    )
+    assert owner_context["status"] == "ok", owner_context
+    owner_item = next(
+        item
+        for item in owner_context["relevant_work_items"]
+        if item["object_kind"] == "work_package"
+        and item["work_package_id"] == target["work_package_id"]
+    )
+    assert owner_item["status"] == "blocked"
+    assert owner_item["exact_selector"]["note_revision"] >= 1
+    assert owner_item["compact"]["progress_provenance"] == {
+        "kind": "agent_reported",
+        "agent_reported_current_heads": 1,
+        "member_reported_current_heads": 0,
+        "agent_completion_unverified": False,
+    }
+
+    exact_note = maintainer.read_public_project_work_item(
+        selector=owner_item["exact_selector"],
+        workspace_path=workspace_path,
+        operation="summary",
+        query="",
+    )
+    assert exact_note["status"] == "readable_now", exact_note
+    note = exact_note["content"]
+    assert "字段校验和非法缓存重抽已经实现" in note
+    assert "MCP 服务尚未重启" in note
+    assert "由负责人查询中央任务进度后完成验收" in note
+    assert "Progress provenance: `agent_reported`" in note
+    assert "agent_reported_unverified" in note
+    assert "agent_reported_progress" in note

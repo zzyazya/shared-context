@@ -10,6 +10,7 @@ from .event_definitions import EVENT_DEFINITIONS
 from .lease_heartbeat import LeaseLostError
 from .llm_budget import (
     LocalLLMBudgetLedger,
+    active_llm_deadline_monotonic,
     event_llm_time_budget_seconds,
     llm_budget_scope,
     llm_route_scope,
@@ -146,6 +147,7 @@ class ContextEventDispatcher:
             for route in all_routes
             if requested_scopes is None or route.route_scope in requested_scopes
         )
+        scheduled_routes = []
         for route in routes:
             guard()
             if not self.route_registry.is_subscribed(route, event.action):
@@ -154,17 +156,46 @@ class ContextEventDispatcher:
             if not route.accepts(event):
                 skipped_routes.append({"route_scope": route.route_scope, "reason": "event_not_accepted"})
                 continue
+            scheduled_routes.append(route)
+
+        for route_index, route in enumerate(scheduled_routes):
+            guard()
             try:
-                with llm_route_scope(route.route_scope):
-                    route_results.append(
-                        route.run_event(
-                            event,
-                            identity,
-                            workspace,
-                            policies,
-                            execution_guard=guard,
+                route_deadline = fair_event_route_deadline(
+                    route,
+                    remaining_route_count=(
+                        len(scheduled_routes) - route_index
+                    ),
+                )
+                if self.llm_budget is not None and route_deadline is not None:
+                    with llm_budget_scope(
+                        self.llm_budget,
+                        owner_user_id=identity.user_id,
+                        workspace_id=workspace.workspace_id,
+                        route_scope=route.route_scope,
+                        event_action=event.action,
+                        deadline_monotonic=route_deadline,
+                    ), llm_route_scope(route.route_scope):
+                        route_results.append(
+                            route.run_event(
+                                event,
+                                identity,
+                                workspace,
+                                policies,
+                                execution_guard=guard,
+                            )
                         )
-                    )
+                else:
+                    with llm_route_scope(route.route_scope):
+                        route_results.append(
+                            route.run_event(
+                                event,
+                                identity,
+                                workspace,
+                                policies,
+                                execution_guard=guard,
+                            )
+                        )
             except LeaseLostError as exc:
                 # Re-check the dispatcher-owned fence.  If it is lost, abort
                 # the whole event; otherwise this was a Route-private lease
@@ -213,7 +244,6 @@ class ContextEventDispatcher:
             "route_selection_is_out_of_band": requested_scopes is not None,
             "event_dispatcher_does_not_encode_route_behavior": True,
         }
-
     def _producer_authority_error(
         self,
         event: ContextEvent,
@@ -247,6 +277,35 @@ class ContextEventDispatcher:
         except Exception as exc:
             return f"producer_execution_authority_invalid:{type(exc).__name__}:{exc}"
         return ""
+
+
+def fair_event_route_deadline(
+    route: Any,
+    *,
+    remaining_route_count: int,
+) -> float | None:
+    """Give every subscribed Route a bounded share of one event window.
+
+    Unused time is recalculated for the remaining Routes, while a durable
+    Route's own declared slice remains an upper bound.  This keeps an earlier
+    Route from consuming the whole event deadline before later Routes can even
+    persist their continuation state.
+    """
+
+    outer_deadline = active_llm_deadline_monotonic()
+    if outer_deadline is None:
+        return None
+    now = time.monotonic()
+    remaining_seconds = max(0.1, outer_deadline - now)
+    fair_seconds = remaining_seconds / max(1, int(remaining_route_count))
+    declared_slice = getattr(route, "durable_time_slice_seconds", 0.0)
+    try:
+        declared_seconds = float(declared_slice)
+    except (TypeError, ValueError):
+        declared_seconds = 0.0
+    if declared_seconds > 0:
+        fair_seconds = min(fair_seconds, declared_seconds)
+    return min(outer_deadline, now + max(0.1, fair_seconds))
 
 
 def route_result_has_deferred_work(result: dict[str, Any]) -> bool:

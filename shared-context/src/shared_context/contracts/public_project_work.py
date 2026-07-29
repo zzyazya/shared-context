@@ -1402,6 +1402,72 @@ def validate_catalog_patch(value: Any, *, target_kind: str) -> dict[str, Any]:
     )
 
 
+def catalog_patch_allowed_fields(target_kind: str) -> frozenset[str]:
+    """Return the one authoritative field surface for a Catalog target."""
+
+    allowed = {
+        "workstream": frozenset(
+            {
+                "title",
+                "aliases",
+                "goal_and_boundary",
+                "milestone_id",
+                "planned_start",
+                "planned_end",
+                "business_lifecycle",
+            }
+        ),
+        "feature": frozenset(
+            {
+                "workstream_id",
+                "title",
+                "aliases",
+                "goal_and_boundary",
+                "milestone_id",
+                "module_id",
+                "area",
+                "release",
+                "planned_start",
+                "planned_end",
+                "primary_owner_user_id",
+                "participant_user_ids",
+                "coordinator_user_ids",
+                "dependency_feature_ids",
+                "business_lifecycle",
+                "current_stage_id",
+                "verification_policy",
+            }
+        ),
+        "work_package": frozenset(
+            {
+                "title",
+                "aliases",
+                "goal_and_boundary",
+                "planned_start",
+                "planned_end",
+                "primary_owner_user_id",
+                "contributor_user_ids",
+                "reviewer_user_ids",
+                "tester_user_ids",
+                "acceptance_owner_user_ids",
+                "dependency_work_package_ids",
+                "required",
+                "business_lifecycle",
+                "current_stage_id",
+                "stages",
+                "bound_development_document_refs",
+                "verification_policy",
+            }
+        ),
+    }
+    try:
+        return allowed[target_kind]
+    except KeyError as exc:
+        raise PublicProjectWorkContractError(
+            "public_project_work_catalog_target_kind_invalid"
+        ) from exc
+
+
 def _validate_catalog_patch(
     value: Any,
     *,
@@ -1416,55 +1482,7 @@ def _validate_catalog_patch(
             "public_project_work_catalog_change_kind_invalid"
         )
     set_fields = _mapping(patch["set_fields"], "catalog_patch.set_fields")
-    allowed = {
-        "workstream": {
-            "title",
-            "aliases",
-            "goal_and_boundary",
-            "milestone_id",
-            "planned_start",
-            "planned_end",
-            "business_lifecycle",
-        },
-        "feature": {
-            "workstream_id",
-            "title",
-            "aliases",
-            "goal_and_boundary",
-            "milestone_id",
-            "module_id",
-            "area",
-            "release",
-            "planned_start",
-            "planned_end",
-            "primary_owner_user_id",
-            "participant_user_ids",
-            "coordinator_user_ids",
-            "dependency_feature_ids",
-            "business_lifecycle",
-            "current_stage_id",
-            "verification_policy",
-        },
-        "work_package": {
-            "title",
-            "aliases",
-            "goal_and_boundary",
-            "planned_start",
-            "planned_end",
-            "primary_owner_user_id",
-            "contributor_user_ids",
-            "reviewer_user_ids",
-            "tester_user_ids",
-            "acceptance_owner_user_ids",
-            "dependency_work_package_ids",
-            "required",
-            "business_lifecycle",
-            "current_stage_id",
-            "stages",
-            "bound_development_document_refs",
-            "verification_policy",
-        },
-    }[target_kind]
+    allowed = catalog_patch_allowed_fields(target_kind)
     unknown = sorted(set(set_fields) - allowed)
     if unknown:
         raise PublicProjectWorkContractError(
@@ -2224,6 +2242,7 @@ __all__ = [
     "PUBLIC_PROJECT_WORK_TARGET_SELECTOR_VERSION",
     "PUBLIC_PROJECT_WORK_VERIFICATION_COMMAND_SCHEMA",
     "PublicProjectWorkContractError",
+    "catalog_patch_allowed_fields",
     "catalog_proposal_formal_missing_fields",
     "catalog_proposal_missing_fact",
     "public_project_work_payload_hash",

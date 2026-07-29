@@ -4,7 +4,7 @@ import json
 import os
 import re
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 from urllib import request
 from urllib.error import HTTPError, URLError
 
@@ -303,6 +303,7 @@ def design_admission_json(payload: dict[str, Any]) -> dict[str, Any]:
             "existing": "只有确定是同一持久对象时才匹配已有 Note 或本机候选。",
             "object_hierarchy": "产品、整体架构和子系统可以是三个不同对象；父对象负责上层闭环，子对象摘要必须写清独有职责和不覆盖的边界，并用 parent_object_key 连接。",
             "same_level_dedup": "同 scope、同层级且回答同一未来问题的近义名称必须复用 existing note/candidate；不得仅换标题创建新对象。",
+            "artifact_identity": "若对象由 artifact_identity_candidates 中某个 current governed Artifact 直接承载，必须引用其 relative_path，并原样复用该 Artifact 的 design_domain、object_kind、object_level、standalone_value、parent_object_key、design_object_key 和 canonical_name；聊天只能补充演进，不能给同一当前规范另造对象 key。",
             "pending_candidate_identity": "匹配 pending candidate 时必须原样复制其 design_domain、object_kind、object_level、standalone_value、parent_object_key、object_key 和 canonical_name；新材料只能补充 scope、binding evidence、摘要和别名，不能重命名或重分类既有候选。",
             "evidence": "只能引用 input_chunks 给出的 source_id/cursor，不能大段摘录聊天。",
             "privacy": "不输出绝对路径、密钥、思维链或内部 locator。",
@@ -694,6 +695,29 @@ def material_payload(
             if item.get("relative_path")
         }
     )[:50]
+    artifact_identity_candidates = [
+        {
+            "relative_path": str(item.get("relative_path", ""))[:500],
+            "design_domain": str(item.get("design_domain", "")),
+            "object_kind": str(item.get("object_kind", "")),
+            "object_level": str(item.get("object_level", "")),
+            "standalone_value": str(item.get("standalone_value", "")),
+            "parent_object_key": str(item.get("parent_object_key", ""))[:300],
+            "design_object_key": str(item.get("design_object_key", ""))[:300],
+            "canonical_name": str(item.get("canonical_name", ""))[:300],
+            "object_aliases": string_list(
+                item.get("object_aliases"), 12, 120
+            ),
+            "document_role": str(item.get("document_role", "unknown")),
+            "lifecycle_state": str(item.get("lifecycle_state", "unknown")),
+            "artifact_member": bool(item.get("artifact_member", False)),
+        }
+        for item in rank_artifact_identity_candidates(
+            materials,
+            limit=12,
+        )
+        if item.get("relative_path") and item.get("design_object_key")
+    ]
     return {
         "task": task,
         "source_workspace_id": materials.workspace_id,
@@ -704,6 +728,7 @@ def material_payload(
         "pending_candidates": [compact_pending_candidate(item) for item in materials.pending_candidates[:20]],
         "input_chunks": chunks,
         "allowed_artifact_refs": artifact_refs,
+        "artifact_identity_candidates": artifact_identity_candidates,
         "binding_policy": {
             "source_workspace_is_provenance_only": True,
             "session_cwd_is_provenance_only": True,
@@ -777,6 +802,62 @@ def rank_existing_design_notes(
                 -index,
                 note,
             )
+        )
+    ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in ranked[: max(0, int(limit))]]
+
+
+def rank_artifact_identity_candidates(
+    materials: DesignMaterialBundle,
+    *,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Bound current Artifact identities by relevance to this evidence chunk."""
+
+    query_text = "\n".join(
+        message.text
+        for chunk in materials.chunks
+        for message in chunk.messages
+    )
+    normalized_query = normalize_design_identity_text(query_text)
+    query_units = design_identity_units(query_text)
+    ranked: list[
+        tuple[tuple[int, int, float, int], int, dict[str, Any]]
+    ] = []
+    for index, value in enumerate(materials.artifact_hints):
+        identities = [
+            str(value.get("canonical_name", "")),
+            str(value.get("design_object_key", "")),
+            *[
+                str(item)
+                for item in value.get("object_aliases", [])
+                if str(item)
+            ],
+            *[
+                str(item)
+                for item in value.get("module_terms", [])
+                if str(item)
+            ],
+        ]
+        normalized = [
+            normalize_design_identity_text(item)
+            for item in identities
+            if normalize_design_identity_text(item)
+        ]
+        exact = sum(
+            1
+            for item in normalized
+            if len(item) >= 4 and item in normalized_query
+        )
+        units = design_identity_units(" ".join(identities))
+        shared = len(query_units & units)
+        overlap = shared / max(1, len(units))
+        current = int(
+            str(value.get("lifecycle_state", "")) == "current"
+            or str(value.get("document_role", "")) == "current_spec"
+        )
+        ranked.append(
+            ((exact, shared, overlap, current), -index, dict(value))
         )
     ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return [item[2] for item in ranked[: max(0, int(limit))]]
@@ -911,6 +992,11 @@ def validate_design_admission(raw: dict[str, Any], materials: DesignMaterialBund
         for item in materials.artifact_hints
         if item.get("relative_path")
     }
+    artifact_hints_by_path = {
+        str(item.get("relative_path", "")): item
+        for item in materials.artifact_hints
+        if item.get("relative_path")
+    }
     ranges = {chunk.source.source_id: (chunk.cursor_from, chunk.cursor_to) for chunk in materials.chunks}
     allowed_refs = set(allowed_binding_evidence_refs(materials))
     allowed_scopes = {
@@ -1010,6 +1096,57 @@ def validate_design_admission(raw: dict[str, Any], materials: DesignMaterialBund
             canonical_name = pending_canonical_name or canonical_name
         evidence = validate_evidence_ranges(item.get("evidence_ranges"), ranges)
         artifacts = [value for value in string_list(item.get("artifact_refs"), 50, 500) if value in allowed_artifacts]
+        authoritative_artifact = authoritative_artifact_identity(
+            artifacts,
+            artifact_hints_by_path,
+        )
+        if (
+            authoritative_artifact is not None
+            and status != "rejected"
+            and not matched_resource_id
+            and not matched_candidate_id
+        ):
+            # A current governed design document is authoritative for the
+            # object it specifies.  The conversation contributes rationale
+            # and evolution evidence, but cannot mint a second identity for
+            # the same current specification.
+            domain = str(authoritative_artifact["design_domain"])
+            kind = str(authoritative_artifact["object_kind"])
+            object_level = str(authoritative_artifact["object_level"])
+            standalone_value = str(
+                authoritative_artifact["standalone_value"]
+            )
+            parent_object_key = normalize_design_object_key(
+                authoritative_artifact.get("parent_object_key")
+            )
+            raw_object_key = str(
+                authoritative_artifact["design_object_key"]
+            )
+            object_key = normalize_design_object_key(raw_object_key)
+            artifact_name = clean_string(
+                authoritative_artifact.get("canonical_name")
+            )[:300]
+            aliases = list(
+                dict.fromkeys(
+                    [
+                        *string_list(
+                            authoritative_artifact.get(
+                                "object_aliases"
+                            ),
+                            12,
+                            120,
+                        ),
+                        *aliases,
+                        *(
+                            [canonical_name]
+                            if canonical_name
+                            and canonical_name != artifact_name
+                            else []
+                        ),
+                    ]
+                )
+            )[:12]
+            canonical_name = artifact_name or canonical_name
         binding_refs = string_list(item.get("binding_evidence_refs"), 30, 700)
         invalid_binding_refs = [value for value in binding_refs if value not in allowed_refs]
         if invalid_binding_refs and status != "bound":
@@ -1172,6 +1309,52 @@ def validate_design_admission(raw: dict[str, Any], materials: DesignMaterialBund
     if deterministically_downgraded and "本机确定性降级" not in reason:
         reason = f"{reason}；本机确定性降级了不满足对象级准入契约的结果".strip("；")
     return DesignAdmission(confidence=confidence, objects=objects, reason=reason)
+
+
+def authoritative_artifact_identity(
+    artifact_refs: list[str],
+    artifact_hints_by_path: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any] | None:
+    """Return one unambiguous standalone current Artifact identity."""
+
+    candidates: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for artifact_ref in artifact_refs:
+        value = artifact_hints_by_path.get(artifact_ref)
+        if not isinstance(value, Mapping):
+            continue
+        if bool(value.get("artifact_member", False)):
+            continue
+        key = normalize_design_object_key(
+            value.get("design_object_key")
+        )
+        domain = clean_string(value.get("design_domain"))
+        kind = clean_string(value.get("object_kind"))
+        object_level = clean_string(value.get("object_level"))
+        standalone_value = clean_string(value.get("standalone_value"))
+        lifecycle_state = clean_string(value.get("lifecycle_state"))
+        document_role = clean_string(value.get("document_role"))
+        if (
+            not key
+            or domain not in DESIGN_DOMAINS
+            or kind not in DESIGN_OBJECT_KINDS
+            or kind not in DESIGN_DOMAIN_OBJECT_KINDS[domain]
+            or object_level not in DESIGN_OBJECT_LEVELS
+            or object_level == "child_detail"
+            or standalone_value != "high"
+            or lifecycle_state not in {"current", "unknown"}
+            or document_role
+            not in {
+                "current_spec",
+                "subsystem_spec",
+                "decision_record",
+                "unknown",
+            }
+        ):
+            continue
+        candidates[(domain, kind, key)] = dict(value)
+    if len(candidates) != 1:
+        return None
+    return next(iter(candidates.values()))
 
 
 def validate_object_binding_contract(

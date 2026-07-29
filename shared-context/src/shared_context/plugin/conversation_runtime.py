@@ -1586,47 +1586,6 @@ class ConversationGovernanceRuntime:
         )
         owner_turns = owner_turns[:HISTORY_TRIAGE_OWNER_CANDIDATE_LIMIT]
 
-        terminal_at = now_iso()
-
-        if not owner_turns:
-            no_owner_result = json.loads(result_json)
-            no_owner_result["final_disposition"] = "no_owner_evidence"
-            binding_status = (
-                "complete"
-                if cursor_to >= int(row["discovered_high_watermark"])
-                else "active"
-            )
-            changed = connection.execute(
-                """
-                UPDATE consumer_bindings
-                SET committed_cursor=?, stage_cursor=?, status=?,
-                    triage_status='rejected', triage_result_json=?,
-                    triage_preview_json='{}', triage_lease_owner='',
-                    triage_lease_token='', triage_lease_expires_at_epoch=0,
-                    triage_last_error='', updated_at=?
-                WHERE binding_id=? AND committed_cursor=?
-                """,
-                (
-                    cursor_to,
-                    cursor_to,
-                    binding_status,
-                    canonical_json(no_owner_result),
-                    terminal_at,
-                    str(row["binding_id"]),
-                    cursor_from,
-                ),
-            ).rowcount
-            if changed != 1:
-                raise ConversationProcessingConflict(
-                    "progress_history_preview_cursor_conflict"
-                )
-            return {
-                "status": "no_owner_evidence",
-                "binding_id": str(row["binding_id"]),
-                "decision": decision,
-                "committed_cursor": cursor_to,
-            }
-
         context_messages: list[dict[str, Any]] = []
         seen_context: set[tuple[int, str, str]] = set()
         for field in ("native_summaries", "first_turns", "latest_turns"):
@@ -1666,7 +1625,11 @@ class ConversationGovernanceRuntime:
                         "text": text,
                         "content_hash": content_hash,
                         "timestamp": timestamp,
-                        "evidence_role": "context_only",
+                        "evidence_role": (
+                            "agent_progress_report"
+                            if role == "assistant"
+                            else "context_only"
+                        ),
                     }
                 )
         context_messages.sort(
@@ -1674,15 +1637,71 @@ class ConversationGovernanceRuntime:
         )
         context_messages = context_messages[:10]
 
+        progress_messages = [
+            {**dict(item), "evidence_role": "owner_statement"}
+            for item in owner_turns
+        ] + context_messages
+        progress_messages.sort(
+            key=lambda item: (int(item["cursor"]), str(item["content_hash"]))
+        )
+        factual_messages = [
+            item
+            for item in progress_messages
+            if str(item["evidence_role"])
+            in {"owner_statement", "agent_progress_report"}
+        ]
+        terminal_at = now_iso()
+        if not factual_messages:
+            no_evidence_result = json.loads(result_json)
+            no_evidence_result["final_disposition"] = (
+                "no_progress_evidence"
+            )
+            binding_status = (
+                "complete"
+                if cursor_to >= int(row["discovered_high_watermark"])
+                else "active"
+            )
+            changed = connection.execute(
+                """
+                UPDATE consumer_bindings
+                SET committed_cursor=?, stage_cursor=?, status=?,
+                    triage_status='rejected', triage_result_json=?,
+                    triage_preview_json='{}', triage_lease_owner='',
+                    triage_lease_token='', triage_lease_expires_at_epoch=0,
+                    triage_last_error='', updated_at=?
+                WHERE binding_id=? AND committed_cursor=?
+                """,
+                (
+                    cursor_to,
+                    cursor_to,
+                    binding_status,
+                    canonical_json(no_evidence_result),
+                    terminal_at,
+                    str(row["binding_id"]),
+                    cursor_from,
+                ),
+            ).rowcount
+            if changed != 1:
+                raise ConversationProcessingConflict(
+                    "progress_history_preview_cursor_conflict"
+                )
+            return {
+                "status": "no_progress_evidence",
+                "binding_id": str(row["binding_id"]),
+                "decision": decision,
+                "committed_cursor": cursor_to,
+            }
+
         text_value = "\n\n".join(str(item["text"]) for item in owner_turns)
         content_digest = sha256_text(
             canonical_json(
                 [
                     {
-                        "role": "user",
+                        "role": str(item["role"]),
                         "content_hash": str(item["content_hash"]),
+                        "evidence_role": str(item["evidence_role"]),
                     }
-                    for item in owner_turns
+                    for item in progress_messages
                 ]
             )
         )
@@ -1728,14 +1747,18 @@ class ConversationGovernanceRuntime:
             ),
             "text": text_value,
             "actor_user_id": str(row["owner_user_id"]),
-            "speaker_role": "user",
-            "attribution_status": "authenticated_owner",
+            "speaker_role": "user" if owner_turns else "conversation",
+            "attribution_status": (
+                "authenticated_owner"
+                if owner_turns
+                else "verified_local_source"
+            ),
             "authenticated_endpoint_id": str(
                 row["adoption_endpoint_id"]
             ),
             "quoted_or_forwarded": False,
             "occurred_at": max(
-                str(item["timestamp"]) for item in owner_turns
+                str(item["timestamp"]) for item in factual_messages
             ),
             "cluster_id": cluster_id,
             "cluster_alias_refs": [],
@@ -1751,11 +1774,11 @@ class ConversationGovernanceRuntime:
                 "full_history_replayed": False,
                 "sampling": dict(preview["sampling"]),
             },
-            "message_count": len(owner_turns),
+            "message_count": len(progress_messages),
             "explicit_owner_statement": False,
             "owner_authored": False,
             "artifact_candidate_refs": [],
-            "projected_messages": context_messages,
+            "projected_messages": progress_messages,
         }
         assert_no_locator(projection)
         payload = canonical_json(projection)
@@ -3493,13 +3516,20 @@ class ConversationGovernanceRuntime:
                     "timestamp": message.timestamp,
                 }
                 if profile.include_context_messages:
+                    owner_statement = bool(
+                        message.role == "user"
+                        and not message.quoted_or_forwarded
+                        and (int(message.cursor), message.content_hash)
+                        in owner_message_refs
+                    )
                     projected_message["evidence_role"] = (
                         "owner_statement"
+                        if owner_statement
+                        else "agent_progress_report"
                         if (
-                            message.role == "user"
-                            and not message.quoted_or_forwarded
-                            and (int(message.cursor), message.content_hash)
-                            in owner_message_refs
+                            profile.profile_id
+                            == PUBLIC_PROJECT_WORK_PROGRESS_PROFILE.profile_id
+                            and message.role == "assistant"
                         )
                         else "context_only"
                     )

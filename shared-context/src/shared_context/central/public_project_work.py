@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -54,6 +55,9 @@ from .generated_assets import (
     CentralGeneratedAssetRepository,
     GeneratedAssetConflictError,
 )
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 PUBLIC_PROJECT_WORK_CONTROL_SCHEMA = "public_project_work_control.v1"
@@ -1731,6 +1735,11 @@ class PublicProjectWorkService:
                 raise PublicProjectWorkStaleError(
                     "public_project_work_proposal_target_stale"
                 )
+            resultant_no_op = _catalog_proposal_patch_is_no_op(
+                current_catalog,
+                value["target"],
+                value["patch"],
+            )
             if member_proposal:
                 if expires_epoch <= current_epoch:
                     raise PublicProjectWorkConflictError(
@@ -1754,7 +1763,9 @@ class PublicProjectWorkService:
                     raise PublicProjectWorkConflictError(
                         "public_project_work_member_proposed_package_exists"
                     )
-                proposal_state = "pending"
+                proposal_state = (
+                    "no_op" if resultant_no_op else "pending"
+                )
             else:
                 if expires_epoch <= current_epoch:
                     return {
@@ -1765,7 +1776,9 @@ class PublicProjectWorkService:
                         "proposal_state": "expired",
                         "does_not_create_catalog_revision": True,
                     }
-                proposal_state = "pending"
+                proposal_state = (
+                    "no_op" if resultant_no_op else "pending"
+                )
             timestamp = now_iso()
             db.execute(
                 """INSERT INTO catalog_proposals(
@@ -1867,7 +1880,13 @@ class PublicProjectWorkService:
                     suspended += 1
                 else:
                     completed += 1
-            except Exception:
+            except Exception as exc:
+                _LOGGER.exception(
+                    "public project work merge became retryable "
+                    "(merge_unit_id=%s, error_type=%s)",
+                    str(item["merge_unit_id"]),
+                    type(exc).__name__,
+                )
                 self._mark_merge_retryable(
                     str(item["merge_unit_id"]),
                     str(item["lease_token"]),
@@ -1875,7 +1894,12 @@ class PublicProjectWorkService:
                 retryable += 1
         try:
             projected = self._process_projection_once()
-        except Exception:
+        except Exception as exc:
+            _LOGGER.exception(
+                "public project work projection became retryable "
+                "(error_type=%s)",
+                type(exc).__name__,
+            )
             with closing(self.store.connect()) as db:
                 generations = db.execute(
                     """SELECT COALESCE(MAX(source_generation),0)
@@ -3880,6 +3904,12 @@ class PublicProjectWorkService:
             next_state = ""
             if _timestamp_epoch(str(proposal["expires_at"])) <= current_epoch:
                 next_state = "expired"
+            elif _catalog_proposal_patch_is_no_op(
+                current_catalog,
+                json.loads(str(proposal["target_json"])),
+                json.loads(str(proposal["patch_json"])),
+            ):
+                next_state = "no_op"
             elif not self._proposal_target_safe_locked(
                 db,
                 project_id,
@@ -6722,6 +6752,11 @@ class PublicProjectWorkService:
                                     status_facts_by_package.get(key, [])
                                 )
                             ),
+                            "progress_provenance": (
+                                _progress_provenance_summary(
+                                    status_facts_by_package.get(key, [])
+                                )
+                            ),
                             "pending_merge": key in active_merge_keys,
                         }
                     )
@@ -6919,6 +6954,9 @@ class PublicProjectWorkService:
                             read_material=work_package_read_material,
                             development_status=str(
                                 entry["development_status"]
+                            ),
+                            progress_provenance=dict(
+                                entry["progress_provenance"]
                             ),
                             pending_merge=(
                                 project_id,
@@ -7307,6 +7345,45 @@ def _new_catalog_item(
         "created_at": timestamp,
         "updated_at": timestamp,
     }
+
+
+def _catalog_proposal_patch_is_no_op(
+    catalog: Mapping[str, Any],
+    target: Mapping[str, Any],
+    patch: Mapping[str, Any],
+) -> bool:
+    target_kind = str(target.get("target_kind", ""))
+    if target_kind == "workstream":
+        current = _find_catalog_item(
+            catalog.get("workstreams", []),
+            "workstream_id",
+            str(target.get("workstream_id", "")),
+        )
+    elif target_kind == "feature":
+        current = _find_catalog_item(
+            catalog.get("features", []),
+            "feature_id",
+            str(target.get("feature_id", "")),
+        )
+    elif target_kind == "work_package":
+        current = _find_catalog_item(
+            catalog.get("work_packages", []),
+            "work_package_id",
+            str(target.get("work_package_id", "")),
+            feature_id=str(target.get("feature_id", "")),
+        )
+    else:
+        raise PublicProjectWorkContractError(
+            "public_project_work_proposal_target_kind_invalid"
+        )
+    if current is None:
+        return False
+    set_fields = patch.get("set_fields")
+    if not isinstance(set_fields, Mapping) or not set_fields:
+        raise PublicProjectWorkContractError(
+            "public_project_work_proposal_patch_invalid"
+        )
+    return all(current.get(field) == value for field, value in set_fields.items())
 
 
 def _find_catalog_item(
@@ -7762,6 +7839,47 @@ def _development_status_from_facts(
     return "not_started"
 
 
+def _progress_provenance_summary(
+    status_facts: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    agent_reported = 0
+    member_reported = 0
+    agent_completion_unverified = False
+    for fact in status_facts:
+        source = fact.get("source", {})
+        risk_flags = {
+            str(item)
+            for item in (
+                source.get("risk_flags", [])
+                if isinstance(source, Mapping)
+                else []
+            )
+        }
+        if "agent_reported_progress" in risk_flags:
+            agent_reported += 1
+            agent_completion_unverified = bool(
+                agent_completion_unverified
+                or "agent_reported_completion_unverified" in risk_flags
+            )
+        else:
+            member_reported += 1
+    provenance = (
+        "mixed"
+        if agent_reported and member_reported
+        else "agent_reported"
+        if agent_reported
+        else "member_reported"
+        if member_reported
+        else "none"
+    )
+    return {
+        "kind": provenance,
+        "agent_reported_current_heads": agent_reported,
+        "member_reported_current_heads": member_reported,
+        "agent_completion_unverified": agent_completion_unverified,
+    }
+
+
 def _verification_policy_basis(
     policy: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -7968,6 +8086,9 @@ def _render_work_package_note(
     ) and any(bool(item.get("completion_claim")) for item in stage_facts):
         conflict_fields.extend(("blocker_delta", "completion_claim"))
     review_state = "conflict" if conflict_fields else "current"
+    progress_provenance = _progress_provenance_summary(
+        [dict(item["payload"]) for item in contributions]
+    )
     lines = [
         f"# {title}",
         "",
@@ -7982,6 +8103,8 @@ def _render_work_package_note(
         f"- Current stage: `{stage}`",
         f"- Overall status: `{work_package_status}`",
         f"- Review state: `{review_state}`",
+        f"- Progress provenance: `{progress_provenance['kind']}`",
+        "- Agent-reported completion is authoritative verification: `false`",
         "- Conflict fields: "
         + (
             ", ".join(f"`{field}`" for field in conflict_fields)
@@ -8029,11 +8152,23 @@ def _render_work_package_note(
         if not entries:
             lines.append("No current contribution.")
         for contribution, text in entries:
+            source_risk_flags = {
+                str(item)
+                for item in dict(
+                    contribution["payload"].get("source", {})
+                ).get("risk_flags", [])
+            }
+            provenance = (
+                "agent_reported_unverified"
+                if "agent_reported_progress" in source_risk_flags
+                else "member_reported"
+            )
             lines.append(
                 "- "
                 f"[{contribution['contributor_role']} / "
                 f"{contribution['contributor_user_id']} / "
-                f"ledger {contribution['ledger_revision']}] {text}"
+                f"ledger {contribution['ledger_revision']} / "
+                f"{provenance}] {text}"
             )
     lines.extend(["", "## Verification summary", ""])
     verification_display_status = (
@@ -8090,6 +8225,15 @@ def _render_work_package_note(
     if not contributions:
         lines.append("No contribution has been accepted.")
     for contribution in contributions:
+        risk_flags = sorted(
+            {
+                str(item)
+                for item in dict(
+                    contribution["payload"].get("source", {})
+                ).get("risk_flags", [])
+                if str(item)
+            }
+        )
         lines.append(
             "- "
             f"`{contribution['contribution_id']}` — "
@@ -8097,7 +8241,8 @@ def _render_work_package_note(
             f"{contribution['contributor_role']} / "
             f"{contribution['source_kind']}:"
             f"{contribution['source_id']}@"
-            f"{contribution['source_revision']}"
+            f"{contribution['source_revision']} / risks="
+            + (",".join(risk_flags) if risk_flags else "none")
         )
     content = "\n".join(lines).rstrip() + "\n"
     note_timestamps = [
@@ -8125,6 +8270,7 @@ def _render_work_package_note(
             "freshness": "fresh",
             "review_state": review_state,
             "conflict_fields": conflict_fields,
+            "progress_provenance": progress_provenance,
             "updated_at": updated_at,
         },
     }
@@ -9072,6 +9218,7 @@ def _work_package_projection_document(
     selector: Mapping[str, Any],
     read_material: Mapping[str, Any],
     development_status: str,
+    progress_provenance: Mapping[str, Any],
     pending_merge: bool,
 ) -> dict[str, Any]:
     roles = ["maintainer"]
@@ -9163,6 +9310,9 @@ def _work_package_projection_document(
             "review_state": str(state["note_review_state"]),
             "conflict_fields": json.loads(
                 str(state["note_conflict_fields_json"])
+            ),
+            "progress_provenance": _json_clone(
+                dict(progress_provenance)
             ),
             "workstream_title": str(workstream.get("title", "")),
             "workstream_aliases": list(

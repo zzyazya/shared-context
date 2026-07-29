@@ -144,6 +144,7 @@ from .llm_budget import (
     LocalLLMBudgetLedger,
     active_llm_deadline_monotonic,
     assert_llm_time_remaining,
+    endpoint_llm_concurrency,
     event_llm_time_budget_seconds,
     llm_budget_scope,
     llm_route_scope,
@@ -2517,6 +2518,7 @@ class LocalSidecar:
         *,
         route_deadline: float,
         route_time_slice_seconds: float,
+        provider_concurrency_limit: int,
         execution_guard: Callable[[], None],
     ) -> dict[str, Any]:
         """Run one Route in its own budget context."""
@@ -2529,6 +2531,7 @@ class LocalSidecar:
                 route_scope=route.route_scope,
                 event_action="service_reconcile",
                 deadline_monotonic=route_deadline,
+                provider_concurrency_limit=provider_concurrency_limit,
             ), llm_route_scope(route.route_scope):
                 execution_guard()
                 result = route.drain_due_work(
@@ -2543,6 +2546,7 @@ class LocalSidecar:
                 "route_scope": route.route_scope,
                 "workspace_id": workspace.workspace_id,
                 "workspace_path": workspace.root_path,
+                "provider_concurrency_limit": provider_concurrency_limit,
             }
             if route_deferral_reason:
                 route_result["llm_deferral_reason"] = (
@@ -2561,6 +2565,7 @@ class LocalSidecar:
                     "failure_class": "deadline",
                     "retry_required": True,
                     "route_time_slice_seconds": route_time_slice_seconds,
+                    "provider_concurrency_limit": provider_concurrency_limit,
                 },
             }
         except LeaseLostError as exc:
@@ -2577,6 +2582,9 @@ class LocalSidecar:
                         "reason": str(exc),
                         "background_admission": current,
                         "cancelled_during_execution": True,
+                        "provider_concurrency_limit": (
+                            provider_concurrency_limit
+                        ),
                     },
                 }
             return {
@@ -2588,6 +2596,7 @@ class LocalSidecar:
                     "workspace_path": workspace.root_path,
                     "reason": f"{type(exc).__name__}:{exc}",
                     "retry_required": True,
+                    "provider_concurrency_limit": provider_concurrency_limit,
                 },
             }
         except Exception as exc:
@@ -2600,6 +2609,7 @@ class LocalSidecar:
                     "workspace_path": workspace.root_path,
                     "reason": f"{type(exc).__name__}:{exc}",
                     "retry_required": True,
+                    "provider_concurrency_limit": provider_concurrency_limit,
                 },
             }
 
@@ -2682,91 +2692,103 @@ class LocalSidecar:
             route_order_by_workspace[workspace.workspace_id] = list(
                 ordered_route_scopes
             )
-            runnable_routes: list[tuple[Any, float, float]] = []
-            for route in workspace_routes:
-                route_time_slice_seconds = route_durable_time_slice_seconds(
-                    route
-                )
-                route_minimum_start_seconds = (
-                    route_durable_minimum_start_seconds(route)
-                )
-                remaining_seconds = max(
-                    0.0,
-                    maintenance_deadline - time.monotonic(),
-                )
-                if remaining_seconds < route_minimum_start_seconds:
-                    deadline_deferred_routes.append(
-                        {
-                            "workspace_id": workspace.workspace_id,
-                            "route_scope": route.route_scope,
-                            "reason": "insufficient_route_start_window",
-                            "required_seconds": str(
-                                route_minimum_start_seconds
-                            ),
-                            "remaining_seconds": str(remaining_seconds),
-                        }
-                    )
-                    continue
-                route_deadline = min(
-                    maintenance_deadline,
-                    time.monotonic() + route_time_slice_seconds,
-                )
-                runnable_routes.append(
-                    (route, route_deadline, route_time_slice_seconds)
-                )
-
-            outcomes_by_scope: dict[str, dict[str, Any]] = {}
             run_concurrently = (
-                len(runnable_routes) > 1
+                len(workspace_routes) > 1
                 and all(
                     bool(
                         getattr(route, "durable_concurrency_safe", False)
                     )
-                    for route, _deadline, _slice in runnable_routes
+                    for route in workspace_routes
                 )
             )
-            if run_concurrently:
-                with ThreadPoolExecutor(
-                    max_workers=min(
-                        DURABLE_ROUTE_CONCURRENCY,
-                        len(runnable_routes),
-                    ),
-                    thread_name_prefix="durable-route",
-                ) as executor:
-                    future_by_scope = {}
-                    for route, route_deadline, route_slice in runnable_routes:
-                        future = executor.submit(
-                            self._execute_durable_route,
-                            route,
-                            identity,
-                            workspace,
-                            policies,
-                            route_deadline=route_deadline,
-                            route_time_slice_seconds=route_slice,
-                            execution_guard=guard,
-                        )
-                        future_by_scope[future] = route.route_scope
-                    for future in as_completed(future_by_scope):
-                        outcomes_by_scope[future_by_scope[future]] = (
-                            future.result()
-                        )
-            else:
-                for route_index, (
-                    route,
-                    route_deadline,
-                    route_slice,
-                ) in enumerate(runnable_routes):
-                    if time.monotonic() >= maintenance_deadline:
-                        deadline_deferred_routes.extend(
+            max_wave_size = DURABLE_ROUTE_CONCURRENCY if run_concurrently else 1
+            pending_routes = list(workspace_routes)
+            while pending_routes:
+                if time.monotonic() >= maintenance_deadline:
+                    deadline_deferred_routes.extend(
+                        {
+                            "workspace_id": workspace.workspace_id,
+                            "route_scope": pending_route.route_scope,
+                        }
+                        for pending_route in pending_routes
+                    )
+                    break
+
+                wave: list[tuple[Any, float]] = []
+                while pending_routes and len(wave) < max_wave_size:
+                    route = pending_routes.pop(0)
+                    route_time_slice_seconds = (
+                        route_durable_time_slice_seconds(route)
+                    )
+                    route_minimum_start_seconds = (
+                        route_durable_minimum_start_seconds(route)
+                    )
+                    remaining_seconds = max(
+                        0.0,
+                        maintenance_deadline - time.monotonic(),
+                    )
+                    if remaining_seconds < route_minimum_start_seconds:
+                        deadline_deferred_routes.append(
                             {
                                 "workspace_id": workspace.workspace_id,
-                                "route_scope": pending_route.route_scope,
+                                "route_scope": route.route_scope,
+                                "reason": "insufficient_route_start_window",
+                                "required_seconds": str(
+                                    route_minimum_start_seconds
+                                ),
+                                "remaining_seconds": str(remaining_seconds),
                             }
-                            for pending_route, _deadline, _slice in (
-                                runnable_routes[route_index:]
-                            )
                         )
-                        break
+                        continue
+                    wave.append((route, route_time_slice_seconds))
+
+                if not wave:
+                    continue
+
+                # A wave owns both its worker slots and an equal share of the
+                # endpoint provider slots.  Deadlines are created here, when
+                # the wave can actually start, never while a Route is queued
+                # behind earlier work.
+                provider_concurrency_limit = max(
+                    1,
+                    endpoint_llm_concurrency() // len(wave),
+                )
+                outcomes_by_scope: dict[str, dict[str, Any]] = {}
+                if len(wave) > 1:
+                    with ThreadPoolExecutor(
+                        max_workers=len(wave),
+                        thread_name_prefix="durable-route",
+                    ) as executor:
+                        future_by_scope = {}
+                        for route, route_slice in wave:
+                            route_deadline = min(
+                                maintenance_deadline,
+                                time.monotonic() + route_slice,
+                            )
+                            future = executor.submit(
+                                self._execute_durable_route,
+                                route,
+                                identity,
+                                workspace,
+                                policies,
+                                route_deadline=route_deadline,
+                                route_time_slice_seconds=route_slice,
+                                provider_concurrency_limit=(
+                                    provider_concurrency_limit
+                                ),
+                                execution_guard=guard,
+                            )
+                            future_by_scope[future] = route.route_scope
+                        for future in as_completed(future_by_scope):
+                            outcomes_by_scope[future_by_scope[future]] = (
+                                future.result()
+                            )
+                else:
+                    route, route_slice = wave[0]
+                    route_deadline = min(
+                        maintenance_deadline,
+                        time.monotonic() + route_slice,
+                    )
                     outcomes_by_scope[route.route_scope] = (
                         self._execute_durable_route(
                             route,
@@ -2775,22 +2797,26 @@ class LocalSidecar:
                             policies,
                             route_deadline=route_deadline,
                             route_time_slice_seconds=route_slice,
+                            provider_concurrency_limit=(
+                                provider_concurrency_limit
+                            ),
                             execution_guard=guard,
                         )
                     )
 
-            for route, _route_deadline, _route_slice in runnable_routes:
-                outcome = outcomes_by_scope.get(route.route_scope)
-                if outcome is None:
-                    continue
-                if outcome["kind"] == "skipped":
-                    skipped_workspaces.append(outcome["skipped"])
-                else:
-                    route_results.append(outcome["result"])
-                self.llm_budget.advance_fair_cursor(
-                    f"durable_route_work_routes:{workspace.workspace_id}",
-                    route.route_scope,
-                )
+                for route, _route_slice in wave:
+                    outcome = outcomes_by_scope[route.route_scope]
+                    if outcome["kind"] == "skipped":
+                        skipped_workspaces.append(outcome["skipped"])
+                    else:
+                        route_results.append(outcome["result"])
+                    self.llm_budget.advance_fair_cursor(
+                        (
+                            "durable_route_work_routes:"
+                            f"{workspace.workspace_id}"
+                        ),
+                        route.route_scope,
+                    )
             if time.monotonic() >= maintenance_deadline:
                 deadline_deferred_workspace_ids = [
                     item.workspace_id
@@ -2883,9 +2909,13 @@ class LocalSidecar:
             "route_time_slice_seconds": DURABLE_ROUTE_TIME_SLICE_SECONDS,
             "durable_route_concurrency": DURABLE_ROUTE_CONCURRENCY,
             "workspace_route_cursor_persisted": True,
-            "continuous_drain_recommended": any(
-                bool(item.get("runnable_backlog", False))
-                for item in route_results
+            "continuous_drain_recommended": bool(
+                deadline_deferred_workspace_ids
+                or deadline_deferred_routes
+                or any(
+                    bool(item.get("runnable_backlog", False))
+                    for item in route_results
+                )
             ),
             "next_due_at_epoch": earliest_route_due_epoch(route_results),
         }
@@ -4316,7 +4346,7 @@ class LocalSidecar:
                         "public_project_work_exact_search_query_required"
                     )
                 request_payload["query"] = query
-            elif query is not None:
+            elif query not in {None, ""}:
                 raise ValueError(
                     "public_project_work_exact_read_query_forbidden"
                 )

@@ -43,7 +43,7 @@ from .admission import (
     MAX_DEEP_CARDS,
     automatic_history_rejection_reason,
     build_admission_alias_request,
-    deterministic_candidate_identity,
+    deterministic_admission_candidate_identity,
     deterministic_rejection_reason,
     restore_admission_output_aliases,
     safe_future_use_questions,
@@ -331,6 +331,8 @@ class ConversationGovernancePort(Protocol):
 
 
 class GeneratedAssetPort(Protocol):
+    def list_assets(self, route_scope: str) -> list[Any]: ...
+
     def append_local_revision(
         self,
         *,
@@ -1583,7 +1585,7 @@ class UserDistillationRouteEngine:
                 ):
                     eligible_types.append(card_type)
                     continue
-                candidate_identity = deterministic_candidate_identity(
+                candidate_identity = deterministic_admission_candidate_identity(
                     owner_user_id=principal.user_id,
                     resource_type=card_type,
                     work_domain=decision.work_domain,
@@ -1988,6 +1990,7 @@ class UserDistillationRouteEngine:
                     allowed_artifact_candidate_refs=(
                         allowed_artifact_candidate_refs
                     ),
+                    existing_card_candidates=existing_candidates,
                     allowed_relation_targets=relation_targets,
                     semantic_rejections=shard_rejections,
                     allow_empty_after_safety=True,
@@ -2655,28 +2658,29 @@ class UserDistillationRouteEngine:
                     "reason": str(publication["reason"]),
                 }
             )
-            knowledge_candidate = (
-                self.store.find_knowledge_candidate_for_evidence(
+            knowledge_candidates = (
+                self.store.list_knowledge_candidates_for_evidence(
                     principal.user_id,
                     card.evidence_refs,
                 )
             )
-            if knowledge_candidate is not None:
+            for knowledge_candidate in knowledge_candidates:
                 self.store.upsert_knowledge_candidate(
                     {
                         **knowledge_candidate,
                         "state": "formalized",
                         "missing_evidence": [],
+                        # A formal card can consolidate evidence from several
+                        # Admission candidates.  Each candidate keeps only its
+                        # own ledger relation; the card is the shared semantic
+                        # product and carries the union.
                         "evidence_refs": sorted(
                             {
-                                *[
-                                    str(item)
-                                    for item in knowledge_candidate.get(
-                                        "evidence_refs", []
-                                    )
-                                    if str(item)
-                                ],
-                                *card.evidence_refs,
+                                str(item)
+                                for item in knowledge_candidate.get(
+                                    "evidence_refs", []
+                                )
+                                if str(item)
                             }
                         ),
                     },
@@ -4139,34 +4143,93 @@ class UserDistillationRouteEngine:
         owner_user_id: str,
         admission: AdmissionDecision,
     ) -> list[dict[str, Any]]:
-        results: list[dict[str, Any]] = []
-        for resource_type in admission.card_types:
-            candidate_identity = deterministic_candidate_identity(
-                owner_user_id=owner_user_id,
-                resource_type=resource_type,
-                work_domain=admission.work_domain,
-                admission_anchor=admission.candidate_anchor,
+        controls = {
+            str(item.get("local_resource_id", "")): item
+            for item in self.store.list_card_controls(owner_user_id)
+            if item.get("lifecycle_status") == "active"
+        }
+        query = normalize_candidate_match_text(
+            " ".join(
+                [
+                    admission.candidate_label,
+                    *admission.semantic_match_terms,
+                    *admission.future_use_questions,
+                ]
             )
-            value = self.store.find_card_control_by_candidate(
-                owner_user_id,
-                candidate_identity,
-                resource_type,
+        )
+        query_units = candidate_match_units(query)
+        ranked: list[tuple[float, dict[str, Any]]] = []
+        for asset in self.generated_assets.list_assets(self.route_scope):
+            local_resource_id = str(
+                getattr(asset, "local_resource_id", "")
             )
-            if value is None or value.get("lifecycle_status") != "active":
+            control = controls.get(local_resource_id)
+            manifest = dict(getattr(asset, "manifest", {}) or {})
+            if (
+                control is None
+                or str(control.get("resource_type", ""))
+                not in admission.card_types
+                or str(manifest.get("work_domain", ""))
+                != admission.work_domain
+            ):
                 continue
-            results.append(
-                {
-                    "card_ref_id": stable_id(
-                        "card-ref", value["local_resource_id"]
-                    ),
-                    "resource_type": value["resource_type"],
-                    "candidate_anchor": value["candidate_anchor"],
-                    "candidate_identity": value["candidate_identity"],
-                    "local_resource_id": value["local_resource_id"],
-                    "canonical_resource_id": value["canonical_resource_id"],
-                }
+            candidate_text = " ".join(
+                [
+                    str(manifest.get("candidate_anchor", "")),
+                    str(manifest.get("title", "")),
+                    str(manifest.get("summary", "")),
+                    *[
+                        str(item)
+                        for item in manifest.get(
+                            "future_use_questions", []
+                        )
+                    ],
+                ]
             )
-        return results[:8]
+            normalized = normalize_candidate_match_text(candidate_text)
+            units = candidate_match_units(candidate_text)
+            shared = len(query_units & units)
+            score = (
+                SequenceMatcher(None, query, normalized).ratio()
+                if query and normalized
+                else 0.0
+            )
+            if shared:
+                score = max(
+                    score,
+                    0.55 + min(0.4, shared * 0.08),
+                )
+            if score < 0.35:
+                continue
+            ranked.append(
+                (
+                    score,
+                    {
+                        "card_ref_id": stable_id(
+                            "card-ref", local_resource_id
+                        ),
+                        "resource_type": control["resource_type"],
+                        "work_domain": manifest["work_domain"],
+                        "title": str(manifest.get("title", "")),
+                        "summary": str(manifest.get("summary", "")),
+                        "candidate_anchor": control["candidate_anchor"],
+                        "candidate_identity": control[
+                            "candidate_identity"
+                        ],
+                        "local_resource_id": local_resource_id,
+                        "canonical_resource_id": control[
+                            "canonical_resource_id"
+                        ],
+                    },
+                )
+            )
+        ranked.sort(
+            key=lambda item: (
+                -item[0],
+                str(item[1].get("local_resource_id", "")),
+            )
+        )
+        return [item[1] for item in ranked[:8]]
 
     def _resolve_method_components(
         self,

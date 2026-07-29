@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from io import BytesIO, TextIOWrapper
 import json
 import shutil
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,7 +17,11 @@ from helpers import (
     stop_server,
     write_runtime_config,
 )
-from shared_context.hook_adapter import hook_diagnostic_payload, parse_stdin_json
+from shared_context.hook_adapter import (
+    configure_utf8_stdio,
+    hook_diagnostic_payload,
+    parse_stdin_json,
+)
 from shared_context.contracts.governance import GovernedScopeProjector
 from shared_context.contracts.models import ProjectMaintainer, ProjectRecord
 from shared_context.contracts.public_project_work import (
@@ -1229,6 +1235,29 @@ def test_hook_adapter_parses_cursor_windows_temp_file_payload(tmp_path: Path) ->
     assert payload["cwd"] == "D:/project"
     assert payload["prompt"] == "SECRET_RAW_PROMPT"
     assert payload["stdin_file_path_used"] is True
+
+
+def test_hook_adapter_reads_utf8_json_independently_of_windows_code_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = {
+        "cwd": r"D:\aiapp\共享上下文能力推荐插件",
+        "prompt": "gz1270 已完成任务路由的编码修复，下一步验证负责人视图。",
+    }
+    stdin = TextIOWrapper(
+        BytesIO(json.dumps(expected, ensure_ascii=False).encode("utf-8")),
+        encoding="gbk",
+        errors="replace",
+    )
+    stdout = TextIOWrapper(BytesIO(), encoding="gbk", errors="replace")
+    stderr = TextIOWrapper(BytesIO(), encoding="gbk", errors="replace")
+    monkeypatch.setattr(sys, "stdin", stdin)
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+
+    configure_utf8_stdio()
+
+    assert parse_stdin_json(sys.stdin.read()) == expected
 
 
 def test_hook_adapter_replaces_unpaired_surrogate_before_dispatch() -> None:

@@ -1064,12 +1064,18 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 manifest_catalog = search_plane_failure_payload(
                     "generic", exc
                 )
+            query_plan = dict(manifest_catalog.get("query_plan", {}))
+            internal_design_limit = design_search_plane_limit(
+                page_limit,
+                query_value,
+                query_plan,
+            )
             try:
                 artifacts = governance.artifact_registry.search_resources(
                     governance.artifact_principal(principal, "search"),
                     query=query_value,
                     scope=requested_scope,
-                    limit=page_limit,
+                    limit=internal_design_limit,
                     required_governed_scope_refs=(
                         required_project_scope_refs
                     ),
@@ -1081,7 +1087,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                     principal,
                     query=query_value,
                     scope=requested_scope,
-                    limit=page_limit,
+                    limit=internal_design_limit,
                     route_scopes=("design_thinking",),
                     required_governed_scope_refs=(
                         required_project_scope_refs
@@ -1128,7 +1134,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             )
             ranked_resources, design_judgment = apply_design_search_judgment(
                 query=query_value,
-                query_plan=dict(manifest_catalog.get("query_plan", {})),
+                query_plan=query_plan,
                 resources=ranked_resources,
                 rerank=str(payload.get("rerank", "auto")),
                 permission_version=(
@@ -2140,9 +2146,10 @@ def apply_design_search_judgment(
     most eight compact candidates and can only reorder their ids.
     """
 
-    question_types = {
-        str(item) for item in query_plan.get("question_types", [])
-    }
+    question_types = deterministic_design_question_types(
+        query,
+        query_plan,
+    )
     if not question_types.intersection(
         {"current_solution", "design_rationale", "module_change_reason"}
     ):
@@ -2150,12 +2157,16 @@ def apply_design_search_judgment(
             "status": "not_used",
             "reason": "not_design_query",
         }
-    design_resources = [
+    authorized_design_resources = [
         item
         for item in resources
         if item.get("resource_type")
         in {"design_artifact", "design_evolution"}
-    ][:8]
+    ]
+    design_resources = design_judgment_representatives(
+        authorized_design_resources,
+        limit=8,
+    )
     if not design_resources:
         return resources, {
             "status": "not_used",
@@ -2178,9 +2189,14 @@ def apply_design_search_judgment(
         ),
         reverse=True,
     )
-    engineering_ids = [
-        str(item.get("resource_id", "")) for item in engineering_order
-    ]
+    engineering_ids = _enforce_design_fact_order(
+        [
+            str(item.get("resource_id", ""))
+            for item in engineering_order
+        ],
+        design_resources,
+        preferred_type,
+    )
     resources = _reorder_resource_ids(resources, engineering_ids)
     meaningful_terms = {
         str(item).strip().casefold()
@@ -2314,7 +2330,10 @@ def apply_design_search_judgment(
     try:
         raw = central_design_search_json(
             query,
-            dict(query_plan),
+            {
+                **dict(query_plan),
+                "question_types": sorted(question_types),
+            },
             candidates,
         )
     except CentralStewardLLMError as exc:
@@ -2387,6 +2406,119 @@ _DESIGN_QUERY_INTENT_PHRASES = (
 )
 
 
+def deterministic_design_question_types(
+    query: str,
+    query_plan: Mapping[str, Any],
+) -> set[str]:
+    """Supplement QueryPlan with a cheap fail-safe for explicit design asks."""
+
+    result = {
+        str(item) for item in query_plan.get("question_types", [])
+    }
+    normalized = str(query).casefold()
+    if any(
+        marker in normalized
+        for marker in (
+            "为什么",
+            "为何",
+            "演进",
+            "迭代",
+            "变化",
+            "变更过程",
+            "design rationale",
+            "evolution",
+        )
+    ):
+        result.add("design_rationale")
+    if any(
+        marker in normalized
+        for marker in (
+            "当前方案",
+            "当前设计",
+            "现在方案",
+            "现状",
+            "current solution",
+            "current design",
+        )
+    ):
+        result.add("current_solution")
+    return result
+
+
+def design_search_plane_limit(
+    requested_limit: int,
+    query: str,
+    query_plan: Mapping[str, Any],
+) -> int:
+    """Keep enough authorized candidates for deterministic Design fallback."""
+
+    page_limit = max(1, min(int(requested_limit), 100))
+    if deterministic_design_question_types(query, query_plan).intersection(
+        {"current_solution", "design_rationale", "module_change_reason"}
+    ):
+        return min(100, max(page_limit, 24))
+    return page_limit
+
+
+def design_judgment_representatives(
+    resources: list[dict[str, Any]],
+    *,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Use one candidate slot per Design object/type/current scope.
+
+    Local and canonical projections remain available to the caller and are
+    folded later with their exact selectors, but duplicate projections cannot
+    crowd a different design object out of the semantic judgment budget.
+    """
+
+    selected: dict[tuple[str, str, str], dict[str, Any]] = {}
+    order: list[tuple[str, str, str]] = []
+    for item in resources:
+        metadata = dict(dict(item.get("source", {})).get("metadata", {}))
+        resource_type = str(item.get("resource_type", ""))
+        object_key = str(
+            item.get("design_object_key")
+            or metadata.get("design_object_key", "")
+        )
+        scope_ref = str(
+            item.get("governed_scope_ref")
+            or metadata.get("governed_scope_ref", "")
+            or dict(item.get("exact_selector", {})).get("scope_ref", "")
+        )
+        identity = object_key or str(item.get("resource_id", ""))
+        key = (scope_ref, identity, resource_type)
+        current = selected.get(key)
+        if current is None:
+            selected[key] = item
+            order.append(key)
+            continue
+        if _design_projection_preference(item) > _design_projection_preference(
+            current
+        ):
+            selected[key] = item
+    return [selected[key] for key in order[: max(1, int(limit))]]
+
+
+def _design_projection_preference(
+    item: Mapping[str, Any],
+) -> tuple[int, float, str]:
+    resource_id = str(item.get("resource_id", ""))
+    resource_type = str(item.get("resource_type", ""))
+    canonical = int(
+        (resource_type == "design_artifact" and resource_id.startswith("cview_"))
+        or (
+            resource_type == "design_evolution"
+            and resource_id.startswith("canonical_")
+        )
+    )
+    return (
+        canonical,
+        float(item.get("score", 0) or 0),
+        str(item.get("updated_at", "")),
+    )
+
+
 def _is_design_query_intent_term(value: str) -> bool:
     """Remove query-intent n-grams from exact object-name matching.
 
@@ -2415,14 +2547,23 @@ def _enforce_design_fact_order(
     result: list[str] = []
     for resource_id in selected_ids:
         selected = by_id.get(resource_id, {})
-        selected_key = str(selected.get("design_object_key", ""))
-        related = [
-            item
-            for item in candidates
-            if selected_key
-            and item.get("design_object_key") == selected_key
-            and item.get("resource_type") == preferred_type
-        ]
+        selected_key = _design_object_key_for_resource(selected)
+        selected_scope = _design_scope_for_resource(selected)
+        related = sorted(
+            [
+                item
+                for item in candidates
+                if selected_key
+                and _design_object_key_for_resource(item) == selected_key
+                and _design_scope_for_resource(item) == selected_scope
+            ],
+            key=lambda item: (
+                item.get("resource_type") == preferred_type,
+                float(item.get("score", 0) or 0),
+                str(item.get("updated_at", "")),
+            ),
+            reverse=True,
+        )
         for value in [
             *(str(item["resource_id"]) for item in related),
             resource_id,
@@ -2430,6 +2571,23 @@ def _enforce_design_fact_order(
             if value and value not in result:
                 result.append(value)
     return result
+
+
+def _design_object_key_for_resource(item: Mapping[str, Any]) -> str:
+    metadata = dict(dict(item.get("source", {})).get("metadata", {}))
+    return str(
+        item.get("design_object_key")
+        or metadata.get("design_object_key", "")
+    )
+
+
+def _design_scope_for_resource(item: Mapping[str, Any]) -> str:
+    metadata = dict(dict(item.get("source", {})).get("metadata", {}))
+    return str(
+        item.get("governed_scope_ref")
+        or metadata.get("governed_scope_ref", "")
+        or dict(item.get("exact_selector", {})).get("scope_ref", "")
+    )
 
 
 def _reorder_resource_ids(
