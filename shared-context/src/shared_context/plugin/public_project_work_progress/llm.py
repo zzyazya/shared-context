@@ -43,23 +43,31 @@ PROGRESS_TRIAGE_MAX_COMPLETION_TOKENS = 4_000
 PROGRESS_EFFECT_MAX_COMPLETION_TOKENS = 8_000
 MAX_CATALOG_EFFECTS = 16
 MAX_WORK_EFFECTS = 24
+MAX_HISTORY_WORK_PACKAGE_AFFINITIES = 24
 
 _HISTORY_TRIAGE_TASK = "triage_public_project_work_history"
 _CATALOG_ANALYSIS_TASK = "extract_public_project_work_catalog_proposal"
 _WORK_ANALYSIS_TASK = "extract_public_project_work_package_contribution"
 
 _HISTORY_TRIAGE_SYSTEM = (
-    "你是公共项目工作进度 Route 的历史窗口筛选器。输入只有安全预览。"
-    "relevant 表示窗口可能包含 maintainer 对 Feature/Work Package 的计划、范围或分工表达，"
-    "或当前成员对具体交付任务的理解、方案、阻塞、进展、下一步；rejected 只用于明确无关；"
-    "证据不足必须 uncertain。assistant final 可作为带 Agent 来源的实施进度报告，"
+    "你是公共项目工作进度 Route 的历史窗口筛选器。输入只有安全预览和当前成员获权的 Work Package 候选。"
+    "你必须先判断窗口实际在做什么，再与候选的 title、aliases、Feature 边界和 goal_and_boundary 对照；"
+    "主题词相似、使用相同基础设施、位于同一代码仓库，都不能证明属于同一任务。"
+    "Work Package 进度路径的 relevant/uncertain 必须绑定至少一个具体候选；"
+    "只有输入 catalog_proposal_authorized=true 且 owner 本人明确表达 Feature/Work Package 的规划、范围、分工或生命周期变化时，"
+    "才可用 catalog_proposal_candidate=true 表示仅进入负责人 Catalog Proposal 深化，而且不要求绑定现有 Work Package。"
+    "明确讨论另一个 Route、另一个产品或候选外工作的实现进度时不得取得任务 affinity；若同时没有 owner 明确 Catalog 变化则必须 rejected。"
+    "assistant final 可作为带 Agent 来源的实施进度报告，"
     "但不能提供 Catalog 授权或正式验证；summary、引用和转述只能提供上下文。"
     "不得输出原始聊天、路径或隐藏思维链。"
 )
 _HISTORY_TRIAGE_RULES = {
     "closed_world": "每个输入 binding_id 恰好返回一项。",
     "evidence_roles": "owner turn 可提供成员表达；assistant turn 可提示 Agent 实施进度；summary/context-only 不能单独提供事实。",
-    "false_negative": "可能属于项目计划或具体 Work Package 时 relevant；不确定时 uncertain。",
+    "task_binding": "任务进度 relevant/uncertain 必须返回至少一个逐字来自 work_package_candidates 的 matched_work_package_id；不得因 no-op、revision、权限、性能等通用词相似而绑定。",
+    "catalog_boundary": "catalog_proposal_candidate 只允许在 catalog_proposal_authorized=true 且 owner_statement 明确表达 Catalog 变化时为 true；Agent 报告、实现细节、候选外任务进度和普通成员表达都不能触发。",
+    "closed_result": "rejected 必须同时返回空 matched_work_package_ids 和 catalog_proposal_candidate=false；relevant/uncertain 必须至少闭合一个任务 affinity 或负责人 Catalog Proposal 候选。",
+    "other_route": "窗口明确说明正在处理候选外 Route、产品或任务的实现进度时不得绑定现有候选；只有获权 maintainer 的 owner_statement 明确要把它建立或变更为公共 Work Catalog 对象时，才可走 Catalog Proposal 通道，否则必须 rejected。",
 }
 _CATALOG_ANALYSIS_SYSTEM = (
     "你是公共项目 Work Catalog 的后台 Proposal 抽取器。输入已由工程确认属于当前 public project 且 actor 是 maintainer。"
@@ -78,6 +86,9 @@ _CATALOG_ANALYSIS_RULES = {
 }
 _WORK_ANALYSIS_SYSTEM = (
     "你是公共项目 Work Package 内容增量抽取器。只能在工程提供的 hot Attention 候选内绑定。"
+    "候选包含 Work Package 与父 Feature 的目标边界；通用技术词相似不构成任务归属。"
+    "material.work_package_affinity_ids 是历史窗口筛选后固定的任务边界；存在时不得绑定边界外对象。"
+    "若材料明确在处理另一个 Route、另一个产品或候选目标外工作，必须不输出 effect。"
     "主 text 是认证 user-authored 内容；projected_messages 中 evidence_role=agent_progress_report 的 assistant final "
     "可以独立形成带 Agent 来源标记的实施进度、阻塞、下一步和 completion_claim，"
     "但不能形成 Catalog 变化或 verification_claim；evidence_role=context_only 不能独立形成任何事实。"
@@ -98,6 +109,8 @@ _WORK_ANALYSIS_RULES = {
     "evidence_binding": "conversation_window 的每个 effect 必须在 evidence_ref_ids 引用 material.evidence_refs 中实际支撑该 effect 的 owner_statement 或 agent_progress_report；context_only ref 不得作为事实依据。",
     "agent_catalog_boundary": "引用 agent_progress_report 的 effect 必须 promotion_kind=stay_in_note。",
     "effective_modes": "候选 attention_modes 已是 Attention 与本人 Participation 的交集；verify-only 只能输出 verification_claim。",
+    "scope_match": "每个 effect 必须同时符合候选 goal_and_boundary 与 feature_goal_and_boundary；共享 no-op、revision、权限、性能等实现词不足以证明任务归属。",
+    "source_affinity": "material.work_package_affinity_ids 非空时只能输出其中对象；为空时只应使用材料明确点名的候选，不能选择语义最接近项。",
     "promotion": "promotion_title/promotion_goal_and_boundary 只服务受限成员 Catalog Proposal；stay_in_note 时两者必须为空。",
     "complete_set": "不得只返回第一个匹配；没有安全增量时 effects 为空。",
 }
@@ -119,13 +132,19 @@ def progress_triage_completion_tokens(window_count: int) -> int:
 
 def progress_history_triage_input_bytes(
     windows: Sequence[Mapping[str, Any]],
+    work_package_candidates: Sequence[Mapping[str, Any]],
+    catalog_proposal_authorized: bool,
     *,
     model: str | None = None,
 ) -> int:
     selected_windows = list(windows[:32])
     if not selected_windows:
         return 0
-    payload = _history_triage_payload(selected_windows)
+    payload = _history_triage_payload(
+        selected_windows,
+        work_package_candidates,
+        catalog_proposal_authorized,
+    )
     return len(
         _progress_request_body_bytes(
             model=(load_plugin_llm_config().model if model is None else model),
@@ -184,6 +203,8 @@ def progress_analysis_input_bytes(
 
 def _history_triage_payload(
     windows: Sequence[Mapping[str, Any]],
+    work_package_candidates: Sequence[Mapping[str, Any]],
+    catalog_proposal_authorized: bool,
 ) -> dict[str, Any]:
     return {
         "task": _HISTORY_TRIAGE_TASK,
@@ -203,6 +224,10 @@ def _history_triage_payload(
             }
             for item in windows
         ],
+        "work_package_candidates": [
+            dict(item) for item in work_package_candidates
+        ],
+        "catalog_proposal_authorized": bool(catalog_proposal_authorized),
     }
 
 
@@ -254,11 +279,17 @@ class PublicProjectWorkProgressLLM:
     def triage_history_windows(
         self,
         windows: list[dict[str, Any]],
-    ) -> list[dict[str, str]]:
+        work_package_candidates: Sequence[Mapping[str, Any]],
+        catalog_proposal_authorized: bool,
+    ) -> list[dict[str, Any]]:
         if not windows:
             return []
         selected_windows = windows[:32]
-        payload = _history_triage_payload(selected_windows)
+        payload = _history_triage_payload(
+            selected_windows,
+            work_package_candidates,
+            catalog_proposal_authorized,
+        )
         raw = self._invoke(
             payload,
             system=_HISTORY_TRIAGE_SYSTEM,
@@ -268,7 +299,12 @@ class PublicProjectWorkProgressLLM:
                 len(selected_windows)
             ),
         )
-        return validate_history_triage(raw, selected_windows)
+        return validate_history_triage(
+            raw,
+            selected_windows,
+            work_package_candidates,
+            catalog_proposal_authorized,
+        )
 
     def extract_catalog_proposals(
         self,
@@ -356,6 +392,8 @@ def history_triage_schema() -> dict[str, Any]:
                         "decision": string_schema(
                             enum=["relevant", "uncertain", "rejected"]
                         ),
+                        "matched_work_package_ids": string_array_schema(),
+                        "catalog_proposal_candidate": {"type": "boolean"},
                         "reason": string_schema(),
                     }
                 )
@@ -436,7 +474,9 @@ def work_contributions_schema() -> dict[str, Any]:
 def validate_history_triage(
     raw: Mapping[str, Any],
     windows: Sequence[Mapping[str, Any]],
-) -> list[dict[str, str]]:
+    work_package_candidates: Sequence[Mapping[str, Any]],
+    catalog_proposal_authorized: bool,
+) -> list[dict[str, Any]]:
     expected = {
         str(item.get("binding_id", "")): str(item.get("preview_digest", ""))
         for item in windows
@@ -446,8 +486,13 @@ def validate_history_triage(
     values = raw.get("results")
     if not isinstance(values, list) or len(values) != len(expected):
         raise PublicProjectWorkProgressLLMError("progress_history_triage_count_invalid")
-    results: list[dict[str, str]] = []
+    results: list[dict[str, Any]] = []
     seen: set[str] = set()
+    allowed_work_package_ids = {
+        str(item.get("work_package_id", ""))
+        for item in work_package_candidates
+        if str(item.get("work_package_id", ""))
+    }
     for item in values:
         if not isinstance(item, Mapping):
             raise PublicProjectWorkProgressLLMError("progress_history_triage_item_invalid")
@@ -455,6 +500,18 @@ def validate_history_triage(
         preview_digest = clean_text(item.get("preview_digest"), 96)
         decision = clean_text(item.get("decision"), 32).casefold()
         reason = clean_text(item.get("reason"), 1000)
+        matched_work_package_ids = clean_string_list(
+            item.get("matched_work_package_ids"),
+            MAX_HISTORY_WORK_PACKAGE_AFFINITIES,
+            192,
+        )
+        catalog_proposal_candidate = item.get(
+            "catalog_proposal_candidate"
+        )
+        if not isinstance(catalog_proposal_candidate, bool):
+            raise PublicProjectWorkProgressLLMError(
+                "progress_history_triage_catalog_candidate_invalid"
+            )
         if (
             binding_id not in expected
             or binding_id in seen
@@ -465,12 +522,43 @@ def validate_history_triage(
             raise PublicProjectWorkProgressLLMError(
                 "progress_history_triage_contract_invalid"
             )
+        if not set(matched_work_package_ids).issubset(
+            allowed_work_package_ids
+        ):
+            raise PublicProjectWorkProgressLLMError(
+                "progress_history_triage_work_package_out_of_bounds"
+            )
+        if decision == "rejected" and matched_work_package_ids:
+            raise PublicProjectWorkProgressLLMError(
+                "progress_history_triage_rejected_binding_forbidden"
+            )
+        if (
+            catalog_proposal_candidate
+            and not catalog_proposal_authorized
+        ):
+            raise PublicProjectWorkProgressLLMError(
+                "progress_history_triage_catalog_candidate_unauthorized"
+            )
+        if decision == "rejected" and catalog_proposal_candidate:
+            raise PublicProjectWorkProgressLLMError(
+                "progress_history_triage_rejected_catalog_candidate_forbidden"
+            )
+        if (
+            decision in {"relevant", "uncertain"}
+            and not matched_work_package_ids
+            and not catalog_proposal_candidate
+        ):
+            raise PublicProjectWorkProgressLLMError(
+                "progress_history_triage_binding_required"
+            )
         seen.add(binding_id)
         results.append(
             {
                 "binding_id": binding_id,
                 "preview_digest": preview_digest,
                 "decision": decision,
+                "matched_work_package_ids": matched_work_package_ids,
+                "catalog_proposal_candidate": catalog_proposal_candidate,
                 "reason": reason,
             }
         )

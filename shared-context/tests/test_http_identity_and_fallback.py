@@ -14,6 +14,10 @@ from helpers import (
     stop_server,
     write_runtime_config,
 )
+from shared_context.hook_wire import (
+    NATIVE_HOOK_WIRE_RESULT_SCHEMA,
+    NATIVE_HOOK_WIRE_SCHEMA,
+)
 from shared_context.contracts.http_client import get_json
 from shared_context.contracts.handbook import (
     LOCAL_USER_HANDBOOK_INDEX_VERSION,
@@ -29,14 +33,52 @@ from shared_context.contracts.governance import (
     USER_OWNER_SYNC_CONTRACT,
     EndpointCredentialRegistry,
 )
+from shared_context.contracts.assist_public_work import (
+    ASSIST_PUBLIC_PROJECT_WORK_DELTA_REQUEST_SCHEMA,
+    ASSIST_PUBLIC_PROJECT_WORK_DELTA_RESPONSE_SCHEMA,
+    PUBLIC_WORK_CONTINUATION_SCHEMA,
+    WORK_VIEW_TOKEN_SCHEMA,
+)
 from shared_context.contracts.sidecar_runtime import (
     SIDECAR_SCHEMA_VERSIONS,
     sidecar_build_contract_payload,
+)
+from shared_context.contracts.service_identity import SERVICE_INSTANCE_ID_ENV
+from shared_context.contracts.service_control import (
+    SERVICE_SHUTDOWN_REQUEST_SCHEMA,
+    SERVICE_SHUTDOWN_RESPONSE_SCHEMA,
 )
 from shared_context.plugin.http_server import (
     background_maintenance_next_delay_seconds,
     context_event_delivery_should_wake_durable_work,
     make_sidecar_server,
+)
+from shared_context.plugin.assist_runtime.adapters.catalog_composer_local_authority import (
+    COMPOSER_SOURCE_AUTHORITY_SCHEMA,
+)
+from shared_context.plugin.assist_runtime.adapters.catalog_source_collector import (
+    WORK_CATALOG_SOURCE_COLLECTION_RESULT_SCHEMA,
+    WORK_CATALOG_SOURCE_COLLECTION_SCHEMA,
+)
+from shared_context.plugin.assist_runtime.adapters.persistence.sqlite_task_store import (
+    ASSIST_RUNTIME_SCHEMA_VERSION,
+)
+from shared_context.plugin.assist_runtime.application.assist_orchestrator import (
+    ATTENTION_CONTROL_RESULT_SCHEMA,
+    CHECKPOINT_RESULT_SCHEMA,
+)
+from shared_context.plugin.assist_runtime.application.attention_contracts import (
+    ATTENTION_COMMAND_SCHEMA,
+)
+from shared_context.plugin.assist_runtime.application.contracts import (
+    CHECKPOINT_SCHEMA,
+)
+from shared_context.plugin.assist_runtime.composer.contracts import (
+    COMPOSITION_REQUEST_SCHEMA,
+    COMPOSITION_RESULT_SCHEMA,
+)
+from shared_context.plugin.assist_runtime.composer.store import (
+    COMPOSITION_STORE_SCHEMA,
 )
 from shared_context.plugin.design_thinking.artifacts import (
     DESIGN_ARTIFACT_MEMBERS_SCHEMA_VERSION,
@@ -44,6 +86,11 @@ from shared_context.plugin.design_thinking.artifacts import (
 from shared_context.plugin.event_admission import EVENT_ADMISSION_SCHEMA
 from shared_context.plugin.llm_budget import LLM_BUDGET_SCHEMA_VERSION
 from shared_context.plugin.owner_endpoint import OWNER_READ_CAPABILITY_SCHEMA
+from shared_context.plugin.hook_ingress import HOOK_GOVERNANCE_INGRESS_SCHEMA
+from shared_context.plugin.hook_runtime import HOST_CAPABILITY_SCHEMA
+from shared_context.plugin.public_project_work_progress.storage import (
+    LOCAL_PROGRESS_SCHEMA_VERSION,
+)
 from shared_context.plugin.sidecar import LocalSidecar, earliest_route_due_epoch
 
 
@@ -57,7 +104,12 @@ def test_user_id_is_normalized_and_validated(tmp_path: Path) -> None:
         sidecar.state.register_identity("gz12ab")
 
 
-def test_http_sidecar_requires_token(tmp_path: Path) -> None:
+def test_http_sidecar_requires_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service_instance_id = "S" * 43
+    monkeypatch.setenv(SERVICE_INSTANCE_ID_ENV, service_instance_id)
     server = make_sidecar_server(
         "127.0.0.1",
         0,
@@ -74,6 +126,8 @@ def test_http_sidecar_requires_token(tmp_path: Path) -> None:
         assert exc.value.code == 401
         ok = get_json(url, token="secret")
         assert ok["status"] == "ok"
+        assert ok["service_instance_id"] == service_instance_id
+        assert ok["service_pid"] > 0
         expected = sidecar_build_contract_payload()
         assert {
             field: ok[field]
@@ -81,9 +135,10 @@ def test_http_sidecar_requires_token(tmp_path: Path) -> None:
         } == expected
         assert SIDECAR_SCHEMA_VERSIONS == {
             "local_artifact_registry": "local_artifact_registry.v11",
-            "conversation_governance": "conversation_governance.v7",
+            "conversation_governance": "conversation_governance.v8",
             "conversation_inbox": "conversation_inbox.v3",
-            "user_distillation": "user_distillation.v16",
+            "user_distillation": "user_distillation.v17",
+            "route_semantic_leases": "route_semantic_leases.v2",
             "user_handbook_read_selector": (
                 USER_HANDBOOK_READ_SELECTOR_VERSION
             ),
@@ -91,7 +146,7 @@ def test_http_sidecar_requires_token(tmp_path: Path) -> None:
             "context_events": "context_events.v1",
             "context_event_outbox": "context_event_outbox.v1",
             "workspace_record": "workspace_record.v2",
-            "window_activity": "window_activity.v9",
+            "window_activity": "window_activity.v11",
             "exact_resource_selector": "exact_resource_selector.v1",
             "design_member_read": DESIGN_MEMBER_READ_CONTRACT_VERSION,
             "canonical_generated_exact_read_response": (
@@ -105,6 +160,45 @@ def test_http_sidecar_requires_token(tmp_path: Path) -> None:
             "owner_read_capability": OWNER_READ_CAPABILITY_SCHEMA,
             "authenticated_endpoints": EndpointCredentialRegistry.SCHEMA,
             "user_owner_sync": USER_OWNER_SYNC_CONTRACT,
+            "public_project_work_progress": LOCAL_PROGRESS_SCHEMA_VERSION,
+            "assist_runtime": ASSIST_RUNTIME_SCHEMA_VERSION,
+            "assist_task_aggregate": "assist_task_aggregate.v6",
+            "assist_evidence_binding": "assist_evidence_binding.v4",
+            "assist_binding_applicability_scope": "assist_binding_applicability_scope.v1",
+            "assist_binding_source_applicability": "assist_binding_source_applicability.v1",
+            "assist_context_lease": "assist_context_lease.v3",
+            "hook_governance_ingress": HOOK_GOVERNANCE_INGRESS_SCHEMA,
+            "assist_composer_source_authority": (
+                COMPOSER_SOURCE_AUTHORITY_SCHEMA
+            ),
+            "assist_catalog_composition_store": COMPOSITION_STORE_SCHEMA,
+            "assist_native_hook_wire": NATIVE_HOOK_WIRE_SCHEMA,
+            "assist_native_hook_wire_result": NATIVE_HOOK_WIRE_RESULT_SCHEMA,
+            "assist_host_capability": HOST_CAPABILITY_SCHEMA,
+            "assist_checkpoint": CHECKPOINT_SCHEMA,
+            "assist_checkpoint_result": CHECKPOINT_RESULT_SCHEMA,
+            "assist_task_attention_command": ATTENTION_COMMAND_SCHEMA,
+            "assist_task_attention_result": ATTENTION_CONTROL_RESULT_SCHEMA,
+            "assist_work_catalog_source_collection": (
+                WORK_CATALOG_SOURCE_COLLECTION_SCHEMA
+            ),
+            "assist_work_catalog_source_collection_result": (
+                WORK_CATALOG_SOURCE_COLLECTION_RESULT_SCHEMA
+            ),
+            "assist_work_catalog_composition": COMPOSITION_REQUEST_SCHEMA,
+            "assist_work_catalog_composition_result": (
+                COMPOSITION_RESULT_SCHEMA
+            ),
+            "assist_public_project_work_delta_request": (
+                ASSIST_PUBLIC_PROJECT_WORK_DELTA_REQUEST_SCHEMA
+            ),
+            "assist_public_project_work_delta_response": (
+                ASSIST_PUBLIC_PROJECT_WORK_DELTA_RESPONSE_SCHEMA
+            ),
+            "work_view_token": WORK_VIEW_TOKEN_SCHEMA,
+            "public_work_continuation": PUBLIC_WORK_CONTINUATION_SCHEMA,
+            "service_shutdown_request": SERVICE_SHUTDOWN_REQUEST_SCHEMA,
+            "service_shutdown_response": SERVICE_SHUTDOWN_RESPONSE_SCHEMA,
         }
     finally:
         server.shutdown()

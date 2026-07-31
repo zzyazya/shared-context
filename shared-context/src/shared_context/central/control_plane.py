@@ -32,6 +32,7 @@ from .design_strategy import DesignGeneratedRouteStrategy
 from .generated_assets import (
     CentralGeneratedAssetRepository,
     GeneratedDecisionStaleError,
+    GeneratedAssetTextQualityError,
     GeneratedProposalEngine,
 )
 from .user_handbook import UserCollaborationHandbook
@@ -810,7 +811,7 @@ class CentralGovernanceControlPlane:
             )
             return "quota_deferred"
         except CentralStewardLLMUnavailable as exc:
-            return self._retry_or_fail_generated_transient(
+            return self._retry_generated_transient(
                 route_scope,
                 proposal_id,
                 lease_token=lease_token,
@@ -818,33 +819,23 @@ class CentralGovernanceControlPlane:
                 status=status,
             )
         except CentralStewardLLMInvalidResponse as exc:
-            error = f"{type(exc).__name__}:{exc}"
-            if int(status.get("attempts", 1) or 1) >= 3:
-                self.proposal_engine.mark_failed(
-                    route_scope,
-                    proposal_id,
-                    lease_token=lease_token,
-                    error=error,
-                )
-                return "failed"
-            self.proposal_engine.mark_retryable(
-                route_scope,
-                proposal_id,
-                lease_token=lease_token,
-                error=error,
-                retry_after_epoch=self._generated_retry_after_epoch(status),
-            )
-            return "retryable"
-        except GeneratedDecisionStaleError as exc:
-            return self._retry_or_fail_generated_transient(
+            return self._retry_generated_transient(
                 route_scope,
                 proposal_id,
                 lease_token=lease_token,
                 error=exc,
                 status=status,
             )
-        except (TimeoutError, OSError) as exc:
-            return self._retry_or_fail_generated_transient(
+        except GeneratedDecisionStaleError as exc:
+            return self._retry_generated_transient(
+                route_scope,
+                proposal_id,
+                lease_token=lease_token,
+                error=exc,
+                status=status,
+            )
+        except (TimeoutError, OSError, GeneratedAssetTextQualityError) as exc:
+            return self._retry_generated_transient(
                 route_scope,
                 proposal_id,
                 lease_token=lease_token,
@@ -866,7 +857,7 @@ class CentralGovernanceControlPlane:
         delay = min(3600, 60 * (2 ** min(6, attempts - 1)))
         return int(time.time()) + delay
 
-    def _retry_or_fail_generated_transient(
+    def _retry_generated_transient(
         self,
         route_scope: str,
         proposal_id: str,
@@ -874,32 +865,8 @@ class CentralGovernanceControlPlane:
         lease_token: str,
         error: BaseException,
         status: Mapping[str, Any],
-        max_consecutive_attempts: int = 5,
     ) -> str:
         error_text = f"{type(error).__name__}:{error}"
-        error_class = error_text.split(":", 1)[0] + ":"
-        consecutive = 1
-        for item in reversed(
-            status.get("recent_errors", [])
-            if isinstance(status.get("recent_errors"), list)
-            else []
-        ):
-            previous = str(
-                item.get("error", "")
-                if isinstance(item, Mapping)
-                else ""
-            )
-            if not previous.startswith(error_class):
-                break
-            consecutive += 1
-        if consecutive >= max(1, int(max_consecutive_attempts)):
-            self.proposal_engine.mark_failed(
-                route_scope,
-                proposal_id,
-                lease_token=lease_token,
-                error=error_text,
-            )
-            return "failed"
         self.proposal_engine.mark_retryable(
             route_scope,
             proposal_id,

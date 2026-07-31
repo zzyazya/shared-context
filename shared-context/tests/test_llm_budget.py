@@ -27,6 +27,7 @@ from shared_context.contracts.models import (
     WorkspaceRecord,
 )
 from shared_context.plugin.events import ContextEventDispatcher
+from shared_context.plugin.lease_heartbeat import LeaseLostError
 from shared_context.plugin.route_registry import RouteRegistry
 from shared_context.plugin.sidecar import (
     LocalSidecar,
@@ -288,6 +289,117 @@ def test_durable_route_dispatch_has_activity_fence_deadline_and_fair_resume(
     )
     assert attempted == []
     assert len(fenced["skipped_workspaces"]) == 2
+
+
+def test_window_partitioned_route_runs_sibling_work_while_legacy_route_stays_fenced(
+    tmp_path: Path,
+) -> None:
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    identity = sidecar.state.register_identity("gz1270")
+    root = tmp_path / "workspace"
+    root.mkdir()
+    workspace = sidecar.state.enable_workspace(
+        root,
+        workspace_id="workspace-a",
+    )
+    sidecar.window_activity.record(
+        workspace,
+        {
+            "window_id_hash": "window-active",
+            "window_identity_reliable": True,
+            "session_id_hash": "session-active",
+            "session_identity_reliable": True,
+            "agent_name": "codex",
+            "native_hook_event": "UserPromptSubmit",
+            "observed_order": 1,
+        },
+    )
+    sidecar.window_activity.record(
+        workspace,
+        {
+            "window_id_hash": "window-silent",
+            "window_identity_reliable": True,
+            "session_id_hash": "session-silent",
+            "session_identity_reliable": True,
+            "agent_name": "cursor",
+            "native_hook_event": "Stop",
+            "observed_order": 2,
+        },
+    )
+    observed: dict[str, object] = {}
+
+    class WindowAwareRoute:
+        route_scope = "design_thinking"
+        subscriptions = frozenset()
+        durable_concurrency_safe = True
+        durable_window_partition_aware = True
+
+        def accepts(self, _event):
+            return False
+
+        def drain_due_work(
+            self,
+            _identity,
+            _workspace,
+            _policies,
+            *,
+            execution_guard,
+            excluded_origin_window_id_hashes,
+        ):
+            observed["aware_ran"] = True
+            observed["excluded"] = tuple(
+                excluded_origin_window_id_hashes
+            )
+            execution_guard()
+            execution_guard(origin_window_id_hash="window-silent")
+            try:
+                execution_guard(origin_window_id_hash="window-active")
+            except LeaseLostError:
+                observed["active_fenced"] = True
+            return {"status": "ok", "processed_count": 1}
+
+    class LegacyRoute:
+        route_scope = "public_project_work_progress"
+        subscriptions = frozenset()
+        durable_concurrency_safe = True
+
+        def accepts(self, _event):
+            return False
+
+        def drain_due_work(
+            self,
+            _identity,
+            _workspace,
+            _policies,
+            *,
+            execution_guard,
+        ):
+            observed["legacy_ran"] = True
+            execution_guard()
+            return {"status": "ok", "processed_count": 1}
+
+    sidecar.route_registry = RouteRegistry(
+        [WindowAwareRoute(), LegacyRoute()]
+    )
+
+    result = sidecar._drain_due_route_work(
+        identity,
+        maintenance_deadline=time.monotonic() + 2,
+    )
+
+    assert observed == {
+        "aware_ran": True,
+        "excluded": ("window-active",),
+        "active_fenced": True,
+    }
+    assert [
+        item["route_scope"] for item in result["route_results"]
+    ] == ["design_thinking"]
+    assert any(
+        item.get("route_scope") == "public_project_work_progress"
+        and item["reason"] == "window_operation_active"
+        for item in result["skipped_workspaces"]
+    )
 
 
 def test_durable_route_can_declare_a_bounded_independent_time_slice() -> None:

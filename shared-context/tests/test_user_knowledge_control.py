@@ -64,7 +64,7 @@ from shared_context.plugin.user_distillation.storage import (
 FIXED_TIME = "2026-07-14T10:00:00+08:00"
 
 
-def principal(user_id: str = "owner-a", endpoint_id: str = "endpoint-a") -> AuthenticatedPrincipal:
+def principal(user_id: str = "gz1270", endpoint_id: str = "endpoint-a") -> AuthenticatedPrincipal:
     return AuthenticatedPrincipal(user_id=user_id, endpoint_id=endpoint_id, team_id="team-a")
 
 
@@ -343,7 +343,7 @@ def test_principal_overrides_body_identity_and_teach_is_durable_and_idempotent(t
     assert not (restarted.store.command_status_root / "teach-principal.json").exists()
     assert list(restarted.store.command_outbox.glob("teach-principal-*.json")) == []
     with pytest.raises(UserDistillationConflict, match="owner_command_id_conflict"):
-        restarted.service.submit(principal("other-owner", "other-endpoint"), intent)
+        restarted.service.submit(principal("gz1271", "other-endpoint"), intent)
 
 
 def test_policy_matrix_and_canonical_forwarding_use_separate_principal(tmp_path: Path) -> None:
@@ -550,11 +550,14 @@ def test_upload_enabled_teach_queues_owner_team_fixed_revision_proposal(tmp_path
     assert proposal.owner_user_id == authenticated.user_id
     assert proposal.origin_endpoint_id == authenticated.endpoint_id
     assert proposal.governance_run_id
-    assert proposal.route_payload["acl_partition"] == {
-        "kind": "owner_private",
-        "owner_user_id": authenticated.user_id,
-    }
     owner_scope = target.directory.resolve_owner_team_handbook_scope(authenticated)
+    assert proposal.route_payload["acl_partition"] == {
+        "kind": "project",
+        "scope_ref": owner_scope.scope_ref,
+        "acl_version": owner_scope.acl_version,
+        "lifecycle_epoch": owner_scope.lifecycle_epoch,
+        "access_principals": [],
+    }
     scope_application = proposal.route_payload["manifest"][
         "governed_scope_applications"
     ][0]
@@ -1024,7 +1027,7 @@ def test_bind_component_publishes_route1_only_artifact_then_updates_canonical_an
             "proposal_id": "component-bind-proposal",
             "proposal_payload_hash": sha256_text("component-bind-proposal"),
             "route_scope": USER_ROUTE_SCOPE,
-            "owner_user_id": "owner-a",
+            "owner_user_id": "gz1270",
             "origin_endpoint_id": "endpoint-a",
                 "local_resource_id": central_state["local_resource_id"],
             "local_revision": 2,

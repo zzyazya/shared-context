@@ -118,3 +118,29 @@ def test_read_json_response_normalizes_socket_timeout(
             timeout_seconds=1.0,
             started_monotonic=0.0,
         )
+
+
+def test_post_json_clamps_connect_timeout_to_current_request_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed: list[float] = []
+
+    def fail_connect(_request, *, timeout: float):
+        observed.append(timeout)
+        raise TimeoutError("synthetic_connect_timeout")
+
+    monkeypatch.setattr(http_client, "urlopen", fail_connect)
+    budget = http_client.RequestBudget(
+        100.25,
+        monotonic=lambda: 100.0,
+    )
+
+    with pytest.raises(TimeoutError, match="synthetic_connect_timeout"):
+        with http_client.request_budget_scope(budget):
+            http_client.post_json(
+                "http://127.0.0.1:1/test",
+                {"ok": True},
+                timeout=10.0,
+            )
+
+    assert observed == pytest.approx([0.25])

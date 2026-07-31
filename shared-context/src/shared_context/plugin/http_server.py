@@ -12,8 +12,22 @@ from typing import Any
 
 from ..contracts.auth import AuthManager
 from ..contracts.http_server import JsonHandler
-from ..contracts.sidecar_runtime import sidecar_build_contract_payload
+from ..contracts.paths import ContextPaths
+from ..contracts.service_control import (
+    CONTROL_SHUTDOWN_PATH,
+    shutdown_response_payload,
+    validate_shutdown_request,
+    validate_shutdown_response,
+)
+from ..contracts.service_identity import service_instance_id_from_environment
+from ..contracts.sidecar_runtime import (
+    SIDECAR_SERVICE_NAME,
+    sidecar_build_contract_payload,
+)
+from ..contracts.storage import ProcessFileLock
 from ..contracts.utils import to_plain
+from ..service_manager import service_owner_lock_path
+from .hook_runtime import PersistentHookIngress, host_adapter
 from .owner_endpoint import OwnerLocalSidecar
 from .sidecar import LocalSidecar
 
@@ -22,23 +36,108 @@ class SidecarHTTPServer(ThreadingHTTPServer):
     def __init__(self, *args: Any, **kwargs: Any):
         self.maintenance_stop_event = threading.Event()
         self.durable_work_wake_event = threading.Event()
+        self.hook_ingress: PersistentHookIngress | None = None
+        self.process_owner_lock: ProcessFileLock | None = None
+        self.owned_worker_threads: list[threading.Thread] = []
         super().__init__(*args, **kwargs)
 
     def shutdown(self) -> None:
         self.maintenance_stop_event.set()
         self.durable_work_wake_event.set()
+        if self.hook_ingress is not None:
+            self.hook_ingress.close()
         super().shutdown()
 
     def server_close(self) -> None:
         self.maintenance_stop_event.set()
         self.durable_work_wake_event.set()
-        super().server_close()
+        ingress_stopped = True
+        if self.hook_ingress is not None:
+            ingress_stopped = self.hook_ingress.close()
+        workers_stopped = _join_workers(
+            tuple(self.owned_worker_threads),
+            timeout_seconds=1.0,
+        )
+        try:
+            super().server_close()
+        finally:
+            if self.process_owner_lock is not None:
+                owner_lock = self.process_owner_lock
+                self.process_owner_lock = None
+                if (
+                    (ingress_stopped or self.hook_ingress is None)
+                    and workers_stopped
+                ):
+                    owner_lock.release()
+                else:
+                    threading.Thread(
+                        target=_release_owner_after_workers_stop,
+                        args=(
+                            self.hook_ingress,
+                            tuple(self.owned_worker_threads),
+                            owner_lock,
+                        ),
+                        name="shared-context-sidecar-owner-release",
+                        daemon=True,
+                    ).start()
+
+
+def _join_workers(
+    workers: tuple[threading.Thread, ...],
+    *,
+    timeout_seconds: float,
+) -> bool:
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    current = threading.current_thread()
+    for worker in workers:
+        if worker.ident is None or worker is current:
+            continue
+        worker.join(timeout=max(0.0, deadline - time.monotonic()))
+    return all(
+        worker.ident is None or not worker.is_alive()
+        for worker in workers
+    )
+
+
+def _release_owner_after_workers_stop(
+    ingress: PersistentHookIngress | None,
+    workers: tuple[threading.Thread, ...],
+    owner_lock: ProcessFileLock,
+) -> None:
+    """Never admit a replacement Sidecar while any old worker can mutate."""
+
+    try:
+        if ingress is not None:
+            ingress.wait_closed()
+        current = threading.current_thread()
+        for worker in workers:
+            if worker.ident is not None and worker is not current:
+                worker.join()
+    finally:
+        owner_lock.release()
+
 
 def make_sidecar_server(host: str, port: int, home: Path | None = None, team_home: Path | None = None, token: str = "") -> ThreadingHTTPServer:
-    sidecar = LocalSidecar(home, team_home)
-    auth_paths = sidecar.paths
-    if token:
-        sidecar.state.store.write_json(auth_paths.root / "auth.json", {"token": token})
+    auth_paths = ContextPaths(home, team_home)
+    service_instance_id = service_instance_id_from_environment()
+    owner_lock = ProcessFileLock(
+        service_owner_lock_path(auth_paths, "sidecar")
+    )
+    try:
+        owner_lock.acquire(timeout=0.0)
+    except TimeoutError as exc:
+        raise RuntimeError("sidecar_process_owner_active") from exc
+    auth_manager = AuthManager(auth_paths)
+    try:
+        if token:
+            auth_manager.configure_token(token)
+        else:
+            auth_manager.get_or_create_token()
+        sidecar = LocalSidecar(home, team_home)
+        hook_ingress = PersistentHookIngress(sidecar)
+    except Exception:
+        owner_lock.release()
+        raise
     startup_triggers: dict[str, Any] = {
         "status": "pending",
         "trigger_name": "service_reconcile",
@@ -209,8 +308,19 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
             )
 
     def route_get(path: str, _payload: dict[str, Any]) -> dict[str, Any]:
+        if path == "/assist/status":
+            return hook_ingress.status()
         if path == "/health":
             base = sidecar.health()
+            hook_governance = hook_ingress.metrics()
+            hook_governance_status = str(hook_governance.get("status", "blocked"))
+            assist_hook_status = (
+                "ready"
+                if hook_governance_status == "running"
+                else "blocked"
+                if hook_governance_status == "blocked"
+                else "draining"
+            )
             (
                 startup,
                 background,
@@ -234,24 +344,82 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
                 )
                 if status in {"partial", "error"}
             ]
+            if assist_hook_status == "blocked":
+                overall_status = "error"
+            elif assist_hook_status == "draining":
+                overall_status = "partial"
+            elif "error" in degraded:
+                overall_status = "error"
+            elif degraded:
+                overall_status = "partial"
+            else:
+                overall_status = str(base.get("status", "ok"))
             return {
                 **base,
                 **sidecar_build_contract_payload(),
-                "status": (
-                    "error"
-                    if "error" in degraded
-                    else "partial"
-                    if degraded
-                    else str(base.get("status", "ok"))
-                ),
+                "service_instance_id": service_instance_id,
+                "service_pid": os.getpid(),
+                "status": overall_status,
                 "startup_triggers": startup,
                 "background_maintenance": background,
                 "fast_artifact_sync": artifact_sync,
                 "context_event_delivery": event_delivery,
+                "assist_hook_runtime": {
+                    "schema": "assist_hook_runtime_health.v1",
+                    "status": assist_hook_status,
+                    "accepting_new_hooks": bool(
+                        hook_governance.get("accepting_new_hooks", False)
+                    ),
+                    "transport": "authenticated_local_http",
+                    "endpoints": [
+                        "/assist/turn-start",
+                        "/assist/event",
+                        "/assist/stop",
+                        "/assist/status",
+                    ],
+                    "host_capabilities": [
+                        host_adapter(agent_name).capability_report()
+                        for agent_name in ("cursor", "codex", "claude-code")
+                    ],
+                    "governance": hook_governance,
+                },
             }
         return {"status": "not_found", "path": path}
 
     def route_post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if path == CONTROL_SHUTDOWN_PATH:
+            service_pid = os.getpid()
+            validate_shutdown_request(
+                payload,
+                expected_service=SIDECAR_SERVICE_NAME,
+                expected_service_instance_id=service_instance_id,
+                expected_service_pid=service_pid,
+            )
+            shutdown_fence = hook_ingress.prepare_shutdown(
+                timeout_seconds=5.0
+            )
+            if shutdown_fence.get("status") != "ready":
+                raise RuntimeError(
+                    str(
+                        shutdown_fence.get(
+                            "reason",
+                            "hook_governance_shutdown_fence_incomplete",
+                        )
+                    )
+                )
+            return shutdown_response_payload(
+                service=SIDECAR_SERVICE_NAME,
+                service_instance_id=service_instance_id,
+                service_pid=service_pid,
+            )
+        if path == "/assist/turn-start":
+            return hook_ingress.handle_native("turn_start", payload)
+        if path == "/assist/event":
+            return hook_ingress.handle_native("observable_event", payload)
+        if path == "/assist/stop":
+            return hook_ingress.handle_native("stop", payload)
+        if path == "/assist/status":
+            return hook_ingress.status(payload)
         if path == "/ready":
             return sidecar.ensure_workspace_ready(payload.get("workspace_path", "."), payload.get("user_id_hint", ""))
         if path == "/setup":
@@ -356,21 +524,74 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
             )
         return {"status": "not_found", "path": path}
 
-    server = SidecarHTTPServer((host, port), JsonHandler)
-    server.auth_manager = AuthManager(auth_paths)  # type: ignore[attr-defined]
+    try:
+        server = SidecarHTTPServer((host, port), JsonHandler)
+    except Exception:
+        ingress_stopped = hook_ingress.close()
+        if ingress_stopped:
+            owner_lock.release()
+        else:
+            threading.Thread(
+                target=_release_owner_after_workers_stop,
+                args=(hook_ingress, (), owner_lock),
+                name="shared-context-sidecar-bind-owner-release",
+                daemon=True,
+            ).start()
+        raise
+    server.hook_ingress = hook_ingress
+    server.process_owner_lock = owner_lock
+    server.auth_manager = auth_manager  # type: ignore[attr-defined]
+    server.service_instance_id = service_instance_id  # type: ignore[attr-defined]
     server.route_get = route_get  # type: ignore[attr-defined]
     server.route_post = route_post  # type: ignore[attr-defined]
-    threading.Thread(target=run_background_worker, name="shared-context-background-maintenance", daemon=True).start()
-    threading.Thread(
-        target=run_context_event_worker,
-        name="shared-context-durable-event-delivery",
-        daemon=True,
-    ).start()
-    threading.Thread(
-        target=run_fast_artifact_sync_worker,
-        name="shared-context-fast-artifact-sync",
-        daemon=True,
-    ).start()
+    shutdown_schedule_lock = threading.Lock()
+    shutdown_scheduled = threading.Event()
+
+    def after_response(path: str, result: dict[str, Any]) -> None:
+        if path != CONTROL_SHUTDOWN_PATH:
+            return
+        validate_shutdown_response(
+            result,
+            expected_service=SIDECAR_SERVICE_NAME,
+            expected_service_instance_id=service_instance_id,
+            expected_service_pid=os.getpid(),
+        )
+        with shutdown_schedule_lock:
+            if shutdown_scheduled.is_set():
+                return
+            shutdown_scheduled.set()
+            threading.Thread(
+                target=server.shutdown,
+                name="shared-context-sidecar-control-shutdown",
+                daemon=True,
+            ).start()
+
+    server.after_response = after_response  # type: ignore[attr-defined]
+    server.owned_worker_threads.extend(
+        (
+            threading.Thread(
+                target=run_background_worker,
+                name="shared-context-background-maintenance",
+                daemon=True,
+            ),
+            threading.Thread(
+                target=run_context_event_worker,
+                name="shared-context-durable-event-delivery",
+                daemon=True,
+            ),
+            threading.Thread(
+                target=run_fast_artifact_sync_worker,
+                name="shared-context-fast-artifact-sync",
+                daemon=True,
+            ),
+        )
+    )
+    try:
+        for worker in server.owned_worker_threads:
+            worker.start()
+    except Exception:
+        server.server_close()
+        raise
     return server
 
 
@@ -460,7 +681,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     server = make_sidecar_server(args.host, args.port, Path(args.home) if args.home else None, Path(args.team_home) if args.team_home else None, args.token)
     print(json.dumps({"status": "serving", "mode": "sidecar", "host": args.host, "port": args.port}, ensure_ascii=False), flush=True)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
     return 0
 
 

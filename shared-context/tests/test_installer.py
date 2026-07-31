@@ -9,11 +9,15 @@ from shared_context.cli import cli_runtime_error_result, main as cli_main
 from shared_context.central.public_project_work import PublicProjectWorkStore
 from shared_context.contracts.paths import ContextPaths
 from shared_context.installer import (
+    CODEX_ADDITIONAL_CONTEXT_LIMIT,
     CODEX_HOOK_DESCRIPTION,
+    CODEX_HOOK_EVENTS,
     CURSOR_HOOK_EVENTS,
     SHARED_CONTEXT_HOOK_MODULE,
+    SHARED_CONTEXT_HOOK_TIMEOUT_SECONDS,
     SHARED_CONTEXT_MCP_MODULE,
     install_all_agent_mcp,
+    install_codex_hooks,
     install_cursor_hooks,
     install_codex_mcp_config,
     install_cursor_mcp,
@@ -124,6 +128,7 @@ def test_install_all_agent_mcp_registers_cursor_codex_and_claude_code(tmp_path: 
     assert cursor_config["mcpServers"]["shared-context"]["command"] == mcp_python_command()
     assert cursor_config["mcpServers"]["shared-context"]["args"] == ["-m", SHARED_CONTEXT_MCP_MODULE]
     assert cursor_config["mcpServers"]["shared-context"]["env"]["SHARED_CONTEXT_HOME"] == str(home / ".shared-context")
+    assert cursor_config["mcpServers"]["shared-context"]["env"]["SHARED_CONTEXT_TEAM_HOME"] == str(home / ".shared-context" / "team-broker")
     assert cursor_config["mcpServers"]["shared-context"]["env"]["SHARED_CONTEXT_TEAM_ENV_FILE"] == str(shared_context_team_env_file())
     assert cursor_config["mcpServers"]["shared-context"]["env"]["SHARED_CONTEXT_ENV_FILE"] == str(shared_context_env_file())
     assert claude_config["mcpServers"]["shared-context"]["command"] == mcp_python_command()
@@ -135,6 +140,8 @@ def test_install_all_agent_mcp_registers_cursor_codex_and_claude_code(tmp_path: 
     cursor_hooks = json.loads((home / ".cursor" / "hooks.json").read_text(encoding="utf-8"))
     codex_hooks = json.loads((home / ".codex" / "hooks.json").read_text(encoding="utf-8"))
     assert SHARED_CONTEXT_HOOK_MODULE in cursor_hooks["hooks"]["beforeSubmitPrompt"][0]["command"]
+    assert str(home / ".shared-context") in cursor_hooks["hooks"]["beforeSubmitPrompt"][0]["command"]
+    assert cursor_hooks["hooks"]["beforeSubmitPrompt"][0]["timeout"] == SHARED_CONTEXT_HOOK_TIMEOUT_SECONDS
     assert SHARED_CONTEXT_HOOK_MODULE in cursor_hooks["hooks"]["afterAgentResponse"][0]["command"]
     assert str(workspace) not in cursor_hooks["hooks"]["beforeSubmitPrompt"][0]["command"]
     assert SHARED_CONTEXT_HOOK_MODULE in cursor_hooks["hooks"]["afterFileEdit"][0]["command"]
@@ -146,14 +153,138 @@ def test_install_all_agent_mcp_registers_cursor_codex_and_claude_code(tmp_path: 
     assert codex_hooks["description"] == CODEX_HOOK_DESCRIPTION
     assert "version" not in codex_hooks
     assert SHARED_CONTEXT_HOOK_MODULE in codex_hooks["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+    assert str(home / ".shared-context") in codex_hooks["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+    assert codex_hooks["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"] == SHARED_CONTEXT_HOOK_TIMEOUT_SECONDS
     assert str(workspace) not in codex_hooks["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
     assert SHARED_CONTEXT_HOOK_MODULE in codex_hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"]
     assert SHARED_CONTEXT_HOOK_MODULE in codex_hooks["hooks"]["Stop"][0]["hooks"][0]["command"]
-    assert sorted(codex_hooks["hooks"]) == ["SessionStart", "Stop", "UserPromptSubmit"]
-    assert "PostToolUse" not in codex_hooks["hooks"]
-    assert "PreToolUse" not in codex_hooks["hooks"]
+    assert SHARED_CONTEXT_HOOK_MODULE in codex_hooks["hooks"]["SessionEnd"][0]["hooks"][0]["command"]
+    assert SHARED_CONTEXT_HOOK_MODULE in codex_hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert SHARED_CONTEXT_HOOK_MODULE in codex_hooks["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+    assert sorted(codex_hooks["hooks"]) == sorted(CODEX_HOOK_EVENTS)
+    for event in ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse"):
+        assert (
+            codex_hooks["hooks"][event][-1]["hooks"][0]["additionalContextLimit"]
+            == CODEX_ADDITIONAL_CONTEXT_LIMIT
+        )
     assert "PermissionRequest" not in codex_hooks["hooks"]
+    codex_install = next(
+        item for item in result["results"] if item["target"] == "codex-hooks"
+    )
+    assert codex_install["trust_review_required"] is True
+    assert codex_install["trust_review_entry"] == "/hooks"
     assert not (home / ".claude" / "settings.json").exists()
+
+
+def test_install_all_keeps_agent_config_home_separate_from_state_roots(
+    tmp_path: Path,
+) -> None:
+    agent_home = tmp_path / "agent-home"
+    shared_home = tmp_path / "state" / "owner"
+    team_home = tmp_path / "state" / "central"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    install_all_agent_mcp(
+        workspace,
+        agent_home=agent_home,
+        shared_home=shared_home,
+        team_home=team_home,
+    )
+
+    cursor_config = json.loads(
+        (agent_home / ".cursor" / "mcp.json").read_text(encoding="utf-8")
+    )
+    claude_config = json.loads(
+        (workspace / ".mcp.json").read_text(encoding="utf-8")
+    )
+    codex_config = (agent_home / ".codex" / "config.toml").read_text(
+        encoding="utf-8"
+    )
+    cursor_hooks = json.loads(
+        (agent_home / ".cursor" / "hooks.json").read_text(encoding="utf-8")
+    )
+    codex_hooks = json.loads(
+        (agent_home / ".codex" / "hooks.json").read_text(encoding="utf-8")
+    )
+
+    for config in (cursor_config, claude_config):
+        env = config["mcpServers"]["shared-context"]["env"]
+        assert env["SHARED_CONTEXT_HOME"] == str(shared_home.resolve())
+        assert env["SHARED_CONTEXT_TEAM_HOME"] == str(team_home.resolve())
+    assert (
+        f"SHARED_CONTEXT_HOME = {json.dumps(str(shared_home.resolve()))}"
+        in codex_config
+    )
+    assert (
+        f"SHARED_CONTEXT_TEAM_HOME = {json.dumps(str(team_home.resolve()))}"
+        in codex_config
+    )
+    cursor_commands = [
+        item["command"]
+        for handlers in cursor_hooks["hooks"].values()
+        for item in handlers
+    ]
+    codex_commands = [
+        nested["command"]
+        for groups in codex_hooks["hooks"].values()
+        for group in groups
+        for nested in group["hooks"]
+    ]
+    for command in cursor_commands + codex_commands:
+        assert str(shared_home.resolve()) in command
+        assert str(agent_home / ".shared-context") not in command
+    assert (shared_home / "config.json").exists()
+
+
+def test_cli_mcp_install_propagates_explicit_state_roots(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    agent_home = tmp_path / "agent-home"
+    shared_home = tmp_path / "state" / "owner"
+    team_home = tmp_path / "state" / "central"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: agent_home)
+
+    code = cli_main(
+        [
+            "--home",
+            str(shared_home),
+            "--team-home",
+            str(team_home),
+            "mcp",
+            "install",
+            "--target",
+            "all",
+            "--workspace-path",
+            str(workspace),
+        ]
+    )
+    capsys.readouterr()
+
+    assert code == 0
+    cursor_config = json.loads(
+        (agent_home / ".cursor" / "mcp.json").read_text(encoding="utf-8")
+    )
+    env = cursor_config["mcpServers"]["shared-context"]["env"]
+    assert env["SHARED_CONTEXT_HOME"] == str(shared_home.resolve())
+    assert env["SHARED_CONTEXT_TEAM_HOME"] == str(team_home.resolve())
+    cursor_hooks = json.loads(
+        (agent_home / ".cursor" / "hooks.json").read_text(encoding="utf-8")
+    )
+    codex_hooks = json.loads(
+        (agent_home / ".codex" / "hooks.json").read_text(encoding="utf-8")
+    )
+    assert str(shared_home.resolve()) in (
+        cursor_hooks["hooks"]["beforeSubmitPrompt"][0]["command"]
+    )
+    assert str(shared_home.resolve()) in (
+        codex_hooks["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+    )
+    assert (shared_home / "config.json").exists()
 
 
 def test_install_all_agent_hooks_are_idempotent(tmp_path: Path, monkeypatch) -> None:
@@ -210,7 +341,7 @@ def test_install_cursor_hooks_prunes_old_noisy_shared_context_events(tmp_path: P
     assert hooks["postToolUse"] == [{"command": "python keep-me.py"}]
 
 
-def test_install_codex_hooks_prunes_old_tool_shared_context_events(tmp_path: Path, monkeypatch) -> None:
+def test_install_codex_hooks_upserts_final_tool_events_and_preserves_others(tmp_path: Path, monkeypatch) -> None:
     home = tmp_path / "home"
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -245,11 +376,99 @@ def test_install_codex_hooks_prunes_old_tool_shared_context_events(tmp_path: Pat
 
     assert data["description"] == CODEX_HOOK_DESCRIPTION
     assert "version" not in data
-    assert "PreToolUse" not in hooks
-    assert hooks["PostToolUse"] == [{"hooks": [{"type": "command", "command": "python keep-me.py"}]}]
+    assert sum(
+        SHARED_CONTEXT_HOOK_MODULE in item["hooks"][0]["command"]
+        for item in hooks["PreToolUse"]
+    ) == 1
+    assert sum(
+        SHARED_CONTEXT_HOOK_MODULE in item["hooks"][0]["command"]
+        for item in hooks["PostToolUse"]
+    ) == 1
+    assert {"hooks": [{"type": "command", "command": "python keep-me.py"}]} in hooks["PostToolUse"]
     assert SHARED_CONTEXT_HOOK_MODULE in hooks["UserPromptSubmit"][0]["hooks"][0]["command"]
     assert SHARED_CONTEXT_HOOK_MODULE in hooks["SessionStart"][0]["hooks"][0]["command"]
+    assert SHARED_CONTEXT_HOOK_MODULE in hooks["SessionEnd"][0]["hooks"][0]["command"]
     assert SHARED_CONTEXT_HOOK_MODULE in hooks["Stop"][0]["hooks"][0]["command"]
+
+
+def test_install_codex_hooks_preserves_third_party_siblings_in_same_group(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / ".codex" / "hooks.json"
+    path.parent.mkdir(parents=True)
+    shared = {
+        "type": "command",
+        "command": f"python -m {SHARED_CONTEXT_HOOK_MODULE} --agent codex",
+    }
+    third_party = {"type": "command", "command": "python third-party.py"}
+    path.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {"matcher": ".*", "hooks": [shared, third_party]}
+                    ],
+                    "LegacyEvent": [
+                        {"hooks": [shared, third_party]}
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    install_codex_hooks(path, agent_home=tmp_path / "home")
+    hooks = json.loads(path.read_text(encoding="utf-8"))["hooks"]
+
+    assert any(third_party in group["hooks"] for group in hooks["PreToolUse"])
+    assert sum(
+        SHARED_CONTEXT_HOOK_MODULE in nested.get("command", "")
+        for group in hooks["PreToolUse"]
+        for nested in group["hooks"]
+    ) == 1
+    assert hooks["LegacyEvent"] == [{"hooks": [third_party]}]
+
+
+def test_install_codex_hooks_preserves_third_party_description(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / ".codex" / "hooks.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {
+                "description": "company-wide hook policy",
+                "hooks": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    install_codex_hooks(path, agent_home=tmp_path / "home")
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["description"] == "company-wide hook policy"
+
+
+def test_install_codex_hooks_replaces_known_owned_description(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / ".codex" / "hooks.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {
+                "description": "shared-context lifecycle hooks",
+                "hooks": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    install_codex_hooks(path, agent_home=tmp_path / "home")
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["description"] == CODEX_HOOK_DESCRIPTION
 
 
 def test_install_all_agent_cleans_old_default_claude_user_hooks(tmp_path: Path, monkeypatch) -> None:

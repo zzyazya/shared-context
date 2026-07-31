@@ -3,6 +3,12 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from ..version import __version__
+from .assist_public_work import (
+    ASSIST_PUBLIC_PROJECT_WORK_DELTA_REQUEST_SCHEMA,
+    ASSIST_PUBLIC_PROJECT_WORK_DELTA_RESPONSE_SCHEMA,
+    PUBLIC_WORK_CONTINUATION_SCHEMA,
+    WORK_VIEW_TOKEN_SCHEMA,
+)
 from .design_member import DESIGN_MEMBER_READ_CONTRACT_VERSION
 from .generated_read import (
     CANONICAL_GENERATED_EXACT_READ_RESPONSE_VERSION,
@@ -11,11 +17,15 @@ from .handbook import (
     CENTRAL_USER_HANDBOOK_INDEX_VERSION,
     USER_HANDBOOK_READ_SELECTOR_VERSION,
 )
+from .service_control import (
+    SERVICE_SHUTDOWN_REQUEST_SCHEMA,
+    SERVICE_SHUTDOWN_RESPONSE_SCHEMA,
+)
 
 
 BROKER_SERVICE_NAME = "shared-context-broker"
 BROKER_SERVICE_CONTRACT = "shared_context_broker_http.v1"
-BROKER_BUILD_CONTRACT = "shared_context_clean_cutover.v2"
+BROKER_BUILD_CONTRACT = "shared_context_clean_cutover.v4"
 BROKER_LLM_DOCTOR_CONTRACT = "central_llm_doctor.v1"
 
 # These are the contracts a Sidecar from this build can safely speak.  The
@@ -40,6 +50,44 @@ BROKER_SCHEMA_VERSIONS: dict[str, str] = {
     "authenticated_endpoints": "authenticated_endpoints.v3",
     "user_owner_sync": "user_owner_sync.v1",
     "central_steward": "central_steward.v2",
+    "public_project_work_control": "public_project_work_control.v1",
+    "public_project_work_index": "public_project_work_index.v1",
+    "public_project_work_projection": "public_project_work_projection.v1",
+    "public_project_work_catalog_transaction": (
+        "public_project_work_catalog_transaction.v1"
+    ),
+    "public_project_work_contribution_command": (
+        "public_project_work_contribution_command.v1"
+    ),
+    "public_project_work_verification_command": (
+        "public_project_work_verification_command.v1"
+    ),
+    "public_project_work_participation_command": (
+        "public_project_work_participation_command.v1"
+    ),
+    "public_project_work_application_receipt": (
+        "public_project_work_application_receipt.v1"
+    ),
+    "public_project_work_participation_preview": (
+        "public_project_work_participation_preview.v1"
+    ),
+    "public_project_work_catalog_proposal": (
+        "public_project_work_catalog_proposal.v1"
+    ),
+    "public_project_work_selector": "public_project_work_selector.v1",
+    "public_project_work_target_selector": (
+        "public_project_work_target_selector.v1"
+    ),
+    "assist_public_project_work_delta_request": (
+        ASSIST_PUBLIC_PROJECT_WORK_DELTA_REQUEST_SCHEMA
+    ),
+    "assist_public_project_work_delta_response": (
+        ASSIST_PUBLIC_PROJECT_WORK_DELTA_RESPONSE_SCHEMA
+    ),
+    "work_view_token": WORK_VIEW_TOKEN_SCHEMA,
+    "public_work_continuation": PUBLIC_WORK_CONTINUATION_SCHEMA,
+    "service_shutdown_request": SERVICE_SHUTDOWN_REQUEST_SCHEMA,
+    "service_shutdown_response": SERVICE_SHUTDOWN_RESPONSE_SCHEMA,
 }
 
 BROKER_HEALTH_HTTP_TIMEOUT_SECONDS = 1.5

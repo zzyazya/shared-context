@@ -1,6 +1,6 @@
 # shared-context 实现 Review
 
-> Review 日期：2026-07-28
+> Review 日期：2026-07-30
 > Review 范围：公共治理底座、Route 1、Design Route、User Distillation Route、Public Project Work Progress Route，以及它们的中央服与使用端闭环
 > 文档用途：说明当前产品能力、工程边界与验收口径。
 
@@ -8,18 +8,21 @@
 
 公共事件与 Route 框架、Conversation Governance Runtime、Generated Asset Repository / Proposal Engine、Artifact Registry、Governed Scope Directory、Route 1、Design Route、User Distillation Route 和 Public Project Work Progress Route 使用同一套身份、权限、版本、任务与回执契约。
 
-`public_project_work_progress` 的 Route、后台抽取、Control Store、Contribution / Verification、Note / Feature 派生和专用查询基座已经实现，但本轮真实 Agent 测试推翻了“完整产品已经验收”的旧结论：客户端无法消费现有复杂 MCP 写 schema，也没有原子批量 Catalog application command，因此从自然语言正式建立任务的关键链路未完成。P0 / P1 / P2 仍只表示内部依赖和评审顺序，不据此发布中间产品；后续直接 clean cutover 到六工具 Application Command 最终面，不保留现有两工具写入口的兼容 reader、别名、双写或 feature flag。
+`public_project_work_progress` 的 Route、后台抽取、Control Store、Contribution / Verification、Note / Feature 派生、专用查询和六工具 Application Command 最终面已经 clean cutover；整批 Catalog 由一个 expected revision 和一个事务原子提交。使用端进一步完成了 Hook → persistent Sidecar → Assist Ticket → `assist_checkpoint.v2` request / `assist_checkpoint_result.v3` response → Consumption Kernel → 四 Route Adapter → Cross Route Evidence Composer → Notification Decision 的唯一链路，并补齐授权 Source Collector / Composer。当前没有为了开发顺序保留的中间产品、旧 schema reader、双写、别名、feature flag 或第二 writer。
+
+实现完成不等于真实环境的产品验收已经闭合。`assist_checkpoint.v2`、Route 1 typed guidance、Route 2 real delta / reported conflict、Cross Route Composer、网络总预算、Sidecar 单 owner 与 Hook ingress lease 已通过定向测试、MCP / Hook / End-to-End、原四条 Route 回归和发布级完整回归，工程自动化验收已闭合。当前剩余工作只是真实 Host 与真实协作场景的产品验收：Cursor Host Probe、Claude Code Host Probe、最新安装服务上的 Codex Stop continuation、全新 Agent 黑盒体验和多人 public project 体验。
 
 ## 2. 用户现在得到什么
 
 | 能力 | 当前结果 |
 |---|---|
-| 项目上下文资产 | Agent 可以发现当前项目中真正有用的 rules、skills、workflows、Agent assets 和 project tooling；本地优先使用原生文件工具，中央只登记安全 Manifest 与索引。 |
-| 设计演进 | 从受控聊天投影与可信 Artifact 变更中维护产品、技术和美术持久设计对象，回答“当前方案是什么、为什么这样设计、某模块为什么改变”。 |
+| 项目上下文资产 | Agent 可以发现当前项目中真正有用的 Project / Cursor Rule、Workflow、Codex / Cursor / Project Skill、Context Note / Asset；文件、模块、阶段等适用 fence 通过后，消费端直接形成步骤、前置条件、检查项和 action delta。本地优先使用原生文件工具，中央只登记安全 Manifest 与索引。 |
+| 设计演进 | 从受控聊天投影与可信 Artifact 变更中维护产品、技术和美术持久设计对象，回答“当前方案是什么、为什么这样设计、某模块为什么改变”；Design Watch 只返回可复核 revision 的真实语义 Delta，Agent 报告的代码事实还要经 Sidecar 重新读取正式依据才形成冲突。 |
 | 用户蒸馏 | 将 owner 的工作术语、判断框架、领域方法和协作约定沉淀为可修订、默认团队可见的独立卡片；关闭 Route 3 权限即可统一关闭非 owner 消费。 |
-| 公共项目工作进度 | Route 内部治理和只读查询基座可用，但前台任务初始化 / 显式提交 / Participation 的 MCP 产品 schema 尚未通过真实 Agent 黑盒验收，当前不能宣称完整。目标最终面围绕 public project 的 Feature / Work Package 提供原子 Catalog、Contribution、Verification、Participation 与 exact query/read。 |
+| 公共项目工作进度 | 围绕 public project 的 Workstream / Feature / Work Package 提供原子 Catalog、Contribution、Verification、Participation、exact query/read、三层 Focus、Work Pulse 和 Completion Gate；自动化契约与事务验收已通过，仍需真实多人场景校准体验。 |
 | 跨 Agent / 跨设备 | Cursor、Codex、Claude Code 共用稳定 Source / Artifact / Generated Asset 身份；中央以权限过滤后的 catalog、change feed、exact revision 和 receipt 收敛。 |
 | 按需使用 | 搜索先做权限与工程候选过滤，再在小候选集内判断；读取固定到 exact revision、hash、scope 和 grant，不把整库内容注入 Agent。 |
+| 低压力主动辅助 | Agent 在关键检查点提交有界任务声明；Sidecar 复用 Context Lease，只在动作价值成立时消费。跨 Route 只比较显式可比较事实，不从文本猜冲突；用户可见性由独立 Notification Decision 和任务级 AttentionPolicy 控制，静音不删除 Agent 上下文。 |
 
 治理端允许慢、允许合并高频机会事件，也允许在预算恢复后继续；使用端只读取已经提交并建立索引的版本，不等待后台重新治理。
 
@@ -29,18 +32,19 @@
 
 事件只描述“发生了什么”，不携带 Route 动作。`EventDefinitionRegistry` 统一事件名、schema、隐私分类和 producer authority，`RouteRegistry` 负责订阅，Dispatcher 不引用具体 Route。
 
-窗口长时静默是通用事实 `agent_window_long_silence_observed.v3`。Window Runtime v9 默认在可靠窗口静默 1800 秒后产生，持续静默最多每 21600 秒重复一次，只在最近活动后的 24 小时 horizon 内生产；之后由低频 `service_reconcile` 补偿。Sidecar 默认每 300 秒做一次轻量检查，但 timer tick 不是 ContextEvent。长静默必须携带 payload 外的 durable producer authority；generic emit 即使伪造完整 payload 也会被拒绝。Dispatcher 在派发前和 Route 执行期间持续复核 claim、lease、窗口 generation、workspace 与 payload facts，任一变化都禁止后续提交。
+窗口长时静默是通用事实 `agent_window_long_silence_observed.v4`。Window Runtime v11 默认在可靠窗口静默 1800 秒后产生，持续静默最多每 21600 秒重复一次，只在最近活动后的 24 小时 horizon 内生产；之后由低频 `service_reconcile` 补偿。Sidecar 默认每 300 秒做一次轻量检查，但 timer tick 不是 ContextEvent。窗口和 session reliability 只接受生产入口显式传入的布尔 `true`；缺字段、字符串或其它 truthy 值一律不能被推断为可靠。每个可靠窗口绑定单调 Conversation Inbox checkpoint；长静默 authority 固定窗口 episode、Inbox ref/high watermark、activity generation、silence period 和 facts digest，只授权读取该窗口截至冻结游标的切片。authority 位于 payload 外，generic emit 即使伪造完整 payload 也会被拒绝；Dispatcher 在派发前和 Route 执行期间持续复核 claim、lease 与全部冻结事实，任一变化都禁止后续提交。
 
-已经准入且 retry_at 到期的任务不靠伪造事件恢复。公共维护循环通过 `RouteRegistry.durable_work_routes()` 找到实现 `drain_due_work()` 的 Design / User / Progress Route，按持久 workspace 公平游标，在 Window background admission、policy 与 lease fence 下直接 drain；不写伪造 ContextEvent，也不使用事件节流代替 durable retry。各 Route 仍独立决定 history reconcile、绑定材料、projection 和 LLM 的准入；durable drain、长静默与 `service_reconcile` 共用最多 300 秒 deadline，deadline 到达后显式返回 deferred workspace / route。Route 1 不实现该可选接口。
+已经准入且 retry_at 到期的任务不靠伪造事件恢复。公共维护循环通过 `RouteRegistry.durable_work_routes()` 找到实现 `drain_due_work()` 的 Design / User / Progress Route，按持久 workspace 公平游标，在 Window background admission、policy 与 lease fence 下直接 drain；不写伪造 ContextEvent，也不使用事件节流代替 durable retry。Design / User / Progress 均声明 window partition aware：公共 scheduler 只把可靠 active / unknown 的精确 origin window 作为排除集传入 due / claim，其他窗口与保守历史 / detached work 继续；处理期间该 origin 重活跃时，Runtime 原子归还其尚未提交的 Projection batch，并保留已落盘 Route stage。精确 origin 解析、guard 绑定和任务分组统一由 `plugin/route_window_partition.py` 提供，Route 不再各自复制。无法归窗的匿名 operation liveness unknown 与未采用该能力的 Route 仍按 workspace fail-closed。各 Route 仍独立决定 history reconcile、绑定材料、projection 和 LLM 的准入；durable drain、长静默与 `service_reconcile` 共用最多 300 秒 deadline，deadline 到达后显式返回 deferred workspace / route。Route 1 不实现 durable 接口；Progress 使用 240 秒时间片和 125 秒最小启动余量，并与 Design / User 一样只排除当前可靠 active / unknown 的精确 origin window。
 
-window identity 不包含 cwd，同一窗口可关联多个 workspace；observed-order CAS 阻止乱序 start 覆盖新 terminal。可靠 active 超过 2 小时只会转为 unknown，不会按 TTL 假装 idle；普通匿名活动保守抑制 4 小时，匿名 operation start 永久 fail-closed。用户可通过 `inspect -> exact target + generation -> confirm -> status` 显式确认崩溃窗口已经结束；known-active 不可清除，确认与 durable receipt 在同一事务提交并写审计。
+window identity 不包含 cwd，同一窗口可关联多个 workspace；observed-order CAS 阻止乱序 start 覆盖新 terminal。可靠窗口重新活跃只失效该窗口旧 generation 的静默 claim / 未提交 Projection，不暂停 sibling window；可靠 active 超过 2 小时只会转为 unknown，不会按 TTL 假装 idle。普通匿名活动保守抑制 4 小时，匿名 operation start 永久对 workspace fail-closed。用户可通过 `inspect -> exact target + generation -> confirm -> status` 显式确认崩溃窗口已经结束；known-active 不可清除，确认与 durable receipt 在同一事务提交并写审计。
 
 ### 3.2 Conversation Governance Runtime
 
-公共 Runtime 的控制库使用 `conversation_governance.v7`，统一提供 Route-neutral preview 与由 projection profile 注册的 Route-owned triage，并提供：
+公共 Runtime 的控制库使用 `conversation_governance.v8`，统一提供 Route-neutral preview 与由 projection profile 注册的 Route-owned triage，并提供：
 
 - 稳定 Source Catalog、受保护 locator vault 和 authenticated attribution；
 - Route 独立 projection profile、consumer binding、cursor 和 processed outcome；
+- 不可变 `window_governance_slices`，把 origin window、activity generation、Inbox cursor upper bound 和 work episode 传播到 Projection 与 durable task；
 - adoption、backfill、catch-up、incremental、coverage 与 source unavailable 状态；
 - 批处理、预算、任务 lease、过期回收、WAL、processing unit 和 Effect receipt；
 - 当前窗口 `conversation_inbox.v3` 与跨 Agent Resolver；user role 仅接收 `input_origin=user_authored`，产品内部推荐、系统注入与 connector / agent 生成输入在持久化前拒绝；失败不推进 cursor，重放不重复副作用。
@@ -50,6 +54,8 @@ Design 首次接管最近 30 天的可靠历史；User Distillation 首次接管
 跨 Agent 历史发现按 Resolver 注册顺序使用持久候选游标，每次最多解析 200 个 transcript；首个有界页面完成 bootstrap，未穷尽时一小时后续页，穷尽后每 24 小时低频发现新来源。普通交互事件只写 marker / durable pending，不枚举历史也不运行治理 LLM；两次 discovery 之间的 reconcile 只刷新已绑定来源和 Hook Inbox。
 
 同一真实会话可能同时由 native transcript 与 Hook Inbox 提供。公共 Runtime 只在 `logical_conversation_identity_refs` 中可信的 opaque `native_transcript / session / window` ref 相等时把跨 surface 记录折叠为一个逻辑会话 cluster；source metadata 固定记录 `logical_conversation_cluster_ref`、`logical_conversation_cluster_basis`、`logical_conversation_cross_surface_verified` 与 `logical_conversation_cluster_alias_refs`。User projection / evidence 的 `cluster_id` 只取 opaque canonical cluster，并携带 `cluster_alias_refs`，不携带原始 transcript、session、window 或路径。可靠关联晚于 Evidence 时，Runtime 写入 owner + workspace + Route 隔离的 durable `logical_cluster_repairs`，User Store 原子重映射 alias cluster、重算卡片门槛并幂等完成；它不做全局内容去重，因此相同表达发生在两个独立任务时仍保留两次真实观察。
+
+同一 logical cluster 的历史工程 chunk 共用一个 durable work episode；chunk、Admission safe slice 或重复静默都不能虚增 Route 3 的独立 Evidence 数量。在线 episode 由 activity generation + silence period 确定，历史 episode 由 cluster + source generation 确定，当前不声称已按语义切分真实工作阶段。Route 2/3 先在本 endpoint 收敛再上传：Design 将 Window Projection 的 Admission stage 持久化，再按 governed object / matched resource keyed lease 基于最新 head 提交本机 Note revision CAS 与 Proposal；User 将 durable episode boundary 的 Evidence 按 candidate/card keyed lease 做集合并集、Deep 和 revision CAS 后提交。中央只处理跨 endpoint canonical 合并，不替代本机跨窗口聚合。
 
 policy 或 adoption epoch 变化会在一个事务中取消旧 pending / retryable / running task；commit 前再次复核 epoch。terminal、expired 或 cancelled task 清空 projection payload，Inbox 与投影 retention 由 Sidecar 后台主动维护，不依赖新的 capture 事件。
 
@@ -85,7 +91,7 @@ Design Note 和用户知识卡是不可由外部文件重建的正式生成资�
 
 User Distillation 的 `owner-confirmed` 只是一项可选审阅事实，不是正式化或消费门槛。完整展示的隐性工作流或多个独立 work episode 中重复出现的模式可以形成 `inferred` 卡；formal + clean exact revision 在 `distill_enabled=true` 时自动发布到 owner-team Handbook，关闭后非 owner 搜索与读取立即失效。
 
-中央 Generated 事实统一位于 `resources/generated/{canonical_resource_id}/manifest.json`、`heads.json`、`revisions/*` 与 `revision-access/*`；根级 `resources/{id}.json` 只属于通用 Context Resource，不存在 Generated 兼容读取。通用 Resource、Artifact cview、Generated Design 与 User Knowledge 分别使用 Generic immutable `acl_search.sqlite3`、Artifact SQLite postings、`indexes/generated-route-search/design_thinking/*` 和 `indexes/user-handbook/generations/{generation}/postings.sqlite3` 四套隔离的召回平面；索引不是权限事实源。Generic 搜索唯一 schema 为 `central_search.v9`，Design Generated 唯一 schema 为 `generated_route_search.v9`；二者都使用校验完整后原子切换的 immutable generation，不读旧 pointer / generation。所有持久索引共用 64 terms/document、16 terms/field 的稀疏契约：中文无单字和任意 5～8 字子串，只保留完整短词与 2/3/4-gram；英文只保留完整 token；一级召回只展开标题、tag、intent、问题类型和 object/module key 等强字段，summary / examples / applicability / 正文摘录仅用于展示与二次排序。Generic、Artifact、Generated、Handbook 都把 posting 与 permission partition 拆开，新增权限不复制词元。Generic v9 在授权 resource partition 内执行 `240 + 1` 有界 postings 查询，隐藏资源既不占候选预算也不进入 hit count，候选再按当前 Manifest ACL 复核。Generated v9 的 workspace / project 查询只访问 `required_governed_scope_refs` 对应的 `scope:{ref}:acl:{version}:lifecycle:{epoch}` partitions，不从全局 shared 召回其它项目后再过滤；generation 只保留 active + 最近两个旧版本。Artifact、Generated 和 Handbook 的共享 scope partitions 都包含 scope ref、当前 ACL version 与 lifecycle epoch，旧授权 partition 不会挤占当前授权的 256 candidate 窗口。所有 query 入口统一限制原始 query 最多 2000 字符、工作词最多 24 个；durable audit / diagnostic 只保存 `query_hash`（`sha256:` + 64 位十六进制）、`query_length`、`term_count`，不保存 raw query。Design Generated 与 Handbook 全请求固定 256 candidate budget，并回显授权分区内的 scanned、total hint 与 `truncated`，候选返回前仍复核当前 canonical head、revision/hash、grant 与 scope。Handbook v11 由 `indexes/user-handbook/state.json` 指向全局 generation，每个 `latest_owner / latest_owner_confirmed / active latest_shared` 当前 exact revision 独立形成一个 `hdoc`，并索引人物差异和跨项目适用场景；来源案例只作展示，不进入一级召回词。共享查询使用带 ACL version 与 lifecycle epoch 的 owner-team partitions，返回前还复核 Route 3 权限。历史 revision 不进索引，但未删除时仍可 exact-read；本机 Handbook v6 由 Sidecar 直接查询，不经过中央 HTTP。
+中央 Generated 事实统一位于 `resources/generated/{canonical_resource_id}/manifest.json`、`heads.json`、`revisions/*` 与 `revision-access/*`；根级 `resources/{id}.json` 只属于通用 Context Resource，不存在 Generated 兼容读取。通用 Resource、Artifact cview、Generated Design 与 User Knowledge 分别使用 Generic immutable `acl_search.sqlite3`、Artifact SQLite postings、`indexes/generated-route-search/design_thinking/*` 和 `indexes/user-handbook/generations/{generation}/postings.sqlite3` 四套隔离的召回平面；索引不是权限事实源。Generic 搜索唯一 schema 为 `central_search.v9`，Design Generated 唯一 schema 为 `generated_route_search.v9`；二者都使用校验完整后原子切换的 immutable generation，不读旧 pointer / generation。所有持久索引共用 64 terms/document、16 terms/field 的稀疏契约：中文无单字和任意 5～8 字子串，只保留完整短词与 2/3/4-gram；英文只保留完整 token。一级召回以标题、tag、intent、问题类型和 object/module key 等强字段为主；Artifact 还索引 Central Steward 的 summary、examples、recommend reason 与 applicability，使治理增强词能够进入候选召回，正文摘录仍只用于展示和二次排序。Generic、Artifact、Generated、Handbook 都把 posting 与 permission partition 拆开，新增权限不复制词元。Generic v9 在授权 resource partition 内执行 `240 + 1` 有界 postings 查询，隐藏资源既不占候选预算也不进入 hit count，候选再按当前 Manifest ACL 复核。Generated v9 的 workspace / project 查询只访问 `required_governed_scope_refs` 对应的 `scope:{ref}:acl:{version}:lifecycle:{epoch}` partitions，不从全局 shared 召回其它项目后再过滤；generation 只保留 active + 最近两个旧版本。Artifact、Generated 和 Handbook 的共享 scope partitions 都包含 scope ref、当前 ACL version 与 lifecycle epoch，旧授权 partition 不会挤占当前授权的 256 candidate 窗口。所有 query 入口统一限制原始 query 最多 2000 字符、工作词最多 24 个；durable audit / diagnostic 只保存 `query_hash`（`sha256:` + 64 位十六进制）、`query_length`、`term_count`，不保存 raw query。Design Generated 与 Handbook 全请求固定 256 candidate budget，并回显授权分区内的 scanned、total hint 与 `truncated`，候选返回前仍复核当前 canonical head、revision/hash、grant 与 scope。Handbook v11 由 `indexes/user-handbook/state.json` 指向全局 generation；Route 3 canonical 只把与 owner-team ACL partition 精确一致的唯一 active `latest_shared[grant_id]` 当前 revision 建成 `hdoc`，并索引人物差异和跨项目适用场景，不建立中央 owner-private 或 `latest_owner` 兼容文档。来源案例只作展示，不进入一级召回词。共享查询使用带 ACL version 与 lifecycle epoch 的 owner-team partitions，返回前还复核 Route 3 权限。历史 revision 不进索引，但未删除时仍可 exact-read；本机 Handbook v6 由 Sidecar 直接查询，不经过中央 HTTP。
 
 Generated 主搜索采用显式 route allowlist，当前只有 `design_thinking`。User Proposal commit、单卡 Owner Control 与多卡原子 control batch 都不读取或写入 `indexes/generated-route-search/user_distillation`，也不创建空 pointer；User 只维护 canonical catalog/feed 与全局 Handbook v11 postings generation，不存在全历史聚合 document、per-owner Handbook JSON、旧 reader 或兼容 fallback。
 
@@ -141,7 +147,7 @@ Generic Steward job 的唯一 schema 是 `central_maintenance_job.v2`，必填 `
 
 本机 Sidecar 另有默认 2 秒的 Artifact 快速同步 Worker，只同步 command、receipt、grant、feed 与 binding，不运行 Route、Conversation 治理或 LLM；它与 300 秒的通用后台维护互不等待。`/health` 以锁保护并分别快照 `startup_triggers`、`background_maintenance`、`fast_artifact_sync`，上卷已经产生的 `partial / error`。未配置 identity 仍可作为等待 setup 的健康服务返回 `ok`，不是后台故障。因此快捷工具和 doctor 必须读取这些结构化状态与 setup 状态，不能只看 HTTP 可连通就宣称业务链路已就绪。
 
-Broker / Sidecar `/health` 同时发布 service contract、`shared_context_clean_cutover.v2` build contract、包版本和完整 schema map；map 的 key 集合和值都必须 exact 匹配，缺项或多出旧项同样要求重启。当前 map 包括 User state v13、Handbook selector / local index、四平面 users inspect、Design member、Generated exact-read、LLM budget、event admission、owner read capability、authenticated endpoints 与 user owner sync。`ctx doctor` 必须先比对 contract；旧进程 fail-visible，不能因为端口可连通而显示 ready。Generic storage health 只返回 maintenance 已发布的 O(1) immutable-generation hint，不调用 `list_resources()`、不遍历 authority、也不修索引。中央 LLM doctor 是认证的 Broker HTTP 操作，默认只检查 Broker 进程实际加载的配置，`--check-llm` 才由该进程执行最长 15 秒的真实 ping。
+Broker / Sidecar `/health` 同时发布 service contract、`shared_context_clean_cutover.v4` build contract、包版本和完整 schema map；map 的 key 集合和值都必须 exact 匹配，缺项或多出旧项同样要求重启。Sidecar map 除 User state v17、Handbook selector / local index、Design member、Generated exact-read、LLM budget、event admission、owner read capability、authenticated endpoints 与 user owner sync 外，还显式覆盖 Route 4 本机状态、`assist_runtime_local.v9`、`assist_task_aggregate.v6`、`hook_governance_ingress.v5`、Native Hook wire、`assist_host_capability.v2`、checkpoint request / result、attention、Catalog Source Collector / Composer 及其两个本机权威库。Assist 的 Application Cursor v3、Evidence Binding v4、Context Lease v3 与双 applicability payload 通过 Aggregate 的闭合 schema 校验，不存在旧 reader/default。Broker map 同时覆盖 Public Project Work control / index / projection、六工具 Application wire、selector、Work View Token、continuation 与 Assist delta v3；两端还把 exact Shutdown request / response wire 纳入 map。`ctx doctor` 必须先比对 contract；旧进程 fail-visible，不能因为端口可连通而显示 ready。Generic storage health 只返回 maintenance 已发布的 O(1) immutable-generation hint，不调用 `list_resources()`、不遍历 authority、也不修索引。中央 LLM doctor 是认证的 Broker HTTP 操作，默认只检查 Broker 进程实际加载的配置，`--check-llm` 才由该进程执行最长 15 秒的真实 ping。
 
 ### 3.7 共享 LLM 执行预算
 
@@ -169,7 +175,7 @@ Conversation logical cluster 现在同时覆盖同一可信 session/window 下�
 
 Sidecar 默认 300 秒维护周期按相邻两轮启动时间计算，而不是每轮完成后再完整等待 300 秒。运行耗时从下一次等待扣除；普通空队列仍至少休息 `min(60, interval)` 秒。Route 只可通过 durable summary 中闭合的 `next_due_at_epoch` 请求更早唤醒，worker 取它与普通周期的较小值且至少休息 1 秒；因此一分钟 retry 不再额外等待五分钟，长静默 discovery 也不会被变成高频 tick。
 
-本机 User `state.db` 使用 schema 16，Admission 只接受 `user_work_anchor_admission.v5`；schema 16 把 owner 长消息和 owner-authored Artifact excerpt 都无损切成总长不超过 3,200 字符的独立子片，候选提示词至多保留 8 个语义相关项且每项只带有界合并字段，并在打包前逐 Projection 预检，单个异常输入不再牵连同批其它 Projection。Provider 侧使用稀疏正例输出，工程层为所有省略 anchor 生成确定性 negative admission；没有旧 dense rejection 兼容分支。连空候选请求都超过输入契约时明确记录 `internal:llm_input_contract_exceeded` 和具体 detail code，不再伪装成 quota。Deep 仍使用立即 continuation，不迁移或重放旧子片 effect。每个 owner turn 保留独立 anchor，批量 LLM 不再把多个未来问题合并为一个 candidate，`complete_card_types` 与 Evidence `structure_complete` 阻止深度抽取替不完整的判断或方法自行补全。公共 Generated canonical-link 先落 terminal receipt，User receipt projector 再严格校验 route、owner、endpoint、Proposal、exact local revision/hash 与公共 binding，并以 receipt cursor 做 CAS 投影 `card_controls`；completed 才推进 exact accepted base，review_required / rejected 只推进终态 binding。LLM / deep-card 结果只为崩溃重放短暂保留：正式 effect 或 canonical commit 后立即压缩，异常未闭合副本最多保留 14 天。删除 evidence、卡片、owner draft 或中央 Proposal 时，durable relation index 会取消关联的非终态任务、围栏预算 replay 并执行 secure checkpoint，SQLite 主库与 WAL 都不继续保留已删除语义。
+本机 User `state.db` 使用 schema 17，Admission 只接受 `user_work_anchor_admission.v5`；schema 17 把 owner 长消息和 owner-authored Artifact excerpt 都无损切成总长不超过 3,200 字符的独立子片，并以公共 Runtime 的 durable work episode boundary 记录 Evidence。候选提示词至多保留 8 个语义相关项且每项只带有界合并字段，并在打包前逐 Projection 预检，单个异常输入不再牵连同批其它 Projection。Provider 侧使用稀疏正例输出，工程层为所有省略 anchor 生成确定性 negative admission；没有旧 dense rejection 兼容分支。连空候选请求都超过输入契约时明确记录 `internal:llm_input_contract_exceeded` 和具体 detail code，不再伪装成 quota。Deep 仍使用立即 continuation，不迁移或重放旧子片 effect。每个 owner turn 保留独立 anchor，批量 LLM 不再把多个未来问题合并为一个 candidate，`complete_card_types` 与 Evidence `structure_complete` 阻止深度抽取替不完整的判断或方法自行补全。公共 Generated canonical-link 先落 terminal receipt，User receipt projector 再严格校验 route、owner、endpoint、Proposal、exact local revision/hash 与公共 binding，并以 receipt cursor 做 CAS 投影 `card_controls`；completed 才推进 exact accepted base，review_required / rejected 只推进终态 binding。LLM / deep-card 结果只为崩溃重放短暂保留：正式 effect 或 canonical commit 后立即压缩，异常未闭合副本最多保留 14 天。删除 evidence、卡片、owner draft 或中央 Proposal 时，durable relation index 会取消关联的非终态任务、围栏预算 replay 并执行 secure checkpoint，SQLite 主库与 WAL 都不继续保留已删除语义。
 
 ## 4. Route 实现结论
 
@@ -185,7 +191,7 @@ workspace setup 只提交本机 Workspace fact 和 durable `workspace_enabled`�
 
 Route 1 rename 的中央闭环固定为 `publish_manifest -> move_binding -> publish_manifest`。首次 publish 尚无 completed receipt 时，后续命令复用最早 durable publish 的 `canonical_key`；收到 completed receipt 后只认 accepted key，因此 rename 不会按新路径创建第二个 cart。中央 move 会把已 unregistered 的 binding 复活并推进 revision，旧 exact cview/grant/search 失效，republish 再刷新当前 view。
 
-显式“刷新当前项目规则”只派发 `index_workspace`，因此只执行 Route 1，再做 governance sync 后返回治理结果；不会借该命令运行 Design / User。显式“加载当前项目规则”使用同一 `Route 1 index -> governance sync -> 当前 workspace 本地推荐 + scope=workspace 中央搜索 -> 将候选 selector 原样传入 Context Pack` 闭环；同一 endpoint 的本机 `aview` 无论位于当前还是其它已登记工作区，都进入 `local_file_references` 并交给 Agent 原生文件工具，中央 `cview` 只作为去重后的 metadata / fallback，不用于绕开本机 Agent 文件能力。
+显式“刷新当前项目规则”只派发 `index_workspace`，因此只执行 Route 1；不会借该命令运行 Design / User。调用方必须看到唯一 Route 1 result 自身为 `ok`，不能用 Dispatcher 顶层 `ok` 掩盖 `coalesced_running / skipped / forbidden / error`。本轮所有 coalesced pass 的 Artifact command ID 聚合成闭合集合，Governance Sync 回读后按持久 `command_sequence` 推进，只处理对应 grant，不扫描或等待无关 command。共享 3 秒 absolute RequestBudget 同时约束同步锁、target / grant loop 与嵌套 HTTP；只有全部 command completed 且相关待处理 grant directive（如存在）成功应用才闭合。missing、失败终态、畸形 directive、grant retryable、同步错误或 deadline 都保留 `partial / retry_required`。显式“加载当前项目规则”随后执行当前 workspace 本地推荐、`scope=workspace` 中央搜索并将候选 selector 原样传入 Context Pack；同一 endpoint 的本机 `aview` 无论位于当前还是其它已登记工作区，都进入 `local_file_references` 并交给 Agent 原生文件工具，中央 `cview` 只作为去重后的 metadata / fallback，不用于绕开本机 Agent 文件能力，后续成功组件也不得覆盖前述 partial。
 
 Artifact terminal receipt 的中央 immutable JSON 与本机应用投影分存：receipt 使用 closed `terminal_status` shape，无 `status` alias，completed operation 不允许缺省 `binding_action`；本机另存 `local_projection_status / local_projection_reason`。当 rev1 publish receipt 晚于 rev2 本机状态到达时，receipt 仍 terminal 落盘并闭合命令，但本机标记 `skipped_superseded`、不覆盖 rev2，后续 unregister 继续收敛到 canonical unregistered binding。
 
@@ -201,6 +207,8 @@ Design 已完全使用公共 Conversation、Artifact 和 Generated 能力，保�
 
 父 Note 搜索只返回最多 20 个安全 compact members，子文档正文不嵌入父 Note。专用 resolver 固定执行 `Generated parent exact selector -> immutable revision member -> current Design cview/digest/scope/ACL -> current owner binding`；`availability` 零正文，四种读取操作只加载被选中的 member。stale parent、移除 member、撤权、offline 与 transport echo 不一致分别明确返回 stale / permission_required / owner_offline，不回退到 bare cart、路径或 sibling Route view。
 
+窗口材料先落为不可变 Window Projection，Admission 结果进入 durable processing stage；本机按 governed object identity / matched resource 获取 keyed lease，在 lease 内重新读取最新 Note head，并以 expected parent revision/hash CAS 写完整 revision。异对象可以并发，同一对象必须串行；已经提交的 Note 不因来源窗口重新活跃而回滚，尚未提交的 Projection 则只归还该窗口。中央接收的是本机完成跨窗口收敛后的 Proposal。
+
 ### 4.3 User Distillation Route：工作知识 Handbook
 
 User Distillation 最终治理四类独立卡片：
@@ -214,9 +222,11 @@ User Distillation 最终治理四类独立卡片：
 
 自动治理只接受 authenticated owner 的工作表达，并依次检查工作范围、owner-specific、未来用途、复用周期、可操作性和安全迁移。生活内容、人格推测、敏感属性、能力评分、绩效、通用知识、一次性内容生产和无迁移依据的外部项目事实不会进入正式卡片。owner 明确自述不是必需条件；完整展示的方法或多个独立 work episode 中重复出现的流程可以作为证据。四类卡片各自通过结构化 usefulness gate，空泛标签和占位内容不会形成正式卡。
 
+Route 3 以 durable work episode boundary 而非工程 chunk 计 Evidence。不同窗口可并行 Admission；同一 Sidecar 批次先按 candidate/card semantic key 确定性分组，竞争项各自持久化 Evidence 后在 formalization 前进入 continuation，只有语义独立项并行 Deep。跨 Sidecar 进入同一 candidate/card identity 时仍必须获取 durable keyed lease、重新读取完整 Evidence 并做集合并集，再执行 Deep 与 revision CAS。这样窗口级调度只改变何时获得治理机会，不会丢掉跨窗口、跨 Agent 的人物证据，也不会把单机 lost update 留给中央修补。
+
 正式卡的 primary Scope 固定为同 owner + team 的 `owner_team_handbook`，transfer basis 固定为 `route_team_publication`。它不依赖 workspace ProjectRecord，也不由项目 private/public 治理状态决定访问权；source workspace 仍只表示证据从哪里被观察到。
 
-Owner 可以通过 Agent / MCP 执行 teach、correct、review、confirm、revoke、delete 和 delete evidence；Route 3 产品入口不再提供逐卡 share/unshare。teach / correct 始终在发起 endpoint 本机形成持久 draft 和完整 local revision，中央只接收不含 owner 原文的 Proposal。对 canonical 卡修正时，endpoint 先做 Handbook exact read，严格复核 revision、hash、owner head generation、lifecycle 与 `latest_owner`；新设备据此建立真实 local canonical-base branch，再走同一条本机修正与 Proposal 链。`distill_enabled=true` 时中央自动建立 owner-team exact grant；false 时非 owner 搜索和已有 selector 立即被拒绝，重新开启无需逐卡恢复。confirm 即使存在也只是可选审阅事实，不参与正式化或共享。
+Owner 可以通过 Agent / MCP 执行 teach、correct、review、confirm、revoke、delete 和 delete evidence；Route 3 产品入口不再提供逐卡 share/unshare。teach / correct 始终在发起 endpoint 本机形成持久 draft 和完整 local revision，中央只接收不含 owner 原文的 Proposal。对 canonical 卡修正时，endpoint 先经 owner-only review 边界解析与 owner-team ACL partition 一致的唯一 current `latest_shared[grant_id]`，严格复核 revision、hash、scope、grant、head generation 与 lifecycle；新设备据此建立真实 local canonical-base branch，再走同一条本机修正与 Proposal 链。`distill_enabled=true` 时 canonical commit 直接形成 owner-team exact grant；false 时非 owner 搜索和已有 selector 立即被拒绝，重新开启无需逐卡恢复。confirm 即使存在也只是可选审阅事实，不参与正式化或共享。
 
 review 正文不是 receipt：本机和中央 durable receipt 只保存 resource selector、exact revision 与 content hash，status / list、command SQLite、receipt JSON 和 immutable change feed 均不保存正文。submit / retry 只在响应期间按 selector 临时 hydrate；exact 内容已撤销或删除时只返回 durable selector，不复活正文。Generated `review_required` 仅在 owner-only mutable open-review 中暂存完整 Proposal，immutable feed 保存 compact selector；解决后 mutable record 清除 Proposal 与 decision。
 
@@ -246,9 +256,9 @@ User Proposal 的 scope 唯一来自 manifest `governed_scope_applications[]` �
 
 ### 4.4 Public Project Work Progress Route：公共项目工作进度
 
-Progress Route 的后台基座已作为第四条 Route 注册，固定订阅 13 个既有通用事件，不伪造 Route 专用事件。2026-07-28 的首次真实 Agent 黑盒测试曾暴露旧前台产品面不可消费：复杂 schema 经 MCP bridge 退化为 `unknown`，新窗口必须读取源码才能拼出 observation，7 个 Feature + 22 个 Work Package 又会退化为 29 次顺序 Catalog CAS。该次测试在正式提交前停止，未污染 Catalog 或 Participation；随后已按下述最终产品面完成 clean cutover。
+Progress Route 的后台基座已作为第四条 Route 注册，最终只订阅 `workspace_enabled`、`workspace_opened`、`agent_document_candidate_changed`、`agent_window_long_silence_observed`、`service_reconcile` 与 `explicit_refresh` 六个治理边界。普通 session、prompt、response、turn 与 compaction Hook 只由共享 Conversation Runtime 连续捕获，不再逐事件创建 Progress Route job；Route 4 在可靠的窗口长时静默边界按 window、activity generation 与 cursor high-watermark 消费完整 conversation slice，避免高频重复治理和半轮快照。2026-07-28 的首次真实 Agent 黑盒测试曾暴露旧前台产品面不可消费：复杂 schema 经 MCP bridge 退化为 `unknown`，新窗口必须读取源码才能拼出 observation，7 个 Feature + 22 个 Work Package 又会退化为 29 次顺序 Catalog CAS。该次测试在正式提交前停止，未污染 Catalog 或 Participation；随后已按下述最终产品面完成 clean cutover。
 
-Progress MCP 现已 clean cutover 为六个同时发布的业务工具：`get_public_project_work_context_tool`、`read_public_project_work_item_tool`、`apply_public_project_work_catalog_tool`、`submit_public_project_work_contribution_tool`、`submit_public_project_work_verification_tool`、`set_public_project_work_participation_tool`。`submit_public_project_work_observation_tool` 已退出产品 Registry，不保留别名或兼容入口；内部 Contribution / Verification Observation 继续作为工程协议，Catalog 唯一写路径是一次携带整批 change items 的闭合 Transaction，旧单条 `catalog_change` writer 已删除。六个客户端 schema 不使用 `oneOf / allOf / anyOf / if-then` 表达业务分支，FastMCP `list_tools()` 与 fallback `tools/list` 的递归闭合检查均已通过。
+Progress MCP 现已 clean cutover 为六个同时发布的业务工具：`get_public_project_work_context_tool`、`read_public_project_work_item_tool`、`apply_public_project_work_catalog_tool`、`submit_public_project_work_contribution_tool`、`submit_public_project_work_verification_tool`、`set_public_project_work_participation_tool`。`submit_public_project_work_observation_tool` 已退出产品 Registry，不保留别名或兼容入口；内部 Contribution / Verification Observation 继续作为工程协议，Catalog 唯一写路径是一次携带整批 change items 的闭合 Transaction，旧单条 `catalog_change` writer 已删除。六个客户端 schema 不使用 `oneOf / allOf / anyOf / if-then` 表达业务分支，唯一 FastMCP `list_tools()` 产品入口的递归闭合检查已通过。
 
 AI 与未来 UI 统一调用同一 Application Query / Command Handler。handler 从认证 transport 与当前 workspace binding 补齐 project、scope、ACL、principal、source、hash 和 receipt identity；Catalog apply 接收整批业务对象，先验证完整 resultant Catalog，再用一个 expected revision、一个 Control Store transaction 和一个 immutable Catalog revision 原子提交，任一项失败整批零写入。查询仍先唯一解析当前 workspace 对应的 public project，再按 Catalog revision、scope、ACL、角色和 exact selector 复核；`project_id` 原样复用可含 Unicode 的 `ProjectRecord` 身份，不套用 Feature / Work Package 等内部对象的 ASCII safe-id 规则。后台项目绑定存在歧义时保持 suspended，中央网络异常与 `not_public_project` 分开处理，不能选择 hint、丢弃任务或写入负事实。
 
@@ -258,18 +268,56 @@ AI 与未来 UI 统一调用同一 Application Query / Command Handler。handler
 
 每个 Work Package 的正式 Note 由授权 Contribution 确定性聚合为 Generated revision，只推进项目 grant 的 `latest_shared`，不写 `latest_owner`，也不进入 Generic `/resources/search`。没有 Note 的 Work Package 仍进入专用 Progress 查询并返回 submission target selector。Feature Progress 和查询文档由 Catalog、当前 Work Package 状态、required Work Package Note revision、Feature dependency 与 Verification 状态派生；唯一索引位于 `indexes/public-project-work-progress/generations/{generation}/index.sqlite3`，由单调 source generation 和 lease fencing 发布。Progress 只有 Control Store、Generated Work Package Note 和 dedicated query generation 三类最终落点；中央不运行语义聚合模型，也不自动读取 Artifact、按时间改变 lifecycle，或为未接入的任务 / CI / 测试系统建立 producer。
 
+### 4.5 跨 Route 使用端 Assist Runtime
+
+正式使用链是 Native Hook 薄客户端通过 Bearer-authenticated loopback HTTP 连接 persistent Sidecar；高频 Hook 的同步 Assist 路径只做 Assist Ticket 与 dirty-key Gate，不启动 LLM、中央查询、正文读取或每步 Python composition root。完整窗口语义由 Agent 在 `plan / replan / verify` checkpoint 中提交闭合 `assist_checkpoint.v2` 声明，Sidecar 以 `assist_task_aggregate.v6` 和 `assist_runtime_local.v9` 做单 revision CAS。Aggregate 原子保存 `assist_evidence_binding.v4`、`assist_context_lease.v3`、Professional Lens / Project Guard Mode、`assist_application_cursor.v3`、Ledger、Resume / Usage Receipt 与 TaskAttentionPolicy；新 `plan` 创建 generation，`replan` 留在当前 generation，连续 `verify` 始终留在同一 generation。
+
+每条 Binding 同时固定 declaration-side `assist_binding_applicability_scope.v1` 与 source-side `assist_binding_source_applicability.v1`。前者覆盖 workspace、project、实体、goal、planned actions、output 和 phase，后者覆盖模块、文件、Feature、阶段、工具、反适用与 advisory 条件。只有当前 `valid` Binding 派生 `covered_context_types`；scope 或来源适用性变化会先撤销 coverage，成功复核产生新的 Binding identity，失败则在本次 checkpoint 有限收敛为 `invalid`，不能永久 dirty，也不能发生 invalid→valid ABA。`completion_gate` 只有正式 Gate passed 后才可建立 coverage Binding。
+
+Hook Runtime 对每条合法 Native observation 固定先写 `hook_governance_ingress.v5` SQLite WAL，再提交轻量 WindowActivity，最后进入 Assist Gate。Ingress 持久化 activity pending / committed 调度状态；`window_activity.v11` 则把 request identity 去重回执与 activity mutation（含 identity / workspace 缺失的确定性 no-op）放在 WindowActivity 自己的同一 SQLite 事务。即使进程在 activity commit 后、Ingress ack 前崩溃，worker 也会通过同一 observation identity 重放回执，而不是再次推进 activity generation；只有 activity 已获得 durable ack，worker 才以 `window_activity_pre_recorded=true` 继续治理。WindowActivity 回执固定保留 8 天并按批次清理，覆盖 24 小时投递上限与 7 天 Ingress receipt / 重启安全期；仍受保护的 pending observation 不进入清理批次。
+
+隐私边界是两层而不是“原文从不经过 Sidecar”：Host 提供的完整 Native payload 在大小上限内经本机 loopback 进入 durable governance ingress。成功或永久失败时，在清空 raw payload 的同一事务设置 durable `redaction_pending`；只有 secure WAL checkpoint 完成后才解除该栅栏。checkpoint 暂时失败时由维护、重启和关机流程续做，栅栏解除前对应回执不可清理。关机先进入 `draining`；残余 checkpoint 失败时健康与 Assist 状态显式 fail-closed 为 `blocked`，相同 service identity 可重复 shutdown 只续做同一 fence，不提前释放 owner。失败最多尝试 8 次且原文最多保留 24 小时，边界到达后转为不可再 claim 的 `terminal_failed`，同时清除 raw、整个 activity result、activity committed time 与 agent/event/workspace 等可识别字段，只保留 digest、错误类型、次数、原因和时间。completed / terminal receipt 默认 7 天后有界清理。Assist Core 只接收 Hook Runtime 抽取的有界 opaque / 文件 / 工具 / 状态 / 长度与哈希投影，不接收完整 prompt、命令、工具结果、transcript 或正文；原始 payload 不写诊断日志或中央服。治理成功后若 Conversation Runtime / Route 已准入其中的聊天或证据，相关本机 Inbox、投影与 retention 继续服从治理端既有契约，不属于 Assist Core 留存。文件写入只形成 activity、治理观察和有限 dirty key，不直接触发中央 Recall 或 Exact Read。`agent_name` 在 Hook CLI、wire、Host Adapter 与持久状态中统一使用公共 `canonical_agent_name`，未知产品标识保持 unknown，不猜测到其它 Host 身份分区。
+
+Broker 与 Sidecar 的启动均以同一类跨进程 launch lock 串行化 service discovery / start，HTTP Server 再持有进程级 owner lock，避免两个服务同时声称同一运行时 authority。Bearer token 的 authority 位于 auth state，不写 service record；每次受管启动生成随机 `service_instance_id` 并写 record，健康端在 Bearer 认证后回报 build/runtime contract、instance id 和自身 PID。status 通过 exact health contract 确认 record 对应当前服务；stop 不把一次 health probe 当作后续发信号的授权，而是调用 service-token-only 的精确 `/control/shutdown`，由服务进程原子核对 service、instance id、PID 与 Bearer，并先闭合 redaction fence。只有 fence 完成才确认关闭并自行退出；`draining / blocked`、认证不可达、响应不闭合或退出超时都保留 record，绝不向裸 PID 发信号。启动未就绪时只允许使用本轮持有的 `Popen` handle 清理。关闭响应完成发送后，服务才从非 request-handler 线程退出；所有 serve 入口最终执行 `server_close()`，Sidecar 随后收口 worker 与 owner lock。`stop_all` 聚合失败，reset 在全部服务确认 stopped / not-running 前零删除。Governance ingress 的 running job 由 lease token + expiry 保护，只有过期 lease 且未超尝试 / 原文期限才可恢复，worker complete / fail 都必须携带当前 lease token；进程崩溃由 OS 文件锁释放和 lease expiry 收敛，而不是初始化时抢回全部 running job。
+
+所有需要文件级跨进程互斥的路径统一复用公共 `process_file_lock`：Windows 使用 `msvcrt` byte-range lock，Unix 使用 `fcntl.lockf`，本进程再按 canonical path 串行线程。锁文件作为持久 inode 保留，release 不 unlink；owner 异常退出时由操作系统释放，不使用 PID metadata、stale reaper 或裸进程探测。JsonStore、Broker / Sidecar launch、HTTP owner、Progress 公共状态、Generic Search generation、Generated Commit Coordinator 与 Assist checkpoint guard 均服从同一绝对 timeout 契约。
+
+Hook mutation、同 revision observation 以及没有 Aggregate 的 ignored / no-op / deferred decision 统一使用 `request_receipts.request_id` 主键；payload hash 或 operation 不同即冲突，不存在与 mutation 竞态的第二张 decision 表。无 Aggregate receipt 默认按 7 天 recovery window 有界清理。首次 Host binding 使用固定 64 个 identity lock stripes：相同 host alias 即使来自不同 session 也串行，无关窗口不会被一把全局锁阻塞。
+
+Assist checkpoint 另使用按 task id 哈希的固定 256 个跨进程 stripes；取得 guard 后才重新核对 replay、revision 与 directive nonce，再执行 Recall / Exact Read，SQLite CAS 继续作为最终提交 authority。同 revision 并发只允许一次权威读取。6 秒等待超时后再次检查 receipt 和 Aggregate：已经提交则 replay / stale，未变化则返回 retryable `assist_checkpoint_evaluation_busy`；首次 `plan` 尚无 durable Aggregate 时不伪造 Ticket。
+
+MCP 生产入口唯一为 `shared_context.mcp.server.main() -> FastMCP stdio`。Assist 四工具与已有业务工具共享同一个 FastMCP Registry 和进程级 singleton Sidecar；生产包没有手写 JSON-RPC parser、第二 stdio server 或另一套工具入口。
+
+Consumption Kernel 通过 Project Context、Design Decision、User Professional Lens、Public Work 四个 Adapter 消费现有 Route 数据。跨 Route 结果不固定截断 top-3，而按权威顺序服从 `max_context_tokens`；超预算 Envelope 对应的未交付 Binding / Mode / Cursor 不推进。权威查询软 / 硬 deadline 为 1.5 / 4 秒；同一 checkpoint 的 Recall 与各 Adapter 共享 absolute RequestBudget，有界 executor 在 running + pending capacity 耗尽时快速返回 partial，超时会取消未开始 Future，运行中的 HTTP connect / body chunk 也只能使用剩余预算，不能由客户端默认 10 秒突破 Kernel 总 deadline。Route 3 共享消费只接受 project binding、owner-team Handbook scope 和 current `latest_shared[grant]`，Owner Review 是修正控制面，旧 revision grant 原子 withdrawn；Route 4 的 Focus 同时支持 Workstream / Feature / Work Package，并在中央有界解析父子 closure。
+
+Route 1～3 的完成复核由唯一 route-neutral Verification Sweep Coordinator 管理，并保存为唯一 `verification_sweep_cursor_payload.v1` Cursor。首次 `verify` 冻结稳定语义 target、selector、content/permission/lifecycle fence、双 applicability 和验证要求集合；target identity 不依赖可变 Binding ID。每个 checkpoint 对 Route 1 / 2 / 3 最多分别 Exact Read 2 / 2 / 4 个目标，并拥有新的独立 RequestBudget。全集未完成时结果固定为 `incomplete`，Aggregate 原子保存 proof 与剩余位置，`assist_checkpoint_result.v3.next_checkpoint_directive` 携带新 Ticket nonce 要求连续 `verify`；SQLite 重启从剩余目标继续。proof 建立前必须使用目标 Binding 的 exact selector 与 fragment locator，连同 claim、comparison key 和 semantic value 重算每条 `evidence_claim_ref`；selector、fragment 或 claim ref 任一不闭合，整批 fail-closed 且目标保持 pending。scope、selector、权限、生命周期、适用性或 target membership 变化会 reset/replan；缺失、重复、额外、digest 不符、CAS/replay 冲突或 Context Envelope 被预算拒绝均不得推进 Sweep、Binding、Mode 或 Cursor。各 Route 完成自己的末尾 authority validation；这里只承诺每个 Route 的终检事件边界，不宣称跨 Route 原子 ACL snapshot。
+
+Route 4 内部 Delta transport 已 clean cutover 为 request / response v3：总相关项最多 16，单页最多 3；HMAC-sealed continuation 固定 principal、project、三层 focus、snapshot、Work View Token、offset 与 page size。普通 plan / replan 每次读取一页，把 continuation 留在 dirty Work Pulse Cursor，并由 `assist_checkpoint_result.v3.next_checkpoint_directive` 携带新 Ticket nonce 要求立即续接。Route 4 `verify` 与 Route 1～3 Sweep 不同：它在一个 checkpoint 的同一 absolute RequestBudget 内从 `known token=null / continuation=null` 取得首次冻结快照，续读全部不超过 16 项并逐项 Exact Read Completion Gate；全部 exact read 完成后，再用相同 query/focus 和首次 token 调用 `query_delta`，只有 `not_modified`、`coverage_complete=true`、token 完全相同、items 为空且 continuation 为空才通过 final barrier。超过上限、预算耗尽、无正文 Exact Read、权限或 snapshot/token 改变、continuation reset 都 fail-closed，不能跨 verify 拼接快照或让 compact Delta 冒充 Gate 证据。
+
+Project Context Adapter 已收敛到真实资源类型 `project_rule / cursor_rule / workflow / codex_skill / cursor_skill / project_skill / context_note / context_asset`，Recall query 包含任务直接涉及的 files。它只把显式 module / file pattern / phase / tool / anti-applicability 当硬 fence，自由文本 applicability 仅作为前置条件；适用资源编译为 `ActionGuidance.steps / preconditions / checks` 和当前 phase 的 `action_delta`，其它模块或不匹配文件稳定 `no_op`。Route 1 / 2 终检只使用各数据面的真实 meta/change/permission/catalog authority；Generated 的 `permission_version` 只是 identity hash，不能冒充 ACL epoch，必要时以正式 catalog revision 或末尾 Exact Read 闭合。Route 3 在全部卡片消费后逐 selector 调用正式 Handbook exact summary validation，不能只凭先前 compact candidate 通过。
+
+Design Decision Adapter 的 Watch 在 revision 变化时分别读取旧、新 Exact Selector，并按语义 clause 只返回新增 / 变更和移除项；相同 summary 返回 `design_watch_semantically_not_modified`，旧基线不可读返回 `design_watch_baseline_unavailable` 且不推进未经交付的新 Binding。`assist_checkpoint.v2` 新增必填 `reported_conflicts`：普通调用传 `[]`；Agent 只有在引用此前交付的 Design Binding / Evidence Claim 且已观察到有界代码事实时才能报告。Sidecar 重新 Exact Read 并核对 selector、claim ref 与正式 claim 后才生成 `code_vs_official_design` Conflict View；错误 binding、错误 claim 或 stale selector 均拒绝，输入不携带原始代码、Diff 或隐藏推理。
+
+`consumption_envelope.v2 / evidence_claim.v2 / evidence_claims_payload.v2 / conflict_item.v2 / conflict_view.v2` 已 clean cutover。Cross Route Evidence Composer 只比较 Route 显式提供的 `comparison_key + semantic_value`，绝不从自然语言相似度猜冲突。两个 current 正式 claim 冲突时保留双方并形成 `user_direction / ask_user`；带比较元数据的 Professional Lens 与正式事实冲突时保留正式 Envelope、抑制 Lens Envelope，且不推进被抑制 Lens 的新 Binding / Mode，输出 `automatic_precedence`。Route 1 / Route 2 可透传 candidate / Exact Read 的显式比较元数据；当前普通 Route 3 Handbook 响应尚不提供该元数据，因此不会对现有 Handbook 文本强行推断冲突，也不能把 typed 机制写成所有 Lens 内容已端到端自动对齐。
+
+`assist_checkpoint_result.v3` 将动作价值 `intervention` 与实际用户可见性 `notification_decision` 分开，并增加 typed `next_checkpoint_directive` 承载同任务续页 / replan。权限拒绝由 Adapter 形成 typed `permission_boundary`，正式 conflict 形成 `authority_conflict`，完成声明越界形成 `safety_boundary`，verify 未通过形成 `completion_gate`；Kernel 不从 `skipped.reason` 猜测。强制类型不受静音或降频影响，但同一 exact notice 去重。可选提示只在用户明确 dismiss 后按 1 / 2 / 4 / 8 次机会降频，历史固定 512 条；容量满不能静音新的强制边界。独立 `assist_control_task_attention_tool` 只接受 `explicit_user_request`，CAS 修改本任务策略，不改变 Envelope、Route 数据、权限或公共 Progress Attention；新 generation 恢复 standard。
+
+完成复核不会把所有任务强行绑定 Public Work Gate：只有当前 Work focus / need、`valid / dirty` 待复核 Binding、活动 Cursor 或本轮 Envelope 真正进入 Progress scope 时才要求正式 Completion Gate，历史 `invalid / closed` 状态不能永久启用 Gate。blocked / incomplete Gate 不建立 `completion_gate` Binding，只有正式 passed Gate 才提供 coverage。Route 1 / Design 可以复核自身 exact 边界；Professional Lens 权威可读只证明方法卡可用，不能单独证明实现完成。任务暂停或 Host 无可靠 continuation 时写有界 Resume Receipt；恢复只加载已验证状态和 Delta，paused / dirty Mode 或 Cursor 必须重新复核。
+
+Catalog 编排是另一条显式链：Collector 只签发 Current Turn、Conversation safe projection、已披露 Artifact View 三类 sealed Handle；Central / Progress Handle 只能来自现有 exact response。Composer 对五类 Handle 做 mandatory seal + live exact preflight、Evidence Graph、Catalog Alignment、Decision Compression 和 dry-run，只返回整体 Proposal。用户确认后仍由唯一 `apply_public_project_work_catalog_tool` 一次原子写入，Composer 没有 writer。
+
 ## 5. 数据与权限边界
 
 | 数据 | 规则 |
 |---|---|
 | 项目文件、方法组件 | 一个 Artifact base 保存物理版本；每个 Route / Scope view 独立登记 Manifest、摘要和权限，正文留在事实源。 |
 | Design Note、用户知识卡 | 属于正式生成资产；每个 revision 保存完整正文并受 named head / grant 控制。 |
-| 原始聊天 | 只在本机授权范围内形成安全投影；不进入事件、审计、诊断或中央。 |
+| 原始聊天 / Native Hook payload | Assist Core 只接收本机安全投影，原文不进入 Assist Aggregate、审计、诊断或中央；Host 交付的完整 Native payload 经认证 loopback 在本机 ingress 最多按 8 次 / 24 小时承运，成功或 terminal 都清空并 secure checkpoint，回执默认 7 天后有界清理。 |
 | 证据 | 中央只接收安全 attestation / coverage，不接收原始聊天、思维链或本机 locator。 |
 | 分享 | Route 3 正式卡默认进入 owner-team Handbook；`distill_enabled=false` 统一关闭非 owner 消费。卡片引用的 Artifact 仍独立授权，绝不随卡片自动共享正文。 |
 | 搜索索引 | Generic、Design、中央 Handbook 与本机 Handbook 都是派生状态；请求只读当前 generation/index，缺失时 fail-closed，由启动或 maintenance 重建。 |
 | 删除 | 普通删除先 fail-closed 失效搜索、grant 与关系，再通过 durable command、purge proof 和 ack 收敛。`delete_evidence` 固定为本机全量只读 CAS、中央 canonical 全量 CAS 并持久化计划；所有受影响卡的 manifest、head、revision access、目录、feed、搜索指针与 receipts 进入同一个 WAL commit，在单一 control transaction 中一次发布，任一卡冲突时零卡改变。Generated purge / canonical control 生效后，中央必须物理删除 `indexes/user-handbook/state.json` 与全部 generations，成功后才能写 `central_content_purge=completed`；删除失败保持 retryable。Handbook rebuild 与 purge 共用全局锁，不能在 purge 后写回旧 generation。中央提交后才下发 purge directive，最后由各 endpoint 删除本机 Ledger；中央冲突不能先删本机 Evidence。任何删除都不能把“已受理”冒充所有离线 endpoint 已物理删除。 |
-| Reset | 在 LocalSidecar 与任何 schema 初始化前执行。`reset_local_state` 只清插件派生 runtime、queue、logs、cache、generated 与 Artifact Registry 状态并保留 Workspace；`reset_all` 还删除 Workspace 登记，避免旧项目重启重建。两者均保留原生 transcript、Identity、Device、LocalPolicies、配置、认证凭据和业务文件；中央只有在 URL、端口与 service record 精确证明为本机部署时才允许清理。 |
+| Reset | 在 LocalSidecar 与任何 Route schema 初始化前执行，但必须先通过服务实例认证确认目标均 stopped / not-running。任一 unverified / failed 时 safety error 且零删除。`reset_local_state` 只清插件派生 runtime、queue、logs、cache、generated 与 Artifact Registry 状态并保留 Workspace；`reset_all` 还删除 Workspace 登记，避免旧项目重启重建。两者均保留原生 transcript、Identity、Device、LocalPolicies、配置、认证凭据和业务文件；中央只有在 URL、端口与 service record 精确证明为本机部署时才允许清理。 |
 
 ## 6. Route 边界
 
@@ -277,10 +325,10 @@ AI 与未来 UI 统一调用同一 Application Query / Command Handler。handler
 
 | 内容 | 归属 |
 |---|---|
-| 项目规则、团队 skill、workflow、project tooling | `project_context_assets` |
+| Project / Cursor Rule、Workflow、Codex / Cursor / Project Skill、Context Note / Asset | `project_context_assets` |
 | 当前方案、设计原因、模块演进 | `design_thinking` |
 | owner-specific 术语、判断、方法、协作约定 | `user_distillation` |
-| public project 的 Feature / Work Package 当前状态、阻塞、验证、下一步与恢复点 | `public_project_work_progress`；后台、六工具前台产品面和原子 Catalog application command 已 clean cutover，待全新 Agent 窗口做最终人工交互验收 |
+| public project 的 Workstream / Feature / Work Package 当前状态、阻塞、验证、下一步与恢复点 | `public_project_work_progress`；后台、六工具前台、三层 Focus、原子 Catalog command 与 Assist Work Pulse 已 clean cutover，工程自动化验收已通过；仍需按第 9 节完成全新 Agent 黑盒与多人 public project 产品验收 |
 
 Route 间通过稳定 Artifact base ref、明确的 `aview/cview`、Generated binding 和受控 relation 建立联系，不复制正文，不合并 sibling view ACL，也不复用另一条 Route 的 negative cache 代替自身判断。
 
@@ -288,18 +336,20 @@ Route 间通过稳定 Artifact base ref、明确的 `aview/cview`、Generated bi
 
 | 检查项 | 结论 |
 |---|---|
-| 单一运行路径 | 公共 Runtime、Artifact、Generated、Scope 与四条 Route 共用底座；Progress 前台将直接替换为一个 Application Command 路径，不能并存旧 observation 产品入口。 |
-| 权限与身份 | principal 由 transport 绑定；scope / ACL / lifecycle / exact grant 在读取、搜索、命令和提交前校验。 |
+| 单一运行路径 | 公共 Runtime、Artifact、Generated、Scope 与四条 Route 共用底座；Progress 前台已替换为唯一 Application Command 路径，旧 observation 产品入口不在 Registry。 |
+| 权限与身份 | principal 由 transport 绑定；scope / ACL / lifecycle / exact grant 在读取、搜索、命令和提交前校验。无 Hook 的首次 Assist plan 只从已启用的本机 `WorkspaceRecord` canonicalize workspace id/root，并只从当前 principal 已授权的唯一 Project scope 取得 project id；未启用路径和 caller 自报冲突 fail-closed，Hook Ticket 则继续以 Aggregate 为 workspace authority。 |
 | 身份不可重绑 | 本机 owner / team / device 创建后不可变；并发首次注册只能产生一个 authority。 |
 | 跨 Route Artifact | 同一物理文件只有一个 base/source binding；Route / Scope views 独立保存语义与 ACL。 |
 | 并发与恢复 | cursor、lease、WAL、CAS、receipt、catalog 和 change feed 覆盖重试、崩溃恢复与跨设备收敛。 |
 | 低打扰 | 事件线程只捕获事实、引用和 marker；事件时限和公平 cursor 始终生效，128/48 日额度与显式 reserve 可由统一预算开关启用，默认不限额。 |
 | 使用端可解释 | 返回卡片来源级别、revision、scope、适用边界、组件 availability 与“不知道”的原因。 |
+| Assist 消费闭环 | Hook / MCP / Sidecar / Aggregate / Kernel / 四 Adapter / checkpoint request v2 / result v3 / Cross Route Composer / NotificationDecision / Resume 使用同一 durable CAS 链；静音不改变证据或权威状态。Route 1 guidance、Route 2 real delta / reported conflict 与跨 Route precedence 已实现，定向、整链和发布级完整自动化回归均已通过。 |
+| Host Hook 证据 | Codex 已按当前契约接线，仍需在最新安装服务上复验 Stop continuation 与 `stop_hook_active` 围栏；Cursor / Claude Code 的候选 B 契约尚无真实 Host Probe，运行时能力因此 fail-closed 为 `candidate_unverified / E / explicit_mcp_only`。其 Native 事件只进入治理 observation，不调用 Assist facade、不创建隐藏 Aggregate，也不会执行或发布候选同轮注入。 |
 | 四平面用户概览 | `central_user_inspect.v1` 分别报告 Generic、Artifact、Design、Handbook 的 budget/scanned/truncated/version；不可见资源和项目不通过计数、标题或摘要侧漏。 |
 | 运行态契约 | Broker / Sidecar health 的 service/build/package/schema map 完整匹配；Generic health 为 O(1) maintained hint，旧进程必须 restart。 |
-| 数据最小化 | 外部文件正文与原始聊天不上中央；生成资产正文按正式 revision 受控保存。 |
-| Progress MCP 产品面 | **实现与自动化验收通过，待人工交互复验**：最终六工具 Registry、真实 FastMCP schema、7 Feature + 22 Work Package 单 revision Transaction、失败零写入、幂等重放、权限分离和 Participation preview/confirm 均已通过；仍需重启最新服务后在不读取源码的新 Agent 窗口完成一次真实使用端黑盒。 |
-| 自动化验证 | 开发迭代使用编译、精准回归、测试 collect、diff 与契约静态扫描；只有发布验收或跨公共底座的大改最终收口时才跑一次全量测试。 |
+| 数据最小化 | 外部文件正文与原始聊天不上中央；Assist Core 不接收 Native 原文。完整 Native Hook payload 只在本机 ingress 按 8 次 / 24 小时双边界承运，成功和 terminal 均物理脱敏；生成资产正文按正式 revision 受控保存。 |
+| Progress MCP 产品面 | **实现与自动化验收通过**：最终六工具 Registry、真实 FastMCP schema、7 Feature + 22 Work Package 单 revision Transaction、失败零写入、幂等重放、权限分离和 Participation preview/confirm 均已通过；后续只在全新 Agent 黑盒和多人 public project 中校准话术、噪音与决策压力。 |
+| 自动化验证 | **工程自动化已通过**：Assist Domain / Application、Route 1 / 2、跨 Route Composer、RequestBudget / bounded executor、Sidecar owner / token / ingress lease、MCP / Hook / End-to-End、原四条 Route 定向回归，以及 compile、diff check 和发布级完整回归均已闭合。 |
 
 ## 8. 当前未实现的内容
 
@@ -308,9 +358,12 @@ Route 间通过稳定 Artifact base ref、明确的 `aview/cview`、Generated bi
 - 全 workspace 文件监听、全量 Markdown 上传或实时治理 SLA。
 - 外部任务系统、CI 与测试平台接入；当前 Demo 只接受认证 tester / acceptance owner 的正式 Attestation，不为未接入系统保留 stub、空表或兼容层。
 
-## 9. 后续产品验证
+## 9. 后续真实环境产品验收
 
-1. 用真实问题验收 Route 1、Design、Handbook 与 Progress 的价值、噪音、权限降级和跨设备恢复。
-2. 重启并安装最新服务后，在不读取本地源码 / contracts / tests 的全新 Agent 窗口完成最后一轮人工 MCP 黑盒验收：工具 schema 不得出现 `unknown`；从 revision 0 拆解用户 MD，在一次确认后用一次 Catalog application command 原子建立真实任务，并继续验证查询、Contribution、Verification 与 Participation 的自然语言交互。7 Feature + 22 Work Package、失败零写入和同 receipt 重放已经由 Application API 自动化黑盒覆盖。
-3. 再用多人 public project 验收成员 Proposal、Contribution 合并、required / optional Work Package、Feature / Work Package Attestation、撤回与重新打开、Participation preview、绑定文档重新授权边界，以及项目切换后的 outbox / tombstone 收敛。
-4. 设置页、任务树和验收面板通过 HTTP facade 复用与 MCP 相同的 Application Query / Command DTO、handler、PolicyGate、事务和 receipt；UI不另建 writer。云文档与外部任务 / CI Resolver 只在存在真实生产器时接入最终契约，不预留中间实现。
+工程自动化已经闭合；以下事项只验证真实 Host 行为和真实协作体验，不再引入中间产品、临时协议或第二条运行路径：
+
+1. 使用真实 Cursor Host Probe 验证同轮注入、MCP 驱动、事件承运、fail-open、漏调用、循环和完成边界；通过前保持候选能力与安全降级口径。
+2. 使用真实 Claude Code Host Probe 验证同轮注入、MCP 驱动、事件承运、fail-open、漏调用、循环和完成边界；通过前保持候选能力与安全降级口径。
+3. 安装最新服务后，在 Codex 复验 pending verify 的 Stop continuation 与 `stop_hook_active` 循环围栏。
+4. 在不读取本地源码、contracts 或 tests 的全新 Agent 窗口做黑盒体验验收：工具 schema 不得出现 `unknown`；`assist_checkpoint.v2` 默认提交 `reported_conflicts=[]`；Route 1 guidance、Route 2 Delta、正式冲突复核、Handbook 边界、Work Pulse、通知降频、权限降级与恢复应形成连贯链路。
+5. 从 revision 0 的用户授权材料出发，在一次确认后用一次 Catalog application command 原子建立真实任务，并在多人 public project 中验收查询、成员 Proposal、Contribution 合并、required / optional Work Package、Feature / Work Package Attestation、Verification、Participation preview、Work Pulse、撤回与重新打开、绑定文档重新授权，以及项目切换后的恢复与收敛体验。

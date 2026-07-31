@@ -17,12 +17,14 @@ from ...contracts.sqlite_runtime import (
 from ...contracts.utils import now_iso, sha256_text, stable_id
 from .models import (
     BackgroundSnapshot,
+    FINAL_SUBSCRIPTIONS,
     PROGRESS_EFFECT_SCHEMA,
     PROGRESS_OUTBOX_SCHEMA,
 )
 
 
 LOCAL_PROGRESS_SCHEMA_VERSION = "public_project_work_progress_local.v1"
+WINDOW_LONG_SILENCE_EVENT = "agent_window_long_silence_observed"
 LOCAL_PROGRESS_TABLES = frozenset(
     {
         "attention_items",
@@ -200,16 +202,47 @@ class PublicProjectWorkProgressStore:
         event_created_at: str,
         safe_payload: Mapping[str, Any],
     ) -> dict[str, Any]:
+        if event_action not in FINAL_SUBSCRIPTIONS:
+            raise PublicProjectWorkProgressStorageError(
+                "progress_route_job_action_invalid"
+            )
+        if event_action == WINDOW_LONG_SILENCE_EVENT:
+            validate_window_route_job_payload(
+                safe_payload,
+                workspace_id=workspace_id,
+                event_source=event_source,
+            )
         payload_json = canonical_json(safe_payload)
+        identity_payload: Mapping[str, Any] = safe_payload
+        identity_created_at = event_created_at
+        identity_event_source = event_source
+        if event_action == WINDOW_LONG_SILENCE_EVENT:
+            identity_payload = {
+                "workspace_id": workspace_id,
+                "window_id_hash": str(safe_payload["window_id_hash"]),
+                "activity_generation": int(
+                    safe_payload["activity_generation"]
+                ),
+                "inbox_ref_id": str(safe_payload["inbox_ref_id"]),
+                "inbox_high_watermark": int(
+                    safe_payload["inbox_high_watermark"]
+                ),
+            }
+            # Producer retries and repeated silence observations at the same
+            # frozen cursor are one Route opportunity.  The immutable window
+            # boundary, not dispatch wall-clock time or repeat counters, owns
+            # the durable identity.
+            identity_created_at = ""
+            identity_event_source = ""
         job_digest = sha256_text(
             canonical_json(
                 {
                     "owner_user_id": owner_user_id,
                     "workspace_id": workspace_id,
                     "event_action": event_action,
-                    "event_source": event_source,
-                    "event_created_at": event_created_at,
-                    "payload": safe_payload,
+                    "event_source": identity_event_source,
+                    "event_created_at": identity_created_at,
+                    "payload": identity_payload,
                 }
             )
         )
@@ -242,7 +275,9 @@ class PublicProjectWorkProgressStore:
                 "progress_route_job_missing"
             )
         return {
-            "status": "registered" if inserted else "already_registered",
+            "registration_status": (
+                "registered" if inserted else "already_registered"
+            ),
             **public_job(row),
         }
 
@@ -253,24 +288,31 @@ class PublicProjectWorkProgressStore:
         workspace_id: str,
         limit: int = 32,
         now_epoch: int | None = None,
+        origin_window_id_hash: str | None = None,
+        excluded_origin_window_id_hashes: Sequence[str] = (),
     ) -> list[dict[str, Any]]:
         current = int(time.time()) if now_epoch is None else int(now_epoch)
+        origin_filter, origin_parameters = route_job_origin_filter(
+            origin_window_id_hash,
+            excluded_origin_window_id_hashes,
+        )
         claimed: list[dict[str, Any]] = []
         with self.transaction() as db:
             self._prune_terminal_locked(db, now_epoch=current)
             rows = db.execute(
-                """SELECT * FROM route_jobs
+                f"""SELECT * FROM route_jobs
                    WHERE owner_user_id=? AND workspace_id=? AND (
                        (status IN ('pending','retryable')
                         AND retry_after_epoch<=?)
                        OR (status='running' AND lease_expires_at_epoch<=?)
-                   )
+                   ){origin_filter}
                    ORDER BY event_created_at, job_id LIMIT ?""",
                 (
                     owner_user_id,
                     workspace_id,
                     current,
                     current,
+                    *origin_parameters,
                     max(1, min(int(limit), 100)),
                 ),
             ).fetchall()
@@ -1775,11 +1817,17 @@ class PublicProjectWorkProgressStore:
         workspace_id: str,
         *,
         now_epoch: int | None = None,
+        origin_window_id_hash: str | None = None,
+        excluded_origin_window_id_hashes: Sequence[str] = (),
     ) -> dict[str, dict[str, int]]:
         current = int(time.time()) if now_epoch is None else int(now_epoch)
+        origin_filter, origin_parameters = route_job_origin_filter(
+            origin_window_id_hash,
+            excluded_origin_window_id_hashes,
+        )
         with closing(open_runtime_sqlite(self.db_path)) as db:
             jobs = db.execute(
-                """SELECT
+                f"""SELECT
                        SUM(CASE
                            WHEN (status IN ('pending','retryable')
                                  AND retry_after_epoch<=?)
@@ -1793,8 +1841,15 @@ class PublicProjectWorkProgressStore:
                        END) AS next_due_at_epoch
                    FROM route_jobs
                    WHERE owner_user_id=? AND workspace_id=?
-                     AND status IN ('pending','retryable','running')""",
-                (current, current, owner_user_id, workspace_id),
+                     AND status IN ('pending','retryable','running')
+                     {origin_filter}""",
+                (
+                    current,
+                    current,
+                    owner_user_id,
+                    workspace_id,
+                    *origin_parameters,
+                ),
             ).fetchone()
             outbox = db.execute(
                 """SELECT
@@ -2105,7 +2160,131 @@ def canonical_json(value: Any) -> str:
     )
 
 
+def validate_window_route_job_payload(
+    payload: Mapping[str, Any],
+    *,
+    workspace_id: str,
+    event_source: str,
+) -> None:
+    window_id_hash = str(payload.get("window_id_hash", "")).strip()
+    window_episode_id = str(payload.get("window_episode_id", "")).strip()
+    generation = payload.get("activity_generation")
+    high_watermark = payload.get("inbox_high_watermark")
+    slice_available = payload.get("conversation_slice_available")
+    inbox_ref_id = str(payload.get("inbox_ref_id", "")).strip()
+    active_operation_count = payload.get("active_operation_count")
+    silence_seconds = payload.get("silence_seconds")
+    threshold_seconds = payload.get("threshold_seconds")
+    repeat_interval_seconds = payload.get("repeat_interval_seconds")
+    repeat_index = payload.get("repeat_index")
+    if (
+        event_source != "sidecar_window_activity_tracker"
+        or payload.get("schema_version")
+        != "agent_window_long_silence_observed.v4"
+        or payload.get("raw_text_included") is not False
+        or str(payload.get("workspace_id", "")) != workspace_id
+        or payload.get("window_identity_reliable") is not True
+        or not window_id_hash
+        or not window_episode_id
+        or not str(payload.get("silence_period_id_hash", "")).strip()
+        or isinstance(active_operation_count, bool)
+        or not isinstance(active_operation_count, int)
+        or active_operation_count != 0
+        or isinstance(generation, bool)
+        or not isinstance(generation, int)
+        or generation < 1
+        or isinstance(high_watermark, bool)
+        or not isinstance(high_watermark, int)
+        or high_watermark < 0
+        or not isinstance(slice_available, bool)
+        or isinstance(silence_seconds, bool)
+        or not isinstance(silence_seconds, int)
+        or isinstance(threshold_seconds, bool)
+        or not isinstance(threshold_seconds, int)
+        or isinstance(repeat_interval_seconds, bool)
+        or not isinstance(repeat_interval_seconds, int)
+        or isinstance(repeat_index, bool)
+        or not isinstance(repeat_index, int)
+        or threshold_seconds < 1
+        or silence_seconds < threshold_seconds
+        or repeat_interval_seconds < 1
+        or repeat_index < 0
+    ):
+        raise ValueError("progress_window_route_job_boundary_invalid")
+    if slice_available:
+        if not inbox_ref_id or high_watermark < 1:
+            raise ValueError("progress_window_route_job_slice_invalid")
+    elif inbox_ref_id or high_watermark != 0:
+        raise ValueError("progress_window_route_job_no_slice_invalid")
+
+
+def normalize_route_job_origin_selectors(
+    origin_window_id_hash: str | None,
+    excluded_origin_window_id_hashes: Sequence[str],
+) -> tuple[str, tuple[str, ...]]:
+    exact = str(origin_window_id_hash or "").strip()
+    if origin_window_id_hash is not None and not exact:
+        raise ValueError("origin_window_id_hash_invalid")
+    if isinstance(excluded_origin_window_id_hashes, (str, bytes)):
+        raise ValueError("excluded_origin_window_id_hashes_invalid")
+    excluded = tuple(
+        dict.fromkeys(
+            str(item).strip() for item in excluded_origin_window_id_hashes
+        )
+    )
+    if (
+        any(not item for item in excluded)
+        or len(excluded) > 128
+        or (exact and exact in excluded)
+    ):
+        raise ValueError("excluded_origin_window_id_hashes_invalid")
+    return exact, excluded
+
+
+def route_job_origin_filter(
+    origin_window_id_hash: str | None,
+    excluded_origin_window_id_hashes: Sequence[str],
+) -> tuple[str, tuple[Any, ...]]:
+    exact, excluded = normalize_route_job_origin_selectors(
+        origin_window_id_hash,
+        excluded_origin_window_id_hashes,
+    )
+    origin_expression = (
+        "CASE WHEN event_action='agent_window_long_silence_observed' "
+        "AND CAST(COALESCE(json_extract(payload_json, "
+        "'$.activity_generation'), 0) AS INTEGER)>0 "
+        "THEN COALESCE(json_extract(payload_json, '$.window_id_hash'), '') "
+        "ELSE '' END"
+    )
+    clauses: list[str] = []
+    parameters: list[Any] = []
+    if exact:
+        clauses.append(f"({origin_expression})=?")
+        parameters.append(exact)
+    if excluded:
+        placeholders = ",".join("?" for _ in excluded)
+        clauses.append(
+            f"({origin_expression}) NOT IN ({placeholders})"
+        )
+        parameters.extend(excluded)
+    return (
+        (" AND " + " AND ".join(clauses)) if clauses else "",
+        tuple(parameters),
+    )
+
+
 def public_job(row: sqlite3.Row) -> dict[str, Any]:
+    payload = json.loads(str(row["payload_json"]))
+    activity_generation = (
+        int(payload.get("activity_generation", 0) or 0)
+        if str(row["event_action"]) == WINDOW_LONG_SILENCE_EVENT
+        else 0
+    )
+    origin_window_id_hash = (
+        str(payload.get("window_id_hash", "")).strip()
+        if activity_generation > 0
+        else ""
+    )
     return {
         "job_id": str(row["job_id"]),
         "owner_user_id": str(row["owner_user_id"]),
@@ -2113,7 +2292,9 @@ def public_job(row: sqlite3.Row) -> dict[str, Any]:
         "event_action": str(row["event_action"]),
         "event_source": str(row["event_source"]),
         "event_created_at": str(row["event_created_at"]),
-        "payload": json.loads(str(row["payload_json"])),
+        "payload": payload,
+        "origin_window_id_hash": origin_window_id_hash,
+        "activity_generation": activity_generation,
         "status": str(row["status"]),
         "retry_after_epoch": int(row["retry_after_epoch"]),
         "lease_token": str(row["lease_token"]),

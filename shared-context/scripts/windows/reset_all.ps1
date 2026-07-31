@@ -5,6 +5,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[Console]::OutputEncoding = $utf8NoBom
+$OutputEncoding = $utf8NoBom
 . "$PSScriptRoot\common.ps1"
 $WorkspacePath = Resolve-SharedContextWorkspacePath -WorkspacePath $WorkspacePath -DefaultPath $Script:ProjectRoot -Prompt "Paste workspace folder path whose MCP entry should be cleaned, or press Enter for shared-context itself"
 $WorkspacePath = Resolve-SharedContextAbsolutePath -Path $WorkspacePath

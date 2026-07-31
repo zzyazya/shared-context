@@ -528,9 +528,6 @@ class UserCollaborationHandbook:
                 partitions
             )
 
-        owner_partition = {f"owner:{owner_user_id}"}
-        add(heads.get("latest_owner"), owner_partition)
-        add(heads.get("latest_owner_confirmed"), owner_partition)
         latest_shared = heads.get("latest_shared", {})
         if not isinstance(latest_shared, Mapping):
             raise ValueError("handbook_shared_heads_invalid")
@@ -660,7 +657,7 @@ class UserCollaborationHandbook:
                         principal,
                         manifest,
                         governed_scope_ref=query.governed_scope_ref,
-                        shared_only=not bool(query.owner_user_id),
+                        shared_only=True,
                     )
                 )
             except (
@@ -791,54 +788,57 @@ class UserCollaborationHandbook:
                 "owner_disabled_user_distillation_route"
             )
         heads = self.repository.get_heads(canonical_resource_id)
-        grant_state = ""
-        if not is_owner:
-            if not scope_ref or not grant_id:
-                raise UserHandbookAuthorizationError("handbook_scope_and_grant_required")
-            head_grant = dict(dict(heads.get("latest_shared", {})).get(grant_id, {}))
-            if (
-                not head_grant
-                or head_grant.get("scope_ref") != scope_ref
-            ):
-                raise UserHandbookAuthorizationError(
-                    "handbook_current_shared_head_required"
-                )
-            if (
-                int(head_grant.get("canonical_revision", 0) or 0)
-                != int(exact_revision)
-                or str(head_grant.get("canonical_content_hash", ""))
-                != content_hash
-            ):
-                raise UserHandbookConflictError(
-                    "handbook_current_shared_head_stale"
-                )
-            if head_grant.get("state") not in {"active", "needs_refresh"}:
-                raise UserHandbookAuthorizationError(
-                    "handbook_current_shared_head_inactive"
-                )
-            grant = dict(access.get("publication_grants", {})).get(grant_id, {})
-            self._require_closed_publication_grant(grant)
-            if (
-                not grant
-                or grant.get("scope_ref") != scope_ref
-            ):
-                raise UserHandbookAuthorizationError("handbook_exact_publication_grant_required")
-            if (
-                int(grant.get("exact_revision", 0) or 0)
-                != int(exact_revision)
-                or str(grant.get("content_hash", "")) != content_hash
-            ):
-                raise UserHandbookConflictError(
-                    "handbook_exact_publication_grant_stale"
-                )
-            grant_state = str(head_grant.get("state", ""))
-            if str(grant.get("state", "")) != grant_state:
-                raise UserHandbookConflictError(
-                    "handbook_publication_grant_state_conflict"
-                )
-            if grant_state == "withdrawn" or grant_state not in {"active", "needs_refresh"}:
-                raise UserHandbookAuthorizationError("handbook_publication_grant_inactive")
-            self._authorize_scope(principal, scope_ref, grant, "read")
+        if not scope_ref or not grant_id:
+            raise UserHandbookAuthorizationError(
+                "handbook_scope_and_grant_required"
+            )
+        head_grant = dict(
+            dict(heads.get("latest_shared", {})).get(grant_id, {})
+        )
+        if not head_grant or head_grant.get("scope_ref") != scope_ref:
+            raise UserHandbookAuthorizationError(
+                "handbook_current_shared_head_required"
+            )
+        if (
+            int(head_grant.get("canonical_revision", 0) or 0)
+            != int(exact_revision)
+            or str(head_grant.get("canonical_content_hash", ""))
+            != content_hash
+        ):
+            raise UserHandbookConflictError(
+                "handbook_current_shared_head_stale"
+            )
+        if head_grant.get("state") not in {"active", "needs_refresh"}:
+            raise UserHandbookAuthorizationError(
+                "handbook_current_shared_head_inactive"
+            )
+        grant = dict(access.get("publication_grants", {})).get(
+            grant_id,
+            {},
+        )
+        self._require_closed_publication_grant(grant)
+        if not grant or grant.get("scope_ref") != scope_ref:
+            raise UserHandbookAuthorizationError(
+                "handbook_exact_publication_grant_required"
+            )
+        if (
+            int(grant.get("exact_revision", 0) or 0)
+            != int(exact_revision)
+            or str(grant.get("content_hash", "")) != content_hash
+        ):
+            raise UserHandbookConflictError(
+                "handbook_exact_publication_grant_stale"
+            )
+        grant_state = str(head_grant.get("state", ""))
+        if str(grant.get("state", "")) != grant_state:
+            raise UserHandbookConflictError(
+                "handbook_publication_grant_state_conflict"
+            )
+        if grant_state not in {"active", "needs_refresh"}:
+            raise UserHandbookAuthorizationError(
+                "handbook_publication_grant_inactive"
+            )
+        self._authorize_scope(principal, scope_ref, grant, "read")
 
         try:
             result = self.repository.read(
@@ -877,28 +877,6 @@ class UserCollaborationHandbook:
                 "raw_evidence_read": False,
             }
         )
-        if is_owner:
-            latest_owner = dict(heads.get("latest_owner") or {})
-            result.update(
-                {
-                    "revision_card_manifest": self._owner_correction_manifest(
-                        metadata.get("revision_manifest_snapshot", {})
-                    ),
-                    "head_generation": int(heads.get("generation", 0) or 0),
-                    "lifecycle_epoch": int(
-                        manifest.get("lifecycle_epoch", 0) or 0
-                    ),
-                    "latest_owner": {
-                        "canonical_revision": int(
-                            latest_owner.get("canonical_revision", 0) or 0
-                        ),
-                        "canonical_content_hash": str(
-                            latest_owner.get("canonical_content_hash", "")
-                        ),
-                    },
-                    "owner_correction_base": True,
-                }
-            )
         return result
 
     def resolve_step_components(
@@ -1284,8 +1262,6 @@ class UserCollaborationHandbook:
         query: HandbookQuery,
     ) -> list[str]:
         partitions: list[str] = []
-        if principal.user_id == query.owner_user_id and not query.governed_scope_ref:
-            partitions.append(f"owner:{query.owner_user_id}")
         authorized = self.scope_directory.collect_authorized_governed_scopes(
             principal,
             "read",
@@ -1383,31 +1359,17 @@ class UserCollaborationHandbook:
             principal.team_id,
         ):
             return None
-        partition_kind = str(dict(projection.get("acl_partition", {})).get("kind", ""))
-        owner_private_view = (
-            partition_kind == "owner_private"
-            and
-            is_owner
-            and bool(query.owner_user_id)
-            and not query.governed_scope_ref
-        )
-        shared_view = not owner_private_view
         heads = dict(projection.get("heads", {}))
-        grant_id = ""
-        grant_state = ""
-        scope_ref = ""
-        if owner_private_view:
-            head_name = "latest_owner" if query.include_inferred else "latest_owner_confirmed"
-            ref = heads.get(head_name)
-        else:
-            grant_id = str(projection.get("grant_id", ""))
-            scope_ref = str(projection.get("governed_scope_ref", ""))
-            grant = dict(dict(heads.get("latest_shared", {})).get(grant_id, {}))
-            grant_state = str(grant.get("state", ""))
-            if not grant_id or not scope_ref or grant_state != "active":
-                return None
-            self._authorize_scope(principal, scope_ref, grant, "search")
-            ref = grant
+        grant_id = str(projection.get("grant_id", ""))
+        scope_ref = str(projection.get("governed_scope_ref", ""))
+        grant = dict(
+            dict(heads.get("latest_shared", {})).get(grant_id, {})
+        )
+        grant_state = str(grant.get("state", ""))
+        if not grant_id or not scope_ref or grant_state != "active":
+            return None
+        self._authorize_scope(principal, scope_ref, grant, "search")
+        ref = grant
         if not isinstance(ref, Mapping):
             return None
         raw_revision = ref.get("canonical_revision", 0)
@@ -1431,19 +1393,19 @@ class UserCollaborationHandbook:
         ):
             return None
         confirmation = str(access.get("confirmation_state", "inferred"))
-        if owner_private_view and not query.include_inferred and confirmation != "owner_confirmed":
+        access_grant = dict(access.get("publication_grants", {})).get(
+            grant_id,
+            {},
+        )
+        if not self._is_closed_publication_grant(access_grant):
             return None
-        if shared_view:
-            access_grant = dict(access.get("publication_grants", {})).get(grant_id, {})
-            if not self._is_closed_publication_grant(access_grant):
-                return None
-            if (
-                access_grant.get("state") != "active"
-                or access_grant.get("scope_ref") != scope_ref
-                or int(access_grant.get("exact_revision", 0) or 0) != revision
-                or access_grant.get("content_hash") != content_hash
-            ):
-                return None
+        if (
+            access_grant.get("state") != "active"
+            or access_grant.get("scope_ref") != scope_ref
+            or int(access_grant.get("exact_revision", 0) or 0) != revision
+            or access_grant.get("content_hash") != content_hash
+        ):
+            return None
         maintenance = (
             "needs_refresh"
             if grant_state == "needs_refresh"
@@ -1451,7 +1413,7 @@ class UserCollaborationHandbook:
         )
         if maintenance not in set(query.maintenance_states):
             return None
-        if shared_view and maintenance != "clean":
+        if maintenance != "clean":
             return None
         stored_revision = indexed_document.get("revision")
         if not isinstance(stored_revision, Mapping):
@@ -2047,64 +2009,6 @@ class UserCollaborationHandbook:
             ),
             "method_component_refs": compact_components,
         }
-
-    @staticmethod
-    def _owner_correction_manifest(value: Any) -> dict[str, Any]:
-        """Return only card fields needed to construct a local correction base."""
-
-        if not isinstance(value, Mapping):
-            raise UserHandbookConflictError(
-                "handbook_revision_manifest_snapshot_missing"
-            )
-        allowed_scalar = (
-            "route_scope",
-            "resource_type",
-            "owner_user_id",
-            "title",
-            "summary",
-            "person_specific_delta",
-            "work_domain",
-            "candidate_anchor",
-            "claim_basis",
-            "confirmation_state",
-            "maintenance_state",
-            "lifecycle_status",
-        )
-        allowed_arrays = (
-            "domain_tags",
-            "transferable_application_contexts",
-            "origin_examples",
-            "problem_types",
-            "question_types",
-            "future_use_questions",
-            "governed_scope_applications",
-            "scope_application_attestations",
-            "relation_refs",
-            "method_component_refs",
-        )
-        result = {
-            key: str(value.get(key, ""))
-            for key in allowed_scalar
-            if key in value
-        }
-        for required_key in (
-            "governed_scope_applications",
-            "scope_application_attestations",
-        ):
-            if required_key not in value:
-                raise UserHandbookConflictError(
-                    f"handbook_revision_manifest_{required_key}_missing"
-                )
-        for key in allowed_arrays:
-            raw = value.get(key, [])
-            if not isinstance(raw, list):
-                raise UserHandbookConflictError(
-                    f"handbook_revision_manifest_{key}_invalid"
-                )
-            result[key] = json.loads(
-                json.dumps(raw, ensure_ascii=False)
-            )
-        return result
 
     def _component_contract(self, value: Mapping[str, Any]) -> dict[str, Any]:
         allowed = {

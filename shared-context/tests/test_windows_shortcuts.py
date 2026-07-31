@@ -126,8 +126,22 @@ def test_windows_powershell_shortcuts_call_current_cli_contract(
         and "shared_context" in line
         for line in install
     )
-    assert any("-m shared_context.cli config init" in line and "--overwrite" in line for line in install)
-    assert any("-m shared_context.cli mcp install --target all" in line for line in install)
+    config_init = next(
+        line
+        for line in install
+        if "-m shared_context.cli --home" in line
+        and "config init" in line
+        and "--overwrite" in line
+    )
+    mcp_install = next(
+        line
+        for line in install
+        if "-m shared_context.cli --home" in line
+        and "mcp install --target all" in line
+    )
+    for command in (config_init, mcp_install):
+        assert f"--home {isolated_home}" in command
+        assert f"--team-home {isolated_team_home}" in command
     clean_cutover = next(
         line
         for line in install
@@ -138,7 +152,13 @@ def test_windows_powershell_shortcuts_call_current_cli_contract(
     assert f"--team-home {isolated_team_home}" in clean_cutover
     assert "--include-central" not in clean_cutover
     assert "--allow-central-reset" not in clean_cutover
-    assert any("-m shared_context.cli health" in line for line in install)
+    health = next(
+        line
+        for line in install
+        if "-m shared_context.cli --home" in line and line.endswith(" health")
+    )
+    assert f"--home {isolated_home}" in health
+    assert f"--team-home {isolated_team_home}" in health
     stop_sidecar = next(
         index
         for index, line in enumerate(install)
@@ -241,7 +261,10 @@ def test_install_stops_immediately_when_dependency_install_fails(
     )
     calls = log.read_text(encoding="utf-8").splitlines()
     assert any("-m pip install" in line for line in calls)
-    assert not any("shared_context.cli config init" in line for line in calls)
+    assert not any(
+        "shared_context.cli" in line and "config init" in line
+        for line in calls
+    )
 
 
 def _write_reset_fixture(
@@ -403,6 +426,7 @@ def _run_reset_all(
         check=True,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=30,
     )
     calls = (

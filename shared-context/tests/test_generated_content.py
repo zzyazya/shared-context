@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
+import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
@@ -20,6 +22,7 @@ from shared_context.central.generated_assets import (
 )
 from shared_context.contracts.governance import AuthenticatedPrincipal
 from shared_context.contracts.paths import ContextPaths
+from shared_context.contracts.storage import ProcessFileLock
 from shared_context.contracts.utils import sha256_text
 from shared_context.plugin.generated_assets import (
     GeneratedAssetConflictError as LocalGeneratedAssetConflictError,
@@ -33,6 +36,19 @@ from shared_context.plugin.generated_assets import (
 from shared_context.central.design_strategy import (
     DesignGeneratedRouteStrategy,
 )
+
+
+def _crash_commit_coordinator_lock_owner(
+    team_root: str,
+    acquired: object,
+) -> None:
+    coordinator = CentralCommitCoordinator(
+        team_root,
+        recover_on_startup=False,
+    )
+    with coordinator._coordinator_lock():
+        acquired.set()  # type: ignore[attr-defined]
+        os._exit(0)
 
 
 def local_paths(tmp_path: Path, name: str = "one") -> ContextPaths:
@@ -76,6 +92,41 @@ def local_proposal(
     )
     proposal.proposal_payload_hash = proposal_payload_hash(proposal)
     return proposal
+
+
+def test_local_generated_repository_rejects_irreversible_mojibake(
+    tmp_path: Path,
+) -> None:
+    repository = LocalGeneratedAssetRepository(local_paths(tmp_path))
+    with pytest.raises(
+        ValueError,
+        match="local_generated_manifest_text_quality_invalid",
+    ):
+        repository.create_asset(
+            "design_thinking",
+            "design_evolution",
+            "u1",
+            local_resource_id="local_bad_manifest",
+            manifest={"summary": "broken�text"},
+        )
+
+    repository.create_asset(
+        "design_thinking",
+        "design_evolution",
+        "u1",
+        local_resource_id="local_bad_body",
+        manifest={"summary": "clean"},
+    )
+    with pytest.raises(
+        ValueError,
+        match="local_generated_revision_text_quality_invalid",
+    ):
+        repository.append_local_revision(
+            "design_thinking",
+            "local_bad_body",
+            "# Broken\n\nbody�text",
+            processing_unit_id="unit_bad_body",
+        )
 
 
 def central_proposal(
@@ -1349,6 +1400,37 @@ def test_commit_recovery_finishes_prepared_transaction_once(tmp_path: Path) -> N
     canonical_id = receipt["receipt_payload"]["canonical_resource_id"]
     assert restarted.read(principal, canonical_id, requested_head="latest_owner")["content"] == "recover body"
     assert restarted.commit_revision(principal, proposal, decision("recover body")) == receipt["receipt_payload"]
+
+
+def test_commit_coordinator_recovers_os_lock_after_process_exit(
+    tmp_path: Path,
+) -> None:
+    paths = local_paths(tmp_path)
+    context = multiprocessing.get_context("spawn")
+    acquired = context.Event()
+    owner = context.Process(
+        target=_crash_commit_coordinator_lock_owner,
+        args=(str(paths.team_root), acquired),
+    )
+    owner.start()
+    try:
+        assert acquired.wait(timeout=15)
+        owner.join(timeout=15)
+        assert owner.exitcode == 0
+    finally:
+        if owner.is_alive():
+            owner.terminate()
+        owner.join(timeout=5)
+
+    recovered = CentralCommitCoordinator(
+        paths.team_root,
+        lock_timeout=1.0,
+    )
+    assert recovered.lock_path.exists()
+    assert recovered.lock_path.stat().st_size == 1
+    contender = ProcessFileLock(recovered.lock_path)
+    contender.acquire(timeout=0.0)
+    contender.release()
 
 
 def test_concurrent_compatible_proposals_advance_one_head_without_lost_catalog_entries(tmp_path: Path) -> None:

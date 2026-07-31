@@ -83,8 +83,11 @@ def create_playbook(
         "route_payload": {
             "schema_version": "user_knowledge_change.v2",
             "acl_partition": {
-                "kind": "owner_private",
-                "owner_user_id": principal.user_id,
+                "kind": "project",
+                "scope_ref": scope.scope_ref,
+                "acl_version": scope.acl_version,
+                "lifecycle_epoch": scope.lifecycle_epoch,
+                "access_principals": list(scope.access_principals),
             },
             "manifest": {
                 "title": "学习方法",
@@ -175,7 +178,7 @@ def create_playbook(
             content=content,
             manifest=manifest,
             search_projection={},
-            head_name="latest_owner",
+            head_name="latest_shared",
             stale_base_action="conflict",
             reason="owner_created_playbook",
         ),
@@ -425,11 +428,21 @@ def test_bind_and_multi_scope_grant_are_deterministic_safe_and_withdraw_fail_clo
     )
     assert bind["outcome"] == "completed", bind
     assert bind["applied_revision"] == 2
+    handbook_scope = control.scope_directory.resolve_owner_team_handbook_scope(
+        principal
+    )
+    shared_heads = control.generated_repository.get_heads(playbook_id)[
+        "latest_shared"
+    ]
+    assert len(shared_heads) == 1
+    handbook_grant_id = next(iter(shared_heads))
     exact = control.generated_repository.read(
         principal,
         playbook_id,
         exact_revision=2,
         operation="full_text",
+        scope_ref=handbook_scope.scope_ref,
+        grant_id=handbook_grant_id,
     )
     assert published["canonical_resource_id"] not in exact["content"]
     assert published["accepted_full_content_digest"] not in exact["content"]

@@ -11,7 +11,12 @@ from helpers import (
     stop_server,
     write_runtime_config,
 )
-from test_user_handbook import control, process, user_proposal
+from test_user_handbook import (
+    canonical_projection,
+    control,
+    process,
+    user_proposal,
+)
 
 from shared_context.contracts.governance import AuthenticatedPrincipal
 from shared_context.contracts.models import ContextEvent
@@ -38,11 +43,16 @@ def deterministic_hints(**_kwargs) -> LocalExtractionHints:
     )
 
 
-def sync_until_bound(sidecar: LocalSidecar, local_artifact_id: str) -> dict:
+def sync_until_bound(
+    sidecar: LocalSidecar,
+    local_artifact_id: str,
+    broker_server,
+) -> dict:
     identity = sidecar.state.require_identity()
     last_sync: dict = {}
     for _ in range(30):
         last_sync = sidecar.governance_sync.sync_once(identity)
+        broker_server.governance_control_plane.process_fast_once(limit=100)
         record = sidecar.local_artifact_registry.get_record(local_artifact_id)
         canonical = dict(record.get("canonical_binding", {})) if record else {}
         if record and canonical.get("canonical_resource_id"):
@@ -71,8 +81,10 @@ def test_real_http_scope_artifact_search_read_and_handbook_component(
         assert max_completion_tokens > 0
         return {
             "decision": "new",
+            "route_classification": "person_knowledge",
             "candidate_canonical_resource_id": "",
             "canonical_content": payload["proposal"]["proposed_content_body"],
+            "canonical_projection": canonical_projection(payload),
             "reason": "closed test steward decision",
         }
 
@@ -90,6 +102,10 @@ def test_real_http_scope_artifact_search_read_and_handbook_component(
     owner_home = tmp_path / "owner-home"
     member_home = tmp_path / "member-home"
     broker_server = start_broker(central_team)
+    # The test invokes Central maintenance explicitly at deterministic
+    # boundaries.  Disable only the server-owned pollers so they cannot claim
+    # the same proposal between submit() and the test's explicit claim().
+    broker_server.maintenance_stop_event.set()
     broker_url = f"http://127.0.0.1:{broker_server.server_port}"
     owner_http = make_sidecar_server(
         "127.0.0.1",
@@ -98,6 +114,11 @@ def test_real_http_scope_artifact_search_read_and_handbook_component(
         owner_team,
         token="owner-endpoint-token",
     )
+    # This integration drives Route 1 and governance sync explicitly.  Keep
+    # the real HTTP transport, but stop the server-owned maintenance workers
+    # before a second Sidecar opens the same durable route gate.  Production
+    # coalescing remains covered by the route-opportunity tests.
+    owner_http.maintenance_stop_event.set()
     owner_thread = threading.Thread(target=owner_http.serve_forever, daemon=True)
     owner_thread.start()
     write_runtime_config(
@@ -159,7 +180,11 @@ def test_real_http_scope_artifact_search_read_and_handbook_component(
                 ]
             )
         )
-        first_record = sync_until_bound(owner, local_artifact_id)
+        first_record = sync_until_bound(
+            owner,
+            local_artifact_id,
+            broker_server,
+        )
         canonical_id = str(first_record["canonical_binding"]["canonical_resource_id"])
 
         member.governance_sync.sync_scopes(member_identity)
@@ -186,7 +211,11 @@ def test_real_http_scope_artifact_search_read_and_handbook_component(
             owner.state.get_policies(),
         )
         assert second["artifact_command_ids"]
-        final_record = sync_until_bound(owner, local_artifact_id)
+        final_record = sync_until_bound(
+            owner,
+            local_artifact_id,
+            broker_server,
+        )
         canonical_revision = int(
             final_record["canonical_binding"]["canonical_record_revision"]
         )
@@ -269,7 +298,11 @@ def test_real_http_scope_artifact_search_read_and_handbook_component(
             processing_unit_id="integration-method-component",
         )
         assert attached["artifact_command_id"]
-        user_record = sync_until_bound(owner, local_artifact_id)
+        user_record = sync_until_bound(
+            owner,
+            local_artifact_id,
+            broker_server,
+        )
         user_view = owner.local_artifact_registry.resolve_route_view(
             local_artifact_id,
             "user_distillation",
@@ -350,15 +383,22 @@ def test_real_http_scope_artifact_search_read_and_handbook_component(
             "confirm",
             exact_revision=playbook_revision,
         )
-        shared = control(
-            seed.generated_repository,
-            owner_principal,
-            playbook_id,
-            "share",
-            exact_revision=playbook_revision,
-            scope=project_scope,
-        )
-        grant_id = str(shared["grant_id"])
+        active_playbook_grants = [
+            dict(item)
+            for item in seed.generated_repository.get_heads(
+                playbook_id
+            ).get("latest_shared", {}).values()
+            if isinstance(item, dict)
+            and item.get("state") == "active"
+            and int(item.get("canonical_revision", 0) or 0)
+            == playbook_revision
+        ]
+        # Route 3 publishes directly into the exact owner-team Handbook
+        # partition.  Confirmation must preserve that single current grant;
+        # issuing the removed owner-private -> share transition would create
+        # a second, conflicting authority path.
+        assert len(active_playbook_grants) == 1
+        grant_id = str(active_playbook_grants[0]["grant_id"])
         revision_metadata = seed.generated_repository.get_revision_metadata(
             playbook_id,
             playbook_revision,
@@ -440,6 +480,7 @@ def test_real_http_scope_artifact_search_read_and_handbook_component(
             handbook_selector,
             step_key="apply-rules",
             operation="full_text",
+            line_count=500,
         )
         resolved_component = resolved["components"][0]
         assert resolved_component["availability_state"] == "available", (

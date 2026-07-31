@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ..agent_identity import canonical_agent_name
 from ..contracts.models import Identity, WorkspaceRecord
 from ..contracts.utils import now_iso, sha256_text, stable_id, utf8_safe_text
 from .artifact_provenance import transcript_artifact_observations
@@ -147,7 +148,7 @@ class ConversationInbox:
                 "schema_version": INBOX_SCHEMA_VERSION,
                 "inbox_ref_id": inbox_ref_id,
                 "workspace_id": workspace.workspace_id,
-                "agent_name": normalize_agent(agent_name),
+                "agent_name": canonical_agent_name(agent_name),
                 "window_id_hash": window_id_hash,
                 "session_id_hash": session_id_hash,
                 "window_identity_reliable": window_identity_reliable,
@@ -182,7 +183,7 @@ class ConversationInbox:
                     "authenticated_user_id": identity.user_id,
                     "authenticated_endpoint_id": identity.local_device_id,
                     "authenticated_team_id": identity.team_id,
-                    "agent_name": normalize_agent(agent_name),
+                    "agent_name": canonical_agent_name(agent_name),
                     "window_id_hash": window_id_hash,
                     "session_id_hash": session_id_hash,
                     "window_identity_reliable": window_identity_reliable,
@@ -389,7 +390,7 @@ class ConversationInbox:
         safe_refs: dict[str, Any],
         identity: Identity,
     ) -> dict[str, Any]:
-        agent = normalize_agent(agent_name)
+        agent = canonical_agent_name(agent_name)
         if agent not in {"codex", "claude-code"}:
             return {"status": "not_applicable", "captured_count": 0}
         raw_locator = first_scalar(raw_input, ["transcript_path", "agent_transcript_path", "transcriptPath"])
@@ -502,7 +503,7 @@ class ConversationInbox:
     ) -> str:
         return stable_id(
             "inbox",
-            f"{workspace_id}:{normalize_agent(agent_name)}:{window_id_hash or session_id_hash or 'default'}",
+            f"{workspace_id}:{canonical_agent_name(agent_name)}:{window_id_hash or session_id_hash or 'default'}",
         )
 
     def _update_transcript_offset(
@@ -711,11 +712,6 @@ def first_scalar(payload: dict[str, Any], keys: list[str]) -> str:
         if isinstance(value, (str, int)) and str(value).strip():
             return str(value)
     return ""
-
-
-def normalize_agent(value: str) -> str:
-    normalized = str(value or "unknown").strip().lower().replace("_", "-")
-    return {"claude": "claude-code", "claudecode": "claude-code"}.get(normalized, normalized)
 
 
 def allowed_transcript_path(agent_name: str, locator: str) -> Path | None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,6 +12,7 @@ from shared_context.central.generated_assets import CentralGeneratedAssetReposit
 from shared_context.central.public_project_work import (
     PublicProjectWorkAuthorizationError,
     PublicProjectWorkService,
+    PublicProjectWorkStaleError,
 )
 from shared_context.contracts.governance import (
     AuthenticatedPrincipal,
@@ -19,6 +21,9 @@ from shared_context.contracts.governance import (
 )
 from shared_context.contracts.models import ProjectMaintainer, ProjectRecord
 from shared_context.contracts.paths import ContextPaths
+from shared_context.contracts.public_project_work import (
+    PublicProjectWorkContractError,
+)
 from shared_context.contracts.utils import sha256_text
 from shared_context.plugin.public_project_work_progress.models import (
     coerce_background_snapshot,
@@ -69,6 +74,7 @@ class BoundProjectTeam:
             query=payload.get("query"),
             limit=payload.get("limit"),
             filters=payload.get("filters"),
+            cursor=payload.get("cursor"),
             selector=payload.get("selector"),
             operation=str(payload.get("operation", "context")),
             start_line=payload.get("start_line"),
@@ -277,6 +283,42 @@ def test_sidecar_catalog_business_command_is_one_transaction_with_stable_ids(
     assert team.commands[1]["dry_run"] is False
     assert all(command["project_id"] == PROJECT_ID for command in team.commands)
 
+    first_progress_page = sidecar.get_public_project_work_context(
+        workspace_path=workspace_path,
+        query="",
+        filters={"owner_user_id": MAINTAINER_ID},
+        limit=20,
+    )
+    assert first_progress_page["query_summary"]["matched_total"] == 29
+    assert first_progress_page["page"]["returned_count"] == 20
+    assert first_progress_page["page"]["has_more"] is True
+    assert first_progress_page["page"]["next_cursor"] is not None
+    assert "authorized_source_handle_count" not in first_progress_page
+    assert all(
+        "authorized_source_handle" not in item
+        for item in first_progress_page["relevant_work_items"]
+    )
+    assert len(
+        json.dumps(
+            first_progress_page, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+    ) < 64 * 1024
+
+    generation = first_progress_page["query_view_generation"]
+    current_index = service.projection.generation_db_path(generation)
+    legacy_index = current_index.parent.parent / "index.sqlite3"
+    current_index.replace(legacy_index)
+    rebuilt = sidecar.get_public_project_work_context(
+        workspace_path=workspace_path,
+        query="",
+        filters={"owner_user_id": MAINTAINER_ID},
+        limit=20,
+    )
+    assert rebuilt["query_view_generation"] == generation
+    assert rebuilt["query_summary"]["matched_total"] == 29
+    assert current_index.is_file()
+    assert not legacy_index.exists()
+
     replay = sidecar.apply_public_project_work_catalog(
         workspace_path=workspace_path,
         expected_catalog_revision=0,
@@ -285,6 +327,270 @@ def test_sidecar_catalog_business_command_is_one_transaction_with_stable_ids(
     )
     assert replay == {**committed, "idempotent": True}
     assert service.store.current_catalog(PROJECT_ID)["catalog_revision"] == 1
+
+
+def test_assist_conditional_query_returns_bounded_focus_closure(
+    application_system: dict[str, Any],
+) -> None:
+    sidecar: LocalSidecar = application_system["maintainer_sidecar"]
+    service: PublicProjectWorkService = application_system["service"]
+    receipt = sidecar.apply_public_project_work_catalog(
+        workspace_path=str(application_system["workspace_root"]),
+        expected_catalog_revision=0,
+        confirmed_by_user=True,
+        **full_demo_business_catalog(),
+    )
+    work_package_id = next(
+        item["work_package_id"]
+        for item in receipt["created_or_updated_object_mappings"]
+        if item["object_kind"] == "work_package"
+    )
+
+    first = service.query_assist_delta(
+        principal(MAINTAINER_ID),
+        PROJECT_ID,
+        query="this text is ignored for an explicit focus closure",
+        limit=3,
+        focus={
+            "workstream_ids": [],
+            "feature_ids": [],
+            "work_package_ids": [work_package_id],
+        },
+        known_work_view_token=None,
+    )
+
+    assert first["status"] == "changed"
+    assert len(first["relevant_work_items"]) <= 3
+    assert first["relevant_work_items"][0]["work_package_id"] == work_package_id
+    assert first["focus_closure"]["work_package_ids"] == [work_package_id]
+    assert first["focus_closure"]["feature_ids"]
+
+    second = service.query_assist_delta(
+        principal(MAINTAINER_ID),
+        PROJECT_ID,
+        query="query changes do not alter explicit focus mode",
+        limit=3,
+        focus={
+            "workstream_ids": [],
+            "feature_ids": [],
+            "work_package_ids": [work_package_id],
+        },
+        known_work_view_token=first["work_view_token"],
+    )
+    assert second["status"] == "not_modified"
+    assert second["relevant_work_items"] == []
+
+
+def test_assist_focus_v2_expands_workstream_feature_and_dependency_closures(
+    application_system: dict[str, Any],
+) -> None:
+    sidecar: LocalSidecar = application_system["maintainer_sidecar"]
+    service: PublicProjectWorkService = application_system["service"]
+    receipt = sidecar.apply_public_project_work_catalog(
+        workspace_path=str(application_system["workspace_root"]),
+        expected_catalog_revision=0,
+        confirmed_by_user=True,
+        workstream_creates=[
+            {
+                "client_ref": "stream-focus",
+                "title": "Focus stream",
+                "goal_and_boundary": "Deliver the focused stream.",
+                "business_lifecycle": "active",
+            }
+        ],
+        feature_creates=[
+            {
+                "client_ref": "feature-main",
+                "workstream_ref": "stream-focus",
+                "title": "Main feature",
+                "goal_and_boundary": "Deliver the main feature.",
+                "primary_owner_user_id": MAINTAINER_ID,
+                "participant_user_ids": [MAINTAINER_ID, TESTER_ID],
+                "coordinator_user_ids": [MAINTAINER_ID],
+                "dependency_feature_refs": [],
+                "business_lifecycle": "active",
+            },
+            {
+                "client_ref": "feature-dependency",
+                "workstream_ref": "stream-focus",
+                "title": "Dependency feature",
+                "goal_and_boundary": "Provide a dependency.",
+                "primary_owner_user_id": MAINTAINER_ID,
+                "participant_user_ids": [MAINTAINER_ID, TESTER_ID],
+                "coordinator_user_ids": [MAINTAINER_ID],
+                "dependency_feature_refs": [],
+                "business_lifecycle": "active",
+            },
+        ],
+        work_package_creates=[
+            {
+                "client_ref": "wp-dependency",
+                "parent_feature_ref": "feature-dependency",
+                "title": "Dependency package",
+                "goal_and_boundary": "Provide the dependency output.",
+                "primary_owner_user_id": MAINTAINER_ID,
+                "contributor_user_ids": [MAINTAINER_ID],
+                "tester_user_ids": [TESTER_ID],
+                "acceptance_owner_user_ids": [TESTER_ID],
+                "dependency_work_package_refs": [],
+                "required": True,
+                "business_lifecycle": "active",
+            },
+            {
+                "client_ref": "wp-main",
+                "parent_feature_ref": "feature-main",
+                "title": "Main package",
+                "goal_and_boundary": "Consume the dependency output.",
+                "primary_owner_user_id": MAINTAINER_ID,
+                "contributor_user_ids": [MAINTAINER_ID],
+                "tester_user_ids": [TESTER_ID],
+                "acceptance_owner_user_ids": [TESTER_ID],
+                "dependency_work_package_refs": ["wp-dependency"],
+                "required": True,
+                "business_lifecycle": "active",
+            },
+        ],
+    )
+    assert receipt["status"] == "committed"
+    by_ref = {
+        item["client_ref"]: item
+        for item in receipt["created_or_updated_object_mappings"]
+    }
+    workstream_id = by_ref["stream-focus"]["workstream_id"]
+    feature_id = by_ref["feature-main"]["feature_id"]
+    main_package_id = by_ref["wp-main"]["work_package_id"]
+    dependency_package_id = by_ref["wp-dependency"]["work_package_id"]
+
+    stream_view = service.query_assist_delta(
+        principal(MAINTAINER_ID),
+        PROJECT_ID,
+        query="ignored explicit focus text",
+        limit=8,
+        focus={
+            "workstream_ids": [workstream_id],
+            "feature_ids": [],
+            "work_package_ids": [],
+        },
+        known_work_view_token=None,
+    )
+    assert stream_view["schema_version"] == (
+        "assist_public_project_work_delta_response.v3"
+    )
+    assert stream_view["focus_closure"]["workstream_ids"] == [workstream_id]
+    assert feature_id in stream_view["focus_closure"]["feature_ids"]
+    assert main_package_id in stream_view["focus_closure"]["work_package_ids"]
+
+    first_page = service.context(
+        principal(MAINTAINER_ID),
+        PROJECT_ID,
+        query="",
+        filters={"workstream_id": workstream_id},
+        limit=2,
+    )
+    assert first_page["query_summary"]["matched_total"] == 4
+    assert first_page["query_summary"]["object_kind_counts"] == {
+        "feature": 2,
+        "work_package": 2,
+    }
+    assert first_page["query_summary"]["workstream_count"] == 1
+    assert first_page["query_summary"]["workstream_summaries"] == [
+        {
+            "workstream_id": workstream_id,
+            "title": "Focus stream",
+            "matched_object_count": 4,
+            "feature_count": 2,
+            "work_package_count": 2,
+            "formal_done_work_package_count": 0,
+            "implementation_reported_complete_count": 0,
+            "verification_pending_after_completion_claim_count": 0,
+        }
+    ]
+    assert first_page["page"]["returned_count"] == 2
+    assert first_page["page"]["matched_total"] == 4
+    assert first_page["page"]["has_more"] is True
+    cursor = first_page["page"]["next_cursor"]
+    assert cursor is not None
+
+    second_page = service.context(
+        principal(MAINTAINER_ID),
+        PROJECT_ID,
+        query="",
+        filters={"workstream_id": workstream_id},
+        limit=2,
+        cursor=cursor,
+    )
+    assert second_page["query_summary"] == first_page["query_summary"]
+    assert second_page["page"]["returned_count"] == 2
+    assert second_page["page"]["has_more"] is False
+    assert second_page["page"]["next_cursor"] is None
+    first_ids = {
+        (item["object_kind"], item["feature_id"], item["work_package_id"])
+        for item in first_page["relevant_work_items"]
+    }
+    second_ids = {
+        (item["object_kind"], item["feature_id"], item["work_package_id"])
+        for item in second_page["relevant_work_items"]
+    }
+    assert len(first_ids | second_ids) == 4
+    assert first_ids.isdisjoint(second_ids)
+
+    with pytest.raises(
+        PublicProjectWorkStaleError,
+        match="public_project_work_query_cursor_stale",
+    ):
+        service.context(
+            principal(MAINTAINER_ID),
+            PROJECT_ID,
+            query="different query",
+            filters={"workstream_id": workstream_id},
+            limit=2,
+            cursor=cursor,
+        )
+    with pytest.raises(
+        PublicProjectWorkContractError,
+        match="public_project_work_query_cursor_seal_invalid",
+    ):
+        service.context(
+            principal(MAINTAINER_ID),
+            PROJECT_ID,
+            query="",
+            filters={"workstream_id": workstream_id},
+            limit=2,
+            cursor={**cursor, "seal": "sha256:" + "0" * 64},
+        )
+
+    feature_view = service.query_assist_delta(
+        principal(MAINTAINER_ID),
+        PROJECT_ID,
+        query="also ignored",
+        limit=8,
+        focus={
+            "workstream_ids": [],
+            "feature_ids": [feature_id],
+            "work_package_ids": [],
+        },
+        known_work_view_token=None,
+    )
+    assert feature_view["focus_closure"]["feature_ids"] == [feature_id]
+    assert main_package_id in feature_view["focus_closure"]["work_package_ids"]
+    assert dependency_package_id in feature_view["focus_closure"][
+        "dependency_work_package_ids"
+    ]
+
+    same = service.query_assist_delta(
+        principal(MAINTAINER_ID),
+        PROJECT_ID,
+        query="query text still ignored",
+        limit=8,
+        focus={
+            "workstream_ids": [],
+            "feature_ids": [feature_id],
+            "work_package_ids": [],
+        },
+        known_work_view_token=feature_view["work_view_token"],
+    )
+    assert same["status"] == "not_modified"
+    assert same["relevant_work_items"] == []
 
 
 def test_business_permissions_and_participation_preview_are_closed(
@@ -510,6 +816,9 @@ def test_listened_conversation_progress_reaches_owner_query_and_exact_note(
         "projection_digest": projection_digest,
         "occurred_at": occurred_at,
         "text": owner_request,
+        "coverage": {
+            "work_package_affinity_ids": [target["work_package_id"]],
+        },
         "projected_messages": [
             {
                 "cursor": 101,
@@ -610,7 +919,7 @@ def test_listened_conversation_progress_reaches_owner_query_and_exact_note(
                     "next_action_delta": (
                         "重启服务，并由负责人查询中央任务进度后完成验收。"
                     ),
-                    "completion_claim": False,
+                    "completion_claim": True,
                     "verification_claim": "",
                     "evidence_ref_ids": [self.agent_evidence_ref],
                     "promotion_kind": "stay_in_note",
@@ -698,8 +1007,37 @@ def test_listened_conversation_progress_reaches_owner_query_and_exact_note(
         "kind": "agent_reported",
         "agent_reported_current_heads": 1,
         "member_reported_current_heads": 0,
-        "agent_completion_unverified": False,
+        "agent_completion_unverified": True,
     }
+    assert owner_item["compact"]["delivery_state"] == {
+        "formal_status": "blocked",
+        "implementation_status": "blocked",
+        "implementation_reported_complete": True,
+        "completion_claim_provenance": "agent_reported_unverified",
+        "verification_status": "missing",
+        "catalog_stage_id": "planning",
+        "observed_stage_ids": ["verification"],
+        "blocked_reason_types": ["reported_blocker"],
+        "blocking_dependency_ids": [],
+    }
+    assert "字段校验和非法缓存重抽已经实现" in owner_item["compact"][
+        "latest_progress"
+    ]
+    assert "MCP 服务尚未重启" in owner_item["compact"]["current_blocker"]
+    assert "由负责人查询中央任务进度" in owner_item["compact"][
+        "next_action"
+    ]
+    assert owner_context["query_summary"]["work_package_delivery_counts"][
+        "implementation_reported_complete"
+    ] == 1
+    assert owner_context["query_summary"]["work_package_delivery_counts"][
+        "verification_pending_after_completion_claim"
+    ] == 1
+    assert owner_context["status_semantics"][
+        "missing_verification_does_not_mean_not_implemented"
+    ] is True
+    assert owner_context["page"]["matched_total"] >= 1
+    assert "authorized_source_handle_count" not in owner_context
 
     exact_note = maintainer.read_public_project_work_item(
         selector=owner_item["exact_selector"],

@@ -3,13 +3,28 @@ from __future__ import annotations
 import asyncio
 import json
 import inspect
-import sys
+import os
+import threading
 import time
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, Callable, Literal
 from uuid import uuid4
 
 from ..plugin.sidecar import LocalSidecar
+from ..plugin.assist_runtime.application.attention_contracts import (
+    ATTENTION_COMMAND_OPERATIONS,
+    ATTENTION_COMMAND_SCHEMA,
+    ATTENTION_CONTROL_SOURCES,
+)
+from ..plugin.assist_runtime.application.contracts import (
+    REPORTED_CONFLICTS_AGENT_GUIDANCE,
+)
+from ..plugin.assist_runtime.domain.attention_policy import (
+    DELIVERY_MODES,
+    SUPPRESSIBLE_NOTICE_KINDS,
+)
+from ..plugin.assist_runtime.domain.task_aggregate import TASK_PHASES
 from ..contracts.design_member import DESIGN_MEMBER_QUERY_MAX_CHARS
 from ..contracts.public_project_work import (
     ATTENTION_MODES,
@@ -21,8 +36,10 @@ from ..contracts.public_project_work import (
     PUBLIC_PROJECT_WORK_TARGET_SELECTOR_VERSION,
 )
 from ..contracts.query import SEARCH_QUERY_MAX_CHARS, SEARCH_QUERY_MAX_TERMS
-from ..contracts.utils import to_plain
 from ..version import __version__
+
+
+_SIDECAR_COMPOSITION_ROOT_LOCK = threading.Lock()
 
 
 def route_shared_context_command(
@@ -183,12 +200,16 @@ def get_public_project_work_context(
     query: str | None = None,
     limit: int | None = None,
     filters: dict[str, Any] | None = None,
+    cursor: dict[str, Any] | None = None,
+    include_composer_source_handles: bool = False,
 ) -> dict[str, Any]:
     return sidecar().get_public_project_work_context(
         workspace_path,
         query=query,
         limit=limit,
         filters=filters,
+        cursor=cursor,
+        include_authorized_source_handles=include_composer_source_handles,
     )
 
 
@@ -307,6 +328,140 @@ def set_public_project_work_participation(
         dry_run=dry_run,
         confirmed_by_user=confirmed_by_user,
         participation_preview_selector=participation_preview_selector,
+    )
+
+
+def assist_checkpoint(
+    schema: str,
+    request_id: str,
+    checkpoint_type: str,
+    task_id: str,
+    task_generation: int,
+    expected_task_revision: int,
+    directive_nonce: str,
+    workspace_ref: dict[str, Any],
+    task_understanding: dict[str, Any],
+    planned_actions: list[str],
+    uncertainties: list[str],
+    known_evidence: list[dict[str, Any]],
+    reported_conflicts: list[dict[str, Any]],
+    context_needs: list[str],
+    consumption_request: dict[str, Any],
+    conversation_coverage: dict[str, Any],
+    limits: dict[str, Any],
+    completion_claims: list[str],
+) -> dict[str, Any]:
+    return sidecar().assist_checkpoint(
+        {
+            "schema": schema,
+            "request_id": request_id,
+            "checkpoint_type": checkpoint_type,
+            "task_id": task_id,
+            "task_generation": task_generation,
+            "expected_task_revision": expected_task_revision,
+            "directive_nonce": directive_nonce,
+            "workspace_ref": workspace_ref,
+            "task_understanding": task_understanding,
+            "planned_actions": planned_actions,
+            "uncertainties": uncertainties,
+            "known_evidence": known_evidence,
+            "reported_conflicts": reported_conflicts,
+            "context_needs": context_needs,
+            "consumption_request": consumption_request,
+            "conversation_coverage": conversation_coverage,
+            "limits": limits,
+            "completion_claims": completion_claims,
+        }
+    )
+
+
+def assist_control_task_attention(
+    schema: str,
+    request_id: str,
+    task_id: str,
+    task_generation: int,
+    expected_task_revision: int,
+    directive_nonce: str,
+    operation: str,
+    delivery_mode: str,
+    allowed_notice_kinds: list[str],
+    notice_key: str,
+    control_source: str,
+    control_evidence_ref: str,
+) -> dict[str, Any]:
+    return sidecar().assist_control_task_attention(
+        {
+            "schema": schema,
+            "request_id": request_id,
+            "task_id": task_id,
+            "task_generation": task_generation,
+            "expected_task_revision": expected_task_revision,
+            "directive_nonce": directive_nonce,
+            "operation": operation,
+            "delivery_mode": delivery_mode,
+            "allowed_notice_kinds": allowed_notice_kinds,
+            "notice_key": notice_key,
+            "control_source": control_source,
+            "control_evidence_ref": control_evidence_ref,
+        }
+    )
+
+
+def assist_compose_work_catalog(
+    schema: str,
+    request_id: str,
+    operation: str,
+    workspace_ref: dict[str, Any],
+    composition_session_id: str,
+    expected_composition_revision: int,
+    current_turn_anchors: list[dict[str, Any]],
+    conversation_slice_handles: list[dict[str, Any]],
+    artifact_view_handles: list[dict[str, Any]],
+    central_resource_handles: list[dict[str, Any]],
+    progress_item_handles: list[dict[str, Any]],
+    decision_answers: list[dict[str, Any]],
+    limits: dict[str, Any],
+) -> dict[str, Any]:
+    return sidecar().assist_compose_work_catalog(
+        {
+            "schema": schema,
+            "request_id": request_id,
+            "operation": operation,
+            "workspace_ref": workspace_ref,
+            "composition_session_id": composition_session_id,
+            "expected_composition_revision": expected_composition_revision,
+            "current_turn_anchors": current_turn_anchors,
+            "conversation_slice_handles": conversation_slice_handles,
+            "artifact_view_handles": artifact_view_handles,
+            "central_resource_handles": central_resource_handles,
+            "progress_item_handles": progress_item_handles,
+            "decision_answers": decision_answers,
+            "limits": limits,
+        }
+    )
+
+
+def assist_collect_work_catalog_sources(
+    schema: str,
+    request_id: str,
+    workspace_ref: dict[str, Any],
+    current_turn_source: dict[str, Any],
+    include_conversation_projections: bool,
+    artifact_views: list[dict[str, Any]],
+    origin_window_id_hash: str = "",
+) -> dict[str, Any]:
+    return sidecar().assist_collect_work_catalog_sources(
+        {
+            "schema": schema,
+            "request_id": request_id,
+            "workspace_ref": workspace_ref,
+            "current_turn_source": current_turn_source,
+            "include_conversation_projections": (
+                include_conversation_projections
+            ),
+            "origin_window_id_hash": origin_window_id_hash,
+            "artifact_views": artifact_views,
+        }
     )
 
 
@@ -740,8 +895,25 @@ def doctor_context(
     return sidecar().doctor_context(workspace_path, check_llm=check_llm)
 
 
+@lru_cache(maxsize=1)
+def _sidecar_for_runtime_roots(
+    shared_home: str,
+    team_home: str,
+) -> LocalSidecar:
+    return LocalSidecar(
+        Path(shared_home) if shared_home else None,
+        Path(team_home) if team_home else None,
+    )
+
+
 def sidecar() -> LocalSidecar:
-    return LocalSidecar()
+    """Return the composition root for this MCP process and runtime roots."""
+
+    with _SIDECAR_COMPOSITION_ROOT_LOCK:
+        return _sidecar_for_runtime_roots(
+            os.environ.get("SHARED_CONTEXT_HOME", ""),
+            os.environ.get("SHARED_CONTEXT_TEAM_HOME", ""),
+        )
 
 
 def tool_registry() -> dict[str, Callable[..., dict[str, Any]]]:
@@ -757,6 +929,10 @@ def tool_registry() -> dict[str, Callable[..., dict[str, Any]]]:
         "submit_public_project_work_contribution_tool": submit_public_project_work_contribution,
         "submit_public_project_work_verification_tool": submit_public_project_work_verification,
         "set_public_project_work_participation_tool": set_public_project_work_participation,
+        "assist_checkpoint_tool": assist_checkpoint,
+        "assist_control_task_attention_tool": assist_control_task_attention,
+        "assist_collect_work_catalog_sources_tool": assist_collect_work_catalog_sources,
+        "assist_compose_work_catalog_tool": assist_compose_work_catalog,
         "run_context_trigger_tool": run_context_trigger,
         "inspect_background_recovery_tool": inspect_background_recovery,
         "confirm_background_recovery_tool": confirm_background_recovery,
@@ -795,12 +971,16 @@ def tool_descriptions() -> dict[str, str]:
         "setup_identity_tool": "Use to create the immutable local owner/team identity, or later update only its display name, for usage-side central search and reads. A different owner or team requires a separate local state; this endpoint is never silently rebound. This writes identity/device state and owner endpoint registration only; it does not enable, index, publish, or govern the current project.",
         "setup_workspace_tool": "Enable the current Agent-opened directory as a private local workspace after the user_id is known. This writes only the local workspace fact and a durable workspace_enabled event, then returns without waiting for any Route, project index, or central convergence. Independent background consumers handle subscriptions and retries. It does not promote to a Git/SVN root and does not create a public project. workspace_path must be the business project the user has open; confirmed_by_user should be true only after the user has accepted this workspace path.",
         "set_personal_permissions_tool": "Use to view, preview, or update the current user's local shared-context permissions. Progress Participation is intentionally not part of this tool; use set_public_project_work_participation_tool for that project-specific grant. distill_enabled is the Route 3 master permission. This tool never changes team roles, project maintainers, Progress roles, or central resource ACL records. For any real mutation, explain changed_fields and call again with confirmed_by_user=true; use dry_run=true for a preview.",
-        "get_public_project_work_context_tool": "Query the current workspace's uniquely bound public project before discussing or changing scope, assignments, progress, blockers, testing, acceptance, lifecycle, or completion. Returns role-aware compact work items, Catalog revision, capabilities, pending proposals/clarifications, Participation, defaults, limits, exact read selectors, and submission target selectors. It is query-only and never performs exact content reads or writes.",
+        "get_public_project_work_context_tool": "Query the current workspace's uniquely bound public project before discussing or changing scope, assignments, progress, blockers, testing, acceptance, lifecycle, or completion. Returns a complete matched-set summary plus a bounded page of role-aware compact work items, stable next cursor, Catalog revision, capabilities, pending proposals/clarifications, Participation, exact read selectors, and submission target selectors. Treat implementation claims, formal status, verification, and dependency blockers as separate dimensions: done=0 or verification=missing never proves that code is not implemented. Copy next_cursor unchanged while has_more=true when item-level completeness matters. Composer source handles are omitted unless explicitly requested. It is query-only and never performs exact content reads or writes.",
         "read_public_project_work_item_tool": "Use to exact-read one public-project Feature Progress, Work Package Note, pre-Note Work Package, or Catalog object. Copy the complete public_project_work_selector.v1 unchanged from get_public_project_work_context_tool. The selector never silently advances when Catalog, scope, ACL, Note, or frozen read material changes.",
         "apply_public_project_work_catalog_tool": "Use this maintainer-only atomic Catalog command to submit all user-confirmed Workstream, Feature, Work Package, assignment, dependency, lifecycle, stage, verification-profile, and proposal decisions in one call. The service validates the complete resultant Catalog, then uses one CAS, one transaction, and at most one new Catalog revision; any invalid item leaves all Catalog and proposal business state unchanged. Use client_ref only inside this command to express new-object relationships. Do not generate authority envelopes or make one call per object.",
         "submit_public_project_work_contribution_tool": "Submit one bounded business Contribution to an exact Work Package selector: understanding, approach, execution plan, progress, blockers, next actions, completion claim, ordinary verification claim, and opaque evidence references. The handler derives the authenticated user's authorized role and builds the internal source envelope. This is not a formal tester/acceptance Attestation and does not enable background observation.",
         "submit_public_project_work_verification_tool": "Submit or withdraw one formal Verification Attestation for an exact Feature or Work Package. Requires the exact submission target selector, current verification revision, authorized tester/acceptance role, required check results, and an independent delivery subject for attest. Copy the prior attestation id for withdraw. It never accepts ordinary chat or Contribution as formal passing evidence.",
         "set_public_project_work_participation_tool": "Use to preview or change only the current user's Progress Participation for the current workspace's public project. Always preview first with dry_run=true, explain what will and will not be read/submitted plus local gate gaps, obtain explicit user confirmation, then copy participation_preview_selector unchanged with confirmed_by_user=true and dry_run=false. This never creates roles, expands ACL, submits formal Attestations, or changes another user.",
+        "assist_checkpoint_tool": "Call at the injected Assist checkpoint before the first substantive task action, again only when a returned recheck_condition becomes true, and once with checkpoint_type=verify before the final completion answer. Submit a bounded structured declaration based on the complete current Agent window, never hidden reasoning or full chat. Copy the Assist Ticket task identity, revision, and directive_nonce exactly. " + REPORTED_CONFLICTS_AGENT_GUIDANCE + " This tool may perform authorized recall and exact reads and update only the local Assist aggregate; it cannot modify source resources, Catalog state, code, files, or external systems. Apply returned Consumption Envelopes within their action_delta, authority, freshness, and must_not_claim boundaries; intervention expresses context-action value, not user visibility. Present notification_decision.message to the user only when notification_decision.delivery=deliver. When resume_context is present, restore only its bounded task state and revalidate every paused or dirty Mode/Cursor before use.",
+        "assist_control_task_attention_tool": "Call only when the user explicitly asks to change proactive notices for the current Assist task; never infer or silently apply a preference from the Agent's judgment. Copy task_id, task_generation, expected_task_revision, directive_nonce, and any exact notice_key from the latest Assist result. 中文自然语言映射：‘这个任务先别主动提示’→ set_policy + critical_only；‘只在设计变化时告诉我’→ set_policy + allowlist + allowed_notice_kinds=[design_delta]；‘恢复正常提示’→ set_policy + standard，若用户要求清空本任务全部提示偏好与记录则用 reset；‘忽略这条建议’→ dismiss_notice + 精确 notice_key。control_source 必须是 explicit_user_request，control_evidence_ref 只记录该用户请求的不透明引用；本工具不修改 Route 数据、权限或公共任务业务状态，且不能静音强制边界通知。",
+        "assist_collect_work_catalog_sources_tool": "Call before assist_compose_work_catalog_tool when the user explicitly wants a public Work Catalog derived or revised. This collector accepts only the enabled workspace/project ids, one bounded closed Agent declaration for the current turn, an optional filter over Conversation Runtime safe projections, and already-disclosed local Artifact view ids with closed full/line ranges. It rejects paths, central resource ids, Exact Selectors, raw chats, arbitrary chat summaries, and caller-authored authority fields. Current-turn material is always sealed as agent_report, never as Host-attested or maintainer authority. Copy the three returned handle arrays directly into the matching assist_compose_work_catalog_tool arrays; acquire Central and Progress handles only from their existing exact query/read responses.",
+        "assist_compose_work_catalog_tool": "Use only when the user explicitly wants to derive or revise a public Work Catalog structure from already-issued Authorized Source Handles. Provide each sealed source kind in its dedicated array and never pass bare paths, resource IDs, arbitrary summaries, raw chats, or guessed handles. The tool resolves exact sources locally, aligns them to the current Catalog, compresses decisions, and returns a non-authoritative proposal plus application_business_args only after the existing compiler and dry-run accept it. It never writes Catalog state. After showing the whole proposal and receiving user confirmation, pass application_business_args once to apply_public_project_work_catalog_tool; do not submit per object.",
         "run_context_trigger_tool": "Run one explicit shared-context trigger. Use explicit_refresh when the user or Agent asks to refresh project context, and service_reconcile for low-frequency Sidecar startup/recovery compensation across enabled workspaces. Observed-context events such as agent_window_long_silence_observed enter through the generic event pipeline rather than this manual trigger tool. This does not watch files, does not poll continuously, and does not enable a workspace; call setup_workspace_tool first when the workspace is not ready.",
         "inspect_background_recovery_tool": "Use to inspect the opaque fail-closed window/guard targets that currently prevent automatic background work in one enabled workspace. It returns no native identifiers or chat text and never changes liveness. Call it before asking the user whether a crashed or stale Agent window has really ended.",
         "confirm_background_recovery_tool": "Use to resolve exactly one opaque unknown window or permanent anonymous operation guard only after the user explicitly confirms that the old Agent operation ended. Copy the exact target fields from inspect_background_recovery_tool, provide a reason, and set confirmed_by_user=true. It rejects known-active work, is audited, and is not a TTL cleanup or Route-specific control.",
@@ -1711,10 +1891,44 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 "description": "Optional exact project-work query filters.",
             },
             "limit": integer_prop(
-                "Maximum compact project-work results.",
+                "Maximum compact project-work results in one page.",
                 default=20,
                 minimum=1,
-                maximum=50,
+                maximum=20,
+            ),
+            "cursor": {
+                **schema(
+                    {
+                    "schema": {
+                        "type": "string",
+                        "enum": ["public_project_work_query_cursor.v1"],
+                    },
+                    "query_digest": progress_digest,
+                    "query_view_generation": integer_prop(
+                        "Pinned Progress query generation.", minimum=1
+                    ),
+                    "next_offset": integer_prop(
+                        "Next stable result offset.", minimum=1
+                    ),
+                    "page_size": integer_prop(
+                        "Pinned page size.", minimum=1, maximum=20
+                    ),
+                    "seal": progress_digest,
+                    },
+                    [
+                        "schema",
+                        "query_digest",
+                        "query_view_generation",
+                        "next_offset",
+                        "page_size",
+                        "seal",
+                    ],
+                ),
+                "description": "Copy next_cursor unchanged from the preceding page. It is signed and pinned to the same query, filters, principal, generation, and page size.",
+            },
+            "include_composer_source_handles": boolean_prop(
+                "Generate Catalog Composer-only source handles for this bounded page. Keep false for normal progress queries.",
+                default=False,
             ),
         }
     )
@@ -2072,6 +2286,918 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
         ["target_mode"],
     )
 
+    def assist_strings(
+        description: str,
+        *,
+        maximum_items: int,
+        maximum_length: int,
+        minimum_items: int = 0,
+    ) -> dict[str, Any]:
+        return {
+            "type": "array",
+            "description": description,
+            "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": maximum_length,
+            },
+            "minItems": minimum_items,
+            "maxItems": maximum_items,
+            "uniqueItems": True,
+        }
+
+    assist_workspace_ref = schema(
+        {
+            "workspace_id": {
+                "type": "string",
+                "maxLength": 256,
+                "description": "Stable workspace identity when known. For an explicit first plan it may be empty: Sidecar derives the canonical id only from the enabled WorkspaceRecord matching workspace_path. For an existing Assist Ticket it may be empty because the bound Aggregate is authoritative.",
+            },
+            "project_id": {
+                "type": "string",
+                "maxLength": 256,
+                "description": "Exact Project id when already known; otherwise empty. For an explicit first plan Sidecar derives the binding from the current authorized workspace Project scope and rejects a conflicting caller value.",
+            },
+            "workspace_path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096,
+                "description": "Absolute path of the current Agent workspace; it remains local.",
+            },
+        },
+        ["workspace_id", "project_id", "workspace_path"],
+    )
+    assist_task_understanding = schema(
+        {
+            "goal": {"type": "string", "minLength": 1, "maxLength": 4000},
+            "task_phase": {
+                "type": "string",
+                "enum": sorted(TASK_PHASES),
+            },
+            "files": assist_strings(
+                "Only files directly involved in this task; never scan the workspace for this field.",
+                maximum_items=128,
+                maximum_length=1024,
+            ),
+            "modules": assist_strings(
+                "Modules directly involved in the task.",
+                maximum_items=128,
+                maximum_length=256,
+            ),
+            "features": assist_strings(
+                "Product or code features directly involved in the task.",
+                maximum_items=128,
+                maximum_length=512,
+            ),
+            "users": assist_strings(
+                "Explicitly involved shared-context user ids only.",
+                maximum_items=32,
+                maximum_length=128,
+            ),
+        },
+        ["goal", "task_phase", "files", "modules", "features", "users"],
+    )
+    assist_known_evidence = schema(
+        {
+            "kind": {"type": "string", "minLength": 1, "maxLength": 96},
+            "ref": {"type": "string", "minLength": 1, "maxLength": 2048},
+            "exact_selector": {
+                "type": "object",
+                "description": "Complete selector already held by the Agent, or an empty object for local window evidence.",
+            },
+            "content_digest": {"type": "string", "maxLength": 128},
+            "origin_window_ref": {"type": "string", "maxLength": 256},
+        },
+        [
+            "kind",
+            "ref",
+            "exact_selector",
+            "content_digest",
+            "origin_window_ref",
+        ],
+    )
+    assist_reported_current_fact = schema(
+        {
+            "source_ref": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2048,
+                "description": "Bounded file/line or other current-window evidence reference; never raw code.",
+            },
+            "claim": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2000,
+                "description": "Bounded observable implementation fact, not hidden reasoning.",
+            },
+            "content_digest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "description": "Digest of the exact current evidence observed by the Agent.",
+            },
+        },
+        ["source_ref", "claim", "content_digest"],
+    )
+    assist_reported_conflict = schema(
+        {
+            "conflict_type": {"const": "code_vs_official_design"},
+            "conflict_key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512,
+            },
+            "current_fact": assist_reported_current_fact,
+            "authoritative_binding_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "Exact Design Evidence Binding previously returned by Assist.",
+            },
+            "authoritative_evidence_claim_ref": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "Exact authoritative claim ref previously returned with that Binding.",
+            },
+            "authoritative_claim": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2000,
+                "description": "Exact bounded authoritative claim text copied from the referenced Assist envelope.",
+            },
+            "impact": {"type": "string", "minLength": 1, "maxLength": 2000},
+            "options": assist_strings(
+                "Concrete user-selectable ways to resolve the conflict.",
+                maximum_items=8,
+                maximum_length=1000,
+            ),
+        },
+        [
+            "conflict_type",
+            "conflict_key",
+            "current_fact",
+            "authoritative_binding_id",
+            "authoritative_evidence_claim_ref",
+            "authoritative_claim",
+            "impact",
+            "options",
+        ],
+    )
+    assist_mode_command = schema(
+        {
+            "operation": {
+                "type": "string",
+                "enum": ["activate", "pause", "close"],
+            },
+            "mode_kind": {
+                "type": "string",
+                "enum": ["professional_lens", "project_context_guard"],
+            },
+            "subject_user_id": {"type": "string", "maxLength": 128},
+            "allowed_uses": assist_strings(
+                "Explicitly allowed outputs for this mode.",
+                maximum_items=16,
+                maximum_length=64,
+            ),
+            "activation_source": {"type": "string", "maxLength": 64},
+            "activation_evidence_ref": {
+                "type": "string",
+                "maxLength": 256,
+            },
+        },
+        [
+            "operation",
+            "mode_kind",
+            "subject_user_id",
+            "allowed_uses",
+            "activation_source",
+            "activation_evidence_ref",
+        ],
+    )
+    assist_work_focus = schema(
+        {
+            "object_kind": {
+                "type": "string",
+                "enum": ["workstream", "feature", "work_package"],
+            },
+            "object_id": {"type": "string", "minLength": 1, "maxLength": 256},
+        },
+        ["object_kind", "object_id"],
+    )
+    assist_consumption_request = schema(
+        {
+            "capabilities": assist_strings(
+                "How authorized context may help the current output, such as apply, review_against, explain, or verify_against.",
+                maximum_items=16,
+                maximum_length=64,
+            ),
+            "output_target": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+            },
+            "mode_commands": {
+                "type": "array",
+                "items": assist_mode_command,
+                "maxItems": 16,
+            },
+            "work_focus_selectors": {
+                "type": "array",
+                "items": assist_work_focus,
+                "maxItems": 64,
+            },
+        },
+        [
+            "capabilities",
+            "output_target",
+            "mode_commands",
+            "work_focus_selectors",
+        ],
+    )
+    assist_checkpoint_tool_schema = schema(
+        {
+            "schema": {
+                "const": "assist_checkpoint.v2",
+                "description": "Closed Assist checkpoint request schema.",
+            },
+            "request_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 192,
+                "pattern": r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$",
+                "description": "Immutable idempotency key for this exact checkpoint payload.",
+            },
+            "checkpoint_type": {
+                "type": "string",
+                "enum": ["plan", "replan", "verify"],
+                "description": "Plan once, replan only on a returned recheck condition, and verify before completion.",
+            },
+            "task_id": {
+                "type": "string",
+                "maxLength": 192,
+                "pattern": r"^(?:|[A-Za-z0-9][A-Za-z0-9._:-]{0,191})$",
+                "description": "Exact task id from the Assist Ticket; empty only for an explicit first plan without Hook support.",
+            },
+            "task_generation": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Exact task generation from the Assist Ticket; zero only with an empty task_id first plan.",
+            },
+            "expected_task_revision": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Exact aggregate revision observed by the Agent.",
+            },
+            "directive_nonce": {
+                "type": "string",
+                "maxLength": 192,
+                "pattern": r"^(?:|[A-Za-z0-9][A-Za-z0-9._:-]{0,191})$",
+                "description": "Exact nonce from the injected directive; empty only for explicit no-Hook task establishment.",
+            },
+            "workspace_ref": {
+                **assist_workspace_ref,
+                "description": "Current local workspace and optional public-project binding.",
+            },
+            "task_understanding": {
+                **assist_task_understanding,
+                "description": "Bounded task semantics derived from the complete current window.",
+            },
+            "planned_actions": assist_strings(
+                "Bounded action summaries, never hidden reasoning.",
+                maximum_items=64,
+                maximum_length=1000,
+            ),
+            "uncertainties": assist_strings(
+                "Current uncertainties the context system may help resolve.",
+                maximum_items=64,
+                maximum_length=1000,
+            ),
+            "known_evidence": {
+                "type": "array",
+                "items": assist_known_evidence,
+                "maxItems": 128,
+                "description": "Evidence the current Agent already holds, used to suppress duplicate or same-window reads.",
+            },
+            "reported_conflicts": {
+                "type": "array",
+                "items": assist_reported_conflict,
+                "maxItems": 16,
+                "description": REPORTED_CONFLICTS_AGENT_GUIDANCE
+                + " Sidecar accepts a report only after re-reading the exact authoritative Design Binding and reproducing its claim ref.",
+            },
+            "context_needs": assist_strings(
+                "Semantic context gaps, not Route names.",
+                maximum_items=64,
+                maximum_length=192,
+            ),
+            "consumption_request": {
+                **assist_consumption_request,
+                "description": "Requested usage capabilities, output target, explicit modes, and Progress focus.",
+            },
+            "conversation_coverage": {
+                **schema(
+                    {
+                        "window_ref": {"type": "string", "maxLength": 256},
+                        "compaction_generation": {"type": "integer", "minimum": 0},
+                        "memory_status": {
+                            "type": "string",
+                            "enum": ["active", "compacted", "unknown"],
+                        },
+                    },
+                    ["window_ref", "compaction_generation", "memory_status"],
+                ),
+                "description": "Opaque window coverage state; never full conversation text.",
+            },
+            "limits": {
+                **schema(
+                    {
+                        "max_candidates": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 16,
+                        },
+                        "max_context_tokens": {
+                            "type": "integer",
+                            "minimum": 256,
+                            "maximum": 8000,
+                        },
+                    },
+                    ["max_candidates", "max_context_tokens"],
+                ),
+                "description": "Per-checkpoint candidate and context budgets.",
+            },
+            "completion_claims": assist_strings(
+                "Claims to verify before completion; verify requires at least one.",
+                maximum_items=64,
+                maximum_length=2000,
+            ),
+        },
+        [
+            "schema",
+            "request_id",
+            "checkpoint_type",
+            "task_id",
+            "task_generation",
+            "expected_task_revision",
+            "directive_nonce",
+            "workspace_ref",
+            "task_understanding",
+            "planned_actions",
+            "uncertainties",
+            "known_evidence",
+            "reported_conflicts",
+            "context_needs",
+            "consumption_request",
+            "conversation_coverage",
+            "limits",
+            "completion_claims",
+        ],
+    )
+
+    assist_control_task_attention_tool_schema = schema(
+        {
+            "schema": {
+                "type": "string",
+                "const": ATTENTION_COMMAND_SCHEMA,
+                "description": "Closed task-attention command schema.",
+            },
+            "request_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 192,
+                "pattern": r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$",
+                "description": "Immutable idempotency key for this exact control command; use a new id for a different command.",
+            },
+            "task_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 192,
+                "pattern": r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$",
+                "description": "Exact task id copied from the latest Assist Ticket.",
+            },
+            "task_generation": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Exact positive task generation copied from the latest Assist Ticket.",
+            },
+            "expected_task_revision": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Exact positive aggregate revision copied from the latest Assist Ticket for CAS.",
+            },
+            "directive_nonce": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 192,
+                "pattern": r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$",
+                "description": "Exact directive nonce copied from the latest Assist Ticket.",
+            },
+            "operation": {
+                "type": "string",
+                "enum": sorted(ATTENTION_COMMAND_OPERATIONS),
+                "description": "Explicit user-requested control operation: replace policy, dismiss or restore one exact notice, or reset task-local attention state.",
+            },
+            "delivery_mode": {
+                "type": "string",
+                "enum": ["", *sorted(DELIVERY_MODES)],
+                "description": "For set_policy use standard, critical_only, or allowlist; submit an empty string for every other operation.",
+            },
+            "allowed_notice_kinds": {
+                "type": "array",
+                "items": {
+                    "type": "string",
+                    "enum": sorted(SUPPRESSIBLE_NOTICE_KINDS),
+                },
+                "maxItems": len(SUPPRESSIBLE_NOTICE_KINDS),
+                "uniqueItems": True,
+                "description": "For allowlist, the suppressible notice kinds the user explicitly permits; otherwise submit an empty array.",
+            },
+            "notice_key": {
+                "type": "string",
+                "pattern": r"^(?:|sha256:[0-9a-f]{64})$",
+                "description": "For dismiss_notice or restore_notice, copy the exact sha256 notice_key from the Assist result; otherwise submit an empty string.",
+            },
+            "control_source": {
+                "type": "string",
+                "enum": sorted(ATTENTION_CONTROL_SOURCES),
+                "description": "Authority boundary proving this control came from an explicit user request; Agent inference is forbidden.",
+            },
+            "control_evidence_ref": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 192,
+                "pattern": r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$",
+                "description": "Opaque reference to the explicit user request; never include prompt text or hidden reasoning.",
+            },
+        },
+        [
+            "schema",
+            "request_id",
+            "task_id",
+            "task_generation",
+            "expected_task_revision",
+            "directive_nonce",
+            "operation",
+            "delivery_mode",
+            "allowed_notice_kinds",
+            "notice_key",
+            "control_source",
+            "control_evidence_ref",
+        ],
+    )
+
+    assist_sha256 = {"type": "string", "pattern": r"^sha256:[0-9a-f]{64}$"}
+    assist_safe_id = {
+        "type": "string",
+        "pattern": r"^[A-Za-z0-9][A-Za-z0-9._-]{0,191}$",
+    }
+    assist_allowed_range = schema(
+        {
+            "range_kind": {
+                "type": "string",
+                "enum": ["full", "anchor", "cursor", "section", "line_range"],
+            },
+            "range_ref": {"type": "string", "maxLength": 512},
+            "start": {"type": "integer", "minimum": 0},
+            "end": {"type": "integer", "minimum": 0},
+        },
+        ["range_kind", "range_ref", "start", "end"],
+    )
+    def assist_source_collection_texts(description: str) -> dict[str, Any]:
+        return assist_strings(
+            description,
+            maximum_items=32,
+            maximum_length=2000,
+        )
+    assist_source_collection_declaration = schema(
+        {
+            "declaration_schema": {
+                "const": "assist_agent_current_turn_declaration.v1",
+                "description": "Closed Agent declaration schema; this is always treated as agent_report, never as an authenticated user quote.",
+            },
+            "task_goal": {
+                "type": "string",
+                "maxLength": 4000,
+                "description": "Bounded current task goal reported by the Agent; use an empty string when no current-turn source should be issued.",
+            },
+            "reported_requirements": assist_source_collection_texts(
+                "Bounded requirements the Agent reports from the current turn."
+            ),
+            "reported_constraints": assist_source_collection_texts(
+                "Bounded constraints the Agent reports from the current turn."
+            ),
+            "reported_deliverables": assist_source_collection_texts(
+                "Bounded requested deliverables reported by the Agent."
+            ),
+            "reported_assignments": assist_source_collection_texts(
+                "Possible assignment statements reported by the Agent; they remain non-authoritative until the whole Catalog proposal is confirmed."
+            ),
+            "reported_acceptance_conditions": assist_source_collection_texts(
+                "Bounded acceptance conditions reported by the Agent."
+            ),
+            "uncertainties": assist_source_collection_texts(
+                "Uncertainties that must remain explicit during composition."
+            ),
+        },
+        [
+            "declaration_schema",
+            "task_goal",
+            "reported_requirements",
+            "reported_constraints",
+            "reported_deliverables",
+            "reported_assignments",
+            "reported_acceptance_conditions",
+            "uncertainties",
+        ],
+    )
+    assist_source_collection_artifact_range = schema(
+        {
+            "range_kind": {
+                "type": "string",
+                "enum": ["full", "line_range"],
+            },
+            "range_ref": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512,
+            },
+            "start": {"type": "integer", "minimum": 0},
+            "end": {"type": "integer", "minimum": 0},
+        },
+        ["range_kind", "range_ref", "start", "end"],
+    )
+    assist_source_collection_artifact = schema(
+        {
+            "local_artifact_view_id": assist_safe_id,
+            "allowed_ranges": {
+                "type": "array",
+                "items": assist_source_collection_artifact_range,
+                "minItems": 1,
+                "maxItems": 64,
+                "uniqueItems": True,
+            },
+        },
+        ["local_artifact_view_id", "allowed_ranges"],
+    )
+    assist_source_collection_binding = {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 192,
+        "pattern": r"^(?![A-Za-z]:)(?![Ff][Ii][Ll][Ee]:)[^/\\]+$",
+    }
+    assist_collect_sources_tool_schema = schema(
+        {
+            "schema": {
+                "const": "assist_work_catalog_source_collection.v1",
+                "description": "Closed Authorized Source Collector request schema.",
+            },
+            "request_id": {
+                **assist_safe_id,
+                "description": "Immutable idempotency key for this exact collection request; use a new id after a stale handle expires.",
+            },
+            "workspace_ref": {
+                **schema(
+                    {
+                        "workspace_id": assist_source_collection_binding,
+                        "project_id": assist_source_collection_binding,
+                    },
+                    ["workspace_id", "project_id"],
+                ),
+                "description": "Exact enabled local workspace id and its current public Project binding; no path is accepted.",
+            },
+            "current_turn_source": {
+                **assist_source_collection_declaration,
+                "description": "One bounded closed Agent report for the current turn; leave every semantic field empty to omit this source.",
+            },
+            "include_conversation_projections": {
+                "type": "boolean",
+                "description": "When true, collect only current safe projections already materialized by Conversation Runtime.",
+            },
+            "origin_window_id_hash": {
+                "type": "string",
+                "pattern": r"^(?:|sha256:[0-9a-f]{64})$",
+                "default": "",
+                "description": "Optional reliable opaque window hash used only to narrow Conversation Runtime projections.",
+            },
+            "artifact_views": {
+                "type": "array",
+                "items": assist_source_collection_artifact,
+                "maxItems": 16,
+                "uniqueItems": True,
+                "description": "Already-disclosed local Artifact view ids and closed ranges; all authority is re-derived from the Registry.",
+            },
+        },
+        [
+            "schema",
+            "request_id",
+            "workspace_ref",
+            "current_turn_source",
+            "include_conversation_projections",
+            "artifact_views",
+        ],
+    )
+    assist_source_common = {
+        "handle_schema": {"const": "authorized_source_handle.v1"},
+        "handle_id": assist_safe_id,
+        "principal_fingerprint": assist_sha256,
+        "project_binding": {"type": "string", "minLength": 1, "maxLength": 192},
+        "actor_attribution_basis": {
+            "type": "string",
+            "enum": [
+                "authenticated_user_message",
+                "authenticated_attachment",
+                "maintainer_authored_material",
+                "member_self_statement",
+                "formal_resource_author",
+                "agent_report",
+                "unattributed_supporting",
+            ],
+        },
+        "content_digest": assist_sha256,
+        "allowed_ranges": {
+            "type": "array",
+            "items": assist_allowed_range,
+            "minItems": 1,
+            "maxItems": 64,
+            "uniqueItems": True,
+        },
+        "created_at": {"type": "string", "minLength": 1, "maxLength": 128},
+    }
+
+    def assist_source_handle(
+        *,
+        kind: str,
+        authorization_basis: list[str],
+        version_fence: dict[str, Any],
+    ) -> dict[str, Any]:
+        return schema(
+            {
+                **assist_source_common,
+                "handle_kind": {"const": kind},
+                "authorization_basis": {
+                    "type": "string",
+                    "enum": authorization_basis,
+                },
+                "version_fence": version_fence,
+            },
+            [
+                "handle_schema",
+                "handle_kind",
+                "handle_id",
+                "principal_fingerprint",
+                "project_binding",
+                "authorization_basis",
+                "actor_attribution_basis",
+                "version_fence",
+                "content_digest",
+                "allowed_ranges",
+                "created_at",
+            ],
+        )
+
+    assist_current_turn_handle = assist_source_handle(
+        kind="current_turn_anchor",
+        authorization_basis=[
+            "host_attested_user_input",
+            "agent_declared_user_input",
+        ],
+        version_fence=schema(
+            {
+                "request_ref": {"type": "string", "minLength": 1, "maxLength": 512},
+                "anchor_ref": {"type": "string", "minLength": 1, "maxLength": 512},
+                "host_event_nonce": {"type": "string", "minLength": 1, "maxLength": 512},
+                "turn_generation": {"type": "integer", "minimum": 1},
+            },
+            ["request_ref", "anchor_ref", "host_event_nonce", "turn_generation"],
+        ),
+    )
+    assist_conversation_handle = assist_source_handle(
+        kind="conversation_slice",
+        authorization_basis=["conversation_projection_grant"],
+        version_fence=schema(
+            {
+                "source_ref_id": {"type": "string", "minLength": 1, "maxLength": 512},
+                "source_generation": {"type": "integer", "minimum": 1},
+                "cursor_from": {"type": "integer", "minimum": 0},
+                "cursor_to": {"type": "integer", "minimum": 1},
+                "origin_window_id_hash": assist_sha256,
+                "projection_digest": assist_sha256,
+            },
+            [
+                "source_ref_id",
+                "source_generation",
+                "cursor_from",
+                "cursor_to",
+                "origin_window_id_hash",
+                "projection_digest",
+            ],
+        ),
+    )
+    assist_artifact_handle = assist_source_handle(
+        kind="artifact_view",
+        authorization_basis=["artifact_exact_view_grant"],
+        version_fence=schema(
+            {
+                "local_artifact_id": {"type": "string", "minLength": 1, "maxLength": 512},
+                "artifact_view_id": {"type": "string", "minLength": 1, "maxLength": 512},
+                "artifact_view_revision": {"type": "integer", "minimum": 1},
+                "record_revision": {"type": "integer", "minimum": 1},
+                "binding_id": {"type": "string", "minLength": 1, "maxLength": 512},
+                "grant_id": {"type": "string", "minLength": 1, "maxLength": 512},
+                "grant_revision": {"type": "integer", "minimum": 1},
+                "scope_ref": {"type": "string", "minLength": 1, "maxLength": 512},
+                "acl_version": {"type": "integer", "minimum": 1},
+                "lifecycle_epoch": {"type": "integer", "minimum": 1},
+                "canonical_resource_id": {"type": "string", "minLength": 1, "maxLength": 512},
+                "canonical_view_id": {"type": "string", "minLength": 1, "maxLength": 512},
+                "canonical_view_revision": {"type": "integer", "minimum": 1},
+                "route_scope": {"type": "string", "minLength": 1, "maxLength": 512},
+                "governed_scope_ref": {"type": "string", "minLength": 1, "maxLength": 512},
+            },
+            [
+                "local_artifact_id",
+                "artifact_view_id",
+                "artifact_view_revision",
+                "record_revision",
+                "binding_id",
+                "grant_id",
+                "grant_revision",
+                "scope_ref",
+                "acl_version",
+                "lifecycle_epoch",
+                "canonical_resource_id",
+                "canonical_view_id",
+                "canonical_view_revision",
+                "route_scope",
+                "governed_scope_ref",
+            ],
+        ),
+    )
+    assist_central_handle = assist_source_handle(
+        kind="central_exact_resource",
+        authorization_basis=["central_exact_read_grant"],
+        version_fence=schema(
+            {
+                "selector_schema": {"type": "string", "minLength": 1, "maxLength": 512},
+                "exact_selector": exact_selector,
+                "exact_selector_digest": assist_sha256,
+                "route_scope": {"type": "string", "minLength": 1, "maxLength": 512},
+                "governed_scope_ref": {"type": "string", "minLength": 1, "maxLength": 512},
+                "acl_version": {"type": "integer", "minimum": 1},
+                "lifecycle_epoch": {"type": "integer", "minimum": 1},
+                "grant_id": {"type": "string", "minLength": 1, "maxLength": 512},
+                "grant_revision": {"type": "integer", "minimum": 1},
+                "resource_id": resource_id,
+                "resource_revision": {"type": "integer", "minimum": 1},
+            },
+            [
+                "selector_schema",
+                "exact_selector",
+                "exact_selector_digest",
+                "route_scope",
+                "governed_scope_ref",
+                "acl_version",
+                "lifecycle_epoch",
+                "grant_id",
+                "grant_revision",
+                "resource_id",
+                "resource_revision",
+            ],
+        ),
+    )
+    assist_progress_handle = assist_source_handle(
+        kind="public_work_item",
+        authorization_basis=["progress_exact_read_grant"],
+        version_fence=schema(
+            {"exact_selector": progress_exact_selector},
+            ["exact_selector"],
+        ),
+    )
+    assist_decision_answer = schema(
+        {
+            "decision_id": assist_safe_id,
+            "answer_kind": {
+                "type": "string",
+                "enum": [
+                    "accept_default",
+                    "select_options",
+                    "provide_value",
+                    "defer",
+                ],
+            },
+            "selected_option_ids": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1, "maxLength": 512},
+                "maxItems": 32,
+                "uniqueItems": True,
+            },
+            "value": {"type": "string", "maxLength": 4000},
+        },
+        ["decision_id", "answer_kind", "selected_option_ids", "value"],
+    )
+    assist_compose_tool_schema = schema(
+        {
+            "schema": {
+                "const": "assist_work_catalog_composition.v1",
+                "description": "Closed Work Catalog Composition request schema.",
+            },
+            "request_id": {
+                **assist_safe_id,
+                "description": "Immutable idempotency key for this exact composition operation.",
+            },
+            "operation": {
+                "type": "string",
+                "enum": ["compose", "refine", "discard"],
+                "description": "Create, CAS-refine, or atomically discard one local non-authoritative composition session.",
+            },
+            "workspace_ref": {
+                **schema(
+                    {
+                        "workspace_id": {"type": "string", "minLength": 1, "maxLength": 192},
+                        "project_id": {"type": "string", "minLength": 1, "maxLength": 192},
+                    },
+                    ["workspace_id", "project_id"],
+                ),
+                "description": "Exact local workspace and public Project binding for all sources.",
+            },
+            "composition_session_id": {
+                "type": "string",
+                "maxLength": 192,
+                "description": "Empty for compose; exact existing session id for refine or discard.",
+            },
+            "expected_composition_revision": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Zero for compose; exact session CAS revision for refine or discard.",
+            },
+            "current_turn_anchors": {
+                "type": "array",
+                "items": assist_current_turn_handle,
+                "maxItems": 32,
+                "description": "Host-attested or Agent-declared current-user anchors issued by the local source authority.",
+            },
+            "conversation_slice_handles": {
+                "type": "array",
+                "items": assist_conversation_handle,
+                "maxItems": 32,
+                "description": "Authorized bounded Conversation Runtime projection handles.",
+            },
+            "artifact_view_handles": {
+                "type": "array",
+                "items": assist_artifact_handle,
+                "maxItems": 32,
+                "description": "Authorized exact Artifact Registry view handles.",
+            },
+            "central_resource_handles": {
+                "type": "array",
+                "items": assist_central_handle,
+                "maxItems": 32,
+                "description": "Authorized central Exact Selector handles with scope and lifecycle fences.",
+            },
+            "progress_item_handles": {
+                "type": "array",
+                "items": assist_progress_handle,
+                "maxItems": 32,
+                "description": "Authorized exact public-project work item handles.",
+            },
+            "decision_answers": {
+                "type": "array",
+                "items": assist_decision_answer,
+                "maxItems": 64,
+                "description": "Answers to stable decision ids returned by the preceding session revision.",
+            },
+            "limits": {
+                **schema(
+                    {
+                        "max_sources": {"type": "integer", "minimum": 1, "maximum": 32},
+                        "max_evidence_chars": {
+                            "type": "integer",
+                            "minimum": 1000,
+                            "maximum": 64000,
+                        },
+                    },
+                    ["max_sources", "max_evidence_chars"],
+                ),
+                "description": "Local source count and bounded extraction budget.",
+            },
+        },
+        [
+            "schema",
+            "request_id",
+            "operation",
+            "workspace_ref",
+            "composition_session_id",
+            "expected_composition_revision",
+            "current_turn_anchors",
+            "conversation_slice_handles",
+            "artifact_view_handles",
+            "central_resource_handles",
+            "progress_item_handles",
+            "decision_answers",
+            "limits",
+        ],
+    )
+
     return {
         "route_shared_context_command_tool": schema(
             {
@@ -2138,6 +3264,10 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
         "submit_public_project_work_contribution_tool": progress_contribution_tool_schema,
         "submit_public_project_work_verification_tool": progress_verification_tool_schema,
         "set_public_project_work_participation_tool": progress_participation_tool_schema,
+        "assist_checkpoint_tool": assist_checkpoint_tool_schema,
+        "assist_control_task_attention_tool": assist_control_task_attention_tool_schema,
+        "assist_collect_work_catalog_sources_tool": assist_collect_sources_tool_schema,
+        "assist_compose_work_catalog_tool": assist_compose_tool_schema,
         "run_context_trigger_tool": schema(
             {
                 "event": context_trigger_event,
@@ -2576,7 +3706,7 @@ def logged_tool_call(name: str, callback: Callable[..., dict[str, Any]], kwargs:
 
 
 def build_fastmcp_server() -> Any:
-    """Build FastMCP with the same schemas used by fallback JSON-RPC.
+    """Build the sole MCP runtime from the authoritative tool schemas.
 
     FastMCP normally derives a second, weaker schema from Python annotations.
     These Tool instances advertise and validate ``tool_schemas()`` directly so
@@ -2619,105 +3749,16 @@ def build_fastmcp_server() -> Any:
         )
         tool.parameters = schemas[tool_name]
         tools.append(tool)
-    return FastMCP("shared-context", tools=tools)
-
-
-def serve_fastmcp() -> bool:
-    try:
-        mcp = build_fastmcp_server()
-    except ImportError:
-        return False
-    mcp.run()
-    return True
-
-
-def serve_json_rpc() -> None:
-    registry = tool_registry()
-    descriptions = tool_descriptions()
-    for raw_line in sys.stdin:
-        if not raw_line.strip():
-            continue
-        try:
-            request = json.loads(raw_line)
-            response = handle_json_rpc(request, registry, descriptions)
-        except Exception as exc:
-            response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": str(exc)}}
-        if response is None:
-            continue
-        sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
-
-
-def handle_json_rpc(request: dict[str, Any], registry: dict[str, Callable[..., dict[str, Any]]], descriptions: dict[str, str]) -> dict[str, Any] | None:
-    method = request.get("method")
-    request_id = request.get("id")
-    schemas = tool_schemas()
-    # JSON-RPC notifications have no id and must not receive a response.
-    if isinstance(method, str) and method.startswith("notifications/"):
-        return None
-    if method == "initialize":
-        return {
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "result": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "shared-context", "version": __version__},
-            },
-        }
-    if method == "tools/list":
-        return {
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "result": {
-                "tools": [
-                    {
-                        "name": name,
-                        "description": descriptions[name],
-                        "inputSchema": schemas.get(name, {"type": "object", "additionalProperties": False}),
-                    }
-                    for name in registry
-                ]
-            },
-        }
-    if method == "tools/call":
-        params = request.get("params", {})
-        if not isinstance(params, dict):
-            return {
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "error": {
-                    "code": -32602,
-                    "message": "tool_params_object_required",
-                },
-            }
-        name = params.get("name")
-        arguments = params.get("arguments", {})
-        if name not in registry:
-            return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32602, "message": f"unknown tool: {name}"}}
-        try:
-            validate_mcp_tool_arguments(str(name), arguments)
-        except ValueError as exc:
-            return {
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "error": {"code": -32602, "message": str(exc)},
-            }
-        result = registry[name](**arguments)
-        text = json.dumps(to_plain(result), ensure_ascii=False, indent=2)
-        return {
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "result": {"content": [{"type": "text", "text": text}], "structuredContent": to_plain(result)},
-        }
-    if request_id is None:
-        return None
-    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": f"unknown method: {method}"}}
+    server = FastMCP("shared-context", tools=tools)
+    # FastMCP currently exposes no constructor argument for the application
+    # version even though its low-level Server does.  Keep the installed
+    # shared-context version authoritative in the real initialize response.
+    server._mcp_server.version = __version__  # noqa: SLF001
+    return server
 
 
 def main() -> None:
-    if not serve_fastmcp():
-        serve_json_rpc()
+    build_fastmcp_server().run()
 
 
 if __name__ == "__main__":  # pragma: no cover

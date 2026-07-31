@@ -26,12 +26,19 @@ from ...contracts.public_project_work import (
 )
 from ...contracts.utils import now_iso, sha256_text, stable_id, to_plain
 from ..conversation_runtime import (
+    ConversationLeaseConflict,
+    ConversationProcessingConflict,
     PUBLIC_PROJECT_WORK_PROGRESS_PROFILE,
     history_triage_retry_at,
 )
 from ..event_definitions import is_hook_observation_event
 from ..lease_heartbeat import LeaseLostError
 from ..llm_budget import LLMStartWindowInsufficient, assert_llm_start_window
+from ..route_window_partition import (
+    bind_origin_window_guard,
+    durable_origin_window_id,
+    partition_durable_work_by_origin,
+)
 from ..state import LocalState
 from .central_port import PublicProjectWorkBackgroundPort
 from .llm import (
@@ -85,8 +92,11 @@ SAFE_EVENT_PAYLOAD_FIELDS = frozenset(
         "enable_generation",
         "enabled_at",
         "window_id_hash",
+        "window_identity_reliable",
+        "window_episode_id",
         "inbox_ref_id",
         "inbox_high_watermark",
+        "conversation_slice_available",
         "silence_seconds",
         "threshold_seconds",
         "repeat_interval_seconds",
@@ -148,6 +158,7 @@ class ConversationProgressPort(Protocol):
         route_scope: str,
         identity: Identity,
         workspace: WorkspaceRecord,
+        governance_event: ContextEvent | None = None,
         execution_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]: ...
 
@@ -157,6 +168,8 @@ class ConversationProgressPort(Protocol):
         route_scope: str,
         owner_user_id: str,
         workspace_id: str,
+        origin_window_id_hash: str | None = None,
+        excluded_origin_window_id_hashes: Sequence[str] = (),
     ) -> dict[str, Any]: ...
 
     def claim_history_triage_batch(
@@ -166,6 +179,8 @@ class ConversationProgressPort(Protocol):
         owner_user_id: str,
         workspace_id: str,
         limit: int,
+        origin_window_id_hash: str | None = None,
+        excluded_origin_window_id_hashes: Sequence[str] = (),
     ) -> list[dict[str, Any]]: ...
 
     def commit_history_triage(
@@ -176,6 +191,8 @@ class ConversationProgressPort(Protocol):
         lease_token: str,
         preview_digest: str,
         decision: str,
+        work_package_affinity_ids: Sequence[str],
+        catalog_proposal_candidate: bool,
         reason: str,
     ) -> dict[str, Any]: ...
 
@@ -204,6 +221,8 @@ class ConversationProgressPort(Protocol):
         route_scope: str,
         owner_user_id: str,
         workspace_id: str,
+        origin_window_id_hash: str | None = None,
+        excluded_origin_window_id_hashes: Sequence[str] = (),
     ) -> dict[str, Any]: ...
 
     def claim_projection_batch(
@@ -213,6 +232,8 @@ class ConversationProgressPort(Protocol):
         owner_user_id: str,
         workspace_id: str,
         limit: int,
+        origin_window_id_hash: str | None = None,
+        excluded_origin_window_id_hashes: Sequence[str] = (),
     ) -> list[dict[str, Any]]: ...
 
     def projection_batch_lease(
@@ -263,6 +284,14 @@ class ConversationProgressPort(Protocol):
         retry_at: str,
     ) -> None: ...
 
+    def release_projection_batch(
+        self,
+        *,
+        route_scope: str,
+        projections: Sequence[Mapping[str, Any]],
+        reason: str = "origin_window_became_active",
+    ) -> None: ...
+
 
 class ProgressLLMContinuationRequired(RuntimeError):
     """The bounded pass is complete; durable work must remain pending."""
@@ -292,6 +321,7 @@ class PublicProjectWorkProgressRoute:
     route_scope = PUBLIC_PROJECT_WORK_ROUTE_SCOPE
     subscriptions = FINAL_SUBSCRIPTIONS
     durable_concurrency_safe = True
+    durable_window_partition_aware = True
     durable_time_slice_seconds = 240.0
     durable_minimum_start_seconds = 125.0
 
@@ -325,6 +355,8 @@ class PublicProjectWorkProgressRoute:
 
         guard = execution_guard or (lambda: None)
         guard()
+        if not self.accepts(event):
+            return self._skipped(event, "event_not_subscribed")
         if not policies.route_enabled:
             return self._skipped(event, "route_disabled")
         if (
@@ -366,13 +398,20 @@ class PublicProjectWorkProgressRoute:
         workspace: WorkspaceRecord,
         policies: LocalPolicies,
         *,
-        execution_guard: Callable[[], None] | None = None,
+        execution_guard: Callable[..., None] | None = None,
+        origin_window_id_hash: str | None = None,
+        excluded_origin_window_id_hashes: Sequence[str] = (),
     ) -> dict[str, Any]:
-        outer_guard = execution_guard or (lambda: None)
+        outer_guard = execution_guard or (lambda **_kwargs: None)
         policy_baseline = to_plain(policies)
 
-        def guard() -> None:
-            outer_guard()
+        def guard(*, origin_window_id_hash: str = "") -> None:
+            if origin_window_id_hash:
+                outer_guard(
+                    origin_window_id_hash=origin_window_id_hash
+                )
+            else:
+                outer_guard()
             current_workspace = self.state.find_workspace(
                 workspace_id=workspace.workspace_id
             )
@@ -523,19 +562,13 @@ class PublicProjectWorkProgressRoute:
                 "runnable_backlog": False,
             }
         project = snapshot.project
-        reactivation_state = {
-            "status": "not_adopted",
-            "boundary_at": "",
-            "ever_adopted": False,
-        }
-        if policies.hook_observation_enabled:
-            reactivation_state = (
-                self.conversation_runtime.adoption_reactivation_state(
-                    route_scope=self.route_scope,
-                    owner_user_id=identity.user_id,
-                    workspace_id=workspace.workspace_id,
-                )
+        reactivation_state = (
+            self.conversation_runtime.adoption_reactivation_state(
+                route_scope=self.route_scope,
+                owner_user_id=identity.user_id,
+                workspace_id=workspace.workspace_id,
             )
+        )
         active_attention = eligible_background_attention(snapshot)
         snapshot_result = self.store.apply_snapshot(
             owner_user_id=identity.user_id,
@@ -637,11 +670,6 @@ class PublicProjectWorkProgressRoute:
                 ),
             }
 
-        jobs = self.store.claim_route_jobs(
-            owner_user_id=identity.user_id,
-            workspace_id=workspace.workspace_id,
-            limit=PROGRESS_ROUTE_BATCH_SIZE,
-        )
         llm_run_budget = ProgressLLMRunBudget()
         reactivation_boundaries = self.store.reactivation_boundaries(
             project_id=project.project_id,
@@ -651,28 +679,29 @@ class PublicProjectWorkProgressRoute:
                 item.work_package_id for item in active_attention
             ],
         )
-        adoption: dict[str, Any]
-        if policies.hook_observation_enabled:
-            route_reactivation_boundary = str(
-                reactivation_state.get("boundary_at", "")
-            )
-            adoption = self.conversation_runtime.ensure_adoption(
-                route_scope=self.route_scope,
-                identity=identity,
-                workspace=workspace,
-                lookback_days=progress_adoption_lookback_days(
-                    reactivation_state
-                ),
-                policy_epoch=snapshot_policy_epoch(snapshot),
-                boundary_at=route_reactivation_boundary or now_iso(),
-                execution_guard=guard,
-            )
-        else:
-            adoption = self._suspend(
-                identity,
-                workspace,
-                "hook_observation_disabled",
-            )
+        route_reactivation_boundary = str(
+            reactivation_state.get("boundary_at", "")
+        )
+        adoption = self.conversation_runtime.ensure_adoption(
+            route_scope=self.route_scope,
+            identity=identity,
+            workspace=workspace,
+            lookback_days=progress_adoption_lookback_days(
+                reactivation_state
+            ),
+            policy_epoch=snapshot_policy_epoch(snapshot),
+            boundary_at=route_reactivation_boundary or now_iso(),
+            execution_guard=guard,
+        )
+        jobs = self.store.claim_route_jobs(
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+            limit=PROGRESS_ROUTE_BATCH_SIZE,
+            origin_window_id_hash=origin_window_id_hash,
+            excluded_origin_window_id_hashes=(
+                excluded_origin_window_id_hashes
+            ),
+        )
         job_result = self._process_jobs(
             jobs,
             identity=identity,
@@ -684,118 +713,110 @@ class PublicProjectWorkProgressRoute:
             execution_guard=guard,
         )
         guard()
-        if policies.hook_observation_enabled:
-            reconciliation = self.conversation_runtime.reconcile(
-                route_scope=self.route_scope,
-                identity=identity,
-                workspace=workspace,
-                execution_guard=guard,
-            )
-            guard()
-            # Finish an already-admitted projection before screening more
-            # history.  This keeps adoption from building a large queue of
-            # relevant windows while useful durable results are still pending.
-            projections = self._drain_projections(
-                identity,
-                workspace,
-                snapshot,
-                reactivation_boundaries=reactivation_boundaries,
-                llm_run_budget=llm_run_budget,
-                execution_guard=guard,
-            )
-            guard()
-            triage = self._drain_history_triage(
-                identity,
-                workspace,
-                llm_run_budget=llm_run_budget,
-                execution_guard=guard,
-            )
-            guard()
-            retain_document_boundaries = {
-                item.work_package_id
-                for item in snapshot.hot_attention
-                if item.bound_document_refs
-                and (
-                    not policies.workspace_index_enabled
-                    or any(
-                        not self.store.document_binding_processed(
-                            project_id=project.project_id,
-                            owner_user_id=identity.user_id,
-                            workspace_id=workspace.workspace_id,
-                            work_package_id=item.work_package_id,
-                            relative_path=ref.relative_path,
-                        )
-                        for ref in item.bound_document_refs
+        reconciliation = dict(job_result["reconcile"])
+        # Finish an already-admitted projection before screening more
+        # history.  This keeps adoption from building a large queue of
+        # relevant windows while useful durable results are still pending.
+        projections = self._drain_projections(
+            identity,
+            workspace,
+            snapshot,
+            reactivation_boundaries=reactivation_boundaries,
+            llm_run_budget=llm_run_budget,
+            execution_guard=guard,
+            origin_window_id_hash=origin_window_id_hash,
+            excluded_origin_window_id_hashes=(
+                excluded_origin_window_id_hashes
+            ),
+        )
+        guard()
+        triage = self._drain_history_triage(
+            identity,
+            workspace,
+            snapshot,
+            llm_run_budget=llm_run_budget,
+            execution_guard=guard,
+            origin_window_id_hash=origin_window_id_hash,
+            excluded_origin_window_id_hashes=(
+                excluded_origin_window_id_hashes
+            ),
+        )
+        guard()
+        retain_document_boundaries = {
+            item.work_package_id
+            for item in snapshot.hot_attention
+            if item.bound_document_refs
+            and (
+                not policies.workspace_index_enabled
+                or any(
+                    not self.store.document_binding_processed(
+                        project_id=project.project_id,
+                        owner_user_id=identity.user_id,
+                        workspace_id=workspace.workspace_id,
+                        work_package_id=item.work_package_id,
+                        relative_path=ref.relative_path,
                     )
+                    for ref in item.bound_document_refs
                 )
-            }
-            tombstones_pruned = (
-                self.store.prune_caught_up_tombstones(
-                    project_id=project.project_id,
-                    owner_user_id=identity.user_id,
-                    workspace_id=workspace.workspace_id,
-                    retain_work_package_ids=sorted(
-                        retain_document_boundaries
-                    ),
-                )
-                if self.conversation_runtime.is_route_backlog_caught_up(
-                    route_scope=self.route_scope,
-                    owner_user_id=identity.user_id,
-                    workspace_id=workspace.workspace_id,
-                )
-                else 0
             )
-            history_due = self.conversation_runtime.due_history_triage_work(
-                route_scope=self.route_scope,
+        }
+        tombstones_pruned = (
+            self.store.prune_caught_up_tombstones(
+                project_id=project.project_id,
                 owner_user_id=identity.user_id,
                 workspace_id=workspace.workspace_id,
-            )
-            projection_due = self.conversation_runtime.due_projection_work(
-                route_scope=self.route_scope,
-                owner_user_id=identity.user_id,
-                workspace_id=workspace.workspace_id,
-            )
-            next_history_discovery_at_epoch = int(
-                reconciliation["next_history_discovery_at_epoch"] or 0
-            )
-            history_discovery_pending = bool(
-                reconciliation.get("status") == "ok"
-                and next_history_discovery_at_epoch > 0
-            )
-            history_discovery_is_due = bool(
-                history_discovery_pending
-                and next_history_discovery_at_epoch <= int(time.time())
-            )
-            history_discovery_due = {
-                "status": "due" if history_discovery_is_due else "idle",
-                "due_count": int(history_discovery_is_due),
-                "pending_count": int(history_discovery_pending),
-                "next_due_at_epoch": (
-                    next_history_discovery_at_epoch
-                    if history_discovery_pending
-                    else 0
+                retain_work_package_ids=sorted(
+                    retain_document_boundaries
                 ),
-            }
-        else:
-            reconciliation = {
-                "status": "skipped",
-                "reason": "hook_observation_disabled",
-            }
-            triage = dict(reconciliation)
-            projections = {
-                **reconciliation,
-                "processed": [],
-                "deferred": [],
-            }
-            history_due = {"status": "idle", "due_count": 0, "pending_count": 0}
-            projection_due = {"status": "idle", "due_count": 0, "pending_count": 0}
-            history_discovery_due = {
-                "status": "idle",
-                "due_count": 0,
-                "pending_count": 0,
-                "next_due_at_epoch": 0,
-            }
-            tombstones_pruned = 0
+            )
+            if self.conversation_runtime.is_route_backlog_caught_up(
+                route_scope=self.route_scope,
+                owner_user_id=identity.user_id,
+                workspace_id=workspace.workspace_id,
+            )
+            else 0
+        )
+        history_due = self.conversation_runtime.due_history_triage_work(
+            route_scope=self.route_scope,
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+            origin_window_id_hash=origin_window_id_hash,
+            excluded_origin_window_id_hashes=(
+                excluded_origin_window_id_hashes
+            ),
+        )
+        projection_due = self.conversation_runtime.due_projection_work(
+            route_scope=self.route_scope,
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+            origin_window_id_hash=origin_window_id_hash,
+            excluded_origin_window_id_hashes=(
+                excluded_origin_window_id_hashes
+            ),
+        )
+        next_history_discovery_at_epoch = int(
+            reconciliation.get("next_history_discovery_at_epoch", 0)
+            or adoption.get("next_history_discovery_at_epoch", 0)
+            or 0
+        )
+        history_discovery_pending = bool(
+            next_history_discovery_at_epoch > 0
+            and int(reconciliation.get("run_count", 0) or 0) > 0
+        )
+        history_discovery_is_due = bool(
+            history_discovery_pending
+            and next_history_discovery_at_epoch <= int(time.time())
+        )
+        history_discovery_due = {
+            "status": "due" if history_discovery_is_due else "idle",
+            "due_count": int(history_discovery_is_due),
+            "pending_count": int(history_discovery_pending),
+            "next_due_at_epoch": (
+                next_history_discovery_at_epoch
+                if history_discovery_pending
+                else 0
+            ),
+        }
         guard()
         outbox = self._drain_outbox(
             identity,
@@ -807,6 +828,10 @@ class PublicProjectWorkProgressRoute:
         remaining = self.store.due_summary(
             identity.user_id,
             workspace.workspace_id,
+            origin_window_id_hash=origin_window_id_hash,
+            excluded_origin_window_id_hashes=(
+                excluded_origin_window_id_hashes
+            ),
         )
         remaining = {
             **remaining,
@@ -814,11 +839,17 @@ class PublicProjectWorkProgressRoute:
             "conversation_projections": projection_due,
             "history_discovery": history_discovery_due,
         }
+        immediate_job_continuation = any(
+            not int(item.get("retry_after_epoch", 0) or 0)
+            or int(item.get("retry_after_epoch", 0) or 0)
+            <= int(time.time())
+            for item in job_result["continued"]
+        )
         return {
             "status": (
                 "partial"
                 if job_result["deferred"]
-                or job_result["continued"]
+                or immediate_job_continuation
                 or triage.get("deferred")
                 or triage.get("continued")
                 or projections["deferred"]
@@ -872,19 +903,102 @@ class PublicProjectWorkProgressRoute:
         snapshot: BackgroundSnapshot,
         reactivation_boundaries: Mapping[str, str],
         llm_run_budget: ProgressLLMRunBudget,
+        execution_guard: Callable[..., None],
+    ) -> dict[str, Any]:
+        aggregate: dict[str, Any] = {
+            "completed": [],
+            "deferred": [],
+            "continued": [],
+            "released": [],
+            "reconcile_runs": [],
+        }
+        for origin_jobs in partition_durable_work_by_origin(
+            [dict(item) for item in jobs]
+        ):
+            origin_guard = bind_origin_window_guard(
+                execution_guard,
+                origin_jobs[0],
+            )
+            result = self._process_origin_route_jobs(
+                origin_jobs,
+                identity=identity,
+                workspace=workspace,
+                policies=policies,
+                snapshot=snapshot,
+                reactivation_boundaries=reactivation_boundaries,
+                llm_run_budget=llm_run_budget,
+                execution_guard=origin_guard,
+            )
+            lease_lost = result.pop("lease_lost", None)
+            for key in (
+                "completed",
+                "deferred",
+                "continued",
+                "reconcile_runs",
+            ):
+                aggregate[key].extend(result[key])
+            if isinstance(lease_lost, LeaseLostError):
+                origin_window = durable_origin_window_id(origin_jobs[0])
+                if not origin_window:
+                    raise lease_lost
+                # The detached authority still holds, so the interruption is
+                # local to this exact origin. Preserve already completed work
+                # from the same group and continue with sibling partitions.
+                execution_guard()
+                released_job_ids = set(
+                    result.get("released_job_ids", set())
+                )
+                aggregate["released"].extend(
+                    {
+                        "job_id": str(item.get("job_id", "")),
+                        "origin_window_id_hash": origin_window,
+                    }
+                    for item in origin_jobs
+                    if str(item.get("job_id", "")) in released_job_ids
+                )
+                continue
+        reconcile_runs = list(aggregate.pop("reconcile_runs"))
+        if reconcile_runs:
+            reconciliation = {
+                **dict(reconcile_runs[-1]),
+                "run_count": len(reconcile_runs),
+                "runs": reconcile_runs,
+            }
+        else:
+            reconciliation = {
+                "status": "not_requested",
+                "next_history_discovery_at_epoch": 0,
+                "run_count": 0,
+                "runs": [],
+            }
+        return {**aggregate, "reconcile": reconciliation}
+
+    def _process_origin_route_jobs(
+        self,
+        jobs: Sequence[Mapping[str, Any]],
+        *,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        policies: LocalPolicies,
+        snapshot: BackgroundSnapshot,
+        reactivation_boundaries: Mapping[str, str],
+        llm_run_budget: ProgressLLMRunBudget,
         execution_guard: Callable[[], None],
     ) -> dict[str, Any]:
         completed: list[dict[str, Any]] = []
         deferred: list[dict[str, Any]] = []
         continued: list[dict[str, Any]] = []
+        reconcile_runs: list[dict[str, Any]] = []
         checked_documents: set[str] = set()
-        for job in jobs:
-            execution_guard()
+        workspace_reconciled = False
+        for index, job in enumerate(jobs):
             job_id = str(job["job_id"])
             lease_token = str(job["lease_token"])
+            payload = dict(job.get("payload", {}))
+            conversation_retry_after_epoch = 0
             try:
+                execution_guard()
                 action = str(job["event_action"])
-                payload = dict(job.get("payload", {}))
                 final_payload: dict[str, Any] | None = None
                 if action == "agent_document_candidate_changed":
                     relative = safe_relative_document_path(
@@ -910,12 +1024,89 @@ class PublicProjectWorkProgressRoute:
                         }
                     if relative:
                         checked_documents.add(relative)
-                elif policies.hook_observation_enabled:
-                    result = {"status": "wake_consumed"}
+                elif action == "agent_window_long_silence_observed":
+                    governance_event = progress_governance_event_from_job(
+                        job,
+                        identity=identity,
+                        workspace=workspace,
+                    )
+                    reconciliation = self.conversation_runtime.reconcile(
+                        route_scope=self.route_scope,
+                        identity=identity,
+                        workspace=workspace,
+                        governance_event=governance_event,
+                        execution_guard=execution_guard,
+                    )
+                    reconcile_runs.append(dict(reconciliation))
+                    result = {
+                        "status": "window_slice_reconciled",
+                        "reconcile": reconciliation,
+                    }
+                elif (
+                    action
+                    in {
+                        "workspace_enabled",
+                        "workspace_opened",
+                        "service_reconcile",
+                        "explicit_refresh",
+                    }
+                ):
+                    if not workspace_reconciled:
+                        reconcile_after_epoch = int(
+                            payload.get(
+                                "conversation_reconcile_after_epoch", 0
+                            )
+                            or 0
+                        )
+                        if reconcile_after_epoch > int(time.time()):
+                            reconciliation = {
+                                "status": "history_discovery_scheduled",
+                                "next_history_discovery_at_epoch": (
+                                    reconcile_after_epoch
+                                ),
+                                "history_discovery_ran": False,
+                            }
+                        else:
+                            reconciliation = (
+                                self.conversation_runtime.reconcile(
+                                    route_scope=self.route_scope,
+                                    identity=identity,
+                                    workspace=workspace,
+                                    execution_guard=execution_guard,
+                                )
+                            )
+                            reconcile_after_epoch = int(
+                                reconciliation.get(
+                                    "next_history_discovery_at_epoch", 0
+                                )
+                                or 0
+                            )
+                            if reconcile_after_epoch > 0:
+                                payload[
+                                    "conversation_reconcile_after_epoch"
+                                ] = reconcile_after_epoch
+                            else:
+                                payload.pop(
+                                    "conversation_reconcile_after_epoch",
+                                    None,
+                                )
+                        conversation_retry_after_epoch = (
+                            reconcile_after_epoch
+                        )
+                        reconcile_runs.append(dict(reconciliation))
+                        workspace_reconciled = True
+                        result = {
+                            "status": "workspace_reconciled",
+                            "reconcile": reconciliation,
+                        }
+                    else:
+                        result = {
+                            "status": "workspace_reconcile_coalesced"
+                        }
                 else:
                     result = {
-                        "status": "skipped",
-                        "reason": "hook_observation_disabled",
+                        "status": "rejected",
+                        "reason": "progress_route_job_action_invalid",
                     }
                 if (
                     policies.workspace_index_enabled
@@ -986,14 +1177,44 @@ class PublicProjectWorkProgressRoute:
                         )
                         continue
                     final_payload = payload
+                if conversation_retry_after_epoch > 0:
+                    self.store.continue_route_job(
+                        job_id,
+                        lease_token,
+                        payload=payload,
+                        retry_after_epoch=(
+                            conversation_retry_after_epoch
+                        ),
+                    )
+                    continued.append(
+                        {
+                            "job_id": job_id,
+                            "reason": "history_discovery_continuation",
+                            "retry_after_epoch": (
+                                conversation_retry_after_epoch
+                            ),
+                        }
+                    )
+                    continue
                 self.store.complete_route_job(
                     job_id,
                     lease_token,
                     final_payload=final_payload,
                 )
                 completed.append({"job_id": job_id, **result})
-            except LeaseLostError:
-                raise
+            except LeaseLostError as exc:
+                released_job_ids = self._release_cancelled_route_jobs(
+                    jobs[index:],
+                    first_payload=payload,
+                )
+                return {
+                    "completed": completed,
+                    "continued": continued,
+                    "deferred": deferred,
+                    "reconcile_runs": reconcile_runs,
+                    "released_job_ids": released_job_ids,
+                    "lease_lost": exc,
+                }
             except ProgressLLMContinuationRequired as exc:
                 self.store.continue_route_job(
                     job_id,
@@ -1016,7 +1237,39 @@ class PublicProjectWorkProgressRoute:
             "completed": completed,
             "continued": continued,
             "deferred": deferred,
+            "reconcile_runs": reconcile_runs,
         }
+
+    def _release_cancelled_route_jobs(
+        self,
+        jobs: Sequence[Mapping[str, Any]],
+        *,
+        first_payload: Mapping[str, Any] | None = None,
+    ) -> set[str]:
+        """Return still-owned Route jobs when foreground work preempts us."""
+
+        retry_after_epoch = int(time.time())
+        released: set[str] = set()
+        for index, job in enumerate(jobs):
+            payload = (
+                dict(first_payload)
+                if index == 0 and first_payload is not None
+                else dict(job.get("payload", {}))
+            )
+            try:
+                self.store.continue_route_job(
+                    str(job.get("job_id", "")),
+                    str(job.get("lease_token", "")),
+                    payload=payload,
+                    retry_after_epoch=retry_after_epoch,
+                )
+                released.add(str(job.get("job_id", "")))
+            except Exception:
+                # A completed, deliberately released, expired, or reclaimed
+                # claim is already fenced. Cleanup must preserve the original
+                # authority-loss signal from the scheduler.
+                continue
+        return released
 
     def _process_bound_document(
         self,
@@ -1350,14 +1603,21 @@ class PublicProjectWorkProgressRoute:
         self,
         identity: Identity,
         workspace: WorkspaceRecord,
+        snapshot: BackgroundSnapshot,
         *,
         llm_run_budget: ProgressLLMRunBudget,
-        execution_guard: Callable[[], None],
+        execution_guard: Callable[..., None],
+        origin_window_id_hash: str | None = None,
+        excluded_origin_window_id_hashes: Sequence[str] = (),
     ) -> dict[str, Any]:
         due = self.conversation_runtime.due_history_triage_work(
             route_scope=self.route_scope,
             owner_user_id=identity.user_id,
             workspace_id=workspace.workspace_id,
+            origin_window_id_hash=origin_window_id_hash,
+            excluded_origin_window_id_hashes=(
+                excluded_origin_window_id_hashes
+            ),
         )
         if int(due.get("due_count", 0) or 0) <= 0:
             return {
@@ -1365,6 +1625,24 @@ class PublicProjectWorkProgressRoute:
                 "processed": [],
                 "continued": [],
                 "deferred": [],
+                "due": due,
+            }
+        work_package_candidates = [
+            attention_llm_candidate(snapshot, item)
+            for item in eligible_background_attention(snapshot)
+        ]
+        catalog_proposal_authorized = bool(
+            snapshot.project is not None
+            and snapshot.project.is_maintainer
+            and background_participation_active(snapshot)
+        )
+        if not work_package_candidates and not catalog_proposal_authorized:
+            return {
+                "status": "idle",
+                "processed": [],
+                "continued": [],
+                "deferred": [],
+                "reason": "progress_history_triage_candidates_unavailable",
                 "due": due,
             }
         try:
@@ -1383,16 +1661,103 @@ class PublicProjectWorkProgressRoute:
             owner_user_id=identity.user_id,
             workspace_id=workspace.workspace_id,
             limit=min(PROGRESS_TRIAGE_BATCH_SIZE, int(due["due_count"])),
+            origin_window_id_hash=origin_window_id_hash,
+            excluded_origin_window_id_hashes=(
+                excluded_origin_window_id_hashes
+            ),
         )
+        aggregate: dict[str, Any] = {
+            "processed": [],
+            "continued": [],
+            "deferred": [],
+            "released": [],
+        }
+        statuses: list[str] = []
+        for origin_batch in partition_durable_work_by_origin(batch):
+            origin_guard = bind_origin_window_guard(
+                execution_guard,
+                origin_batch[0],
+            )
+            try:
+                result = self._process_history_triage_origin_batch(
+                    origin_batch,
+                    work_package_candidates=work_package_candidates,
+                    catalog_proposal_authorized=(
+                        catalog_proposal_authorized
+                    ),
+                    llm_run_budget=llm_run_budget,
+                    due=due,
+                    execution_guard=origin_guard,
+                )
+            except LeaseLostError:
+                released_binding_ids = (
+                    self._release_cancelled_history_triage_batch(
+                        origin_batch
+                    )
+                )
+                origin_window = durable_origin_window_id(origin_batch[0])
+                if not origin_window:
+                    raise
+                execution_guard()
+                aggregate["released"].extend(
+                    {
+                        "binding_id": str(item.get("binding_id", "")),
+                        "origin_window_id_hash": (
+                            durable_origin_window_id(item)
+                        ),
+                    }
+                    for item in origin_batch
+                    if str(item.get("binding_id", ""))
+                    in released_binding_ids
+                )
+                statuses.append("released")
+                continue
+            statuses.append(str(result["status"]))
+            for key in ("processed", "continued", "deferred"):
+                aggregate[key].extend(result[key])
+        status = (
+            "retryable"
+            if "retryable" in statuses
+            else "partial"
+            if any(value in {"partial", "continued"} for value in statuses)
+            or (
+                "released" in statuses
+                and any(value != "released" for value in statuses)
+            )
+            else "released"
+            if statuses and all(value == "released" for value in statuses)
+            else "ok"
+        )
+        return {**aggregate, "status": status, "due": due}
+
+    def _process_history_triage_origin_batch(
+        self,
+        batch: Sequence[dict[str, Any]],
+        *,
+        work_package_candidates: Sequence[Mapping[str, Any]],
+        catalog_proposal_authorized: bool,
+        llm_run_budget: ProgressLLMRunBudget,
+        due: Mapping[str, Any],
+        execution_guard: Callable[[], None],
+    ) -> dict[str, Any]:
         selected: list[dict[str, Any]] = []
         continued: list[dict[str, str]] = []
         deferred: list[dict[str, str]] = []
         for item in batch:
+            execution_guard()
             candidate = [*selected, item]
-            input_bytes = progress_history_triage_input_bytes(candidate)
+            input_bytes = progress_history_triage_input_bytes(
+                candidate,
+                work_package_candidates,
+                catalog_proposal_authorized,
+            )
             if input_bytes > PROGRESS_LLM_MAX_INPUT_BYTES:
                 if (
-                    progress_history_triage_input_bytes([item])
+                    progress_history_triage_input_bytes(
+                        [item],
+                        work_package_candidates,
+                        catalog_proposal_authorized,
+                    )
                     > PROGRESS_LLM_MAX_INPUT_BYTES
                 ):
                     reason = "progress_history_preview_exceeds_input_budget"
@@ -1426,20 +1791,25 @@ class PublicProjectWorkProgressRoute:
                     )
                 continue
             selected.append(item)
-        batch = selected
-        if not batch:
+        if not selected:
             return {
                 "status": "retryable" if deferred else "continued",
                 "processed": [],
                 "continued": continued,
                 "deferred": deferred,
-                "due": due,
             }
         try:
+            execution_guard()
             llm_run_budget.consume()
-            results = self.llm.triage_history_windows(batch)
+            results = self.llm.triage_history_windows(
+                selected,
+                work_package_candidates,
+                catalog_proposal_authorized,
+            )
             processed = []
-            claimed = {str(item["binding_id"]): item for item in batch}
+            claimed = {
+                str(item["binding_id"]): item for item in selected
+            }
             for result in results:
                 execution_guard()
                 source = claimed[str(result["binding_id"])]
@@ -1450,6 +1820,15 @@ class PublicProjectWorkProgressRoute:
                         lease_token=str(source["lease_token"]),
                         preview_digest=str(result["preview_digest"]),
                         decision=str(result["decision"]),
+                        work_package_affinity_ids=[
+                            str(value)
+                            for value in result[
+                                "matched_work_package_ids"
+                            ]
+                        ],
+                        catalog_proposal_candidate=bool(
+                            result["catalog_proposal_candidate"]
+                        ),
                         reason=str(result["reason"]),
                     )
                 )
@@ -1458,13 +1837,15 @@ class PublicProjectWorkProgressRoute:
                 "processed": processed,
                 "continued": continued,
                 "deferred": deferred,
-                "due": due,
             }
         except LeaseLostError:
             raise
-        except (ProgressLLMContinuationRequired, LLMStartWindowInsufficient) as exc:
+        except (
+            ProgressLLMContinuationRequired,
+            LLMStartWindowInsufficient,
+        ) as exc:
             released: list[dict[str, str]] = list(continued)
-            for item in batch:
+            for item in selected:
                 self.conversation_runtime.continue_history_triage(
                     route_scope=self.route_scope,
                     binding_id=str(item["binding_id"]),
@@ -1482,12 +1863,10 @@ class PublicProjectWorkProgressRoute:
                 "processed": [],
                 "continued": released,
                 "deferred": deferred,
-                "reason": progress_llm_defer_reason(exc),
-                "due": due,
             }
         except Exception as exc:
             reason = progress_llm_defer_reason(exc)
-            for item in batch:
+            for item in selected:
                 self.conversation_runtime.defer_history_triage(
                     route_scope=self.route_scope,
                     binding_id=str(item["binding_id"]),
@@ -1506,6 +1885,30 @@ class PublicProjectWorkProgressRoute:
                 "due": due,
             }
 
+    def _release_cancelled_history_triage_batch(
+        self,
+        batch: Sequence[Mapping[str, Any]],
+    ) -> set[str]:
+        """Return still-owned history claims without recording a failure."""
+
+        retry_at = now_iso()
+        released: set[str] = set()
+        for item in batch:
+            binding_id = str(item.get("binding_id", ""))
+            try:
+                self.conversation_runtime.continue_history_triage(
+                    route_scope=self.route_scope,
+                    binding_id=binding_id,
+                    lease_token=str(item.get("lease_token", "")),
+                    retry_at=retry_at,
+                )
+                released.add(binding_id)
+            except Exception:
+                # Partial commits and concurrent reclaim are already fenced.
+                # Neither should mask the original foreground preemption.
+                continue
+        return released
+
     def _drain_projections(
         self,
         identity: Identity,
@@ -1514,12 +1917,18 @@ class PublicProjectWorkProgressRoute:
         *,
         reactivation_boundaries: Mapping[str, str],
         llm_run_budget: ProgressLLMRunBudget,
-        execution_guard: Callable[[], None],
+        execution_guard: Callable[..., None],
+        origin_window_id_hash: str | None = None,
+        excluded_origin_window_id_hashes: Sequence[str] = (),
     ) -> dict[str, Any]:
         due = self.conversation_runtime.due_projection_work(
             route_scope=self.route_scope,
             owner_user_id=identity.user_id,
             workspace_id=workspace.workspace_id,
+            origin_window_id_hash=origin_window_id_hash,
+            excluded_origin_window_id_hashes=(
+                excluded_origin_window_id_hashes
+            ),
         )
         if int(due.get("due_count", 0) or 0) <= 0:
             return {
@@ -1544,6 +1953,10 @@ class PublicProjectWorkProgressRoute:
             owner_user_id=identity.user_id,
             workspace_id=workspace.workspace_id,
             limit=PROGRESS_PROJECTION_BATCH_SIZE,
+            origin_window_id_hash=origin_window_id_hash,
+            excluded_origin_window_id_hashes=(
+                excluded_origin_window_id_hashes
+            ),
         )
         if not batch:
             return {
@@ -1556,82 +1969,118 @@ class PublicProjectWorkProgressRoute:
         processed: list[dict[str, Any]] = []
         deferred: list[dict[str, Any]] = []
         continued: list[dict[str, Any]] = []
-        lease_context = self.conversation_runtime.projection_batch_lease(
-            batch,
-            execution_guard=execution_guard,
+        origin_guard = bind_origin_window_guard(
+            execution_guard,
+            batch[0],
         )
-        with lease_context as batch_guard:
-            for projection in batch:
-                batch_guard()
-                processing_unit_id = str(projection["processing_unit_id"])
-                lease_token = str(projection["lease_token"])
-                try:
-                    self.conversation_runtime.validate_claimed_projection(
-                        projection,
-                        route_scope=self.route_scope,
-                        owner_user_id=identity.user_id,
-                        workspace_id=workspace.workspace_id,
-                        endpoint_id=identity.local_device_id,
-                        projection_version=PUBLIC_PROJECT_WORK_PROGRESS_PROFILE.profile_id,
-                    )
-                    result = self._process_projection(
-                        projection,
-                        identity=identity,
-                        workspace=workspace,
-                        snapshot=snapshot,
-                        reactivation_boundaries=reactivation_boundaries,
-                        llm_run_budget=llm_run_budget,
-                        execution_guard=batch_guard,
-                    )
+        try:
+            lease_context = self.conversation_runtime.projection_batch_lease(
+                batch,
+                execution_guard=origin_guard,
+            )
+            with lease_context as batch_guard:
+                for projection in batch:
                     batch_guard()
-                    self.conversation_runtime.commit_processing_unit(
-                        route_scope=self.route_scope,
-                        processing_unit_id=processing_unit_id,
-                        lease_token=lease_token,
-                        target_receipts=list(result["receipts"]),
-                        execution_guard=batch_guard,
-                    )
-                    processed.append(
-                        {
-                            "processing_unit_id": processing_unit_id,
-                            "receipts": result["receipts"],
-                        }
-                    )
-                except LeaseLostError:
-                    raise
-                except (
-                    ProgressLLMContinuationRequired,
-                    LLMStartWindowInsufficient,
-                ) as exc:
-                    retry_at = now_iso()
-                    self.conversation_runtime.continue_processing_unit(
-                        route_scope=self.route_scope,
-                        processing_unit_id=processing_unit_id,
-                        lease_token=lease_token,
-                        retry_at=retry_at,
-                    )
-                    continued.append(
-                        {
-                            "processing_unit_id": processing_unit_id,
-                            "reason": progress_llm_defer_reason(exc),
-                        }
-                    )
-                except Exception as exc:
-                    reason = progress_llm_defer_reason(exc)
-                    retry_at = (
-                        datetime.now(timezone.utc)
-                        + timedelta(seconds=PROGRESS_RETRY_SECONDS)
-                    ).astimezone().isoformat(timespec="seconds")
-                    self.conversation_runtime.defer_processing_unit(
-                        route_scope=self.route_scope,
-                        processing_unit_id=processing_unit_id,
-                        lease_token=lease_token,
-                        reason=reason,
-                        retry_at=retry_at,
-                    )
-                    deferred.append(
-                        {"processing_unit_id": processing_unit_id, "reason": reason}
-                    )
+                    processing_unit_id = str(projection["processing_unit_id"])
+                    lease_token = str(projection["lease_token"])
+                    try:
+                        self.conversation_runtime.validate_claimed_projection(
+                            projection,
+                            route_scope=self.route_scope,
+                            owner_user_id=identity.user_id,
+                            workspace_id=workspace.workspace_id,
+                            endpoint_id=identity.local_device_id,
+                            projection_version=PUBLIC_PROJECT_WORK_PROGRESS_PROFILE.profile_id,
+                        )
+                        result = self._process_projection(
+                            projection,
+                            identity=identity,
+                            workspace=workspace,
+                            snapshot=snapshot,
+                            reactivation_boundaries=reactivation_boundaries,
+                            llm_run_budget=llm_run_budget,
+                            execution_guard=batch_guard,
+                        )
+                        batch_guard()
+                        self.conversation_runtime.commit_processing_unit(
+                            route_scope=self.route_scope,
+                            processing_unit_id=processing_unit_id,
+                            lease_token=lease_token,
+                            target_receipts=list(result["receipts"]),
+                            execution_guard=batch_guard,
+                        )
+                        processed.append(
+                            {
+                                "processing_unit_id": processing_unit_id,
+                                "receipts": result["receipts"],
+                            }
+                        )
+                    except LeaseLostError:
+                        raise
+                    except (
+                        ProgressLLMContinuationRequired,
+                        LLMStartWindowInsufficient,
+                    ) as exc:
+                        retry_at = now_iso()
+                        self.conversation_runtime.continue_processing_unit(
+                            route_scope=self.route_scope,
+                            processing_unit_id=processing_unit_id,
+                            lease_token=lease_token,
+                            retry_at=retry_at,
+                        )
+                        continued.append(
+                            {
+                                "processing_unit_id": processing_unit_id,
+                                "reason": progress_llm_defer_reason(exc),
+                            }
+                        )
+                    except Exception as exc:
+                        reason = progress_llm_defer_reason(exc)
+                        retry_at = (
+                            datetime.now(timezone.utc)
+                            + timedelta(seconds=PROGRESS_RETRY_SECONDS)
+                        ).astimezone().isoformat(timespec="seconds")
+                        self.conversation_runtime.defer_processing_unit(
+                            route_scope=self.route_scope,
+                            processing_unit_id=processing_unit_id,
+                            lease_token=lease_token,
+                            reason=reason,
+                            retry_at=retry_at,
+                        )
+                        deferred.append(
+                            {
+                                "processing_unit_id": processing_unit_id,
+                                "reason": reason,
+                            }
+                        )
+        except LeaseLostError:
+            released_processing_unit_ids = (
+                self._release_cancelled_projection_batch(batch)
+            )
+            origin_window = durable_origin_window_id(batch[0])
+            if not origin_window:
+                raise
+            execution_guard()
+            return {
+                "status": "released",
+                "processed": processed,
+                "deferred": deferred,
+                "continued": continued,
+                "released": [
+                    {
+                        "processing_unit_id": str(
+                            item.get("processing_unit_id", "")
+                        ),
+                        "origin_window_id_hash": (
+                            durable_origin_window_id(item)
+                        ),
+                    }
+                    for item in batch
+                    if str(item.get("processing_unit_id", ""))
+                    in released_processing_unit_ids
+                ],
+                "due": due,
+            }
         return {
             "status": (
                 "partial" if deferred else "continued" if continued else "ok"
@@ -1640,6 +2089,31 @@ class PublicProjectWorkProgressRoute:
             "deferred": deferred,
             "continued": continued,
             "due": due,
+        }
+
+    def _release_cancelled_projection_batch(
+        self,
+        batch: Sequence[Mapping[str, Any]],
+    ) -> set[str]:
+        """Return still-owned projections while preserving durable effects."""
+
+        try:
+            self.conversation_runtime.release_projection_batch(
+                route_scope=self.route_scope,
+                projections=batch,
+                reason="origin_window_became_active",
+            )
+        except (
+            ConversationLeaseConflict,
+            ConversationProcessingConflict,
+            KeyError,
+        ):
+            # A terminal, replaced, or concurrently reclaimed unit no longer
+            # owns a live source claim.  The atomic Runtime operation is the
+            # only release path; unexpected storage failures remain visible.
+            return set()
+        return {
+            str(item.get("processing_unit_id", "")) for item in batch
         }
 
     def _process_projection(
@@ -1685,10 +2159,36 @@ class PublicProjectWorkProgressRoute:
                 no_op_reason="no_reliable_progress_evidence",
             )
             return {"receipts": receipts}
+        if (
+            raw_material.get("history_projection_mode") == "bounded_preview"
+            and not raw_material.get("work_package_affinity_ids")
+            and not raw_material.get("catalog_proposal_candidate")
+        ):
+            receipts = self.store.record_processing_effects(
+                processing_unit_id=str(projection["processing_unit_id"]),
+                owner_user_id=identity.user_id,
+                workspace_id=workspace.workspace_id,
+                project_id=snapshot.project.project_id,
+                source_kind="conversation_window",
+                source_ref_id=str(projection["source_ref_id"]),
+                source_revision=str(projection["cursor_range"]),
+                source_hash=str(projection["projection_digest"]),
+                projection_digest=str(projection["projection_digest"]),
+                outbox_messages=[],
+                no_op_reason="history_work_package_binding_missing",
+            )
+            return {"receipts": receipts}
         outbox: list[dict[str, Any]] = []
+        history_projection = bool(
+            raw_material.get("history_projection_mode") == "bounded_preview"
+        )
         catalog_authorized = bool(
             snapshot.project.is_maintainer
             and background_participation_active(snapshot)
+            and (
+                not history_projection
+                or raw_material.get("catalog_proposal_candidate") is True
+            )
         )
         recalled_catalog = (
             recall_catalog_candidates(
@@ -1706,10 +2206,15 @@ class PublicProjectWorkProgressRoute:
                 reactivation_boundaries.get(item.work_package_id, ""),
             )
         ]
-        candidate_batches = recall_attention_candidate_batches(
-            raw_material,
-            eligible_attention,
-            source_kind="conversation_window",
+        candidate_batches = (
+            []
+            if history_projection
+            and not raw_material.get("work_package_affinity_ids")
+            else recall_attention_candidate_batches(
+                raw_material,
+                eligible_attention,
+                source_kind="conversation_window",
+            )
         )
         selected_attention = [
             item for batch in candidate_batches for item in batch
@@ -2285,45 +2790,45 @@ class PublicProjectWorkProgressRoute:
             if snapshot.project is not None
             else {}
         )
-        for item in claimed:
-            execution_guard()
+        for index, item in enumerate(claimed):
             outbox_id = str(item["outbox_id"])
             lease_token = str(item["lease_token"])
-            reason = outbox_authority_failure(item, snapshot)
-            if not reason:
-                reason = outbox_reactivation_failure(item, boundaries)
-            if reason:
-                if outbox_authority_failure_is_terminal(reason):
-                    self.store.mark_outbox_terminal(
-                        outbox_id=outbox_id,
-                        lease_token=lease_token,
-                        terminal_status="conflict",
-                        receipt={
-                            "status": "conflict",
-                            "reason": reason,
-                            "local_authority_rejection": True,
-                        },
-                    )
-                    terminal.append(
-                        {
-                            "outbox_id": outbox_id,
-                            "terminal_status": "conflict",
-                            "reason": reason,
-                        }
-                    )
-                else:
-                    self.store.suspend_outbox(
-                        outbox_id=outbox_id,
-                        lease_token=lease_token,
-                        reason=reason,
-                    )
-                    suspended.append(
-                        {"outbox_id": outbox_id, "reason": reason}
-                    )
-                continue
-            response_phase = "receipt_lookup"
+            response_phase = "not_started"
             try:
                 execution_guard()
+                reason = outbox_authority_failure(item, snapshot)
+                if not reason:
+                    reason = outbox_reactivation_failure(item, boundaries)
+                if reason:
+                    if outbox_authority_failure_is_terminal(reason):
+                        self.store.mark_outbox_terminal(
+                            outbox_id=outbox_id,
+                            lease_token=lease_token,
+                            terminal_status="conflict",
+                            receipt={
+                                "status": "conflict",
+                                "reason": reason,
+                                "local_authority_rejection": True,
+                            },
+                        )
+                        terminal.append(
+                            {
+                                "outbox_id": outbox_id,
+                                "terminal_status": "conflict",
+                                "reason": reason,
+                            }
+                        )
+                    else:
+                        self.store.suspend_outbox(
+                            outbox_id=outbox_id,
+                            lease_token=lease_token,
+                            reason=reason,
+                        )
+                        suspended.append(
+                            {"outbox_id": outbox_id, "reason": reason}
+                        )
+                    continue
+                response_phase = "receipt_lookup"
                 existing = self.background_port.get_submission_receipt(
                     project_id=str(item["project_id"]),
                     message_id=str(item["message_id"]),
@@ -2370,6 +2875,10 @@ class PublicProjectWorkProgressRoute:
                 )
                 terminal.append({"outbox_id": outbox_id, **submission})
             except LeaseLostError:
+                self._release_cancelled_outbox_batch(
+                    claimed[index:],
+                    first_response_phase=response_phase,
+                )
                 raise
             except HTTPError as exc:
                 disposition, terminal_status = classify_outbox_http_error(exc)
@@ -2469,6 +2978,41 @@ class PublicProjectWorkProgressRoute:
             "retryable": retryable,
         }
 
+    def _release_cancelled_outbox_batch(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        first_response_phase: str,
+    ) -> None:
+        """Release outbox claims without risking a duplicate submission."""
+
+        retry_after_epoch = int(time.time())
+        for index, item in enumerate(items):
+            outbox_id = str(item.get("outbox_id", ""))
+            lease_token = str(item.get("lease_token", ""))
+            submission_may_have_reached_central = bool(
+                index == 0
+                and first_response_phase
+                in {"submission_call", "submission_response"}
+            )
+            try:
+                if submission_may_have_reached_central:
+                    self.store.mark_outbox_awaiting_receipt(
+                        outbox_id=outbox_id,
+                        lease_token=lease_token,
+                        retry_after_epoch=retry_after_epoch,
+                    )
+                else:
+                    self.store.defer_outbox(
+                        outbox_id=outbox_id,
+                        lease_token=lease_token,
+                        reason="foreground_preempted",
+                        retry_after_epoch=retry_after_epoch,
+                    )
+            except Exception:
+                # Terminal, released, expired, or reclaimed claims are fenced.
+                continue
+
     def _suspend(
         self,
         identity: Identity,
@@ -2531,6 +3075,34 @@ def safe_event_payload(event: ContextEvent) -> dict[str, Any]:
         safe.pop("file_path", None)
     safe["raw_text_included"] = False
     return safe
+
+
+def progress_governance_event_from_job(
+    job: Mapping[str, Any],
+    *,
+    identity: Identity,
+    workspace: WorkspaceRecord,
+) -> ContextEvent:
+    if str(job.get("owner_user_id", "")) != identity.user_id:
+        raise ValueError("progress_window_job_owner_mismatch")
+    if str(job.get("workspace_id", "")) != workspace.workspace_id:
+        raise ValueError("progress_window_job_workspace_mismatch")
+    if str(job.get("event_action", "")) != (
+        "agent_window_long_silence_observed"
+    ):
+        raise ValueError("progress_window_job_action_invalid")
+    payload = job.get("payload")
+    if not isinstance(payload, Mapping):
+        raise ValueError("progress_window_job_payload_invalid")
+    return ContextEvent(
+        actor_user_id=identity.user_id,
+        action="agent_window_long_silence_observed",
+        source=str(job.get("event_source", "")),
+        workspace_path=workspace.root_path,
+        activation="observed_context",
+        payload=dict(payload),
+        created_at=str(job.get("event_created_at", "")),
+    )
 
 
 def projection_material(projection: Mapping[str, Any]) -> dict[str, Any]:
@@ -2620,6 +3192,27 @@ def projection_material(projection: Mapping[str, Any]) -> dict[str, Any]:
                 ],
             }
         )
+    coverage = projection.get("coverage", {})
+    if not isinstance(coverage, Mapping):
+        raise ValueError("progress_projection_coverage_invalid")
+    raw_affinity_ids = coverage.get("work_package_affinity_ids", [])
+    if not isinstance(raw_affinity_ids, list) or any(
+        not isinstance(item, str) or not item.strip()
+        for item in raw_affinity_ids
+    ):
+        raise ValueError("progress_work_package_affinity_invalid")
+    work_package_affinity_ids = list(
+        dict.fromkeys(str(item) for item in raw_affinity_ids)
+    )
+    if len(work_package_affinity_ids) != len(raw_affinity_ids):
+        raise ValueError("progress_work_package_affinity_duplicate")
+    if len(work_package_affinity_ids) > PROGRESS_WORK_CANDIDATE_BATCH_SIZE:
+        raise ValueError("progress_work_package_affinity_limit_exceeded")
+    catalog_proposal_candidate = coverage.get(
+        "catalog_proposal_candidate", False
+    )
+    if not isinstance(catalog_proposal_candidate, bool):
+        raise ValueError("progress_catalog_proposal_candidate_invalid")
     return {
         "projection_digest": projection_digest,
         "source_kind": "conversation_window",
@@ -2628,6 +3221,11 @@ def projection_material(projection: Mapping[str, Any]) -> dict[str, Any]:
         "projected_messages": projected_messages,
         "occurred_at": occurred_at,
         "evidence_refs": evidence_refs,
+        "work_package_affinity_ids": work_package_affinity_ids,
+        "catalog_proposal_candidate": catalog_proposal_candidate,
+        "history_projection_mode": str(
+            coverage.get("history_projection_mode", "")
+        ),
     }
 
 
@@ -2769,6 +3367,17 @@ def bounded_progress_material(
         "projected_messages": context_messages,
         "occurred_at": str(material.get("occurred_at", "")),
         "evidence_refs": evidence_refs,
+        "work_package_affinity_ids": [
+            str(item)
+            for item in material.get("work_package_affinity_ids", [])
+            if str(item)
+        ],
+        "catalog_proposal_candidate": bool(
+            material.get("catalog_proposal_candidate", False)
+        ),
+        "history_projection_mode": str(
+            material.get("history_projection_mode", "")
+        ),
         "material_policy": "bounded_progress_evidence.v2",
     }
     if material.get("operation_id"):
@@ -3080,18 +3689,43 @@ def recall_attention_candidate_batches(
         selected = list(candidates)
         ambiguous_groups: list[frozenset[str]] = []
     else:
-        selected, ambiguous_groups, _required = _recall_candidates(
-            material,
-            candidates,
-            limit=PROGRESS_WORK_CANDIDATE_BATCH_SIZE,
-            identity=lambda item: item.work_package_id,
-            phrases=lambda item: (
-                item.work_package_id,
-                item.title,
-                *item.aliases,
-            ),
-            expand_required=True,
-        )
+        affinity_ids = {
+            str(item)
+            for item in material.get("work_package_affinity_ids", [])
+            if str(item)
+        }
+        if affinity_ids:
+            selected = [
+                item
+                for item in candidates
+                if item.work_package_id in affinity_ids
+            ]
+            ambiguous_groups = []
+        else:
+            recalled, ambiguous_groups, required = _recall_candidates(
+                material,
+                candidates,
+                limit=PROGRESS_WORK_CANDIDATE_BATCH_SIZE,
+                identity=lambda item: item.work_package_id,
+                phrases=lambda item: (
+                    item.work_package_id,
+                    item.title,
+                    *item.aliases,
+                ),
+                expand_required=True,
+            )
+            selected = [
+                item
+                for item in recalled
+                if item.work_package_id in required
+            ]
+            ambiguous_groups = [
+                group
+                for group in ambiguous_groups
+                if group.issubset(required)
+            ]
+        if not selected:
+            return []
     return _pack_candidate_batches(
         selected,
         ambiguous_groups,
@@ -3394,6 +4028,25 @@ def attention_llm_candidate(
     snapshot: BackgroundSnapshot,
     item: AttentionItem,
 ) -> dict[str, Any]:
+    work_package = next(
+        (
+            candidate
+            for candidate in snapshot.catalog_candidates
+            if candidate.object_kind == "work_package"
+            and candidate.feature_id == item.feature_id
+            and candidate.work_package_id == item.work_package_id
+        ),
+        None,
+    )
+    feature = next(
+        (
+            candidate
+            for candidate in snapshot.catalog_candidates
+            if candidate.object_kind == "feature"
+            and candidate.feature_id == item.feature_id
+        ),
+        None,
+    )
     return {
         "workstream_id": item.workstream_id,
         "feature_id": item.feature_id,
@@ -3402,6 +4055,15 @@ def attention_llm_candidate(
         "aliases": [
             _clip_utf8(value, 64) for value in item.aliases[:4]
         ],
+        "goal_and_boundary": _clip_utf8(
+            work_package.goal_and_boundary if work_package else "",
+            512,
+        ),
+        "feature_title": _clip_utf8(feature.title if feature else "", 160),
+        "feature_goal_and_boundary": _clip_utf8(
+            feature.goal_and_boundary if feature else "",
+            384,
+        ),
         "attention_state": item.attention_state,
         "attention_modes": list(
             effective_attention_modes(snapshot, item)

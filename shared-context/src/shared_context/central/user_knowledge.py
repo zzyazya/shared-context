@@ -22,6 +22,7 @@ from ..contracts.sqlite_runtime import (
     secure_checkpoint_runtime_sqlite,
     sqlite_schema_statements,
 )
+from ..contracts.text_quality import require_clean_canonical_text
 from ..contracts.utils import now_iso, sha256_text
 from ..contracts.user_knowledge import (
     CARD_TYPES,
@@ -33,10 +34,10 @@ from .generated_assets import (
     CentralGeneratedAssetRepository,
     GeneratedRouteDecision,
     GeneratedRouteStrategy,
-    generated_command_payload_hash,
 )
 from .user_route_permissions import UserDistillationRoutePermissionStore
 from .steward_llm import (
+    CentralStewardLLMInvalidResponse,
     central_user_knowledge_input_upper_bound,
     central_user_knowledge_json,
 )
@@ -1086,26 +1087,37 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
     def _candidate_head(
         candidate: Mapping[str, Any],
     ) -> tuple[dict[str, Any], str, str]:
-        """Resolve the exact candidate head used by stewardship and commit.
+        """Resolve the sole current Route 3 publication for stewardship."""
 
-        Default-shared Route 3 cards intentionally have no owner-private head.
-        In that case the active shared head is the canonical observation point.
-        Every stage must use the same fallback or a valid duplicate/evolution
-        decision becomes an endless retry after the LLM has already selected
-        the candidate.
-        """
-
+        partition = dict(candidate.get("acl_partition", {}))
+        scope_ref = str(partition.get("scope_ref", ""))
+        if partition.get("kind") != "project" or not scope_ref:
+            return {}, "", ""
         heads = dict(candidate.get("heads", {}))
-        owner_ref = dict(heads.get("latest_owner") or {})
-        if owner_ref:
-            return owner_ref, "", ""
+        if (
+            heads.get("latest_owner") is not None
+            or heads.get("latest_owner_confirmed") is not None
+        ):
+            return {}, "", ""
         shared_heads = dict(heads.get("latest_shared") or {})
+        matches: list[tuple[str, dict[str, Any]]] = []
         for grant_id, raw in sorted(shared_heads.items()):
-            if not isinstance(raw, Mapping) or raw.get("state") != "active":
+            if (
+                not isinstance(raw, Mapping)
+                or raw.get("state") != "active"
+                or str(raw.get("grant_id", "")) != str(grant_id)
+                or str(raw.get("scope_ref", "")) != scope_ref
+                or int(raw.get("acl_version", 0) or 0)
+                != int(partition.get("acl_version", 0) or 0)
+                or int(raw.get("scope_lifecycle_epoch", 0) or 0)
+                != int(partition.get("lifecycle_epoch", 0) or 0)
+            ):
                 continue
-            ref = dict(raw)
-            return ref, str(ref.get("scope_ref", "")), str(grant_id)
-        return {}, "", ""
+            matches.append((str(grant_id), dict(raw)))
+        if len(matches) != 1:
+            return {}, "", ""
+        grant_id, ref = matches[0]
+        return ref, scope_ref, grant_id
 
     def _hydrate_steward_candidates(
         self,
@@ -1292,7 +1304,6 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             content=str(proposal.get("proposed_content_body", "")),
             stale_base_action="rebase",
             reason="same_content_canonical_metadata_changed",
-            same_content_revision_required=True,
         )
 
     def finalize_commit(
@@ -1301,6 +1312,7 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
         receipt: Mapping[str, Any],
         principal: AuthenticatedPrincipal,
     ) -> None:
+        del receipt
         proposal_id = str(proposal.get("proposal_id", ""))
         proposal_payload_hash = str(proposal.get("proposal_payload_hash", ""))
         if not proposal_id or not proposal_payload_hash:
@@ -1313,90 +1325,6 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             },
             reason="proposal_terminal",
         )
-        route_payload = dict(proposal.get("route_payload", {}))
-        acl_partition = dict(route_payload.get("acl_partition", {}))
-        if acl_partition.get("kind") == "project":
-            return
-        canonical_id = str(receipt.get("canonical_resource_id", ""))
-        exact_revision = int(
-            receipt.get("accepted_canonical_revision", 0) or 0
-        )
-        exact_hash = str(
-            receipt.get("accepted_canonical_content_hash", "")
-        )
-        if not canonical_id or exact_revision < 1 or not exact_hash:
-            return
-        manifest = self.repository.get_manifest(canonical_id)
-        if (
-            not manifest
-            or manifest.get("route_scope") != USER_ROUTE_SCOPE
-            or manifest.get("owner_user_id") != principal.user_id
-            or manifest.get("lifecycle_status", "active") != "active"
-        ):
-            raise PermissionError("user_auto_team_grant_target_invalid")
-        scope = self.scope_directory.resolve_owner_team_handbook_scope(
-            principal
-        )
-        heads = self.repository.get_heads(canonical_id)
-        grants = dict(heads.get("latest_shared", {}))
-        active_for_scope = [
-            (grant_id, dict(grant))
-            for grant_id, grant in grants.items()
-            if isinstance(grant, Mapping)
-            and grant.get("scope_ref") == scope.scope_ref
-            and grant.get("state") != "withdrawn"
-        ]
-        if len(active_for_scope) > 1:
-            raise ValueError("user_auto_team_grant_state_inconsistent")
-        if active_for_scope:
-            current_grant = active_for_scope[0][1]
-            if (
-                current_grant.get("state") == "active"
-                and int(
-                    current_grant.get("canonical_revision", 0) or 0
-                )
-                == exact_revision
-                and str(
-                    current_grant.get("canonical_content_hash", "")
-                )
-                == exact_hash
-                and int(current_grant.get("acl_version", 0) or 0)
-                == scope.acl_version
-                and int(
-                    current_grant.get("scope_lifecycle_epoch", 0) or 0
-                )
-                == scope.lifecycle_epoch
-            ):
-                return
-        grant_id = active_for_scope[0][0] if active_for_scope else ""
-        command = {
-            "command_id": "uctl_" + sha256_text(
-                "user-auto-team-grant.v1:"
-                f"{canonical_id}:{exact_revision}:{exact_hash}:{scope.scope_ref}:"
-                f"{scope.acl_version}:{scope.lifecycle_epoch}:"
-                f"{int(heads.get('generation', 0) or 0)}"
-            )[-32:],
-            "route_scope": USER_ROUTE_SCOPE,
-            "canonical_resource_id": canonical_id,
-            "operation": "share",
-            "exact_canonical_revision": exact_revision,
-            "exact_canonical_content_hash": exact_hash,
-            "expected_head_generation": int(
-                heads.get("generation", 0) or 0
-            ),
-            "expected_lifecycle_epoch": int(
-                manifest.get("lifecycle_epoch", 1) or 1
-            ),
-            "scope_ref": scope.scope_ref,
-            "expected_acl_version": scope.acl_version,
-            "expected_scope_lifecycle_epoch": scope.lifecycle_epoch,
-            "access_principals": list(scope.access_principals),
-            "grant_id": grant_id,
-        }
-        command["command_payload_hash"] = generated_command_payload_hash(
-            command
-        )
-        self.repository.apply_control_transition(principal, command)
 
     def _analysis_payload(
         self,
@@ -1460,6 +1388,13 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             for field in required - {"canonical_projection"}
         ) or not isinstance(result["canonical_projection"], Mapping):
             raise ValueError("user_central_decision_string_fields_required")
+        try:
+            require_clean_canonical_text(
+                result,
+                error_prefix="user_central_invalid_text_quality",
+            )
+        except ValueError as exc:
+            raise CentralStewardLLMInvalidResponse(str(exc)) from exc
 
         code = result["decision"]
         if code not in USER_DECISIONS:
@@ -1714,7 +1649,6 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
         content: str = "",
         stale_base_action: str = "conflict",
         reason: str = "",
-        same_content_revision_required: bool = False,
         canonical_projection: Mapping[str, Any] | None = None,
     ) -> GeneratedRouteDecision:
         route_payload = dict(proposal.get("route_payload", {}))
@@ -1820,6 +1754,19 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             "confirmation_state": "inferred",
             "maintenance_state": manifest.get("maintenance_state", "clean"),
         }
+        try:
+            require_clean_canonical_text(
+                {
+                    "canonical_content": content
+                    or str(proposal.get("proposed_content_body", "")),
+                    "canonical_manifest": manifest,
+                    "search_projection": search_projection,
+                    "reason": reason,
+                },
+                error_prefix="user_central_commit_text_quality_invalid",
+            )
+        except ValueError as exc:
+            raise CentralStewardLLMInvalidResponse(str(exc)) from exc
         return GeneratedRouteDecision(
             route_decision_code=code,
             engine_action=engine_action,
@@ -1833,7 +1780,6 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             actual_candidate_id=candidate_id if target_bearing else "",
             observed_target_revision=observed_target_revision,
             observed_target_content_hash=observed_target_content_hash,
-            same_content_revision_required=same_content_revision_required,
         )
 
 

@@ -47,7 +47,7 @@ from shared_context.contracts.paths import ContextPaths
 from shared_context.contracts.http_client import post_json
 from shared_context.contracts.storage import JsonStore
 from shared_context.contracts.utils import sha256_text
-from shared_context.mcp.server import handle_json_rpc, tool_descriptions, tool_registry
+from helpers import call_fastmcp_tool
 from shared_context.plugin.central_client import HttpTeamBrokerClient
 from shared_context.plugin.generated_assets.proposals import proposal_payload_hash
 from shared_context.plugin.sidecar import LocalSidecar
@@ -421,7 +421,8 @@ def control(
         "expected_lifecycle_epoch": int(manifest.get("lifecycle_epoch", 1)),
     }
     if operation in {"revoke", "delete"} and not exact_revision:
-        exact_revision = int(heads["latest_owner"]["canonical_revision"])
+        current = active_scope_grant(repository, canonical_id)
+        exact_revision = int(current["canonical_revision"])
     if exact_revision:
         metadata = repository.get_revision_metadata(canonical_id, exact_revision)
         command.update(
@@ -445,6 +446,35 @@ def control(
     return repository.apply_control_transition(owner, command)
 
 
+def active_scope_grant(
+    repository: CentralGeneratedAssetRepository,
+    canonical_id: str,
+    *,
+    scope_ref: str = "",
+) -> dict[str, Any]:
+    manifest = repository.get_manifest(canonical_id)
+    partition_scope = str(
+        dict(manifest.get("acl_partition", {})).get("scope_ref", "")
+    )
+    expected_scope = scope_ref or partition_scope
+    matching = [
+        (str(grant_id), dict(value))
+        for grant_id, value in dict(
+            repository.get_heads(canonical_id).get("latest_shared", {})
+        ).items()
+        if isinstance(value, Mapping)
+        and value.get("scope_ref") == expected_scope
+        and value.get("state") in {"active", "needs_refresh"}
+    ]
+    assert len(matching) == 1
+    grant_id, grant = matching[0]
+    return {
+        **grant,
+        "grant_id": grant_id,
+        "scope_ref": expected_scope,
+    }
+
+
 @pytest.mark.parametrize(
     ("current_field", "removed_field"),
     [
@@ -461,7 +491,7 @@ def test_handbook_rejects_removed_publication_grant_revision_aliases(
     _paths, directory, repository, engine, handbook = setup_handbook(tmp_path)
     owner = principal("gz1001", "owner-a")
     teammate = principal("gz1002", "member-a")
-    scope = project_scope(directory, owner, teammate)
+    scope = directory.resolve_owner_team_handbook_scope(owner)
     created = process(
         engine,
         owner,
@@ -484,14 +514,7 @@ def test_handbook_rejects_removed_publication_grant_revision_aliases(
     revision = created["accepted_canonical_revision"]
     content_hash = created["accepted_canonical_content_hash"]
     control(repository, owner, canonical_id, "confirm", exact_revision=revision)
-    shared = control(
-        repository,
-        owner,
-        canonical_id,
-        "share",
-        exact_revision=revision,
-        scope=scope,
-    )
+    shared = active_scope_grant(repository, canonical_id)
     persisted_access = repository.get_revision_access(
         canonical_id,
         revision,
@@ -665,7 +688,7 @@ def test_route_permission_defaults_cards_to_team_and_filters_when_disabled(tmp_p
     paths, directory, repository, engine, handbook = setup_handbook(tmp_path, reranker=spy)
     owner = principal("gz1001", "owner-a")
     teammate = principal("gz1002", "member-a")
-    scope = project_scope(directory, owner, teammate)
+    scope = directory.resolve_owner_team_handbook_scope(owner)
     lexicon = process(
         engine,
         owner,
@@ -889,12 +912,14 @@ def test_route_permission_defaults_cards_to_team_and_filters_when_disabled(tmp_p
     assert canonical_id not in handbook_index_document_ids(paths)
 
 
-def test_shared_search_never_uses_owner_draft_and_grant_state_matrix_is_exact(tmp_path: Path) -> None:
+def test_shared_search_tracks_automatic_owner_team_grant_and_state_matrix(
+    tmp_path: Path,
+) -> None:
     spy = SpyReranker()
     _, directory, repository, engine, handbook = setup_handbook(tmp_path, reranker=spy)
     owner = principal("gz1001", "owner-a")
     teammate = principal("gz1002", "member-a")
-    scope = project_scope(directory, owner, teammate)
+    scope = directory.resolve_owner_team_handbook_scope(owner)
     first = process(
         engine,
         owner,
@@ -918,7 +943,7 @@ def test_shared_search_never_uses_owner_draft_and_grant_state_matrix_is_exact(tm
     revision_one = first["accepted_canonical_revision"]
     hash_one = first["accepted_canonical_content_hash"]
     control(repository, owner, canonical_id, "confirm", exact_revision=revision_one)
-    shared = control(repository, owner, canonical_id, "share", exact_revision=revision_one, scope=scope)
+    shared_one = active_scope_grant(repository, canonical_id)
 
     second = process(
         engine,
@@ -930,14 +955,14 @@ def test_shared_search_never_uses_owner_draft_and_grant_state_matrix_is_exact(tm
             local_id="local-method",
             resource_type="user_method_playbook",
             title="新调研方法",
-            summary="未确认的新草稿。",
-            content="# 新方法\n\nSECRET_OWNER_DRAFT_TOKEN 只属于 owner 草稿。",
+            summary="自动发布的新版本。",
+            content="# 新方法\n\nCURRENT_TEAM_METHOD_TOKEN 已进入 owner-team Handbook。",
             anchor="research method",
             work_domain="technology",
                 problem_types=["technology_research"],
                 question_types=["apply_method"],
                 transferable_application_contexts=[
-                    "secret_owner_draft_token"
+                    "current_team_method_token"
                 ],
             canonical_resource_id=canonical_id,
             base_revision=revision_one,
@@ -945,11 +970,16 @@ def test_shared_search_never_uses_owner_draft_and_grant_state_matrix_is_exact(tm
         ),
     )
     assert second["accepted_canonical_revision"] == 2
-    revision_one_metadata = repository.get_revision_metadata(
-        canonical_id,
-        revision_one,
-    )
-    assert revision_one_metadata["revision_manifest_snapshot"]["title"] == "调研方法"
+    revision_two = int(second["accepted_canonical_revision"])
+    hash_two = str(second["accepted_canonical_content_hash"])
+    shared_two = active_scope_grant(repository, canonical_id)
+    assert shared_two["grant_id"] == shared_one["grant_id"]
+    assert int(shared_two["canonical_revision"]) == revision_two
+    old_access = repository.get_revision_access(canonical_id, revision_one)
+    assert old_access is not None
+    assert old_access["publication_grants"][shared_one["grant_id"]][
+        "state"
+    ] == "withdrawn"
     feed_high = int(repository._feed_state("user_distillation")["high_watermark"])
     repository.compact_change_feed(
         "user_distillation",
@@ -969,33 +999,35 @@ def test_shared_search_never_uses_owner_draft_and_grant_state_matrix_is_exact(tm
             governed_scope_ref=scope.scope_ref,
         ),
     )
-    teammate_secret = handbook.search(
+    teammate_current = handbook.search(
         teammate,
         HandbookQuery(
             owner_user_id=owner.user_id,
-            terms=("secret_owner_draft_token",),
+            terms=("current_team_method_token",),
             governed_scope_ref=scope.scope_ref,
         ),
     )
-    owner_secret = handbook.search(
+    owner_current = handbook.search(
         owner,
-        HandbookQuery(owner_user_id=owner.user_id, terms=("secret_owner_draft_token",)),
+        HandbookQuery(
+            owner_user_id=owner.user_id,
+            terms=("current_team_method_token",),
+        ),
     )
 
-    assert teammate_old["results"][0]["resolved_revision"] == revision_one
-    assert teammate_secret["status"] == "unknown"
-    assert owner_secret["results"][0]["resolved_revision"] == 2
-    assert owner_secret["results"][0]["inferred"] is True
-    assert all("SECRET_OWNER_DRAFT_TOKEN" not in str(calls) for calls in spy.calls[:-1])
+    assert teammate_old["status"] == "unknown"
+    assert teammate_current["results"][0]["resolved_revision"] == revision_two
+    assert owner_current["results"][0]["resolved_revision"] == revision_two
+    assert owner_current["results"][0]["inferred"] is True
 
     control(
         repository,
         owner,
         canonical_id,
         "mark_needs_refresh",
-        exact_revision=revision_one,
+        exact_revision=revision_two,
         scope=scope,
-        grant_id=shared["grant_id"],
+        grant_id=shared_two["grant_id"],
     )
     calls_before_stale_search = len(spy.calls)
     handbook.maintenance_rebuild_if_needed()
@@ -1003,17 +1035,17 @@ def test_shared_search_never_uses_owner_draft_and_grant_state_matrix_is_exact(tm
         teammate,
         HandbookQuery(
             owner_user_id=owner.user_id,
-            terms=("old_confirmed_method",),
+            terms=("current_team_method_token",),
             governed_scope_ref=scope.scope_ref,
         ),
     )
     explicit_stale = handbook.read_exact(
         teammate,
         canonical_id,
-        exact_revision=revision_one,
-        expected_content_hash=hash_one,
+        exact_revision=revision_two,
+        expected_content_hash=hash_two,
         scope_ref=scope.scope_ref,
-        grant_id=shared["grant_id"],
+        grant_id=shared_two["grant_id"],
     )
 
     assert default_stale["status"] == "unknown"
@@ -1026,68 +1058,22 @@ def test_shared_search_never_uses_owner_draft_and_grant_state_matrix_is_exact(tm
         repository,
         owner,
         canonical_id,
-        "unshare",
-        exact_revision=revision_one,
+        "mark_clean",
+        exact_revision=revision_two,
         scope=scope,
-        grant_id=shared["grant_id"],
+        grant_id=shared_two["grant_id"],
     )
-    with pytest.raises(UserHandbookAuthorizationError):
-        handbook.read_exact(
-            teammate,
-            canonical_id,
-            exact_revision=revision_one,
-            scope_ref=scope.scope_ref,
-            grant_id=shared["grant_id"],
-        )
     handbook.maintenance_rebuild_if_needed()
-    withdrawn_search = handbook.search(
+    restored_search = handbook.search(
         teammate,
         HandbookQuery(
             owner_user_id=owner.user_id,
-            terms=("old_confirmed_method",),
+            terms=("current_team_method_token",),
             governed_scope_ref=scope.scope_ref,
         ),
     )
-    assert withdrawn_search["status"] == "unknown"
-    assert withdrawn_search["candidate_scanned"] == 0
-    assert withdrawn_search["candidate_total_hint"] == 0
-
-    # A withdrawn grant is a permanent historical fact.  Sharing the same
-    # revision to the same scope again must allocate a fresh grant rather than
-    # reactivating the old permission identity.
-    with pytest.raises(
-        GeneratedAssetConflictError,
-        match="withdrawn_grant_cannot_reactivate",
-    ):
-        control(
-            repository,
-            owner,
-            canonical_id,
-            "share",
-            exact_revision=revision_one,
-            scope=scope,
-            grant_id=shared["grant_id"],
-        )
-    reshared = control(
-        repository,
-        owner,
-        canonical_id,
-        "share",
-        exact_revision=revision_one,
-        scope=scope,
-    )
-    assert reshared["grant_id"] != shared["grant_id"]
-    access = repository.get_revision_access(canonical_id, revision_one)
-    assert access["publication_grants"][shared["grant_id"]]["state"] == "withdrawn"
-    assert access["publication_grants"][reshared["grant_id"]]["state"] == "active"
-    assert handbook.read_exact(
-        teammate,
-        canonical_id,
-        exact_revision=revision_one,
-        expected_content_hash=hash_one,
-        scope_ref=scope.scope_ref,
-        grant_id=reshared["grant_id"],
-    )["status"] == "readable_now"
+    assert restored_search["status"] == "ok"
+    assert restored_search["results"][0]["resolved_revision"] == revision_two
 
 
 def test_reusing_scope_grant_moves_exact_head_and_withdraws_old_revision_access(
@@ -1096,7 +1082,7 @@ def test_reusing_scope_grant_moves_exact_head_and_withdraws_old_revision_access(
     _, directory, repository, engine, handbook = setup_handbook(tmp_path)
     owner = principal("gz1001", "owner-a")
     teammate = principal("gz1002", "member-a")
-    scope = project_scope(directory, owner, teammate)
+    scope = directory.resolve_owner_team_handbook_scope(owner)
     first = process(
         engine,
         owner,
@@ -1120,14 +1106,7 @@ def test_reusing_scope_grant_moves_exact_head_and_withdraws_old_revision_access(
     revision_one = first["accepted_canonical_revision"]
     hash_one = first["accepted_canonical_content_hash"]
     control(repository, owner, canonical_id, "confirm", exact_revision=revision_one)
-    shared_one = control(
-        repository,
-        owner,
-        canonical_id,
-        "share",
-        exact_revision=revision_one,
-        scope=scope,
-    )
+    shared_one = active_scope_grant(repository, canonical_id)
     second = process(
         engine,
         owner,
@@ -1153,42 +1132,7 @@ def test_reusing_scope_grant_moves_exact_head_and_withdraws_old_revision_access(
     revision_two = second["accepted_canonical_revision"]
     hash_two = second["accepted_canonical_content_hash"]
     control(repository, owner, canonical_id, "confirm", exact_revision=revision_two)
-    heads_before_failed_update = repository.get_heads(canonical_id)
-    with pytest.raises(
-        GeneratedAssetConflictError,
-        match="existing_scope_exact_grant_id_required",
-    ):
-        control(
-            repository,
-            owner,
-            canonical_id,
-            "share",
-            exact_revision=revision_two,
-            scope=scope,
-        )
-    with pytest.raises(
-        GeneratedAssetConflictError,
-        match="existing_scope_grant_id_conflict",
-    ):
-        control(
-            repository,
-            owner,
-            canonical_id,
-            "share",
-            exact_revision=revision_two,
-            scope=scope,
-            grant_id="grant_wrong",
-        )
-    assert repository.get_heads(canonical_id) == heads_before_failed_update
-    shared_two = control(
-        repository,
-        owner,
-        canonical_id,
-        "share",
-        exact_revision=revision_two,
-        scope=scope,
-        grant_id=shared_one["grant_id"],
-    )
+    shared_two = active_scope_grant(repository, canonical_id)
     handbook.maintenance_rebuild_if_needed()
 
     assert shared_two["grant_id"] == shared_one["grant_id"]
@@ -1218,12 +1162,14 @@ def test_reusing_scope_grant_moves_exact_head_and_withdraws_old_revision_access(
     assert current["results"][0]["content_hash"] == hash_two
 
 
-def test_grant_maintenance_isolated_per_scope(tmp_path: Path) -> None:
+def test_owner_team_grant_maintenance_cannot_expand_to_project_scopes(
+    tmp_path: Path,
+) -> None:
     _, directory, repository, engine, handbook = setup_handbook(tmp_path)
     owner = principal("gz1001", "owner-a")
     teammate = principal("gz1002", "member-a")
-    scope_alpha = project_scope(directory, owner, teammate)
-    scope_beta = GovernedScopeProjector(directory).project_project_record(
+    project_alpha = project_scope(directory, owner, teammate)
+    project_beta = GovernedScopeProjector(directory).project_project_record(
         ProjectRecord(
             project_id="project-beta",
             display_name="Project Beta",
@@ -1260,64 +1206,47 @@ def test_grant_maintenance_isolated_per_scope(tmp_path: Path) -> None:
     revision = created["accepted_canonical_revision"]
     content_hash = created["accepted_canonical_content_hash"]
     control(repository, owner, canonical_id, "confirm", exact_revision=revision)
-    grant_alpha = control(
-        repository,
-        owner,
-        canonical_id,
-        "share",
-        exact_revision=revision,
-        scope=scope_alpha,
-    )
-    grant_beta = control(
-        repository,
-        owner,
-        canonical_id,
-        "share",
-        exact_revision=revision,
-        scope=scope_beta,
-    )
+    scope = directory.resolve_owner_team_handbook_scope(owner)
+    grant = active_scope_grant(repository, canonical_id)
+    assert grant["scope_ref"] == scope.scope_ref
+    assert grant["scope_ref"] not in {
+        project_alpha.scope_ref,
+        project_beta.scope_ref,
+    }
     control(
         repository,
         owner,
         canonical_id,
         "mark_needs_refresh",
         exact_revision=revision,
-        scope=scope_alpha,
-        grant_id=grant_alpha["grant_id"],
+        scope=scope,
+        grant_id=grant["grant_id"],
     )
     handbook.maintenance_rebuild_if_needed()
 
-    alpha_search = handbook.search(
+    stale_search = handbook.search(
         teammate,
         HandbookQuery(
             owner_user_id=owner.user_id,
             terms=("scope_isolated_method",),
-            governed_scope_ref=scope_alpha.scope_ref,
+            governed_scope_ref=scope.scope_ref,
         ),
     )
-    beta_search = handbook.search(
+    foreign_search = handbook.search(
         teammate,
         HandbookQuery(
             owner_user_id=owner.user_id,
             terms=("scope_isolated_method",),
-            governed_scope_ref=scope_beta.scope_ref,
+            governed_scope_ref=project_alpha.scope_ref,
         ),
     )
-    stale_alpha = handbook.read_exact(
+    stale = handbook.read_exact(
         teammate,
         canonical_id,
         exact_revision=revision,
         expected_content_hash=content_hash,
-        scope_ref=scope_alpha.scope_ref,
-        grant_id=grant_alpha["grant_id"],
-    )
-    clean_beta = handbook.read_exact(
-        teammate,
-        canonical_id,
-        exact_revision=revision,
-        expected_content_hash=content_hash,
-        scope_ref=scope_beta.scope_ref,
-        grant_id=grant_beta["grant_id"],
+        scope_ref=scope.scope_ref,
+        grant_id=grant["grant_id"],
     )
     control(
         repository,
@@ -1325,26 +1254,35 @@ def test_grant_maintenance_isolated_per_scope(tmp_path: Path) -> None:
         canonical_id,
         "mark_clean",
         exact_revision=revision,
-        scope=scope_beta,
-        grant_id=grant_beta["grant_id"],
+        scope=scope,
+        grant_id=grant["grant_id"],
     )
-    alpha_after_beta_clean = handbook.read_exact(
+    handbook.maintenance_rebuild_if_needed()
+    clean = handbook.read_exact(
         teammate,
         canonical_id,
         exact_revision=revision,
         expected_content_hash=content_hash,
-        scope_ref=scope_alpha.scope_ref,
-        grant_id=grant_alpha["grant_id"],
+        scope_ref=scope.scope_ref,
+        grant_id=grant["grant_id"],
+    )
+    clean_search = handbook.search(
+        teammate,
+        HandbookQuery(
+            owner_user_id=owner.user_id,
+            terms=("scope_isolated_method",),
+            governed_scope_ref=scope.scope_ref,
+        ),
     )
 
-    assert alpha_search["status"] == "unknown"
-    assert beta_search["status"] == "ok"
-    assert stale_alpha["grant_state"] == "needs_refresh"
-    assert stale_alpha["maintenance_state"] == "needs_refresh"
-    assert stale_alpha["stale_warning"] == "published_revision_needs_refresh"
-    assert clean_beta["grant_state"] == "active"
-    assert clean_beta["maintenance_state"] == "clean"
-    assert alpha_after_beta_clean["maintenance_state"] == "needs_refresh"
+    assert stale_search["status"] == "unknown"
+    assert foreign_search["status"] == "unknown"
+    assert stale["grant_state"] == "needs_refresh"
+    assert stale["maintenance_state"] == "needs_refresh"
+    assert stale["stale_warning"] == "published_revision_needs_refresh"
+    assert clean["grant_state"] == "active"
+    assert clean["maintenance_state"] == "clean"
+    assert clean_search["status"] == "ok"
 
 
 def method_components() -> list[dict[str, Any]]:
@@ -1493,6 +1431,7 @@ def test_dimension_top_k_index_rebuild_and_lazy_component_resolution(tmp_path: P
     assert result["truncated"] is False
     assert result["index_kind"] == HANDBOOK_INDEX_SCHEMA
     assert resolver.calls == []
+    selector = result["results"][0]
 
     state_path = paths.team_root / "indexes" / "user-handbook" / "state.json"
 
@@ -1551,6 +1490,8 @@ def test_dimension_top_k_index_rebuild_and_lazy_component_resolution(tmp_path: P
         expected_content_hash=exact_content_hash,
         step_key="plan",
         operation="availability",
+        scope_ref=selector["scope_ref"],
+        grant_id=selector["grant_id"],
     )
     assert [item[0] for item in resolver.calls] == ["component-plan"]
     assert plan_probe["components"][0]["availability_state"] == "available"
@@ -1564,6 +1505,8 @@ def test_dimension_top_k_index_rebuild_and_lazy_component_resolution(tmp_path: P
         expected_content_hash=exact_content_hash,
         step_key="plan",
         operation="full_text",
+        scope_ref=selector["scope_ref"],
+        grant_id=selector["grant_id"],
     )
     assert plan_content["components"][0]["content_loaded"] is True
     assert "Learning Plan" in plan_content["components"][0]["content"]
@@ -1575,6 +1518,8 @@ def test_dimension_top_k_index_rebuild_and_lazy_component_resolution(tmp_path: P
         expected_content_hash=exact_content_hash,
         step_key="share",
         operation="full_text",
+        scope_ref=selector["scope_ref"],
+        grant_id=selector["grant_id"],
     )
     assert stale["components"][0]["availability_state"] == "stale"
     assert stale["components"][0]["next_action"] == "use_substitution_contract"
@@ -1593,6 +1538,8 @@ def test_dimension_top_k_index_rebuild_and_lazy_component_resolution(tmp_path: P
         expected_content_hash=exact_content_hash,
         step_key="share",
         operation="full_text",
+        scope_ref=selector["scope_ref"],
+        grant_id=selector["grant_id"],
     )
     assert owner_offline["components"][0]["availability_state"] == "owner_offline"
     assert owner_offline["components"][0]["content_loaded"] is False
@@ -1712,20 +1659,25 @@ def test_same_body_component_upgrade_creates_exact_handbook_revision(
     )
     assert found["status"] == "ok"
     assert found["results"][0]["resolved_revision"] == 2
+    selector = found["results"][0]
     indexed = [
         item
         for item in handbook_index_documents(_paths)
         if item["canonical_resource_id"] == canonical_id
     ]
     assert [item["indexed_revision"] for item in indexed] == [2]
-    historical = handbook.read_exact(
-        owner,
-        canonical_id,
-        exact_revision=1,
-        expected_content_hash=first_hash,
-    )
-    assert historical["resolved_revision"] == 1
-    assert historical["content"] == content
+    with pytest.raises(
+        UserHandbookConflictError,
+        match="current_shared_head_stale",
+    ):
+        handbook.read_exact(
+            owner,
+            canonical_id,
+            exact_revision=1,
+            expected_content_hash=first_hash,
+            scope_ref=selector["scope_ref"],
+            grant_id=selector["grant_id"],
+        )
     resolved = handbook.resolve_step_components(
         owner,
         canonical_id,
@@ -1733,6 +1685,8 @@ def test_same_body_component_upgrade_creates_exact_handbook_revision(
         expected_content_hash=first_hash,
         step_key="plan",
         operation="full_text",
+        scope_ref=selector["scope_ref"],
+        grant_id=selector["grant_id"],
     )
     assert resolved["components"][0]["availability_state"] == "available"
     assert resolved["components"][0]["content_loaded"] is True
@@ -1752,7 +1706,7 @@ def test_handbook_materializes_only_current_head_after_fifty_historical_revision
         "SHARED_CONTEXT_CENTRAL_USER_DAILY_OUTPUT_TOKENS",
         "200000",
     )
-    paths, directory, _repository, engine, handbook = setup_handbook(tmp_path)
+    paths, directory, repository, engine, handbook = setup_handbook(tmp_path)
     owner = principal("gz1001", "owner-a")
     first_content = "# Long history\n\nHISTORICAL_REVISION_01"
     current = process(
@@ -1822,20 +1776,34 @@ def test_handbook_materializes_only_current_head_after_fifty_historical_revision
     )
     assert found["status"] == "ok"
     assert found["results"][0]["resolved_revision"] == 50
-    historical = handbook.read_exact(
-        owner,
-        canonical_id,
-        exact_revision=1,
-        expected_content_hash=first_hash,
-    )
-    assert historical["content"] == first_content
+    selector = active_scope_grant(repository, canonical_id)
+    with pytest.raises(
+        UserHandbookConflictError,
+        match="current_shared_head_stale",
+    ):
+        handbook.read_exact(
+            owner,
+            canonical_id,
+            exact_revision=1,
+            expected_content_hash=first_hash,
+            scope_ref=selector["scope_ref"],
+            grant_id=selector["grant_id"],
+        )
 
 
 def test_handbook_search_has_fixed_candidate_budget_and_prunes_old_generations(
     tmp_path: Path,
 ) -> None:
-    paths, _, _, _, handbook = setup_handbook(tmp_path)
+    paths, directory, _, _, handbook = setup_handbook(tmp_path)
     owner = principal("gz1001", "owner-a")
+    scope = directory.resolve_owner_team_handbook_scope(owner)
+    partition = _handbook_shared_scope_partition(
+        scope.scope_ref,
+        scope.acl_version,
+        scope.lifecycle_epoch,
+        owner_user_id=owner.user_id,
+    )
+    assert partition
     documents: list[dict[str, Any]] = []
     for index in range(300):
         resource_id = f"fake-card-{index:04d}"
@@ -1848,7 +1816,7 @@ def test_handbook_search_has_fixed_candidate_budget_and_prunes_old_generations(
                 "resource_type": "user_lexicon_entry",
                 "indexed_revision": 1,
                 "indexed_content_hash": content_hash,
-                "partition_keys": [f"owner:{owner.user_id}"],
+                "partition_keys": [partition],
                 "revision": {
                     "canonical_revision": 1,
                     "canonical_content_hash": content_hash,
@@ -2212,11 +2180,14 @@ def test_handbook_rebuild_isolates_bad_and_oversized_current_revisions(
     assert oversized_id not in handbook_index_document_ids(paths)
 
     monkeypatch.setattr(repository, "get_revision_metadata", original_metadata)
+    bad_grant = active_scope_grant(repository, bad_id)
     exact_bad = handbook.read_exact(
         owner,
         bad_id,
         exact_revision=int(bad["accepted_canonical_revision"]),
         expected_content_hash=str(bad["accepted_canonical_content_hash"]),
+        scope_ref=bad_grant["scope_ref"],
+        grant_id=bad_grant["grant_id"],
     )
     assert "BAD_REVISION_TOKEN" in exact_bad["content"]
 
@@ -2430,7 +2401,9 @@ def test_unknown_has_clarification_and_control_plane_only_constructs_domain_serv
     assert control_plane.user_handbook.reranker is central_handbook_rerank
 
 
-def test_http_handbook_uses_transport_principal_and_never_leaks_owner_draft(tmp_path: Path) -> None:
+def test_http_handbook_uses_transport_principal_and_current_team_grant(
+    tmp_path: Path,
+) -> None:
     owner = principal("gz1001", "seed-owner")
     teammate = principal("gz1002", "seed-member")
     project = ProjectRecord(
@@ -2444,7 +2417,8 @@ def test_http_handbook_uses_transport_principal_and_never_leaks_owner_draft(tmp_
         access_principals=[f"team:{owner.team_id}"],
     )
     paths, directory, repository, engine, handbook = setup_handbook(tmp_path)
-    scope = project_scope(directory, owner, teammate)
+    project_scope(directory, owner, teammate)
+    scope = directory.resolve_owner_team_handbook_scope(owner)
     first = process(
         engine,
         owner,
@@ -2468,8 +2442,8 @@ def test_http_handbook_uses_transport_principal_and_never_leaks_owner_draft(tmp_
     revision_one = first["accepted_canonical_revision"]
     hash_one = first["accepted_canonical_content_hash"]
     control(repository, owner, canonical_id, "confirm", exact_revision=revision_one)
-    shared = control(repository, owner, canonical_id, "share", exact_revision=revision_one, scope=scope)
-    process(
+    shared_one = active_scope_grant(repository, canonical_id)
+    second = process(
         engine,
         owner,
         user_proposal(
@@ -2478,21 +2452,24 @@ def test_http_handbook_uses_transport_principal_and_never_leaks_owner_draft(tmp_
             owner=owner,
             local_id="local-http-term",
             resource_type="user_lexicon_entry",
-            title="心流新草稿",
-            summary="尚未确认的 owner 草稿。",
-            content="# 心流新草稿\n\nHTTP_OWNER_DRAFT_SECRET_V2",
+            title="心流新版本",
+            summary="自动发布到 owner-team Handbook。",
+            content="# 心流新版本\n\nHTTP_TEAM_HEART_V2",
             anchor="心流",
             work_domain="production_collaboration",
             problem_types=["communication_friction"],
             question_types=["interpret_expression"],
             transferable_application_contexts=[
-                "http_owner_draft_secret_v2"
+                "http_team_heart_v2"
             ],
             canonical_resource_id=canonical_id,
             base_revision=revision_one,
             base_hash=hash_one,
         ),
     )
+    revision_two = int(second["accepted_canonical_revision"])
+    shared = active_scope_grant(repository, canonical_id)
+    assert shared["grant_id"] == shared_one["grant_id"]
     JsonStore(paths).write_json(project_path(paths.team_projects, project.project_id), project)
     handbook.maintenance_rebuild_if_needed()
 
@@ -2516,10 +2493,10 @@ def test_http_handbook_uses_transport_principal_and_never_leaks_owner_draft(tmp_
             token="member-secret",
         )["status"] == "ok"
 
-        owner_draft = owner_client.search_user_handbook(
+        owner_current = owner_client.search_user_handbook(
             {
                 "owner_user_id": owner.user_id,
-                "terms": ["http_owner_draft_secret_v2"],
+                "terms": ["http_team_heart_v2"],
                 "resource_types": [],
                 "work_domains": [],
                 "problem_types": [],
@@ -2541,7 +2518,7 @@ def test_http_handbook_uses_transport_principal_and_never_leaks_owner_draft(tmp_
                     "requester_user_id": owner.user_id,
                     "query": {
                         "owner_user_id": owner.user_id,
-                        "terms": ["http_owner_draft_secret_v2"],
+                        "terms": ["http_team_heart_v2"],
                         "resource_types": [],
                         "work_domains": [],
                         "problem_types": [],
@@ -2560,7 +2537,7 @@ def test_http_handbook_uses_transport_principal_and_never_leaks_owner_draft(tmp_
         shared_search = teammate_client.search_user_handbook(
             {
                 "owner_user_id": owner.user_id,
-                "terms": ["http_shared_heart_v1"],
+                "terms": ["http_team_heart_v2"],
                 "resource_types": [],
                 "work_domains": [],
                 "problem_types": [],
@@ -2575,7 +2552,7 @@ def test_http_handbook_uses_transport_principal_and_never_leaks_owner_draft(tmp_
             {
                 "owner_user_id": "",
                 "question_type": "interpret_expression",
-                "terms": ["http_shared_heart_v1"],
+                "terms": ["http_team_heart_v2"],
                 "resource_types": [],
                 "work_domains": [],
                 "problem_types": [],
@@ -2712,9 +2689,9 @@ def test_http_handbook_uses_transport_principal_and_never_leaks_owner_draft(tmp_
         server.shutdown()
         server.server_close()
 
-    assert owner_draft["results"][0]["resolved_revision"] == 2
+    assert owner_current["results"][0]["resolved_revision"] == revision_two
     assert forged_search_identity.value.code == 400
-    assert selected["resolved_revision"] == revision_one
+    assert selected["resolved_revision"] == revision_two
     assert selected["grant_id"] == shared["grant_id"]
     assert authorized_team_search["search_scope"] == "authorized_owners"
     assert authorized_team_search["results"][0]["owner_user_id"] == owner.user_id
@@ -2729,8 +2706,8 @@ def test_http_handbook_uses_transport_principal_and_never_leaks_owner_draft(tmp_
     assert needs_permission["status"] == "needs_permission"
     assert not_found["status"] == "not_found"
     assert invalid_hash_error.value.code == 400
-    assert "HTTP_SHARED_HEART_V1" in exact["content"]
-    assert "HTTP_OWNER_DRAFT_SECRET_V2" not in exact["content"]
+    assert "HTTP_TEAM_HEART_V2" in exact["content"]
+    assert "HTTP_SHARED_HEART_V1" not in exact["content"]
 
 
 def test_handbook_http_unknown_fields_fail_before_domain_side_effects(
@@ -2984,24 +2961,8 @@ def test_sidecar_and_mcp_query_real_handbook_questions_and_one_method_step(
             team_id=owner.team_id,
         )
         assert setup["status"] == "ready"
-        registry = tool_registry()
-        descriptions = tool_descriptions()
-
         def call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-            response = handle_json_rpc(
-                {
-                    "jsonrpc": "2.0",
-                    "id": uuid4().hex,
-                    "method": "tools/call",
-                    "params": {
-                        "name": name,
-                        "arguments": arguments,
-                    },
-                },
-                registry,
-                descriptions,
-            )
-            return response["result"]["structuredContent"]
+            return call_fastmcp_tool(name, arguments)
 
         heart = call(
             "search_user_handbook_tool",

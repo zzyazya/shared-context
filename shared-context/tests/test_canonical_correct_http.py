@@ -106,7 +106,16 @@ def exact_canonical_control(broker, canonical_id: str) -> dict:
     repository = broker.governance_control_plane.generated_repository
     manifest = repository.get_manifest(canonical_id)
     heads = repository.get_heads(canonical_id)
-    latest = dict(heads["latest_owner"])
+    current = [
+        dict(value)
+        for value in dict(heads.get("latest_shared", {})).values()
+        if isinstance(value, dict)
+        and value.get("state") in {"active", "needs_refresh"}
+        and value.get("scope_ref")
+        == dict(manifest.get("acl_partition", {})).get("scope_ref")
+    ]
+    assert len(current) == 1
+    latest = current[0]
     return {
         "canonical_resource_id": canonical_id,
         "expected_revision": int(latest["canonical_revision"]),
@@ -234,17 +243,24 @@ def test_two_pc_canonical_correct_is_local_draft_then_http_proposal(
                 "user_distillation", local_id_b
             )
         ) == 2
-        pending_owner_private = sidecar_b.generated_outboxes[
+        pending_owner_team = sidecar_b.generated_outboxes[
             "user_distillation"
         ].list_pending()
-        assert len(pending_owner_private) == 1
+        assert len(pending_owner_team) == 1
         owner_principal = AuthenticatedPrincipal.from_identity(
             sidecar_b.state.require_identity()
         )
         owner_scope = sidecar_b.scope_directory.resolve_owner_team_handbook_scope(
             owner_principal
         )
-        owner_route = pending_owner_private[0].route_payload
+        owner_route = pending_owner_team[0].route_payload
+        assert owner_route["acl_partition"] == {
+            "kind": "project",
+            "scope_ref": owner_scope.scope_ref,
+            "acl_version": owner_scope.acl_version,
+            "lifecycle_epoch": owner_scope.lifecycle_epoch,
+            "access_principals": [],
+        }
         owner_applications = owner_route["manifest"][
             "governed_scope_applications"
         ]
@@ -265,7 +281,16 @@ def test_two_pc_canonical_correct_is_local_draft_then_http_proposal(
 
         repository = broker.governance_control_plane.generated_repository
         heads = repository.get_heads(canonical_id)
-        assert int(heads["latest_owner"]["canonical_revision"]) == 3
+        current = [
+            (str(grant_id), dict(value))
+            for grant_id, value in dict(heads["latest_shared"]).items()
+            if isinstance(value, dict)
+            and value.get("scope_ref") == owner_scope.scope_ref
+            and value.get("state") == "active"
+        ]
+        assert len(current) == 1
+        grant_id, current_head = current[0]
+        assert int(current_head["canonical_revision"]) == 3
         latest = repository.read(
             broker.governance_control_plane.endpoint_credentials.authenticate(
                 sidecar_b.state.require_identity().local_device_id,
@@ -273,6 +298,8 @@ def test_two_pc_canonical_correct_is_local_draft_then_http_proposal(
             ),
             canonical_id,
             exact_revision=3,
+            scope_ref=owner_scope.scope_ref,
+            grant_id=grant_id,
             operation="full_text",
         )
         assert "B 修订" in latest["content"]

@@ -121,7 +121,8 @@ def design_proposal(
         "object_aliases": [],
         "binding_evidence_hashes": [evidence_hash],
         "source_workspace_ids": [],
-        "source_window_hashes": [],
+        "source_refs": [],
+        "source_episode_refs": [],
         "artifact_refs": ["docs/workflow.md"],
         "artifact_members": [
             {

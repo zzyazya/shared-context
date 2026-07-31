@@ -432,7 +432,7 @@ project_context_role 不是空值、project_identity_hint 或 uncertain_project_
 | `team-broker/artifact-registry/artifact-registry.db`：`canonical_artifacts` / `canonical_artifact_bindings` | `cart` base、完整版本和多个 endpoint source bindings；不保存源文件正文，也不双写 Generic Resource。 |
 | 同库：`canonical_artifact_views` / `artifact_read_grants` / `artifact_read_grant_bindings` | `cview(route_scope, governed_scope_ref)` 的语义 Manifest、view revision、ACL 与 exact endpoint 安装证明。搜索、推荐和读取均以 exact view 为 selector。 |
 | 同库：`artifact_commands` / `artifact_command_receipts` / `artifact_commit_journal` / `artifact_change_feed` | 非终态状态、不可变终态回执、事务 journal 与单调 change feed；这些控制事实不再生成重复 JSON 文件投影。 |
-| 同库：`artifact_search_documents` / `artifact_search_partitions` / `artifact_search_postings` | cview 的稀疏搜索；document 最多 64 个强关联词，posting 只保存一次 `token -> cview`，权限另存 `partition -> cview`；summary / examples / applicability 不展开成 posting。索引与发布、grant、更新和撤销处于同一 SQLite 事务。 |
+| 同库：`artifact_search_documents` / `artifact_search_partitions` / `artifact_search_postings` | cview 的稀疏搜索；document 最多 64 个有界发现词，posting 只保存一次 `token -> cview`，权限另存 `partition -> cview`。除标题、类型、Route、tag、intent、module / object key 等强字段外，producer / Steward 的 summary、examples、recommend reason、applicability、anti-applicability 与 risk signals 也进入 posting；description、正文和正文摘录不进入 posting。索引与发布、grant、更新和撤销处于同一 SQLite 事务。 |
 | 同库：`artifact_steward_jobs` | 每个 `canonical_view_id + source_view_revision` 一条 durable Central LLM 任务；确定性 Artifact Command 先终态提交，LLM 失败只令任务 retryable。 |
 | 同库：`artifact_steward_projections` | exact cview revision 的中央目录分类、归一摘要、标签、意图、适用边界、推荐理由、风险与重复提示；不修改原始 cview Manifest、identity 或 ACL。 |
 | 同库：`artifact_steward_actions` | 分类、风险、重复与维护建议审计。 |
@@ -546,9 +546,10 @@ ContextEvent
   -> Ability 只产出 Effect
   -> EffectApplier 原子解析 lart/binding/version/claim；缺 project scope 时写 local-workspace aview 与 project_scope_required，不产出 Command
   -> exact project scope 存在时，在同一 SQLite 事务把 local-workspace aview 替换为 project aview，并产出固定 ArtifactRegistryCommand
-  -> LocalSidecar 提交 command，轮询 ArtifactCommandStatus / terminal receipt 并消费 binding change feed
-  -> terminal receipt 后原子应用 cart binding / cview binding / accepted base+view / receipt marker / sync cursor
-  -> Route 后统一 governance sync；中央链未闭合时入口返回 partial/team_degraded
+  -> 显式刷新 / 加载聚合本轮所有 coalesced pass 的精确 command ID，按 command_sequence 定向提交并轮询 status / terminal receipt / 对应 grant
+  -> 同一 3 秒 absolute budget 约束同步锁、target / grant loop 与中央 HTTP；不扫描或等待无关 command
+  -> 全部 command completed 且相关待处理 grant directive（如存在）成功应用才闭合；失败终态、missing、畸形 directive、grant retryable、同步错误或 deadline 均返回 partial/team_degraded/retry_required
+  -> 后台 service_reconcile 继续通过完整 governance sync 消费 binding change feed；显式屏障不伪装成全量同步
 ```
 
 ### 11.2 中央服契约

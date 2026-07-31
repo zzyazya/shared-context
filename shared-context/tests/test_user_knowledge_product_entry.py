@@ -9,7 +9,13 @@ from urllib.error import HTTPError
 
 import pytest
 
-from helpers import NoArtifactOwnerControl, start_broker, stop_server
+from helpers import (
+    NoArtifactOwnerControl,
+    call_fastmcp_tool,
+    list_fastmcp_tools,
+    start_broker,
+    stop_server,
+)
 from shared_context.central.generated_assets import CentralGeneratedAssetRepository
 from shared_context.central.user_control import (
     UserControlConflict,
@@ -23,7 +29,6 @@ from shared_context.contracts.governance import (
 from shared_context.contracts.models import LocalPolicies
 from shared_context.contracts.paths import ContextPaths
 from shared_context.contracts.utils import sha256_text
-from shared_context.mcp.server import handle_json_rpc, tool_descriptions, tool_registry
 from shared_context.plugin.central_client import DisabledTeamClient, HttpTeamBrokerClient
 from shared_context.plugin.event_definitions import EVENT_DEFINITIONS
 from shared_context.plugin.sidecar import (
@@ -88,18 +93,7 @@ def project_owner_handbook_scope(
 
 
 def rpc_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    response = handle_json_rpc(
-        {
-            "jsonrpc": "2.0",
-            "id": name,
-            "method": "tools/call",
-            "params": {"name": name, "arguments": arguments},
-        },
-        tool_registry(),
-        tool_descriptions(),
-    )
-    assert response is not None
-    return response["result"]["structuredContent"]
+    return call_fastmcp_tool(name, arguments)
 
 
 def test_mcp_consumes_exact_local_method_as_structured_answer(
@@ -296,13 +290,7 @@ def test_mcp_owner_entry_teach_correct_confirm_when_automatic_distillation_is_of
 
 
 def test_owner_mcp_contract_exposes_all_controls_but_no_identity_override() -> None:
-    listed = handle_json_rpc(
-        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-        tool_registry(),
-        tool_descriptions(),
-    )
-    assert listed is not None
-    schemas = {item["name"]: item["inputSchema"] for item in listed["result"]["tools"]}
+    schemas = {item.name: item.inputSchema for item in list_fastmcp_tools()}
     schema = schemas["manage_user_knowledge_tool"]
     properties = schema["properties"]
     assert properties["operation"]["enum"] == [
@@ -1091,6 +1079,7 @@ def test_long_silence_threshold_dedup_hourly_repeat_and_activity_reset(
         workspace,
         {
             "window_id_hash": window_id,
+            "window_identity_reliable": True,
             "agent_name": "codex",
             "observed_at": datetime.fromtimestamp(
                 new_activity_epoch, timezone.utc

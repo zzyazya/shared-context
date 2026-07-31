@@ -50,6 +50,7 @@ def test_window_activity_tracks_operations_without_coupling_to_a_route(
         workspace,
         {
             "window_id_hash": "window-a",
+            "window_identity_reliable": True,
             "agent_name": "codex",
             "native_hook_event": "PreToolUse",
             "observed_at": "2026-07-14T10:00:00+00:00",
@@ -61,6 +62,7 @@ def test_window_activity_tracks_operations_without_coupling_to_a_route(
         workspace,
         {
             "window_id_hash": "window-a",
+            "window_identity_reliable": True,
             "agent_name": "codex",
             "native_hook_event": "Notification",
             "observed_at": "2026-07-14T10:01:00+00:00",
@@ -72,6 +74,7 @@ def test_window_activity_tracks_operations_without_coupling_to_a_route(
         workspace,
         {
             "window_id_hash": "window-b",
+            "window_identity_reliable": True,
             "agent_name": "codex",
             "native_hook_event": "beforeSubmitPrompt",
             "observed_at": "2026-07-14T10:02:00+00:00",
@@ -83,6 +86,7 @@ def test_window_activity_tracks_operations_without_coupling_to_a_route(
         workspace,
         {
             "window_id_hash": "window-b",
+            "window_identity_reliable": True,
             "agent_name": "cursor",
             "native_hook_event": "afterAgentResponse",
             "observed_at": "2026-07-14T10:02:30+00:00",
@@ -94,6 +98,7 @@ def test_window_activity_tracks_operations_without_coupling_to_a_route(
         workspace,
         {
             "window_id_hash": "window-a",
+            "window_identity_reliable": True,
             "agent_name": "codex",
             "native_hook_event": "PostToolUse",
             "observed_at": "2026-07-14T10:03:00+00:00",
@@ -123,6 +128,7 @@ def test_sidecar_suppresses_silence_during_operation_and_restarts_after_end(
         workspace,
         {
             "window_id_hash": "window-active",
+            "window_identity_reliable": True,
             "agent_name": "codex",
             "native_hook_event": "BeforeShellExecution",
             "observed_at": observed_at(now - 600),
@@ -142,6 +148,7 @@ def test_sidecar_suppresses_silence_during_operation_and_restarts_after_end(
         workspace,
         {
             "window_id_hash": "window-active",
+            "window_identity_reliable": True,
             "agent_name": "codex",
             "native_hook_event": "Notification",
             "observed_at": observed_at(now),
@@ -155,6 +162,7 @@ def test_sidecar_suppresses_silence_during_operation_and_restarts_after_end(
         workspace,
         {
             "window_id_hash": "window-active",
+            "window_identity_reliable": True,
             "agent_name": "codex",
             "native_hook_event": "AfterShellExecution",
             "observed_at": observed_at(now + 1),
@@ -207,18 +215,218 @@ def test_silence_claim_is_cancelled_when_hook_starts_before_dispatch(
         },
     )
     claim = claims[0]
-    assert (
-        tracker.begin_dispatch(
-            claim["claim_id"],
-            claim["lease_token"],
-            now_epoch=due + 1,
-        )
-        is None
+    admission = tracker.begin_silence_dispatch(
+        claim["claim_id"],
+        claim["lease_token"],
+        lease_owner="worker-a",
+        now_epoch=due + 1,
     )
+    assert admission["status"] == "cancelled"
     window = tracker.get_window("window-race")
     stored_claim = tracker.get_claim(claim["claim_id"])
     assert window is not None and window["active_operation_count"] == 1
     assert stored_claim is not None and stored_claim["status"] == "cancelled"
+
+
+def test_inbox_checkpoint_is_monotonic_and_frozen_into_window_episode(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    state.register_identity("gz1001")
+    root = tmp_path / "workspace"
+    root.mkdir()
+    workspace = state.enable_workspace(root)
+    tracker = WindowActivityTracker(state)
+    base_epoch = 2_000_000_000
+    tracked = tracker.record(
+        workspace,
+        {
+            "window_id_hash": "window-checkpoint",
+            "window_identity_reliable": True,
+            "session_id_hash": "session-checkpoint",
+            "session_identity_reliable": True,
+            "agent_name": "codex",
+            "native_hook_event": "Stop",
+            "observed_at": datetime.fromtimestamp(
+                base_epoch,
+                timezone.utc,
+            ).isoformat(),
+        },
+    )
+    generation = tracked["activity_generation"]
+
+    recorded = tracker.record_inbox_checkpoint(
+        workspace.workspace_id,
+        "window-checkpoint",
+        "inbox-checkpoint",
+        12,
+    )
+    assert recorded == {
+        "status": "updated",
+        "updated": True,
+        "workspace_id": workspace.workspace_id,
+        "window_id_hash": "window-checkpoint",
+        "inbox_ref_id": "inbox-checkpoint",
+        "inbox_high_watermark": 12,
+        "activity_generation": generation,
+        "activity_generation_changed": False,
+    }
+    assert tracker.record_inbox_checkpoint(
+        workspace.workspace_id,
+        "window-checkpoint",
+        "inbox-checkpoint",
+        9,
+    )["status"] == "unchanged"
+    assert tracker.record_inbox_checkpoint(
+        workspace.workspace_id,
+        "window-checkpoint",
+        "different-inbox",
+        13,
+    )["status"] == "inbox_checkpoint_identity_conflict"
+    assert tracker.get_window("window-checkpoint")[
+        "activity_generation"
+    ] == generation
+
+    claim = tracker.claim_due_silences(
+        threshold_seconds=60,
+        repeat_interval_seconds=3600,
+        now_epoch=base_epoch + 60,
+        lease_owner="worker-checkpoint",
+        limit=1,
+    )[0]
+    assert claim["inbox_ref_id"] == "inbox-checkpoint"
+    assert claim["inbox_high_watermark"] == 12
+    assert claim["conversation_slice_available"] is True
+    assert claim["window_episode_id"].startswith("window_episode_")
+    admission = tracker.begin_silence_dispatch(
+        claim["claim_id"],
+        claim["lease_token"],
+        lease_owner="worker-checkpoint",
+        now_epoch=base_epoch + 60,
+    )
+    assert admission["authority"].facts["window_episode_id"] == (
+        claim["window_episode_id"]
+    )
+    assert admission["authority"].facts["inbox_high_watermark"] == 12
+
+
+def test_sibling_activity_does_not_block_or_cancel_silent_window_authority(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    state.register_identity("gz1001")
+    root = tmp_path / "workspace"
+    root.mkdir()
+    workspace = state.enable_workspace(root)
+    tracker = WindowActivityTracker(state)
+    base_epoch = 2_000_000_000
+    tracker.record(
+        workspace,
+        {
+            "window_id_hash": "window-silent",
+            "window_identity_reliable": True,
+            "agent_name": "codex",
+            "native_hook_event": "Stop",
+            "observed_at": datetime.fromtimestamp(
+                base_epoch,
+                timezone.utc,
+            ).isoformat(),
+            "observed_order": 1,
+        },
+    )
+    tracker.record(
+        workspace,
+        {
+            "window_id_hash": "window-active",
+            "window_identity_reliable": True,
+            "agent_name": "codex",
+            "native_hook_event": "UserPromptSubmit",
+            "observed_at": datetime.fromtimestamp(
+                base_epoch + 1,
+                timezone.utc,
+            ).isoformat(),
+            "observed_order": 2,
+        },
+    )
+
+    claims = tracker.claim_due_silences(
+        threshold_seconds=60,
+        repeat_interval_seconds=3600,
+        now_epoch=base_epoch + 60,
+        lease_owner="worker-silent",
+    )
+    assert [item["window_id_hash"] for item in claims] == [
+        "window-silent"
+    ]
+    admission = tracker.begin_silence_dispatch(
+        claims[0]["claim_id"],
+        claims[0]["lease_token"],
+        lease_owner="worker-silent",
+        now_epoch=base_epoch + 60,
+    )
+    assert admission["status"] == "claimed"
+
+    tracker.record(
+        workspace,
+        {
+            "window_id_hash": "window-active",
+            "window_identity_reliable": True,
+            "agent_name": "codex",
+            "native_hook_event": "Notification",
+            "observed_at": datetime.fromtimestamp(
+                base_epoch + 61,
+                timezone.utc,
+            ).isoformat(),
+            "observed_order": 3,
+        },
+    )
+    assert tracker.renew_silence_dispatch(
+        admission["authority"],
+        now_epoch=base_epoch + 61,
+    ) is True
+    assert tracker.blocked_origin_window_ids(
+        workspace.workspace_id
+    ) == ["window-active"]
+    assert tracker.durable_work_admission(
+        workspace.workspace_id,
+        origin_window_id_hash="window-silent",
+        now_epoch=base_epoch + 61,
+    )["allowed"] is True
+    assert tracker.durable_work_admission(
+        workspace.workspace_id,
+        origin_window_id_hash="window-active",
+        now_epoch=base_epoch + 61,
+    )["allowed"] is False
+    assert tracker.durable_work_admission(
+        workspace.workspace_id,
+        now_epoch=base_epoch + 61,
+    )["allowed"] is False
+    assert tracker.durable_detached_work_admission(
+        workspace.workspace_id,
+        now_epoch=base_epoch + 61,
+    )["allowed"] is True
+
+    tracker.record(
+        workspace,
+        {
+            "window_id_hash": "window-silent",
+            "window_identity_reliable": True,
+            "agent_name": "codex",
+            "native_hook_event": "UserPromptSubmit",
+            "observed_at": datetime.fromtimestamp(
+                base_epoch + 62,
+                timezone.utc,
+            ).isoformat(),
+            "observed_order": 4,
+        },
+    )
+    assert tracker.renew_silence_dispatch(
+        admission["authority"],
+        now_epoch=base_epoch + 62,
+    ) is False
+    assert tracker.get_claim(claims[0]["claim_id"])["status"] == (
+        "cancelled"
+    )
 
 
 def test_two_workers_can_claim_a_silence_period_only_once(tmp_path: Path) -> None:
@@ -315,6 +523,69 @@ def test_unreliable_fallback_window_identity_is_durably_fail_closed(
         ),
         lease_owner="worker-a",
     ) == []
+
+
+def test_missing_window_reliability_is_not_inferred_from_hash(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    state.register_identity("gz1001")
+    root = tmp_path / "workspace"
+    root.mkdir()
+    workspace = state.enable_workspace(root)
+    tracker = WindowActivityTracker(state)
+
+    result = tracker.record(
+        workspace,
+        {
+            "window_id_hash": "unattested-window",
+            "agent_name": "codex",
+            "native_hook_event": "Notification",
+            "observed_at": "2026-07-14T10:00:00+00:00",
+        },
+    )
+
+    assert result["tracked"] is False
+    assert tracker.get_window("unattested-window") is None
+
+
+def test_string_reliability_flags_are_not_treated_as_attestation(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    state.register_identity("gz1001")
+    root = tmp_path / "workspace"
+    root.mkdir()
+    workspace = state.enable_workspace(root)
+    tracker = WindowActivityTracker(state)
+
+    window = tracker.record(
+        workspace,
+        {
+            "window_id_hash": "string-window",
+            "window_identity_reliable": "true",
+            "agent_name": "codex",
+            "native_hook_event": "Notification",
+            "observed_at": "2026-07-14T10:00:00+00:00",
+        },
+    )
+    assert window["tracked"] is False
+    assert tracker.get_window("string-window") is None
+
+    session = tracker.record(
+        workspace,
+        {
+            "window_id_hash": "strict-window",
+            "window_identity_reliable": True,
+            "session_id_hash": "unattested-session",
+            "session_identity_reliable": "false",
+            "agent_name": "codex",
+            "native_hook_event": "SessionStart",
+            "observed_at": "2026-07-14T10:01:00+00:00",
+        },
+    )
+    assert session["tracked"] is True
+    assert session["session_identity_reliable"] is False
 
 
 def test_stale_active_operation_remains_unknown_after_two_hours_and_blocks_maintenance(
@@ -692,6 +963,10 @@ def test_bounded_unreliable_activity_blocks_discovery_not_durable_work(
     assert durable["reason"] == "background_admitted"
     assert durable["recent_unreliable_activity_count"] == 1
     assert durable["recent_unreliable_activity_blocks"] is False
+    assert tracker.durable_detached_work_admission(
+        workspace.workspace_id,
+        now_epoch=observed_epoch + 1,
+    )["allowed"] is True
 
 
 def test_durable_work_still_fails_closed_for_anonymous_operation_start(
@@ -718,6 +993,12 @@ def test_durable_work_still_fails_closed_for_anonymous_operation_start(
     durable = tracker.durable_work_admission(workspace.workspace_id)
     assert durable["allowed"] is False
     assert durable["reason"] == "operation_liveness_unknown"
+    detached = tracker.durable_detached_work_admission(
+        workspace.workspace_id
+    )
+    assert detached["allowed"] is False
+    assert detached["reason"] == "anonymous_operation_liveness_unknown"
+    assert tracker.blocked_origin_window_ids(workspace.workspace_id) == []
 
 
 def test_reliable_new_session_on_same_native_window_resolves_stale_unknown(
@@ -988,14 +1269,15 @@ def test_failed_silence_dispatch_remains_durable_and_retryable(
         now_epoch=due,
         lease_owner="worker-a",
     )[0]
-    assert tracker.begin_dispatch(
+    admission = tracker.begin_silence_dispatch(
         first["claim_id"],
         first["lease_token"],
+        lease_owner="worker-a",
         now_epoch=due,
-    ) is not None
-    failed = tracker.finish_dispatch(
-        first["claim_id"],
-        first["lease_token"],
+    )
+    assert admission["status"] == "claimed"
+    failed = tracker.finish_silence_dispatch(
+        admission["authority"],
         success=False,
         now_epoch=due,
         error="temporary_dispatch_failure",
@@ -1016,6 +1298,7 @@ def test_failed_silence_dispatch_remains_durable_and_retryable(
     assert len(retried) == 1
     assert retried[0]["claim_id"] == first["claim_id"]
     assert retried[0]["attempt_count"] == 2
+    assert retried[0]["window_episode_id"] == first["window_episode_id"]
 
 
 def test_claim_scan_reaches_window_after_hundred_completed_periods(
@@ -1054,14 +1337,15 @@ def test_claim_scan_reaches_window_after_hundred_completed_periods(
         f"window-{index:03d}" for index in range(100)
     ]
     for claim in first_hundred:
-        assert tracker.begin_dispatch(
+        admission = tracker.begin_silence_dispatch(
             claim["claim_id"],
             claim["lease_token"],
+            lease_owner="worker-a",
             now_epoch=due,
-        ) is not None
-        assert tracker.finish_dispatch(
-            claim["claim_id"],
-            claim["lease_token"],
+        )
+        assert admission["status"] == "claimed"
+        assert tracker.finish_silence_dispatch(
+            admission["authority"],
             success=True,
             now_epoch=due,
         )["status"] == "completed"
@@ -1191,15 +1475,16 @@ def test_dispatch_heartbeat_prevents_takeover_after_original_lease_time(
         lease_owner="worker-a",
         lease_seconds=30,
     )[0]
-    assert first.begin_dispatch(
+    admission = first.begin_silence_dispatch(
         claim["claim_id"],
         claim["lease_token"],
+        lease_owner="worker-a",
         now_epoch=due,
         lease_seconds=30,
-    ) is not None
-    assert first.renew_dispatch(
-        claim["claim_id"],
-        claim["lease_token"],
+    )
+    assert admission["status"] == "claimed"
+    assert first.renew_silence_dispatch(
+        admission["authority"],
         now_epoch=due + 29,
         lease_seconds=60,
     ) is True
@@ -1309,7 +1594,7 @@ def test_hook_activity_is_durable_before_blocking_conversation_capture(
     assert errors == []
 
 
-def test_sidecar_claims_each_window_at_dispatch_time_and_uses_fresh_retry_time(
+def test_sidecar_keeps_each_window_dispatch_result_independent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1354,11 +1639,11 @@ def test_sidecar_claims_each_window_at_dispatch_time_and_uses_fresh_retry_time(
     assert results[1]["claim_status"]["status"] == "completed"
     failed_claim = sidecar.window_activity.get_claim(seen_claim_ids[0])
     assert failed_claim is not None
-    assert failed_claim["status"] == "completed"
-    assert failed_claim["retry_at"] == 0
+    assert failed_claim["status"] == "retryable"
+    assert failed_claim["retry_at"] == clock["now"] + 30
 
 
-def test_two_sidecars_coalesce_slow_multi_window_silence_dispatch_in_sqlite(
+def test_two_sidecars_dispatch_different_silent_windows_in_parallel(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1394,7 +1679,7 @@ def test_two_sidecars_coalesce_slow_multi_window_silence_dispatch_in_sqlite(
         "shared_context.plugin.sidecar.time.time",
         lambda: base_epoch + 60,
     )
-    dispatch_started = threading.Event()
+    both_dispatches_started = threading.Event()
     release_dispatch = threading.Event()
     call_lock = threading.Lock()
     calls = 0
@@ -1404,7 +1689,8 @@ def test_two_sidecars_coalesce_slow_multi_window_silence_dispatch_in_sqlite(
         kwargs["execution_guard"]()
         with call_lock:
             calls += 1
-        dispatch_started.set()
+            if calls == 2:
+                both_dispatches_started.set()
         assert release_dispatch.wait(timeout=5)
         kwargs["execution_guard"]()
         return {"status": "ok"}
@@ -1413,30 +1699,26 @@ def test_two_sidecars_coalesce_slow_multi_window_silence_dispatch_in_sqlite(
     second._dispatch_context_event = slow_dispatch  # type: ignore[method-assign]
     with ThreadPoolExecutor(max_workers=2) as pool:
         first_future = pool.submit(first._emit_long_silence_events, identity)
-        assert dispatch_started.wait(timeout=5)
         second_future = pool.submit(second._emit_long_silence_events, identity)
-        second_results = second_future.result(timeout=5)
+        assert both_dispatches_started.wait(timeout=5)
         release_dispatch.set()
         first_results = first_future.result(timeout=5)
+        second_results = second_future.result(timeout=5)
 
-    assert calls == 1
+    assert calls == 2
     assert len(first_results) == 1
     assert len(second_results) == 1
-    assert second_results[0]["dispatch_result"][
-        "durable_cross_process_coalescing"
-    ] is True
-    coalesced_claim_id = str(second_results[0]["claim_status"]["claim_id"])
-    coalesced_claim = first.window_activity.get_claim(coalesced_claim_id)
-    assert coalesced_claim is not None
-    assert coalesced_claim["status"] == "completed"
-    dispatch = first.window_activity.get_workspace_silence_dispatch(
-        workspace.workspace_id
+    assert {
+        item["window_id_hash"]
+        for item in [*first_results, *second_results]
+    } == {"window-0", "window-1"}
+    assert all(
+        item["claim_status"]["status"] == "completed"
+        for item in [*first_results, *second_results]
     )
-    assert dispatch is not None
-    assert dispatch["status"] == "succeeded"
 
 
-def test_expired_workspace_silence_dispatch_is_recovered_with_new_authority(
+def test_expired_window_silence_dispatch_is_recovered_with_new_authority(
     tmp_path: Path,
 ) -> None:
     state = LocalState(tmp_path / "local", tmp_path / "team")
@@ -1467,7 +1749,7 @@ def test_expired_workspace_silence_dispatch_is_recovered_with_new_authority(
         lease_seconds=60,
         limit=1,
     )[0]
-    first = tracker.begin_workspace_silence_dispatch(
+    first = tracker.begin_silence_dispatch(
         str(first_claim["claim_id"]),
         str(first_claim["lease_token"]),
         lease_owner="crashed-worker",
@@ -1483,7 +1765,7 @@ def test_expired_workspace_silence_dispatch_is_recovered_with_new_authority(
         lease_seconds=60,
         limit=1,
     )[0]
-    recovered = tracker.begin_workspace_silence_dispatch(
+    recovered = tracker.begin_silence_dispatch(
         str(retry_claim["claim_id"]),
         str(retry_claim["lease_token"]),
         lease_owner="recovery-worker",
@@ -1524,6 +1806,11 @@ def test_generic_emit_cannot_forge_producer_owned_long_silence(
         payload={
             "workspace_id": workspace.workspace_id,
             "window_id_hash": "forged-window",
+            "window_identity_reliable": True,
+            "window_episode_id": "forged-episode",
+            "inbox_ref_id": "",
+            "inbox_high_watermark": 0,
+            "conversation_slice_available": False,
             "silence_seconds": 600,
             "threshold_seconds": 600,
             "repeat_interval_seconds": 3600,
@@ -1575,7 +1862,7 @@ def test_producer_authority_change_fences_route_commit(
         lease_owner="producer-a",
         limit=1,
     )[0]
-    admission = tracker.begin_workspace_silence_dispatch(
+    admission = tracker.begin_silence_dispatch(
         str(claim["claim_id"]),
         str(claim["lease_token"]),
         lease_owner="producer-a",
@@ -1616,7 +1903,7 @@ def test_producer_authority_change_fences_route_commit(
                     },
                 )
             else:
-                tracker.finish_workspace_silence_dispatch(
+                tracker.finish_silence_dispatch(
                     authority,
                     success=False,
                     now_epoch=base_epoch + 60,
@@ -1635,8 +1922,17 @@ def test_producer_authority_change_fences_route_commit(
         payload=prepare_event_payload(
             "agent_window_long_silence_observed",
             {
-                "workspace_id": workspace.workspace_id,
-                "window_id_hash": str(claim["window_id_hash"]),
+                    "workspace_id": workspace.workspace_id,
+                    "window_id_hash": str(claim["window_id_hash"]),
+                    "window_identity_reliable": True,
+                    "window_episode_id": str(claim["window_episode_id"]),
+                    "inbox_ref_id": str(claim["inbox_ref_id"]),
+                    "inbox_high_watermark": int(
+                        claim["inbox_high_watermark"]
+                    ),
+                    "conversation_slice_available": bool(
+                        claim["conversation_slice_available"]
+                    ),
                 "silence_seconds": int(claim["silence_seconds"]),
                 "threshold_seconds": int(claim["threshold_seconds"]),
                 "repeat_interval_seconds": int(
@@ -1838,7 +2134,14 @@ def test_silence_horizon_archives_only_inactive_windows_without_live_claims(
         now_epoch=after_horizon,
         lease_owner="worker-b",
     ) == []
-    assert tracker.get_window("idle-old") is None
+    archived = tracker.get_window("idle-old")
+    assert archived is not None
+    assert archived["lifecycle_status"] == "archived"
+    assert tracker.durable_work_admission(
+        workspace.workspace_id,
+        now_epoch=after_horizon,
+        origin_window_id_hash="idle-old",
+    )["allowed"] is True
     unknown = tracker.get_window("unknown-old")
     assert unknown is not None
     assert unknown["operation_liveness"] == "unknown"

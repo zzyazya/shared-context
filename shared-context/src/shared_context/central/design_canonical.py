@@ -58,7 +58,8 @@ _ROUTE_MANIFEST_FIELDS = {
     "object_aliases",
     "binding_evidence_hashes",
     "source_workspace_ids",
-    "source_window_hashes",
+    "source_refs",
+    "source_episode_refs",
     "artifact_refs",
     "artifact_members",
     "module_terms",
@@ -71,7 +72,8 @@ _EVIDENCE_LIST_FIELDS = {
     "object_aliases",
     "binding_evidence_hashes",
     "source_workspace_ids",
-    "source_window_hashes",
+    "source_refs",
+    "source_episode_refs",
     "artifact_refs",
     "module_terms",
 }
@@ -342,6 +344,14 @@ class CentralDesignCanonicalDecider:
                 "design_canonical_decision_invalid"
             )
         target_id = str(decision.get("target_candidate_id", ""))
+        change_kind = str(
+            dict(proposal.get("route_payload", {})).get(
+                "change_kind", ""
+            )
+        )
+        artifact_identity_rebind = (
+            change_kind == "artifact_identity_rebind"
+        )
         if code in {"new", "conflict"}:
             if target_id:
                 raise GeneratedAssetValidationError(
@@ -350,6 +360,14 @@ class CentralDesignCanonicalDecider:
         elif not target_id or target_id not in candidates:
             raise GeneratedAssetValidationError(
                 "design_canonical_target_not_in_candidates"
+            )
+        if artifact_identity_rebind and (
+            code != "evolve"
+            or target_id
+            != str(proposal.get("canonical_resource_id", ""))
+        ):
+            raise GeneratedAssetValidationError(
+                "design_artifact_identity_rebind_requires_bound_evolution"
             )
         merged_content = str(decision.get("merged_content", ""))
         if code in {"evolve", "supersede"}:
@@ -394,6 +412,7 @@ class CentralDesignCanonicalDecider:
             target_manifest,
             proposal_manifest,
             normalized,
+            authoritative_identity_rebind=artifact_identity_rebind,
         )
         search = _closed_string_projection(
             decision.get("search_projection", {}),
@@ -416,6 +435,11 @@ class CentralDesignCanonicalDecider:
                     "module_change_reason",
                 ],
             }
+        if artifact_identity_rebind:
+            search["subject"] = str(
+                manifest.get("canonical_name")
+                or manifest.get("title", "")
+            )
         # Artifact members remain exact, readable related resources.  Their
         # full vocabulary must not become the parent Evolution object's
         # identity: a broad architecture document can otherwise make every
@@ -455,6 +479,8 @@ def _merge_route_manifest(
     target: Mapping[str, Any],
     proposal: Mapping[str, Any],
     normalized: Mapping[str, Any],
+    *,
+    authoritative_identity_rebind: bool = False,
 ) -> dict[str, Any]:
     base = target or proposal
     merged = {
@@ -471,6 +497,22 @@ def _merge_route_manifest(
         target.get("artifact_members", []),
         proposal.get("artifact_members", []),
     )
+    if authoritative_identity_rebind:
+        for field in (
+            "design_domain",
+            "object_kind",
+            "object_level",
+            "standalone_value",
+            "parent_object_key",
+            "design_object_key",
+            "canonical_name",
+            "governed_scope_type",
+            "governed_scope_id",
+            "governed_scope_ref",
+            "scope_acl_version",
+            "scope_lifecycle_epoch",
+        ):
+            merged[field] = _clone(proposal.get(field))
     for key, item in normalized.items():
         merged[key] = _clone(item)
     return merged

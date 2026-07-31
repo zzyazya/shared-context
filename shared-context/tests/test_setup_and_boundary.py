@@ -23,6 +23,7 @@ from shared_context.hook_adapter import (
     parse_stdin_json,
 )
 from shared_context.contracts.governance import GovernedScopeProjector
+from shared_context.contracts.http_client import current_request_budget
 from shared_context.contracts.models import ProjectMaintainer, ProjectRecord
 from shared_context.contracts.public_project_work import (
     PUBLIC_PROJECT_WORK_OBSERVATION_SCHEMA,
@@ -30,7 +31,10 @@ from shared_context.contracts.public_project_work import (
 )
 from shared_context.contracts.utils import sha256_text
 from shared_context.plugin.central_client import HttpTeamBrokerClient
-from shared_context.plugin.sidecar import LocalSidecar
+from shared_context.plugin.sidecar import (
+    LocalSidecar,
+    central_route_convergence_status,
+)
 from shared_context.plugin.artifact_registry import (
     LOCAL_WORKSPACE_ARTIFACT_VIEW_AUTHORITY,
     LOCAL_WORKSPACE_ARTIFACT_VIEW_REF_PREFIX,
@@ -44,6 +48,59 @@ def drain_workspace_enabled(sidecar: LocalSidecar) -> dict:
     )
     assert delivery["claimed_count"] == 1
     return delivery["results"][0]["dispatch_result"]
+
+
+def converged_governance_sync() -> dict:
+    return {
+        "status": "ok",
+        "generated": {
+            route_scope: {
+                "converged": True,
+                "pending_count": 0,
+                "terminal_failure_count": 0,
+            }
+            for route_scope in (
+                "design_thinking",
+                "public_project_work_progress",
+                "user_distillation",
+            )
+        },
+    }
+
+
+def test_generated_proposals_are_part_of_central_convergence() -> None:
+    base = {
+        "team": object(),
+        "registration": {"status": "ok"},
+        "project_scopes": [{"result": {"status": "ok"}}],
+        "scope_sync": {"status": "ok"},
+    }
+    pending_sync = converged_governance_sync()
+    pending_sync["generated"]["user_distillation"] = {
+        "converged": False,
+        "pending_count": 1,
+        "terminal_failure_count": 0,
+    }
+    assert central_route_convergence_status(
+        **base,
+        governance_sync=pending_sync,
+    ) == "generated_proposals_pending"
+    assert central_route_convergence_status(
+        **base,
+        governance_sync=pending_sync,
+        artifact_convergence={"closed": True, "status": "converged"},
+    ) == "generated_proposals_pending"
+
+    failed_sync = converged_governance_sync()
+    failed_sync["generated"]["design_thinking"] = {
+        "converged": False,
+        "pending_count": 1,
+        "terminal_failure_count": 1,
+    }
+    assert central_route_convergence_status(
+        **base,
+        governance_sync=failed_sync,
+    ) == "generated_proposals_failed"
 
 
 def test_local_identity_owner_and_team_binding_are_immutable(tmp_path: Path) -> None:
@@ -442,7 +499,7 @@ def test_explicit_refresh_trigger_runs_project_context_route(tmp_path: Path) -> 
     }
 
 
-def test_explicit_route1_workflow_uses_single_convergence_order(
+def test_explicit_route1_workflow_uses_targeted_convergence_order(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -490,23 +547,19 @@ def test_explicit_route1_workflow_uses_single_convergence_order(
         "emit_context_event",
         lambda *_args, **_kwargs: (
             calls.append("route1_index")
-            or {"status": "ok", "routes_executed": 1}
-        ),
-    )
-    monkeypatch.setattr(
-        sidecar,
-        "_sync_after_route_execution",
-        lambda observed, *, central_ready, route_work_ran: (
-            calls.append("governance_sync")
             or {
                 "status": "ok",
-                "user_id": observed.user_id,
-                "central_ready": central_ready,
-                "route_work_ran": route_work_ran,
+                "routes_executed": 1,
+                "route_results": [
+                    {
+                        "route_scope": "project_context_assets",
+                        "status": "ok",
+                        "artifact_command_ids": [],
+                    }
+                ],
             }
         ),
     )
-
     result = sidecar.run_explicit_route1_workflow(
         str(project),
         source="test",
@@ -519,8 +572,18 @@ def test_explicit_route1_workflow_uses_single_convergence_order(
         "project_scope",
         "scope_sync",
         "route1_index",
-        "governance_sync",
     ]
+    assert result["artifact_convergence"] == {
+        "status": "not_configured",
+        "reason": "central_not_configured",
+        "closed": True,
+        "target_count": 0,
+        "pending_count": 0,
+        "completed_count": 0,
+        "terminal_failure_count": 0,
+        "grant_failure_count": 0,
+        "attempts": 0,
+    }
 
 
 def test_explicit_route1_reports_local_success_and_central_degradation(
@@ -559,6 +622,13 @@ def test_explicit_route1_reports_local_success_and_central_degradation(
         lambda *_args, **_kwargs: {
             "status": "ok",
             "routes_executed": 1,
+            "route_results": [
+                {
+                    "route_scope": "project_context_assets",
+                    "status": "ok",
+                    "artifact_command_ids": [],
+                }
+            ],
         },
     )
     monkeypatch.setattr(
@@ -577,6 +647,332 @@ def test_explicit_route1_reports_local_success_and_central_degradation(
     assert result["central_convergence_status"] == "registration_failed"
     assert result["capability_mode"] == "team_degraded"
     assert result["retry_required"] is True
+
+
+def test_explicit_route1_coalesced_result_never_reports_converged(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    project = make_project(tmp_path)
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.state.register_identity("gz1270")
+    sidecar.state.enable_workspace(project, workspace_id="project")
+    sidecar.team = object()  # type: ignore[assignment]
+    monkeypatch.setattr(
+        sidecar,
+        "_prepare_governance_prerequisites",
+        lambda *_args, **_kwargs: {
+            "central_registration": {"status": "ok"},
+            "central_ready": True,
+            "project_scopes": [
+                {
+                    "workspace_id": "project",
+                    "result": {"status": "ok"},
+                }
+            ],
+            "scope_sync": {"status": "ok"},
+        },
+    )
+    monkeypatch.setattr(
+        sidecar,
+        "emit_context_event",
+        lambda *_args, **_kwargs: {
+            "status": "ok",
+            "routes_executed": 0,
+            "route_results": [
+                {
+                    "route_scope": "project_context_assets",
+                    "status": "skipped",
+                    "reason": "coalesced_running",
+                }
+            ],
+        },
+    )
+
+    result = sidecar.run_explicit_route1_workflow(str(project))
+
+    assert result["status"] == "partial"
+    assert result["reason"] == "coalesced_running"
+    assert result["local_index_completed"] is False
+    assert result["central_convergence_status"] == "converged"
+    assert result["retry_required"] is True
+
+
+def test_route1_artifact_barrier_closes_after_async_target_completion(
+    tmp_path: Path,
+) -> None:
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    identity = sidecar.state.register_identity("gz1270")
+    commands = {"target": {"command_id": "target", "status": "queued"}}
+
+    class Registry:
+        def get_command(self, command_id: str):
+            return dict(commands[command_id])
+
+    class Sync:
+        attempts = 0
+
+        def sync_artifact_commands_once(self, observed, command_ids):
+            assert observed.user_id == identity.user_id
+            assert tuple(command_ids) == ("target",)
+            self.attempts += 1
+            if self.attempts == 2:
+                commands["target"]["status"] = "completed"
+            return {"status": "ok", "artifact": {"pending_count": 0}}
+
+    sidecar.local_artifact_registry = Registry()  # type: ignore[assignment]
+    sidecar.governance_sync = Sync()  # type: ignore[assignment]
+
+    result = sidecar._await_route1_artifact_convergence(
+        identity,
+        ["target"],
+        timeout_seconds=0.2,
+        poll_seconds=0.001,
+    )
+
+    assert result["closed"] is True
+    assert result["completed_count"] == 1
+    assert result["pending_count"] == 0
+    assert result["terminal_failure_count"] == 0
+    assert result["attempts"] == 2
+
+
+def test_route1_artifact_barrier_deadline_and_terminal_failure_fail_closed(
+    tmp_path: Path,
+) -> None:
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    identity = sidecar.state.register_identity("gz1270")
+    command = {"command_id": "target", "status": "queued"}
+
+    class Registry:
+        def get_command(self, _command_id: str):
+            return dict(command)
+
+    class Sync:
+        def sync_artifact_commands_once(self, _identity, command_ids):
+            assert tuple(command_ids) == ("target",)
+            return {"status": "ok", "artifact": {"pending_count": 1}}
+
+    sidecar.local_artifact_registry = Registry()  # type: ignore[assignment]
+    sidecar.governance_sync = Sync()  # type: ignore[assignment]
+    timed_out = sidecar._await_route1_artifact_convergence(
+        identity,
+        ["target"],
+        timeout_seconds=0.005,
+        poll_seconds=0.001,
+    )
+    assert timed_out["status"] == "deadline_exceeded"
+    assert timed_out["closed"] is False
+    assert timed_out["pending_count"] == 1
+    assert timed_out["attempts"] >= 2
+
+    for terminal_status in ("conflict", "rejected", "cancelled"):
+        command["status"] = terminal_status
+        failed = sidecar._await_route1_artifact_convergence(
+            identity,
+            ["target"],
+            timeout_seconds=0.2,
+            poll_seconds=0.001,
+        )
+        assert failed["status"] == "terminal_failure"
+        assert failed["closed"] is False
+        assert failed["terminal_failure_count"] == 1
+
+    command["status"] = "completed"
+
+    class GrantFailSync:
+        def sync_artifact_commands_once(self, _identity, _command_ids):
+            return {
+                "status": "ok",
+                "artifact": {
+                    "pending_count": 0,
+                    "grant_directives": {
+                        "items": [{"status": "retryable"}]
+                    },
+                },
+            }
+
+    sidecar.governance_sync = GrantFailSync()  # type: ignore[assignment]
+    grant_failed = sidecar._await_route1_artifact_convergence(
+        identity,
+        ["target"],
+        timeout_seconds=0.2,
+        poll_seconds=0.001,
+    )
+    assert grant_failed["status"] == "sync_failed"
+    assert grant_failed["reason"] == "artifact_target_grant_sync_failed"
+    assert grant_failed["closed"] is False
+    assert grant_failed["grant_failure_count"] == 1
+
+
+def test_route1_artifact_barrier_propagates_one_absolute_request_budget(
+    tmp_path: Path,
+) -> None:
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    identity = sidecar.state.register_identity("gz1270")
+
+    class Registry:
+        def get_command(self, _command_id: str):
+            return {"command_id": "target", "status": "queued"}
+
+    class Sync:
+        def sync_artifact_commands_once(self, _identity, _command_ids):
+            budget = current_request_budget()
+            assert budget is not None
+            while budget.remaining_seconds() > 0:
+                time.sleep(0.001)
+            budget.raise_if_exhausted()
+            raise AssertionError("deadline must stop target sync")
+
+    sidecar.local_artifact_registry = Registry()  # type: ignore[assignment]
+    sidecar.governance_sync = Sync()  # type: ignore[assignment]
+    started = time.monotonic()
+
+    result = sidecar._await_route1_artifact_convergence(
+        identity,
+        ["target"],
+        timeout_seconds=0.02,
+        poll_seconds=0.001,
+    )
+
+    assert result["status"] == "deadline_exceeded"
+    assert result["reason"] == (
+        "artifact_target_convergence_deadline_exceeded"
+    )
+    assert result["closed"] is False
+    assert time.monotonic() - started < 0.2
+
+
+def test_route1_artifact_barrier_ignores_unrelated_pending_command(
+    tmp_path: Path,
+) -> None:
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    identity = sidecar.state.register_identity("gz1270")
+    commands = {
+        "target": {"command_id": "target", "status": "completed"},
+        "other-workspace": {
+            "command_id": "other-workspace",
+            "status": "queued",
+        },
+    }
+
+    class Registry:
+        def get_command(self, command_id: str):
+            return dict(commands[command_id])
+
+    class Sync:
+        def sync_artifact_commands_once(self, _identity, command_ids):
+            assert tuple(command_ids) == ("target",)
+            return {"status": "ok", "artifact": {"pending_count": 0}}
+
+    sidecar.local_artifact_registry = Registry()  # type: ignore[assignment]
+    sidecar.governance_sync = Sync()  # type: ignore[assignment]
+    result = sidecar._await_route1_artifact_convergence(
+        identity,
+        ["target"],
+        timeout_seconds=0.2,
+        poll_seconds=0.001,
+    )
+
+    assert result["closed"] is True
+    assert result["target_count"] == 1
+    assert result["pending_count"] == 0
+    assert commands["other-workspace"]["status"] == "queued"
+
+
+@pytest.mark.parametrize(
+    ("timeout_seconds", "poll_seconds", "reason"),
+    [
+        (float("nan"), 0.1, "route1_artifact_convergence_timeout_invalid"),
+        (float("inf"), 0.1, "route1_artifact_convergence_timeout_invalid"),
+        (0.0, 0.1, "route1_artifact_convergence_timeout_invalid"),
+        (1.0, float("nan"), "route1_artifact_convergence_poll_invalid"),
+        (1.0, 0.0, "route1_artifact_convergence_poll_invalid"),
+    ],
+)
+def test_route1_artifact_barrier_rejects_non_finite_timing_contract(
+    tmp_path: Path,
+    timeout_seconds: float,
+    poll_seconds: float,
+    reason: str,
+) -> None:
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    identity = sidecar.state.register_identity("gz1270")
+    with pytest.raises(ValueError, match=reason):
+        sidecar._await_route1_artifact_convergence(
+            identity,
+            [],
+            timeout_seconds=timeout_seconds,
+            poll_seconds=poll_seconds,
+        )
+
+
+def test_load_project_context_preserves_route1_barrier_partial(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    barrier = {
+        "status": "deadline_exceeded",
+        "reason": "artifact_target_convergence_deadline_exceeded",
+        "closed": False,
+        "target_count": 1,
+        "pending_count": 1,
+        "completed_count": 0,
+        "terminal_failure_count": 0,
+        "grant_failure_count": 0,
+        "attempts": 3,
+    }
+    monkeypatch.setattr(
+        sidecar,
+        "run_explicit_route1_workflow",
+        lambda *_args, **_kwargs: {
+            "status": "partial",
+            "reason": "artifact_target_convergence_deadline_exceeded",
+            "index": {"status": "ok", "routes_executed": 1},
+            "governance_sync": {"status": "partial"},
+            "central_registration": {"status": "ok"},
+            "project_scope": {"status": "ok"},
+            "scope_sync": {"status": "ok"},
+            "artifact_convergence": barrier,
+            "central_convergence_status": (
+                "artifact_target_convergence_deadline_exceeded"
+            ),
+            "capability_mode": "team_degraded",
+            "retry_required": True,
+        },
+    )
+    monkeypatch.setattr(
+        sidecar,
+        "recommend_context_resources",
+        lambda **_kwargs: {
+            "status": "ok",
+            "reason": "",
+            "resources": [{"resource_id": "aview_local"}],
+        },
+    )
+    monkeypatch.setattr(
+        sidecar,
+        "get_context_pack",
+        lambda *_args, **_kwargs: {
+            "loaded_resources": [],
+            "local_file_references": [],
+            "skipped_resources": [],
+        },
+    )
+
+    result = sidecar.route_shared_context_command(
+        "@shared-context 加载当前项目规则",
+        str(tmp_path),
+    )
+
+    assert result["status"] == "partial"
+    assert result["reason"] == barrier["reason"]
+    assert result["artifact_convergence"] == barrier
+    assert result["central_convergence_status"] == barrier["reason"]
+    assert result["capability_mode"] == "team_degraded"
+    assert result["retry_required"] is True
+    assert result["resources"] == [{"resource_id": "aview_local"}]
 
 
 def test_design_command_targets_design_route_without_running_other_routes(
@@ -725,7 +1121,8 @@ def test_window_long_silence_runs_prerequisites_route_then_sync(
     monkeypatch.setattr(
         sidecar.governance_sync,
         "sync_once",
-        lambda _identity: calls.append("sync") or {"status": "ok"},
+        lambda _identity: calls.append("sync")
+        or converged_governance_sync(),
     )
 
     emitted = sidecar._emit_long_silence_events(
@@ -784,7 +1181,8 @@ def test_durable_route_work_runs_prerequisites_before_route_and_sync_after(
     monkeypatch.setattr(
         sidecar.governance_sync,
         "sync_once",
-        lambda _identity: calls.append("sync") or {"status": "ok"},
+        lambda _identity: calls.append("sync")
+        or converged_governance_sync(),
     )
 
     result = sidecar._drain_due_route_work(
@@ -845,7 +1243,8 @@ def test_design_only_trigger_syncs_proposals_after_route(
     monkeypatch.setattr(
         sidecar.governance_sync,
         "sync_once",
-        lambda _identity: calls.append("proposal_sync") or {"status": "ok"},
+        lambda _identity: calls.append("proposal_sync")
+        or converged_governance_sync(),
     )
 
     result = sidecar.run_context_triggers(
@@ -1002,8 +1401,22 @@ def test_agent_user_input_hook_event_is_workspace_throttled_without_raw_text(tmp
     assert first["emitted_count"] == 1
     assert first["results"][0]["event_name"] == "agent_user_input_observed"
     input_dispatch = first["results"][0]["dispatch_result"]
-    assert input_dispatch["routes_executed"] == 2
-    assert all(item["route_scope"] != "project_context_assets" for item in input_dispatch["route_results"])
+    assert input_dispatch["routes_executed"] == 1
+    route_results = {
+        item["route_scope"]: item for item in input_dispatch["route_results"]
+    }
+    assert route_results["design_thinking"]["status"] == "ok"
+    assert route_results["user_distillation"]["status"] == "skipped"
+    assert route_results["user_distillation"]["reason"] == "distill_disabled"
+    skipped_routes = {
+        item["route_scope"]: item["reason"]
+        for item in input_dispatch["skipped_routes"]
+    }
+    assert skipped_routes["project_context_assets"] == "event_not_subscribed"
+    assert (
+        skipped_routes["public_project_work_progress"]
+        == "event_not_subscribed"
+    )
     event_payload = first["results"][0]["dispatch_result"]["event"]["payload"]
     assert event_payload["input_length_bucket"] == "short"
     assert event_payload["attachment_count"] == 1
@@ -1184,23 +1597,21 @@ def test_hook_diagnostic_payload_does_not_include_raw_text() -> None:
         {"prompt": "SECRET_RAW_PROMPT", "cwd": "D:/project"},
         {
             "status": "ok",
-            "normalized_event_count": 1,
-            "emitted_count": 1,
-            "skipped_count": 0,
-            "results": [
-                {
-                    "event_name": "agent_user_input_observed",
-                    "workspace_id": "workspace_x",
-                    "workspace_path": "D:/project",
-                }
-            ],
+            "lifecycle": "turn_start",
+            "host_delivery": "injected_same_turn",
+            "sidecar_result": {
+                "assist_status": "ok",
+                "governance": {"status": "accepted"},
+            },
         },
     )
     text = json.dumps(diagnostic, ensure_ascii=False)
 
     assert diagnostic["payload_keys"] == ["cwd", "prompt"]
     assert diagnostic["stdin_length"] > 0
-    assert diagnostic["event_names"] == ["agent_user_input_observed"]
+    assert diagnostic["lifecycle"] == "turn_start"
+    assert diagnostic["assist_status"] == "ok"
+    assert diagnostic["governance_status"] == "accepted"
     assert diagnostic["does_not_cache_raw_text"] is True
     assert "SECRET_RAW_PROMPT" not in text
 
@@ -1223,7 +1634,7 @@ def test_hook_diagnostic_payload_keeps_adapter_error_reason() -> None:
     assert diagnostic["error_type"] == "ValueError"
 
 
-def test_hook_adapter_parses_cursor_windows_temp_file_payload(tmp_path: Path) -> None:
+def test_hook_adapter_rejects_non_json_file_path_wire(tmp_path: Path) -> None:
     temp_payload = tmp_path / "cursor-hook-input.json"
     temp_payload.write_text(
         json.dumps({"cwd": "D:/project", "prompt": "SECRET_RAW_PROMPT"}, ensure_ascii=False),
@@ -1232,9 +1643,9 @@ def test_hook_adapter_parses_cursor_windows_temp_file_payload(tmp_path: Path) ->
 
     payload = parse_stdin_json(str(temp_payload))
 
-    assert payload["cwd"] == "D:/project"
-    assert payload["prompt"] == "SECRET_RAW_PROMPT"
-    assert payload["stdin_file_path_used"] is True
+    assert payload["stdin_parse_error"] == "invalid_json"
+    assert "cwd" not in payload
+    assert "prompt" not in payload
 
 
 def test_hook_adapter_reads_utf8_json_independently_of_windows_code_page(
@@ -1285,8 +1696,22 @@ def test_agent_hook_event_can_target_existing_workspace_from_payload_cwd(tmp_pat
     assert result["emitted_count"] == 1
     assert result["results"][0]["workspace_path"] == str(project.resolve())
     input_dispatch = result["results"][0]["dispatch_result"]
-    assert input_dispatch["routes_executed"] == 2
-    assert all(item["route_scope"] != "project_context_assets" for item in input_dispatch["route_results"])
+    assert input_dispatch["routes_executed"] == 1
+    route_results = {
+        item["route_scope"]: item for item in input_dispatch["route_results"]
+    }
+    assert route_results["design_thinking"]["status"] == "ok"
+    assert route_results["user_distillation"]["status"] == "skipped"
+    assert route_results["user_distillation"]["reason"] == "distill_disabled"
+    skipped_routes = {
+        item["route_scope"]: item["reason"]
+        for item in input_dispatch["skipped_routes"]
+    }
+    assert skipped_routes["project_context_assets"] == "event_not_subscribed"
+    assert (
+        skipped_routes["public_project_work_progress"]
+        == "event_not_subscribed"
+    )
     assert "SECRET_RAW_PROMPT" not in json.dumps(result, ensure_ascii=False)
 
 
@@ -1491,7 +1916,7 @@ def test_background_maintenance_runs_local_jobs_when_owner_control_fails(
     monkeypatch.setattr(
         sidecar,
         "_register_owner_endpoint",
-        lambda _identity: {"status": "ok"},
+        lambda _identity: converged_governance_sync(),
     )
     monkeypatch.setattr(
         sidecar,

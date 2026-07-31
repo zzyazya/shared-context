@@ -251,12 +251,6 @@ class CentralOwnerCommandPort(Protocol):
 
     def owner_deletion_status(self, command_id: str) -> dict[str, Any]: ...
 
-    def read_user_handbook_card(
-        self,
-        request_payload: dict[str, Any],
-    ) -> dict[str, Any]: ...
-
-
 class UserKnowledgeCommandService:
     """Final local Owner Knowledge command boundary for User Distillation."""
 
@@ -1098,6 +1092,13 @@ class UserKnowledgeCommandService:
                     f"{canonical['resolved_revision']}"
                 ),
             ),
+            episode_boundary_ref=stable_id(
+                "canonical-owner-episode",
+                (
+                    f"{canonical['canonical_resource_id']}:"
+                    f"{canonical['resolved_revision']}"
+                ),
+            ),
             episode_slice_ref=stable_id(
                 "canonical-owner-episode",
                 (
@@ -1409,63 +1410,99 @@ class UserKnowledgeCommandService:
         canonical_id = str(
             command.target_resource_ref.get("canonical_resource_id", "")
         )
-        result = self.central_port.read_user_handbook_card(
+        result = self.central_port.submit_owner_command(
+            principal,
             {
-                "canonical_resource_id": canonical_id,
-                "exact_revision": command.expected_revision,
+                "command_id": stable_id(
+                    "canonical-correction-review",
+                    command.command_id,
+                ),
+                "operation": "review",
+                "target_resource_ref": {
+                    "identity_kind": CANONICAL_TARGET_KIND,
+                    "canonical_resource_id": canonical_id,
+                },
+                "expected_revision": command.expected_revision,
                 "expected_content_hash": command.expected_content_hash,
-                "operation": "full_text",
-            }
+            },
         )
-        if not isinstance(result, dict) or result.get("status") != "readable_now":
+        review = result.get("review") if isinstance(result, Mapping) else None
+        if (
+            not isinstance(result, Mapping)
+            or result.get("outcome") != "completed"
+            or not isinstance(review, Mapping)
+            or review.get("status") != "readable_now"
+        ):
             raise ConnectionError("canonical_owner_exact_read_invalid")
         if (
-            str(result.get("canonical_resource_id", "")) != canonical_id
-            or int(result.get("resolved_revision", 0) or 0)
+            str(review.get("canonical_resource_id", "")) != canonical_id
+            or int(review.get("resolved_revision", 0) or 0)
             != command.expected_revision
-            or str(result.get("content_hash", ""))
+            or str(review.get("content_hash", ""))
             != command.expected_content_hash
         ):
             raise GeneratedAssetConflictError(
                 "canonical_correct_exact_revision_conflict"
             )
-        if int(result.get("head_generation", 0) or 0) != int(
+        heads = review.get("heads")
+        manifest_record = review.get("manifest")
+        if not isinstance(heads, Mapping) or not isinstance(
+            manifest_record,
+            Mapping,
+        ):
+            raise GeneratedAssetConflictError(
+                "canonical_correct_control_snapshot_missing"
+            )
+        if int(heads.get("generation", 0) or 0) != int(
             command.expected_head_generation
         ):
             raise GeneratedAssetConflictError(
                 "canonical_head_generation_conflict"
             )
-        if int(result.get("lifecycle_epoch", 0) or 0) != int(
+        if int(manifest_record.get("lifecycle_epoch", 0) or 0) != int(
             command.expected_lifecycle_epoch
         ):
             raise GeneratedAssetConflictError(
                 "canonical_lifecycle_epoch_conflict"
             )
-        latest_owner = result.get("latest_owner")
-        if not isinstance(latest_owner, Mapping) or (
-            int(latest_owner.get("canonical_revision", 0) or 0)
+        scope_ref = str(review.get("scope_ref", ""))
+        grant_id = str(review.get("grant_id", ""))
+        partition = dict(manifest_record.get("acl_partition", {}))
+        current_grant = dict(
+            dict(heads.get("latest_shared", {})).get(grant_id, {})
+        )
+        if (
+            partition.get("kind") != "project"
+            or not scope_ref
+            or scope_ref != partition.get("scope_ref")
+            or not grant_id
+            or current_grant.get("scope_ref") != scope_ref
+            or current_grant.get("state")
+            not in {"active", "needs_refresh"}
+            or int(current_grant.get("canonical_revision", 0) or 0)
             != command.expected_revision
-            or str(latest_owner.get("canonical_content_hash", ""))
+            or str(current_grant.get("canonical_content_hash", ""))
             != command.expected_content_hash
         ):
             raise GeneratedAssetConflictError(
-                "canonical_correct_latest_owner_conflict"
+                "canonical_correct_current_grant_conflict"
             )
-        manifest = result.get("revision_card_manifest")
+        manifest = review.get("revision_card_manifest")
         if not isinstance(manifest, Mapping):
             raise GeneratedAssetConflictError(
                 "canonical_correct_revision_manifest_missing"
             )
         if (
-            str(result.get("owner_user_id", "")) != principal.user_id
+            str(manifest_record.get("owner_user_id", ""))
+            != principal.user_id
             or str(manifest.get("owner_user_id", "")) != principal.user_id
             or str(manifest.get("route_scope", "")) != USER_ROUTE_SCOPE
-            or str(result.get("resource_type", "")) not in CARD_TYPES
+            or str(manifest_record.get("resource_type", "")) not in CARD_TYPES
             or str(manifest.get("resource_type", ""))
-            != str(result.get("resource_type", ""))
+            != str(manifest_record.get("resource_type", ""))
         ):
             raise PermissionError("canonical_correct_owner_or_type_conflict")
-        content = result.get("content")
+        content = review.get("content")
         if (
             not isinstance(content, str)
             or not content
@@ -1474,7 +1511,7 @@ class UserKnowledgeCommandService:
             raise GeneratedAssetConflictError(
                 "canonical_correct_content_hash_conflict"
             )
-        return dict(result)
+        return dict(review)
 
     def _canonical_correction_local_id(
         self,
@@ -3487,7 +3524,7 @@ class UserKnowledgeCommandService:
             ):
                 return {
                     **completed,
-                    "central_command_receipt": result,
+                    "review": dict(result["review"]),
                 }
             return completed
         if result.get("central_control") or command.operation in {"delete", "delete_evidence"}:
@@ -4134,6 +4171,9 @@ class UserKnowledgeCommandService:
                 subject_kind="work_episode",
                 semantic_value=command.command_id,
             ),
+            episode_boundary_ref=stable_id(
+                "owner-command-episode", command.command_id
+            ),
             episode_slice_ref=stable_id(
                 "owner-command-episode", command.command_id
             ),
@@ -4635,7 +4675,10 @@ class UserKnowledgeCommandService:
         ephemeral = dict(hydrated)
         if "review" not in ephemeral:
             return value
-        return {**value, "central_command_receipt": ephemeral}
+        review = ephemeral["review"]
+        if not isinstance(review, Mapping):
+            raise UserDistillationConflict("central_review_receipt_invalid")
+        return {**value, "review": dict(review)}
 
     def _complete(
         self,

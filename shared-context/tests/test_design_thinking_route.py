@@ -47,6 +47,7 @@ from shared_context.plugin.conversation_models import (
 from shared_context.plugin.design_thinking.artifacts import (
     DesignArtifactInboxObserver,
     DesignArtifactIndexer,
+    rank_evolution_identity_candidates,
 )
 from shared_context.plugin.conversation_sources import HookInboxResolver
 from shared_context.plugin.generated_assets import (
@@ -116,6 +117,45 @@ def test_design_existing_notes_are_selected_by_semantics_not_first_twelve() -> N
     assert "note-aimc2" in {
         item["resource_id"] for item in ranked
     }
+
+
+def test_artifact_evolution_candidates_are_bounded_by_document_semantics() -> None:
+    candidates = [
+        {
+            "resource_id": f"local_unrelated_{index:02d}",
+            "design_object_key": f"unrelated-{index}",
+            "canonical_name": f"Unrelated framework {index}",
+            "title": f"Unrelated framework {index}",
+            "summary": "An unrelated design object.",
+            "aliases": [],
+        }
+        for index in range(35)
+    ]
+    candidates.append(
+        {
+            "resource_id": "local_aimc2_evolution",
+            "design_object_key": "aimc2-ability-routing",
+            "canonical_name": "AIMC2 局面态势与能力路由框架",
+            "title": "AIMC2 能力路由演进",
+            "summary": "Round 权威状态与能力规划链路。",
+            "aliases": ["AIMC2 Framework"],
+        }
+    )
+
+    selected = rank_evolution_identity_candidates(
+        [
+            {
+                "relative_path": "docs/AIMC2方案V2.md",
+                "title": "AIMC2 局面态势与能力路由框架",
+                "text_excerpt": "以 Round 作为权威状态和 Effect 应用入口。",
+            }
+        ],
+        candidates,
+        limit=30,
+    )
+
+    assert len(selected) == 30
+    assert selected[0]["resource_id"] == "local_aimc2_evolution"
 
 
 def test_design_evolution_reuses_authoritative_current_artifact_identity() -> None:
@@ -231,6 +271,128 @@ def test_design_evolution_reuses_authoritative_current_artifact_identity() -> No
     )
     assert result.object_kind == "protocol"
     assert "Shared Context 事件驱动多 Route 治理架构" in result.aliases
+
+
+def test_late_current_spec_rebinds_existing_evolution_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state, identity, workspace, route, codex_root, _ = route_fixture(
+        tmp_path,
+        note_output,
+    )
+    write_codex_transcript(
+        codex_root / "late-artifact.jsonl",
+        Path(workspace.root_path),
+        [
+            ("user", "设计事件治理框架"),
+            ("assistant", "先形成事件与路由演进说明。"),
+        ],
+    )
+    route.run_event(
+        workspace_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+    run_reconcile(route, identity, workspace, 2)
+    original = next(
+        item
+        for item in state.list_resources()
+        if item.resource_type == "design_evolution"
+    )
+    original_head = route.generated_assets.read_local_head(
+        "design_thinking",
+        original.resource_id,
+    )
+    assert original_head is not None
+
+    relative = "docs/current-event-routing.md"
+    source = Path(workspace.root_path) / relative
+    source.parent.mkdir(parents=True)
+    source.write_text(
+        "# 通用事件与路由调度框架\n\n事件只提供事实，Route 独立监听。",
+        encoding="utf-8",
+    )
+    captured = route.artifact_indexer.inbox.capture_relative(
+        workspace,
+        relative,
+        agent_name="codex",
+        provenance="test",
+        change_kind="modified",
+    )
+    assert captured["status"] == "captured"
+
+    def artifact_classifier(payload: dict) -> dict:
+        assert {
+            item["resource_id"]
+            for item in payload["known_evolution_objects"]
+        } == {original.resource_id}
+        document = payload["documents"][0]
+        return {
+            "results": [
+                {
+                    "observation_id": document["observation_id"],
+                    "artifact_disposition": "standalone_resource",
+                    "reason": "formal current spec for the same object",
+                    "confidence": 0.96,
+                    "design_domain": "technology",
+                    "object_kind": "framework",
+                    "object_level": "framework",
+                    "standalone_value": "high",
+                    "parent_object_key": "shared-context-architecture",
+                    "parent_canonical_name": "Shared Context",
+                    "design_object_key": (
+                        "shared-context-event-routing-framework"
+                    ),
+                    "canonical_name": "共享上下文通用事件与路由调度框架",
+                    "object_aliases": ["事件治理框架"],
+                    "covered_object_keys": [],
+                    "summary": "事件事实与 Route 消费解耦。",
+                    "module_terms": ["事件目录", "Route 调度"],
+                    "tags": ["事件治理"],
+                    "intents": ["当前方案"],
+                    "examples": [],
+                    "document_role": "current_spec",
+                    "lifecycle_state": "current",
+                    "scope_relation": "current_scope",
+                    "matched_evolution_resource_id": original.resource_id,
+                }
+            ]
+        }
+
+    monkeypatch.setattr(
+        "shared_context.plugin.design_thinking.artifacts.design_artifact_batch_json",
+        artifact_classifier,
+    )
+    processed = route._process_artifacts(
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+
+    rebound = state.find_resource(original.resource_id)
+    assert rebound is not None
+    assert rebound.source.metadata["design_object_key"] == (
+        "shared-context-event-routing-framework"
+    )
+    assert relative in rebound.source.metadata["artifact_refs"]
+    rebound_head = route.generated_assets.read_local_head(
+        "design_thinking",
+        original.resource_id,
+    )
+    assert rebound_head is not None
+    assert "## 当前摘要" in rebound_head.content
+    assert "## 演进过程" in rebound_head.content
+    assert processed["evolution_identity_rebindings"][0][
+        "matched_evolution_resource_id"
+    ] == original.resource_id
+    assert any(
+        item.route_payload.get("change_kind")
+        == "artifact_identity_rebind"
+        and item.local_resource_id == original.resource_id
+        for item in route.generated_proposals.list_pending()
+    )
 
 
 def write_codex_transcript(path: Path, workspace: Path, messages: list[tuple[str, str]]) -> None:
@@ -516,6 +678,22 @@ def test_hook_policy_does_not_disable_window_runtime_silence_event(
             "agent_window_long_silence_observed",
             "sidecar_window_activity_tracker",
             workspace_path=workspace.root_path,
+            payload={
+                "workspace_id": workspace.workspace_id,
+                "window_episode_id": "window-episode-current",
+                "window_id_hash": "window-current",
+                "window_identity_reliable": True,
+                "inbox_ref_id": "",
+                "inbox_high_watermark": 0,
+                "conversation_slice_available": False,
+                "silence_seconds": 600,
+                "threshold_seconds": 600,
+                "repeat_interval_seconds": 600,
+                "silence_period_id_hash": "silence-period-current",
+                "repeat_index": 0,
+                "active_operation_count": 0,
+                "activity_generation": 1,
+            },
         ),
         identity,
         workspace,
@@ -1861,6 +2039,64 @@ def test_design_history_triage_runs_two_bounded_batches_concurrently(
     assert len(result["processed"]) == 13
 
 
+def test_design_history_triage_releases_claims_when_foreground_preempts(
+    tmp_path: Path,
+) -> None:
+    def analyzer(payload):
+        assert payload["task"] == "triage_design_history_windows"
+        return {
+            "results": [
+                {
+                    "binding_id": item["binding_id"],
+                    "preview_digest": item["preview_digest"],
+                    "decision": "relevant",
+                    "reason": "persistent design object",
+                }
+                for item in payload["windows"]
+            ]
+        }
+
+    state, identity, workspace, route, codex_root, _ = route_fixture(
+        tmp_path,
+        analyzer,
+    )
+    write_native_codex_turn(
+        codex_root / "preempted-history.jsonl",
+        Path(workspace.root_path),
+        "设计持久系统",
+        "采用事件驱动方案",
+        now_iso(),
+        summary="讨论持久系统的设计取舍。",
+    )
+    route.run_event(
+        workspace_event(identity, workspace),
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+
+    with pytest.raises(LeaseLostError, match="window_operation_active"):
+        route._drain_history_triage_batch(
+            identity,
+            workspace,
+            execution_guard=lambda: (_ for _ in ()).throw(
+                LeaseLostError("window_operation_active")
+            ),
+        )
+
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        triage_status, lease_owner, lease_token, lease_expires = (
+            connection.execute(
+                "SELECT triage_status, triage_lease_owner, "
+                "triage_lease_token, triage_lease_expires_at_epoch "
+                "FROM consumer_bindings "
+                "WHERE route_scope='design_thinking'"
+            ).fetchone()
+        )
+    assert triage_status == "pending"
+    assert (lease_owner, lease_token, lease_expires) == ("", "", 0)
+
+
 def test_design_admission_stage_survives_note_start_window_shortage(
     tmp_path: Path,
 ) -> None:
@@ -3009,6 +3245,9 @@ def test_low_confidence_design_candidate_stays_local_and_is_not_published(tmp_pa
 
     candidates = state.store.read_json(state.paths.runtime_design_thinking / "candidates.json", {"candidates": {}})
     assert candidates["candidates"]
+    candidate = next(iter(candidates["candidates"].values()))
+    assert candidate["source_refs"]
+    assert candidate["source_episode_refs"]
     assert not [item for item in state.list_resources() if item.resource_type == "design_evolution"]
     assert route.generated_proposals.list_pending() == []
 
@@ -3027,6 +3266,8 @@ def test_upload_disabled_keeps_formal_note_local_only_without_central_queue(tmp_
 
     resource = next(item for item in state.list_resources() if item.resource_type == "design_evolution")
     assert resource.source.metadata["proposal_state"] == "local_only"
+    assert resource.source.metadata["source_refs"]
+    assert resource.source.metadata["source_episode_refs"]
     assert route.generated_assets.read_local_head("design_thinking", resource.resource_id) is not None
     assert route.generated_proposals.list_pending() == []
     assert not (state.paths.queue / "route-hints" / "design_thinking.jsonl").exists()
@@ -3215,7 +3456,7 @@ def test_generic_window_activity_producer_emits_long_silence_once_per_period(mon
     assert captured[0].payload["active_operation_count"] == 0
 
 
-def test_long_silence_route_consumption_is_coalesced_per_workspace(
+def test_long_silence_route_consumption_dispatches_each_quiet_window(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
@@ -3268,14 +3509,245 @@ def test_long_silence_route_consumption_is_coalesced_per_workspace(
     results = sidecar._emit_long_silence_events(identity)
 
     assert len(results) == 2
-    assert len(dispatched) == 1
-    coalesced = next(
-        item
+    assert len(dispatched) == 2
+    assert len(set(dispatched)) == 2
+    assert all(item["claim_status"]["status"] == "completed" for item in results)
+    assert all(
+        "workspace_route_consumption_coalesced"
+        not in item["dispatch_result"]
         for item in results
-        if item["dispatch_result"].get(
-            "workspace_route_consumption_coalesced"
-        )
     )
-    assert coalesced["dispatch_result"]["status"] == "skipped"
-    assert coalesced["claim_status"]["status"] == "completed"
-    assert coalesced["dispatch_result"]["durable_cross_process_coalescing"] is True
+
+
+def test_design_projection_preemption_releases_only_resumed_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state, identity, workspace, route, _codex_root, _claude_root = route_fixture(
+        tmp_path,
+        lambda _payload: {},
+    )
+
+    class ReleaseRuntime:
+        def __init__(self) -> None:
+            self.released: list[list[str]] = []
+
+        def release_projection_batch(self, **value):
+            self.released.append(
+                [
+                    str(item["processing_unit_id"])
+                    for item in value["projections"]
+                ]
+            )
+            return {"status": "released"}
+
+    runtime = ReleaseRuntime()
+    route.conversation_runtime = runtime  # type: ignore[assignment]
+    processed_origins: list[str] = []
+
+    def process_origin(batch, **value):
+        value["execution_guard"]()
+        processed_origins.append(str(batch[0]["origin_window_id_hash"]))
+        return {
+            "processed": [str(batch[0]["processing_unit_id"])],
+            "deferred": [],
+            "continuations": [],
+            "failed": [],
+            "note_maintenance_waves": 1,
+            "note_maintenance_max_concurrency": 1,
+            "stop_refill": False,
+        }
+
+    monkeypatch.setattr(route, "_process_origin_projection_batch", process_origin)
+    exact_checks: list[str] = []
+
+    def authority_guard(*, origin_window_id_hash: str = "") -> None:
+        if origin_window_id_hash:
+            exact_checks.append(origin_window_id_hash)
+        if origin_window_id_hash == "window-a":
+            raise LeaseLostError("origin_window_became_active")
+
+    batch = [
+        {
+            "processing_unit_id": "unit-a",
+            "lease_token": "lease-a",
+            "activity_generation": 2,
+            "origin_window_id_hash": "window-a",
+        },
+        {
+            "processing_unit_id": "unit-b",
+            "lease_token": "lease-b",
+            "activity_generation": 3,
+            "origin_window_id_hash": "window-b",
+        },
+        {
+            "processing_unit_id": "unit-history",
+            "lease_token": "lease-history",
+            "activity_generation": 0,
+            "origin_window_id_hash": "window-active-but-conservative",
+        },
+    ]
+
+    result = route._process_claimed_projection_batch(
+        batch,
+        identity=identity,
+        workspace=workspace,
+        policies=state.get_policies(),
+        execution_guard=authority_guard,
+    )
+
+    assert runtime.released == [["unit-a"]]
+    assert processed_origins == ["window-b", "window-active-but-conservative"]
+    assert exact_checks == ["window-a", "window-b"]
+    assert result["released"][0]["processing_unit_id"] == "unit-a"
+    assert result["processed"] == ["unit-b", "unit-history"]
+
+
+def test_design_history_triage_forwards_window_selectors(
+    tmp_path: Path,
+) -> None:
+    _state, identity, workspace, route, _codex_root, _claude_root = route_fixture(
+        tmp_path,
+        lambda _payload: {},
+    )
+
+    class SelectorRuntime:
+        def __init__(self) -> None:
+            self.queries: list[tuple[str, dict[str, object]]] = []
+
+        def due_history_triage_work(self, **value):
+            self.queries.append(("due", value))
+            return {"status": "due", "due_count": 1, "pending_count": 1}
+
+        def claim_history_triage_batch(self, **value):
+            self.queries.append(("claim", value))
+            return []
+
+    runtime = SelectorRuntime()
+    route.conversation_runtime = runtime  # type: ignore[assignment]
+    result = route._drain_history_triage_batch(
+        identity,
+        workspace,
+        execution_guard=lambda **_kwargs: None,
+        origin_window_id_hash="window-b",
+        excluded_origin_window_id_hashes=("window-a",),
+    )
+
+    assert result["reason"] == "history_triage_claim_race"
+    assert [kind for kind, _value in runtime.queries] == ["due", "claim"]
+    assert all(
+        value["origin_window_id_hash"] == "window-b"
+        and value["excluded_origin_window_id_hashes"] == ("window-a",)
+        for _kind, value in runtime.queries
+    )
+
+
+def test_design_history_triage_releases_only_window_resumed_after_llm(
+    tmp_path: Path,
+) -> None:
+    resumed_after_llm = False
+
+    def analyzer(payload):
+        nonlocal resumed_after_llm
+        assert payload["task"] == "triage_design_history_windows"
+        if any(
+            item["binding_id"] == "binding-a" for item in payload["windows"]
+        ):
+            resumed_after_llm = True
+        return {
+            "results": [
+                {
+                    "binding_id": item["binding_id"],
+                    "preview_digest": item["preview_digest"],
+                    "decision": "relevant",
+                    "reason": "persistent design object",
+                }
+                for item in payload["windows"]
+            ]
+        }
+
+    _state, identity, workspace, route, _codex_root, _claude_root = route_fixture(
+        tmp_path,
+        analyzer,
+    )
+    route.llm = DesignThinkingLLM(analyzer=analyzer)
+
+    class WindowTriageRuntime:
+        def __init__(self) -> None:
+            self.committed: list[str] = []
+            self.released: list[str] = []
+            self.batch = [
+                {
+                    "binding_id": "binding-a",
+                    "preview_digest": "digest-a",
+                    "preview": {},
+                    "lease_token": "lease-a",
+                    "activity_generation": 2,
+                    "origin_window_id_hash": "window-a",
+                },
+                {
+                    "binding_id": "binding-b",
+                    "preview_digest": "digest-b",
+                    "preview": {},
+                    "lease_token": "lease-b",
+                    "activity_generation": 3,
+                    "origin_window_id_hash": "window-b",
+                },
+                {
+                    "binding_id": "binding-history",
+                    "preview_digest": "digest-history",
+                    "preview": {},
+                    "lease_token": "lease-history",
+                    "activity_generation": 0,
+                    "origin_window_id_hash": "window-a",
+                },
+            ]
+
+        def due_history_triage_work(self, **_value):
+            return {
+                "status": "due",
+                "due_count": len(self.batch),
+                "pending_count": len(self.batch),
+            }
+
+        def claim_history_triage_batch(self, **_value):
+            return list(self.batch)
+
+        def commit_history_triage(self, **value):
+            self.committed.append(str(value["binding_id"]))
+            return {"status": "relevant", "binding_id": value["binding_id"]}
+
+        def continue_history_triage(self, **value):
+            self.released.append(str(value["binding_id"]))
+
+    runtime = WindowTriageRuntime()
+    route.conversation_runtime = runtime  # type: ignore[assignment]
+    exact_checks: list[str] = []
+
+    def authority_guard(*, origin_window_id_hash: str = "") -> None:
+        if not origin_window_id_hash:
+            return
+        exact_checks.append(origin_window_id_hash)
+        if resumed_after_llm and origin_window_id_hash == "window-a":
+            raise LeaseLostError("origin_window_became_active")
+
+    result = route._drain_history_triage_batch(
+        identity,
+        workspace,
+        execution_guard=authority_guard,
+    )
+
+    assert runtime.released == ["binding-a"]
+    assert runtime.committed == ["binding-b", "binding-history"]
+    assert exact_checks.count("window-a") == 2
+    assert exact_checks.count("window-b") == 2
+    assert result["released"] == [
+        {
+            "binding_id": "binding-a",
+            "origin_window_id_hash": "window-a",
+        }
+    ]
+    assert [item["binding_id"] for item in result["processed"]] == [
+        "binding-b",
+        "binding-history",
+    ]

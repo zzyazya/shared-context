@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import socket
 import subprocess
+import threading
+import time
 from pathlib import Path
 
+import pytest
+
+from shared_context.contracts.auth import AuthManager
 from shared_context.contracts.config import ensure_local_config, load_local_config
 from shared_context.service_manager import (
     DEFAULT_SIDECAR_PORT,
@@ -19,16 +25,31 @@ from shared_context.service_manager import (
     probe_service_contract,
     service_contract_mismatches,
     service_creation_flags,
+    service_launch_lock_path,
+    service_owner_lock_path,
     service_record_path,
     service_status,
     start_all,
     service_startupinfo,
     start_service,
+    stop_all,
     stop_service,
     wait_for_service_ready,
 )
 from shared_context.contracts.paths import ContextPaths
-from shared_context.contracts.storage import JsonStore
+from shared_context.contracts.service_identity import (
+    SERVICE_INSTANCE_ID_ENV,
+    normalize_service_instance_id,
+)
+from shared_context.contracts.service_control import (
+    CONTROL_SHUTDOWN_PATH,
+    SERVICE_SHUTDOWN_REQUEST_SCHEMA,
+    shutdown_response_payload,
+)
+from shared_context.contracts.storage import JsonStore, ProcessFileLock
+
+
+TEST_SERVICE_INSTANCE_ID = "A" * 43
 
 
 def _occupy_port(host: str, port: int = 0) -> socket.socket:
@@ -199,6 +220,7 @@ def test_alive_service_without_launch_contract_requires_restart(
             "pid": 4242,
             "host": "127.0.0.1",
             "port": 8765,
+            "service_instance_id": TEST_SERVICE_INSTANCE_ID,
         },
     )
     monkeypatch.setattr(service_manager, "process_alive", lambda _pid: True)
@@ -233,13 +255,43 @@ def test_runtime_contract_rejects_old_design_read_response_schemas() -> None:
         }
 
 
-def test_runtime_contract_requires_exact_schema_map_and_v2_build() -> None:
+@pytest.mark.parametrize(
+    ("mode", "schema_key"),
+    [
+        ("sidecar", "assist_runtime"),
+        ("sidecar", "hook_governance_ingress"),
+        ("sidecar", "public_project_work_progress"),
+        ("sidecar", "assist_public_project_work_delta_request"),
+        ("sidecar", "assist_public_project_work_delta_response"),
+        ("sidecar", "work_view_token"),
+        ("sidecar", "public_work_continuation"),
+        ("sidecar", "service_shutdown_request"),
+        ("sidecar", "service_shutdown_response"),
+        ("broker", "public_project_work_control"),
+        ("broker", "assist_public_project_work_delta_response"),
+        ("broker", "service_shutdown_request"),
+        ("broker", "service_shutdown_response"),
+    ],
+)
+def test_runtime_contract_rejects_missing_final_demo_schema(
+    mode: str,
+    schema_key: str,
+) -> None:
+    incomplete = expected_service_contract(mode)
+    incomplete["schema_versions"].pop(schema_key)
+
+    assert service_contract_mismatches(mode, incomplete) == [
+        f"schema_versions.{schema_key}"
+    ]
+
+
+def test_runtime_contract_requires_exact_schema_map_and_v4_build() -> None:
     for mode in ("broker", "sidecar"):
         current = expected_service_contract(mode)
-        assert current["build_contract"] == "shared_context_clean_cutover.v2"
+        assert current["build_contract"] == "shared_context_clean_cutover.v4"
 
         old_build = dict(current)
-        old_build["build_contract"] = "shared_context_clean_cutover.v1"
+        old_build["build_contract"] = "shared_context_clean_cutover.v2"
         assert service_contract_mismatches(mode, old_build) == [
             "build_contract"
         ]
@@ -267,6 +319,7 @@ def test_alive_service_with_old_runtime_contract_is_not_already_running(
             "pid": 4242,
             "host": "127.0.0.1",
             "port": 8766,
+            "service_instance_id": TEST_SERVICE_INSTANCE_ID,
             "launch_contract": expected_service_contract("broker"),
         },
     )
@@ -303,6 +356,7 @@ def test_current_alive_service_is_reported_as_already_running(
             "pid": 4242,
             "host": "127.0.0.1",
             "port": 8765,
+            "service_instance_id": TEST_SERVICE_INSTANCE_ID,
             "launch_contract": expected_service_contract("sidecar"),
         },
     )
@@ -316,6 +370,305 @@ def test_current_alive_service_is_reported_as_already_running(
     result = start_service("sidecar", home=paths.root, team_home=paths.team_root)
 
     assert result["status"] == "already_running"
+
+
+def test_concurrent_sidecar_start_has_one_launch_owner_and_one_spawn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared_context import service_manager
+
+    home = tmp_path / "home"
+    paths = ContextPaths(home, tmp_path / "team")
+    _ensure_isolated_local_config(paths, tmp_path)
+    spawn_lock = threading.Lock()
+    spawned_pids: list[int] = []
+
+    class Process:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+    def popen(*_args, **_kwargs):
+        with spawn_lock:
+            pid = 5100 + len(spawned_pids)
+            spawned_pids.append(pid)
+        # Keep the record absent long enough for an unlocked peer to enter
+        # the check/select/spawn window.
+        time.sleep(0.15)
+        return Process(pid)
+
+    monkeypatch.setattr(service_manager.subprocess, "Popen", popen)
+    monkeypatch.setattr(service_manager, "port_available", lambda *_args: True)
+    monkeypatch.setattr(
+        service_manager,
+        "wait_for_service_ready",
+        lambda *_args, **_kwargs: True,
+    )
+    monkeypatch.setattr(
+        service_manager,
+        "process_alive",
+        lambda pid: int(pid) in spawned_pids,
+    )
+    monkeypatch.setattr(
+        service_manager,
+        "probe_service_contract",
+        lambda *_args, **_kwargs: {"status": "ok"},
+    )
+
+    def start(_: int) -> dict[str, object]:
+        return start_service(
+            "sidecar",
+            host="127.0.0.1",
+            port=18791,
+            home=paths.root,
+            team_home=paths.team_root,
+            auto_port=False,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(start, range(2)))
+
+    assert len(spawned_pids) == 1
+    assert {str(item["status"]) for item in results} == {
+        "started",
+        "already_running",
+    }
+    launch_path = service_launch_lock_path(paths, "sidecar")
+    assert launch_path.exists()
+    replacement = ProcessFileLock(launch_path)
+    replacement.acquire(timeout=0.0)
+    replacement.release()
+
+
+def test_concurrent_broker_start_has_one_launch_owner_and_one_spawn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared_context import service_manager
+
+    paths = ContextPaths(tmp_path / "home", tmp_path / "team")
+    spawned_pids: list[int] = []
+    spawn_lock = threading.Lock()
+
+    class Process:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+    def popen(*_args, **_kwargs):
+        with spawn_lock:
+            pid = 6100 + len(spawned_pids)
+            spawned_pids.append(pid)
+        time.sleep(0.15)
+        return Process(pid)
+
+    monkeypatch.setattr(service_manager.subprocess, "Popen", popen)
+    monkeypatch.setattr(service_manager, "port_available", lambda *_args: True)
+    monkeypatch.setattr(
+        service_manager,
+        "wait_for_service_ready",
+        lambda *_args, **_kwargs: True,
+    )
+    monkeypatch.setattr(
+        service_manager,
+        "process_alive",
+        lambda pid: int(pid) in spawned_pids,
+    )
+    monkeypatch.setattr(
+        service_manager,
+        "probe_service_contract",
+        lambda *_args, **_kwargs: {"status": "ok"},
+    )
+
+    def start(_: int) -> dict[str, object]:
+        return start_service(
+            "broker",
+            host="127.0.0.1",
+            port=18792,
+            home=paths.root,
+            team_home=paths.team_root,
+            auto_port=False,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(start, range(2)))
+
+    assert len(spawned_pids) == 1
+    assert {str(item["status"]) for item in results} == {
+        "started",
+        "already_running",
+    }
+    launch_path = service_launch_lock_path(paths, "broker")
+    assert launch_path.exists()
+    replacement = ProcessFileLock(launch_path)
+    replacement.acquire(timeout=0.0)
+    replacement.release()
+
+
+def test_sidecar_process_owner_and_explicit_token_are_single_authorities(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared_context.plugin.http_server import make_sidecar_server
+
+    home = tmp_path / "home"
+    team = tmp_path / "team"
+    paths = ContextPaths(home, team)
+    monkeypatch.setenv("SHARED_CONTEXT_HTTP_TOKEN", "conflicting-env-token")
+
+    server = make_sidecar_server(
+        "127.0.0.1",
+        0,
+        home,
+        team,
+        token="explicit-service-token",
+    )
+    try:
+        assert server.auth_manager.get_or_create_token() == (
+            "explicit-service-token"
+        )
+        assert AuthManager(paths).get_or_create_token() == (
+            "explicit-service-token"
+        )
+        with pytest.raises(RuntimeError, match="sidecar_process_owner_active"):
+            make_sidecar_server(
+                "127.0.0.1",
+                0,
+                home,
+                team,
+                token="different-token",
+            )
+        assert AuthManager(paths).get_or_create_token() == (
+            "explicit-service-token"
+        )
+    finally:
+        server.server_close()
+
+    replacement = make_sidecar_server(
+        "127.0.0.1",
+        0,
+        home,
+        team,
+        token="replacement-service-token",
+    )
+    try:
+        assert replacement.auth_manager.get_or_create_token() == (
+            "replacement-service-token"
+        )
+    finally:
+        replacement.server_close()
+
+
+def test_sidecar_owner_is_held_until_all_owned_workers_stop(
+    tmp_path: Path,
+) -> None:
+    from shared_context.plugin.http_server import SidecarHTTPServer
+
+    paths = ContextPaths(tmp_path / "home", tmp_path / "team")
+    owner_path = service_owner_lock_path(paths, "sidecar")
+    owner_lock = ProcessFileLock(owner_path)
+    owner_lock.acquire(timeout=0.0)
+    ingress_stopped = threading.Event()
+    background_stopped = threading.Event()
+
+    class BlockingIngress:
+        def close(self, timeout_seconds: float = 1.0) -> bool:
+            del timeout_seconds
+            return False
+
+        def wait_closed(self) -> None:
+            assert ingress_stopped.wait(timeout=3.0)
+
+    def background_worker() -> None:
+        assert background_stopped.wait(timeout=3.0)
+
+    server = SidecarHTTPServer(("127.0.0.1", 0), object)
+    server.hook_ingress = BlockingIngress()  # type: ignore[assignment]
+    server.process_owner_lock = owner_lock
+    worker = threading.Thread(target=background_worker, daemon=True)
+    server.owned_worker_threads.append(worker)
+    worker.start()
+
+    server.server_close()
+
+    contender = ProcessFileLock(owner_path)
+    with pytest.raises(TimeoutError, match="lock timeout"):
+        contender.acquire(timeout=0.0)
+    ingress_stopped.set()
+    time.sleep(0.05)
+    with pytest.raises(TimeoutError, match="lock timeout"):
+        contender.acquire(timeout=0.0)
+    background_stopped.set()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        try:
+            contender.acquire(timeout=0.0)
+        except TimeoutError:
+            time.sleep(0.01)
+        else:
+            break
+    else:
+        pytest.fail("owner lock was not released after workers stopped")
+    contender.release()
+    assert owner_path.exists()
+
+
+def test_sidecar_bind_failure_holds_owner_until_ingress_worker_stops(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared_context.plugin import http_server
+
+    home = tmp_path / "home"
+    team = tmp_path / "team"
+    paths = ContextPaths(home, team)
+    owner_path = service_owner_lock_path(paths, "sidecar")
+    ingress_stopped = threading.Event()
+    close_called = threading.Event()
+
+    class BlockingIngress:
+        def __init__(self, _sidecar: object) -> None:
+            pass
+
+        def close(self, timeout_seconds: float = 1.0) -> bool:
+            del timeout_seconds
+            close_called.set()
+            return False
+
+        def wait_closed(self) -> None:
+            assert ingress_stopped.wait(timeout=3.0)
+
+    def fail_bind(*_args: object, **_kwargs: object) -> object:
+        raise OSError("deterministic_bind_failure")
+
+    monkeypatch.setattr(http_server, "PersistentHookIngress", BlockingIngress)
+    monkeypatch.setattr(http_server, "SidecarHTTPServer", fail_bind)
+
+    with pytest.raises(OSError, match="deterministic_bind_failure"):
+        http_server.make_sidecar_server(
+            "127.0.0.1",
+            0,
+            home,
+            team,
+            token="bind-failure-token",
+        )
+
+    assert close_called.is_set()
+    contender = ProcessFileLock(owner_path)
+    with pytest.raises(TimeoutError, match="lock timeout"):
+        contender.acquire(timeout=0.0)
+
+    ingress_stopped.set()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        try:
+            contender.acquire(timeout=0.0)
+        except TimeoutError:
+            time.sleep(0.01)
+        else:
+            break
+    else:
+        pytest.fail("owner lock was not released after ingress stopped")
+    contender.release()
 
 
 def test_start_all_does_not_launch_sidecar_until_broker_contract_is_ready(
@@ -412,3 +765,440 @@ def test_http_probe_rejects_a_different_service_contract(
     assert rejected["status"] == "mismatch"
     assert "service" in rejected["mismatches"]
     assert "service_contract" in rejected["mismatches"]
+
+
+def test_http_probe_binds_contract_to_expected_instance_and_pid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared_context import service_manager
+
+    paths = ContextPaths(tmp_path / "home", tmp_path / "team")
+    payload = {
+        **expected_service_contract("sidecar"),
+        "status": "ok",
+        "service_instance_id": TEST_SERVICE_INSTANCE_ID,
+        "service_pid": 4242,
+    }
+    monkeypatch.setattr(
+        service_manager,
+        "get_json",
+        lambda *_args, **_kwargs: payload,
+    )
+
+    accepted = probe_service_contract(
+        "sidecar",
+        "127.0.0.1",
+        8765,
+        paths,
+        token="valid-bearer",
+        expected_service_instance_id=TEST_SERVICE_INSTANCE_ID,
+        expected_pid=4242,
+    )
+    wrong_instance = probe_service_contract(
+        "sidecar",
+        "127.0.0.1",
+        8765,
+        paths,
+        token="valid-bearer",
+        expected_service_instance_id="B" * 43,
+        expected_pid=4242,
+    )
+    wrong_pid = probe_service_contract(
+        "sidecar",
+        "127.0.0.1",
+        8765,
+        paths,
+        token="valid-bearer",
+        expected_service_instance_id=TEST_SERVICE_INSTANCE_ID,
+        expected_pid=4343,
+    )
+
+    assert accepted["status"] == "ok"
+    assert wrong_instance["mismatches"] == ["service_instance_id"]
+    assert wrong_pid["mismatches"] == ["service_pid"]
+
+
+def test_stop_keeps_record_when_authenticated_shutdown_request_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared_context import service_manager
+
+    paths = ContextPaths(tmp_path / "home", tmp_path / "team")
+    record_path = service_record_path(paths, "sidecar")
+    JsonStore(paths).write_json(
+        record_path,
+        {
+            "mode": "sidecar",
+            "pid": 4242,
+            "host": "127.0.0.1",
+            "port": 8765,
+            "service_instance_id": TEST_SERVICE_INSTANCE_ID,
+            "launch_contract": expected_service_contract("sidecar"),
+        },
+    )
+    monkeypatch.setattr(service_manager, "process_alive", lambda _pid: True)
+    monkeypatch.setattr(
+        service_manager,
+        "post_json",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            TimeoutError("shutdown_response_timeout")
+        ),
+    )
+
+    result = stop_service(
+        "sidecar",
+        home=paths.root,
+        team_home=paths.team_root,
+    )
+
+    assert result["status"] == "unverified"
+    assert result["reason"] == "service_shutdown_request_failed"
+    assert result["record_retained"] is True
+    assert record_path.is_file()
+
+
+def test_stop_serializes_with_start_and_retains_record_on_lock_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared_context import service_manager
+
+    paths = ContextPaths(tmp_path / "home", tmp_path / "team")
+    record_path = service_record_path(paths, "sidecar")
+    JsonStore(paths).write_json(
+        record_path,
+        {
+            "mode": "sidecar",
+            "pid": 4242,
+            "host": "127.0.0.1",
+            "port": 8765,
+            "service_instance_id": TEST_SERVICE_INSTANCE_ID,
+            "launch_contract": expected_service_contract("sidecar"),
+        },
+    )
+    launch_lock = ProcessFileLock(
+        service_launch_lock_path(paths, "sidecar")
+    )
+    launch_lock.acquire(timeout=0.0)
+    monkeypatch.setattr(
+        service_manager,
+        "SERVICE_LAUNCH_LOCK_TIMEOUT_SECONDS",
+        0.0,
+    )
+    monkeypatch.setattr(
+        service_manager,
+        "post_json",
+        lambda *_args, **_kwargs: pytest.fail(
+            "shutdown_must_not_race_active_start"
+        ),
+    )
+    try:
+        result = stop_service(
+            "sidecar",
+            home=paths.root,
+            team_home=paths.team_root,
+        )
+    finally:
+        launch_lock.release()
+
+    assert result["status"] == "unverified"
+    assert result["reason"] == "service_stop_lock_timeout"
+    assert result["record_retained"] is True
+    assert record_path.is_file()
+
+
+def test_stop_posts_exact_control_request_and_waits_for_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared_context import service_manager
+
+    paths = ContextPaths(tmp_path / "home", tmp_path / "team")
+    record_path = service_record_path(paths, "broker")
+    JsonStore(paths).write_json(
+        record_path,
+        {
+            "mode": "broker",
+            "pid": 4242,
+            "host": "127.0.0.1",
+            "port": 8766,
+            "service_instance_id": TEST_SERVICE_INSTANCE_ID,
+            "launch_contract": expected_service_contract("broker"),
+        },
+    )
+    alive = {"value": True}
+    requests: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        service_manager,
+        "process_alive",
+        lambda _pid: alive["value"],
+    )
+
+    def post(url: str, payload: dict, **kwargs):
+        requests.append({"url": url, "payload": payload, **kwargs})
+        alive["value"] = False
+        return shutdown_response_payload(
+            service="shared-context-broker",
+            service_instance_id=TEST_SERVICE_INSTANCE_ID,
+            service_pid=4242,
+        )
+
+    monkeypatch.setattr(service_manager, "post_json", post)
+    monkeypatch.setattr(
+        service_manager,
+        "service_probe_token",
+        lambda *_args, **_kwargs: "valid-bearer",
+    )
+
+    result = stop_service(
+        "broker",
+        home=paths.root,
+        team_home=paths.team_root,
+    )
+
+    assert result == {"status": "stopped", "mode": "broker", "pid": 4242}
+    assert requests == [
+        {
+            "url": f"http://127.0.0.1:8766{CONTROL_SHUTDOWN_PATH}",
+            "payload": {
+                "schema": SERVICE_SHUTDOWN_REQUEST_SCHEMA,
+                "service": "shared-context-broker",
+                "service_instance_id": TEST_SERVICE_INSTANCE_ID,
+                "service_pid": 4242,
+            },
+            "token": "valid-bearer",
+                "timeout": 5.0,
+        }
+    ]
+    assert not record_path.exists()
+
+
+def test_stop_timeout_never_kills_pid_and_retains_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared_context import service_manager
+
+    paths = ContextPaths(tmp_path / "home", tmp_path / "team")
+    record_path = service_record_path(paths, "sidecar")
+    JsonStore(paths).write_json(
+        record_path,
+        {
+            "mode": "sidecar",
+            "pid": 4242,
+            "host": "127.0.0.1",
+            "port": 8765,
+            "service_instance_id": TEST_SERVICE_INSTANCE_ID,
+            "launch_contract": expected_service_contract("sidecar"),
+        },
+    )
+    monkeypatch.setattr(service_manager, "process_alive", lambda _pid: True)
+    monkeypatch.setattr(
+        service_manager,
+        "post_json",
+        lambda *_args, **_kwargs: shutdown_response_payload(
+            service="shared-context-sidecar",
+            service_instance_id=TEST_SERVICE_INSTANCE_ID,
+            service_pid=4242,
+        ),
+    )
+
+    result = stop_service(
+        "sidecar",
+        home=paths.root,
+        team_home=paths.team_root,
+        timeout=0,
+    )
+
+    assert result["status"] == "failed"
+    assert result["reason"] == "service_shutdown_timeout"
+    assert result["record_retained"] is True
+    assert record_path.is_file()
+
+
+def test_stop_rejects_non_exact_shutdown_response_and_retains_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared_context import service_manager
+
+    paths = ContextPaths(tmp_path / "home", tmp_path / "team")
+    record_path = service_record_path(paths, "sidecar")
+    JsonStore(paths).write_json(
+        record_path,
+        {
+            "mode": "sidecar",
+            "pid": 4242,
+            "host": "127.0.0.1",
+            "port": 8765,
+            "service_instance_id": TEST_SERVICE_INSTANCE_ID,
+            "launch_contract": expected_service_contract("sidecar"),
+        },
+    )
+    monkeypatch.setattr(service_manager, "process_alive", lambda _pid: True)
+    monkeypatch.setattr(
+        service_manager,
+        "post_json",
+        lambda *_args, **_kwargs: {
+            **shutdown_response_payload(
+                service="shared-context-sidecar",
+                service_instance_id=TEST_SERVICE_INSTANCE_ID,
+                service_pid=4242,
+            ),
+            "legacy_fallback": True,
+        },
+    )
+
+    result = stop_service(
+        "sidecar",
+        home=paths.root,
+        team_home=paths.team_root,
+    )
+
+    assert result["status"] == "unverified"
+    assert result["reason"] == "service_shutdown_response_invalid"
+    assert result["record_retained"] is True
+    assert record_path.is_file()
+
+
+def test_corrupt_pid_record_is_retained_as_unverified(
+    tmp_path: Path,
+) -> None:
+    paths = ContextPaths(tmp_path / "home", tmp_path / "team")
+    record_path = service_record_path(paths, "broker")
+    JsonStore(paths).write_json(
+        record_path,
+        {
+            "mode": "broker",
+            "pid": "not-a-pid",
+            "service_instance_id": TEST_SERVICE_INSTANCE_ID,
+        },
+    )
+
+    status = service_status("broker", paths.root, paths.team_root)
+    stopped = stop_service("broker", paths.root, paths.team_root)
+
+    assert status["status"] == "restart_required"
+    assert status["reason"] == "service_record_pid_invalid"
+    assert stopped["status"] == "unverified"
+    assert record_path.is_file()
+
+
+def test_stop_all_propagates_an_unverified_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared_context import service_manager
+
+    results = iter(
+        (
+            {
+                "status": "unverified",
+                "mode": "sidecar",
+                "record_retained": True,
+            },
+            {"status": "stopped", "mode": "broker"},
+        )
+    )
+    monkeypatch.setattr(
+        service_manager,
+        "stop_service",
+        lambda *_args, **_kwargs: next(results),
+    )
+
+    result = stop_all()
+
+    assert result["status"] == "blocked"
+    assert result["reason"] == "one_or_more_services_not_confirmed_stopped"
+
+
+def test_failed_start_uses_popen_handle_and_removes_its_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared_context import service_manager
+
+    paths = ContextPaths(tmp_path / "home", tmp_path / "team")
+    _ensure_isolated_local_config(paths, tmp_path)
+    captured_env: dict[str, str] = {}
+
+    class Process:
+        pid = 5151
+
+        def __init__(self) -> None:
+            self.running = True
+            self.terminated = False
+            self.killed = False
+
+        def poll(self):
+            return None if self.running else 0
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self.running = False
+
+        def kill(self) -> None:
+            self.killed = True
+            self.running = False
+
+        def wait(self, timeout: float):
+            del timeout
+            return 0
+
+    process = Process()
+
+    def popen(*_args, **kwargs):
+        captured_env.update(kwargs["env"])
+        return process
+
+    monkeypatch.setattr(service_manager.subprocess, "Popen", popen)
+    monkeypatch.setattr(service_manager, "port_available", lambda *_args: True)
+    monkeypatch.setattr(
+        service_manager,
+        "wait_for_service_ready",
+        lambda *_args, **_kwargs: False,
+    )
+    result = start_service(
+        "sidecar",
+        host="127.0.0.1",
+        port=18799,
+        home=paths.root,
+        team_home=paths.team_root,
+        auto_port=False,
+    )
+
+    assert result["status"] == "failed"
+    assert process.terminated is True
+    assert process.killed is False
+    assert normalize_service_instance_id(
+        captured_env[SERVICE_INSTANCE_ID_ENV]
+    )
+    assert not service_record_path(paths, "sidecar").exists()
+
+
+def test_failed_start_record_cleanup_is_pid_and_instance_cas(
+    tmp_path: Path,
+) -> None:
+    from shared_context import service_manager
+
+    paths = ContextPaths(tmp_path / "home", tmp_path / "team")
+    record_path = service_record_path(paths, "broker")
+    JsonStore(paths).write_json(
+        record_path,
+        {
+            "mode": "broker",
+            "pid": 7002,
+            "service_instance_id": "B" * 43,
+        },
+    )
+
+    removed = service_manager.remove_service_record_if_owned(
+        paths,
+        "broker",
+        expected_pid=7001,
+        expected_service_instance_id="A" * 43,
+    )
+
+    assert removed is False
+    assert JsonStore(paths).read_json(record_path, {})["pid"] == 7002

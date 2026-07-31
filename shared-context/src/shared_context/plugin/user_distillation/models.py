@@ -10,7 +10,8 @@ from ...contracts.user_knowledge import (
     WORK_DOMAINS,
     USER_SCOPE_APPLICATION_LIMIT,
 )
-from ...contracts.utils import now_iso, sha256_text
+from ...contracts.text_quality import require_clean_canonical_text
+from ...contracts.utils import now_iso, sha256_text, to_plain
 
 
 ADMISSION_STATES = frozenset({"admitted_work_candidate", "unbound_work_candidate", "rejected"})
@@ -218,6 +219,7 @@ class EvidenceClaim:
     claim_basis: str
     cluster_id: str
     episode_id: str
+    episode_boundary_ref: str
     episode_slice_ref: str
     source_ref_id: str
     source_generation: int
@@ -259,6 +261,7 @@ class EvidenceClaim:
             or not self.source_hmac_digest
             or not self.cluster_id
             or not self.episode_id
+            or not self.episode_boundary_ref
             or not self.episode_slice_ref
         ):
             raise ValueError("evidence_contract_incomplete")
@@ -307,6 +310,10 @@ class KnowledgeCardDraft:
         return sha256_text(self.content_body)
 
     def validate(self) -> None:
+        require_clean_canonical_text(
+            to_plain(self),
+            error_prefix="user_card_text_quality_invalid",
+        )
         if self.resource_type not in CARD_TYPES:
             raise ValueError("invalid_card_type")
         if self.work_domain not in WORK_DOMAINS:

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hmac
-import os
 import secrets
 from pathlib import Path
 
@@ -16,9 +15,6 @@ class AuthManager:
         self.auth_file = self.paths.root / "auth.json"
 
     def get_or_create_token(self) -> str:
-        env_token = os.environ.get("SHARED_CONTEXT_HTTP_TOKEN", "").strip()
-        if env_token:
-            return env_token
         with self.store.lock():
             data = self.store.read_json(self.auth_file, {})
             token = str(data.get("token", "")).strip()
@@ -27,6 +23,18 @@ class AuthManager:
             token = secrets.token_urlsafe(32)
             self.store.write_json(self.auth_file, {"token": token})
         return token
+
+    def configure_token(self, token: str) -> str:
+        """Persist the explicit service token as the sole runtime authority."""
+
+        normalized = str(token).strip()
+        if not normalized or "\r" in normalized or "\n" in normalized:
+            raise ValueError("service_token_invalid")
+        with self.store.lock():
+            data = self.store.read_json(self.auth_file, {})
+            if str(data.get("token", "")).strip() != normalized:
+                self.store.write_json(self.auth_file, {"token": normalized})
+        return normalized
 
     def verify_header(self, header_value: str) -> bool:
         token = self.get_or_create_token()

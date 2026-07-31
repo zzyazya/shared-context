@@ -400,14 +400,14 @@ def test_artifact_steward_is_async_durable_and_updates_exact_view_projection(
         return {
             "schema_version": "central_steward.v2",
             "summary": "GOVERNED_NEEDLE reusable release workflow",
-            "tags": ["release-workflow"],
-            "intents": ["prepare-release"],
-            "examples": ["Prepare a safe release"],
+            "tags": ["GOVERNED_TAG_NEEDLE"],
+            "intents": ["GOVERNED_INTENT_NEEDLE"],
+            "examples": ["GOVERNED_EXAMPLE_NEEDLE"],
             "view_route": "capabilities",
             "reason": "Reusable across projects.",
-            "recommend_reason": "Use for release preparation.",
-            "applicability": ["software releases"],
-            "anti_applicability": ["personal notes"],
+            "recommend_reason": "GOVERNED_RECOMMEND_NEEDLE",
+            "applicability": ["GOVERNED_APPLICABILITY_NEEDLE"],
+            "anti_applicability": ["GOVERNED_ANTI_APPLICABILITY_NEEDLE"],
             "risk_flags": ["sensitive_content_detected"],
             "confidence": 0.9,
             "maintenance_actions": [],
@@ -437,7 +437,7 @@ def test_artifact_steward_is_async_durable_and_updates_exact_view_projection(
         actor,
     )
     assert visible is not None
-    assert visible["content_index"]["tags"] == ["release-workflow"]
+    assert visible["content_index"]["tags"] == ["GOVERNED_TAG_NEEDLE"]
     assert visible["source"]["metadata"]["central_directory_class"] == "capabilities"
     blocked = registry.select_current_read_binding(
         str(view["canonical_view_id"]),
@@ -451,13 +451,22 @@ def test_artifact_steward_is_async_durable_and_updates_exact_view_projection(
     assert blocked.reason.startswith(
         "artifact_read_blocked_by_central_risk"
     )
-    searched = registry.search_resources(
-        actor,
-        query="GOVERNED_NEEDLE",
+    governed_queries = (
+        "GOVERNED_NEEDLE",
+        "GOVERNED_TAG_NEEDLE",
+        "GOVERNED_INTENT_NEEDLE",
+        "GOVERNED_EXAMPLE_NEEDLE",
+        "capabilities",
+        "GOVERNED_RECOMMEND_NEEDLE",
+        "GOVERNED_APPLICABILITY_NEEDLE",
+        "GOVERNED_ANTI_APPLICABILITY_NEEDLE",
+        "sensitive_content_detected",
     )
-    assert [item["resource_id"] for item in searched["resources"]] == [
-        str(view["canonical_view_id"])
-    ]
+    for governed_query in governed_queries:
+        searched = registry.search_resources(actor, query=governed_query)
+        assert [item["resource_id"] for item in searched["resources"]] == [
+            str(view["canonical_view_id"])
+        ], governed_query
     source_recall = registry.search_resources(
         actor,
         query="Original manifest title",

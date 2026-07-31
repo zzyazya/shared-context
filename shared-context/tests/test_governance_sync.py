@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 from urllib.error import URLError
 
 import pytest
@@ -8,6 +9,11 @@ import pytest
 from shared_context.contracts.governance import (
     AuthenticatedPrincipal,
     GovernedScopeDirectory,
+)
+from shared_context.contracts.http_client import (
+    RequestBudget,
+    RequestBudgetExceeded,
+    request_budget_scope,
 )
 from shared_context.contracts.models import Identity, LocalPolicies
 from shared_context.contracts.paths import ContextPaths
@@ -188,6 +194,100 @@ def test_artifact_not_ready_receipt_queries_and_tracks_current_status(
     assert registry.receipts == []
 
 
+def test_target_artifact_sync_does_not_advance_unrelated_command(
+    tmp_path: Path,
+) -> None:
+    commands = {
+        command_id: {
+            "command_id": command_id,
+            "command_sequence": command_sequence,
+            "command_payload_hash": "sha256:" + marker * 64,
+            "local_artifact_id": f"artifact-{command_id}",
+            "operation": "publish_manifest",
+            "status": "queued",
+        }
+        for command_id, command_sequence, marker in (
+            ("target-late", 2, "a"),
+            ("target-early", 1, "b"),
+            ("other-command", 3, "c"),
+        )
+    }
+
+    class Central:
+        submitted: list[str] = []
+
+        def submit_artifact_command(self, command):
+            self.submitted.append(command["command_id"])
+            return {"status": "queued"}
+
+        def artifact_command_receipt(self, _command_id):
+            return {"status": "not_ready"}
+
+        def artifact_command_status(self, command_id):
+            return dict(commands[command_id])
+
+        def pending_artifact_grant_directives(self):
+            return {"items": []}
+
+    class Registry:
+        def get_command(self, command_id):
+            return dict(commands[command_id])
+
+        def list_commands(self, _statuses):
+            raise AssertionError("target sync must not scan unrelated commands")
+
+        def update_command_status(self, *_args):
+            return None
+
+        def apply_terminal_receipt(self, _receipt):
+            raise AssertionError("no terminal receipt expected")
+
+    central = Central()
+    service, _ = build_sync(tmp_path, central)
+    service.artifact_registry = Registry()  # type: ignore[assignment]
+
+    result = service.sync_artifact_commands_once(
+        Identity(
+            user_id="gz1270",
+            local_device_id="endpoint-a",
+            team_id="team-a",
+        ),
+        ["target-late", "target-early"],
+    )
+
+    assert result["status"] == "ok"
+    assert result["artifact"]["pending_count"] == 2
+    assert result["artifact"]["targeted_command_sync"] is True
+    assert central.submitted == ["target-early", "target-late"]
+    assert commands["other-command"]["status"] == "queued"
+
+
+def test_target_artifact_sync_lock_wait_uses_request_deadline(
+    tmp_path: Path,
+) -> None:
+    service, _ = build_sync(tmp_path, object())
+    assert service._sync_lock.acquire(blocking=False) is True
+    started = time.monotonic()
+    try:
+        with pytest.raises(
+            RequestBudgetExceeded,
+            match="request_deadline_exceeded",
+        ):
+            with request_budget_scope(RequestBudget.after_seconds(0.02)):
+                service.sync_artifact_commands_once(
+                    Identity(
+                        user_id="gz1270",
+                        local_device_id="endpoint-a",
+                        team_id="team-a",
+                    ),
+                    ["target-command"],
+                )
+    finally:
+        service._sync_lock.release()
+
+    assert time.monotonic() - started < 0.2
+
+
 def test_artifact_not_ready_status_race_applies_embedded_terminal_receipt(
     tmp_path: Path,
 ) -> None:
@@ -362,6 +462,21 @@ def test_artifact_grant_sync_forwards_and_acknowledges_exact_view(
     assert {
         key: acknowledgement["local_effect"][key] for key in exact
     } == exact
+
+
+def test_target_grant_sync_rejects_unclassifiable_directive(
+    tmp_path: Path,
+) -> None:
+    central = _GrantCentral([{"action": "install"}])
+    service, _ = build_sync(tmp_path, central)
+
+    with pytest.raises(
+        GovernanceSyncUnavailableError,
+        match="artifact_grant_directive_identity_invalid",
+    ):
+        service._sync_artifact_grant_directives(
+            target_local_artifact_ids={"lart_target"}
+        )
 
 
 def test_artifact_grant_withdraw_forwards_exact_view(tmp_path: Path) -> None:

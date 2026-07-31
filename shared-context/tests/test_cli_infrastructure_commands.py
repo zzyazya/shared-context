@@ -79,6 +79,51 @@ def test_infrastructure_cli_commands_do_not_open_route_databases(
     assert json.loads(capsys.readouterr().out)["status"] == "ok"
 
 
+def test_cli_serve_always_closes_the_actual_server(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    from shared_context.plugin import http_server
+
+    class FakeServer:
+        def __init__(self) -> None:
+            self.served = False
+            self.closed = False
+
+        def serve_forever(self) -> None:
+            self.served = True
+
+        def server_close(self) -> None:
+            self.closed = True
+
+    server = FakeServer()
+    monkeypatch.setattr(
+        http_server,
+        "make_sidecar_server",
+        lambda *_args, **_kwargs: server,
+    )
+
+    exit_code = cli.main(
+        [
+            "--home",
+            str(tmp_path / "home"),
+            "--team-home",
+            str(tmp_path / "team"),
+            "serve",
+            "sidecar",
+            "--port",
+            "0",
+        ]
+    )
+    output = capsys.readouterr().out
+
+    assert exit_code == 0
+    assert '"status": "stopped"' in output
+    assert server.served is True
+    assert server.closed is True
+
+
 def test_service_status_redacts_legacy_plaintext_command_tokens(
     tmp_path: Path,
 ) -> None:
@@ -211,3 +256,72 @@ def test_background_service_token_is_not_put_in_command_or_record(
     assert record["launch_contract"] == service_manager.expected_service_contract(
         "broker"
     )
+
+
+def test_reset_refuses_to_delete_state_when_stop_is_unverified(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    paths = ContextPaths(tmp_path / "home", tmp_path / "team")
+    marker = paths.runtime / "must-survive.txt"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("live service still owns this state", encoding="utf-8")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(
+        cli,
+        "stop_service",
+        lambda *_args, **_kwargs: {
+            "status": "unverified",
+            "mode": "sidecar",
+            "record_retained": True,
+        },
+    )
+
+    result = cli.reset_dev_state(
+        paths,
+        remove_central=False,
+        remove_mcp=False,
+        clear_workspaces=False,
+        workspace_path=workspace,
+    )
+
+    assert result["status"] == "safety_error"
+    assert result["reason"] == "service_stop_not_verified_before_reset"
+    assert result["removed_paths"] == []
+    assert marker.read_text(encoding="utf-8") == (
+        "live service still owns this state"
+    )
+
+
+def test_service_stop_unverified_exits_nonzero_for_shell_wrappers(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    monkeypatch.setattr(
+        cli,
+        "stop_service",
+        lambda *_args, **_kwargs: {
+            "status": "unverified",
+            "mode": "sidecar",
+            "reason": "service_runtime_identity_unverified",
+            "record_retained": True,
+        },
+    )
+
+    exit_code = cli.main(
+        [
+            "--home",
+            str(tmp_path / "home"),
+            "--team-home",
+            str(tmp_path / "team"),
+            "service",
+            "stop",
+            "sidecar",
+        ]
+    )
+    result = json.loads(capsys.readouterr().out)
+
+    assert exit_code == 1
+    assert result["status"] == "unverified"

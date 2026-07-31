@@ -7,7 +7,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..agent_identity import canonical_agent_name
 from ..contracts.utils import now_iso, stable_id
+from ..hook_wire import canonical_hook_event
 from .event_definitions import event_default_interval, prepare_event_payload
 
 HOOK_ADAPTER_VERSION = "agent_hooks.v1"
@@ -53,7 +55,7 @@ def normalize_agent_hook(
     workspace_path: str = "",
     observed_order: int | None = None,
 ) -> list[NormalizedAgentHookEvent]:
-    agent = normalize_agent_name(agent_name)
+    agent = canonical_agent_name(agent_name)
     native_event = (native_hook_event or "").strip()
     payload = raw_input or {}
     workspace = infer_workspace_path(payload, workspace_path)
@@ -64,7 +66,7 @@ def normalize_agent_hook(
         workspace,
         observed_order=observed_order,
     )
-    key = canonical_event_key(native_event)
+    key = canonical_hook_event(native_event)
     events: list[NormalizedAgentHookEvent] = []
 
     def add(event_name: str, extra: dict[str, Any] | None = None, activation: str = "observed_context") -> None:
@@ -325,20 +327,6 @@ def first_scalar(payload: dict[str, Any], keys: list[str]) -> str:
     return ""
 
 
-def normalize_agent_name(agent_name: str) -> str:
-    value = (agent_name or "unknown").strip().lower().replace("_", "-")
-    aliases = {
-        "claude": "claude-code",
-        "claudecode": "claude-code",
-        "claude_code": "claude-code",
-    }
-    return aliases.get(value, value)
-
-
-def canonical_event_key(native_hook_event: str) -> str:
-    return "".join(ch for ch in native_hook_event.lower() if ch.isalnum())
-
-
 def first_text(payload: dict[str, Any], keys: list[str]) -> Any:
     for key in keys:
         value = payload.get(key)
@@ -542,10 +530,3 @@ def relative_path_hint(workspace_path: str, file_path: str) -> str:
         return str(path.relative_to(root))
     except (OSError, ValueError):
         return ""
-
-
-def no_op_hook_output(native_hook_event: str) -> dict[str, Any]:
-    key = canonical_event_key(native_hook_event)
-    if key in {"userpromptsubmit", "beforesubmitprompt"}:
-        return {"continue": True}
-    return {}

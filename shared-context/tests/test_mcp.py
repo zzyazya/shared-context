@@ -12,10 +12,9 @@ import pytest
 
 import shared_context.mcp.server as mcp_server
 
-from helpers import make_project
+from helpers import call_fastmcp_tool, list_fastmcp_tools, make_project
 from shared_context.mcp.server import (
     build_fastmcp_server,
-    handle_json_rpc,
     make_fastmcp_tool,
     tool_descriptions,
     tool_registry,
@@ -26,9 +25,12 @@ from shared_context.version import __version__
 
 
 @pytest.fixture(autouse=True)
-def install_mcp_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def install_mcp_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mcp_server._sidecar_for_runtime_roots.cache_clear()
     monkeypatch.setenv("SHARED_CONTEXT_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("SHARED_CONTEXT_TEAM_HOME", str(tmp_path / "team"))
+    yield
+    mcp_server._sidecar_for_runtime_roots.cache_clear()
 
 
 def test_mcp_tool_descriptions_use_single_formal_trigger() -> None:
@@ -39,28 +41,44 @@ def test_mcp_tool_descriptions_use_single_formal_trigger() -> None:
     assert "启用当前项目" in descriptions["route_shared_context_command_tool"]
     assert "starting/running a server" in descriptions["route_shared_context_command_tool"]
     assert "@user-shared-context" not in joined
+    checkpoint_description = descriptions["assist_checkpoint_tool"]
+    assert "reported_conflicts=[]" in checkpoint_description
+    assert "previously returned by Assist" in checkpoint_description
+    assert "copy authoritative_claim exactly" in checkpoint_description
+    assert "raw code, diffs" in checkpoint_description
+    assert "hidden reasoning" in checkpoint_description
 
 
-def test_mcp_json_rpc_lists_and_calls_tools(tmp_path: Path) -> None:
-    project = make_project(tmp_path)
-    registry = tool_registry()
-    descriptions = tool_descriptions()
+def test_mcp_main_has_one_fastmcp_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runs: list[str] = []
 
-    listed = handle_json_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, registry, descriptions)
-    called = handle_json_rpc(
-        {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "ensure_workspace_ready_tool",
-                "arguments": {"workspace_path": str(project)},
-            },
-        },
-        registry,
-        descriptions,
+    class RecordingFastMCP:
+        def run(self) -> None:
+            runs.append("stdio")
+
+    monkeypatch.setattr(
+        mcp_server,
+        "build_fastmcp_server",
+        lambda: RecordingFastMCP(),
     )
-    tool_names = {item["name"] for item in listed["result"]["tools"]}
+
+    mcp_server.main()
+
+    assert runs == ["stdio"]
+    assert not hasattr(mcp_server, "handle_json_rpc")
+    assert not hasattr(mcp_server, "serve_json_rpc")
+
+
+def test_fastmcp_lists_and_calls_tools(tmp_path: Path) -> None:
+    project = make_project(tmp_path)
+    listed = list_fastmcp_tools()
+    called = call_fastmcp_tool(
+        "ensure_workspace_ready_tool",
+        {"workspace_path": str(project)},
+    )
+    tool_names = {item.name for item in listed}
 
     assert "setup_workspace_tool" in tool_names
     assert "setup_identity_tool" in tool_names
@@ -68,24 +86,25 @@ def test_mcp_json_rpc_lists_and_calls_tools(tmp_path: Path) -> None:
     assert "read_context_resource_tool" in tool_names
     assert "inspect_user_context_tool" in tool_names
     assert "run_context_trigger_tool" in tool_names
-    assert listed["result"]["tools"]
-    assert called["result"]["structuredContent"]["status"] == "identity_required"
-    flow = called["result"]["structuredContent"]["agent_setup_flow"]
+    assert listed
+    assert called["status"] == "identity_required"
+    flow = called["agent_setup_flow"]
     assert flow["mode"] == "agent_chat"
     assert flow["next_mcp_call"]["tool_name"] == "setup_workspace_tool"
     assert flow["next_mcp_call"]["arguments"]["user_id"] == "$USER_ID_FROM_CHAT"
     assert "命令行" in flow["purpose"] or "弹窗" in flow["fallback_only"]
 
 
-def test_mcp_json_rpc_uses_package_version_and_explicit_tool_schemas() -> None:
+def test_fastmcp_uses_package_version_and_explicit_tool_schemas() -> None:
     registry = tool_registry()
-    descriptions = tool_descriptions()
+    server = build_fastmcp_server()
+    initialized = server._mcp_server.create_initialization_options()  # noqa: SLF001
+    schemas = {
+        item.name: item.inputSchema
+        for item in list_fastmcp_tools(server=server)
+    }
 
-    initialized = handle_json_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, registry, descriptions)
-    listed = handle_json_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, registry, descriptions)
-    schemas = {item["name"]: item["inputSchema"] for item in listed["result"]["tools"]}
-
-    assert initialized["result"]["serverInfo"]["version"] == __version__
+    assert initialized.server_version == __version__
     assert schemas["setup_workspace_tool"]["additionalProperties"] is False
     assert schemas["setup_identity_tool"]["additionalProperties"] is False
     assert schemas["setup_identity_tool"]["required"] == ["user_id"]
@@ -113,6 +132,93 @@ def test_mcp_json_rpc_uses_package_version_and_explicit_tool_schemas() -> None:
         "explicit_refresh",
         "service_reconcile",
     ]
+    attention_fields = [
+        "schema",
+        "request_id",
+        "task_id",
+        "task_generation",
+        "expected_task_revision",
+        "directive_nonce",
+        "operation",
+        "delivery_mode",
+        "allowed_notice_kinds",
+        "notice_key",
+        "control_source",
+        "control_evidence_ref",
+    ]
+    attention_schema = schemas["assist_control_task_attention_tool"]
+    assert attention_schema["additionalProperties"] is False
+    assert list(attention_schema["properties"]) == attention_fields
+    assert attention_schema["required"] == attention_fields
+    assert list(
+        inspect.signature(
+            registry["assist_control_task_attention_tool"]
+        ).parameters
+    ) == attention_fields
+    assert attention_schema["properties"]["schema"]["const"] == (
+        "assist_task_attention_command.v1"
+    )
+    assert attention_schema["properties"]["control_source"]["enum"] == [
+        "explicit_user_request"
+    ]
+    assert attention_schema["properties"]["operation"]["enum"] == [
+        "dismiss_notice",
+        "reset",
+        "restore_notice",
+        "set_policy",
+    ]
+    assert attention_schema["properties"]["delivery_mode"]["enum"] == [
+        "",
+        "allowlist",
+        "critical_only",
+        "standard",
+    ]
+    assert attention_schema["properties"]["allowed_notice_kinds"][
+        "items"
+    ]["enum"] == [
+        "design_delta",
+        "general_context_suggestion",
+        "professional_lens",
+        "project_context_delta",
+        "work_delta",
+    ]
+    checkpoint_schema = schemas["assist_checkpoint_tool"]
+    assert checkpoint_schema["properties"]["schema"]["const"] == (
+        "assist_checkpoint.v2"
+    )
+    checkpoint_id_pattern = r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$"
+    empty_or_checkpoint_id_pattern = (
+        r"^(?:|[A-Za-z0-9][A-Za-z0-9._:-]{0,191})$"
+    )
+    assert checkpoint_schema["properties"]["request_id"] == {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 192,
+        "pattern": checkpoint_id_pattern,
+        "description": "Immutable idempotency key for this exact checkpoint payload.",
+    }
+    for field in ("task_id", "directive_nonce"):
+        assert checkpoint_schema["properties"][field]["maxLength"] == 192
+        assert checkpoint_schema["properties"][field]["pattern"] == (
+            empty_or_checkpoint_id_pattern
+        )
+    assert "reported_conflicts" in checkpoint_schema["required"]
+    reported_conflicts = checkpoint_schema["properties"][
+        "reported_conflicts"
+    ]
+    assert reported_conflicts["type"] == "array"
+    assert reported_conflicts["maxItems"] == 16
+    assert "reported_conflicts=[]" in reported_conflicts["description"]
+    assert "copy authoritative_claim exactly" in reported_conflicts[
+        "description"
+    ]
+    assert reported_conflicts["items"]["additionalProperties"] is False
+    assert reported_conflicts["items"]["properties"]["conflict_type"] == {
+        "const": "code_vs_official_design"
+    }
+    assert reported_conflicts["items"]["properties"]["current_fact"][
+        "additionalProperties"
+    ] is False
     assert schemas["create_public_project_view_tool"]["properties"]["workspace_path"]["description"]
     assert "kwargs" not in schemas["create_public_project_view_tool"]["properties"]
     for name, callback in registry.items():
@@ -276,6 +382,39 @@ def test_fastmcp_uses_the_authoritative_closed_input_schemas_and_validates_raw_a
             ):
                 await owner_control.run(arguments)
 
+        attention_control = server._tool_manager.get_tool(  # noqa: SLF001
+            "assist_control_task_attention_tool"
+        )
+        assert attention_control is not None
+        attention_arguments = {
+            "schema": "assist_task_attention_command.v1",
+            "request_id": "attention_request_1",
+            "task_id": "task_1",
+            "task_generation": 1,
+            "expected_task_revision": 3,
+            "directive_nonce": "attention_nonce_1",
+            "operation": "set_policy",
+            "delivery_mode": "critical_only",
+            "allowed_notice_kinds": [],
+            "notice_key": "",
+            "control_source": "explicit_user_request",
+            "control_evidence_ref": "message:user-turn-7",
+        }
+        with pytest.raises(
+            ValueError,
+            match="mcp_tool_arguments_schema_invalid",
+        ):
+            await attention_control.run(
+                {**attention_arguments, "legacy_mute": True}
+            )
+        with pytest.raises(
+            ValueError,
+            match="mcp_tool_arguments_schema_invalid",
+        ):
+            await attention_control.run(
+                {**attention_arguments, "control_source": "agent_inference"}
+            )
+
     asyncio.run(inspect_runtime())
 
 
@@ -352,10 +491,11 @@ def test_fastmcp_long_context_trigger_does_not_block_other_tools(
 def test_all_mcp_tools_have_actionable_descriptions_and_parameter_guidance() -> None:
     registry = tool_registry()
     descriptions = tool_descriptions()
-    listed = handle_json_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, registry, descriptions)
-    schemas = {item["name"]: item["inputSchema"] for item in listed["result"]["tools"]}
+    schemas = {
+        item.name: item.inputSchema for item in list_fastmcp_tools()
+    }
 
-    assert len(registry) == 39
+    assert len(registry) == 43
     assert set(descriptions) == set(registry)
     assert set(schemas) == set(registry)
     for name, description in descriptions.items():
@@ -373,6 +513,23 @@ def test_all_mcp_tools_have_actionable_descriptions_and_parameter_guidance() -> 
     assert schemas["submit_context_resource_tool"]["properties"]["visibility"]["enum"] == ["team", "project"]
     assert schemas["set_personal_permissions_tool"]["properties"]["preset"]["enum"]
     assert schemas["run_context_trigger_tool"]["properties"]["event"]["enum"]
+    attention_description = descriptions[
+        "assist_control_task_attention_tool"
+    ]
+    for phrase in (
+        "这个任务先别主动提示",
+        "critical_only",
+        "只在设计变化时告诉我",
+        "allowlist",
+        "design_delta",
+        "恢复正常提示",
+        "standard",
+        "reset",
+        "忽略这条建议",
+        "dismiss_notice",
+        "精确 notice_key",
+    ):
+        assert phrase in attention_description
     progress_names = {
         "get_public_project_work_context_tool",
         "read_public_project_work_item_tool",
@@ -382,6 +539,22 @@ def test_all_mcp_tools_have_actionable_descriptions_and_parameter_guidance() -> 
         "set_public_project_work_participation_tool",
     }
     assert progress_names.issubset(schemas)
+    progress_context = schemas["get_public_project_work_context_tool"]
+    assert progress_context["properties"]["limit"]["maximum"] == 20
+    assert progress_context["properties"][
+        "include_composer_source_handles"
+    ]["default"] is False
+    assert progress_context["properties"]["cursor"]["required"] == [
+        "schema",
+        "query_digest",
+        "query_view_generation",
+        "next_offset",
+        "page_size",
+        "seal",
+    ]
+    assert progress_context["properties"]["cursor"]["properties"][
+        "page_size"
+    ]["maximum"] == 20
     assert "submit_public_project_work_observation_tool" not in schemas
     assert "progress_participation" not in schemas[
         "set_personal_permissions_tool"
@@ -495,6 +668,205 @@ def test_artifact_command_control_rejects_unknown_or_ambiguous_actions(
     }
 
 
+def test_mcp_process_reuses_one_sidecar_composition_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created: list[object] = []
+
+    class FakeSidecar:
+        pass
+
+    def build_sidecar(*_args: object) -> FakeSidecar:
+        time.sleep(0.02)
+        instance = FakeSidecar()
+        created.append(instance)
+        return instance
+
+    mcp_server._sidecar_for_runtime_roots.cache_clear()
+    monkeypatch.setattr(mcp_server, "LocalSidecar", build_sidecar)
+    barrier = threading.Barrier(8)
+    resolved: list[FakeSidecar] = []
+
+    def resolve_sidecar() -> None:
+        barrier.wait()
+        resolved.append(mcp_server.sidecar())
+
+    threads = [threading.Thread(target=resolve_sidecar) for _ in range(8)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=2)
+        first = resolved[0]
+        second = mcp_server.sidecar()
+    finally:
+        mcp_server._sidecar_for_runtime_roots.cache_clear()
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert len(resolved) == 8
+    assert all(instance is first for instance in resolved)
+    assert first is second
+    assert created == [first]
+
+
+def test_explicit_checkpoint_uses_enabled_workspace_record_as_authority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    enabled_path = "D:/enabled/project"
+
+    class Workspace:
+        workspace_id = "workspace-authoritative"
+        root_path = enabled_path
+
+    class Identity:
+        user_id = "gz1270"
+        local_device_id = "device-authoritative"
+        team_id = "team-authoritative"
+
+    class State:
+        def find_enabled_hook_workspace(self, workspace_path: str) -> Any:
+            return Workspace() if workspace_path == enabled_path else None
+
+        def get_identity(self) -> Any:
+            return Identity()
+
+    class Scope:
+        subject_id = "project-authoritative"
+
+    class ScopeDirectory:
+        def resolve_workspace_project_scope(
+            self, principal: Any, workspace_id: str
+        ) -> Any:
+            assert principal.user_id == "gz1270"
+            assert workspace_id == "workspace-authoritative"
+            return Scope()
+
+    recorded: list[dict[str, Any]] = []
+
+    class Orchestrator:
+        def checkpoint(self, payload: dict[str, Any]) -> dict[str, Any]:
+            recorded.append(payload)
+            return {
+                "schema": "assist_checkpoint_result.v3",
+                "status": "ok",
+            }
+
+    local_sidecar = object.__new__(LocalSidecar)
+    local_sidecar.state = State()
+    local_sidecar.scope_directory = ScopeDirectory()
+    local_sidecar.assist_orchestrator = Orchestrator()
+    monkeypatch.setattr(mcp_server, "sidecar", lambda: local_sidecar)
+
+    arguments = {
+        "schema": "assist_checkpoint.v2",
+        "request_id": "explicit-authority-1",
+        "checkpoint_type": "plan",
+        "task_id": "",
+        "task_generation": 0,
+        "expected_task_revision": 0,
+        "directive_nonce": "",
+        "workspace_ref": {
+            "workspace_id": "",
+            "project_id": "",
+            "workspace_path": enabled_path,
+        },
+        "task_understanding": {
+            "goal": "Plan one explicit task",
+            "task_phase": "plan",
+            "files": [],
+            "modules": [],
+            "features": [],
+            "users": [],
+        },
+        "planned_actions": [],
+        "uncertainties": [],
+        "known_evidence": [],
+        "reported_conflicts": [],
+        "context_needs": [],
+        "consumption_request": {
+            "capabilities": [],
+            "output_target": "implementation_plan",
+            "mode_commands": [],
+            "work_focus_selectors": [],
+        },
+        "conversation_coverage": {
+            "window_ref": "",
+            "compaction_generation": 0,
+            "memory_status": "active",
+        },
+        "limits": {"max_candidates": 8, "max_context_tokens": 2500},
+        "completion_claims": [],
+    }
+
+    invalid_ids = (
+        ("request_id", ""),
+        ("request_id", "contains space"),
+        ("request_id", "r" * 193),
+        ("task_id", "contains/slash"),
+        ("directive_nonce", "contains slash"),
+    )
+    for field, invalid_value in invalid_ids:
+        with pytest.raises(
+            ValueError,
+            match="mcp_tool_arguments_schema_invalid",
+        ):
+            call_fastmcp_tool(
+                "assist_checkpoint_tool",
+                {**arguments, field: invalid_value},
+            )
+
+    accepted = call_fastmcp_tool("assist_checkpoint_tool", arguments)
+    assert accepted["status"] == "ok"
+    assert recorded[0]["workspace_ref"] == {
+        "workspace_id": "workspace-authoritative",
+        "project_id": "project-authoritative",
+        "workspace_path": enabled_path,
+    }
+
+    mismatch = call_fastmcp_tool(
+        "assist_checkpoint_tool",
+        {
+            **arguments,
+            "request_id": "explicit-authority-2",
+            "workspace_ref": {
+                **arguments["workspace_ref"],
+                "workspace_id": "workspace-forged",
+            },
+        },
+    )
+    assert mismatch["status"] == "invalid_request"
+    assert mismatch["reason"] == "assist_workspace_id_mismatch"
+
+    project_mismatch = call_fastmcp_tool(
+        "assist_checkpoint_tool",
+        {
+            **arguments,
+            "request_id": "explicit-authority-project-mismatch",
+            "workspace_ref": {
+                **arguments["workspace_ref"],
+                "project_id": "project-forged",
+            },
+        },
+    )
+    assert project_mismatch["status"] == "invalid_request"
+    assert project_mismatch["reason"] == "assist_project_id_mismatch"
+
+    not_enabled = call_fastmcp_tool(
+        "assist_checkpoint_tool",
+        {
+            **arguments,
+            "request_id": "explicit-authority-3",
+            "workspace_ref": {
+                **arguments["workspace_ref"],
+                "workspace_path": "D:/not-enabled/project",
+            },
+        },
+    )
+    assert not_enabled["status"] == "invalid_request"
+    assert not_enabled["reason"] == "assist_workspace_not_enabled"
+    assert len(recorded) == 1
+
+
 def test_usage_query_without_identity_requests_identity_not_workspace(tmp_path: Path) -> None:
     private_project = tmp_path / "private_project"
     private_project.mkdir()
@@ -533,6 +905,72 @@ def test_setup_identity_does_not_enable_workspace(tmp_path: Path) -> None:
     assert sidecar.state.find_workspace(workspace_path=private_project, exact=True) is None
 
 
+def test_assist_attention_control_delegates_through_sidecar_and_mcp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = {
+        "schema": "assist_task_attention_command.v1",
+        "request_id": "attention_request_1",
+        "task_id": "task_1",
+        "task_generation": 1,
+        "expected_task_revision": 3,
+        "directive_nonce": "attention_nonce_1",
+        "operation": "set_policy",
+        "delivery_mode": "allowlist",
+        "allowed_notice_kinds": ["design_delta"],
+        "notice_key": "",
+        "control_source": "explicit_user_request",
+        "control_evidence_ref": "message:user-turn-7",
+    }
+    expected = {
+        "schema": "assist_task_attention_result.v1",
+        "status": "ok",
+    }
+    local_sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar_payloads: list[dict[str, Any]] = []
+
+    def control_attention(value: dict[str, Any]) -> dict[str, Any]:
+        sidecar_payloads.append(value)
+        return expected
+
+    monkeypatch.setattr(
+        local_sidecar.assist_orchestrator,
+        "control_attention",
+        control_attention,
+    )
+    assert local_sidecar.assist_control_task_attention(payload) is expected
+    assert sidecar_payloads == [payload]
+
+    class RecordingSidecar:
+        def __init__(self) -> None:
+            self.payloads: list[dict[str, Any]] = []
+
+        def assist_control_task_attention(
+            self,
+            value: dict[str, Any],
+        ) -> dict[str, Any]:
+            self.payloads.append(value)
+            return expected
+
+    recording_sidecar = RecordingSidecar()
+    monkeypatch.setattr(mcp_server, "sidecar", lambda: recording_sidecar)
+    called = call_fastmcp_tool(
+        "assist_control_task_attention_tool",
+        payload,
+    )
+
+    assert called == expected
+    assert recording_sidecar.payloads == [payload]
+
+    with pytest.raises(ValueError, match="additionalProperties"):
+        call_fastmcp_tool(
+            "assist_control_task_attention_tool",
+            {**payload, "legacy_mute": True},
+        )
+    assert recording_sidecar.payloads == [payload]
+
+
 def test_fastmcp_wrapper_preserves_explicit_function_signatures_for_cursor() -> None:
     tool_base = pytest.importorskip("mcp.server.fastmcp.tools.base")
     registry = tool_registry()
@@ -561,28 +999,17 @@ def test_fastmcp_wrapper_preserves_explicit_function_signatures_for_cursor() -> 
 
 def test_run_context_trigger_tool_refreshes_enabled_workspace(tmp_path: Path) -> None:
     project = make_project(tmp_path)
-    registry = tool_registry()
-    descriptions = tool_descriptions()
     home = tmp_path / "home"
     team = tmp_path / "team"
     LocalSidecar(home, team).setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
 
-    result = handle_json_rpc(
+    result = call_fastmcp_tool(
+        "run_context_trigger_tool",
         {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "run_context_trigger_tool",
-                "arguments": {
-                    "event": "explicit_refresh",
-                    "workspace_path": str(project),
-                },
-            },
+            "event": "explicit_refresh",
+            "workspace_path": str(project),
         },
-        registry,
-        descriptions,
-    )["result"]["structuredContent"]
+    )
 
     assert result["status"] == "ok"
     assert result["trigger_name"] == "explicit_refresh"
@@ -597,43 +1024,23 @@ def test_run_context_trigger_tool_refreshes_enabled_workspace(tmp_path: Path) ->
 
 
 def test_personal_permissions_tool_previews_and_updates_only_local_policy(tmp_path: Path) -> None:
-    registry = tool_registry()
-    descriptions = tool_descriptions()
     home = tmp_path / "home"
     team = tmp_path / "team"
 
-    preview = handle_json_rpc(
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "set_personal_permissions_tool",
-                "arguments": {"preset": "local_only"},
-            },
-        },
-        registry,
-        descriptions,
-    )["result"]["structuredContent"]
+    preview = call_fastmcp_tool(
+        "set_personal_permissions_tool",
+        {"preset": "local_only"},
+    )
     unchanged = LocalSidecar(home, team).state.get_policies()
 
-    updated = handle_json_rpc(
+    updated = call_fastmcp_tool(
+        "set_personal_permissions_tool",
         {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "set_personal_permissions_tool",
-                "arguments": {
-                    "preset": "local_only",
-                    "append_personal_asset_roots": [str(tmp_path / "notes")],
-                    "confirmed_by_user": True,
-                },
-            },
+            "preset": "local_only",
+            "append_personal_asset_roots": [str(tmp_path / "notes")],
+            "confirmed_by_user": True,
         },
-        registry,
-        descriptions,
-    )["result"]["structuredContent"]
+    )
     policies = LocalSidecar(home, team).state.get_policies()
 
     assert preview["status"] == "confirmation_required"
@@ -652,24 +1059,13 @@ def test_personal_permissions_tool_previews_and_updates_only_local_policy(tmp_pa
 
 
 def test_personal_permissions_tool_dry_run_does_not_write(tmp_path: Path) -> None:
-    registry = tool_registry()
-    descriptions = tool_descriptions()
     home = tmp_path / "home"
     team = tmp_path / "team"
 
-    result = handle_json_rpc(
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "set_personal_permissions_tool",
-                "arguments": {"route_enabled": False, "dry_run": True},
-            },
-        },
-        registry,
-        descriptions,
-    )["result"]["structuredContent"]
+    result = call_fastmcp_tool(
+        "set_personal_permissions_tool",
+        {"route_enabled": False, "dry_run": True},
+    )
     policies = LocalSidecar(home, team).state.get_policies()
 
     assert result["status"] == "preview"
@@ -702,45 +1098,19 @@ def test_shared_context_router_can_read_personal_permissions_without_confirmatio
     assert "next_mcp_call" not in result
 
 
-def test_mcp_notifications_do_not_return_response() -> None:
-    registry = tool_registry()
-    descriptions = tool_descriptions()
-
-    assert handle_json_rpc({"jsonrpc": "2.0", "method": "notifications/initialized"}, registry, descriptions) is None
-    assert handle_json_rpc({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {}}, registry, descriptions) is None
-
-
 def test_agent_chat_setup_flow_can_complete_workspace_setup(tmp_path: Path) -> None:
     project = make_project(tmp_path)
-    registry = tool_registry()
-    descriptions = tool_descriptions()
-
-    ready = handle_json_rpc(
+    ready = call_fastmcp_tool(
+        "route_shared_context_command_tool",
         {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "route_shared_context_command_tool",
-                "arguments": {"command_text": "@shared-context 当前项目规则", "workspace_path": str(project)},
-            },
+            "command_text": "@shared-context 当前项目规则",
+            "workspace_path": str(project),
         },
-        registry,
-        descriptions,
-    )["result"]["structuredContent"]
+    )
     setup_args = dict(ready["agent_setup_flow"]["next_mcp_call"]["arguments"])
     setup_args.update({"user_id": "gz1270"})
 
-    setup = handle_json_rpc(
-        {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {"name": "setup_workspace_tool", "arguments": setup_args},
-        },
-        registry,
-        descriptions,
-    )["result"]["structuredContent"]
+    setup = call_fastmcp_tool("setup_workspace_tool", setup_args)
 
     assert ready["status"] == "identity_required"
     assert ready["agent_setup_flow"]["mode"] == "agent_chat"

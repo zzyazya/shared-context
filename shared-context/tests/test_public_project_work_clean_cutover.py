@@ -121,13 +121,6 @@ def test_only_the_final_route_contract_and_attention_model_are_exposed() -> None
     assert FINAL_SUBSCRIPTIONS == {
         "workspace_enabled",
         "workspace_opened",
-        "agent_session_started",
-        "agent_user_input_observed",
-        "agent_response_observed",
-        "agent_turn_completed",
-        "agent_conversation_compacting",
-        "agent_conversation_compacted",
-        "agent_session_ended",
         "agent_document_candidate_changed",
         "agent_window_long_silence_observed",
         "service_reconcile",

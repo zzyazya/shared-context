@@ -71,7 +71,7 @@ def test_sparse_terms_are_bounded_semantic_anchors_not_arbitrary_substrings() ->
     ) <= SEARCH_DOCUMENT_MAX_TERMS_PER_FIELD
 
 
-def test_artifact_recall_uses_strong_fields_not_long_narrative_fields() -> None:
+def test_artifact_recall_covers_bounded_governed_and_producer_fields() -> None:
     projection = {
         "title": "AINPC 回复质量诊断",
         "resource_type": "codex_skill",
@@ -85,6 +85,8 @@ def test_artifact_recall_uses_strong_fields_not_long_narrative_fields() -> None:
         "central_directory_class": "capabilities",
         "central_recommend_reason": "recommendnoiseunique",
         "central_applicability": ["applicabilitynoiseunique"],
+        "central_anti_applicability": ["antiapplicabilitynoiseunique"],
+        "central_risk_flags": ["riskflagnoiseunique"],
     }
     manifest = {
         "canonical_name": "AINPC Review",
@@ -108,15 +110,18 @@ def test_artifact_recall_uses_strong_fields_not_long_narrative_fields() -> None:
     assert "回复质量" in terms
     assert "诊断回复策略" in terms
     assert "yaml" in terms
-    assert not {
+    assert {
         "summarynoiseunique",
         "examplenoiseunique",
-        "descriptionnoiseunique",
         "recommendnoiseunique",
         "applicabilitynoiseunique",
+        "antiapplicabilitynoiseunique",
+        "riskflagnoiseunique",
         "sourcesummarynoiseunique",
         "sourceexamplenoiseunique",
-    }.intersection(terms)
+    }.issubset(terms)
+    assert "descriptionnoiseunique" not in terms
+    assert len(terms) <= SEARCH_DOCUMENT_MAX_TERMS
 
 
 def test_generic_index_does_not_copy_signals_for_each_acl_partition(

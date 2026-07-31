@@ -37,6 +37,7 @@ from shared_context.plugin.public_project_work_progress.llm import (
     progress_llm_timeout_seconds,
     progress_triage_completion_tokens,
     validate_catalog_extractions,
+    validate_history_triage,
     validate_work_extractions,
 )
 from shared_context.plugin.public_project_work_progress.route import (
@@ -76,6 +77,7 @@ from shared_context.plugin.public_project_work_progress.storage import (
     PublicProjectWorkProgressStore,
     canonical_json,
 )
+from shared_context.plugin.lease_heartbeat import LeaseLostError
 from shared_context.plugin.state import LocalState
 
 
@@ -165,6 +167,75 @@ def indexed_attention(
             "work_package_id": work_package_id,
         },
     )
+
+
+def history_triage_candidates() -> list[dict[str, object]]:
+    return [
+        {
+            "feature_id": "feature-a",
+            "work_package_id": "work-package-a",
+            "title": "Verify the final route",
+            "aliases": [],
+            "goal_and_boundary": "Verify only the final public progress route.",
+            "feature_title": "Public project progress",
+            "feature_goal_and_boundary": "Track public project delivery.",
+        }
+    ]
+
+
+def cancellation_test_contribution(
+    observation_id: str,
+) -> dict[str, object]:
+    return {
+        "observation_id": observation_id,
+        "payload_hash": sha256_text(observation_id),
+        "target_selector": target_selector(),
+        "contributor_role": "tester",
+        "observed_stage": "",
+        "understanding_delta": "",
+        "approach_delta": "",
+        "execution_plan_delta": "",
+        "progress_delta": "",
+        "blocker_delta": "",
+        "next_action_delta": "",
+        "completion_claim": False,
+        "verification_claim": "The bounded verification check passed.",
+        "source": {"occurred_at": "2026-07-29T14:00:00+08:00"},
+    }
+
+
+def window_silence_payload(
+    window_id_hash: str,
+    *,
+    generation: int = 1,
+    high_watermark: int = 8,
+    slice_available: bool = True,
+    repeat_index: int = 0,
+) -> dict[str, object]:
+    return {
+        "schema_version": "agent_window_long_silence_observed.v4",
+        "raw_text_included": False,
+        "workspace_id": "workspace-a",
+        "window_id_hash": window_id_hash,
+        "window_identity_reliable": True,
+        "window_episode_id": f"window-episode-{window_id_hash}",
+        "inbox_ref_id": (
+            f"inbox_{sha256_text(window_id_hash)[7:27]}"
+            if slice_available
+            else ""
+        ),
+        "inbox_high_watermark": (
+            high_watermark if slice_available else 0
+        ),
+        "conversation_slice_available": slice_available,
+        "silence_seconds": 600,
+        "threshold_seconds": 600,
+        "repeat_interval_seconds": 1800,
+        "silence_period_id_hash": f"period-{window_id_hash}",
+        "repeat_index": repeat_index,
+        "active_operation_count": 0,
+        "activity_generation": generation,
+    }
 
 
 def verify_snapshot(*, state: str = "hot") -> BackgroundSnapshot:
@@ -701,28 +772,544 @@ def test_run_event_only_registers_a_safe_durable_marker(tmp_path: Path) -> None:
     assert skipped["status"] == "skipped"
     assert skipped["reason"] == "workspace_index_disabled"
 
-    chat_event = ContextEvent(
+    workspace_event = ContextEvent(
         actor_user_id=identity.user_id,
-        action="agent_user_input_observed",
+        action="workspace_opened",
         source="agent_hook_codex",
         workspace_path=workspace.root_path,
-        payload={"raw_text": "must not persist"},
+        payload={},
         created_at="2026-07-27T08:02:00+00:00",
     )
-    chat_skipped = route.run_event(
-        chat_event,
+    workspace_skipped = route.run_event(
+        workspace_event,
         identity,
         workspace,
         hook_off,
     )
-    assert chat_skipped["status"] == "skipped"
-    assert chat_skipped["reason"] == "hook_observation_disabled"
+    assert workspace_skipped["status"] == "skipped"
+    assert workspace_skipped["reason"] == "hook_observation_disabled"
     assert route.run_event(
-        chat_event,
+        workspace_event,
         identity,
         workspace,
         index_off,
     )["status"] == "ok"
+
+
+def test_progress_window_job_is_boundary_idempotent_and_selector_aware(
+    tmp_path: Path,
+) -> None:
+    assert PublicProjectWorkProgressRoute.durable_window_partition_aware is True
+    assert "agent_turn_completed" not in (
+        PublicProjectWorkProgressRoute.subscriptions
+    )
+    store = PublicProjectWorkProgressStore(
+        ContextPaths(tmp_path / "local", tmp_path / "team")
+    )
+    first = store.register_event_job(
+        owner_user_id="gz1001",
+        workspace_id="workspace-a",
+        event_action="agent_window_long_silence_observed",
+        event_source="sidecar_window_activity_tracker",
+        event_created_at="2026-07-29T14:00:00+08:00",
+        safe_payload=window_silence_payload("window-a"),
+    )
+    repeated_payload = window_silence_payload(
+        "window-a",
+        repeat_index=9,
+    )
+    repeated_payload["window_episode_id"] = "retry-episode-identity"
+    repeated = store.register_event_job(
+        owner_user_id="gz1001",
+        workspace_id="workspace-a",
+        event_action="agent_window_long_silence_observed",
+        event_source="sidecar_window_activity_tracker",
+        event_created_at="2026-07-29T15:00:00+08:00",
+        safe_payload=repeated_payload,
+    )
+    assert first["registration_status"] == "registered"
+    assert repeated["registration_status"] == "already_registered"
+    assert repeated["job_id"] == first["job_id"]
+    with store.transaction() as db:
+        assert int(
+            db.execute("SELECT COUNT(*) FROM route_jobs").fetchone()[0]
+        ) == 1
+
+    store.register_event_job(
+        owner_user_id="gz1001",
+        workspace_id="workspace-a",
+        event_action="agent_window_long_silence_observed",
+        event_source="sidecar_window_activity_tracker",
+        event_created_at="2026-07-29T14:01:00+08:00",
+        safe_payload=window_silence_payload("window-b"),
+    )
+    for action in ("service_reconcile", "agent_document_candidate_changed"):
+        store.register_event_job(
+            owner_user_id="gz1001",
+            workspace_id="workspace-a",
+            event_action=action,
+            event_source="test",
+            event_created_at=f"2026-07-29T14:02:00+08:00:{action}",
+            safe_payload=(
+                {"relative_path": "plans/task.md"}
+                if action == "agent_document_candidate_changed"
+                else {}
+            ),
+        )
+    store.record_processing_effects(
+        processing_unit_id="detached-window-selector-effect",
+        owner_user_id="gz1001",
+        workspace_id="workspace-a",
+        project_id="project-a",
+        source_kind="conversation_window",
+        source_ref_id="window-already-governed",
+        source_revision="1:2",
+        source_hash=sha256_text("detached-window-selector-source"),
+        projection_digest=sha256_text(
+            "detached-window-selector-projection"
+        ),
+        outbox_messages=[
+            {
+                "message_kind": "work_package_contribution",
+                "payload": cancellation_test_contribution(
+                    "detached-window-selector-observation"
+                ),
+                "authority_acl_version": 1,
+                "authority_lifecycle_epoch": 1,
+                "authority_catalog_revision": 1,
+                "authority_grant_revision": 1,
+            }
+        ],
+    )
+
+    exact_due = store.due_summary(
+        "gz1001",
+        "workspace-a",
+        origin_window_id_hash="window-a",
+    )
+    assert exact_due["route_jobs"]["count"] == 1
+    assert exact_due["outbox"]["count"] == 1
+    sibling_due = store.due_summary(
+        "gz1001",
+        "workspace-a",
+        excluded_origin_window_id_hashes=("window-a",),
+    )
+    assert sibling_due["route_jobs"]["count"] == 3
+    assert sibling_due["outbox"]["count"] == 1
+    with pytest.raises(
+        ValueError,
+        match="excluded_origin_window_id_hashes_invalid",
+    ):
+        store.due_summary(
+            "gz1001",
+            "workspace-a",
+            origin_window_id_hash="window-a",
+            excluded_origin_window_id_hashes=("window-a",),
+        )
+    with pytest.raises(
+        ValueError,
+        match="excluded_origin_window_id_hashes_invalid",
+    ):
+        store.claim_route_jobs(
+            owner_user_id="gz1001",
+            workspace_id="workspace-a",
+            excluded_origin_window_id_hashes=tuple(
+                f"window-{index}" for index in range(129)
+            ),
+        )
+    claimed = store.claim_route_jobs(
+        owner_user_id="gz1001",
+        workspace_id="workspace-a",
+        excluded_origin_window_id_hashes=("window-a",),
+    )
+    assert {item["event_action"] for item in claimed} == {
+        "agent_window_long_silence_observed",
+        "service_reconcile",
+        "agent_document_candidate_changed",
+    }
+    assert {item["origin_window_id_hash"] for item in claimed} == {
+        "",
+        "window-b",
+    }
+    with store.transaction() as db:
+        persisted_payload = json.loads(
+            str(
+                db.execute(
+                    "SELECT payload_json FROM route_jobs WHERE job_id=?",
+                    (first["job_id"],),
+                ).fetchone()[0]
+            )
+        )
+    assert persisted_payload["window_episode_id"] == "window-episode-window-a"
+    assert persisted_payload["repeat_index"] == 0
+    next_generation = store.register_event_job(
+        owner_user_id="gz1001",
+        workspace_id="workspace-a",
+        event_action="agent_window_long_silence_observed",
+        event_source="sidecar_window_activity_tracker",
+        event_created_at="2026-07-29T15:01:00+08:00",
+        safe_payload=window_silence_payload("window-a", generation=2),
+    )
+    next_cursor = store.register_event_job(
+        owner_user_id="gz1001",
+        workspace_id="workspace-a",
+        event_action="agent_window_long_silence_observed",
+        event_source="sidecar_window_activity_tracker",
+        event_created_at="2026-07-29T15:02:00+08:00",
+        safe_payload=window_silence_payload("window-a", high_watermark=9),
+    )
+    assert len(
+        {first["job_id"], next_generation["job_id"], next_cursor["job_id"]}
+    ) == 3
+
+    with pytest.raises(
+        ValueError,
+        match="progress_window_route_job_boundary_invalid",
+    ):
+        store.register_event_job(
+            owner_user_id="gz1001",
+            workspace_id="workspace-a",
+            event_action="agent_window_long_silence_observed",
+            event_source="forged",
+            event_created_at="2026-07-29T14:03:00+08:00",
+            safe_payload=window_silence_payload("window-forged"),
+        )
+    for field, invalid_value in (
+        ("schema_version", "agent_window_long_silence_observed.v3"),
+        ("raw_text_included", True),
+        ("silence_seconds", 599),
+        ("repeat_interval_seconds", 0),
+        ("repeat_index", -1),
+        ("window_identity_reliable", False),
+        ("activity_generation", 0),
+        ("active_operation_count", 1),
+        ("conversation_slice_available", False),
+    ):
+        invalid_payload = window_silence_payload(f"window-invalid-{field}")
+        invalid_payload[field] = invalid_value
+        with pytest.raises(
+            ValueError,
+            match="progress_window_route_job_.*_invalid",
+        ):
+            store.register_event_job(
+                owner_user_id="gz1001",
+                workspace_id="workspace-a",
+                event_action="agent_window_long_silence_observed",
+                event_source="sidecar_window_activity_tracker",
+                event_created_at="2026-07-29T14:03:30+08:00",
+                safe_payload=invalid_payload,
+            )
+    with pytest.raises(
+        RuntimeError,
+        match="progress_route_job_action_invalid",
+    ):
+        store.register_event_job(
+            owner_user_id="gz1001",
+            workspace_id="workspace-a",
+            event_action="agent_turn_completed",
+            event_source="agent_hook_codex",
+            event_created_at="2026-07-29T14:04:00+08:00",
+            safe_payload={},
+        )
+
+
+def test_progress_window_jobs_reconcile_only_their_origin_and_hook_off_is_not_a_gate(
+    tmp_path: Path,
+) -> None:
+    class Runtime:
+        def __init__(self) -> None:
+            self.events: list[ContextEvent] = []
+
+        def reconcile(self, **kwargs):
+            event = kwargs.get("governance_event")
+            assert isinstance(event, ContextEvent)
+            self.events.append(event)
+            return {
+                "status": "no_conversation_slice",
+                "next_history_discovery_at_epoch": 0,
+            }
+
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    route = PublicProjectWorkProgressRoute(
+        state,
+        conversation_runtime=Runtime(),  # type: ignore[arg-type]
+        background_port=object(),  # type: ignore[arg-type]
+    )
+    identity = Identity("gz1001", "device-a", team_id="team-a")
+    workspace = WorkspaceRecord(
+        workspace_id="workspace-a",
+        root_path=str(tmp_path / "workspace"),
+        display_name="Workspace A",
+    )
+    for window_id in ("window-a", "window-b"):
+        route.store.register_event_job(
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+            event_action="agent_window_long_silence_observed",
+            event_source="sidecar_window_activity_tracker",
+            event_created_at=f"2026-07-29T14:00:00+08:00:{window_id}",
+            safe_payload=window_silence_payload(
+                window_id,
+                slice_available=False,
+            ),
+        )
+    jobs = route.store.claim_route_jobs(
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+    )
+
+    def window_guard(origin_window_id_hash: str = "") -> None:
+        if origin_window_id_hash == "window-a":
+            raise LeaseLostError("window_operation_active")
+
+    result = route._process_jobs(
+        jobs,
+        identity=identity,
+        workspace=workspace,
+        policies=replace(
+            state.get_policies(),
+            hook_observation_enabled=False,
+        ),
+        snapshot=verify_snapshot(),
+        reactivation_boundaries={},
+        llm_run_budget=ProgressLLMRunBudget(),
+        execution_guard=window_guard,
+    )
+
+    runtime = route.conversation_runtime
+    assert [
+        event.payload["window_id_hash"] for event in runtime.events
+    ] == ["window-b"]
+    assert runtime.events[0].payload["conversation_slice_available"] is False
+    assert result["reconcile"]["run_count"] == 1
+    assert result["released"][0]["origin_window_id_hash"] == "window-a"
+    with route.store.transaction() as db:
+        states = {
+            json.loads(str(row["payload_json"]))["window_id_hash"]: str(
+                row["status"]
+            )
+            for row in db.execute("SELECT status, payload_json FROM route_jobs")
+        }
+    assert states == {"window-a": "retryable", "window-b": "completed"}
+
+
+def test_progress_window_same_origin_preserves_completed_job_when_later_episode_is_released(
+    tmp_path: Path,
+) -> None:
+    class Runtime:
+        def __init__(self) -> None:
+            self.events: list[ContextEvent] = []
+
+        def reconcile(self, **kwargs):
+            self.events.append(kwargs["governance_event"])
+            return {
+                "status": "no_conversation_slice",
+                "next_history_discovery_at_epoch": 0,
+            }
+
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    route = PublicProjectWorkProgressRoute(
+        state,
+        conversation_runtime=Runtime(),  # type: ignore[arg-type]
+        background_port=object(),  # type: ignore[arg-type]
+    )
+    identity = Identity("gz1001", "device-a", team_id="team-a")
+    workspace = WorkspaceRecord(
+        workspace_id="workspace-a",
+        root_path=str(tmp_path / "workspace"),
+        display_name="Workspace A",
+    )
+    for high_watermark in (8, 12):
+        route.store.register_event_job(
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+            event_action="agent_window_long_silence_observed",
+            event_source="sidecar_window_activity_tracker",
+            event_created_at=(
+                f"2026-07-29T14:{high_watermark}:00+08:00"
+            ),
+            safe_payload=window_silence_payload(
+                "window-a",
+                high_watermark=high_watermark,
+            ),
+        )
+    jobs = route.store.claim_route_jobs(
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+    )
+    exact_checks = 0
+
+    def window_guard(origin_window_id_hash: str = "") -> None:
+        nonlocal exact_checks
+        if origin_window_id_hash == "window-a":
+            exact_checks += 1
+            if exact_checks == 2:
+                raise LeaseLostError("window_operation_active")
+
+    result = route._process_jobs(
+        jobs,
+        identity=identity,
+        workspace=workspace,
+        policies=state.get_policies(),
+        snapshot=verify_snapshot(),
+        reactivation_boundaries={},
+        llm_run_budget=ProgressLLMRunBudget(),
+        execution_guard=window_guard,
+    )
+
+    assert len(result["completed"]) == 1
+    assert result["completed"][0]["status"] == "window_slice_reconciled"
+    assert result["released"] == [
+        {
+            "job_id": jobs[1]["job_id"],
+            "origin_window_id_hash": "window-a",
+        }
+    ]
+    assert result["reconcile"]["run_count"] == 1
+    assert len(route.conversation_runtime.events) == 1
+    with route.store.transaction() as db:
+        states = [
+            str(row["status"])
+            for row in db.execute(
+                "SELECT status FROM route_jobs ORDER BY event_created_at"
+            )
+        ]
+    assert states == ["completed", "retryable"]
+
+
+def test_progress_window_no_slice_runs_end_to_end_when_hook_observation_is_disabled(
+    tmp_path: Path,
+) -> None:
+    class BackgroundPort:
+        def fetch_background_snapshot(self, **_kwargs):
+            return verify_snapshot()
+
+        def __getattr__(self, name: str):
+            raise AssertionError(f"unexpected_background_call:{name}")
+
+    class Runtime:
+        def __init__(self) -> None:
+            self.events: list[ContextEvent] = []
+            self.due_selectors: list[tuple[str | None, tuple[str, ...]]] = []
+
+        def adoption_reactivation_state(self, **_kwargs):
+            return {
+                "status": "first_adoption",
+                "boundary_at": "",
+                "ever_adopted": False,
+            }
+
+        def ensure_adoption(self, **_kwargs):
+            return {"status": "created"}
+
+        def reconcile(self, **kwargs):
+            event = kwargs.get("governance_event")
+            assert isinstance(event, ContextEvent)
+            self.events.append(event)
+            return {
+                "status": "no_conversation_slice",
+                "next_history_discovery_at_epoch": 0,
+            }
+
+        def due_projection_work(self, **kwargs):
+            self.due_selectors.append(
+                (
+                    kwargs.get("origin_window_id_hash"),
+                    tuple(kwargs.get("excluded_origin_window_id_hashes", ())),
+                )
+            )
+            return {
+                "status": "idle",
+                "due_count": 0,
+                "pending_count": 0,
+                "next_due_at_epoch": 0,
+            }
+
+        def due_history_triage_work(self, **kwargs):
+            self.due_selectors.append(
+                (
+                    kwargs.get("origin_window_id_hash"),
+                    tuple(kwargs.get("excluded_origin_window_id_hashes", ())),
+                )
+            )
+            return {
+                "status": "idle",
+                "due_count": 0,
+                "pending_count": 0,
+                "next_due_at_epoch": 0,
+            }
+
+        def is_route_backlog_caught_up(self, **_kwargs):
+            return False
+
+        def __getattr__(self, name: str):
+            raise AssertionError(f"unexpected_conversation_call:{name}")
+
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    policies = replace(
+        state.get_policies(),
+        hook_observation_enabled=False,
+    )
+    state.save_policies(policies)
+    runtime = Runtime()
+    route = PublicProjectWorkProgressRoute(
+        state,
+        conversation_runtime=runtime,  # type: ignore[arg-type]
+        background_port=BackgroundPort(),  # type: ignore[arg-type]
+    )
+    event = ContextEvent(
+        actor_user_id=identity.user_id,
+        action="agent_window_long_silence_observed",
+        source="sidecar_window_activity_tracker",
+        workspace_path=workspace.root_path,
+        payload=window_silence_payload(
+            "window-quiet",
+            slice_available=False,
+        ),
+        created_at="2026-07-29T14:00:00+08:00",
+    )
+
+    registration = route.run_event(
+        event,
+        identity,
+        workspace,
+        policies,
+    )
+    result = route.drain_due_work(
+        identity,
+        workspace,
+        policies,
+        origin_window_id_hash="window-quiet",
+        excluded_origin_window_id_hashes=("window-active",),
+    )
+
+    assert registration["status"] == "ok"
+    assert result["status"] == "ok"
+    assert {
+        key: result["jobs"]["completed"][0][key]
+        for key in ("status", "reconcile")
+    } == {
+        "status": "window_slice_reconciled",
+        "reconcile": {
+            "status": "no_conversation_slice",
+            "next_history_discovery_at_epoch": 0,
+        },
+    }
+    assert len(runtime.events) == 1
+    assert runtime.events[0].payload["window_id_hash"] == "window-quiet"
+    assert runtime.events[0].payload["conversation_slice_available"] is False
+    assert runtime.due_selectors
+    assert set(runtime.due_selectors) == {
+        ("window-quiet", ("window-active",))
+    }
+    assert result["remaining_due"]["route_jobs"]["count"] == 0
 
 
 def test_due_summary_reports_future_retry_and_only_expired_running_as_due(
@@ -805,12 +1392,12 @@ def test_due_summary_reports_future_retry_and_only_expired_running_as_due(
     }
 
 
-def test_route_job_consumes_wake_without_conversation_event_marker(
+def test_progress_route_terminalizes_unsubscribed_durable_job_without_retry(
     tmp_path: Path,
 ) -> None:
     class MustNotBeCalled:
         def __getattr__(self, name: str):
-            raise AssertionError(f"conversation_runtime_called:{name}")
+            raise AssertionError(f"unexpected_runtime_call:{name}")
 
     state = LocalState(tmp_path / "local", tmp_path / "team")
     route = PublicProjectWorkProgressRoute(
@@ -824,14 +1411,24 @@ def test_route_job_consumes_wake_without_conversation_event_marker(
         root_path=str(tmp_path / "workspace"),
         display_name="Workspace A",
     )
-    route.store.register_event_job(
-        owner_user_id=identity.user_id,
-        workspace_id=workspace.workspace_id,
-        event_action="agent_turn_completed",
-        event_source="test",
-        event_created_at="2026-07-27T08:01:00+00:00",
-        safe_payload={"window_id_hash": "opaque-window-a"},
-    )
+    with route.store.transaction() as db:
+        db.execute(
+            """INSERT INTO route_jobs(
+                   job_id, owner_user_id, workspace_id, event_action,
+                   event_source, event_created_at, payload_json, status,
+                   retry_after_epoch, lease_token, lease_expires_at_epoch,
+                   terminal_at_epoch
+               ) VALUES(?,?,?,?,?,?,?,'pending',0,'',0,0)""",
+            (
+                "unsubscribed-durable-job",
+                identity.user_id,
+                workspace.workspace_id,
+                "agent_turn_completed",
+                "agent_hook_codex",
+                "2026-07-29T14:00:00+08:00",
+                canonical_json({"raw_text_included": False}),
+            ),
+        )
     jobs = route.store.claim_route_jobs(
         owner_user_id=identity.user_id,
         workspace_id=workspace.workspace_id,
@@ -841,22 +1438,28 @@ def test_route_job_consumes_wake_without_conversation_event_marker(
         jobs,
         identity=identity,
         workspace=workspace,
-        policies=replace(
-            state.get_policies(),
-            hook_observation_enabled=True,
-        ),
+        policies=state.get_policies(),
         snapshot=verify_snapshot(),
         reactivation_boundaries={},
         llm_run_budget=ProgressLLMRunBudget(),
         execution_guard=lambda: None,
     )
 
+    assert result["completed"] == [
+        {
+            "job_id": "unsubscribed-durable-job",
+            "status": "rejected",
+            "reason": "progress_route_job_action_invalid",
+        }
+    ]
     assert result["deferred"] == []
-    assert result["completed"][0]["status"] == "wake_consumed"
-    assert route.store.due_summary(
-        identity.user_id,
-        workspace.workspace_id,
-    )["route_jobs"]["count"] == 0
+    with route.store.transaction() as db:
+        row = db.execute(
+            "SELECT status, retry_after_epoch FROM route_jobs WHERE job_id=?",
+            ("unsubscribed-durable-job",),
+        ).fetchone()
+    assert str(row["status"]) == "completed"
+    assert int(row["retry_after_epoch"]) == 0
 
 
 def test_catalog_and_grant_revisions_do_not_replace_conversation_adoption() -> None:
@@ -1444,7 +2047,31 @@ def test_work_recall_batches_all_strong_hits_and_keeps_ambiguous_alias_together(
         )
         for batch in ambiguous_batches
     )
-    assert sum(len(batch) for batch in ambiguous_batches) == 24
+    assert sum(len(batch) for batch in ambiguous_batches) == 2
+
+    assert recall_attention_candidate_batches(
+        {
+            "text": "This window implements an unrelated design route.",
+            "projected_messages": [],
+        },
+        ambiguous_candidates,
+        source_kind="conversation_window",
+    ) == []
+
+    affinity_batches = recall_attention_candidate_batches(
+        {
+            "text": "Continue the already-bound task.",
+            "projected_messages": [],
+            "work_package_affinity_ids": ["work-package-029"],
+        },
+        ambiguous_candidates,
+        source_kind="conversation_window",
+    )
+    assert [
+        item.work_package_id
+        for batch in affinity_batches
+        for item in batch
+    ] == ["work-package-029"]
 
     document_batches = recall_attention_candidate_batches(
         {"text": "", "projected_messages": []},
@@ -1452,6 +2079,99 @@ def test_work_recall_batches_all_strong_hits_and_keeps_ambiguous_alias_together(
         source_kind="bound_document",
     )
     assert [len(batch) for batch in document_batches] == [24, 6]
+
+
+def test_history_triage_requires_an_in_bounds_work_package_affinity() -> None:
+    windows = [
+        {
+            "binding_id": "binding-a",
+            "preview_digest": "preview-a",
+            "preview": {"summary": "Design Route revision cleanup"},
+        }
+    ]
+    candidates = history_triage_candidates()
+    with pytest.raises(
+        PublicProjectWorkProgressLLMError,
+        match="progress_history_triage_binding_required",
+    ):
+        validate_history_triage(
+            {
+                "results": [
+                    {
+                        "binding_id": "binding-a",
+                        "preview_digest": "preview-a",
+                        "decision": "relevant",
+                        "matched_work_package_ids": [],
+                        "catalog_proposal_candidate": False,
+                        "reason": "shared implementation terms only",
+                    }
+                ]
+            },
+            windows,
+            candidates,
+            False,
+        )
+    with pytest.raises(
+        PublicProjectWorkProgressLLMError,
+        match="progress_history_triage_work_package_out_of_bounds",
+    ):
+        validate_history_triage(
+            {
+                "results": [
+                    {
+                        "binding_id": "binding-a",
+                        "preview_digest": "preview-a",
+                        "decision": "relevant",
+                        "matched_work_package_ids": ["design-route-task"],
+                        "catalog_proposal_candidate": False,
+                        "reason": "another route is not a candidate",
+                    }
+                ]
+            },
+            windows,
+            candidates,
+            False,
+        )
+
+    catalog_only = validate_history_triage(
+        {
+            "results": [
+                {
+                    "binding_id": "binding-a",
+                    "preview_digest": "preview-a",
+                    "decision": "relevant",
+                    "matched_work_package_ids": [],
+                    "catalog_proposal_candidate": True,
+                    "reason": "maintainer explicitly planned a new feature",
+                }
+            ]
+        },
+        windows,
+        candidates,
+        True,
+    )
+    assert catalog_only[0]["catalog_proposal_candidate"] is True
+    with pytest.raises(
+        PublicProjectWorkProgressLLMError,
+        match="progress_history_triage_catalog_candidate_unauthorized",
+    ):
+        validate_history_triage(
+            {
+                "results": [
+                    {
+                        "binding_id": "binding-a",
+                        "preview_digest": "preview-a",
+                        "decision": "relevant",
+                        "matched_work_package_ids": [],
+                        "catalog_proposal_candidate": True,
+                        "reason": "a member cannot open the catalog channel",
+                    }
+                ]
+            },
+            windows,
+            candidates,
+            False,
+        )
 
 
 def test_document_reconcile_cursor_is_bounded_rotating_and_rebinds_on_change() -> None:
@@ -2426,6 +3146,183 @@ def test_submission_response_loss_waits_for_receipt_instead_of_rejecting(
     assert row["terminal_status"] == ""
 
 
+def test_outbox_preemption_before_submission_releases_claim_immediately(
+    tmp_path: Path,
+) -> None:
+    class MustNotCallPort:
+        def get_submission_receipt(self, **_kwargs):
+            raise AssertionError("receipt_lookup_after_preemption")
+
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    route = PublicProjectWorkProgressRoute(
+        state,
+        conversation_runtime=object(),  # type: ignore[arg-type]
+        background_port=MustNotCallPort(),  # type: ignore[arg-type]
+    )
+    for index in range(2):
+        observation_id = f"observation-preempted-before-submit-{index}"
+        route.store.record_processing_effects(
+            processing_unit_id=f"processing-preempted-before-submit-{index}",
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+            project_id="project-a",
+            source_kind="conversation_window",
+            source_ref_id=f"window-preempted-before-submit-{index}",
+            source_revision="1:2",
+            source_hash=sha256_text(
+                f"source-preempted-before-submit-{index}"
+            ),
+            projection_digest=sha256_text(
+                f"projection-preempted-before-submit-{index}"
+            ),
+            outbox_messages=[
+                {
+                    "message_kind": "work_package_contribution",
+                    "payload": cancellation_test_contribution(observation_id),
+                    "authority_acl_version": 1,
+                    "authority_lifecycle_epoch": 1,
+                    "authority_catalog_revision": 1,
+                    "authority_grant_revision": 1,
+                }
+            ],
+        )
+
+    with pytest.raises(LeaseLostError, match="window_operation_active"):
+        route._drain_outbox(
+            identity,
+            workspace,
+            verify_snapshot(),
+            policies=state.get_policies(),
+            execution_guard=lambda: (_ for _ in ()).throw(
+                LeaseLostError("window_operation_active")
+            ),
+        )
+
+    with route.store.transaction() as db:
+        rows = db.execute(
+            "SELECT status, lease_token, lease_expires_at_epoch, last_error "
+            "FROM progress_outbox ORDER BY outbox_id"
+        ).fetchall()
+    assert len(rows) == 2
+    assert {str(row["status"]) for row in rows} == {"retryable"}
+    assert {str(row["lease_token"]) for row in rows} == {""}
+    assert {int(row["lease_expires_at_epoch"]) for row in rows} == {0}
+    assert {str(row["last_error"]) for row in rows} == {
+        "foreground_preempted"
+    }
+
+
+def test_outbox_preemption_after_submission_recovers_by_receipt_lookup(
+    tmp_path: Path,
+) -> None:
+    class ReceiptAfterSubmissionPort:
+        def __init__(self) -> None:
+            self.receipt_available = False
+            self.submission_calls = 0
+
+        def get_submission_receipt(
+            self,
+            *,
+            project_id: str,
+            message_id: str,
+            payload_hash: str,
+        ):
+            if not self.receipt_available:
+                return {"status": "not_found"}
+            return {
+                "status": "terminal",
+                "terminal_receipt": {
+                    "status": "accepted",
+                    "observation_id": message_id,
+                    "submission_id": message_id,
+                    "observation_kind": "work_package_contribution",
+                    "project_id": project_id,
+                    "payload_hash": payload_hash,
+                },
+            }
+
+        def submit_work_package_contribution(self, _payload):
+            self.submission_calls += 1
+            self.receipt_available = True
+            return {"status": "accepted"}
+
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    port = ReceiptAfterSubmissionPort()
+    route = PublicProjectWorkProgressRoute(
+        state,
+        conversation_runtime=object(),  # type: ignore[arg-type]
+        background_port=port,  # type: ignore[arg-type]
+    )
+    observation_id = "observation-preempted-after-submit"
+    route.store.record_processing_effects(
+        processing_unit_id="processing-preempted-after-submit",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        project_id="project-a",
+        source_kind="conversation_window",
+        source_ref_id="window-preempted-after-submit",
+        source_revision="1:2",
+        source_hash=sha256_text("source-preempted-after-submit"),
+        projection_digest=sha256_text("projection-preempted-after-submit"),
+        outbox_messages=[
+            {
+                "message_kind": "work_package_contribution",
+                "payload": cancellation_test_contribution(observation_id),
+                "authority_acl_version": 1,
+                "authority_lifecycle_epoch": 1,
+                "authority_catalog_revision": 1,
+                "authority_grant_revision": 1,
+            }
+        ],
+    )
+    def foreground_guard() -> None:
+        if port.receipt_available:
+            raise LeaseLostError("window_operation_active")
+
+    with pytest.raises(LeaseLostError, match="window_operation_active"):
+        route._drain_outbox(
+            identity,
+            workspace,
+            verify_snapshot(),
+            policies=state.get_policies(),
+            execution_guard=foreground_guard,
+        )
+
+    with route.store.transaction() as db:
+        row = db.execute(
+            "SELECT status, lease_token, lease_expires_at_epoch "
+            "FROM progress_outbox"
+        ).fetchone()
+    assert port.submission_calls == 1
+    assert str(row["status"]) == "awaiting_receipt"
+    assert str(row["lease_token"]) == ""
+    assert int(row["lease_expires_at_epoch"]) == 0
+
+    recovered = route._drain_outbox(
+        identity,
+        workspace,
+        verify_snapshot(),
+        policies=state.get_policies(),
+        execution_guard=lambda: None,
+    )
+    assert len(recovered["terminal"]) == 1
+    assert port.submission_calls == 1
+
+
 def test_document_cursor_cas_rolls_back_a_second_processing_effect(
     tmp_path: Path,
 ) -> None:
@@ -3022,6 +3919,76 @@ def test_projection_material_keeps_valid_code_question_marks() -> None:
     assert progress_material_has_factual_evidence(material) is True
 
 
+def test_catalog_only_history_projection_never_enters_work_extractor(
+    tmp_path: Path,
+) -> None:
+    class CatalogOnlyLLM:
+        def __init__(self) -> None:
+            self.catalog_calls = 0
+
+        def extract_catalog_proposals(self, **_kwargs):
+            self.catalog_calls += 1
+            return []
+
+        def extract_work_package_contributions(self, **_kwargs):
+            raise AssertionError("catalog_only_history_entered_work_extractor")
+
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    llm = CatalogOnlyLLM()
+    route = PublicProjectWorkProgressRoute(
+        state,
+        conversation_runtime=object(),  # type: ignore[arg-type]
+        background_port=object(),  # type: ignore[arg-type]
+        llm=llm,  # type: ignore[arg-type]
+    )
+    owner_text = "建立一个新的公开项目功能，并补充负责人和验收条件。"
+    digest = sha256_text("catalog-only-history-projection")
+    budget = ProgressLLMRunBudget()
+
+    result = route._process_projection(
+        {
+            "processing_unit_id": "catalog-only-history-unit",
+            "source_ref_id": "catalog-only-history-window",
+            "cursor_range": "1:1",
+            "projection_digest": digest,
+            "text": owner_text,
+            "coverage": {
+                "history_projection_mode": "bounded_preview",
+                "work_package_affinity_ids": [],
+                "catalog_proposal_candidate": True,
+            },
+            "projected_messages": [
+                {
+                    "cursor": 1,
+                    "role": "user",
+                    "text": owner_text,
+                    "content_hash": sha256_text(owner_text),
+                    "timestamp": "2026-07-28T20:00:00+08:00",
+                    "evidence_role": "owner_statement",
+                }
+            ],
+            "occurred_at": "2026-07-28T20:00:00+08:00",
+        },
+        identity=identity,
+        workspace=workspace,
+        snapshot=maintainer_snapshot(),
+        reactivation_boundaries={},
+        llm_run_budget=budget,
+        execution_guard=lambda: None,
+    )
+
+    assert llm.catalog_calls == 1
+    assert budget.used == 1
+    assert result["receipts"][0]["effect_kind"] == "durable_no_op"
+
+
 def test_projection_with_only_mojibake_is_durable_no_op_without_llm(
     tmp_path: Path,
 ) -> None:
@@ -3142,14 +4109,24 @@ def test_history_triage_dynamic_box_never_sends_oversized_request(
     class CapturingLLM:
         def __init__(self) -> None:
             self.windows: list[dict[str, object]] = []
+            self.candidates: list[dict[str, object]] = []
 
-        def triage_history_windows(self, windows):
+        def triage_history_windows(
+            self,
+            windows,
+            work_package_candidates,
+            catalog_proposal_authorized,
+        ):
             self.windows = [dict(item) for item in windows]
+            self.candidates = [dict(item) for item in work_package_candidates]
+            assert catalog_proposal_authorized is False
             return [
                 {
                     "binding_id": str(item["binding_id"]),
                     "preview_digest": str(item["preview_digest"]),
                     "decision": "rejected",
+                    "matched_work_package_ids": [],
+                    "catalog_proposal_candidate": False,
                     "reason": "bounded preview is unrelated",
                 }
                 for item in windows
@@ -3179,13 +4156,19 @@ def test_history_triage_dynamic_box_never_sends_oversized_request(
     result = route._drain_history_triage(
         identity,
         workspace,
+        verify_snapshot(),
         llm_run_budget=budget,
         execution_guard=lambda: None,
     )
 
     assert result["status"] == "partial"
     assert llm.windows
-    assert progress_history_triage_input_bytes(llm.windows) <= PROGRESS_LLM_MAX_INPUT_BYTES
+    assert (
+        progress_history_triage_input_bytes(
+            llm.windows, llm.candidates, False
+        )
+        <= PROGRESS_LLM_MAX_INPUT_BYTES
+    )
     assert "binding-oversized" in runtime.deferred
     assert "binding-oversized" not in runtime.committed
     assert set(runtime.continued) | set(runtime.deferred) | set(runtime.committed) == {
@@ -3208,6 +4191,358 @@ def test_bounded_progress_material_is_the_only_provider_shape() -> None:
     )
     assert len(material["text"].encode("utf-8")) <= PROGRESS_OWNER_MATERIAL_BYTES
     assert material["projected_messages"] == []
+
+
+def test_maintainer_catalog_history_triage_does_not_require_work_attention(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    item = {
+        "binding_id": "binding-catalog-only",
+        "lease_token": "lease-catalog-only",
+        "preview_digest": "preview-catalog-only",
+        "preview": {"summary": "Create a new governed feature."},
+    }
+
+    class Runtime:
+        def __init__(self) -> None:
+            self.committed: dict[str, object] = {}
+
+        def due_history_triage_work(self, **_kwargs):
+            return {"status": "due", "due_count": 1, "pending_count": 1}
+
+        def claim_history_triage_batch(self, **_kwargs):
+            return [item]
+
+        def commit_history_triage(self, **kwargs):
+            self.committed = dict(kwargs)
+            return {
+                "binding_id": str(kwargs["binding_id"]),
+                "status": "relevant",
+            }
+
+    class CatalogOnlyLLM:
+        def triage_history_windows(
+            self,
+            windows,
+            work_package_candidates,
+            catalog_proposal_authorized,
+        ):
+            assert work_package_candidates == []
+            assert catalog_proposal_authorized is True
+            return [
+                {
+                    "binding_id": str(windows[0]["binding_id"]),
+                    "preview_digest": str(windows[0]["preview_digest"]),
+                    "decision": "relevant",
+                    "matched_work_package_ids": [],
+                    "catalog_proposal_candidate": True,
+                    "reason": "maintainer explicitly planned a new feature",
+                }
+            ]
+
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    runtime = Runtime()
+    route = PublicProjectWorkProgressRoute(
+        state,
+        conversation_runtime=runtime,  # type: ignore[arg-type]
+        background_port=object(),  # type: ignore[arg-type]
+        llm=CatalogOnlyLLM(),  # type: ignore[arg-type]
+    )
+    monkeypatch.setattr(
+        "shared_context.plugin.public_project_work_progress.route.assert_llm_start_window",
+        lambda _seconds: None,
+    )
+
+    result = route._drain_history_triage(
+        identity,
+        workspace,
+        maintainer_snapshot(),
+        llm_run_budget=ProgressLLMRunBudget(),
+        execution_guard=lambda: None,
+    )
+
+    assert result["status"] == "ok"
+    assert runtime.committed["work_package_affinity_ids"] == []
+    assert runtime.committed["catalog_proposal_candidate"] is True
+
+
+def test_history_triage_preemption_releases_only_uncommitted_claims(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    items = [
+        {
+            "binding_id": f"binding-{index}",
+            "lease_token": f"lease-{index}",
+            "preview_digest": f"preview-{index}",
+            "preview": {"summary": "Verify the final progress route."},
+            "triage_attempts": 1,
+        }
+        for index in range(2)
+    ]
+
+    class Runtime:
+        def __init__(self) -> None:
+            self.committed: set[str] = set()
+            self.released: list[str] = []
+
+        def due_history_triage_work(self, **_kwargs):
+            return {"status": "due", "due_count": 2, "pending_count": 2}
+
+        def claim_history_triage_batch(self, **_kwargs):
+            return items
+
+        def commit_history_triage(self, **kwargs):
+            binding_id = str(kwargs["binding_id"])
+            self.committed.add(binding_id)
+            return {"binding_id": binding_id, "status": "relevant"}
+
+        def continue_history_triage(self, **kwargs):
+            binding_id = str(kwargs["binding_id"])
+            if binding_id in self.committed:
+                raise RuntimeError("already_committed")
+            self.released.append(binding_id)
+
+    class TriageLLM:
+        def triage_history_windows(
+            self,
+            windows,
+            _work_package_candidates,
+            _catalog_proposal_authorized,
+        ):
+            return [
+                {
+                    "binding_id": str(item["binding_id"]),
+                    "preview_digest": str(item["preview_digest"]),
+                    "decision": "relevant",
+                    "matched_work_package_ids": ["work-package-a"],
+                    "catalog_proposal_candidate": False,
+                    "reason": "the window reports work on the assigned task",
+                }
+                for item in windows
+            ]
+
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    runtime = Runtime()
+    route = PublicProjectWorkProgressRoute(
+        state,
+        conversation_runtime=runtime,  # type: ignore[arg-type]
+        background_port=object(),  # type: ignore[arg-type]
+        llm=TriageLLM(),  # type: ignore[arg-type]
+    )
+    monkeypatch.setattr(
+        "shared_context.plugin.public_project_work_progress.route.assert_llm_start_window",
+        lambda _seconds: None,
+    )
+    guard_calls = 0
+
+    def foreground_guard() -> None:
+        nonlocal guard_calls
+        guard_calls += 1
+        if guard_calls == 5:
+            raise LeaseLostError("window_operation_active")
+
+    with pytest.raises(LeaseLostError, match="window_operation_active"):
+        route._drain_history_triage(
+            identity,
+            workspace,
+            verify_snapshot(),
+            llm_run_budget=ProgressLLMRunBudget(),
+            execution_guard=foreground_guard,
+        )
+
+    assert runtime.committed == {"binding-0"}
+    assert runtime.released == ["binding-1"]
+
+
+def test_progress_window_history_triage_partitions_origins_and_keeps_history_detached(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    items = [
+        {
+            "binding_id": "binding-active",
+            "lease_token": "lease-active",
+            "preview_digest": "preview-active",
+            "preview": {"summary": "Verify the progress route."},
+            "triage_attempts": 1,
+            "origin_window_id_hash": "window-active",
+            "activity_generation": 2,
+        },
+        {
+            "binding_id": "binding-quiet",
+            "lease_token": "lease-quiet",
+            "preview_digest": "preview-quiet",
+            "preview": {"summary": "Verify the progress route."},
+            "triage_attempts": 1,
+            "origin_window_id_hash": "window-quiet",
+            "activity_generation": 3,
+        },
+        {
+            "binding_id": "binding-history",
+            "lease_token": "lease-history",
+            "preview_digest": "preview-history",
+            "preview": {"summary": "Verify the progress route."},
+            "triage_attempts": 1,
+            "origin_window_id_hash": "detached-window-history",
+            "activity_generation": 0,
+        },
+    ]
+
+    class Runtime:
+        def __init__(self) -> None:
+            self.committed: list[str] = []
+            self.released: list[str] = []
+            self.due_kwargs: dict[str, object] = {}
+            self.claim_kwargs: dict[str, object] = {}
+
+        def due_history_triage_work(self, **kwargs):
+            self.due_kwargs = dict(kwargs)
+            return {"status": "due", "due_count": 3, "pending_count": 3}
+
+        def claim_history_triage_batch(self, **kwargs):
+            self.claim_kwargs = dict(kwargs)
+            return items
+
+        def commit_history_triage(self, **kwargs):
+            binding_id = str(kwargs["binding_id"])
+            self.committed.append(binding_id)
+            return {"binding_id": binding_id, "status": "relevant"}
+
+        def continue_history_triage(self, **kwargs):
+            self.released.append(str(kwargs["binding_id"]))
+
+    class LLM:
+        def __init__(self) -> None:
+            self.groups: list[list[str]] = []
+
+        def triage_history_windows(
+            self,
+            windows,
+            _work_package_candidates,
+            _catalog_proposal_authorized,
+        ):
+            self.groups.append(
+                [str(item["binding_id"]) for item in windows]
+            )
+            return [
+                {
+                    "binding_id": str(item["binding_id"]),
+                    "preview_digest": str(item["preview_digest"]),
+                    "decision": "relevant",
+                    "matched_work_package_ids": ["work-package-a"],
+                    "catalog_proposal_candidate": False,
+                    "reason": "assigned task progress",
+                }
+                for item in windows
+            ]
+
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    runtime = Runtime()
+    llm = LLM()
+    route = PublicProjectWorkProgressRoute(
+        state,
+        conversation_runtime=runtime,  # type: ignore[arg-type]
+        background_port=object(),  # type: ignore[arg-type]
+        llm=llm,  # type: ignore[arg-type]
+    )
+    monkeypatch.setattr(
+        "shared_context.plugin.public_project_work_progress.route.assert_llm_start_window",
+        lambda _seconds: None,
+    )
+
+    def guard(origin_window_id_hash: str = "") -> None:
+        if origin_window_id_hash == "window-active":
+            raise LeaseLostError("window_operation_active")
+
+    result = route._drain_history_triage(
+        identity,
+        workspace,
+        verify_snapshot(),
+        llm_run_budget=ProgressLLMRunBudget(),
+        execution_guard=guard,
+        excluded_origin_window_id_hashes=("window-excluded",),
+    )
+
+    assert runtime.due_kwargs["excluded_origin_window_id_hashes"] == (
+        "window-excluded",
+    )
+    assert runtime.claim_kwargs["excluded_origin_window_id_hashes"] == (
+        "window-excluded",
+    )
+    assert llm.groups == [["binding-quiet"], ["binding-history"]]
+    assert runtime.committed == ["binding-quiet", "binding-history"]
+    assert runtime.released == ["binding-active"]
+    assert result["status"] == "partial"
+    assert result["released"][0]["origin_window_id_hash"] == (
+        "window-active"
+    )
+
+
+def test_history_triage_does_not_claim_without_an_authorized_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Runtime:
+        def due_history_triage_work(self, **_kwargs):
+            return {"status": "due", "due_count": 1, "pending_count": 1}
+
+        def claim_history_triage_batch(self, **_kwargs):
+            raise AssertionError("history_claimed_without_authorized_target")
+
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    route = PublicProjectWorkProgressRoute(
+        state,
+        conversation_runtime=Runtime(),  # type: ignore[arg-type]
+        background_port=object(),  # type: ignore[arg-type]
+    )
+    monkeypatch.setattr(
+        "shared_context.plugin.public_project_work_progress.route.assert_llm_start_window",
+        lambda _seconds: None,
+    )
+    snapshot = replace(verify_snapshot(), attention_items=())
+
+    result = route._drain_history_triage(
+        identity,
+        workspace,
+        snapshot,
+        llm_run_budget=ProgressLLMRunBudget(),
+        execution_guard=lambda: None,
+    )
+
+    assert result["status"] == "idle"
+    assert result["reason"] == (
+        "progress_history_triage_candidates_unavailable"
+    )
 
 
 def test_history_triage_does_not_report_retry_when_durable_defer_fails(
@@ -3233,7 +4568,12 @@ def test_history_triage_does_not_report_retry_when_durable_defer_fails(
             raise RuntimeError("durable triage defer failed")
 
     class FailingLLM:
-        def triage_history_windows(self, _windows):
+        def triage_history_windows(
+            self,
+            _windows,
+            _work_package_candidates,
+            _catalog_proposal_authorized,
+        ):
             raise RuntimeError("provider failed")
 
     state = LocalState(tmp_path / "local", tmp_path / "team")
@@ -3258,6 +4598,7 @@ def test_history_triage_does_not_report_retry_when_durable_defer_fails(
         route._drain_history_triage(
             identity,
             workspace,
+            verify_snapshot(),
             llm_run_budget=ProgressLLMRunBudget(),
             execution_guard=lambda: None,
         )
@@ -3324,6 +4665,469 @@ def test_projection_does_not_report_continued_when_persistence_fails(
         )
 
 
+def test_projection_preemption_preserves_effects_and_releases_source_claim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    projection_digest = sha256_text("preempted-projection")
+    projection = {
+        "processing_unit_id": "processing-unit-preempted",
+        "source_ref_id": "window-preempted",
+        "cursor_range": "1:2",
+        "projection_digest": projection_digest,
+        "lease_token": "lease-preempted",
+    }
+
+    class Runtime:
+        def __init__(self) -> None:
+            self.released: list[str] = []
+
+        def due_projection_work(self, **_kwargs):
+            return {"status": "due", "due_count": 1, "pending_count": 1}
+
+        def claim_projection_batch(self, **_kwargs):
+            return [projection]
+
+        def projection_batch_lease(self, *_args, **kwargs):
+            return nullcontext(kwargs["execution_guard"])
+
+        def validate_claimed_projection(self, *_args, **_kwargs):
+            return None
+
+        def commit_processing_unit(self, **_kwargs):
+            raise AssertionError("preempted_projection_was_committed")
+
+        def release_projection_batch(self, **kwargs):
+            self.released.extend(
+                str(item["processing_unit_id"])
+                for item in kwargs["projections"]
+            )
+
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    runtime = Runtime()
+    route = PublicProjectWorkProgressRoute(
+        state,
+        conversation_runtime=runtime,  # type: ignore[arg-type]
+        background_port=object(),  # type: ignore[arg-type]
+    )
+
+    def persist_effect(*_args, **_kwargs):
+        receipts = route.store.record_processing_effects(
+            processing_unit_id="processing-unit-preempted",
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+            project_id="project-a",
+            source_kind="conversation_window",
+            source_ref_id="window-preempted",
+            source_revision="1:2",
+            source_hash=projection_digest,
+            projection_digest=projection_digest,
+            outbox_messages=[
+                {
+                    "message_kind": "work_package_contribution",
+                    "payload": cancellation_test_contribution(
+                        "preempted-projection-observation"
+                    ),
+                    "authority_acl_version": 1,
+                    "authority_lifecycle_epoch": 1,
+                    "authority_catalog_revision": 1,
+                    "authority_grant_revision": 1,
+                }
+            ],
+        )
+        return {"receipts": receipts}
+
+    monkeypatch.setattr(route, "_process_projection", persist_effect)
+    monkeypatch.setattr(
+        "shared_context.plugin.public_project_work_progress.route.assert_llm_start_window",
+        lambda _seconds: None,
+    )
+    guard_calls = 0
+
+    def foreground_guard() -> None:
+        nonlocal guard_calls
+        guard_calls += 1
+        if guard_calls == 2:
+            raise LeaseLostError("window_operation_active")
+
+    with pytest.raises(LeaseLostError, match="window_operation_active"):
+        route._drain_projections(
+            identity,
+            workspace,
+            verify_snapshot(),
+            reactivation_boundaries={},
+            llm_run_budget=ProgressLLMRunBudget(),
+            execution_guard=foreground_guard,
+        )
+
+    assert runtime.released == ["processing-unit-preempted"]
+    assert route.store.completed_processing_receipts(
+        processing_unit_id="processing-unit-preempted",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        project_id="project-a",
+        source_kind="conversation_window",
+        source_ref_id="window-preempted",
+        source_revision="1:2",
+        source_hash=projection_digest,
+        projection_digest=projection_digest,
+    ) is not None
+    assert route.store.due_summary(
+        identity.user_id,
+        workspace.workspace_id,
+    )["outbox"]["count"] == 1
+
+
+def test_progress_window_projection_preemption_is_origin_local_and_uses_atomic_release(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    projection_digest = sha256_text("quiet-window-projection")
+    projection = {
+        "processing_unit_id": "processing-unit-window-quiet",
+        "source_ref_id": "window-source-quiet",
+        "cursor_range": "8:12",
+        "projection_digest": projection_digest,
+        "lease_token": "lease-window-quiet",
+        "origin_window_id_hash": "window-quiet",
+        "activity_generation": 4,
+    }
+
+    class Runtime:
+        def __init__(self) -> None:
+            self.released: list[str] = []
+            self.due_kwargs: dict[str, object] = {}
+            self.claim_kwargs: dict[str, object] = {}
+
+        def due_projection_work(self, **kwargs):
+            self.due_kwargs = dict(kwargs)
+            return {"status": "due", "due_count": 1, "pending_count": 1}
+
+        def claim_projection_batch(self, **kwargs):
+            self.claim_kwargs = dict(kwargs)
+            return [projection]
+
+        def projection_batch_lease(self, *_args, **kwargs):
+            return nullcontext(kwargs["execution_guard"])
+
+        def validate_claimed_projection(self, *_args, **_kwargs):
+            return None
+
+        def commit_processing_unit(self, **_kwargs):
+            raise AssertionError("resumed_window_projection_was_committed")
+
+        def release_projection_batch(self, **kwargs):
+            self.released.extend(
+                str(item["processing_unit_id"])
+                for item in kwargs["projections"]
+            )
+
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    runtime = Runtime()
+    route = PublicProjectWorkProgressRoute(
+        state,
+        conversation_runtime=runtime,  # type: ignore[arg-type]
+        background_port=object(),  # type: ignore[arg-type]
+    )
+
+    def persist_effect(*_args, **_kwargs):
+        receipts = route.store.record_processing_effects(
+            processing_unit_id="processing-unit-window-quiet",
+            owner_user_id=identity.user_id,
+            workspace_id=workspace.workspace_id,
+            project_id="project-a",
+            source_kind="conversation_window",
+            source_ref_id="window-source-quiet",
+            source_revision="8:12",
+            source_hash=projection_digest,
+            projection_digest=projection_digest,
+            outbox_messages=[],
+            no_op_reason="safe_no_op",
+        )
+        return {"receipts": receipts}
+
+    monkeypatch.setattr(route, "_process_projection", persist_effect)
+    monkeypatch.setattr(
+        "shared_context.plugin.public_project_work_progress.route.assert_llm_start_window",
+        lambda _seconds: None,
+    )
+    origin_checks = 0
+
+    def guard(origin_window_id_hash: str = "") -> None:
+        nonlocal origin_checks
+        if origin_window_id_hash == "window-quiet":
+            origin_checks += 1
+            if origin_checks == 2:
+                raise LeaseLostError("window_operation_active")
+
+    result = route._drain_projections(
+        identity,
+        workspace,
+        verify_snapshot(),
+        reactivation_boundaries={},
+        llm_run_budget=ProgressLLMRunBudget(),
+        execution_guard=guard,
+        excluded_origin_window_id_hashes=("window-active",),
+    )
+
+    assert result["status"] == "released"
+    assert runtime.released == ["processing-unit-window-quiet"]
+    assert runtime.due_kwargs["excluded_origin_window_id_hashes"] == (
+        "window-active",
+    )
+    assert runtime.claim_kwargs["excluded_origin_window_id_hashes"] == (
+        "window-active",
+    )
+    assert route.store.completed_processing_receipts(
+        processing_unit_id="processing-unit-window-quiet",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        project_id="project-a",
+        source_kind="conversation_window",
+        source_ref_id="window-source-quiet",
+        source_revision="8:12",
+        source_hash=projection_digest,
+        projection_digest=projection_digest,
+    ) is not None
+
+
+def test_progress_window_projection_release_has_no_compatibility_fallback(
+    tmp_path: Path,
+) -> None:
+    class Runtime:
+        def __init__(self) -> None:
+            self.release_calls = 0
+
+        def release_projection_batch(self, **_kwargs):
+            self.release_calls += 1
+            raise OSError("projection_release_storage_failed")
+
+    runtime = Runtime()
+    route = PublicProjectWorkProgressRoute(
+        LocalState(tmp_path / "local", tmp_path / "team"),
+        conversation_runtime=runtime,  # type: ignore[arg-type]
+        background_port=object(),  # type: ignore[arg-type]
+    )
+    projection = {
+        "processing_unit_id": "processing-unit-release-failure",
+        "lease_token": "lease-release-failure",
+        "origin_window_id_hash": "window-quiet",
+        "activity_generation": 1,
+    }
+
+    with pytest.raises(
+        OSError,
+        match="projection_release_storage_failed",
+    ):
+        route._release_cancelled_projection_batch([projection])
+    assert runtime.release_calls == 1
+
+
+def test_progress_window_projection_persists_work_package_contribution(
+    tmp_path: Path,
+) -> None:
+    projection_digest = sha256_text("window-progress-contribution")
+    projection = {
+        "processing_unit_id": "processing-unit-window-progress",
+        "source_ref_id": "window-source-progress",
+        "cursor_range": "12:16",
+        "projection_digest": projection_digest,
+        "lease_token": "lease-window-progress",
+        "origin_window_id_hash": "window-quiet",
+        "activity_generation": 5,
+        "occurred_at": "2026-07-29T16:00:00+08:00",
+        "text": "",
+        "coverage": {
+            "work_package_affinity_ids": ["work-package-a"],
+            "catalog_proposal_candidate": False,
+        },
+        "projected_messages": [
+            {
+                "cursor": 12,
+                "role": "user",
+                "text": "继续完成 Verify the final route（work-package-a）。",
+                "content_hash": sha256_text("window-progress-owner"),
+                "timestamp": "2026-07-29T15:50:00+08:00",
+                "evidence_role": "owner_statement",
+            },
+            {
+                "cursor": 16,
+                "role": "assistant",
+                "text": (
+                    "任务路由实现和专项测试已经完成；当前仍被服务尚未重启阻塞，"
+                    "下一步是重启后进行真实窗口验收。"
+                ),
+                "content_hash": sha256_text("window-progress-agent"),
+                "timestamp": "2026-07-29T16:00:00+08:00",
+                "evidence_role": "agent_progress_report",
+            },
+        ],
+    }
+
+    class Runtime:
+        def __init__(self) -> None:
+            self.committed: list[dict[str, object]] = []
+            self.due_kwargs: dict[str, object] = {}
+            self.claim_kwargs: dict[str, object] = {}
+
+        def due_projection_work(self, **kwargs):
+            self.due_kwargs = dict(kwargs)
+            return {"status": "due", "due_count": 1, "pending_count": 1}
+
+        def claim_projection_batch(self, **kwargs):
+            self.claim_kwargs = dict(kwargs)
+            return [projection]
+
+        def projection_batch_lease(self, *_args, **kwargs):
+            return nullcontext(kwargs["execution_guard"])
+
+        def validate_claimed_projection(self, *_args, **_kwargs):
+            return None
+
+        def commit_processing_unit(self, **kwargs):
+            self.committed.append(dict(kwargs))
+
+        def release_projection_batch(self, **_kwargs):
+            raise AssertionError("quiet_window_projection_was_released")
+
+    class LLM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def extract_work_package_contributions(self, **kwargs):
+            self.calls += 1
+            assistant_evidence = next(
+                item
+                for item in kwargs["material"]["evidence_refs"]
+                if "evidence_role:agent_progress_report"
+                in item["coverage"]
+            )
+            effect = extracted_work_effect(observed_stage="verification")
+            effect.update(
+                {
+                    "progress_delta": (
+                        "任务路由实现和专项测试已经完成。"
+                    ),
+                    "blocker_delta": "服务尚未重启。",
+                    "next_action_delta": "重启服务并进行真实窗口验收。",
+                    "evidence_ref_ids": [
+                        assistant_evidence["evidence_ref"]
+                    ],
+                }
+            )
+            return [effect]
+
+        def __getattr__(self, name: str):
+            raise AssertionError(f"unexpected_progress_llm_call:{name}")
+
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    item = replace(
+        attention(),
+        attention_modes=("contribute",),
+        participant_roles=("contributor",),
+    )
+    base_snapshot = verify_snapshot()
+    snapshot = replace(
+        base_snapshot,
+        participation=replace(
+            base_snapshot.participation,
+            allowed_attention_modes=("contribute",),
+        ),
+        attention_items=(item,),
+    )
+    runtime = Runtime()
+    llm = LLM()
+    route = PublicProjectWorkProgressRoute(
+        state,
+        conversation_runtime=runtime,  # type: ignore[arg-type]
+        background_port=object(),  # type: ignore[arg-type]
+        llm=llm,  # type: ignore[arg-type]
+    )
+    guard_origins: list[str] = []
+
+    def guard(origin_window_id_hash: str = "") -> None:
+        guard_origins.append(origin_window_id_hash)
+
+    result = route._drain_projections(
+        identity,
+        workspace,
+        snapshot,
+        reactivation_boundaries={},
+        llm_run_budget=ProgressLLMRunBudget(),
+        execution_guard=guard,
+        excluded_origin_window_id_hashes=("window-active",),
+    )
+
+    assert result["status"] == "ok"
+    assert len(runtime.committed) == 1
+    assert "window-quiet" in guard_origins
+    assert runtime.due_kwargs["excluded_origin_window_id_hashes"] == (
+        "window-active",
+    )
+    assert runtime.claim_kwargs["excluded_origin_window_id_hashes"] == (
+        "window-active",
+    )
+    outbox = route.store.claim_due_outbox(
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+    )
+    assert len(outbox) == 1
+    assert outbox[0]["message_kind"] == "work_package_contribution"
+    contribution = outbox[0]["payload"]
+    assert contribution["target_selector"]["work_package_id"] == (
+        "work-package-a"
+    )
+    assert contribution["observed_stage"] == "verification"
+    assert contribution["progress_delta"] == (
+        "任务路由实现和专项测试已经完成。"
+    )
+    assert contribution["blocker_delta"] == "服务尚未重启。"
+    assert contribution["next_action_delta"] == (
+        "重启服务并进行真实窗口验收。"
+    )
+    assert contribution["source"] == {
+        "source_kind": "conversation_window",
+        "source_id": "window-source-progress",
+        "source_revision": "12:16",
+        "source_hash": projection_digest,
+        "occurred_at": "2026-07-29T16:00:00+08:00",
+        "risk_flags": ["agent_reported_progress"],
+    }
+
+    replay = route._process_projection(
+        projection,
+        identity=identity,
+        workspace=workspace,
+        snapshot=snapshot,
+        reactivation_boundaries={},
+        llm_run_budget=ProgressLLMRunBudget(),
+        execution_guard=lambda: None,
+    )
+    assert replay["receipts"] == runtime.committed[0]["target_receipts"]
+    assert llm.calls == 1
+
+
 def test_progress_llm_timeout_and_route_slice_are_final_bounded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3352,6 +5156,8 @@ def test_progress_llm_accepts_exact_64_kib_and_rejects_the_next_byte_before_char
                     "binding_id": str(item["binding_id"]),
                     "preview_digest": str(item["preview_digest"]),
                     "decision": "uncertain",
+                    "matched_work_package_ids": ["work-package-a"],
+                    "catalog_proposal_candidate": False,
                     "reason": "safe preview needs deeper analysis",
                 }
                 for item in payload["windows"]  # type: ignore[index]
@@ -3375,25 +5181,30 @@ def test_progress_llm_accepts_exact_64_kib_and_rejects_the_next_byte_before_char
         "preview_digest": "preview-a",
         "preview": {"text": ""},
     }
-    base_bytes = progress_history_triage_input_bytes([window])
+    candidates = history_triage_candidates()
+    base_bytes = progress_history_triage_input_bytes(
+        [window],
+        candidates,
+        False,
+    )
     padding_bytes = PROGRESS_LLM_MAX_INPUT_BYTES - base_bytes
     assert padding_bytes > 0
     window["preview"]["text"] = "x" * padding_bytes
     assert (
-        progress_history_triage_input_bytes([window])
+        progress_history_triage_input_bytes([window], candidates, False)
         == PROGRESS_LLM_MAX_INPUT_BYTES
     )
 
     result = PublicProjectWorkProgressLLM(
         analyzer=analyzer  # type: ignore[arg-type]
-    ).triage_history_windows([window])
+    ).triage_history_windows([window], candidates, False)
     assert result[0]["decision"] == "uncertain"
     assert len(analyzer_calls) == 1
     assert len(charges) == 1
 
     window["preview"]["text"] += "x"
     assert (
-        progress_history_triage_input_bytes([window])
+        progress_history_triage_input_bytes([window], candidates, False)
         == PROGRESS_LLM_MAX_INPUT_BYTES + 1
     )
     with pytest.raises(
@@ -3402,7 +5213,7 @@ def test_progress_llm_accepts_exact_64_kib_and_rejects_the_next_byte_before_char
     ):
         PublicProjectWorkProgressLLM(
             analyzer=analyzer  # type: ignore[arg-type]
-        ).triage_history_windows([window])
+        ).triage_history_windows([window], candidates, False)
     assert len(analyzer_calls) == 1
     assert len(charges) == 1
 
@@ -3444,7 +5255,9 @@ def test_all_progress_llm_tasks_apply_the_64_kib_gate_before_analyzer(
                         "preview_digest": "preview-a",
                         "preview": {"text": oversized_text},
                     }
-                ]
+                ],
+                history_triage_candidates(),
+                False,
             )
         elif task_kind == "catalog":
                 llm.extract_catalog_proposals(
@@ -3503,6 +5316,8 @@ def test_progress_provider_sends_the_measured_body_with_final_completion_caps(
                         "binding_id": item["binding_id"],
                         "preview_digest": item["preview_digest"],
                         "decision": "rejected",
+                        "matched_work_package_ids": [],
+                        "catalog_proposal_candidate": False,
                         "reason": "safe preview is unrelated",
                     }
                     for item in payload["windows"]
@@ -3574,8 +5389,9 @@ def test_progress_provider_sends_the_measured_body_with_final_completion_caps(
         "text": "work update",
     }
     llm = PublicProjectWorkProgressLLM()
-    llm.triage_history_windows([one_window])
-    llm.triage_history_windows(many_windows)
+    candidates = history_triage_candidates()
+    llm.triage_history_windows([one_window], candidates, False)
+    llm.triage_history_windows(many_windows, candidates, False)
     llm.extract_catalog_proposals(
         material=catalog_material,
         catalog_candidates=[],
@@ -3596,6 +5412,8 @@ def test_progress_provider_sends_the_measured_body_with_final_completion_caps(
     assert progress_triage_completion_tokens(32) == 4_000
     assert len(sent_bodies[0]) == progress_history_triage_input_bytes(
         [one_window],
+        candidates,
+        False,
         model="progress-test-model",
     )
     assert len(sent_bodies[2]) == progress_analysis_input_bytes(
@@ -4500,6 +6318,14 @@ def test_history_discovery_uses_durable_schedule_instead_of_spinning(
         state,
         conversation_runtime=ConversationRuntime(),  # type: ignore[arg-type]
         background_port=BackgroundPort(),  # type: ignore[arg-type]
+    )
+    route.store.register_event_job(
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        event_action="service_reconcile",
+        event_source="test",
+        event_created_at="2026-07-29T14:00:00+08:00",
+        safe_payload={},
     )
 
     result = route.drain_due_work(

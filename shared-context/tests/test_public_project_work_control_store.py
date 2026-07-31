@@ -1982,6 +1982,7 @@ def test_unicode_workspace_project_identity_is_bootstrap_readable(
                 query=payload.get("query"),
                 limit=payload.get("limit"),
                 filters=payload.get("filters"),
+                cursor=payload.get("cursor"),
                 operation=str(payload.get("operation", "context")),
             )
 
@@ -2119,13 +2120,41 @@ def test_partial_query_freezes_material_roles_commands_and_freshness_filters(
             (PROJECT_ID, FEATURE_ID, WORK_PACKAGE_ID),
         ).fetchone()
     assert current["status"] == "in_progress"
-    assert service.context(
+    fresh_filtered = service.context(
         principal(OWNER_ID),
         PROJECT_ID,
         query="",
         limit=20,
         filters={"freshness": "fresh"},
-    )["relevant_work_items"] == []
+    )
+    assert fresh_filtered["relevant_work_items"] == []
+    assert fresh_filtered["query_summary"] == {
+        "matched_total": 0,
+        "object_kind_counts": {},
+        "formal_status_counts": {},
+        "work_package_formal_status_counts": {},
+        "work_package_delivery_counts": {
+            "matched": 0,
+            "implementation_reported_complete": 0,
+            "verification_pending_after_completion_claim": 0,
+            "reported_blocker": 0,
+            "dependency_blocker": 0,
+        },
+        "workstream_count": 0,
+        "workstream_summaries": [],
+        "workstream_summaries_truncated": False,
+        "complete_for_query_view_generation": True,
+        "source_projection_pending": True,
+    }
+    assert fresh_filtered["page"] == {
+        "offset": 0,
+        "returned_count": 0,
+        "matched_total": 0,
+        "has_more": False,
+        "limit": 20,
+        "query_view_generation": fresh_filtered["query_view_generation"],
+        "next_cursor": None,
+    }
     pending_filtered = service.context(
         principal(OWNER_ID),
         PROJECT_ID,
@@ -2502,10 +2531,8 @@ def test_projection_control_commit_failure_keeps_previous_generation_queryable(
         principal(OWNER_ID), PROJECT_ID, query="", limit=20
     )
     previous_generation = int(before["query_view_generation"])
-    previous_index = (
-        service.projection.generations
-        / str(previous_generation)
-        / "index.sqlite3"
+    previous_index = service.projection.generation_db_path(
+        previous_generation
     )
     service.submit_observation(
         principal(MAINTAINER_ID),
@@ -2553,11 +2580,7 @@ def test_projection_control_commit_failure_keeps_previous_generation_queryable(
     assert degraded["query_view_generation"] == previous_generation
     assert degraded["relevant_work_items"]
     assert previous_index.is_file()
-    assert (
-        service.projection.generations
-        / str(target_generation)
-        / "index.sqlite3"
-    ).is_file()
+    assert service.projection.generation_db_path(target_generation).is_file()
     assert service.projection.state()["query_view_generation"] == (
         previous_generation
     )
@@ -2678,16 +2701,8 @@ def test_projection_state_failure_does_not_hide_committed_generation(
     assert service.projection.state()["query_view_generation"] == (
         previous_generation
     )
-    assert (
-        service.projection.generations
-        / str(previous_generation)
-        / "index.sqlite3"
-    ).is_file()
-    assert (
-        service.projection.generations
-        / str(target_generation)
-        / "index.sqlite3"
-    ).is_file()
+    assert service.projection.generation_db_path(previous_generation).is_file()
+    assert service.projection.generation_db_path(target_generation).is_file()
 
     monkeypatch.setattr(
         public_project_work_module,
@@ -2746,16 +2761,8 @@ def test_projection_gc_retains_every_control_store_generation_reference(
 
     service._reconcile_projection_files()
 
-    assert (
-        service.projection.generations
-        / str(previous_generation)
-        / "index.sqlite3"
-    ).is_file()
-    assert (
-        service.projection.generations
-        / str(next_generation)
-        / "index.sqlite3"
-    ).is_file()
+    assert service.projection.generation_db_path(previous_generation).is_file()
+    assert service.projection.generation_db_path(next_generation).is_file()
 
     with service.store.transaction() as db:
         db.execute("DELETE FROM project_state WHERE project_id='project-b'")
@@ -2776,11 +2783,7 @@ def test_stale_projection_worker_is_fenced_before_generation_install(
     current_generation = int(current_state["query_view_generation"])
     stale_generation = current_generation - 1
     assert stale_generation > 0
-    current_index = (
-        service.projection.generations
-        / str(current_generation)
-        / "index.sqlite3"
-    )
+    current_index = service.projection.generation_db_path(current_generation)
     current_index_state = service.projection.generation_state(
         current_generation
     )
@@ -2907,7 +2910,7 @@ def test_projection_query_rejects_mismatched_generation_metadata(
     )
     state, staged_db = projection.build(1, [])
     projection.install_generation(state, staged_db)
-    db_path = projection.generations / "1" / "index.sqlite3"
+    db_path = projection.generation_db_path(1)
     with sqlite3.connect(db_path) as db:
         db.execute(
             """UPDATE metadata SET value='2'
@@ -3230,13 +3233,16 @@ def test_work_package_default_visibility_matrix(
         selector={},
         read_material={},
         development_status="not_started",
-        progress_provenance={
+            progress_provenance={
             "kind": "none",
             "agent_reported_current_heads": 0,
             "member_reported_current_heads": 0,
-            "agent_completion_unverified": False,
-        },
-        pending_merge=False,
+                "agent_completion_unverified": False,
+            },
+            status_facts=[],
+            observed_stages=[],
+            blocking_dependency_ids=[],
+            pending_merge=False,
     )
     assert document["default_visible"] is expected_visible
 
@@ -3538,6 +3544,7 @@ def test_all_structured_filters_flow_through_service_http_and_mcp(
                 query=payload.get("query"),
                 limit=payload.get("limit"),
                 filters=payload.get("filters"),
+                cursor=payload.get("cursor"),
                 selector=payload.get("selector"),
                 operation=str(payload.get("operation", "context")),
                 start_line=payload.get("start_line"),
@@ -5264,7 +5271,7 @@ def test_feature_dependency_must_be_formally_done_before_dependent_feature(
         and item["feature_id"] == feature_b
     )
     assert blocked_feature["status"] == "blocked"
-    dependency_change_time = "2026-07-29T12:00:00+08:00"
+    dependency_change_time = "2030-07-29T12:00:00+08:00"
     monkeypatch.setattr(
         public_project_work_module,
         "now_iso",
@@ -6913,7 +6920,7 @@ def test_note_conflicts_persist_and_propagate_to_compact_and_feature(
     assert resolved_feature["compact"]["conflict_work_package_ids"] == []
 
 
-def test_same_user_role_delivery_source_heads_coexist_and_conflict(
+def test_same_actor_status_advances_across_windows_without_losing_audit_history(
     central_system: dict[str, Any],
 ) -> None:
     service: PublicProjectWorkService = central_system["service"]
@@ -6992,30 +6999,171 @@ def test_same_user_role_delivery_source_heads_coexist_and_conflict(
         if item["object_kind"] == "feature"
     )
     assert work_item["status"] == "blocked"
-    assert work_item["compact"]["review_state"] == "conflict"
-    assert work_item["compact"]["conflict_fields"] == [
-        "observed_stage",
-        "blocker_delta",
-        "completion_claim",
-    ]
-    assert feature_item["compact"]["review_state"] == "conflict"
+    assert work_item["compact"]["review_state"] == "current"
+    assert work_item["compact"]["conflict_fields"] == []
+    assert feature_item["compact"]["review_state"] == "attention_required"
     note = service.context(
         principal(MAINTAINER_ID),
         PROJECT_ID,
         selector=work_item["exact_selector"],
         operation="full_text",
     )["content"]
-    assert "`implementation`" in note
     assert "`verification`" in note
+    assert "same-actor-complete-window-a" in note
+    assert "same-actor-blocked-window-b" in note
     feature = service.context(
         principal(MAINTAINER_ID),
         PROJECT_ID,
         selector=feature_item["exact_selector"],
         operation="summary",
     )["content"]
-    assert feature["current_stage_summary"] == (
-        f"{WORK_PACKAGE_ID}:implementation|verification"
+    assert feature["current_stage_summary"] == f"{WORK_PACKAGE_ID}:verification"
+
+    resolved = contribution(
+        central_system,
+        observation_id="same-actor-resolved-window-c",
+        contributor_role="primary_owner",
+        source_id="owner-window-c",
+        source_revision="revision-1",
+        progress_delta="The dependency contract is available.",
+        catalog_revision=3,
     )
+    resolved_receipt = service.submit_observation(
+        principal(OWNER_ID), resolved
+    )
+    assert resolved_receipt["work_package_status"] == "in_progress"
+    drain_progress(service)
+    resolved_context = service.context(
+        principal(MAINTAINER_ID), PROJECT_ID, query="", limit=20
+    )
+    resolved_work = next(
+        item
+        for item in resolved_context["relevant_work_items"]
+        if item["object_kind"] == "work_package"
+    )
+    resolved_note = service.context(
+        principal(MAINTAINER_ID),
+        PROJECT_ID,
+        selector=resolved_work["exact_selector"],
+        operation="full_text",
+    )["content"]
+    assert resolved_work["status"] == "in_progress"
+    assert resolved_work["compact"]["review_state"] == "current"
+    assert "Waiting for the dependency contract." not in resolved_note
+    assert "same-actor-blocked-window-b" in resolved_note
+    assert "same-actor-resolved-window-c" in resolved_note
+
+    late_old = contribution(
+        central_system,
+        observation_id="same-actor-late-old-window",
+        contributor_role="primary_owner",
+        source_id="owner-window-old",
+        source_revision="revision-1",
+        blocker_delta="An older window still reported the dependency missing.",
+        catalog_revision=3,
+    )
+    late_old["source"]["occurred_at"] = "2026-07-27T07:00:00+00:00"
+    late_old = with_payload_hash(late_old)
+    late_old_receipt = service.submit_observation(
+        principal(OWNER_ID), late_old
+    )
+    assert late_old_receipt["work_package_status"] == "in_progress"
+    drain_progress(service)
+    final_context = service.context(
+        principal(MAINTAINER_ID), PROJECT_ID, query="", limit=20
+    )
+    final_work = next(
+        item
+        for item in final_context["relevant_work_items"]
+        if item["object_kind"] == "work_package"
+    )
+    final_note = service.context(
+        principal(MAINTAINER_ID),
+        PROJECT_ID,
+        selector=final_work["exact_selector"],
+        operation="full_text",
+    )["content"]
+    assert final_work["status"] == "in_progress"
+    assert "An older window still reported the dependency missing." not in final_note
+    assert "same-actor-late-old-window" in final_note
+
+
+def test_same_actor_bound_documents_remain_independent_status_sources(
+    central_system: dict[str, Any],
+) -> None:
+    service: PublicProjectWorkService = central_system["service"]
+    establish_catalog(central_system)
+    service.set_participation(
+        principal(OWNER_ID),
+        participation_change(
+            central_system,
+            mode="background_contribution",
+            expected_revision=0,
+            attention_modes=["contribute"],
+        ),
+    )
+
+    completed_document = contribution(
+        central_system,
+        observation_id="bound-document-complete-a",
+        contributor_role="primary_owner",
+        source_id="docs/delivery-a.md",
+        source_revision="revision-1",
+        source_kind="bound_document",
+        completion_claim=True,
+        progress_delta="Delivery A is ready for verification.",
+    )
+    service.submit_work_package_contribution(
+        principal(OWNER_ID), completed_document
+    )
+
+    blocked_document = contribution(
+        central_system,
+        observation_id="bound-document-blocked-b",
+        contributor_role="primary_owner",
+        source_id="docs/delivery-b.md",
+        source_revision="revision-1",
+        source_kind="bound_document",
+        blocker_delta="Delivery B is waiting for an external dependency.",
+        progress_delta="Delivery B implementation has started.",
+    )
+    service.submit_work_package_contribution(
+        principal(OWNER_ID), blocked_document
+    )
+    drain_progress(service)
+
+    context = service.context(
+        principal(MAINTAINER_ID), PROJECT_ID, query="", limit=20
+    )
+    work_item = next(
+        item
+        for item in context["relevant_work_items"]
+        if item["object_kind"] == "work_package"
+    )
+    assert work_item["status"] == "blocked"
+    assert work_item["compact"]["review_state"] == "conflict"
+    assert work_item["compact"]["conflict_fields"] == [
+        "blocker_delta",
+        "completion_claim",
+    ]
+    note = service.context(
+        principal(MAINTAINER_ID),
+        PROJECT_ID,
+        selector=work_item["exact_selector"],
+        operation="full_text",
+    )["content"]
+    assert "Delivery A is ready for verification." in note
+    assert "Delivery B is waiting for an external dependency." in note
+    with service.store.connect() as db:
+        source_ids = {
+            str(row["source_id"])
+            for row in db.execute(
+                """SELECT source_id FROM contributions
+                   WHERE project_id=? AND work_package_id=?""",
+                (PROJECT_ID, WORK_PACKAGE_ID),
+            ).fetchall()
+        }
+    assert source_ids == {"docs/delivery-a.md", "docs/delivery-b.md"}
 
 
 def test_observation_replay_is_actor_bound_and_source_revision_is_content_bound(
@@ -7248,9 +7396,7 @@ def test_feature_additional_verification_is_cas_bound_and_reopens_on_input_chang
         selector=reopened_feature_selector,
         operation="summary",
     )
-    assert reopened_feature["content"]["overall_status"] == (
-        "ready_for_verification"
-    )
+    assert reopened_feature["content"]["overall_status"] == "in_progress"
     assert reopened_feature["content"]["feature_verification_summary"] == (
         "stale_after_input_change"
     )
@@ -9302,6 +9448,7 @@ def test_verify_only_background_participation_emits_claim_not_attestation(
         material={
             "projection_digest": sha256_text("verify-only-projection"),
             "text": "The integration scenario passed.",
+            "work_package_affinity_ids": [WORK_PACKAGE_ID],
             "projected_messages": [
                 {
                     "cursor": 10,
@@ -9384,7 +9531,7 @@ def test_route_event_path_is_marker_only_and_never_calls_llm_or_central(
     )
     event = ContextEvent(
         OWNER_ID,
-        "agent_turn_completed",
+        "explicit_refresh",
         "test",
         workspace_path=workspace.root_path,
         payload={

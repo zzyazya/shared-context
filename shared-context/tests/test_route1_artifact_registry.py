@@ -1181,7 +1181,9 @@ def test_route1_dirty_generation_runs_one_followup_pass(
             "status": "ok",
             "route_scope": engine.route_scope,
             "route_action": "refresh_project_context_assets",
-            "artifact_command_ids": [],
+            "artifact_command_ids": [
+                "acmd-z-first" if passes == 1 else "acmd-a-followup"
+            ],
             "signals_detected": 0,
             "indexed_resources": 0,
         }
@@ -1205,6 +1207,10 @@ def test_route1_dirty_generation_runs_one_followup_pass(
         "explicit_refresh",
     ]
     assert result["opportunity_gate"]["passes"] == 2
+    assert result["artifact_command_ids"] == [
+        "acmd-a-followup",
+        "acmd-z-first",
+    ]
 
 
 @pytest.mark.parametrize(

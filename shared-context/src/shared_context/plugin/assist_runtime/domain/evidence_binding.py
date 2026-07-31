@@ -1,0 +1,604 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from typing import Any, Mapping
+
+from ._validation import (
+    AssistDomainError,
+    bounded_text,
+    bounded_token,
+    json_mapping,
+    opaque_id,
+    public_project_id,
+    require_exact_fields,
+    require_mapping,
+    sha256_digest,
+    string_tuple,
+    workspace_identifier,
+)
+
+
+BINDING_APPLICABILITY_SCOPE_SCHEMA = "assist_binding_applicability_scope.v1"
+BINDING_SOURCE_APPLICABILITY_SCHEMA = "assist_binding_source_applicability.v1"
+EVIDENCE_BINDING_SCHEMA = "assist_evidence_binding.v4"
+CONTEXT_LEASE_SCHEMA = "assist_context_lease.v3"
+EVIDENCE_STATES = frozenset({"valid", "dirty", "invalid", "closed"})
+LEASE_STATES = frozenset({"empty", "valid", "dirty", "invalid", "closed"})
+USAGE_ROLES = frozenset(
+    {"must_follow", "should_follow", "reference", "historical", "unverified"}
+)
+_EVIDENCE_TRANSITIONS = {
+    "valid": frozenset({"valid", "dirty", "invalid", "closed"}),
+    "dirty": frozenset({"dirty", "valid", "invalid", "closed"}),
+    "invalid": frozenset({"invalid", "closed"}),
+    "closed": frozenset({"closed"}),
+}
+
+
+@dataclass(frozen=True)
+class BindingApplicabilityScope:
+    """Closed declaration inputs under which one exact source was accepted.
+
+    This is intentionally an exact fence, not a best-effort applicability
+    description.  Cross-task reuse requires every structured input used by
+    ``candidate_applicability`` to remain equal.  A future Route-specific
+    wildcard contract must therefore be introduced explicitly rather than
+    inferred from a missing candidate field or a textual coverage key.
+    """
+
+    workspace_id: str
+    project_id: str
+    entity_fingerprint: str
+    goal_fingerprint: str
+    planned_actions_fingerprint: str
+    output_target_fingerprint: str
+    task_phase: str
+
+    def __post_init__(self) -> None:
+        workspace_identifier(self.workspace_id)
+        public_project_id(self.project_id, required=False)
+        sha256_digest(self.entity_fingerprint, "applicability_entity_fingerprint")
+        sha256_digest(self.goal_fingerprint, "applicability_goal_fingerprint")
+        sha256_digest(
+            self.planned_actions_fingerprint,
+            "applicability_planned_actions_fingerprint",
+        )
+        sha256_digest(
+            self.output_target_fingerprint,
+            "applicability_output_target_fingerprint",
+        )
+        bounded_token(self.task_phase, "applicability_task_phase")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": BINDING_APPLICABILITY_SCOPE_SCHEMA,
+            "workspace_id": self.workspace_id,
+            "project_id": self.project_id,
+            "entity_fingerprint": self.entity_fingerprint,
+            "goal_fingerprint": self.goal_fingerprint,
+            "planned_actions_fingerprint": self.planned_actions_fingerprint,
+            "output_target_fingerprint": self.output_target_fingerprint,
+            "task_phase": self.task_phase,
+        }
+
+    @classmethod
+    def from_dict(
+        cls, value: Mapping[str, Any]
+    ) -> "BindingApplicabilityScope":
+        data = require_mapping(value, "binding_applicability_scope")
+        require_exact_fields(
+            data,
+            {
+                "schema",
+                "workspace_id",
+                "project_id",
+                "entity_fingerprint",
+                "goal_fingerprint",
+                "planned_actions_fingerprint",
+                "output_target_fingerprint",
+                "task_phase",
+            },
+            "binding_applicability_scope",
+        )
+        if data["schema"] != BINDING_APPLICABILITY_SCOPE_SCHEMA:
+            raise AssistDomainError("binding_applicability_scope_schema_invalid")
+        return cls(
+            workspace_id=workspace_identifier(data["workspace_id"]),
+            project_id=public_project_id(data["project_id"], required=False),
+            entity_fingerprint=sha256_digest(
+                data["entity_fingerprint"],
+                "applicability_entity_fingerprint",
+            ),
+            goal_fingerprint=sha256_digest(
+                data["goal_fingerprint"],
+                "applicability_goal_fingerprint",
+            ),
+            planned_actions_fingerprint=sha256_digest(
+                data["planned_actions_fingerprint"],
+                "applicability_planned_actions_fingerprint",
+            ),
+            output_target_fingerprint=sha256_digest(
+                data["output_target_fingerprint"],
+                "applicability_output_target_fingerprint",
+            ),
+            task_phase=bounded_token(
+                data["task_phase"], "applicability_task_phase"
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class BindingSourceApplicability:
+    """Normalized source-authored fences required for every revalidation."""
+
+    modules: tuple[str, ...] = ()
+    file_patterns: tuple[str, ...] = ()
+    features: tuple[str, ...] = ()
+    phases: tuple[str, ...] = ()
+    tools: tuple[str, ...] = ()
+    anti_statements: tuple[str, ...] = ()
+    advisory_statements: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        for label, values in (
+            ("source_applicability_modules", self.modules),
+            ("source_applicability_file_patterns", self.file_patterns),
+            ("source_applicability_features", self.features),
+            ("source_applicability_phases", self.phases),
+            ("source_applicability_tools", self.tools),
+            ("source_applicability_anti_statements", self.anti_statements),
+            ("source_applicability_advisory_statements", self.advisory_statements),
+        ):
+            string_tuple(
+                values,
+                label,
+                maximum_items=64,
+                item_maximum=512,
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": BINDING_SOURCE_APPLICABILITY_SCHEMA,
+            "modules": list(self.modules),
+            "file_patterns": list(self.file_patterns),
+            "features": list(self.features),
+            "phases": list(self.phases),
+            "tools": list(self.tools),
+            "anti_statements": list(self.anti_statements),
+            "advisory_statements": list(self.advisory_statements),
+        }
+
+    @classmethod
+    def from_dict(
+        cls, value: Mapping[str, Any]
+    ) -> "BindingSourceApplicability":
+        data = require_mapping(value, "binding_source_applicability")
+        fields = {
+            "schema",
+            "modules",
+            "file_patterns",
+            "features",
+            "phases",
+            "tools",
+            "anti_statements",
+            "advisory_statements",
+        }
+        require_exact_fields(data, fields, "binding_source_applicability")
+        if data["schema"] != BINDING_SOURCE_APPLICABILITY_SCHEMA:
+            raise AssistDomainError("binding_source_applicability_schema_invalid")
+        return cls(
+            modules=string_tuple(
+                data["modules"],
+                "source_applicability_modules",
+                maximum_items=64,
+                item_maximum=512,
+            ),
+            file_patterns=string_tuple(
+                data["file_patterns"],
+                "source_applicability_file_patterns",
+                maximum_items=64,
+                item_maximum=512,
+            ),
+            features=string_tuple(
+                data["features"],
+                "source_applicability_features",
+                maximum_items=64,
+                item_maximum=512,
+            ),
+            phases=string_tuple(
+                data["phases"],
+                "source_applicability_phases",
+                maximum_items=64,
+                item_maximum=512,
+            ),
+            tools=string_tuple(
+                data["tools"],
+                "source_applicability_tools",
+                maximum_items=64,
+                item_maximum=512,
+            ),
+            anti_statements=string_tuple(
+                data["anti_statements"],
+                "source_applicability_anti_statements",
+                maximum_items=64,
+                item_maximum=512,
+            ),
+            advisory_statements=string_tuple(
+                data["advisory_statements"],
+                "source_applicability_advisory_statements",
+                maximum_items=64,
+                item_maximum=512,
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class EvidenceBinding:
+    binding_id: str
+    coverage_key: str
+    route_scope: str
+    resource_kind: str
+    resource_id: str
+    covered_context_types: tuple[str, ...]
+    applicability_scope: BindingApplicabilityScope
+    source_applicability: BindingSourceApplicability
+    exact_selector: dict[str, Any]
+    fragment_locator: str
+    usage_role: str
+    content_fence: str
+    permission_fence: str
+    lifecycle_fence: str
+    invalidation_keys: tuple[str, ...]
+    state: str = "valid"
+
+    def __post_init__(self) -> None:
+        opaque_id(self.binding_id, "binding_id")
+        bounded_text(self.coverage_key, "coverage_key", maximum=512, required=True)
+        bounded_token(self.route_scope, "route_scope")
+        bounded_token(self.resource_kind, "resource_kind")
+        bounded_text(self.resource_id, "binding_resource_id", maximum=512, required=True)
+        string_tuple(
+            self.covered_context_types,
+            "evidence_covered_context_types",
+            maximum_items=32,
+            item_maximum=192,
+        )
+        if not isinstance(self.applicability_scope, BindingApplicabilityScope):
+            raise AssistDomainError("binding_applicability_scope_invalid")
+        if not isinstance(self.source_applicability, BindingSourceApplicability):
+            raise AssistDomainError("binding_source_applicability_invalid")
+        object.__setattr__(
+            self,
+            "exact_selector",
+            json_mapping(
+                self.exact_selector,
+                "exact_selector",
+                max_bytes=32_000,
+                allow_empty=False,
+            ),
+        )
+        bounded_text(
+            self.fragment_locator,
+            "fragment_locator",
+            maximum=512,
+            required=True,
+        )
+        if self.usage_role not in USAGE_ROLES:
+            raise AssistDomainError("evidence_usage_role_invalid")
+        bounded_text(
+            self.content_fence, "content_fence", maximum=512, required=True
+        )
+        bounded_text(
+            self.permission_fence, "permission_fence", maximum=512, required=True
+        )
+        bounded_text(
+            self.lifecycle_fence, "lifecycle_fence", maximum=512, required=True
+        )
+        string_tuple(
+            self.invalidation_keys,
+            "invalidation_keys",
+            maximum_items=32,
+            item_maximum=192,
+            allow_empty=False,
+        )
+        if self.state not in EVIDENCE_STATES:
+            raise AssistDomainError("evidence_state_invalid")
+
+    @property
+    def usable(self) -> bool:
+        return self.state in {"valid", "dirty"}
+
+    def transition(self, state: str) -> "EvidenceBinding":
+        if state not in EVIDENCE_STATES:
+            raise AssistDomainError("evidence_state_invalid")
+        if state not in _EVIDENCE_TRANSITIONS[self.state]:
+            raise AssistDomainError(
+                f"evidence_state_transition_invalid:{self.state}:{state}"
+            )
+        return replace(self, state=state)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": EVIDENCE_BINDING_SCHEMA,
+            "binding_id": self.binding_id,
+            "coverage_key": self.coverage_key,
+            "route_scope": self.route_scope,
+            "resource_kind": self.resource_kind,
+            "resource_id": self.resource_id,
+            "covered_context_types": list(self.covered_context_types),
+            "applicability_scope": self.applicability_scope.to_dict(),
+            "source_applicability": self.source_applicability.to_dict(),
+            "exact_selector": json_mapping(
+                self.exact_selector,
+                "exact_selector",
+                max_bytes=32_000,
+                allow_empty=False,
+            ),
+            "fragment_locator": self.fragment_locator,
+            "usage_role": self.usage_role,
+            "content_fence": self.content_fence,
+            "permission_fence": self.permission_fence,
+            "lifecycle_fence": self.lifecycle_fence,
+            "invalidation_keys": list(self.invalidation_keys),
+            "state": self.state,
+        }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "EvidenceBinding":
+        data = require_mapping(value, "evidence_binding")
+        require_exact_fields(
+            data,
+            {
+                "schema",
+                "binding_id",
+                "coverage_key",
+                "route_scope",
+                "resource_kind",
+                "resource_id",
+                "covered_context_types",
+                "applicability_scope",
+                "source_applicability",
+                "exact_selector",
+                "fragment_locator",
+                "usage_role",
+                "content_fence",
+                "permission_fence",
+                "lifecycle_fence",
+                "invalidation_keys",
+                "state",
+            },
+            "evidence_binding",
+        )
+        if data["schema"] != EVIDENCE_BINDING_SCHEMA:
+            raise AssistDomainError("evidence_binding_schema_invalid")
+        return cls(
+            binding_id=opaque_id(data["binding_id"], "binding_id"),
+            coverage_key=bounded_text(
+                data["coverage_key"], "coverage_key", maximum=512, required=True
+            ),
+            route_scope=bounded_token(data["route_scope"], "route_scope"),
+            resource_kind=bounded_token(data["resource_kind"], "resource_kind"),
+            resource_id=bounded_text(
+                data["resource_id"],
+                "binding_resource_id",
+                maximum=512,
+                required=True,
+            ),
+            covered_context_types=string_tuple(
+                data["covered_context_types"],
+                "evidence_covered_context_types",
+                maximum_items=32,
+                item_maximum=192,
+            ),
+            applicability_scope=BindingApplicabilityScope.from_dict(
+                require_mapping(
+                    data["applicability_scope"],
+                    "binding_applicability_scope",
+                )
+            ),
+            source_applicability=BindingSourceApplicability.from_dict(
+                require_mapping(
+                    data["source_applicability"],
+                    "binding_source_applicability",
+                )
+            ),
+            exact_selector=json_mapping(
+                data["exact_selector"],
+                "exact_selector",
+                max_bytes=32_000,
+                allow_empty=False,
+            ),
+            fragment_locator=bounded_text(
+                data["fragment_locator"],
+                "fragment_locator",
+                maximum=512,
+                required=True,
+            ),
+            usage_role=bounded_token(data["usage_role"], "usage_role"),
+            content_fence=bounded_text(
+                data["content_fence"],
+                "content_fence",
+                maximum=512,
+                required=True,
+            ),
+            permission_fence=bounded_text(
+                data["permission_fence"],
+                "permission_fence",
+                maximum=512,
+                required=True,
+            ),
+            lifecycle_fence=bounded_text(
+                data["lifecycle_fence"],
+                "lifecycle_fence",
+                maximum=512,
+                required=True,
+            ),
+            invalidation_keys=string_tuple(
+                data["invalidation_keys"],
+                "invalidation_keys",
+                maximum_items=32,
+                item_maximum=192,
+                allow_empty=False,
+            ),
+            state=bounded_token(data["state"], "state"),
+        )
+
+
+@dataclass(frozen=True)
+class ContextLease:
+    lease_id: str
+    state: str
+    covered_context_types: tuple[str, ...]
+    bindings: tuple[EvidenceBinding, ...]
+
+    def __post_init__(self) -> None:
+        opaque_id(self.lease_id, "lease_id")
+        if self.state not in LEASE_STATES:
+            raise AssistDomainError("context_lease_state_invalid")
+        string_tuple(
+            self.covered_context_types,
+            "covered_context_types",
+            maximum_items=128,
+            item_maximum=192,
+        )
+        if any(not isinstance(item, EvidenceBinding) for item in self.bindings):
+            raise AssistDomainError("context_lease_binding_invalid")
+        binding_ids = [item.binding_id for item in self.bindings]
+        if len(set(binding_ids)) != len(binding_ids):
+            raise AssistDomainError("context_lease_binding_duplicate")
+        expected_coverage = derive_covered_context_types(self.bindings)
+        if self.covered_context_types != expected_coverage:
+            raise AssistDomainError("context_lease_coverage_not_source_bound")
+        usable_coverages = [
+            (item.route_scope, item.coverage_key, item.fragment_locator)
+            for item in self.bindings
+            if item.usable
+        ]
+        if len(set(usable_coverages)) != len(usable_coverages):
+            raise AssistDomainError(
+                "context_lease_usable_coverage_duplicate"
+            )
+        expected_state = derive_lease_state(self.bindings)
+        if self.state != expected_state:
+            raise AssistDomainError(
+                f"context_lease_state_mismatch:{self.state}:{expected_state}"
+            )
+
+    @classmethod
+    def empty(cls, lease_id: str) -> "ContextLease":
+        return cls(
+            lease_id=opaque_id(lease_id, "lease_id"),
+            state="empty",
+            covered_context_types=(),
+            bindings=(),
+        )
+
+    def replace_bindings(
+        self,
+        bindings: tuple[EvidenceBinding, ...],
+    ) -> "ContextLease":
+        return ContextLease(
+            lease_id=self.lease_id,
+            state=derive_lease_state(bindings),
+            covered_context_types=derive_covered_context_types(bindings),
+            bindings=bindings,
+        )
+
+    def binding(self, binding_id: str) -> EvidenceBinding | None:
+        return next(
+            (item for item in self.bindings if item.binding_id == binding_id),
+            None,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": CONTEXT_LEASE_SCHEMA,
+            "lease_id": self.lease_id,
+            "state": self.state,
+            "covered_context_types": list(self.covered_context_types),
+            "bindings": [item.to_dict() for item in self.bindings],
+        }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "ContextLease":
+        data = require_mapping(value, "context_lease")
+        require_exact_fields(
+            data,
+            {
+                "schema",
+                "lease_id",
+                "state",
+                "covered_context_types",
+                "bindings",
+            },
+            "context_lease",
+        )
+        if data["schema"] != CONTEXT_LEASE_SCHEMA:
+            raise AssistDomainError("context_lease_schema_invalid")
+        raw_bindings = data["bindings"]
+        if isinstance(raw_bindings, (str, bytes)) or not isinstance(
+            raw_bindings, (list, tuple)
+        ):
+            raise AssistDomainError("context_lease_bindings_array_required")
+        if len(raw_bindings) > 512:
+            raise AssistDomainError("context_lease_bindings_too_many")
+        return cls(
+            lease_id=opaque_id(data["lease_id"], "lease_id"),
+            state=bounded_token(data["state"], "state"),
+            covered_context_types=string_tuple(
+                data["covered_context_types"],
+                "covered_context_types",
+                maximum_items=128,
+                item_maximum=192,
+            ),
+            bindings=tuple(
+                EvidenceBinding.from_dict(
+                    require_mapping(item, "evidence_binding")
+                )
+                for item in raw_bindings
+            ),
+        )
+
+
+def derive_lease_state(bindings: tuple[EvidenceBinding, ...]) -> str:
+    if not bindings:
+        return "empty"
+    states = {item.state for item in bindings}
+    if states == {"closed"}:
+        return "closed"
+    if "dirty" in states:
+        return "dirty"
+    if "valid" in states:
+        return "valid"
+    return "invalid"
+
+
+def derive_covered_context_types(
+    bindings: tuple[EvidenceBinding, ...],
+) -> tuple[str, ...]:
+    """Derive coverage only from currently valid, source-bound evidence."""
+
+    return tuple(
+        dict.fromkeys(
+            context_type
+            for binding in bindings
+            if binding.state == "valid"
+            for context_type in binding.covered_context_types
+        )
+    )
+
+
+__all__ = [
+    "BINDING_APPLICABILITY_SCOPE_SCHEMA",
+    "BINDING_SOURCE_APPLICABILITY_SCHEMA",
+    "CONTEXT_LEASE_SCHEMA",
+    "EVIDENCE_BINDING_SCHEMA",
+    "EVIDENCE_STATES",
+    "LEASE_STATES",
+    "BindingApplicabilityScope",
+    "BindingSourceApplicability",
+    "ContextLease",
+    "EvidenceBinding",
+    "derive_covered_context_types",
+    "derive_lease_state",
+]

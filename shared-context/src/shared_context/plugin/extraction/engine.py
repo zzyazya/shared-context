@@ -183,6 +183,7 @@ class ProjectContextAssetExtractionEngine:
             )
         source_event = effective_source_event
         forced = effective_forced
+        all_artifact_command_ids: set[str] = set()
         while True:
             pass_route_event = current_route_event
             pass_execution_mode = execution_mode
@@ -227,6 +228,11 @@ class ProjectContextAssetExtractionEngine:
                         policies,
                         lease_check=lambda: execution_fence(False),
                         commit_check=lambda: execution_fence(True),
+                    )
+                    all_artifact_command_ids.update(
+                        str(item)
+                        for item in result.get("artifact_command_ids", [])
+                        if str(item)
                     )
             except Exception as exc:
                 self.opportunity_gate.complete(
@@ -283,6 +289,9 @@ class ProjectContextAssetExtractionEngine:
                 rerun_forced,
                 execution_mode,
             )
+        result["artifact_command_ids"] = sorted(
+            all_artifact_command_ids
+        )
         result["opportunity_gate"] = {
             "passes": passes,
             "history": gate_history,

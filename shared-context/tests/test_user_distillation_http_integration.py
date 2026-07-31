@@ -477,9 +477,17 @@ def test_automatic_user_distillation_cross_endpoint_http_round_trip(
                     sidecar.state.get_policies(),
                 )
             )
-        assert [
-            len(result["processed"]) for result in durable_results
-        ] == [2, 2]
+        for result in durable_results:
+            # The two projections converge on one semantic candidate.  One
+            # pass may commit only one writer while the other is durably
+            # continued; it must not bypass the candidate lease merely to
+            # make a synchronous drain appear complete.
+            assert len(result["processed"]) == 1
+            assert len(result["continuations"]) == 1
+            assert result["continuations"][0]["continuation_reason"] == (
+                "user_candidate_convergence_busy"
+            )
+            assert result["runnable_backlog"] is True
 
         llm_input = json.dumps(
             deterministic.admission_payloads + deterministic.deep_payloads,

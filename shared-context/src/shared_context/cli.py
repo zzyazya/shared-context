@@ -815,7 +815,10 @@ def dispatch_sidecar_independent(
             ),
             flush=True,
         )
-        server.serve_forever()
+        try:
+            server.serve_forever()
+        finally:
+            server.server_close()
         return {"status": "stopped"}
     if command == "service":
         if args.service_command == "start":
@@ -854,34 +857,50 @@ def dispatch_sidecar_independent(
             return service_status(args.mode, home=home, team_home=team_home)
     if command == "mcp":
         if args.mcp_command == "install":
+            if args.target == "all":
+                return install_all_agent_mcp(
+                    Path(args.workspace_path),
+                    shared_home=home,
+                    team_home=team_home,
+                )
             config_result = install_shared_context_config(home)
             if args.target == "cursor":
                 result = install_cursor_mcp(
-                    Path(args.path) if args.path else None
+                    Path(args.path) if args.path else None,
+                    shared_home=home,
+                    team_home=team_home,
                 )
-                result["hooks"] = install_cursor_hooks()
+                result["hooks"] = install_cursor_hooks(shared_home=home)
                 result["config"] = config_result
                 return result
             if args.target == "codex":
                 result = install_codex_mcp_config(
-                    Path(args.path) if args.path else None
+                    Path(args.path) if args.path else None,
+                    shared_home=home,
+                    team_home=team_home,
                 )
-                result["hooks"] = install_codex_hooks()
+                result["hooks"] = install_codex_hooks(shared_home=home)
                 result["config"] = config_result
                 return result
             if args.target == "codex-snippet":
                 result = install_codex_mcp_snippet(
-                    Path(args.path or "shared-context-codex-mcp.toml")
+                    Path(args.path or "shared-context-codex-mcp.toml"),
+                    shared_home=home,
+                    team_home=team_home,
                 )
                 result["config"] = config_result
                 return result
             if args.target == "claude-code":
-                result = install_claude_code_mcp(Path(args.workspace_path))
-                result["hooks"] = install_claude_code_hooks()
+                result = install_claude_code_mcp(
+                    Path(args.workspace_path),
+                    shared_home=home,
+                    team_home=team_home,
+                )
+                result["hooks"] = install_claude_code_hooks(
+                    shared_home=home
+                )
                 result["config"] = config_result
                 return result
-            if args.target == "all":
-                return install_all_agent_mcp(Path(args.workspace_path))
         if args.mcp_command == "uninstall":
             return uninstall_all_agent_mcp(Path(args.workspace_path))
         return {
@@ -940,9 +959,29 @@ def reset_dev_state(
     if remove_central:
         stop_result = stop_all(home=paths.root, team_home=paths.team_root)
     else:
+        sidecar_stop = stop_service(
+            "sidecar",
+            home=paths.root,
+            team_home=paths.team_root,
+        )
         stop_result = {
-            "status": "ok",
-            "services": [stop_service("sidecar", home=paths.root, team_home=paths.team_root)],
+            "status": (
+                "ok" if sidecar_stop.get("status") == "stopped" else "blocked"
+            ),
+            "services": [sidecar_stop],
+        }
+    unfinished_services = [
+        item
+        for item in stop_result.get("services", [])
+        if not isinstance(item, dict) or item.get("status") != "stopped"
+    ]
+    if stop_result.get("status") != "ok" or unfinished_services:
+        return {
+            "status": "safety_error",
+            "reason": "service_stop_not_verified_before_reset",
+            "stopped_services": stop_result,
+            "removed_paths": [],
+            "removed_central": False,
         }
     if remove_mcp:
         mcp_workspace_paths, mcp_workspace_discovery = discover_reset_mcp_workspaces(

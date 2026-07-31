@@ -617,7 +617,7 @@ SHARED_CONTEXT_PLUGIN_LLM_TIMEOUT_SECONDS=8
 
 ## 5. 聊天记录策略
 
-聊天材料统一进入 `conversation_governance.v7`，由 projection profile 注册 Route-owned history triage，不是每条 Route 自建 parser / scheduler：
+聊天材料统一进入 `conversation_governance.v8`，由 projection profile 注册 Route-owned history triage，不是每条 Route 自建 parser / scheduler：
 
 | 来源 | 当前边界 |
 |---|---|

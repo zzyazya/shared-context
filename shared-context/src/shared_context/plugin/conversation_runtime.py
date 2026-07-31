@@ -11,8 +11,9 @@ from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Protocol
+from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 
+from ..agent_identity import canonical_agent_name
 from ..contracts.config import llm_budget_config, load_runtime_config
 from ..contracts.models import ContextEvent, Identity, WorkspaceRecord
 from ..contracts.sqlite_runtime import (
@@ -34,20 +35,22 @@ from .conversation_identity import (
     LOGICAL_CONVERSATION_CLUSTER_PREFIX,
     isolated_source_cluster_ref,
     logical_conversation_cluster_ref,
-    normalize_conversation_agent,
     validated_identity_refs,
 )
+from .conversation_inbox import INBOX_SCHEMA_VERSION
 from .conversation_sources import (
     AgentHistoryResolverRegistry,
     HookInboxResolver,
     TranscriptRangeRequest,
+    first_hook_retained_cursor,
+    hook_conversation_identity_refs,
 )
 from .execution_fence import ExecutionFence, noop_execution_guard
 from .lease_heartbeat import LeaseLostError, lease_heartbeat
 from .state import LocalState
 
 
-CONTROL_SCHEMA_VERSION = "conversation_governance.v7"
+CONTROL_SCHEMA_VERSION = "conversation_governance.v8"
 DEFAULT_LEASE_SECONDS = 300
 HISTORY_DISCOVERY_PAGE_SIZE = 200
 HISTORY_DISCOVERY_INTERVAL_SECONDS = 24 * 60 * 60
@@ -55,6 +58,27 @@ HISTORY_DISCOVERY_CONTINUATION_SECONDS = 60 * 60
 HISTORY_TRIAGE_INITIAL_RETRY_SECONDS = 30
 HISTORY_TRIAGE_MAX_RETRY_SECONDS = 15 * 60
 SOURCE_SNAPSHOT_RETRY_SECONDS = 30
+
+
+def normalize_window_selectors(
+    origin_window_id_hash: str | None,
+    excluded_origin_window_id_hashes: Sequence[str],
+) -> tuple[str, tuple[str, ...]]:
+    exact = str(origin_window_id_hash or "").strip()
+    if origin_window_id_hash is not None and not exact:
+        raise ValueError("origin_window_id_hash_invalid")
+    if isinstance(excluded_origin_window_id_hashes, (str, bytes)):
+        raise ValueError("excluded_origin_window_id_hashes_invalid")
+    excluded = tuple(
+        dict.fromkeys(str(item).strip() for item in excluded_origin_window_id_hashes)
+    )
+    if (
+        any(not item for item in excluded)
+        or len(excluded) > 128
+        or (exact and exact in excluded)
+    ):
+        raise ValueError("excluded_origin_window_id_hashes_invalid")
+    return exact, excluded
 
 
 def history_triage_retry_at(
@@ -94,6 +118,7 @@ QUOTA_RETRY_REASONS = frozenset(
 )
 _PROJECTION_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 _PROJECTION_CURSOR_RANGE = re.compile(r"^(0|[1-9][0-9]*):([1-9][0-9]*)$")
+_INBOX_REF_ID = re.compile(r"^inbox_[0-9a-f]{20}$")
 _CLAIMED_PROJECTION_REQUIRED_FIELDS = frozenset(
     {
         "processing_unit_id",
@@ -120,6 +145,11 @@ _CLAIMED_PROJECTION_REQUIRED_FIELDS = frozenset(
         "explicit_owner_statement",
         "owner_authored",
         "artifact_candidate_refs",
+        "governance_slice_id",
+        "origin_window_id_hash",
+        "activity_generation",
+        "cursor_upper_bound",
+        "work_episode_ref",
     }
 )
 _CLAIMED_PROJECTION_OPTIONAL_FIELDS = frozenset(
@@ -166,6 +196,22 @@ class ClaimedProjectionEnvelope:
     cursor_from: int
     cursor_to: int
     adoption_epoch: int
+    governance_slice_id: str
+    origin_window_id_hash: str
+    activity_generation: int
+    cursor_upper_bound: int
+    work_episode_ref: str
+
+
+@dataclass(frozen=True)
+class WindowGovernanceBoundary:
+    """Producer-attested immutable upper bound for one quiet Agent window."""
+
+    inbox_ref_id: str
+    inbox_high_watermark: int
+    window_id_hash: str
+    activity_generation: int
+    silence_period_id_hash: str
 
 
 def validate_claimed_projection_envelope(
@@ -201,6 +247,9 @@ def validate_claimed_projection_envelope(
         "text",
         "occurred_at",
         "cluster_id",
+        "governance_slice_id",
+        "origin_window_id_hash",
+        "work_episode_ref",
     ):
         if not isinstance(projection.get(field), str) or not str(
             projection[field]
@@ -209,6 +258,8 @@ def validate_claimed_projection_envelope(
     source_generation = projection.get("source_generation")
     lease_expires = projection.get("lease_expires_at_epoch")
     message_count = projection.get("message_count")
+    activity_generation = projection.get("activity_generation")
+    cursor_upper_bound = projection.get("cursor_upper_bound")
     if (
         isinstance(source_generation, bool)
         or not isinstance(source_generation, int)
@@ -227,6 +278,18 @@ def validate_claimed_projection_envelope(
         or message_count < 1
     ):
         raise ValueError("claimed_projection_message_count_invalid")
+    if (
+        isinstance(activity_generation, bool)
+        or not isinstance(activity_generation, int)
+        or activity_generation < 0
+    ):
+        raise ValueError("claimed_projection_activity_generation_invalid")
+    if (
+        isinstance(cursor_upper_bound, bool)
+        or not isinstance(cursor_upper_bound, int)
+        or cursor_upper_bound < 1
+    ):
+        raise ValueError("claimed_projection_cursor_upper_bound_invalid")
     if projection.get("source_range_class") != "message_cursor_range":
         raise ValueError("claimed_projection_source_range_class_invalid")
     for field in ("projection_digest", "content_digest"):
@@ -241,6 +304,8 @@ def validate_claimed_projection_envelope(
     cursor_to = int(match.group(2))
     if cursor_first < 1 or cursor_to < cursor_first:
         raise ValueError("claimed_projection_cursor_range_invalid")
+    if cursor_to > cursor_upper_bound:
+        raise ValueError("claimed_projection_cursor_upper_bound_exceeded")
     if projection.get("projection_version") != projection_version:
         raise ValueError("claimed_projection_version_mismatch")
     if projection.get("actor_user_id") != owner_user_id:
@@ -284,6 +349,11 @@ def validate_claimed_projection_envelope(
         cursor_from=cursor_first - 1,
         cursor_to=cursor_to,
         adoption_epoch=adoption_epoch,
+        governance_slice_id=str(projection["governance_slice_id"]),
+        origin_window_id_hash=str(projection["origin_window_id_hash"]),
+        activity_generation=activity_generation,
+        cursor_upper_bound=cursor_upper_bound,
+        work_episode_ref=str(projection["work_episode_ref"]),
     )
 
 
@@ -303,7 +373,7 @@ USER_WORK_ANCHOR_PROFILE = ConversationProjectionProfile(
     history_triage_kind="owner_work_knowledge",
 )
 PUBLIC_PROJECT_WORK_PROGRESS_PROFILE = ConversationProjectionProfile(
-    profile_id="public-project-work-progress.v1",
+    profile_id="public-project-work-progress.v2",
     message_mode="authenticated_owner",
     deduplicate_content=True,
     preserve_message_roles=True,
@@ -402,6 +472,137 @@ class ConversationGovernanceRuntime:
             yield connection
             guard()
 
+    def composer_projection_candidates(
+        self,
+        *,
+        owner_user_id: str,
+        workspace_id: str,
+        origin_window_id_hash: str = "",
+        limit: int = 4,
+        now_epoch: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return current, bounded Conversation projections for handle issue.
+
+        This is an authority-owned read of already materialized safe
+        projections.  It never follows a locator or claims a processing lease,
+        and therefore cannot race a Route consumer.  The caller must still
+        seal the selected payload to a principal/project and enforce the
+        projection retention deadline.
+        """
+
+        identity = self.state.get_identity()
+        owner = str(owner_user_id).strip()
+        workspace = str(workspace_id).strip()
+        window_hash = str(origin_window_id_hash).strip()
+        if identity is None or identity.user_id != owner:
+            raise PermissionError("conversation_composer_projection_owner_required")
+        if not workspace:
+            raise ValueError("conversation_composer_projection_workspace_required")
+        page_limit = max(1, min(int(limit), 16))
+        current_epoch = int(time.time()) if now_epoch is None else int(now_epoch)
+        params: list[Any] = [owner, workspace, current_epoch]
+        window_clause = ""
+        if window_hash:
+            window_clause = " AND task.origin_window_id_hash=?"
+            params.append(window_hash)
+        params.append(page_limit * 4)
+        with closing(self._connect(self.db_path)) as connection:
+            rows = connection.execute(
+                """
+                SELECT task.*, governance_slice.origin_window_identity_reliable,
+                       catalog.access_status AS catalog_access_status,
+                       binding.access_status AS binding_access_status,
+                       binding.status AS binding_status,
+                       adoption.is_current AS adoption_is_current
+                  FROM projection_tasks AS task
+                  JOIN consumer_bindings AS binding
+                    ON binding.binding_id=task.binding_id
+                   AND binding.source_generation=task.source_generation
+                  JOIN source_catalog AS catalog
+                    ON catalog.source_ref_id=task.source_ref_id
+                   AND catalog.source_generation=task.source_generation
+                  JOIN adoptions AS adoption
+                    ON adoption.adoption_id=binding.adoption_id
+                  JOIN window_governance_slices AS governance_slice
+                    ON governance_slice.governance_slice_id=
+                       task.governance_slice_id
+                   AND governance_slice.binding_id=task.binding_id
+                   AND governance_slice.source_generation=
+                       task.source_generation
+                 WHERE task.owner_user_id=?
+                   AND task.workspace_id=?
+                   AND task.status IN ('pending','retryable')
+                   AND task.projection_json<>'{}'
+                   AND (
+                        task.retention_expires_at_epoch=0
+                        OR task.retention_expires_at_epoch>?
+                   )
+                   AND adoption.is_current=1
+                   AND binding.status='active'
+                   AND binding.access_status='readable'
+                   AND catalog.access_status='readable'
+                   AND governance_slice.status='open'
+                   AND governance_slice.origin_window_identity_reliable=1
+                """
+                + window_clause
+                + " ORDER BY task.cursor_to DESC, task.created_at DESC, "
+                  "task.processing_unit_id LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        result: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for row in rows:
+            try:
+                projection = json.loads(str(row["projection_json"]))
+            except (TypeError, ValueError) as exc:
+                raise ConversationGovernanceError(
+                    "conversation_composer_projection_storage_corrupt"
+                ) from exc
+            if not isinstance(projection, Mapping) or not projection:
+                continue
+            assert_no_locator(projection)
+            projection_digest = str(row["projection_digest"])
+            if not projection_digest or projection_digest in seen:
+                continue
+            seen.add(projection_digest)
+            content = {
+                "projection": json.loads(canonical_json(projection)),
+                "source_ref_id": str(row["source_ref_id"]),
+                "source_generation": int(row["source_generation"]),
+                "projection_digest": projection_digest,
+                "origin_window_id_hash": str(
+                    row["origin_window_id_hash"]
+                ),
+                "coverage": {"workspace_id": workspace},
+                "retention_expires_at_epoch": int(
+                    row["retention_expires_at_epoch"]
+                ),
+            }
+            assert_no_locator(content)
+            result.append(
+                {
+                    "route_scope": str(row["route_scope"]),
+                    "observed_at": str(row["created_at"]),
+                    "version_fence": {
+                        "source_ref_id": str(row["source_ref_id"]),
+                        "source_generation": int(row["source_generation"]),
+                        "cursor_from": int(row["cursor_from"]),
+                        "cursor_to": int(row["cursor_to"]),
+                        "origin_window_id_hash": str(
+                            row["origin_window_id_hash"]
+                        ),
+                        "projection_digest": projection_digest,
+                    },
+                    "content": content,
+                    "source_retention_expires_at_epoch": int(
+                        row["retention_expires_at_epoch"]
+                    ),
+                }
+            )
+            if len(result) >= page_limit:
+                break
+        return result
+
     @contextmanager
     def _reconcile_transaction(
         self,
@@ -494,6 +695,18 @@ class ConversationGovernanceRuntime:
                         WHERE adoption_id=? AND status!='complete'
                         """,
                         (replaced_at, previous_adoption_id),
+                    )
+                    connection.execute(
+                        """
+                        UPDATE window_governance_slices
+                        SET status='suspended', updated_at=?, completed_at=?
+                        WHERE adoption_id=? AND status='open'
+                        """,
+                        (
+                            replaced_at,
+                            replaced_at,
+                            previous_adoption_id,
+                        ),
                     )
                 previous = connection.execute(
                     """
@@ -591,6 +804,14 @@ class ConversationGovernanceRuntime:
                 WHERE adoption_id=? AND status!='complete'
                 """,
                 (closed_at, adoption_id),
+            )
+            connection.execute(
+                """
+                UPDATE window_governance_slices
+                SET status='suspended', updated_at=?, completed_at=?
+                WHERE adoption_id=? AND status='open'
+                """,
+                (closed_at, closed_at, adoption_id),
             )
             suspended_tasks = connection.execute(
                 """
@@ -729,6 +950,12 @@ class ConversationGovernanceRuntime:
             "window_id_hash": str(event.payload.get("window_id_hash", "")),
             "inbox_ref_id": str(event.payload.get("inbox_ref_id", "")),
             "inbox_high_watermark": int(event.payload.get("inbox_high_watermark", 0) or 0),
+            "activity_generation": int(
+                event.payload.get("activity_generation", 0) or 0
+            ),
+            "silence_period_id_hash": str(
+                event.payload.get("silence_period_id_hash", "")
+            ),
         }
         marker_id = stable_id(
             "conversation-marker",
@@ -757,6 +984,7 @@ class ConversationGovernanceRuntime:
         route_scope: str,
         identity: Identity,
         workspace: WorkspaceRecord,
+        governance_event: ContextEvent | None = None,
         execution_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         fence = ExecutionFence.coerce(execution_guard)
@@ -773,6 +1001,44 @@ class ConversationGovernanceRuntime:
                 "coverage": [],
                 "next_history_discovery_at_epoch": 0,
             }
+        if (
+            governance_event is not None
+            and self._window_governance_slice_unavailable(
+                governance_event,
+                identity=identity,
+                workspace=workspace,
+            )
+        ):
+            return {
+                "status": "no_conversation_slice",
+                "scheduled": 0,
+                "coverage": [
+                    {
+                        "source_kind": "hook_inbox",
+                        "status": "no_captured_conversation_slice",
+                        "window_id_hash": str(
+                            governance_event.payload["window_id_hash"]
+                        ),
+                        "raw_text_included": False,
+                    }
+                ],
+                "next_history_discovery_at_epoch": int(
+                    adoption["next_history_discovery_at_epoch"] or 0
+                ),
+                "history_discovery_ran": False,
+                "history_discovery_exhausted": False,
+                "governance_mode": "window_slice_unavailable",
+                "governance_slice_ids": [],
+            }
+        governance_boundary = (
+            self._window_governance_boundary(
+                governance_event,
+                identity=identity,
+                workspace=workspace,
+            )
+            if governance_event is not None
+            else None
+        )
         next_history_discovery_at_epoch = int(
             adoption["next_history_discovery_at_epoch"] or 0
         )
@@ -780,6 +1046,7 @@ class ConversationGovernanceRuntime:
             workspace,
             str(adoption["history_since_at"]),
             adoption=adoption,
+            governance_boundary=governance_boundary,
             execution_guard=fence,
         )
         inventory = inventory_plan.inventory
@@ -797,6 +1064,7 @@ class ConversationGovernanceRuntime:
             for source in inventory.sources
         )
         deferred_source_refs: set[str] = set()
+        governance_slices: dict[str, dict[str, Any]] = {}
         inventory_deferred_count = sum(
             max(
                 int(item.details.get("unreadable_files", 0) or 0),
@@ -893,6 +1161,17 @@ class ConversationGovernanceRuntime:
                     execution_guard=guard,
                 )
                 binding_rows.append(binding)
+                governance_slice = self._ensure_window_governance_slice_locked(
+                    connection,
+                    binding=binding,
+                    source=source,
+                    governance_boundary=governance_boundary,
+                    execution_guard=guard,
+                )
+                if governance_slice is not None:
+                    governance_slices[str(binding["binding_id"])] = (
+                        governance_slice
+                    )
                 if (
                     str(binding.get("triage_status", "")) == "retryable"
                     and str(binding.get("triage_preview_json", "")) in {"", "{}"}
@@ -990,6 +1269,11 @@ class ConversationGovernanceRuntime:
                     continue
                 if str(binding.get("triage_status", "")) == "cluster_alias":
                     continue
+                governance_slice = governance_slices.get(
+                    str(binding["binding_id"])
+                )
+                if governance_slice is None:
+                    continue
                 if (
                     str(binding.get("triage_status", "")) == "retryable"
                     and str(binding.get("triage_preview_json", "")) in {"", "{}"}
@@ -1003,6 +1287,7 @@ class ConversationGovernanceRuntime:
                         identity,
                         binding,
                         source,
+                        governance_slice=governance_slice,
                         execution_guard=guard,
                     )
                 except (OSError, UnicodeError, json.JSONDecodeError, PermissionError) as exc:
@@ -1109,6 +1394,13 @@ class ConversationGovernanceRuntime:
                 next_history_discovery_at_epoch
             ),
             "coverage": [asdict(item) for item in inventory.coverage],
+            "governance_mode": (
+                "window_slice" if governance_boundary is not None else "inventory"
+            ),
+            "governance_slice_ids": sorted(
+                str(item["governance_slice_id"])
+                for item in governance_slices.values()
+            ),
         }
 
     def claim_projection_batch(
@@ -1118,7 +1410,13 @@ class ConversationGovernanceRuntime:
         owner_user_id: str,
         workspace_id: str,
         limit: int,
+        origin_window_id_hash: str | None = None,
+        excluded_origin_window_id_hashes: Sequence[str] = (),
     ) -> list[dict[str, Any]]:
+        exact_window, excluded_windows = normalize_window_selectors(
+            origin_window_id_hash,
+            excluded_origin_window_id_hashes,
+        )
         batch_limit = max(1, min(int(limit), 100))
         now_epoch = int(time.time())
         release_quota_retries = self._release_quota_retries()
@@ -1127,13 +1425,23 @@ class ConversationGovernanceRuntime:
         with self.transaction() as connection:
             self._expire_projection_payloads_locked(connection, now_epoch)
             self._reclaim_expired_locked(connection, now_epoch)
+            excluded_sql = (
+                " AND NOT (task.activity_generation>0 "
+                "AND task.origin_window_id_hash IN ("
+                + ",".join("?" for _ in excluded_windows)
+                + "))"
+                if excluded_windows
+                else ""
+            )
             rows = connection.execute(
-                """
+                f"""
                 SELECT task.* FROM projection_tasks task
                 JOIN consumer_bindings binding ON binding.binding_id=task.binding_id
                 JOIN adoptions adoption ON adoption.adoption_id=binding.adoption_id
                 JOIN source_catalog catalog
                   ON catalog.source_ref_id=binding.source_ref_id
+                JOIN window_governance_slices governance_slice
+                  ON governance_slice.governance_slice_id=task.governance_slice_id
                 WHERE task.route_scope=? AND task.owner_user_id=? AND task.workspace_id=?
                   AND adoption.is_current=1
                   AND task.source_generation=binding.source_generation
@@ -1153,6 +1461,14 @@ class ConversationGovernanceRuntime:
                     )
                   )
                   AND task.cursor_from=binding.committed_cursor
+                  AND governance_slice.status='open'
+                  AND governance_slice.binding_id=task.binding_id
+                  AND governance_slice.source_generation=task.source_generation
+                  AND governance_slice.origin_window_id_hash=task.origin_window_id_hash
+                  AND governance_slice.activity_generation=task.activity_generation
+                  AND governance_slice.cursor_high_watermark=task.cursor_upper_bound
+                  AND (?='' OR task.origin_window_id_hash=?)
+                  {excluded_sql}
                 ORDER BY task.created_at, task.processing_unit_id
                 LIMIT ?
                 """,
@@ -1162,6 +1478,9 @@ class ConversationGovernanceRuntime:
                     workspace_id,
                     now_epoch,
                     int(release_quota_retries),
+                    exact_window,
+                    exact_window,
+                    *excluded_windows,
                     batch_limit,
                 ),
             ).fetchall()
@@ -1201,14 +1520,28 @@ class ConversationGovernanceRuntime:
         owner_user_id: str,
         workspace_id: str,
         now_epoch: int | None = None,
+        origin_window_id_hash: str | None = None,
+        excluded_origin_window_id_hashes: Sequence[str] = (),
     ) -> dict[str, Any]:
         """Inspect safe native-history previews waiting for Route triage."""
 
+        exact_window, excluded_windows = normalize_window_selectors(
+            origin_window_id_hash,
+            excluded_origin_window_id_hashes,
+        )
         current_epoch = int(time.time()) if now_epoch is None else int(now_epoch)
         with self.transaction() as connection:
             self._reclaim_expired_locked(connection, current_epoch)
+            excluded_sql = (
+                " AND NOT (governance_slice.activity_generation>0 "
+                "AND governance_slice.origin_window_id_hash IN ("
+                + ",".join("?" for _ in excluded_windows)
+                + "))"
+                if excluded_windows
+                else ""
+            )
             rows = connection.execute(
-                """
+                f"""
                 SELECT binding.triage_status, binding.triage_retry_at_epoch
                 FROM consumer_bindings binding
                 JOIN adoptions adoption ON adoption.adoption_id=binding.adoption_id
@@ -1221,11 +1554,27 @@ class ConversationGovernanceRuntime:
                   AND catalog.access_status='readable'
                   AND binding.triage_status IN ('pending','retryable')
                   AND binding.triage_preview_digest!=''
-                  AND binding.triage_preview_json NOT IN ('','{}')
+                  AND binding.triage_preview_json NOT IN ('','{{}}')
+                  AND EXISTS(
+                    SELECT 1 FROM window_governance_slices governance_slice
+                    WHERE governance_slice.binding_id=binding.binding_id
+                      AND governance_slice.status='open'
+                      AND governance_slice.cursor_from<binding.triage_cursor_to
+                      AND governance_slice.cursor_high_watermark>=binding.triage_cursor_to
+                      AND (?='' OR governance_slice.origin_window_id_hash=?)
+                      {excluded_sql}
+                  )
                 ORDER BY binding.triage_retry_at_epoch, binding.created_at,
                          binding.binding_id
                 """,
-                (route_scope, owner_user_id, workspace_id),
+                (
+                    route_scope,
+                    owner_user_id,
+                    workspace_id,
+                    exact_window,
+                    exact_window,
+                    *excluded_windows,
+                ),
             ).fetchall()
         due = [
             row
@@ -1252,20 +1601,34 @@ class ConversationGovernanceRuntime:
         owner_user_id: str,
         workspace_id: str,
         limit: int,
+        origin_window_id_hash: str | None = None,
+        excluded_origin_window_id_hashes: Sequence[str] = (),
     ) -> list[dict[str, Any]]:
         """Lease multiple safe previews for one batched LLM screening call."""
 
         profile = self.projection_profiles.get(route_scope)
         if profile is None or not profile.history_triage_kind:
             return []
+        exact_window, excluded_windows = normalize_window_selectors(
+            origin_window_id_hash,
+            excluded_origin_window_id_hashes,
+        )
         batch_limit = max(1, min(int(limit), 32))
         current_epoch = int(time.time())
         worker_id = f"triage_worker_{uuid.uuid4().hex}"
         claimed: list[dict[str, Any]] = []
         with self.transaction() as connection:
             self._reclaim_expired_locked(connection, current_epoch)
+            excluded_sql = (
+                " AND NOT (governance_slice.activity_generation>0 "
+                "AND governance_slice.origin_window_id_hash IN ("
+                + ",".join("?" for _ in excluded_windows)
+                + "))"
+                if excluded_windows
+                else ""
+            )
             rows = connection.execute(
-                """
+                f"""
                 SELECT binding.* FROM consumer_bindings binding
                 JOIN adoptions adoption ON adoption.adoption_id=binding.adoption_id
                 JOIN source_catalog catalog
@@ -1277,8 +1640,17 @@ class ConversationGovernanceRuntime:
                   AND catalog.access_status='readable'
                   AND binding.triage_status IN ('pending','retryable')
                   AND binding.triage_preview_digest!=''
-                  AND binding.triage_preview_json NOT IN ('','{}')
+                  AND binding.triage_preview_json NOT IN ('','{{}}')
                   AND binding.triage_retry_at_epoch<=?
+                  AND EXISTS(
+                    SELECT 1 FROM window_governance_slices governance_slice
+                    WHERE governance_slice.binding_id=binding.binding_id
+                      AND governance_slice.status='open'
+                      AND governance_slice.cursor_from<binding.triage_cursor_to
+                      AND governance_slice.cursor_high_watermark>=binding.triage_cursor_to
+                      AND (?='' OR governance_slice.origin_window_id_hash=?)
+                      {excluded_sql}
+                  )
                 ORDER BY binding.created_at, binding.binding_id
                 LIMIT ?
                 """,
@@ -1287,6 +1659,9 @@ class ConversationGovernanceRuntime:
                     owner_user_id,
                     workspace_id,
                     current_epoch,
+                    exact_window,
+                    exact_window,
+                    *excluded_windows,
                     batch_limit,
                 ),
             ).fetchall()
@@ -1316,6 +1691,11 @@ class ConversationGovernanceRuntime:
                     continue
                 preview = json.loads(str(row["triage_preview_json"]))
                 assert_no_locator(preview)
+                governance_slice = self._governance_slice_for_binding_locked(
+                    connection,
+                    binding_id=str(row["binding_id"]),
+                    cursor_to=int(row["triage_cursor_to"]),
+                )
                 claimed.append(
                     {
                         "binding_id": str(row["binding_id"]),
@@ -1326,6 +1706,21 @@ class ConversationGovernanceRuntime:
                         "lease_token": lease_token,
                         "lease_expires_at_epoch": lease_expires,
                         "triage_attempts": int(row["triage_attempts"]) + 1,
+                        "governance_slice_id": str(
+                            governance_slice["governance_slice_id"]
+                        ),
+                        "origin_window_id_hash": str(
+                            governance_slice["origin_window_id_hash"]
+                        ),
+                        "activity_generation": int(
+                            governance_slice["activity_generation"]
+                        ),
+                        "cursor_upper_bound": int(
+                            governance_slice["cursor_high_watermark"]
+                        ),
+                        "work_episode_ref": str(
+                            governance_slice["work_episode_ref"]
+                        ),
                     }
                 )
         return claimed
@@ -1338,6 +1733,8 @@ class ConversationGovernanceRuntime:
         lease_token: str,
         preview_digest: str,
         decision: str,
+        work_package_affinity_ids: Sequence[str] = (),
+        catalog_proposal_candidate: bool = False,
         reason: str,
     ) -> dict[str, Any]:
         """Commit screening and discard an irrelevant window without Projection LLMs."""
@@ -1345,6 +1742,29 @@ class ConversationGovernanceRuntime:
         normalized = str(decision).strip().lower()
         if normalized not in {"relevant", "uncertain", "rejected"}:
             raise ValueError("history_triage_decision_invalid")
+        affinity_ids = [str(item).strip() for item in work_package_affinity_ids]
+        if (
+            any(not item for item in affinity_ids)
+            or len(set(affinity_ids)) != len(affinity_ids)
+            or len(affinity_ids) > 24
+        ):
+            raise ValueError("history_triage_work_package_affinity_invalid")
+        progress_triage = route_scope == "public_project_work_progress"
+        if not isinstance(catalog_proposal_candidate, bool):
+            raise ValueError("history_triage_catalog_candidate_invalid")
+        if (
+            progress_triage
+            and normalized == "rejected"
+            and (affinity_ids or catalog_proposal_candidate)
+        ):
+            raise ValueError("history_triage_rejected_affinity_forbidden")
+        if (
+            progress_triage
+            and normalized in {"relevant", "uncertain"}
+            and not affinity_ids
+            and not catalog_proposal_candidate
+        ):
+            raise ValueError("history_triage_work_package_affinity_required")
         with self.transaction() as connection:
             row = connection.execute(
                 """
@@ -1394,6 +1814,10 @@ class ConversationGovernanceRuntime:
             result_json = canonical_json(
                 {
                     "decision": normalized,
+                    "work_package_affinity_ids": affinity_ids,
+                    "catalog_proposal_candidate": (
+                        catalog_proposal_candidate
+                    ),
                     "reason": safe_reason,
                     "preview_digest": preview_digest,
                     "completed_at": now_iso(),
@@ -1411,6 +1835,10 @@ class ConversationGovernanceRuntime:
                         row=row,
                         preview_digest=preview_digest,
                         decision=normalized,
+                        work_package_affinity_ids=affinity_ids,
+                        catalog_proposal_candidate=(
+                            catalog_proposal_candidate
+                        ),
                         result_json=result_json,
                     )
                 connection.execute(
@@ -1475,6 +1903,11 @@ class ConversationGovernanceRuntime:
                     cursor_to,
                 ),
             )
+            self._complete_governance_slices_through_locked(
+                connection,
+                binding_id=binding_id,
+                committed_cursor=cursor_to,
+            )
             return {
                 "status": "rejected",
                 "binding_id": binding_id,
@@ -1488,6 +1921,8 @@ class ConversationGovernanceRuntime:
         row: sqlite3.Row,
         preview_digest: str,
         decision: str,
+        work_package_affinity_ids: Sequence[str],
+        catalog_proposal_candidate: bool,
         result_json: str,
     ) -> dict[str, Any]:
         """Commit the final single bounded history-preview processing unit."""
@@ -1685,6 +2120,11 @@ class ConversationGovernanceRuntime:
                 raise ConversationProcessingConflict(
                     "progress_history_preview_cursor_conflict"
                 )
+            self._complete_governance_slices_through_locked(
+                connection,
+                binding_id=str(row["binding_id"]),
+                committed_cursor=cursor_to,
+            )
             return {
                 "status": "no_progress_evidence",
                 "binding_id": str(row["binding_id"]),
@@ -1723,6 +2163,12 @@ class ConversationGovernanceRuntime:
                         str(item["content_hash"])
                         for item in context_messages
                     ],
+                    "work_package_affinity_ids": [
+                        str(item) for item in work_package_affinity_ids
+                    ],
+                    "catalog_proposal_candidate": (
+                        catalog_proposal_candidate
+                    ),
                 }
             )
         )
@@ -1733,6 +2179,11 @@ class ConversationGovernanceRuntime:
             "processing-unit",
             f"{row['binding_id']}:{cursor_from}:{cursor_to}:"
             f"{projection_digest}",
+        )
+        governance_slice = self._governance_slice_for_binding_locked(
+            connection,
+            binding_id=str(row["binding_id"]),
+            cursor_to=cursor_to,
         )
         projection = {
             "processing_unit_id": processing_unit_id,
@@ -1771,6 +2222,10 @@ class ConversationGovernanceRuntime:
                 "history_preview_digest": preview_digest,
                 "history_cursor_from": cursor_from,
                 "history_cursor_to": cursor_to,
+                "work_package_affinity_ids": [
+                    str(item) for item in work_package_affinity_ids
+                ],
+                "catalog_proposal_candidate": catalog_proposal_candidate,
                 "full_history_replayed": False,
                 "sampling": dict(preview["sampling"]),
             },
@@ -1779,6 +2234,21 @@ class ConversationGovernanceRuntime:
             "owner_authored": False,
             "artifact_candidate_refs": [],
             "projected_messages": progress_messages,
+            "governance_slice_id": str(
+                governance_slice["governance_slice_id"]
+            ),
+            "origin_window_id_hash": str(
+                governance_slice["origin_window_id_hash"]
+            ),
+            "activity_generation": int(
+                governance_slice["activity_generation"]
+            ),
+            "cursor_upper_bound": int(
+                governance_slice["cursor_high_watermark"]
+            ),
+            "work_episode_ref": str(
+                governance_slice["work_episode_ref"]
+            ),
         }
         assert_no_locator(projection)
         payload = canonical_json(projection)
@@ -1787,14 +2257,16 @@ class ConversationGovernanceRuntime:
             INSERT INTO projection_tasks(
                 processing_unit_id, route_scope, owner_user_id, workspace_id,
                 binding_id, source_ref_id, source_generation, cursor_from,
-                cursor_to, projection_digest, content_digest,
+                cursor_to, governance_slice_id, origin_window_id_hash,
+                activity_generation, cursor_upper_bound, work_episode_ref,
+                projection_digest, content_digest,
                 logical_cluster_ref, projection_json, route_stage_name,
                 route_stage_json, route_stage_digest, route_stage_updated_at,
                 status, retry_at_epoch, attempts, lease_owner, lease_token,
                 acquired_at_epoch, heartbeat_at_epoch, lease_expires_at_epoch,
                 receipt_set_digest, last_error, created_at, updated_at,
                 completed_at, retention_expires_at_epoch
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'','{}','','','pending',0,0,
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','{}','','','pending',0,0,
                      '','',0,0,0,'','',?,?,'',0)
             """,
             (
@@ -1807,6 +2279,11 @@ class ConversationGovernanceRuntime:
                 int(row["source_generation"]),
                 cursor_from,
                 cursor_to,
+                str(governance_slice["governance_slice_id"]),
+                str(governance_slice["origin_window_id_hash"]),
+                int(governance_slice["activity_generation"]),
+                int(governance_slice["cursor_high_watermark"]),
+                str(governance_slice["work_episode_ref"]),
                 projection_digest,
                 content_digest,
                 cluster_id,
@@ -2055,6 +2532,16 @@ class ConversationGovernanceRuntime:
                 != str(claimed_projection["projection_digest"])
                 or str(task["content_digest"])
                 != str(claimed_projection["content_digest"])
+                or str(task["governance_slice_id"])
+                != envelope.governance_slice_id
+                or str(task["origin_window_id_hash"])
+                != envelope.origin_window_id_hash
+                or int(task["activity_generation"])
+                != envelope.activity_generation
+                or int(task["cursor_upper_bound"])
+                != envelope.cursor_upper_bound
+                or str(task["work_episode_ref"])
+                != envelope.work_episode_ref
             ):
                 raise ConversationProcessingConflict(
                     "claimed_projection_task_mismatch"
@@ -2180,6 +2667,20 @@ class ConversationGovernanceRuntime:
                       AND binding.access_status='readable'
                       AND catalog.access_status='readable'
                       AND adoption.is_current=1
+                      AND EXISTS(
+                        SELECT 1 FROM window_governance_slices governance_slice
+                        WHERE governance_slice.governance_slice_id=
+                              projection_tasks.governance_slice_id
+                          AND governance_slice.binding_id=
+                              projection_tasks.binding_id
+                          AND governance_slice.status='open'
+                          AND governance_slice.origin_window_id_hash=
+                              projection_tasks.origin_window_id_hash
+                          AND governance_slice.activity_generation=
+                              projection_tasks.activity_generation
+                          AND governance_slice.cursor_high_watermark=
+                              projection_tasks.cursor_upper_bound
+                      )
                   )
                 """,
                 (
@@ -2302,6 +2803,11 @@ class ConversationGovernanceRuntime:
                 """,
                 (new_cursor, new_cursor, status, now_iso(), task["binding_id"]),
             )
+            self._complete_governance_slices_through_locked(
+                connection,
+                binding_id=str(task["binding_id"]),
+                committed_cursor=new_cursor,
+            )
             guard()
             connection.execute(
                 """
@@ -2314,6 +2820,30 @@ class ConversationGovernanceRuntime:
                 """,
                 (receipt_set_digest, now_iso(), now_iso(), processing_unit_id),
             )
+            guard()
+            try:
+                self._schedule_successor_projection_locked(
+                    connection,
+                    route_scope=route_scope,
+                    completed_task=task,
+                    execution_guard=guard,
+                )
+            except (
+                OSError,
+                UnicodeError,
+                json.JSONDecodeError,
+                PermissionError,
+            ) as exc:
+                # The completed unit and its cursor are authoritative.  A
+                # transient source snapshot problem must not roll them back
+                # and rerun already-paid Route LLM work; normal reconcile can
+                # refresh the bound source generation later.
+                self._mark_binding_source_deferred_locked(
+                    connection,
+                    str(task["binding_id"]),
+                    exc,
+                    execution_guard=guard,
+                )
             guard()
 
     def defer_processing_unit(
@@ -2381,6 +2911,79 @@ class ConversationGovernanceRuntime:
                 (retry_epoch, now_iso(), processing_unit_id),
             )
 
+    def release_projection_batch(
+        self,
+        *,
+        route_scope: str,
+        projections: Sequence[Mapping[str, Any]],
+        reason: str = "origin_window_became_active",
+    ) -> dict[str, Any]:
+        """Atomically return an owned batch without erasing durable stages."""
+
+        if not route_scope or not projections:
+            raise ValueError("conversation_projection_release_batch_required")
+        safe_reason = str(reason).strip()
+        if not safe_reason:
+            raise ValueError("conversation_projection_release_reason_required")
+        lease_refs: list[tuple[str, str]] = []
+        for projection in projections:
+            processing_unit_id = str(
+                projection.get("processing_unit_id", "")
+            ).strip()
+            lease_token = str(projection.get("lease_token", "")).strip()
+            if not processing_unit_id or not lease_token:
+                raise ValueError("conversation_projection_lease_ref_required")
+            lease_refs.append((processing_unit_id, lease_token))
+        if len(set(lease_refs)) != len(lease_refs):
+            raise ValueError("conversation_projection_lease_ref_duplicate")
+
+        released_at = now_iso()
+        with self.transaction() as connection:
+            self._expire_projection_payloads_locked(
+                connection,
+                int(time.time()),
+            )
+            tasks: list[sqlite3.Row] = []
+            for processing_unit_id, lease_token in lease_refs:
+                task = connection.execute(
+                    "SELECT * FROM projection_tasks "
+                    "WHERE processing_unit_id=? AND route_scope=?",
+                    (processing_unit_id, route_scope),
+                ).fetchone()
+                if task is None:
+                    raise KeyError("processing_unit_not_found")
+                self._require_current_source_generation(connection, task)
+                self._require_live_lease(task, lease_token)
+                tasks.append(task)
+            for task in tasks:
+                changed = connection.execute(
+                    """
+                    UPDATE projection_tasks
+                    SET status='pending', retry_at_epoch=0, last_error='',
+                        lease_owner='', lease_token='', acquired_at_epoch=0,
+                        heartbeat_at_epoch=0, lease_expires_at_epoch=0,
+                        updated_at=?
+                    WHERE processing_unit_id=? AND status='running'
+                      AND lease_token=?
+                    """,
+                    (
+                        released_at,
+                        str(task["processing_unit_id"]),
+                        str(task["lease_token"]),
+                    ),
+                ).rowcount
+                if changed != 1:
+                    raise ConversationLeaseConflict(
+                        "processing_unit_lease_not_owned"
+                    )
+        return {
+            "status": "released",
+            "route_scope": route_scope,
+            "released_count": len(tasks),
+            "reason": safe_reason[:200],
+            "route_stages_preserved": True,
+        }
+
     def pending_count(self, route_scope: str, owner_user_id: str, workspace_id: str) -> int:
         with closing(self._connect(self.db_path)) as connection:
             row = connection.execute(
@@ -2400,6 +3003,8 @@ class ConversationGovernanceRuntime:
         owner_user_id: str,
         workspace_id: str,
         now_epoch: int | None = None,
+        origin_window_id_hash: str | None = None,
+        excluded_origin_window_id_hashes: Sequence[str] = (),
     ) -> dict[str, Any]:
         """Inspect runnable durable projection work without rediscovering sources.
 
@@ -2409,19 +3014,33 @@ class ConversationGovernanceRuntime:
         able to resume as soon as its durable ``retry_at_epoch`` is due.
         """
 
+        exact_window, excluded_windows = normalize_window_selectors(
+            origin_window_id_hash,
+            excluded_origin_window_id_hashes,
+        )
         current_epoch = int(time.time()) if now_epoch is None else int(now_epoch)
         release_quota_retries = self._release_quota_retries()
         with self.transaction() as connection:
             self._expire_projection_payloads_locked(connection, current_epoch)
             self._reclaim_expired_locked(connection, current_epoch)
+            excluded_sql = (
+                " AND NOT (task.activity_generation>0 "
+                "AND task.origin_window_id_hash IN ("
+                + ",".join("?" for _ in excluded_windows)
+                + "))"
+                if excluded_windows
+                else ""
+            )
             rows = connection.execute(
-                """
+                f"""
                 SELECT task.status, task.retry_at_epoch, task.last_error
                 FROM projection_tasks task
                 JOIN consumer_bindings binding ON binding.binding_id=task.binding_id
                 JOIN adoptions adoption ON adoption.adoption_id=binding.adoption_id
                 JOIN source_catalog catalog
                   ON catalog.source_ref_id=binding.source_ref_id
+                JOIN window_governance_slices governance_slice
+                  ON governance_slice.governance_slice_id=task.governance_slice_id
                 WHERE task.route_scope=? AND task.owner_user_id=?
                   AND task.workspace_id=? AND adoption.is_current=1
                   AND task.source_generation=binding.source_generation
@@ -2431,10 +3050,25 @@ class ConversationGovernanceRuntime:
                   AND binding.triage_status IN ('not_required','relevant')
                   AND task.status IN ('pending','retryable')
                   AND task.cursor_from=binding.committed_cursor
+                  AND governance_slice.status='open'
+                  AND governance_slice.binding_id=task.binding_id
+                  AND governance_slice.source_generation=task.source_generation
+                  AND governance_slice.origin_window_id_hash=task.origin_window_id_hash
+                  AND governance_slice.activity_generation=task.activity_generation
+                  AND governance_slice.cursor_high_watermark=task.cursor_upper_bound
+                  AND (?='' OR task.origin_window_id_hash=?)
+                  {excluded_sql}
                 ORDER BY task.retry_at_epoch, task.created_at,
                          task.processing_unit_id
                 """,
-                (route_scope, owner_user_id, workspace_id),
+                (
+                    route_scope,
+                    owner_user_id,
+                    workspace_id,
+                    exact_window,
+                    exact_window,
+                    *excluded_windows,
+                ),
             ).fetchall()
         released_quota_retries = [
             row
@@ -2659,16 +3293,527 @@ class ConversationGovernanceRuntime:
             return "pruned"
         return "readable"
 
+    def _window_governance_boundary(
+        self,
+        event: ContextEvent,
+        *,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+    ) -> WindowGovernanceBoundary:
+        """Validate the exact Producer-owned quiet-window source boundary."""
+
+        if event.action != "agent_window_long_silence_observed":
+            raise ValueError("window_governance_event_action_invalid")
+        if event.source != "sidecar_window_activity_tracker":
+            raise ValueError("window_governance_event_source_invalid")
+        if event.actor_user_id != identity.user_id:
+            raise ValueError("window_governance_event_owner_mismatch")
+        payload = dict(event.payload)
+        if str(payload.get("workspace_id", "")) != workspace.workspace_id:
+            raise ValueError("window_governance_event_workspace_mismatch")
+        if payload.get("conversation_slice_available") is not True:
+            raise ValueError("window_governance_conversation_slice_unavailable")
+        if payload.get("window_identity_reliable") is not True:
+            raise ValueError("window_governance_window_identity_unreliable")
+        raw_active_operation_count = payload.get("active_operation_count")
+        if (
+            isinstance(raw_active_operation_count, bool)
+            or not isinstance(raw_active_operation_count, int)
+            or raw_active_operation_count != 0
+        ):
+            raise ValueError("window_governance_window_not_quiet")
+        inbox_ref_id = str(payload.get("inbox_ref_id", "")).strip()
+        window_id_hash = str(payload.get("window_id_hash", "")).strip()
+        silence_period_id_hash = str(
+            payload.get("silence_period_id_hash", "")
+        ).strip()
+        raw_high_watermark = payload.get("inbox_high_watermark")
+        raw_activity_generation = payload.get("activity_generation")
+        if (
+            _INBOX_REF_ID.fullmatch(inbox_ref_id) is None
+            or not window_id_hash
+            or not silence_period_id_hash
+            or isinstance(raw_high_watermark, bool)
+            or not isinstance(raw_high_watermark, int)
+            or raw_high_watermark < 1
+            or isinstance(raw_activity_generation, bool)
+            or not isinstance(raw_activity_generation, int)
+            or raw_activity_generation < 1
+        ):
+            raise ValueError("window_governance_event_boundary_invalid")
+        return WindowGovernanceBoundary(
+            inbox_ref_id=inbox_ref_id,
+            inbox_high_watermark=raw_high_watermark,
+            window_id_hash=window_id_hash,
+            activity_generation=raw_activity_generation,
+            silence_period_id_hash=silence_period_id_hash,
+        )
+
+    @staticmethod
+    def _window_governance_slice_unavailable(
+        event: ContextEvent,
+        *,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+    ) -> bool:
+        """Validate and acknowledge a quiet window with no captured text.
+
+        A long-silence event is Route-neutral, so Route 1 must still receive
+        it even when the Conversation Inbox has no readable slice.  Chat
+        Routes record explicit coverage and stop here; they must never fall
+        back to a workspace-wide inventory for this window opportunity.
+        """
+
+        payload = dict(event.payload)
+        if payload.get("conversation_slice_available") is not False:
+            return False
+        if event.action != "agent_window_long_silence_observed":
+            raise ValueError("window_governance_event_action_invalid")
+        if event.source != "sidecar_window_activity_tracker":
+            raise ValueError("window_governance_event_source_invalid")
+        if event.actor_user_id != identity.user_id:
+            raise ValueError("window_governance_event_owner_mismatch")
+        if str(payload.get("workspace_id", "")) != workspace.workspace_id:
+            raise ValueError("window_governance_event_workspace_mismatch")
+        raw_active_operation_count = payload.get("active_operation_count")
+        raw_high_watermark = payload.get("inbox_high_watermark")
+        raw_activity_generation = payload.get("activity_generation")
+        if (
+            payload.get("window_identity_reliable") is not True
+            or not str(payload.get("window_id_hash", "")).strip()
+            or not str(payload.get("silence_period_id_hash", "")).strip()
+            or str(payload.get("inbox_ref_id", "")).strip()
+            or isinstance(raw_high_watermark, bool)
+            or not isinstance(raw_high_watermark, int)
+            or raw_high_watermark != 0
+            or isinstance(raw_activity_generation, bool)
+            or not isinstance(raw_activity_generation, int)
+            or raw_activity_generation < 1
+            or isinstance(raw_active_operation_count, bool)
+            or not isinstance(raw_active_operation_count, int)
+            or raw_active_operation_count != 0
+        ):
+            raise ValueError("window_governance_unavailable_boundary_invalid")
+        return True
+
+    def _window_event_inventory(
+        self,
+        workspace: WorkspaceRecord,
+        *,
+        adoption: Mapping[str, Any],
+        boundary: WindowGovernanceBoundary,
+        execution_guard: Callable[[], None],
+    ) -> ConversationInventoryPlan:
+        """Load exactly the inbox named by the signed event; never its siblings."""
+
+        fence = ExecutionFence.coerce(execution_guard)
+        fence.force()
+        guard = fence.checkpoint
+        with self.state.store.lock():
+            guard()
+            if not self.hook_resolver.index_path.exists():
+                raise ConversationGovernanceError(
+                    "window_governance_inbox_index_missing"
+                )
+            try:
+                index = json.loads(
+                    self.hook_resolver.index_path.read_text(encoding="utf-8")
+                )
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ConversationGovernanceError(
+                    "window_governance_inbox_index_unreadable"
+                ) from exc
+            guard()
+            if index.get("schema_version") != INBOX_SCHEMA_VERSION:
+                raise ConversationGovernanceError(
+                    "window_governance_inbox_schema_reset_required"
+                )
+            raw_windows = index.get("windows", {})
+            if not isinstance(raw_windows, Mapping):
+                raise ConversationGovernanceError(
+                    "window_governance_inbox_index_invalid"
+                )
+            raw_item = raw_windows.get(boundary.inbox_ref_id)
+            if not isinstance(raw_item, Mapping):
+                raise ConversationGovernanceError(
+                    "window_governance_inbox_binding_not_found"
+                )
+            item = dict(raw_item)
+            if (
+                str(item.get("workspace_id", "")) != workspace.workspace_id
+                or str(item.get("window_id_hash", ""))
+                != boundary.window_id_hash
+                or item.get("window_identity_reliable") is not True
+            ):
+                raise ConversationGovernanceError(
+                    "window_governance_inbox_binding_mismatch"
+                )
+            index_high_watermark = int(item.get("high_watermark", 0) or 0)
+            if index_high_watermark < boundary.inbox_high_watermark:
+                raise ConversationGovernanceError(
+                    "window_governance_inbox_boundary_not_captured"
+                )
+            path = self.hook_resolver.root / f"{boundary.inbox_ref_id}.jsonl"
+            try:
+                stat = path.stat()
+                retained_from_cursor = max(
+                    int(item.get("retained_from_cursor", 1) or 1),
+                    int(
+                        first_hook_retained_cursor(
+                            path,
+                            execution_guard=guard,
+                        )
+                        or 1
+                    ),
+                )
+            except FileNotFoundError as exc:
+                raise ConversationGovernanceError(
+                    "window_governance_inbox_body_missing"
+                ) from exc
+            except PermissionError as exc:
+                raise ConversationGovernanceError(
+                    "window_governance_inbox_permission_lost"
+                ) from exc
+            guard()
+            pruned_through_cursor = max(
+                int(item.get("pruned_through_cursor", 0) or 0),
+                retained_from_cursor - 1,
+            )
+            compaction_generation = int(
+                item.get("retention_compaction_generation", 0) or 0
+            )
+            source = TranscriptSource(
+                source_id=self.hook_resolver.source_id(
+                    boundary.inbox_ref_id
+                ),
+                agent_name=self.hook_resolver.agent_name,
+                locator=str(path.resolve()),
+                workspace_id=workspace.workspace_id,
+                end_cursor=boundary.inbox_high_watermark,
+                binding_evidence=[
+                    "hook_workspace_enabled_binding",
+                    "hook_window_opaque_ref",
+                    "producer_attested_window_boundary",
+                ],
+                modified_at_ns=int(stat.st_mtime_ns),
+                size_bytes=int(stat.st_size),
+                access_status="readable",
+                metadata={
+                    "format": "jsonl",
+                    "current_os_user_only": True,
+                    "projection_version": self.hook_resolver.projection_version,
+                    "source_kind": "hook_inbox",
+                    "cursor_semantics": "monotonic_retained_prefix",
+                    "initial_phase": "incremental",
+                    "inbox_ref_id": boundary.inbox_ref_id,
+                    "original_agent_name": str(
+                        item.get("agent_name", "unknown")
+                    ),
+                    "window_id_hash": boundary.window_id_hash,
+                    "session_id_hash": str(item.get("session_id_hash", "")),
+                    "session_identity_reliable": bool(
+                        item.get("session_identity_reliable", False)
+                    ),
+                    "window_identity_reliable": True,
+                    "native_transcript_ref_id": str(
+                        item.get("native_transcript_ref_id", "")
+                    ),
+                    "logical_conversation_identity_refs": (
+                        hook_conversation_identity_refs(item)
+                    ),
+                    "evidence_window_start": str(
+                        item.get("first_observed_at", "")
+                    ),
+                    "evidence_window_end": str(
+                        item.get("last_observed_at", "")
+                    ),
+                    "retention_days": int(item.get("retention_days", 14) or 14),
+                    "retained_from_cursor": retained_from_cursor,
+                    "pruned_through_cursor": pruned_through_cursor,
+                    "retention_compaction_generation": compaction_generation,
+                    "source_revision_proof": sha256_text(
+                        f"{boundary.inbox_high_watermark}:{int(stat.st_size)}:"
+                        f"{retained_from_cursor}:{compaction_generation}"
+                    ),
+                },
+            )
+        guard()
+        persisted = self._persisted_logical_conversation_clusters(
+            [source],
+            adoption=adoption,
+            execution_guard=guard,
+        )
+        assign_logical_conversation_clusters(
+            [source],
+            hook_resolver_name=self.hook_resolver.agent_name,
+            persisted_cluster_refs=persisted,
+            execution_guard=guard,
+        )
+        digest = sha256_text(
+            f"{source.source_id}:{source.end_cursor}:"
+            f"{source.metadata.get('source_revision_proof', '')}"
+        )
+        coverage = ResolverCoverage(
+            self.hook_resolver.agent_name,
+            "complete",
+            source_count=1,
+            details={
+                "inventory_mode": "exact_window_governance_slice",
+                "inbox_ref_id_is_opaque": True,
+                "cursor_high_watermark": boundary.inbox_high_watermark,
+                "sibling_windows_scanned": 0,
+            },
+        )
+        fence.force()
+        return ConversationInventoryPlan(
+            SourceInventory([source], [coverage], digest),
+            False,
+            str(adoption.get("history_discovery_cursor", "") or ""),
+            str(adoption.get("bootstrap_inventory_status", "")) == "closed",
+        )
+
+    def _ensure_window_governance_slice_locked(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        binding: Mapping[str, Any],
+        source: TranscriptSource,
+        governance_boundary: WindowGovernanceBoundary | None,
+        execution_guard: Callable[[], None],
+    ) -> dict[str, Any] | None:
+        """Freeze one immutable source range before any Route projection."""
+
+        execution_guard()
+        cursor_from = int(binding["committed_cursor"])
+        cursor_high_watermark = (
+            governance_boundary.inbox_high_watermark
+            if governance_boundary is not None
+            else int(binding["discovered_high_watermark"])
+        )
+        if cursor_from >= cursor_high_watermark:
+            return None
+        logical_cluster_ref = str(binding["logical_cluster_ref"])
+        if governance_boundary is not None:
+            expected_source_ref = self.hook_resolver.source_id(
+                governance_boundary.inbox_ref_id
+            )
+            if (
+                source.source_id != expected_source_ref
+                or str(source.metadata.get("window_id_hash", ""))
+                != governance_boundary.window_id_hash
+            ):
+                raise ConversationGovernanceError(
+                    "window_governance_slice_source_mismatch"
+                )
+            origin_window_id_hash = governance_boundary.window_id_hash
+            origin_window_identity_reliable = 1
+            activity_generation = governance_boundary.activity_generation
+            silence_period_id_hash = (
+                governance_boundary.silence_period_id_hash
+            )
+            slice_kind = "window_long_silence"
+            work_episode_ref = stable_id(
+                "work-episode",
+                f"{binding['owner_user_id']}:{binding['workspace_id']}:"
+                f"{logical_cluster_ref}:{origin_window_id_hash}:"
+                f"{activity_generation}:{silence_period_id_hash}",
+            )
+        else:
+            reliable_window = bool(
+                source.metadata.get("window_identity_reliable", False)
+            )
+            source_window = str(source.metadata.get("window_id_hash", ""))
+            origin_window_id_hash = (
+                source_window
+                if reliable_window and source_window
+                else stable_id(
+                    "detached-window",
+                    f"{binding['workspace_id']}:{logical_cluster_ref}",
+                )
+            )
+            origin_window_identity_reliable = int(
+                reliable_window and bool(source_window)
+            )
+            activity_generation = 0
+            silence_period_id_hash = stable_id(
+                "history-slice-period",
+                f"{logical_cluster_ref}:{binding['source_generation']}:"
+                f"{cursor_high_watermark}",
+            )
+            slice_kind = "conservative_history"
+            # All chunks and correlated source surfaces for one logical
+            # transcript generation share an episode.  Chunk boundaries are
+            # intentionally absent from this identity.
+            work_episode_ref = stable_id(
+                "work-episode",
+                f"{binding['owner_user_id']}:{binding['workspace_id']}:"
+                f"{logical_cluster_ref}:{binding['source_generation']}",
+            )
+        existing = connection.execute(
+            """
+            SELECT * FROM window_governance_slices
+            WHERE binding_id=? AND activity_generation=?
+              AND silence_period_id_hash=? AND cursor_high_watermark=?
+            ORDER BY created_at, governance_slice_id LIMIT 1
+            """,
+            (
+                str(binding["binding_id"]),
+                activity_generation,
+                silence_period_id_hash,
+                cursor_high_watermark,
+            ),
+        ).fetchone()
+        if existing is not None:
+            if (
+                str(existing["origin_window_id_hash"])
+                != origin_window_id_hash
+                or str(existing["logical_cluster_ref"])
+                != logical_cluster_ref
+                or str(existing["work_episode_ref"]) != work_episode_ref
+                or str(existing["status"]) != "open"
+            ):
+                raise ConversationProcessingConflict(
+                    "window_governance_slice_identity_conflict"
+                )
+            execution_guard()
+            return dict(existing)
+        facts = {
+            "route_scope": str(binding["route_scope"]),
+            "owner_user_id": str(binding["owner_user_id"]),
+            "workspace_id": str(binding["workspace_id"]),
+            "adoption_id": str(binding["adoption_id"]),
+            "binding_id": str(binding["binding_id"]),
+            "source_ref_id": str(binding["source_ref_id"]),
+            "source_generation": int(binding["source_generation"]),
+            "logical_cluster_ref": logical_cluster_ref,
+            "origin_window_id_hash": origin_window_id_hash,
+            "origin_window_identity_reliable": bool(
+                origin_window_identity_reliable
+            ),
+            "activity_generation": activity_generation,
+            "silence_period_id_hash": silence_period_id_hash,
+            "work_episode_ref": work_episode_ref,
+            "cursor_from": cursor_from,
+            "cursor_high_watermark": cursor_high_watermark,
+            "slice_kind": slice_kind,
+        }
+        facts_digest = sha256_text(canonical_json(facts))
+        governance_slice_id = stable_id(
+            "window-governance-slice", facts_digest
+        )
+        created_at = now_iso()
+        connection.execute(
+            """
+            INSERT INTO window_governance_slices(
+                governance_slice_id, route_scope, owner_user_id, workspace_id,
+                adoption_id, binding_id, source_ref_id, source_generation,
+                logical_cluster_ref, origin_window_id_hash,
+                origin_window_identity_reliable, activity_generation,
+                silence_period_id_hash, work_episode_ref, cursor_from,
+                cursor_high_watermark, facts_digest, slice_kind, status,
+                created_at, updated_at, completed_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?,?,'')
+            ON CONFLICT(governance_slice_id) DO NOTHING
+            """,
+            (
+                governance_slice_id,
+                str(binding["route_scope"]),
+                str(binding["owner_user_id"]),
+                str(binding["workspace_id"]),
+                str(binding["adoption_id"]),
+                str(binding["binding_id"]),
+                str(binding["source_ref_id"]),
+                int(binding["source_generation"]),
+                logical_cluster_ref,
+                origin_window_id_hash,
+                origin_window_identity_reliable,
+                activity_generation,
+                silence_period_id_hash,
+                work_episode_ref,
+                cursor_from,
+                cursor_high_watermark,
+                facts_digest,
+                slice_kind,
+                created_at,
+                created_at,
+            ),
+        )
+        row = connection.execute(
+            "SELECT * FROM window_governance_slices "
+            "WHERE governance_slice_id=?",
+            (governance_slice_id,),
+        ).fetchone()
+        if row is None or str(row["facts_digest"]) != facts_digest:
+            raise ConversationProcessingConflict(
+                "window_governance_slice_conflict"
+            )
+        execution_guard()
+        return dict(row)
+
+    def _complete_governance_slices_through_locked(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        binding_id: str,
+        committed_cursor: int,
+    ) -> None:
+        completed_at = now_iso()
+        connection.execute(
+            """
+            UPDATE window_governance_slices
+            SET status='completed', completed_at=?, updated_at=?
+            WHERE binding_id=? AND status='open'
+              AND cursor_high_watermark<=?
+            """,
+            (
+                completed_at,
+                completed_at,
+                binding_id,
+                int(committed_cursor),
+            ),
+        )
+
+    def _governance_slice_for_binding_locked(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        binding_id: str,
+        cursor_to: int,
+    ) -> sqlite3.Row:
+        row = connection.execute(
+            """
+            SELECT * FROM window_governance_slices
+            WHERE binding_id=? AND status='open'
+              AND cursor_from<? AND cursor_high_watermark>=?
+            ORDER BY cursor_high_watermark, created_at, governance_slice_id
+            LIMIT 1
+            """,
+            (binding_id, int(cursor_to), int(cursor_to)),
+        ).fetchone()
+        if row is None:
+            raise ConversationProcessingConflict(
+                "window_governance_slice_required"
+            )
+        return row
+
     def _inventory(
         self,
         workspace: WorkspaceRecord,
         history_since_at: str,
         *,
         adoption: dict[str, Any],
+        governance_boundary: WindowGovernanceBoundary | None = None,
         execution_guard: Callable[[], None],
     ) -> ConversationInventoryPlan:
         fence = ExecutionFence.coerce(execution_guard)
         fence.force()
+        if governance_boundary is not None:
+            return self._window_event_inventory(
+                workspace,
+                adoption=adoption,
+                boundary=governance_boundary,
+                execution_guard=fence,
+            )
         guard = fence.checkpoint
         bound_sources = self._bound_history_sources(
             str(adoption["adoption_id"]),
@@ -3011,6 +4156,136 @@ class ConversationGovernanceRuntime:
         fence.force()
         return result
 
+    def _schedule_successor_projection_locked(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        route_scope: str,
+        completed_task: Mapping[str, Any],
+        execution_guard: Callable[[], None],
+    ) -> str:
+        """Immediately refill the same durable window slice after commit.
+
+        This uses only the already-bound source snapshot and its persisted
+        locator.  It neither inventories Agent history nor synthesizes an
+        event, so Route work can drain page-by-page without waiting for the
+        hourly source reconcile cadence.
+        """
+
+        execution_guard()
+        adoption = connection.execute(
+            """
+            SELECT adoption.* FROM adoptions adoption
+            JOIN consumer_bindings binding
+              ON binding.adoption_id=adoption.adoption_id
+            WHERE binding.binding_id=? AND adoption.is_current=1
+              AND adoption.route_scope=?
+            """,
+            (str(completed_task["binding_id"]), route_scope),
+        ).fetchone()
+        if adoption is None:
+            return "adoption_not_current"
+        governance_slice = connection.execute(
+            """
+            SELECT * FROM window_governance_slices
+            WHERE governance_slice_id=? AND status='open'
+              AND route_scope=? AND binding_id=?
+              AND source_generation=?
+            """,
+            (
+                str(completed_task["governance_slice_id"]),
+                route_scope,
+                str(completed_task["binding_id"]),
+                int(completed_task["source_generation"]),
+            ),
+        ).fetchone()
+        if governance_slice is None:
+            return "slice_complete"
+        catalog = connection.execute(
+            """
+            SELECT catalog.* FROM source_catalog catalog
+            JOIN consumer_bindings binding
+              ON binding.source_ref_id=catalog.source_ref_id
+             AND binding.source_generation=catalog.source_generation
+            WHERE binding.binding_id=?
+              AND binding.access_status='readable'
+              AND catalog.access_status='readable'
+            """,
+            (str(completed_task["binding_id"]),),
+        ).fetchone()
+        if catalog is None:
+            return "source_not_readable"
+        with closing(self._connect(self.vault_path)) as vault:
+            locator_row = vault.execute(
+                "SELECT locator FROM source_locators WHERE source_ref_id=?",
+                (str(catalog["source_ref_id"]),),
+            ).fetchone()
+        if locator_row is None or not str(locator_row["locator"]):
+            return "source_locator_missing"
+
+        identity = Identity(
+            user_id=str(adoption["owner_user_id"]),
+            local_device_id=str(adoption["endpoint_id"]),
+        )
+        last_outcome = "complete"
+        while True:
+            execution_guard()
+            binding_row = connection.execute(
+                "SELECT * FROM consumer_bindings WHERE binding_id=?",
+                (str(completed_task["binding_id"]),),
+            ).fetchone()
+            slice_row = connection.execute(
+                """
+                SELECT * FROM window_governance_slices
+                WHERE governance_slice_id=? AND status='open'
+                """,
+                (str(completed_task["governance_slice_id"]),),
+            ).fetchone()
+            if binding_row is None or slice_row is None:
+                return last_outcome
+            binding = dict(binding_row)
+            if (
+                str(binding.get("status", "")) in {"complete", "unavailable"}
+                or str(binding.get("triage_status", ""))
+                not in {"not_required", "relevant"}
+                or str(binding.get("triage_status", "")) == "cluster_alias"
+            ):
+                return "binding_not_schedulable"
+            metadata = json.loads(str(catalog["metadata_json"]))
+            coverage = json.loads(str(binding["coverage_json"]))
+            binding_evidence = list(coverage.pop("binding_evidence", []))
+            metadata.update(coverage)
+            source = TranscriptSource(
+                source_id=str(catalog["source_ref_id"]),
+                agent_name=str(catalog["resolver_kind"]),
+                locator=str(locator_row["locator"]),
+                workspace_id=str(binding["workspace_id"]),
+                end_cursor=int(binding["discovered_high_watermark"]),
+                binding_evidence=binding_evidence,
+                modified_at_ns=int(
+                    metadata.get("source_stat_mtime_ns", 0) or 0
+                ),
+                size_bytes=int(
+                    metadata.get("source_stat_size_bytes", 0) or 0
+                ),
+                access_status=str(catalog["access_status"]),
+                metadata=metadata,
+            )
+            last_outcome = self._schedule_next_projection_locked(
+                connection,
+                route_scope,
+                identity,
+                binding,
+                source,
+                governance_slice=dict(slice_row),
+                execution_guard=execution_guard,
+            )
+            if last_outcome not in {
+                "filtered",
+                "deduplicated",
+            }:
+                return last_outcome
+
     def _schedule_next_projection_locked(
         self,
         connection: sqlite3.Connection,
@@ -3019,6 +4294,7 @@ class ConversationGovernanceRuntime:
         binding: dict[str, Any],
         source: TranscriptSource,
         *,
+        governance_slice: Mapping[str, Any],
         execution_guard: Callable[[], None],
     ) -> str:
         execution_guard()
@@ -3046,7 +4322,10 @@ class ConversationGovernanceRuntime:
         if existing:
             return "already_pending"
         cursor_from = int(binding["committed_cursor"])
-        high_watermark = int(binding["discovered_high_watermark"])
+        high_watermark = min(
+            int(binding["discovered_high_watermark"]),
+            int(governance_slice["cursor_high_watermark"]),
+        )
         if cursor_from >= high_watermark:
             return "complete"
         requested_to = min(high_watermark, cursor_from + self.chunk_messages)
@@ -3163,6 +4442,21 @@ class ConversationGovernanceRuntime:
         )
         projection["processing_unit_id"] = processing_unit_id
         projection["cursor_range"] = f"{cursor_from + 1}:{cursor_to}"
+        projection["governance_slice_id"] = str(
+            governance_slice["governance_slice_id"]
+        )
+        projection["origin_window_id_hash"] = str(
+            governance_slice["origin_window_id_hash"]
+        )
+        projection["activity_generation"] = int(
+            governance_slice["activity_generation"]
+        )
+        projection["cursor_upper_bound"] = int(
+            governance_slice["cursor_high_watermark"]
+        )
+        projection["work_episode_ref"] = str(
+            governance_slice["work_episode_ref"]
+        )
         execution_guard()
         assert_no_locator(projection)
         payload = canonical_json(projection)
@@ -3172,6 +4466,8 @@ class ConversationGovernanceRuntime:
             INSERT INTO projection_tasks(
                 processing_unit_id, route_scope, owner_user_id, workspace_id,
                 binding_id, source_ref_id, source_generation, cursor_from, cursor_to,
+                governance_slice_id, origin_window_id_hash,
+                activity_generation, cursor_upper_bound, work_episode_ref,
                 projection_digest, content_digest, logical_cluster_ref,
                 projection_json, route_stage_name, route_stage_json,
                 route_stage_digest, route_stage_updated_at,
@@ -3179,7 +4475,7 @@ class ConversationGovernanceRuntime:
                 lease_owner, lease_token, acquired_at_epoch, heartbeat_at_epoch,
                 lease_expires_at_epoch, receipt_set_digest, last_error, created_at,
                 updated_at, completed_at, retention_expires_at_epoch
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'','{}','','','pending',0,0,'','',0,0,0,'','',?,?,'',?)
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','{}','','','pending',0,0,'','',0,0,0,'','',?,?,'',?)
             ON CONFLICT DO NOTHING
             """,
             (
@@ -3192,6 +4488,11 @@ class ConversationGovernanceRuntime:
                 int(binding["source_generation"]),
                 cursor_from,
                 cursor_to,
+                str(governance_slice["governance_slice_id"]),
+                str(governance_slice["origin_window_id_hash"]),
+                int(governance_slice["activity_generation"]),
+                int(governance_slice["cursor_high_watermark"]),
+                str(governance_slice["work_episode_ref"]),
                 projection["projection_digest"],
                 projection["content_digest"],
                 projection["cluster_id"],
@@ -3456,6 +4757,61 @@ class ConversationGovernanceRuntime:
                 "evidence-cluster",
                 chunk.source.source_id,
             )
+        work_package_affinity_ids: list[str] = []
+        catalog_proposal_candidate = False
+        if (
+            profile.profile_id
+            == PUBLIC_PROJECT_WORK_PROGRESS_PROFILE.profile_id
+        ):
+            raw_triage_result = json.loads(
+                str(binding.get("triage_result_json", "{}") or "{}")
+            )
+            if not isinstance(raw_triage_result, Mapping):
+                raise ConversationGovernanceError(
+                    "progress_history_triage_result_invalid"
+                )
+            raw_affinity_ids = raw_triage_result.get(
+                "work_package_affinity_ids", []
+            )
+            if not isinstance(raw_affinity_ids, list) or any(
+                not isinstance(item, str) or not item.strip()
+                for item in raw_affinity_ids
+            ):
+                raise ConversationGovernanceError(
+                    "progress_history_triage_affinity_invalid"
+                )
+            work_package_affinity_ids = list(
+                dict.fromkeys(str(item) for item in raw_affinity_ids)
+            )
+            if len(work_package_affinity_ids) != len(raw_affinity_ids):
+                raise ConversationGovernanceError(
+                    "progress_history_triage_affinity_duplicate"
+                )
+            catalog_proposal_candidate = raw_triage_result.get(
+                "catalog_proposal_candidate", False
+            )
+            if not isinstance(catalog_proposal_candidate, bool):
+                raise ConversationGovernanceError(
+                    "progress_history_triage_catalog_candidate_invalid"
+                )
+            projection_digest = sha256_text(
+                canonical_json(
+                    {
+                        "profile": profile.profile_id,
+                        "source_ref_id": chunk.source.source_id,
+                        "source_generation": int(
+                            binding["source_generation"]
+                        ),
+                        "message_hashes": message_hashes,
+                        "work_package_affinity_ids": (
+                            work_package_affinity_ids
+                        ),
+                        "catalog_proposal_candidate": (
+                            catalog_proposal_candidate
+                        ),
+                    }
+                )
+            )
         projection = {
             "source_ref_id": chunk.source.source_id,
             "source_generation": int(binding["source_generation"]),
@@ -3482,6 +4838,22 @@ class ConversationGovernanceRuntime:
                 "adoption_epoch": int(binding["adoption_epoch"]),
                 "source_ref_is_opaque": True,
                 "opaque_source_only": True,
+                **(
+                    {
+                        "work_package_affinity_ids": (
+                            work_package_affinity_ids
+                        )
+                    }
+                    if work_package_affinity_ids
+                    else {}
+                ),
+                **(
+                    {
+                        "catalog_proposal_candidate": True,
+                    }
+                    if catalog_proposal_candidate
+                    else {}
+                ),
             },
             "message_count": len(messages),
             "explicit_owner_statement": False,
@@ -4632,6 +6004,11 @@ class ConversationGovernanceRuntime:
             """,
             (int(cursor_to), int(cursor_to), status, now_iso(), binding_id),
         )
+        self._complete_governance_slices_through_locked(
+            connection,
+            binding_id=binding_id,
+            committed_cursor=int(cursor_to),
+        )
         execution_guard()
 
     def _mark_binding_unavailable_locked(
@@ -4937,13 +6314,22 @@ class ConversationGovernanceRuntime:
             SELECT binding.source_generation AS binding_generation,
                 catalog.source_generation AS catalog_generation,
                 binding.access_status AS binding_access_status,
-                catalog.access_status AS catalog_access_status
+                catalog.access_status AS catalog_access_status,
+                governance_slice.binding_id AS slice_binding_id,
+                governance_slice.source_generation AS slice_source_generation,
+                governance_slice.origin_window_id_hash AS slice_window_id_hash,
+                governance_slice.activity_generation AS slice_activity_generation,
+                governance_slice.cursor_high_watermark AS slice_cursor_upper_bound,
+                governance_slice.work_episode_ref AS slice_work_episode_ref,
+                governance_slice.status AS slice_status
             FROM consumer_bindings binding
             JOIN source_catalog catalog
               ON catalog.source_ref_id=binding.source_ref_id
+            LEFT JOIN window_governance_slices governance_slice
+              ON governance_slice.governance_slice_id=?
             WHERE binding.binding_id=?
             """,
-            (task["binding_id"],),
+            (task["governance_slice_id"], task["binding_id"]),
         ).fetchone()
         if (
             current is None
@@ -4961,6 +6347,26 @@ class ConversationGovernanceRuntime:
         ):
             raise ConversationProcessingConflict(
                 "conversation_source_not_readable"
+            )
+        if (
+            current["slice_binding_id"] is None
+            or str(current["slice_binding_id"]) != str(task["binding_id"])
+            or int(current["slice_source_generation"])
+            != int(task["source_generation"])
+            or str(current["slice_window_id_hash"])
+            != str(task["origin_window_id_hash"])
+            or int(current["slice_activity_generation"])
+            != int(task["activity_generation"])
+            or int(current["slice_cursor_upper_bound"])
+            != int(task["cursor_upper_bound"])
+            or int(task["cursor_to"]) > int(task["cursor_upper_bound"])
+            or str(current["slice_work_episode_ref"])
+            != str(task["work_episode_ref"])
+            or str(current["slice_status"])
+            not in {"open", "completed", "suspended"}
+        ):
+            raise ConversationProcessingConflict(
+                "window_governance_slice_not_current"
             )
 
     def _require_live_lease(self, task: sqlite3.Row, lease_token: str) -> None:
@@ -5138,7 +6544,7 @@ def assign_logical_conversation_clusters(
             source.agent_name == hook_resolver_name
             and str(source.metadata.get("source_kind", "")) == "hook_inbox"
         )
-        agent_name = normalize_conversation_agent(
+        agent_name = canonical_agent_name(
             str(source.metadata.get("original_agent_name", ""))
             if is_hook
             else source.agent_name
@@ -5423,7 +6829,7 @@ CONTROL_SCHEMA = """
 PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS schema_meta(schema_version TEXT NOT NULL);
 INSERT INTO schema_meta(schema_version)
-SELECT 'conversation_governance.v7' WHERE NOT EXISTS(SELECT 1 FROM schema_meta);
+SELECT 'conversation_governance.v8' WHERE NOT EXISTS(SELECT 1 FROM schema_meta);
 CREATE TABLE IF NOT EXISTS adoptions(
     adoption_id TEXT PRIMARY KEY,
     route_scope TEXT NOT NULL,
@@ -5497,6 +6903,40 @@ CREATE TABLE IF NOT EXISTS consumer_bindings(
     updated_at TEXT NOT NULL,
     UNIQUE(adoption_id, source_ref_id, source_generation)
 );
+CREATE TABLE IF NOT EXISTS window_governance_slices(
+    governance_slice_id TEXT PRIMARY KEY,
+    route_scope TEXT NOT NULL,
+    owner_user_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    adoption_id TEXT NOT NULL REFERENCES adoptions(adoption_id),
+    binding_id TEXT NOT NULL REFERENCES consumer_bindings(binding_id),
+    source_ref_id TEXT NOT NULL,
+    source_generation INTEGER NOT NULL,
+    logical_cluster_ref TEXT NOT NULL,
+    origin_window_id_hash TEXT NOT NULL,
+    origin_window_identity_reliable INTEGER NOT NULL,
+    activity_generation INTEGER NOT NULL,
+    silence_period_id_hash TEXT NOT NULL,
+    work_episode_ref TEXT NOT NULL,
+    cursor_from INTEGER NOT NULL,
+    cursor_high_watermark INTEGER NOT NULL,
+    facts_digest TEXT NOT NULL UNIQUE,
+    slice_kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT NOT NULL,
+    UNIQUE(
+        route_scope, owner_user_id, workspace_id, binding_id,
+        activity_generation, silence_period_id_hash,
+        cursor_high_watermark
+    )
+);
+CREATE INDEX IF NOT EXISTS window_governance_slices_due
+ON window_governance_slices(
+    route_scope, owner_user_id, workspace_id,
+    origin_window_id_hash, status, created_at
+);
 CREATE TABLE IF NOT EXISTS projection_tasks(
     processing_unit_id TEXT PRIMARY KEY,
     route_scope TEXT NOT NULL,
@@ -5507,6 +6947,12 @@ CREATE TABLE IF NOT EXISTS projection_tasks(
     source_generation INTEGER NOT NULL,
     cursor_from INTEGER NOT NULL,
     cursor_to INTEGER NOT NULL,
+    governance_slice_id TEXT NOT NULL
+        REFERENCES window_governance_slices(governance_slice_id),
+    origin_window_id_hash TEXT NOT NULL,
+    activity_generation INTEGER NOT NULL,
+    cursor_upper_bound INTEGER NOT NULL,
+    work_episode_ref TEXT NOT NULL,
     projection_digest TEXT NOT NULL,
     content_digest TEXT NOT NULL,
     logical_cluster_ref TEXT NOT NULL,

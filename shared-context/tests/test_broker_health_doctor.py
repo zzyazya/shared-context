@@ -11,6 +11,11 @@ from shared_context.central.artifact_registry import SCHEMA_VERSION as ARTIFACT_
 from shared_context.central.broker import OWNER_READ_CAPABILITY_SCHEMA
 from shared_context.central.control_plane import CentralGovernanceControlPlane
 from shared_context.central.generated_assets import GENERATED_SEARCH_INDEX_SCHEMA
+from shared_context.central.public_project_work import (
+    PUBLIC_PROJECT_WORK_CONTROL_SCHEMA,
+    PUBLIC_PROJECT_WORK_INDEX_SCHEMA,
+    PUBLIC_PROJECT_WORK_PROJECTION_SCHEMA,
+)
 from shared_context.central.registry import (
     CENTRAL_SEARCH_SCHEMA_VERSION,
     CENTRAL_USER_INSPECT_SCHEMA_VERSION,
@@ -29,6 +34,12 @@ from shared_context.contracts.broker_runtime import (
     BROKER_SERVICE_CONTRACT,
     broker_build_contract_payload,
 )
+from shared_context.contracts.assist_public_work import (
+    ASSIST_PUBLIC_PROJECT_WORK_DELTA_REQUEST_SCHEMA,
+    ASSIST_PUBLIC_PROJECT_WORK_DELTA_RESPONSE_SCHEMA,
+    PUBLIC_WORK_CONTINUATION_SCHEMA,
+    WORK_VIEW_TOKEN_SCHEMA,
+)
 from shared_context.contracts.design_member import (
     DESIGN_MEMBER_READ_CONTRACT_VERSION,
 )
@@ -40,11 +51,26 @@ from shared_context.contracts.governance import (
     EndpointCredentialRegistry,
 )
 from shared_context.contracts.http_client import get_json, post_json
+from shared_context.contracts.service_control import (
+    SERVICE_SHUTDOWN_REQUEST_SCHEMA,
+    SERVICE_SHUTDOWN_RESPONSE_SCHEMA,
+)
 from shared_context.contracts.handbook import (
     USER_HANDBOOK_READ_SELECTOR_VERSION,
 )
 from shared_context.contracts.models import MAINTENANCE_JOB_SCHEMA_VERSION
 from shared_context.contracts.paths import ContextPaths
+from shared_context.contracts.public_project_work import (
+    PUBLIC_PROJECT_WORK_APPLICATION_RECEIPT_SCHEMA,
+    PUBLIC_PROJECT_WORK_CATALOG_PROPOSAL_SCHEMA,
+    PUBLIC_PROJECT_WORK_CATALOG_TRANSACTION_SCHEMA,
+    PUBLIC_PROJECT_WORK_CONTRIBUTION_COMMAND_SCHEMA,
+    PUBLIC_PROJECT_WORK_PARTICIPATION_COMMAND_SCHEMA,
+    PUBLIC_PROJECT_WORK_PARTICIPATION_PREVIEW_SELECTOR_VERSION,
+    PUBLIC_PROJECT_WORK_SELECTOR_VERSION,
+    PUBLIC_PROJECT_WORK_TARGET_SELECTOR_VERSION,
+    PUBLIC_PROJECT_WORK_VERIFICATION_COMMAND_SCHEMA,
+)
 from shared_context.contracts.selectors import EXACT_RESOURCE_SELECTOR_VERSION
 from shared_context.contracts.storage import JsonStore
 from shared_context.plugin.central_client import (
@@ -92,6 +118,46 @@ def test_broker_health_publishes_current_build_and_schema_contracts(
         "authenticated_endpoints": EndpointCredentialRegistry.SCHEMA,
         "user_owner_sync": USER_OWNER_SYNC_CONTRACT,
         "central_steward": CENTRAL_STEWARD_SCHEMA_VERSION,
+        "public_project_work_control": PUBLIC_PROJECT_WORK_CONTROL_SCHEMA,
+        "public_project_work_index": PUBLIC_PROJECT_WORK_INDEX_SCHEMA,
+        "public_project_work_projection": (
+            PUBLIC_PROJECT_WORK_PROJECTION_SCHEMA
+        ),
+        "public_project_work_catalog_transaction": (
+            PUBLIC_PROJECT_WORK_CATALOG_TRANSACTION_SCHEMA
+        ),
+        "public_project_work_contribution_command": (
+            PUBLIC_PROJECT_WORK_CONTRIBUTION_COMMAND_SCHEMA
+        ),
+        "public_project_work_verification_command": (
+            PUBLIC_PROJECT_WORK_VERIFICATION_COMMAND_SCHEMA
+        ),
+        "public_project_work_participation_command": (
+            PUBLIC_PROJECT_WORK_PARTICIPATION_COMMAND_SCHEMA
+        ),
+        "public_project_work_application_receipt": (
+            PUBLIC_PROJECT_WORK_APPLICATION_RECEIPT_SCHEMA
+        ),
+        "public_project_work_participation_preview": (
+            PUBLIC_PROJECT_WORK_PARTICIPATION_PREVIEW_SELECTOR_VERSION
+        ),
+        "public_project_work_catalog_proposal": (
+            PUBLIC_PROJECT_WORK_CATALOG_PROPOSAL_SCHEMA
+        ),
+        "public_project_work_selector": PUBLIC_PROJECT_WORK_SELECTOR_VERSION,
+        "public_project_work_target_selector": (
+            PUBLIC_PROJECT_WORK_TARGET_SELECTOR_VERSION
+        ),
+        "assist_public_project_work_delta_request": (
+            ASSIST_PUBLIC_PROJECT_WORK_DELTA_REQUEST_SCHEMA
+        ),
+        "assist_public_project_work_delta_response": (
+            ASSIST_PUBLIC_PROJECT_WORK_DELTA_RESPONSE_SCHEMA
+        ),
+        "work_view_token": WORK_VIEW_TOKEN_SCHEMA,
+        "public_work_continuation": PUBLIC_WORK_CONTINUATION_SCHEMA,
+        "service_shutdown_request": SERVICE_SHUTDOWN_REQUEST_SCHEMA,
+        "service_shutdown_response": SERVICE_SHUTDOWN_RESPONSE_SCHEMA,
     }
 
 

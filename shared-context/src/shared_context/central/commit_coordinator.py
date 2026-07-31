@@ -14,7 +14,6 @@ import os
 import re
 import shutil
 import sqlite3
-import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -28,6 +27,7 @@ from shared_context.contracts.sqlite_runtime import (
     open_runtime_sqlite,
     sqlite_schema_statements,
 )
+from shared_context.contracts.storage import process_file_lock
 from shared_context.contracts.utils import now_iso
 
 
@@ -58,28 +58,6 @@ _WINDOWS_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL"} | {
     for prefix in ("COM", "LPT")
     for number in range(1, 10)
 }
-_PROCESS_LOCKS_GUARD = threading.Lock()
-_PROCESS_LOCKS: dict[str, threading.RLock] = {}
-
-
-def _process_lock_for(path: Path) -> threading.RLock:
-    """Serialize same-process coordinator instances before the file lock.
-
-    The file lock remains the cross-process authority.  This process-local
-    layer closes a Windows ABA window where one coordinator can create the
-    same lock pathname after another closes its handle but before that first
-    coordinator unlinks the pathname.
-    """
-
-    key = os.path.normcase(str(path.expanduser().resolve()))
-    with _PROCESS_LOCKS_GUARD:
-        lock = _PROCESS_LOCKS.get(key)
-        if lock is None:
-            lock = threading.RLock()
-            _PROCESS_LOCKS[key] = lock
-        return lock
-
-
 class CommitCoordinatorError(RuntimeError):
     """Base error raised by the central generated-asset commit coordinator."""
 
@@ -432,7 +410,6 @@ class CentralCommitCoordinator:
         self.lock_path = self.transaction_root / ".coordinator.lock"
         self.fault_injector = fault_injector
         self.lock_timeout = lock_timeout
-        self._thread_lock = _process_lock_for(self.lock_path)
 
         self.transaction_root.mkdir(parents=True, exist_ok=True)
         self._initialize_control_db()
@@ -1816,57 +1793,11 @@ class CentralCommitCoordinator:
 
     @contextmanager
     def _coordinator_lock(self) -> Iterator[None]:
-        with self._thread_lock:
-            started = time.monotonic()
-            file_descriptor: int | None = None
-            while file_descriptor is None:
-                try:
-                    file_descriptor = os.open(
-                        self.lock_path,
-                        os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                    )
-                    os.write(file_descriptor, str(os.getpid()).encode("ascii"))
-                    os.fsync(file_descriptor)
-                except FileExistsError:
-                    if self._remove_stale_lock():
-                        continue
-                    if time.monotonic() - started >= self.lock_timeout:
-                        raise TimeoutError(f"commit coordinator lock timeout: {self.lock_path}")
-                    time.sleep(0.025)
-            try:
-                yield
-            finally:
-                if file_descriptor is not None:
-                    os.close(file_descriptor)
-                try:
-                    self.lock_path.unlink()
-                except FileNotFoundError:
-                    pass
-
-    def _remove_stale_lock(self) -> bool:
-        try:
-            raw = self.lock_path.read_text(encoding="ascii").strip()
-            owner_pid = int(raw)
-        except (FileNotFoundError, OSError, ValueError):
-            owner_pid = -1
-            try:
-                age_seconds = max(0.0, time.time() - self.lock_path.stat().st_mtime)
-            except FileNotFoundError:
-                return True
-            # A second process can observe the lock between O_EXCL creation and
-            # the owner PID write.  Only an invalid lock old enough to outlive a
-            # normal acquisition attempt is stale.
-            if age_seconds < max(5.0, self.lock_timeout):
-                return False
-        if owner_pid > 0 and _pid_is_running(owner_pid):
-            return False
-        try:
-            self.lock_path.unlink()
-            return True
-        except FileNotFoundError:
-            return True
-        except OSError:
-            return False
+        with process_file_lock(
+            self.lock_path,
+            timeout=self.lock_timeout,
+        ):
+            yield
 
     def _target_path(self, relative_path: str) -> Path:
         normalized = normalize_target_path(relative_path)
@@ -2118,41 +2049,6 @@ def _fsync_directory(path: Path) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
-
-
-def _pid_is_running(pid: int) -> bool:
-    if pid == os.getpid():
-        return True
-    if os.name == "nt":
-        # On Windows ``os.kill(pid, 0)`` is not a harmless existence probe: a
-        # non-console signal can call TerminateProcess.  Query a process handle
-        # instead and never mutate the lock owner's process.
-        import ctypes
-
-        process_query_limited_information = 0x1000
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        open_process = kernel32.OpenProcess
-        open_process.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
-        open_process.restype = ctypes.c_void_p
-        close_handle = kernel32.CloseHandle
-        close_handle.argtypes = [ctypes.c_void_p]
-        close_handle.restype = ctypes.c_int
-        handle = open_process(process_query_limited_information, False, pid)
-        if handle:
-            close_handle(handle)
-            return True
-        # Access denied still proves that the process exists.  Invalid
-        # parameter is the normal result for a PID that no longer exists.
-        return ctypes.get_last_error() == 5
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
 
 
 def _recovery_result(journal: Mapping[str, Any], action: str) -> dict[str, Any]:

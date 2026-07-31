@@ -40,6 +40,7 @@ from shared_context.plugin.llm_budget import (
     LocalLLMBudgetLedger,
     llm_budget_scope,
 )
+from shared_context.plugin.lease_heartbeat import LeaseLostError
 from shared_context.plugin.state import LocalState
 from shared_context.plugin.user_distillation.adapters import UserGeneratedAssetAdapter
 from shared_context.plugin.plugin_llm import PluginLLMError
@@ -54,6 +55,7 @@ from shared_context.plugin.user_distillation.engine import (
     deep_output_token_limit,
     engineering_safe_work_slices,
     safe_projection_payload,
+    user_card_convergence_semantic_keys,
     user_request_input_limit,
     user_route_failure_detail_code,
 )
@@ -90,6 +92,7 @@ class FakeConversationRuntime:
         self.triage_items: list[dict[str, Any]] = []
         self.triage_commits: list[dict[str, Any]] = []
         self.triage_continuations: list[dict[str, Any]] = []
+        self.releases: list[dict[str, Any]] = []
 
     def ensure_adoption(self, **value: Any) -> dict[str, Any]:
         self.adoptions.append(value)
@@ -151,6 +154,13 @@ class FakeConversationRuntime:
 
     def commit_processing_unit(self, **value: Any) -> None:
         self.commits.append(value)
+
+    def release_projection_batch(self, **value: Any) -> dict[str, Any]:
+        self.releases.append(value)
+        return {
+            "status": "released",
+            "released_count": len(value.get("projections", [])),
+        }
 
     def defer_processing_unit(self, **value: Any) -> None:
         self.deferrals.append(value)
@@ -490,6 +500,29 @@ class InvalidOptionalRelationLLM(MultiAnchorLLM):
         return result
 
 
+class PartialAdmissionOmissionLLM(MultiAnchorLLM):
+    def deep_extract(
+        self,
+        payload: dict[str, Any],
+        *,
+        max_completion_tokens: int,
+    ) -> dict[str, Any]:
+        result = super().deep_extract(
+            payload,
+            max_completion_tokens=max_completion_tokens,
+        )
+        if self.deep_calls == 1 and len(payload["admissions"]) > 1:
+            omitted_alias = str(
+                payload["admissions"][-1]["admission_alias"]
+            )
+            result["cards"] = [
+                card
+                for card in result["cards"]
+                if str(card.get("admission_alias", "")) != omitted_alias
+            ]
+        return result
+
+
 class ExistingCandidateAggregationLLM(MultiAnchorLLM):
     def __init__(self) -> None:
         super().__init__()
@@ -698,6 +731,11 @@ def projection(identity: Any, workspace: Any) -> dict[str, Any]:
         "explicit_owner_statement": True,
         "owner_authored": False,
         "artifact_candidate_refs": [],
+        "governance_slice_id": "window-governance-slice-a",
+        "origin_window_id_hash": "detached-window-a",
+        "activity_generation": 0,
+        "cursor_upper_bound": 3,
+        "work_episode_ref": "work-episode-a",
     }
 
 
@@ -712,6 +750,11 @@ def numbered_projection(identity: Any, workspace: Any, index: int) -> dict[str, 
                 f"logical-conversation-cluster_{index:020d}"
             ),
             "projection_digest": sha256_text(f"projection-{index}"),
+            "governance_slice_id": (
+                f"window-governance-slice-{index}"
+            ),
+            "origin_window_id_hash": f"detached-window-{index}",
+            "work_episode_ref": f"work-episode-{index}",
         }
     )
     return value
@@ -1534,13 +1577,38 @@ def test_admission_runs_three_disjoint_bounded_packs_concurrently(
     assert all(int(tokens) <= 18_000 for _state, tokens in reservations)
 
 
-def test_due_drain_runs_independent_deep_projections_concurrently(
+def test_due_drain_serializes_projections_for_same_user_candidates(
     tmp_path: Path,
 ) -> None:
     engine, _repository, _runtime, _llm, identity, workspace = make_engine(
         tmp_path
     )
-    llm = ConcurrentDeepLLM()
+    class SlowDeepLLM(MultiAnchorLLM):
+        def deep_extract(
+            self,
+            payload: dict[str, Any],
+            *,
+            max_completion_tokens: int,
+        ) -> dict[str, Any]:
+            with deep_lock:
+                active_deep[0] += 1
+                max_active_deep[0] = max(
+                    max_active_deep[0], active_deep[0]
+                )
+            try:
+                time.sleep(0.2)
+                return super().deep_extract(
+                    payload,
+                    max_completion_tokens=max_completion_tokens,
+                )
+            finally:
+                with deep_lock:
+                    active_deep[0] -= 1
+
+    deep_lock = threading.Lock()
+    active_deep = [0]
+    max_active_deep = [0]
+    llm = SlowDeepLLM()
     engine.llm = llm  # type: ignore[assignment]
     pending = [
         numbered_projection(identity, workspace, 20_000 + index)
@@ -1582,11 +1650,14 @@ def test_due_drain_runs_independent_deep_projections_concurrently(
         LocalPolicies(upload_enabled=False, distill_enabled=True),
     )
 
-    assert result["summary"]["processed"] == 3
+    assert result["summary"]["processed"] >= 1
+    assert (
+        result["summary"]["processed"]
+        + result["summary"]["continuations"]
+    ) == 3
     assert result["summary"]["deferred"] == 0
-    assert llm.deep_calls == 3
-    assert llm.max_active == 3
-    assert len(runtime.commits) == 3
+    assert max_active_deep[0] == 1
+    assert len(runtime.commits) == result["summary"]["processed"]
 
 
 def test_different_wording_aggregates_through_controlled_candidate_ref(
@@ -2282,6 +2353,42 @@ def test_history_triage_provider_slot_shortage_is_continuation_not_failure(
     assert runtime.triage_continuations[0]["retry_at"]
 
 
+def test_user_history_triage_releases_claims_when_foreground_preempts(
+    tmp_path: Path,
+) -> None:
+    engine, _repository, _runtime, _llm, identity, workspace = make_engine(
+        tmp_path
+    )
+    runtime = FakeConversationRuntime()
+    runtime.triage_items = [
+        {
+            "binding_id": "history-preempted",
+            "preview_digest": "digest",
+            "preview": {},
+            "lease_token": "lease",
+            "triage_attempts": 1,
+        }
+    ]
+    engine.conversation_runtime = runtime
+    engine.llm = MultiAnchorLLM()  # type: ignore[assignment]
+
+    with pytest.raises(LeaseLostError, match="window_operation_active"):
+        engine._drain_history_triage_batch(
+            identity,
+            workspace,
+            execution_guard=lambda: (_ for _ in ()).throw(
+                LeaseLostError("window_operation_active")
+            ),
+        )
+
+    assert len(runtime.triage_commits) == 0
+    assert len(runtime.triage_continuations) == 1
+    assert runtime.triage_continuations[0]["binding_id"] == (
+        "history-preempted"
+    )
+    assert runtime.triage_continuations[0]["retry_at"]
+
+
 def test_due_drain_treats_short_start_window_as_continuation(
     tmp_path: Path,
 ) -> None:
@@ -2399,6 +2506,59 @@ def test_multi_anchor_window_uses_one_triage_and_one_deep_call(tmp_path: Path) -
     admissions = engine.store.find_admissions_by_source_projection(value["projection_digest"])
     assert {item["status"] for item in admissions} == {"admitted_work_candidate", "rejected"}
     assert any(item["reason"] == "private_life_content" for item in admissions)
+
+
+def test_partial_deep_admission_omission_is_retried_as_its_own_subunit(
+    tmp_path: Path,
+) -> None:
+    engine, repository, _runtime, _llm, identity, workspace = make_engine(
+        tmp_path
+    )
+    llm = PartialAdmissionOmissionLLM()
+    engine.llm = llm
+    value = projection(identity, workspace)
+    principal = AuthenticatedPrincipal.from_identity(identity)
+    prepared = engine._prepare_batch_admissions(
+        [value],
+        principal=principal,
+        workspace=workspace,
+        cycle_id="partial-omission-admission",
+    )
+    decisions = prepared[value["projection_digest"]]
+
+    with pytest.raises(
+        UserDistillationContinuationRequired,
+        match="deep_subunits_pending",
+    ):
+        engine.process_projection(
+            value,
+            principal=principal,
+            workspace=workspace,
+            policies=LocalPolicies(upload_enabled=False),
+            cycle_id="partial-omission-deep-a",
+            prepared_decisions=decisions,
+        )
+    effects = engine.store.list_llm_effects_for_processing_unit(
+        value["processing_unit_id"],
+        owner_user_id=principal.user_id,
+        operation="deep_extraction",
+    )
+    assert len(effects) == 1
+    assert len(effects[0]["result"]["covered_anchor_ids"]) == 1
+
+    result = engine.process_projection(
+        value,
+        principal=principal,
+        workspace=workspace,
+        policies=LocalPolicies(upload_enabled=False),
+        cycle_id="partial-omission-deep-b",
+        prepared_decisions=decisions,
+    )
+
+    assert result["status"] == "formal_cards_created"
+    assert llm.deep_calls == 2
+    assert len(result["cards"]) == 2
+    assert len(repository.list_assets("user_distillation")) == 2
 
 
 def test_invalid_optional_deep_relation_does_not_retry_valid_cards(
@@ -2798,12 +2958,28 @@ def test_hook_policy_does_not_disable_window_runtime_silence_event(
         policies,
     )
     silence_result = engine.run_event(
-        ContextEvent(
-            actor_user_id=identity.user_id,
-            action="agent_window_long_silence_observed",
-            source="sidecar_window_activity_tracker",
-            workspace_path=workspace.root_path,
-        ),
+            ContextEvent(
+                actor_user_id=identity.user_id,
+                action="agent_window_long_silence_observed",
+                source="sidecar_window_activity_tracker",
+                workspace_path=workspace.root_path,
+                payload={
+                    "workspace_id": workspace.workspace_id,
+                    "window_episode_id": "window-episode-current",
+                    "window_id_hash": "window-current",
+                    "window_identity_reliable": True,
+                    "inbox_ref_id": "",
+                    "inbox_high_watermark": 0,
+                    "conversation_slice_available": False,
+                    "silence_seconds": 600,
+                    "threshold_seconds": 600,
+                    "repeat_interval_seconds": 600,
+                    "silence_period_id_hash": "silence-period-current",
+                    "repeat_index": 0,
+                    "active_operation_count": 0,
+                    "activity_generation": 1,
+                },
+            ),
         identity,
         workspace,
         policies,
@@ -3579,6 +3755,269 @@ def test_partial_admission_shards_replay_after_settlement_crash_without_recall(
     assert effects
     assert {state for state, _payload in effects} == {"compacted"}
     assert {payload for _state, payload in effects} == {"{}"}
+
+
+def test_user_projection_preemption_releases_only_resumed_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, _repository, runtime, _llm, identity, workspace = make_engine(
+        tmp_path
+    )
+    processed_origins: list[str] = []
+
+    def process_origin(batch, **value):
+        value["execution_guard"]()
+        processed_origins.append(str(batch[0]["origin_window_id_hash"]))
+        return {
+            "status": "ok",
+            "processed": [str(batch[0]["processing_unit_id"])],
+            "deferred": [],
+            "continuations": [],
+            "failed": [],
+        }
+
+    monkeypatch.setattr(
+        engine,
+        "_process_origin_projection_batch",
+        process_origin,
+    )
+    exact_checks: list[str] = []
+
+    def authority_guard(*, origin_window_id_hash: str = "") -> None:
+        if origin_window_id_hash:
+            exact_checks.append(origin_window_id_hash)
+        if origin_window_id_hash == "window-a":
+            raise LeaseLostError("origin_window_became_active")
+
+    batch = [
+        {
+            "processing_unit_id": "unit-a",
+            "lease_token": "lease-a",
+            "activity_generation": 2,
+            "origin_window_id_hash": "window-a",
+        },
+        {
+            "processing_unit_id": "unit-b",
+            "lease_token": "lease-b",
+            "activity_generation": 3,
+            "origin_window_id_hash": "window-b",
+        },
+        {
+            "processing_unit_id": "unit-history",
+            "lease_token": "lease-history",
+            "activity_generation": 0,
+            "origin_window_id_hash": "window-active-but-conservative",
+        },
+    ]
+
+    result = engine._process_claimed_projection_batch(
+        batch,
+        principal=AuthenticatedPrincipal.from_identity(identity),
+        workspace=workspace,
+        policies=LocalPolicies(),
+        cycle_id="window-authority-cycle",
+        execution_guard=authority_guard,
+    )
+
+    assert [
+        [str(item["processing_unit_id"]) for item in release["projections"]]
+        for release in runtime.releases
+    ] == [["unit-a"]]
+    assert processed_origins == ["window-b", "window-active-but-conservative"]
+    assert exact_checks == ["window-a", "window-b"]
+    assert result["released"][0]["processing_unit_id"] == "unit-a"
+    assert result["processed"] == ["unit-b", "unit-history"]
+
+
+def test_user_history_triage_forwards_window_selectors(
+    tmp_path: Path,
+) -> None:
+    engine, _repository, _runtime, _llm, identity, workspace = make_engine(
+        tmp_path
+    )
+
+    class SelectorRuntime(FakeConversationRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.queries: list[tuple[str, dict[str, Any]]] = []
+
+        def due_history_triage_work(self, **value: Any) -> dict[str, Any]:
+            self.queries.append(("due", value))
+            return {"status": "due", "due_count": 1, "pending_count": 1}
+
+        def claim_history_triage_batch(self, **value: Any) -> list[dict[str, Any]]:
+            self.queries.append(("claim", value))
+            return []
+
+    runtime = SelectorRuntime()
+    engine.conversation_runtime = runtime
+    result = engine._drain_history_triage_batch(
+        identity,
+        workspace,
+        execution_guard=lambda **_kwargs: None,
+        origin_window_id_hash="window-b",
+        excluded_origin_window_id_hashes=("window-a",),
+    )
+
+    assert result["reason"] == "history_triage_claim_race"
+    assert [kind for kind, _value in runtime.queries] == ["due", "claim"]
+    assert all(
+        value["origin_window_id_hash"] == "window-b"
+        and value["excluded_origin_window_id_hashes"] == ("window-a",)
+        for _kind, value in runtime.queries
+    )
+
+
+def test_user_history_triage_releases_only_window_resumed_after_llm(
+    tmp_path: Path,
+) -> None:
+    engine, _repository, runtime, _llm, identity, workspace = make_engine(tmp_path)
+    resumed_after_llm = False
+
+    class ResumingTriageLLM(MultiAnchorLLM):
+        def triage_history_windows(
+            self,
+            windows: list[dict[str, Any]],
+        ) -> list[dict[str, str]]:
+            nonlocal resumed_after_llm
+            if any(item["binding_id"] == "binding-a" for item in windows):
+                resumed_after_llm = True
+            return super().triage_history_windows(windows)
+
+    engine.llm = ResumingTriageLLM()
+    runtime.triage_items = [
+        {
+            "binding_id": "binding-a",
+            "preview_digest": "digest-a",
+            "preview": {},
+            "lease_token": "lease-a",
+            "activity_generation": 2,
+            "origin_window_id_hash": "window-a",
+        },
+        {
+            "binding_id": "binding-b",
+            "preview_digest": "digest-b",
+            "preview": {},
+            "lease_token": "lease-b",
+            "activity_generation": 3,
+            "origin_window_id_hash": "window-b",
+        },
+        {
+            "binding_id": "binding-history",
+            "preview_digest": "digest-history",
+            "preview": {},
+            "lease_token": "lease-history",
+            "activity_generation": 0,
+            "origin_window_id_hash": "window-a",
+        },
+    ]
+    exact_checks: list[str] = []
+
+    def authority_guard(*, origin_window_id_hash: str = "") -> None:
+        if not origin_window_id_hash:
+            return
+        exact_checks.append(origin_window_id_hash)
+        if resumed_after_llm and origin_window_id_hash == "window-a":
+            raise LeaseLostError("origin_window_became_active")
+
+    result = engine._drain_history_triage_batch(
+        identity,
+        workspace,
+        execution_guard=authority_guard,
+    )
+
+    assert [item["binding_id"] for item in runtime.triage_continuations] == [
+        "binding-a"
+    ]
+    assert [item["binding_id"] for item in runtime.triage_commits] == [
+        "binding-b",
+        "binding-history",
+    ]
+    assert exact_checks.count("window-a") == 2
+    assert exact_checks.count("window-b") == 2
+    assert result["released"] == [
+        {
+            "binding_id": "binding-a",
+            "origin_window_id_hash": "window-a",
+        }
+    ]
+    assert [item["binding_id"] for item in result["processed"]] == [
+        "binding-b",
+        "binding-history",
+    ]
+
+
+def test_user_card_lease_keys_converge_different_candidates_on_same_resource(
+    tmp_path: Path,
+) -> None:
+    engine, _repository, _runtime, _llm, identity, workspace = make_engine(
+        tmp_path
+    )
+    value = projection(identity, workspace)
+    decisions = engine._prepare_batch_admissions(
+        [value],
+        principal=AuthenticatedPrincipal.from_identity(identity),
+        workspace=workspace,
+        cycle_id="card-key-cycle",
+    )[value["projection_digest"]]
+    admitted = next(item for item in decisions if item.card_types)
+    sibling = deepcopy(admitted)
+    sibling.knowledge_candidate_ref = "knowledge-candidate-sibling"
+    existing = [{"local_resource_id": "local-user-card-a"}]
+
+    first_keys = user_card_convergence_semantic_keys([admitted], existing)
+    second_keys = user_card_convergence_semantic_keys([sibling], existing)
+
+    assert "card-resource:local-user-card-a" in first_keys
+    assert "card-resource:local-user-card-a" in second_keys
+
+
+def test_user_evidence_uses_work_episode_across_governance_slices(
+    tmp_path: Path,
+) -> None:
+    engine, _repository, _runtime, _llm, identity, workspace = make_engine(
+        tmp_path
+    )
+    principal = AuthenticatedPrincipal.from_identity(identity)
+    first_projection = projection(identity, workspace)
+    decisions = engine._prepare_batch_admissions(
+        [first_projection],
+        principal=principal,
+        workspace=workspace,
+        cycle_id="episode-boundary-cycle",
+    )[first_projection["projection_digest"]]
+    admitted = next(item for item in decisions if item.card_types)
+    second_projection = dict(first_projection)
+    second_projection.update(
+        {
+            "processing_unit_id": "processing-unit-second-slice",
+            "projection_digest": sha256_text("projection-second-slice"),
+            "content_digest": sha256_text("content-second-slice"),
+            "cursor_range": "4:6",
+            "cursor_upper_bound": 6,
+            "governance_slice_id": "window-governance-slice-second",
+        }
+    )
+    engine.store.begin_processing_unit(
+        str(second_projection["processing_unit_id"]),
+        owner_user_id=principal.user_id,
+        projection_digest=str(second_projection["projection_digest"]),
+    )
+    engine.store.start_processing_attempt(
+        str(second_projection["processing_unit_id"]),
+        owner_user_id=principal.user_id,
+    )
+
+    first_claims = engine._commit_evidence(admitted, first_projection, principal)
+    second_claims = engine._commit_evidence(admitted, second_projection, principal)
+
+    assert {
+        item.episode_boundary_ref for item in [*first_claims, *second_claims]
+    } == {"work-episode-a"}
+    assert len(
+        {item.episode_id for item in [*first_claims, *second_claims]}
+    ) == 1
 
 
 def test_maximum_legal_projection_deep_shards_converge_without_loss(

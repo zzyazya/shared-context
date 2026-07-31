@@ -489,15 +489,33 @@ class UserKnowledgeControlPlane:
                 canonical_id = str(target.get("canonical_resource_id", ""))
                 if not canonical_id:
                     raise ValueError("canonical_target_required")
-                exact_revision = int(command.get("expected_revision", 0) or 0)
+                manifest = self._owned_user_canonical_manifest(
+                    principal,
+                    canonical_id,
+                )
+                expected_revision = int(
+                    command.get("expected_revision", 0) or 0
+                )
+                expected_hash = str(
+                    command.get("expected_content_hash", "")
+                )
+                exact_revision, scope_ref, grant_id = (
+                    self._owned_user_review_coordinates(
+                        canonical_id,
+                        manifest,
+                        expected_revision=expected_revision,
+                        expected_content_hash=expected_hash,
+                    )
+                )
                 reviewed = self.repository.read(
                     principal,
                     canonical_id,
-                    exact_revision=exact_revision if exact_revision > 0 else None,
-                    requested_head="" if exact_revision > 0 else "latest_owner",
+                    exact_revision=exact_revision,
+                    requested_head="",
+                    scope_ref=scope_ref,
+                    grant_id=grant_id,
                     operation="full_text",
                 )
-                expected_hash = str(command.get("expected_content_hash", ""))
                 if expected_hash and reviewed.get("content_hash") != expected_hash:
                     raise UserControlConflict("review_exact_revision_conflict")
                 durable = self._complete(
@@ -587,14 +605,41 @@ class UserKnowledgeControlPlane:
         ):
             raise UserControlConflict("owner_review_selector_invalid")
         try:
+            manifest = self._owned_user_canonical_manifest(
+                principal,
+                canonical_id,
+            )
+            selected_revision, scope_ref, grant_id = (
+                self._owned_user_review_coordinates(
+                    canonical_id,
+                    manifest,
+                    expected_revision=exact_revision,
+                    expected_content_hash=content_hash,
+                )
+            )
             reviewed = self.repository.read(
                 principal,
                 canonical_id,
-                exact_revision=exact_revision,
+                exact_revision=selected_revision,
+                scope_ref=scope_ref,
+                grant_id=grant_id,
                 operation="full_text",
             )
+            metadata = self.repository.get_revision_metadata(
+                canonical_id,
+                selected_revision,
+            )
+            access = self.repository.get_revision_access(
+                canonical_id,
+                selected_revision,
+            )
+            if not metadata or not access:
+                raise UserControlConflict(
+                    "owner_review_revision_facts_missing"
+                )
         except (
             FileNotFoundError,
+            PermissionError,
             GeneratedAssetAuthorizationError,
             GeneratedAssetConflictError,
             GovernanceAuthorizationError,
@@ -612,6 +657,23 @@ class UserKnowledgeControlPlane:
             **value,
             "review": {
                 **reviewed,
+                "revision_card_manifest": (
+                    owner_correction_manifest(
+                        metadata.get("revision_manifest_snapshot", {})
+                    )
+                ),
+                "owner_user_id": str(
+                    manifest.get("owner_user_id", "")
+                ),
+                "resource_type": str(
+                    manifest.get("resource_type", "")
+                ),
+                "confirmation_state": str(
+                    access.get("confirmation_state", "inferred")
+                ),
+                "maintenance_state": str(
+                    manifest.get("maintenance_state", "clean")
+                ),
                 "manifest": self.repository.get_manifest(canonical_id),
                 "heads": self.repository.get_heads(canonical_id),
             },
@@ -627,6 +689,7 @@ class UserKnowledgeControlPlane:
         canonical_id = str(target.get("canonical_resource_id", ""))
         if not canonical_id:
             raise ValueError("canonical_target_required")
+        self._owned_user_canonical_manifest(principal, canonical_id)
         internal = {
             "command_id": stable_id("generated-control", f"{command['command_id']}:{operation}"),
             "route_scope": "user_distillation",
@@ -639,6 +702,61 @@ class UserKnowledgeControlPlane:
         }
         internal["command_payload_hash"] = generated_command_payload_hash(internal)
         return self.repository.apply_control_transition(principal, internal)
+
+    def _owned_user_canonical_manifest(
+        self,
+        principal: AuthenticatedPrincipal,
+        canonical_id: str,
+    ) -> dict[str, Any]:
+        manifest = self.repository.get_manifest(canonical_id)
+        if not manifest:
+            raise FileNotFoundError("canonical_generated_asset_not_found")
+        partition = dict(manifest.get("acl_partition", {}))
+        if (
+            manifest.get("route_scope") != "user_distillation"
+            or manifest.get("owner_user_id") != principal.user_id
+            or partition.get("kind") != "project"
+            or not partition.get("scope_ref")
+        ):
+            raise PermissionError("canonical_user_knowledge_owner_required")
+        return dict(manifest)
+
+    def _owned_user_review_coordinates(
+        self,
+        canonical_id: str,
+        manifest: Mapping[str, Any],
+        *,
+        expected_revision: int,
+        expected_content_hash: str,
+    ) -> tuple[int, str, str]:
+        partition = dict(manifest.get("acl_partition", {}))
+        scope_ref = str(partition.get("scope_ref", ""))
+        heads = self.repository.get_heads(canonical_id)
+        candidates: list[tuple[int, str, str]] = []
+        for grant_id, raw in dict(heads.get("latest_shared", {})).items():
+            grant = dict(raw) if isinstance(raw, Mapping) else {}
+            revision = int(grant.get("canonical_revision", 0) or 0)
+            content_hash = str(grant.get("canonical_content_hash", ""))
+            if (
+                grant.get("scope_ref") != scope_ref
+                or grant.get("state") not in {"active", "needs_refresh"}
+                or revision < 1
+                or not _is_sha256_digest(content_hash)
+            ):
+                continue
+            if expected_revision and revision != expected_revision:
+                continue
+            if expected_content_hash and content_hash != expected_content_hash:
+                continue
+            candidates.append((revision, str(grant_id), content_hash))
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+        if not candidates:
+            raise FileNotFoundError("canonical_user_knowledge_revision_not_found")
+        selected_revision = candidates[0][0]
+        same_revision = [item for item in candidates if item[0] == selected_revision]
+        if len(same_revision) != 1:
+            raise UserControlConflict("canonical_user_knowledge_grant_conflict")
+        return selected_revision, scope_ref, same_revision[0][1]
 
     def _begin_delete(
         self,
@@ -1117,18 +1235,10 @@ class UserKnowledgeControlPlane:
                 raise ValueError(
                     "delete_evidence_canonical_control_cas_incomplete"
                 )
-            manifest = self.repository.get_manifest(canonical_id)
-            if not manifest:
-                raise FileNotFoundError("canonical_generated_asset_not_found")
-            partition = dict(manifest.get("acl_partition", {}))
-            if (
-                manifest.get("route_scope") != "user_distillation"
-                or partition.get("kind") != "owner_private"
-                or partition.get("owner_user_id") != principal.user_id
-            ):
-                raise PermissionError(
-                    "delete_evidence_canonical_owner_required"
-                )
+            manifest = self._owned_user_canonical_manifest(
+                principal,
+                canonical_id,
+            )
             if manifest.get("lifecycle_status", "active") != "active":
                 raise UserControlConflict(
                     "delete_evidence_canonical_card_inactive"
@@ -1153,16 +1263,17 @@ class UserKnowledgeControlPlane:
                 raise UserControlConflict(
                     "delete_evidence_canonical_revision_conflict"
                 )
-            latest_owner = dict(heads.get("latest_owner") or {})
-            if (
-                int(latest_owner.get("canonical_revision", 0) or 0)
-                != exact_revision
-                or str(latest_owner.get("canonical_content_hash", ""))
-                != exact_hash
-            ):
-                raise UserControlConflict(
-                    "delete_evidence_canonical_latest_owner_conflict"
+            try:
+                self._owned_user_review_coordinates(
+                    canonical_id,
+                    manifest,
+                    expected_revision=exact_revision,
+                    expected_content_hash=exact_hash,
                 )
+            except FileNotFoundError as exc:
+                raise UserControlConflict(
+                    "delete_evidence_canonical_current_grant_conflict"
+                ) from exc
             attestations = [
                 dict(item)
                 for item in manifest.get("evidence_attestations", [])
@@ -1727,6 +1838,62 @@ def _is_sha256_digest(value: str) -> bool:
         and value.startswith("sha256:")
         and all(character in "0123456789abcdef" for character in value[7:])
     )
+
+
+def owner_correction_manifest(value: Any) -> dict[str, Any]:
+    """Project the immutable Route 3 fields needed for a local correction."""
+
+    if not isinstance(value, Mapping):
+        raise UserControlConflict(
+            "owner_review_revision_manifest_snapshot_missing"
+        )
+    scalar_fields = (
+        "route_scope",
+        "resource_type",
+        "owner_user_id",
+        "title",
+        "summary",
+        "person_specific_delta",
+        "work_domain",
+        "candidate_anchor",
+        "claim_basis",
+        "confirmation_state",
+        "maintenance_state",
+        "lifecycle_status",
+    )
+    array_fields = (
+        "domain_tags",
+        "transferable_application_contexts",
+        "origin_examples",
+        "problem_types",
+        "question_types",
+        "future_use_questions",
+        "governed_scope_applications",
+        "scope_application_attestations",
+        "relation_refs",
+        "method_component_refs",
+    )
+    result = {
+        key: str(value.get(key, ""))
+        for key in scalar_fields
+        if key in value
+    }
+    for required in (
+        "governed_scope_applications",
+        "scope_application_attestations",
+    ):
+        if required not in value:
+            raise UserControlConflict(
+                f"owner_review_revision_manifest_{required}_missing"
+            )
+    for key in array_fields:
+        raw = value.get(key, [])
+        if not isinstance(raw, list):
+            raise UserControlConflict(
+                f"owner_review_revision_manifest_{key}_invalid"
+            )
+        result[key] = json.loads(json.dumps(raw, ensure_ascii=False))
+    return result
 
 
 def canonical_json(value: Any) -> str:

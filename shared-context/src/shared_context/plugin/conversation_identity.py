@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ..agent_identity import canonical_agent_name
 from ..contracts.utils import stable_id
 
 
@@ -15,14 +16,6 @@ CORRELATION_REF_PREFIXES = {
 }
 
 
-def normalize_conversation_agent(value: str) -> str:
-    normalized = str(value or "unknown").strip().lower().replace("_", "-")
-    return {
-        "claude": "claude-code",
-        "claudecode": "claude-code",
-    }.get(normalized, normalized)
-
-
 def native_transcript_ref_id(agent_name: str, path: Path) -> str:
     """Return an opaque, path-stable transcript identity.
 
@@ -33,7 +26,7 @@ def native_transcript_ref_id(agent_name: str, path: Path) -> str:
     resolved = path.expanduser().resolve()
     return stable_id(
         "transcript",
-        f"{normalize_conversation_agent(agent_name)}:{resolved}",
+        f"{canonical_agent_name(agent_name)}:{resolved}",
     )
 
 
@@ -42,7 +35,7 @@ def session_ref_id(agent_name: str, native_session_id: str) -> str:
         return ""
     return stable_id(
         "session",
-        f"{normalize_conversation_agent(agent_name)}:{native_session_id}",
+        f"{canonical_agent_name(agent_name)}:{native_session_id}",
     )
 
 
@@ -51,7 +44,7 @@ def window_ref_id(agent_name: str, native_window_id: str) -> str:
         return ""
     return stable_id(
         "window",
-        f"{normalize_conversation_agent(agent_name)}:{native_window_id}",
+        f"{canonical_agent_name(agent_name)}:{native_window_id}",
     )
 
 
@@ -84,7 +77,7 @@ def logical_conversation_cluster_ref(
         LOGICAL_CONVERSATION_CLUSTER_PREFIX,
         (
             f"logical-conversation.v1:"
-            f"{normalize_conversation_agent(agent_name)}:"
+            f"{canonical_agent_name(agent_name)}:"
             f"{basis}:{correlation_ref}"
         ),
     )

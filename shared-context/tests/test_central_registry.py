@@ -39,7 +39,7 @@ from shared_context.contracts.models import (
     WorkspaceRecord,
 )
 from shared_context.contracts.paths import ContextPaths
-from shared_context.contracts.storage import JsonStore
+from shared_context.contracts.storage import JsonStore, ProcessFileLock
 from shared_context.contracts.utils import sha256_text
 from shared_context.plugin.recommendation import RecommendationEngine
 from shared_context.plugin.sidecar import LocalSidecar
@@ -932,7 +932,9 @@ def test_central_maintenance_does_not_hold_file_lock_during_llm(monkeypatch, tmp
     lock_path = tmp_path / ".lock"
 
     def steward(_task, _payload, **_kwargs):
-        assert not lock_path.exists()
+        contender = ProcessFileLock(lock_path)
+        contender.acquire(timeout=0.0)
+        contender.release()
         return {
             "summary": "可复用的 Demo 工作流。",
             "tags": ["demo", "workflow"],
@@ -972,7 +974,10 @@ def test_central_maintenance_does_not_hold_file_lock_during_llm(monkeypatch, tmp
     assert published["status"] == "ok"
     assert maintenance["processed"][0]["status"] == "completed"
     assert json_files(team / "capabilities")
-    assert not lock_path.exists()
+    contender = ProcessFileLock(lock_path)
+    contender.acquire(timeout=0.0)
+    contender.release()
+    assert lock_path.exists()
 
 
 def test_revoke_fences_inflight_steward_decision_without_resurrection(

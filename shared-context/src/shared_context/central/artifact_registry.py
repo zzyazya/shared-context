@@ -6786,6 +6786,18 @@ def _artifact_searchable_text(
         if isinstance(raw_source_index, Mapping)
         else {}
     )
+    raw_source = projection.get("source", {})
+    source = dict(raw_source) if isinstance(raw_source, Mapping) else {}
+    raw_metadata = source.get("metadata", {})
+    source_metadata = (
+        dict(raw_metadata) if isinstance(raw_metadata, Mapping) else {}
+    )
+
+    def governance_signal(key: str, default: Any) -> Any:
+        if key in projection:
+            return projection[key]
+        return source_metadata.get(key, default)
+
     member_signals = _design_artifact_member_search_signals(projection)
     signal_fields = (
         "route_scope",
@@ -6845,19 +6857,19 @@ def _artifact_searchable_text(
             projection.get("description", ""), 4096
         ),
         _bounded_artifact_search_text(
-            projection.get("central_directory_class", ""), 128
+            governance_signal("central_directory_class", ""), 128
         ),
         _bounded_artifact_search_text(
-            projection.get("central_recommend_reason", ""), 1024
+            governance_signal("central_recommend_reason", ""), 1024
         ),
         _bounded_artifact_search_text(
-            projection.get("central_applicability", []), 2048
+            governance_signal("central_applicability", []), 2048
         ),
         _bounded_artifact_search_text(
-            projection.get("central_anti_applicability", []), 2048
+            governance_signal("central_anti_applicability", []), 2048
         ),
         _bounded_artifact_search_text(
-            projection.get("central_risk_flags", []), 1024
+            governance_signal("central_risk_flags", []), 1024
         ),
         _bounded_artifact_search_text(member_signals, 4096),
     ]
@@ -6897,11 +6909,14 @@ def _artifact_search_recall_fields(
             manifest.get("object_kind", ""),
             manifest.get("object_level", ""),
         ],
-        [content_index.get("tags", []), source_index.get("tags", [])],
-        [
-            content_index.get("intents", []),
-            source_index.get("intents", []),
-        ],
+        [content_index.get("tags", [])],
+        [source_index.get("tags", [])],
+        [content_index.get("intents", [])],
+        [source_index.get("intents", [])],
+        [content_index.get("examples", [])],
+        [source_index.get("examples", [])],
+        [content_index.get("summary", "")],
+        [source_index.get("summary", "")],
         [
             manifest.get("module_terms", []),
             manifest.get("design_object_key", ""),
@@ -6914,6 +6929,10 @@ def _artifact_search_recall_fields(
         [
             projection.get("central_directory_class", ""),
         ],
+        [projection.get("central_recommend_reason", "")],
+        [projection.get("central_applicability", [])],
+        [projection.get("central_anti_applicability", [])],
+        [projection.get("central_risk_flags", [])],
     ]
 
 

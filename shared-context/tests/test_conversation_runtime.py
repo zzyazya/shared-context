@@ -586,6 +586,550 @@ def adopt_and_reconcile(
     return adopted
 
 
+def window_long_silence_event(
+    identity: Identity,
+    workspace,
+    captured: dict[str, object],
+    *,
+    window_id_hash: str,
+    activity_generation: int = 1,
+    silence_period_id_hash: str = "silence-period-a",
+) -> ContextEvent:
+    return ContextEvent(
+        actor_user_id=identity.user_id,
+        action="agent_window_long_silence_observed",
+        source="sidecar_window_activity_tracker",
+        workspace_path=workspace.root_path,
+        payload={
+            "workspace_id": workspace.workspace_id,
+            "inbox_ref_id": str(captured["inbox_ref_id"]),
+            "inbox_high_watermark": int(
+                captured["inbox_high_watermark"]
+            ),
+            "window_id_hash": window_id_hash,
+            "window_identity_reliable": True,
+            "conversation_slice_available": True,
+            "activity_generation": activity_generation,
+            "silence_period_id_hash": silence_period_id_hash,
+            "active_operation_count": 0,
+            "raw_text_included": False,
+        },
+    )
+
+
+def test_long_silence_without_captured_slice_is_an_explicit_noop(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=AgentHistoryResolverRegistry(resolvers=[]),
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+    )
+    runtime.ensure_adoption(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        lookback_days=30,
+        policy_epoch="window-slice-v1",
+        boundary_at=workspace.enabled_at,
+    )
+    event = ContextEvent(
+        actor_user_id=identity.user_id,
+        action="agent_window_long_silence_observed",
+        source="sidecar_window_activity_tracker",
+        workspace_path=workspace.root_path,
+        payload={
+            "workspace_id": workspace.workspace_id,
+            "window_id_hash": "window-a",
+            "window_identity_reliable": True,
+            "window_episode_id": "window-episode-a",
+            "inbox_ref_id": "",
+            "inbox_high_watermark": 0,
+            "conversation_slice_available": False,
+            "activity_generation": 1,
+            "silence_period_id_hash": "silence-period-a",
+            "active_operation_count": 0,
+            "raw_text_included": False,
+        },
+    )
+
+    result = runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        governance_event=event,
+    )
+
+    assert result["status"] == "no_conversation_slice"
+    assert result["scheduled"] == 0
+    assert result["governance_mode"] == "window_slice_unavailable"
+    assert result["coverage"][0]["status"] == (
+        "no_captured_conversation_slice"
+    )
+    with sqlite3.connect(runtime.db_path) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM window_governance_slices"
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT COUNT(*) FROM projection_tasks"
+        ).fetchone()[0] == 0
+
+
+def test_long_silence_reconcile_freezes_only_the_attested_window_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    inbox = ConversationInbox(state)
+    reliable_a = {
+        "window_id_hash": "window-a",
+        "session_id_hash": "session-a",
+        "window_identity_reliable": True,
+        "session_identity_reliable": True,
+    }
+    reliable_b = {
+        "window_id_hash": "window-b",
+        "session_id_hash": "session-b",
+        "window_identity_reliable": True,
+        "session_identity_reliable": True,
+    }
+    captured_a = inbox.capture(
+        "codex",
+        "beforeSubmitPrompt",
+        {"prompt": "窗口 A 的可复用方法", "turn_id": "turn-a"},
+        workspace,
+        reliable_a,
+        identity,
+    )
+    captured_b = inbox.capture(
+        "codex",
+        "beforeSubmitPrompt",
+        {"prompt": "窗口 B 仍在活跃", "turn_id": "turn-b"},
+        workspace,
+        reliable_b,
+        identity,
+    )
+    # An exact silence reconcile must not stat or read a sibling inbox.
+    inbox.path_for(str(captured_b["inbox_ref_id"])).unlink()
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=AgentHistoryResolverRegistry(resolvers=[]),
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+    )
+    runtime.ensure_adoption(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        lookback_days=30,
+        policy_epoch="window-slice-v1",
+        boundary_at=workspace.enabled_at,
+    )
+    event = window_long_silence_event(
+        identity,
+        workspace,
+        captured_a,
+        window_id_hash="window-a",
+        activity_generation=7,
+    )
+    unreliable_event = window_long_silence_event(
+        identity,
+        workspace,
+        captured_a,
+        window_id_hash="window-a",
+        activity_generation=7,
+    )
+    unreliable_event.payload["window_identity_reliable"] = False
+    with pytest.raises(
+        ValueError,
+        match="window_governance_window_identity_unreliable",
+    ):
+        runtime.reconcile(
+            route_scope="user_distillation",
+            identity=identity,
+            workspace=workspace,
+            governance_event=unreliable_event,
+        )
+
+    first = runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        governance_event=event,
+    )
+    second = runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        governance_event=event,
+    )
+
+    assert first["governance_mode"] == "window_slice"
+    assert first["sources"] == 1
+    assert first["scheduled"] == 1
+    assert first["coverage"][0]["details"]["sibling_windows_scanned"] == 0
+    assert second["scheduled"] == 0
+    assert second["governance_slice_ids"] == first["governance_slice_ids"]
+    with sqlite3.connect(runtime.db_path) as connection:
+        assert connection.execute(
+            "SELECT schema_version FROM schema_meta"
+        ).fetchone()[0] == "conversation_governance.v8"
+        assert connection.execute(
+            "SELECT COUNT(*) FROM window_governance_slices"
+        ).fetchone()[0] == 1
+        assert connection.execute(
+            "SELECT COUNT(*) FROM projection_tasks"
+        ).fetchone()[0] == 1
+
+    excluded = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+        excluded_origin_window_id_hashes=("window-a",),
+    )
+    assert excluded == []
+    assert runtime.due_projection_work(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        excluded_origin_window_id_hashes=("window-a",),
+    )["status"] == "idle"
+
+    claimed = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+        origin_window_id_hash="window-a",
+    )
+    assert len(claimed) == 1
+    projection = claimed[0]
+    assert projection["origin_window_id_hash"] == "window-a"
+    assert projection["activity_generation"] == 7
+    assert projection["cursor_upper_bound"] == 1
+    assert projection["governance_slice_id"] == first["governance_slice_ids"][0]
+    runtime.save_processing_stage(
+        route_scope="user_distillation",
+        processing_unit_id=projection["processing_unit_id"],
+        lease_token=projection["lease_token"],
+        stage_name="admission",
+        stage_payload={"status": "admitted"},
+    )
+    released = runtime.release_projection_batch(
+        route_scope="user_distillation",
+        projections=claimed,
+    )
+    assert released["released_count"] == 1
+    with sqlite3.connect(runtime.db_path) as connection:
+        assert connection.execute(
+            "SELECT status, route_stage_name, lease_token "
+            "FROM projection_tasks"
+        ).fetchone() == ("pending", "admission", "")
+
+
+def test_long_silence_projection_never_crosses_the_event_high_watermark(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    inbox = ConversationInbox(state)
+    refs = {
+        "window_id_hash": "window-a",
+        "session_id_hash": "session-a",
+        "window_identity_reliable": True,
+        "session_identity_reliable": True,
+    }
+    first_capture = inbox.capture(
+        "codex",
+        "beforeSubmitPrompt",
+        {"prompt": "第一段静默材料", "turn_id": "turn-1"},
+        workspace,
+        refs,
+        identity,
+    )
+    second_capture = inbox.capture(
+        "codex",
+        "beforeSubmitPrompt",
+        {"prompt": "事件之后才出现的材料", "turn_id": "turn-2"},
+        workspace,
+        refs,
+        identity,
+    )
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=AgentHistoryResolverRegistry(resolvers=[]),
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+    )
+    runtime.ensure_adoption(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        lookback_days=30,
+        policy_epoch="window-bound-v1",
+        boundary_at=workspace.enabled_at,
+    )
+    first_event = window_long_silence_event(
+        identity,
+        workspace,
+        first_capture,
+        window_id_hash="window-a",
+        activity_generation=1,
+        silence_period_id_hash="silence-1",
+    )
+    runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        governance_event=first_event,
+    )
+    first = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+    assert first["cursor_range"] == "1:1"
+    assert first["cursor_upper_bound"] == 1
+    assert "事件之后" not in first["text"]
+    runtime.commit_processing_unit(
+        route_scope="user_distillation",
+        processing_unit_id=first["processing_unit_id"],
+        lease_token=first["lease_token"],
+        target_receipts=[],
+    )
+    unchanged = runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        governance_event=first_event,
+    )
+    assert unchanged["scheduled"] == 0
+
+    second_event = window_long_silence_event(
+        identity,
+        workspace,
+        second_capture,
+        window_id_hash="window-a",
+        activity_generation=2,
+        silence_period_id_hash="silence-2",
+    )
+    scheduled = runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        governance_event=second_event,
+    )
+    assert scheduled["scheduled"] == 1
+    second = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+    assert second["cursor_range"] == "2:2"
+    assert second["cursor_upper_bound"] == 2
+    assert second["activity_generation"] == 2
+    assert second["governance_slice_id"] != first["governance_slice_id"]
+    assert second["work_episode_ref"] != first["work_episode_ref"]
+
+
+def test_projection_batch_release_is_atomic_for_exact_lease_tokens(
+    tmp_path: Path,
+) -> None:
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    inbox = ConversationInbox(state)
+    for suffix in ("a", "b"):
+        inbox.capture(
+            "codex",
+            "beforeSubmitPrompt",
+            {"prompt": f"窗口 {suffix} 的材料", "turn_id": f"turn-{suffix}"},
+            workspace,
+            {
+                "window_id_hash": f"window-{suffix}",
+                "session_id_hash": f"session-{suffix}",
+                "window_identity_reliable": True,
+                "session_identity_reliable": True,
+            },
+            identity,
+        )
+    runtime = ConversationGovernanceRuntime(
+        state,
+        resolvers=AgentHistoryResolverRegistry(resolvers=[]),
+        projection_profiles={"user_distillation": USER_WORK_ANCHOR_PROFILE},
+    )
+    runtime.ensure_adoption(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        lookback_days=30,
+        policy_epoch="atomic-release-v1",
+        boundary_at=workspace.enabled_at,
+    )
+    runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+    claimed = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=2,
+    )
+    assert len(claimed) == 2
+    invalid = [dict(claimed[0]), dict(claimed[1])]
+    invalid[1]["lease_token"] = "not-the-owned-token"
+    with pytest.raises(
+        ConversationLeaseConflict,
+        match="processing_unit_lease_not_owned",
+    ):
+        runtime.release_projection_batch(
+            route_scope="user_distillation",
+            projections=invalid,
+        )
+    with sqlite3.connect(runtime.db_path) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM projection_tasks WHERE status='running'"
+        ).fetchone()[0] == 2
+    assert runtime.release_projection_batch(
+        route_scope="user_distillation",
+        projections=claimed,
+    )["released_count"] == 2
+
+
+def test_history_chunks_share_one_logical_cluster_work_episode(
+    tmp_path: Path,
+) -> None:
+    _state, identity, workspace, runtime, _source = runtime_fixture(tmp_path)
+    adopt_and_reconcile(
+        runtime,
+        identity,
+        workspace,
+        policy_epoch="history-episode-v1",
+    )
+    runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+    first = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+    assert first["cursor_range"] == "1:4"
+    runtime.commit_processing_unit(
+        route_scope="user_distillation",
+        processing_unit_id=first["processing_unit_id"],
+        lease_token=first["lease_token"],
+        target_receipts=[],
+    )
+    second = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+    )[0]
+    assert second["cursor_range"] == "5:5"
+    assert second["governance_slice_id"] == first["governance_slice_id"]
+    assert second["work_episode_ref"] == first["work_episode_ref"]
+
+
+def test_history_window_exclusions_ignore_generation_zero_history(
+    tmp_path: Path,
+) -> None:
+    _state, identity, workspace, runtime, source = runtime_fixture(tmp_path)
+    source.metadata["window_identity_reliable"] = True
+    source.metadata["window_id_hash"] = "window-active"
+    runtime.ensure_adoption(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+        lookback_days=30,
+        policy_epoch="triage-window-filter-v1",
+        boundary_at=workspace.enabled_at,
+    )
+    runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+    assert runtime.due_history_triage_work(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        excluded_origin_window_id_hashes=("window-active",),
+    )["status"] == "due"
+    claimed = runtime.claim_history_triage_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+        excluded_origin_window_id_hashes=("window-active",),
+    )
+    assert len(claimed) == 1
+    assert claimed[0]["origin_window_id_hash"] == "window-active"
+    assert claimed[0]["activity_generation"] == 0
+    assert claimed[0]["work_episode_ref"].startswith("work-episode_")
+    runtime.commit_history_triage(
+        route_scope="user_distillation",
+        binding_id=claimed[0]["binding_id"],
+        lease_token=claimed[0]["lease_token"],
+        preview_digest=claimed[0]["preview_digest"],
+        decision="relevant",
+        reason="generation zero history remains detached",
+    )
+    runtime.reconcile(
+        route_scope="user_distillation",
+        identity=identity,
+        workspace=workspace,
+    )
+    assert runtime.due_projection_work(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        excluded_origin_window_id_hashes=("window-active",),
+    )["status"] == "due"
+    projections = runtime.claim_projection_batch(
+        route_scope="user_distillation",
+        owner_user_id=identity.user_id,
+        workspace_id=workspace.workspace_id,
+        limit=1,
+        excluded_origin_window_id_hashes=("window-active",),
+    )
+    assert len(projections) == 1
+    assert projections[0]["origin_window_id_hash"] == "window-active"
+    assert projections[0]["activity_generation"] == 0
+
+
 def test_zero_lookback_reactivation_uses_the_closed_adoption_boundary(
     tmp_path: Path,
 ) -> None:
@@ -834,6 +1378,7 @@ def test_logical_cluster_repair_replays_after_completion_crash_without_cross_own
         claim_basis="observed_pattern",
         cluster_id=alias_subject,
         episode_id="subject-hmac:owner-b-episode",
+        episode_boundary_ref="safe-slice-owner-b",
         episode_slice_ref="safe-slice-owner-b",
         source_ref_id="source-owner-b",
         source_generation=1,
@@ -1336,6 +1881,7 @@ def test_progress_ten_thousand_message_history_uses_one_bounded_preview_unit(
         lease_token=triage[0]["lease_token"],
         preview_digest=triage[0]["preview_digest"],
         decision="relevant",
+        work_package_affinity_ids=["work-package-a"],
         reason="sampled owner turns may contain project progress",
     )
 
@@ -1348,6 +1894,10 @@ def test_progress_ten_thousand_message_history_uses_one_bounded_preview_unit(
         ).fetchall()
     assert [(row[0], row[1], row[2]) for row in rows] == [
         (0, 10_000, "pending"),
+    ]
+    projection = json.loads(rows[0][3])
+    assert projection["coverage"]["work_package_affinity_ids"] == [
+        "work-package-a"
     ]
 
     claimed = runtime.claim_projection_batch(
@@ -1821,6 +2371,7 @@ def test_progress_long_owner_after_context_is_truncated_but_not_dropped(
         lease_token=triage["lease_token"],
         preview_digest=triage["preview_digest"],
         decision=decision,
+        work_package_affinity_ids=["work-package-a"],
         reason="long owner evidence remains eligible",
     )
     assert committed["status"] == "relevant"
@@ -1908,6 +2459,7 @@ def test_progress_relevant_history_with_agent_report_is_projected(
         lease_token=triage["lease_token"],
         preview_digest=triage["preview_digest"],
         decision="uncertain",
+        work_package_affinity_ids=["work-package-a"],
         reason="context cannot establish owner evidence",
     )
 
@@ -4215,7 +4767,6 @@ def test_route_scoped_cursor_lease_receipts_and_locator_vault(tmp_path: Path) ->
             (projection["processing_unit_id"],),
         ).fetchone()
     assert completed == ("completed", "{}")
-    runtime.reconcile(route_scope="user_distillation", identity=identity, workspace=workspace)
     second = runtime.claim_projection_batch(
         route_scope="user_distillation",
         owner_user_id=identity.user_id,
@@ -5472,6 +6023,7 @@ def repeated_evidence_claim(index: int, cluster_id: str) -> EvidenceClaim:
         claim_basis="observed_pattern",
         cluster_id=cluster_id,
         episode_id=f"episode-{index}",
+        episode_boundary_ref=f"episode-boundary-{index}",
         episode_slice_ref=f"safe-slice-{index}",
         source_ref_id=f"source-{index}",
         source_generation=1,
@@ -5491,6 +6043,7 @@ def persisted_projection_claim(
     claim_id: str,
 ) -> EvidenceClaim:
     safe_slice_ref = "safe-slice-owner-work-unit"
+    episode_boundary_ref = safe_slice_ref
     cluster_id = store.evidence_subject_ref(
         owner_user_id="gz1001",
         subject_kind="evidence_cluster",
@@ -5515,10 +6068,11 @@ def persisted_projection_claim(
         episode_id=store.evidence_subject_ref(
             owner_user_id="gz1001",
             subject_kind="work_episode",
-            semantic_value=(
-                f"{cluster_id}:{safe_slice_ref}"
+                semantic_value=(
+                    f"{cluster_id}:{episode_boundary_ref}"
+                ),
             ),
-        ),
+        episode_boundary_ref=episode_boundary_ref,
         episode_slice_ref=safe_slice_ref,
         source_ref_id=str(projection["source_ref_id"]),
         source_generation=int(projection["source_generation"]),

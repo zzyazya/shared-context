@@ -969,6 +969,7 @@ def validate_deep_cards_batch(
     existing_card_candidates: list[dict[str, Any]] | None = None,
     allowed_relation_targets: set[str] | None = None,
     semantic_rejections: list[dict[str, str]] | None = None,
+    accepted_anchor_ids: set[str] | None = None,
     allow_empty_after_safety: bool = False,
 ) -> list[KnowledgeCardDraft]:
     validate_user_llm_output_limits(raw, task="deep")
@@ -1039,6 +1040,8 @@ def validate_deep_cards_batch(
             )
         unique_key = (resource_type, candidate_identity)
         if unique_key in seen:
+            if accepted_anchor_ids is not None:
+                accepted_anchor_ids.add(anchor_id)
             continue
         seen.add(unique_key)
         title = clean_string(item.get("title"))[:160]
@@ -1149,6 +1152,8 @@ def validate_deep_cards_batch(
             continue
         card.validate()
         results.append(card)
+        if accepted_anchor_ids is not None:
+            accepted_anchor_ids.add(anchor_id)
     if not results:
         if allow_empty_after_safety and (
             semantic_rejections or not cards_raw

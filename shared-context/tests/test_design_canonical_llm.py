@@ -31,6 +31,7 @@ from shared_context.central.design_strategy import (
 )
 from shared_context.plugin.generated_assets import proposal_payload_hash
 from shared_context.central.steward_llm import CentralStewardLLMUnavailable
+from shared_context.central.steward_llm import CentralStewardLLMInvalidResponse
 
 
 def test_generated_proposal_lease_tracks_canonical_timeout(
@@ -104,7 +105,8 @@ def _proposal(
         "object_aliases": [],
         "binding_evidence_hashes": [evidence_hash],
         "source_workspace_ids": [],
-        "source_window_hashes": [],
+        "source_refs": [],
+        "source_episode_refs": [],
         "artifact_refs": ["docs/workflow.md"],
         "artifact_members": [
             {
@@ -312,7 +314,7 @@ def test_deterministic_generated_proposal_error_fails_once(
     assert calls == ["called"]
 
 
-def test_generated_provider_failure_stops_after_five_consecutive_attempts(
+def test_generated_provider_failure_remains_retryable_after_five_attempts(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -369,11 +371,81 @@ def test_generated_provider_failure_stops_after_five_consecutive_attempts(
         proposal_payload_hash=value["proposal_payload_hash"],
     )
 
-    assert result["generated"]["design_thinking"]["failed"] == 1
+    assert result["generated"]["design_thinking"]["retryable"] == 1
+    assert result["generated"]["design_thinking"]["failed"] == 0
     assert status is not None
-    assert status["phase"] == "failed"
+    assert status["phase"] == "retryable"
     assert status["attempts"] == 5
     assert len(status["recent_errors"]) == 5
+
+
+def test_generated_invalid_llm_response_remains_durable_retryable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    credentials = EndpointCredentialRegistry(paths)
+    principal = credentials.register(
+        endpoint_id="e1",
+        user_id="gz1001",
+        team_id="team",
+        endpoint_secret="secret-e1",
+    )
+    control = CentralGovernanceControlPlane(
+        paths,
+        endpoint_credentials=credentials,
+    )
+    value = _proposal(
+        proposal_id="invalid-response-retryable",
+        content="# Provider invalid output\n\nKeep the proposal durable.",
+        local_revision=1,
+        owner_user_id=principal.user_id,
+        origin_endpoint_id=principal.endpoint_id,
+    )
+    value["route_payload"]["manifest"]["artifact_refs"] = []
+    value["route_payload"]["manifest"]["artifact_members"] = []
+    value["proposal_payload_hash"] = proposal_payload_hash(value)
+    control.proposal_engine.submit(principal, value)
+    for attempt in range(3):
+        claimed = control.proposal_engine.claim(
+            "design_thinking",
+            f"invalid-setup-{attempt}",
+            limit=1,
+            now_epoch=2_000 + attempt,
+        )[0]
+        control.proposal_engine.mark_retryable(
+            "design_thinking",
+            value["proposal_id"],
+            lease_token=claimed["status"]["lease_token"],
+            error="CentralStewardLLMInvalidResponse:chat_completion_choice_required",
+            retry_after_epoch=0,
+        )
+    monkeypatch.setattr(
+        control.proposal_engine,
+        "process",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            CentralStewardLLMInvalidResponse(
+                "chat_completion_choice_required"
+            )
+        ),
+    )
+
+    result = control.process_llm_once(
+        limit_per_route=1,
+        max_concurrency=1,
+    )
+    status = control.proposal_engine.get_status(
+        principal,
+        route_scope="design_thinking",
+        proposal_id=value["proposal_id"],
+        proposal_payload_hash=value["proposal_payload_hash"],
+    )
+
+    assert result["generated"]["design_thinking"]["retryable"] == 1
+    assert result["generated"]["design_thinking"]["failed"] == 0
+    assert status is not None
+    assert status["phase"] == "retryable"
+    assert status["attempts"] == 4
 
 
 def test_same_partition_design_proposals_are_serialized_before_semantic_decision(
@@ -621,6 +693,119 @@ def test_design_canonical_llm_creates_then_merges_exact_current_revision(
     )
     assert exact["content"].endswith("Second endpoint evidence.\n")
     assert len(calls) == 2
+
+
+def test_governed_artifact_identity_rebind_updates_same_canonical(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    repository = CentralGeneratedAssetRepository(paths)
+    strategy = DesignGeneratedRouteStrategy(
+        CentralDesignCanonicalDecider(repository),
+        artifact_member_resolver=lambda proposal, _principal: [
+            {
+                **dict(member),
+                "artifact_ref": {
+                    "identity_kind": "canonical_artifact",
+                    "artifact_id": "cart_workflow",
+                    "artifact_view_id": "cview_workflow",
+                },
+            }
+            for member in dict(proposal["route_payload"])["manifest"][
+                "artifact_members"
+            ]
+        ],
+    )
+    engine = GeneratedProposalEngine(
+        repository,
+        {"design_thinking": strategy},
+    )
+    principal = AuthenticatedPrincipal("u1", "e1", "team")
+
+    def decide(payload: dict) -> dict:
+        current = payload["current"]
+        if current is None:
+            return {
+                "decision": "new",
+                "target_candidate_id": "",
+                "merged_content": "",
+                "normalized": {"summary": "Initial evolution"},
+                "search_projection": {},
+                "stale_base_action": "conflict",
+                "reason": "Create initial evolution.",
+            }
+        assert payload["proposal"]["change_kind"] == (
+            "artifact_identity_rebind"
+        )
+        return {
+            "decision": "evolve",
+            "target_candidate_id": current[
+                "canonical_resource_id"
+            ],
+            "merged_content": current["content"],
+            "normalized": {
+                "title": "Governed workflow framework",
+                "summary": "Initial evolution",
+            },
+            "search_projection": {},
+            "stale_base_action": "rebase",
+            "reason": "The governed current spec corrects the same object identity.",
+        }
+
+    monkeypatch.setattr(
+        "shared_context.central.design_canonical.central_design_canonical_json",
+        decide,
+    )
+    first = _process(
+        engine,
+        principal,
+        _proposal(
+            proposal_id="identity-rebind-first",
+            content="# Evolution\n\nOriginal rationale.\n",
+            local_revision=1,
+        ),
+    )
+    rebound = _proposal(
+        proposal_id="identity-rebind-second",
+        content="# Evolution\n\nOriginal rationale.\n",
+        local_revision=2,
+        canonical_resource_id=first["canonical_resource_id"],
+        base_revision=first["accepted_canonical_revision"],
+        base_hash=first["accepted_canonical_content_hash"],
+    )
+    rebound["route_payload"]["change_kind"] = (
+        "artifact_identity_rebind"
+    )
+    for target in (
+        rebound["route_payload"]["design_object"],
+        rebound["route_payload"]["manifest"],
+    ):
+        target["design_object_key"] = "governed-workflow-framework"
+        target["canonical_name"] = "Governed workflow framework"
+    rebound["proposal_payload_hash"] = proposal_payload_hash(rebound)
+
+    second = _process(engine, principal, rebound)
+    manifest = repository.get_manifest(first["canonical_resource_id"])
+
+    assert second["canonical_resource_id"] == first[
+        "canonical_resource_id"
+    ]
+    assert second["accepted_canonical_revision"] == 1
+    assert repository.get_revision_metadata(
+        first["canonical_resource_id"],
+        2,
+    ) is None
+    assert manifest is not None
+    assert manifest["design_object_key"] == (
+        "governed-workflow-framework"
+    )
+    assert manifest["canonical_name"] == (
+        "Governed workflow framework"
+    )
+    assert manifest["search_projection"]["subject"] == (
+        "Governed workflow framework"
+    )
 
 
 def test_design_decision_retries_when_target_advances_before_commit_cas(

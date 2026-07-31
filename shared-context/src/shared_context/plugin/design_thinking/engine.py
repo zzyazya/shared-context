@@ -3,12 +3,13 @@ from __future__ import annotations
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 from contextvars import copy_context
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Callable, ContextManager, Mapping, Protocol
+from typing import Any, Callable, ContextManager, Mapping, Protocol, Sequence
 
 from ...contracts.models import (
     AccessPolicy,
@@ -42,6 +43,15 @@ from ..generated_assets import (
     LocalGeneratedAssetRepository,
 )
 from ..lease_heartbeat import LeaseLostError
+from ..route_semantic_leases import (
+    RouteSemanticLeaseBusy,
+    RouteSemanticLeaseStore,
+)
+from ..route_window_partition import (
+    bind_origin_window_guard,
+    durable_origin_window_id,
+    partition_durable_work_by_origin,
+)
 from ..llm_budget import (
     LLMStartWindowInsufficient,
     assert_llm_start_window,
@@ -120,6 +130,7 @@ class ConversationGovernancePort(Protocol):
         route_scope: str,
         identity: Identity,
         workspace: WorkspaceRecord,
+        governance_event: ContextEvent | None = None,
         execution_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]: ...
 
@@ -130,6 +141,8 @@ class ConversationGovernancePort(Protocol):
         owner_user_id: str,
         workspace_id: str,
         limit: int,
+        origin_window_id_hash: str | None = None,
+        excluded_origin_window_id_hashes: Sequence[str] = (),
     ) -> list[dict[str, Any]]: ...
 
     def due_history_triage_work(
@@ -138,6 +151,8 @@ class ConversationGovernancePort(Protocol):
         route_scope: str,
         owner_user_id: str,
         workspace_id: str,
+        origin_window_id_hash: str | None = None,
+        excluded_origin_window_id_hashes: Sequence[str] = (),
     ) -> dict[str, Any]: ...
 
     def claim_history_triage_batch(
@@ -147,7 +162,17 @@ class ConversationGovernancePort(Protocol):
         owner_user_id: str,
         workspace_id: str,
         limit: int,
+        origin_window_id_hash: str | None = None,
+        excluded_origin_window_id_hashes: Sequence[str] = (),
     ) -> list[dict[str, Any]]: ...
+
+    def release_projection_batch(
+        self,
+        *,
+        route_scope: str,
+        projections: Sequence[Mapping[str, Any]],
+        reason: str = "origin_window_became_active",
+    ) -> dict[str, Any]: ...
 
     def commit_history_triage(
         self,
@@ -246,6 +271,8 @@ class ConversationGovernancePort(Protocol):
         owner_user_id: str,
         workspace_id: str,
         now_epoch: int | None = None,
+        origin_window_id_hash: str | None = None,
+        excluded_origin_window_id_hashes: Sequence[str] = (),
     ) -> dict[str, Any]: ...
 
 
@@ -292,6 +319,7 @@ class DesignThinkingRouteEngine:
     )
     durable_minimum_start_seconds = 125.0
     durable_concurrency_safe = True
+    durable_window_partition_aware = True
 
     def __init__(
         self,
@@ -312,6 +340,7 @@ class DesignThinkingRouteEngine:
         self.generated_assets = generated_assets
         self.generated_proposals = generated_proposals
         self.scope_directory = scope_directory
+        self.semantic_leases = RouteSemanticLeaseStore(state.paths)
         self.llm = llm or DesignThinkingLLM()
         self.task_batch_size = max(1, min(20, task_batch_size))
         self.history_lookback_days = max(1, min(365, int(history_lookback_days or 30)))
@@ -331,13 +360,16 @@ class DesignThinkingRouteEngine:
         workspace: WorkspaceRecord,
         policies: LocalPolicies,
         *,
-        execution_guard: Callable[[], None] | None = None,
+        execution_guard: Callable[..., None] | None = None,
     ) -> dict[str, Any]:
-        outer_guard = execution_guard or (lambda: None)
+        outer_guard = execution_guard or (lambda **_kwargs: None)
         policy_baseline = to_plain(policies)
 
-        def guard() -> None:
-            outer_guard()
+        def guard(*, origin_window_id_hash: str = "") -> None:
+            if origin_window_id_hash:
+                outer_guard(origin_window_id_hash=origin_window_id_hash)
+            else:
+                outer_guard()
             latest_workspace = self.state.find_workspace(
                 workspace_id=workspace.workspace_id
             )
@@ -363,6 +395,22 @@ class DesignThinkingRouteEngine:
             "agent_window_long_silence_observed",
         }
         direct_processing_event = event.action == "explicit_refresh"
+        governance_event = (
+            event
+            if event.action == "agent_window_long_silence_observed"
+            else None
+        )
+        governance_guard: Callable[[], None] = guard
+        if governance_event is not None:
+            governance_window_id_hash = str(
+                event.payload.get("window_id_hash", "")
+            ).strip()
+            if not governance_window_id_hash:
+                raise ValueError("window_governance_event_window_id_hash_required")
+
+            def governance_guard() -> None:
+                guard(origin_window_id_hash=governance_window_id_hash)
+
         candidate_retention = (
             self._prune_candidates(
                 retention_days=30,
@@ -427,7 +475,8 @@ class DesignThinkingRouteEngine:
                     route_scope=self.route_scope,
                     identity=identity,
                     workspace=workspace,
-                    execution_guard=guard,
+                    governance_event=governance_event,
+                    execution_guard=governance_guard,
                 )
             )
             guard()
@@ -611,12 +660,18 @@ class DesignThinkingRouteEngine:
         identity: Identity,
         workspace: WorkspaceRecord,
         *,
-        execution_guard: Callable[[], None],
+        execution_guard: Callable[..., None],
+        origin_window_id_hash: str | None = None,
+        excluded_origin_window_id_hashes: Sequence[str] = (),
     ) -> dict[str, Any]:
         due = self.conversation_runtime.due_history_triage_work(
             route_scope=self.route_scope,
             owner_user_id=identity.user_id,
             workspace_id=workspace.workspace_id,
+            origin_window_id_hash=origin_window_id_hash,
+            excluded_origin_window_id_hashes=(
+                excluded_origin_window_id_hashes
+            ),
         )
         due_count = int(due.get("due_count", 0) or 0)
         if not due_count:
@@ -633,6 +688,10 @@ class DesignThinkingRouteEngine:
                     * DESIGN_HISTORY_TRIAGE_CONCURRENCY,
                     due_count,
                 ),
+                origin_window_id_hash=origin_window_id_hash,
+                excluded_origin_window_id_hashes=(
+                    excluded_origin_window_id_hashes
+                ),
             )
             if not batch:
                 return {
@@ -641,11 +700,43 @@ class DesignThinkingRouteEngine:
                     "processed": [],
                     "reason": "history_triage_claim_race",
                 }
+            released: list[dict[str, Any]] = []
+            authority_ready: list[dict[str, Any]] = []
+            for claimed in batch:
+                try:
+                    bind_origin_window_guard(execution_guard, claimed)()
+                except LeaseLostError:
+                    # A no-argument failure is workspace/policy/detached
+                    # authority loss and must still abort the Route.  If the
+                    # detached guard remains valid, only this source window
+                    # resumed activity and its uncommitted claim is returned.
+                    execution_guard()
+                    self._release_cancelled_history_triage_batch([claimed])
+                    released.append(
+                        {
+                            "binding_id": str(claimed.get("binding_id", "")),
+                            "origin_window_id_hash": durable_origin_window_id(
+                                claimed
+                            ),
+                        }
+                    )
+                    continue
+                authority_ready.append(claimed)
+            batch = authority_ready
+            if not batch:
+                return {
+                    "status": "released",
+                    "due": due,
+                    "processed": [],
+                    "released": released,
+                    "reason": "origin_window_became_active",
+                }
             shards = [
-                batch[index : index + DESIGN_HISTORY_TRIAGE_BATCH_SIZE]
+                origin_group[index : index + DESIGN_HISTORY_TRIAGE_BATCH_SIZE]
+                for origin_group in partition_durable_work_by_origin(batch)
                 for index in range(
                     0,
-                    len(batch),
+                    len(origin_group),
                     DESIGN_HISTORY_TRIAGE_BATCH_SIZE,
                 )
             ]
@@ -699,8 +790,25 @@ class DesignThinkingRouteEngine:
                     str(item["binding_id"]): item for item in shard
                 }
                 for result in shard_results.get(shard_index, []):
-                    execution_guard()
                     claimed = claimed_by_id[str(result["binding_id"])]
+                    try:
+                        bind_origin_window_guard(execution_guard, claimed)()
+                    except LeaseLostError:
+                        execution_guard()
+                        self._release_cancelled_history_triage_batch(
+                            [claimed]
+                        )
+                        released.append(
+                            {
+                                "binding_id": str(
+                                    claimed.get("binding_id", "")
+                                ),
+                                "origin_window_id_hash": (
+                                    durable_origin_window_id(claimed)
+                                ),
+                            }
+                        )
+                        continue
                     processed.append(
                         self.conversation_runtime.commit_history_triage(
                             route_scope=self.route_scope,
@@ -721,6 +829,7 @@ class DesignThinkingRouteEngine:
                 ),
                 "due": due,
                 "processed": processed,
+                "released": released,
                 "deferred_shards": deferred,
                 "continued_shards": continued,
                 "llm_concurrency": len(shards),
@@ -733,9 +842,33 @@ class DesignThinkingRouteEngine:
                 "reason": "insufficient_history_triage_llm_start_window",
             }
         except LeaseLostError:
+            self._release_cancelled_history_triage_batch(batch)
             raise
         except Exception as exc:
             return self._defer_history_triage_batch(batch, due, exc)
+
+    def _release_cancelled_history_triage_batch(
+        self,
+        batch: list[dict[str, Any]],
+    ) -> None:
+        """Return still-owned triage claims when foreground work preempts us."""
+
+        retry_at = (
+            datetime.now(timezone.utc) + timedelta(seconds=1)
+        ).astimezone().isoformat(timespec="seconds")
+        for claimed in batch:
+            try:
+                self.conversation_runtime.continue_history_triage(
+                    route_scope=self.route_scope,
+                    binding_id=str(claimed.get("binding_id", "")),
+                    lease_token=str(claimed.get("lease_token", "")),
+                    retry_at=retry_at,
+                )
+            except Exception:
+                # A concurrently expired/reclaimed claim is already safe.
+                # Cancellation cleanup must not hide the original authority
+                # loss from the scheduler.
+                continue
 
     def _defer_history_triage_batch(
         self,
@@ -796,7 +929,10 @@ class DesignThinkingRouteEngine:
         identity: Identity,
         workspace: WorkspaceRecord,
         policies: LocalPolicies,
-        execution_guard: Callable[[], None] | None = None,
+        *,
+        execution_guard: Callable[..., None] | None = None,
+        origin_window_id_hash: str | None = None,
+        excluded_origin_window_id_hashes: Sequence[str] = (),
     ) -> dict[str, Any]:
         """Resume only already-durable work whose retry time is due.
 
@@ -806,11 +942,14 @@ class DesignThinkingRouteEngine:
         scheduler to call independently of Route event admission throttles.
         """
 
-        outer_guard = execution_guard or (lambda: None)
+        outer_guard = execution_guard or (lambda **_kwargs: None)
         policy_baseline = to_plain(policies)
 
-        def guard() -> None:
-            outer_guard()
+        def guard(*, origin_window_id_hash: str = "") -> None:
+            if origin_window_id_hash:
+                outer_guard(origin_window_id_hash=origin_window_id_hash)
+            else:
+                outer_guard()
             current_workspace = self.state.find_workspace(
                 workspace_id=workspace.workspace_id
             )
@@ -847,11 +986,19 @@ class DesignThinkingRouteEngine:
             route_scope=self.route_scope,
             owner_user_id=identity.user_id,
             workspace_id=workspace.workspace_id,
+            origin_window_id_hash=origin_window_id_hash,
+            excluded_origin_window_id_hashes=(
+                excluded_origin_window_id_hashes
+            ),
         )
         projection_due = self.conversation_runtime.due_projection_work(
             route_scope=self.route_scope,
             owner_user_id=identity.user_id,
             workspace_id=workspace.workspace_id,
+            origin_window_id_hash=origin_window_id_hash,
+            excluded_origin_window_id_hashes=(
+                excluded_origin_window_id_hashes
+            ),
         )
         artifact_due = (
             self.artifact_indexer.inbox.runnable_count(
@@ -887,6 +1034,7 @@ class DesignThinkingRouteEngine:
         deferred: list[dict[str, Any]] = []
         continuations: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
+        released: list[dict[str, Any]] = []
         triage_processed: list[dict[str, Any]] = []
         triage_deferred: list[dict[str, Any]] = []
         triage_continued: list[dict[str, Any]] = []
@@ -915,6 +1063,10 @@ class DesignThinkingRouteEngine:
                     identity,
                     workspace,
                     execution_guard=guard,
+                    origin_window_id_hash=origin_window_id_hash,
+                    excluded_origin_window_id_hashes=(
+                        excluded_origin_window_id_hashes
+                    ),
                 )
                 artifact_future = executor.submit(
                     artifact_context.run,
@@ -933,6 +1085,10 @@ class DesignThinkingRouteEngine:
                 identity,
                 workspace,
                 execution_guard=guard,
+                origin_window_id_hash=origin_window_id_hash,
+                excluded_origin_window_id_hashes=(
+                    excluded_origin_window_id_hashes
+                ),
             )
         elif initial_projection_due <= 0 and artifact_due:
             guard()
@@ -968,6 +1124,10 @@ class DesignThinkingRouteEngine:
                 route_scope=self.route_scope,
                 owner_user_id=identity.user_id,
                 workspace_id=workspace.workspace_id,
+                origin_window_id_hash=origin_window_id_hash,
+                excluded_origin_window_id_hashes=(
+                    excluded_origin_window_id_hashes
+                ),
             )
             initial_projection_due = int(
                 projection_due.get("due_count", 0) or 0
@@ -990,6 +1150,10 @@ class DesignThinkingRouteEngine:
                 owner_user_id=identity.user_id,
                 workspace_id=workspace.workspace_id,
                 limit=min(DESIGN_ADMISSION_CONCURRENCY, remaining),
+                origin_window_id_hash=origin_window_id_hash,
+                excluded_origin_window_id_hashes=(
+                    excluded_origin_window_id_hashes
+                ),
             )
             if not batch:
                 break
@@ -1004,6 +1168,7 @@ class DesignThinkingRouteEngine:
             deferred.extend(batch_result["deferred"])
             continuations.extend(batch_result["continuations"])
             failed.extend(batch_result["failed"])
+            released.extend(batch_result.get("released", []))
             remaining -= len(batch)
             if batch_result["continuations"]:
                 projection_start_deferred_reason = (
@@ -1043,11 +1208,19 @@ class DesignThinkingRouteEngine:
             route_scope=self.route_scope,
             owner_user_id=identity.user_id,
             workspace_id=workspace.workspace_id,
+            origin_window_id_hash=origin_window_id_hash,
+            excluded_origin_window_id_hashes=(
+                excluded_origin_window_id_hashes
+            ),
         )
         projections_after = self.conversation_runtime.due_projection_work(
             route_scope=self.route_scope,
             owner_user_id=identity.user_id,
             workspace_id=workspace.workspace_id,
+            origin_window_id_hash=origin_window_id_hash,
+            excluded_origin_window_id_hashes=(
+                excluded_origin_window_id_hashes
+            ),
         )
         artifact_runnable_after = (
             self.artifact_indexer.inbox.runnable_count(workspace.workspace_id)
@@ -1092,6 +1265,12 @@ class DesignThinkingRouteEngine:
                 "projections": failed,
                 "artifact_tasks": artifact_failed,
             },
+            "released": {
+                "history_triage": list(
+                    triage_result.get("released", [])
+                ),
+                "projections": released,
+            },
             "pending_projections": self.conversation_runtime.pending_count(
                 self.route_scope,
                 identity.user_id,
@@ -1113,7 +1292,109 @@ class DesignThinkingRouteEngine:
             "event_marker_written": False,
         }
 
+    def _release_origin_projection_batch(
+        self,
+        batch: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Return only still-owned claims after expected window preemption."""
+
+        released: list[dict[str, Any]] = []
+        try:
+            self.conversation_runtime.release_projection_batch(
+                route_scope=self.route_scope,
+                projections=batch,
+                reason="origin_window_became_active",
+            )
+            return [
+                {
+                    "processing_unit_id": str(
+                        item.get("processing_unit_id", "")
+                    ),
+                    "origin_window_id_hash": durable_origin_window_id(item),
+                }
+                for item in batch
+            ]
+        except Exception:
+            # A unit earlier in the same origin group may already have
+            # committed.  Retry release per unit so its siblings do not wait
+            # for lease expiry; terminal/already-reclaimed units are safe.
+            pass
+        for item in batch:
+            try:
+                self.conversation_runtime.release_projection_batch(
+                    route_scope=self.route_scope,
+                    projections=[item],
+                    reason="origin_window_became_active",
+                )
+            except Exception:
+                continue
+            released.append(
+                {
+                    "processing_unit_id": str(
+                        item.get("processing_unit_id", "")
+                    ),
+                    "origin_window_id_hash": durable_origin_window_id(item),
+                }
+            )
+        return released
+
     def _process_claimed_projection_batch(
+        self,
+        batch: list[dict[str, Any]],
+        *,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        policies: LocalPolicies,
+        execution_guard: Callable[..., None],
+    ) -> dict[str, Any]:
+        aggregate: dict[str, Any] = {
+            "processed": [],
+            "deferred": [],
+            "continuations": [],
+            "failed": [],
+            "released": [],
+            "note_maintenance_waves": 0,
+            "note_maintenance_max_concurrency": 0,
+            "stop_refill": False,
+        }
+        for origin_batch in partition_durable_work_by_origin(batch):
+            origin_guard = bind_origin_window_guard(
+                execution_guard,
+                origin_batch[0],
+            )
+            try:
+                result = self._process_origin_projection_batch(
+                    origin_batch,
+                    identity=identity,
+                    workspace=workspace,
+                    policies=policies,
+                    execution_guard=origin_guard,
+                )
+            except LeaseLostError:
+                # Preserve ordinary workspace/policy failure semantics.  If
+                # the detached authority is still valid, the precise source
+                # window alone resumed and this is expected preemption.
+                execution_guard()
+                aggregate["released"].extend(
+                    self._release_origin_projection_batch(origin_batch)
+                )
+                aggregate["stop_refill"] = True
+                continue
+            for key in ("processed", "deferred", "continuations", "failed"):
+                aggregate[key].extend(result[key])
+            aggregate["note_maintenance_waves"] += int(
+                result.get("note_maintenance_waves", 0) or 0
+            )
+            aggregate["note_maintenance_max_concurrency"] = max(
+                int(aggregate["note_maintenance_max_concurrency"]),
+                int(result.get("note_maintenance_max_concurrency", 0) or 0),
+            )
+            aggregate["stop_refill"] = bool(
+                aggregate["stop_refill"] or result.get("stop_refill")
+            )
+        return aggregate
+
+    def _process_origin_projection_batch(
         self,
         batch: list[dict[str, Any]],
         *,
@@ -1133,7 +1414,7 @@ class DesignThinkingRouteEngine:
         with self.conversation_runtime.projection_batch_lease(
             batch,
             execution_guard=execution_guard,
-        ) as projection_guard:
+        ) as projection_guard, ExitStack() as semantic_stack:
             with ThreadPoolExecutor(
                 max_workers=min(DESIGN_ADMISSION_CONCURRENCY, len(batch)),
                 thread_name_prefix="design-admission",
@@ -1237,6 +1518,68 @@ class DesignThinkingRouteEngine:
                 object_keys_by_processing_unit,
                 concurrency=DESIGN_NOTE_CONCURRENCY,
             )
+            if not ready:
+                return {
+                    "processed": processed,
+                    "deferred": deferred,
+                    "continuations": continuations,
+                    "failed": failed,
+                    "note_maintenance_waves": 0,
+                    "note_maintenance_max_concurrency": 0,
+                    "stop_refill": bool(
+                        deferred or continuations or failed
+                    ),
+                }
+            semantic_keys = sorted(
+                {
+                    key
+                    for projection in ready
+                    for key in object_keys_by_processing_unit.get(
+                        str(projection.get("processing_unit_id", "")),
+                        set(),
+                    )
+                }
+            )
+            if not semantic_keys:
+                semantic_keys = [
+                    f"processing:{projection.get('processing_unit_id', '')}"
+                    for projection in ready
+                ]
+            try:
+                semantic_guard = semantic_stack.enter_context(
+                    self.semantic_leases.lease(
+                        route_scope=self.route_scope,
+                        owner_user_id=identity.user_id,
+                        semantic_keys=semantic_keys,
+                        lease_owner=stable_id(
+                            "design_object_worker",
+                            ":".join(
+                                sorted(
+                                    str(item.get("processing_unit_id", ""))
+                                    for item in ready
+                                )
+                            ),
+                        ),
+                        execution_guard=projection_guard,
+                    )
+                )
+            except RouteSemanticLeaseBusy:
+                for projection in ready:
+                    continuations.append(
+                        self._continue_projection(
+                            projection,
+                            reason="design_object_convergence_busy",
+                        )
+                    )
+                return {
+                    "processed": processed,
+                    "deferred": deferred,
+                    "continuations": continuations,
+                    "failed": failed,
+                    "note_maintenance_waves": len(waves),
+                    "note_maintenance_max_concurrency": 0,
+                    "stop_refill": True,
+                }
             for wave in waves:
                 detection_by_processing_unit: dict[str, dict[str, Any]] = {}
                 detection_errors: dict[str, Exception] = {}
@@ -1253,7 +1596,7 @@ class DesignThinkingRouteEngine:
                             projection,
                             identity=identity,
                             workspace=workspace,
-                            execution_guard=projection_guard,
+                            execution_guard=semantic_guard,
                         )
                         future_by_id[future] = str(
                             projection.get("processing_unit_id", "")
@@ -1270,7 +1613,7 @@ class DesignThinkingRouteEngine:
                 # Provider calls above are parallel only for disjoint object
                 # identities. Effects and cursor commits remain serialized.
                 for projection in wave:
-                    projection_guard()
+                    semantic_guard()
                     processing_unit_id = str(
                         projection.get("processing_unit_id", "")
                     )
@@ -1293,7 +1636,7 @@ class DesignThinkingRouteEngine:
                                 identity=identity,
                                 workspace=workspace,
                                 policies=policies,
-                                execution_guard=projection_guard,
+                                execution_guard=semantic_guard,
                             )
                         )
                     except Exception as exc:
@@ -1349,12 +1692,65 @@ class DesignThinkingRouteEngine:
         *,
         execution_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
-        return self.artifact_indexer.process_pending(
+        result = self.artifact_indexer.process_pending(
             identity,
             workspace,
             policies,
             execution_guard=execution_guard,
         )
+        guard = execution_guard or (lambda: None)
+        scope_candidates = self._governed_scope_candidates(
+            identity,
+            workspace,
+        )
+        applier = DesignEffectApplier(
+            self.state,
+            self.generated_assets,
+            self.generated_proposals,
+            scope_candidates,
+            self.scope_directory,
+        )
+        rebindings: list[dict[str, Any]] = []
+        for item in result.get("processed", []):
+            guard()
+            classification = item.get("classification", {})
+            if not isinstance(classification, Mapping):
+                continue
+            evolution_resource_id = str(
+                classification.get(
+                    "matched_evolution_resource_id", ""
+                )
+            )
+            local_artifact_id = str(
+                item.get("local_artifact_id", "")
+            )
+            if (
+                item.get("status") != "ok"
+                or classification.get("artifact_disposition")
+                != "standalone_resource"
+                or not evolution_resource_id
+                or not local_artifact_id
+            ):
+                continue
+            rebound = applier.rebind_note_to_artifact(
+                evolution_resource_id=evolution_resource_id,
+                local_artifact_id=local_artifact_id,
+                identity=identity,
+                workspace=workspace,
+                policies=policies,
+                execution_guard=guard,
+            )
+            rebindings.append(rebound)
+            item["evolution_identity_rebind"] = rebound
+        result["evolution_identity_rebindings"] = rebindings
+        result["generated_proposal_ids"] = sorted(
+            {
+                str(item.get("proposal_id", ""))
+                for item in rebindings
+                if item.get("proposal_id")
+            }
+        )
+        return result
 
     def process_projection(
         self,
@@ -1924,6 +2320,15 @@ class DesignSourceCollector:
                     "binding_basis": list(metadata.get("binding_basis", ["existing_note"])),
                     "binding_status": "bound",
                     "source_workspace_ids": list(metadata.get("source_workspace_ids", [])),
+                    "last_evidence_at": str(
+                        metadata.get("last_evidence_at", "")
+                    ),
+                    "evidence_window_start": str(
+                        metadata.get("evidence_window_start", "")
+                    ),
+                    "evidence_window_end": str(
+                        metadata.get("evidence_window_end", "")
+                    ),
                     "proposal_only": metadata.get("canonical_binding_status") != "bound",
                 }
             )
@@ -2191,7 +2596,12 @@ class DesignEvolutionAbility:
                             **to_plain(plan.candidate),
                             "input_hash": materials.chunks[0].content_hash,
                             "source_hashes": [chunk.content_hash for chunk in materials.chunks],
-                            "source_window_hashes": [chunk.source.source_id for chunk in materials.chunks],
+                            "source_refs": [chunk.source.source_id for chunk in materials.chunks],
+                            "source_episode_refs": [
+                                str(chunk.source.metadata.get("work_episode_ref", ""))
+                                for chunk in materials.chunks
+                                if chunk.source.metadata.get("work_episode_ref")
+                            ],
                             "source_workspace_ids": [materials.workspace_id],
                         },
                     )
@@ -2205,6 +2615,25 @@ class DesignEvolutionAbility:
                             "owner_user_id": identity.user_id,
                             **to_plain(plan.candidate),
                             "input_hash": materials.chunks[0].content_hash,
+                            "source_hashes": [
+                                chunk.content_hash
+                                for chunk in materials.chunks
+                            ],
+                            "source_refs": [
+                                chunk.source.source_id
+                                for chunk in materials.chunks
+                            ],
+                            "source_episode_refs": [
+                                str(
+                                    chunk.source.metadata.get(
+                                        "work_episode_ref", ""
+                                    )
+                                )
+                                for chunk in materials.chunks
+                                if chunk.source.metadata.get(
+                                    "work_episode_ref"
+                                )
+                            ],
                             "source_workspace_ids": [materials.workspace_id],
                         },
                     )
@@ -2217,7 +2646,12 @@ class DesignEvolutionAbility:
                             "resource_id": plan.resource_id,
                             "candidate": to_plain(plan.candidate),
                             "source_hashes": [chunk.content_hash for chunk in materials.chunks],
-                            "source_window_hashes": [chunk.source.source_id for chunk in materials.chunks],
+                            "source_refs": [chunk.source.source_id for chunk in materials.chunks],
+                            "source_episode_refs": [
+                                str(chunk.source.metadata.get("work_episode_ref", ""))
+                                for chunk in materials.chunks
+                                if chunk.source.metadata.get("work_episode_ref")
+                            ],
                             "source_workspace_ids": [materials.workspace_id],
                             "coverage": materials.coverage,
                         },
@@ -2285,6 +2719,216 @@ class DesignEffectApplier:
             "artifact_refs": sorted(set(artifact_refs)),
             "unbound_candidate_ids": sorted(set(unbound_candidate_ids)),
             "effect_counts": counts,
+        }
+
+    def rebind_note_to_artifact(
+        self,
+        *,
+        evolution_resource_id: str,
+        local_artifact_id: str,
+        identity: Identity,
+        workspace: WorkspaceRecord,
+        policies: LocalPolicies,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Apply one closed-world Artifact identity correction to a Note.
+
+        The Artifact classifier has already selected an exact existing local
+        Evolution resource from its bounded candidate list.  This method
+        re-authorizes both local objects and keeps the existing summary and
+        evolution body while replacing only the governed design identity and
+        adding the current-spec reference.
+        """
+
+        guard = execution_guard or (lambda: None)
+        guard()
+        note = self.state.find_resource(evolution_resource_id)
+        if (
+            note is None
+            or note.resource_type != "design_evolution"
+            or note.owner_user_id != identity.user_id
+            or note.status == "revoked"
+        ):
+            raise ValueError(
+                "artifact_evolution_rebind_target_invalid"
+            )
+        note_metadata = note.source.metadata
+        if (
+            note_metadata.get("manifest_kind")
+            != "generated_route_asset"
+            or note_metadata.get("identity_kind")
+            != "local_generated_asset"
+        ):
+            raise ValueError(
+                "artifact_evolution_rebind_target_plane_invalid"
+            )
+        artifact = next(
+            (
+                item
+                for item in self.state.list_artifact_views(
+                    route_scope="design_thinking"
+                )
+                if item.resource_id == local_artifact_id
+                and item.resource_type == "design_artifact"
+                and item.workspace_id == workspace.workspace_id
+                and item.status != "revoked"
+            ),
+            None,
+        )
+        if artifact is None:
+            raise ValueError(
+                "artifact_evolution_rebind_artifact_invalid"
+            )
+        artifact_metadata = artifact.source.metadata
+        if (
+            artifact_metadata.get("binding_status") != "bound"
+            or artifact_metadata.get("artifact_role")
+            != "current_design_source"
+            or artifact_metadata.get("governed_scope_ref")
+            != note_metadata.get("governed_scope_ref")
+        ):
+            raise ValueError(
+                "artifact_evolution_rebind_scope_mismatch"
+            )
+        latest = self.generated_assets.read_local_head(
+            "design_thinking",
+            evolution_resource_id,
+            "latest_local",
+        )
+        if latest is None:
+            raise ValueError(
+                "artifact_evolution_rebind_revision_missing"
+            )
+        summary, evolution_text = split_design_content(latest.content)
+        if not summary or not evolution_text:
+            raise ValueError(
+                "artifact_evolution_rebind_content_invalid"
+            )
+        artifact_ref = str(artifact.source.relative_path)
+        candidate = {
+            "binding_status": "bound",
+            "design_domain": str(
+                artifact_metadata.get("design_domain", "")
+            ),
+            "object_kind": str(
+                artifact_metadata.get("object_kind", "")
+            ),
+            "object_level": str(
+                artifact_metadata.get("object_level", "")
+            ),
+            "standalone_value": str(
+                artifact_metadata.get("standalone_value", "")
+            ),
+            "parent_object_key": str(
+                artifact_metadata.get("parent_object_key", "")
+            ),
+            "object_key": str(
+                artifact_metadata.get("design_object_key", "")
+            ),
+            "canonical_name": str(
+                artifact_metadata.get("canonical_name", artifact.title)
+            ),
+            "aliases": dedupe_strings(
+                [
+                    *note_metadata.get("object_aliases", []),
+                    *artifact_metadata.get("object_aliases", []),
+                    note.title,
+                ],
+                20,
+            ),
+            "persistence_reason": str(
+                note_metadata.get("persistence_reason", "")
+            ),
+            "design_value_summary": str(
+                note_metadata.get("design_value_summary", "")
+            ),
+            "governed_scope_type": str(
+                artifact_metadata.get("governed_scope_type", "")
+            ),
+            "governed_scope_id": str(
+                artifact_metadata.get("governed_scope_id", "")
+            ),
+            "governed_scope_ref": str(
+                artifact_metadata.get("governed_scope_ref", "")
+            ),
+            "scope_acl_version": int(
+                artifact_metadata.get("scope_acl_version", 0) or 0
+            ),
+            "scope_lifecycle_epoch": int(
+                artifact_metadata.get("scope_lifecycle_epoch", 0) or 0
+            ),
+            "scope_relation": "current_scope",
+            "binding_basis": ["existing_note", "governed_artifact"],
+            "binding_evidence_refs": [f"artifact:{artifact_ref}"],
+            "subject": str(
+                artifact_metadata.get("canonical_name", artifact.title)
+            ),
+            "summary": summary,
+            "evolution_text": evolution_text,
+            "artifact_refs": dedupe_strings(
+                [
+                    *note_metadata.get("artifact_refs", []),
+                    artifact_ref,
+                ],
+                50,
+            ),
+            "tags": list(note.content_index.tags),
+            "intents": list(note.content_index.intents),
+            "module_terms": dedupe_strings(
+                [
+                    *note_metadata.get("module_terms", []),
+                    *artifact_metadata.get("module_terms", []),
+                ],
+                30,
+            ),
+            "confidence": max(
+                float(note.quality.confidence),
+                float(artifact.quality.confidence),
+            ),
+            "matched_resource_id": evolution_resource_id,
+            "matched_candidate_id": "",
+            "identity_rebind_kind": "governed_artifact",
+        }
+        coverage = {
+            "evidence_window_start": str(
+                note_metadata.get("evidence_window_start", "")
+            ),
+            "evidence_window_end": str(
+                note_metadata.get("evidence_window_end", "")
+            ),
+            "history_since_at": str(
+                note_metadata.get("history_since_at", "")
+            ),
+            "projection_version": str(
+                note_metadata.get("source_projection_version", "")
+            ),
+        }
+        result = self._upsert_note(
+            {
+                "resource_id": evolution_resource_id,
+                "candidate": candidate,
+                "source_hashes": [artifact.source.last_known_hash],
+                "source_refs": [],
+                "source_episode_refs": [],
+                "source_workspace_ids": dedupe_strings(
+                    [
+                        *note_metadata.get("source_workspace_ids", []),
+                        workspace.workspace_id,
+                    ],
+                    50,
+                ),
+                "coverage": coverage,
+            },
+            identity,
+            workspace,
+            policies,
+            execution_guard=guard,
+        )
+        return {
+            **result,
+            "matched_evolution_resource_id": evolution_resource_id,
+            "artifact_resource_id": local_artifact_id,
+            "identity_rebind_kind": "governed_artifact",
         }
 
     def _upsert_note(
@@ -2430,10 +3074,17 @@ class DesignEffectApplier:
             workspace.workspace_id,
             governed_scope_ref,
         )
-        source_window_hashes = dedupe_strings(
+        source_refs = dedupe_strings(
             [
-                *(list(existing.source.metadata.get("source_window_hashes", [])) if existing else []),
-                *list(payload.get("source_window_hashes", [])),
+                *(list(existing.source.metadata.get("source_refs", [])) if existing else []),
+                *list(payload.get("source_refs", [])),
+            ],
+            100,
+        )
+        source_episode_refs = dedupe_strings(
+            [
+                *(list(existing.source.metadata.get("source_episode_refs", [])) if existing else []),
+                *list(payload.get("source_episode_refs", [])),
             ],
             100,
         )
@@ -2459,8 +3110,34 @@ class DesignEffectApplier:
             20,
         )
         coverage = dict(payload.get("coverage", {}))
-        evidence_window_start = str(coverage.get("evidence_window_start", ""))
-        evidence_window_end = str(coverage.get("evidence_window_end", ""))
+        incoming_window_start = str(coverage.get("evidence_window_start", ""))
+        incoming_window_end = str(coverage.get("evidence_window_end", ""))
+        existing_window_start = str(
+            existing.source.metadata.get("evidence_window_start", "")
+            if existing
+            else ""
+        )
+        existing_window_end = str(
+            existing.source.metadata.get("evidence_window_end", "")
+            if existing
+            else ""
+        )
+        evidence_window_start = min(
+            [
+                item
+                for item in (existing_window_start, incoming_window_start)
+                if item
+            ],
+            default="",
+        )
+        evidence_window_end = max(
+            [
+                item
+                for item in (existing_window_end, incoming_window_end)
+                if item
+            ],
+            default="",
+        )
         resource = ResourceManifest(
             resource_id=resource_id,
             resource_type="design_evolution",
@@ -2514,7 +3191,8 @@ class DesignEffectApplier:
                     "accepted_canonical_revision": canonical_binding.accepted_canonical_revision,
                     "accepted_canonical_content_hash": canonical_binding.accepted_canonical_content_hash,
                     "generated_receipt_cursor": canonical_binding.receipt_cursor,
-                    "source_window_hashes": source_window_hashes,
+                    "source_refs": source_refs,
+                    "source_episode_refs": source_episode_refs,
                     "artifact_refs": artifact_list,
                     "artifact_members": artifact_members,
                     "module_terms": dedupe_strings(candidate.get("module_terms", []), 30),
@@ -2560,7 +3238,8 @@ class DesignEffectApplier:
             or existing.title != resource.title
             or existing.access.discover != resource.access.discover
             or existing.access.read != resource.access.read
-            or existing.source.metadata.get("source_window_hashes", []) != source_window_hashes
+            or existing.source.metadata.get("source_refs", []) != source_refs
+            or existing.source.metadata.get("source_episode_refs", []) != source_episode_refs
             or existing.source.metadata.get("source_workspace_ids", []) != source_workspace_ids
             or existing.source.metadata.get("binding_evidence_hashes", []) != binding_evidence_hashes
             or existing.source.metadata.get("design_domain", "") != candidate["design_domain"]
@@ -2608,7 +3287,14 @@ class DesignEffectApplier:
             guard()
             route_payload = {
                 "manifest": generated_manifest_payload(resource),
-                "change_kind": "create" if revision_number == 1 else "extend",
+                "change_kind": (
+                    "artifact_identity_rebind"
+                    if candidate.get("identity_rebind_kind")
+                    == "governed_artifact"
+                    else "create"
+                    if revision_number == 1
+                    else "extend"
+                ),
                 "design_object": {
                     "design_domain": candidate["design_domain"],
                     "object_kind": candidate["object_kind"],
@@ -2795,8 +3481,12 @@ class DesignEffectApplier:
                 "binding_evidence_refs": [],
                 "artifact_refs": dedupe_strings([*existing.get("artifact_refs", []), *payload.get("artifact_refs", [])], 50),
                 "source_hashes": dedupe_strings([*existing.get("source_hashes", []), *payload.get("source_hashes", [])], 100),
-                "source_window_hashes": dedupe_strings(
-                    [*existing.get("source_window_hashes", []), *payload.get("source_window_hashes", [])],
+                "source_refs": dedupe_strings(
+                    [*existing.get("source_refs", []), *payload.get("source_refs", [])],
+                    100,
+                ),
+                "source_episode_refs": dedupe_strings(
+                    [*existing.get("source_episode_refs", []), *payload.get("source_episode_refs", [])],
                     100,
                 ),
                 "source_workspace_ids": dedupe_strings(
@@ -2836,6 +3526,9 @@ def projection_as_chunk(projection: dict[str, Any], workspace_id: str) -> Transc
     source_ref_id = str(projection["source_ref_id"])
     occurred_at = str(projection.get("occurred_at", ""))
     content_hash = str(projection.get("content_digest", "")) or sha256_text(text)
+    work_episode_ref = str(projection.get("work_episode_ref", "")).strip()
+    if not work_episode_ref:
+        raise ValueError("design_projection_work_episode_ref_required")
     source = TranscriptSource(
         source_id=source_ref_id,
         agent_name="governed_conversation",
@@ -2847,6 +3540,13 @@ def projection_as_chunk(projection: dict[str, Any], workspace_id: str) -> Transc
             "source_kind": "governed_projection",
             "projection_version": str(projection.get("projection_version", "")),
             "source_ref_is_opaque": True,
+            "governance_slice_id": str(
+                projection.get("governance_slice_id", "")
+            ),
+            "work_episode_ref": work_episode_ref,
+            "origin_window_id_hash": str(
+                projection.get("origin_window_id_hash", "")
+            ),
         },
     )
     messages = [
@@ -2969,7 +3669,8 @@ def generated_manifest_payload(resource: ResourceManifest) -> dict[str, Any]:
         "object_aliases": list(metadata.get("object_aliases", [])),
         "binding_evidence_hashes": list(metadata.get("binding_evidence_hashes", [])),
         "source_workspace_ids": list(metadata.get("source_workspace_ids", [])),
-        "source_window_hashes": list(metadata.get("source_window_hashes", [])),
+        "source_refs": list(metadata.get("source_refs", [])),
+        "source_episode_refs": list(metadata.get("source_episode_refs", [])),
         "artifact_refs": list(metadata.get("artifact_refs", [])),
         "artifact_members": list(metadata.get("artifact_members", [])),
         "module_terms": list(metadata.get("module_terms", [])),

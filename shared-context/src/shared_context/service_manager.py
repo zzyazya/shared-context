@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import os
-import signal
+import secrets
 import socket
 import subprocess
 import sys
@@ -17,13 +17,23 @@ from .contracts.broker_runtime import (
     broker_contract_mismatches,
 )
 from .contracts.config import DEFAULT_CONFIG, load_local_config
-from .contracts.http_client import get_json
+from .contracts.http_client import get_json, post_json
 from .contracts.paths import ContextPaths
 from .contracts.sidecar_runtime import (
     sidecar_build_contract_payload,
     sidecar_contract_mismatches,
 )
-from .contracts.storage import JsonStore
+from .contracts.service_identity import (
+    SERVICE_INSTANCE_ID_ENV,
+    new_service_instance_id,
+    normalize_service_instance_id,
+)
+from .contracts.service_control import (
+    CONTROL_SHUTDOWN_PATH,
+    shutdown_request_payload,
+    validate_shutdown_response,
+)
+from .contracts.storage import JsonStore, process_file_lock
 from .contracts.utils import now_iso
 
 SERVICE_MODES = {"broker", "sidecar"}
@@ -32,6 +42,7 @@ DEFAULT_SIDECAR_PORT = 8765
 SIDECAR_FALLBACK_START = 18765
 SIDECAR_FALLBACK_END = 18865
 SERVICE_HEALTH_TIMEOUT_SECONDS = 1.0
+SERVICE_LAUNCH_LOCK_TIMEOUT_SECONDS = 15.0
 
 
 def service_dir(paths: ContextPaths) -> Path:
@@ -48,6 +59,14 @@ def service_log_path(paths: ContextPaths, mode: str) -> Path:
     log_dir = paths.logs / "services"
     log_dir.mkdir(parents=True, exist_ok=True)
     return log_dir / f"{mode}.log"
+
+
+def service_launch_lock_path(paths: ContextPaths, mode: str) -> Path:
+    return service_dir(paths) / f"{normalize_mode(mode)}.launch.lock"
+
+
+def service_owner_lock_path(paths: ContextPaths, mode: str) -> Path:
+    return service_dir(paths) / f"{normalize_mode(mode)}.owner.lock"
 
 
 def expected_service_contract(mode: str) -> dict[str, Any]:
@@ -71,8 +90,8 @@ def service_auth_paths(paths: ContextPaths, mode: str) -> ContextPaths:
     mode = normalize_mode(mode)
     if mode == "broker":
         # Keep this identical to make_broker_server's authority root.  The
-        # bearer token is read only for the local /health contract probe and
-        # is never copied into a service record or CLI result.
+        # bearer token is read only for local health/control requests and is
+        # never copied into a service record or CLI result.
         return ContextPaths(paths.team_root.parent, paths.team_root)
     return paths
 
@@ -81,17 +100,40 @@ def service_probe_token(paths: ContextPaths, mode: str) -> str:
     return AuthManager(service_auth_paths(paths, mode)).get_or_create_token()
 
 
+def configure_service_token(
+    paths: ContextPaths,
+    mode: str,
+    explicit_token: str = "",
+) -> str:
+    manager = AuthManager(service_auth_paths(paths, mode))
+    if str(explicit_token).strip():
+        return manager.configure_token(explicit_token)
+    return manager.get_or_create_token()
+
+
 def service_health_url(host: str, port: int) -> str:
+    return service_http_url(host, port, "/health")
+
+
+def service_shutdown_url(host: str, port: int) -> str:
+    return service_http_url(host, port, CONTROL_SHUTDOWN_PATH)
+
+
+def service_http_url(host: str, port: int, path: str) -> str:
     connect_host = connect_probe_host(host)
     rendered_host = (
         f"[{connect_host}]"
         if ":" in connect_host and not connect_host.startswith("[")
         else connect_host
     )
-    return f"http://{rendered_host}:{int(port)}/health"
+    return f"http://{rendered_host}:{int(port)}{path}"
 
 
 def runtime_contract_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
+    try:
+        service_pid = int(payload.get("service_pid", 0) or 0)
+    except (TypeError, ValueError):
+        service_pid = 0
     return {
         "health_status": str(payload.get("status", "")),
         "service": payload.get("service"),
@@ -101,6 +143,10 @@ def runtime_contract_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
         "schema_versions": dict(payload.get("schema_versions", {}))
         if isinstance(payload.get("schema_versions"), Mapping)
         else payload.get("schema_versions"),
+        "service_instance_id": normalize_service_instance_id(
+            payload.get("service_instance_id", "")
+        ),
+        "service_pid": service_pid or None,
     }
 
 
@@ -111,6 +157,8 @@ def probe_service_contract(
     paths: ContextPaths,
     *,
     token: str = "",
+    expected_service_instance_id: str = "",
+    expected_pid: int | None = None,
     timeout: float = SERVICE_HEALTH_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     mode = normalize_mode(mode)
@@ -133,11 +181,36 @@ def probe_service_contract(
             "reason": "health_payload_not_object",
         }
     mismatches = service_contract_mismatches(mode, payload)
+    raw_expected_instance_id = str(expected_service_instance_id or "").strip()
+    expected_instance_id = normalize_service_instance_id(
+        raw_expected_instance_id
+    )
+    reported_instance_id = normalize_service_instance_id(
+        payload.get("service_instance_id", "")
+    )
+    if raw_expected_instance_id and not expected_instance_id:
+        mismatches.append("service_instance_id")
+    elif expected_instance_id and (
+        not reported_instance_id
+        or not secrets.compare_digest(
+            expected_instance_id,
+            reported_instance_id,
+        )
+    ):
+        mismatches.append("service_instance_id")
+    if expected_pid is not None:
+        try:
+            reported_pid = int(payload.get("service_pid", 0) or 0)
+        except (TypeError, ValueError):
+            reported_pid = 0
+        if reported_pid != int(expected_pid):
+            mismatches.append("service_pid")
+    mismatches = list(dict.fromkeys(mismatches))
     snapshot = runtime_contract_snapshot(payload)
     if mismatches:
         return {
             "status": "mismatch",
-            "reason": "health_contract_mismatch",
+            "reason": "health_identity_or_contract_mismatch",
             "mismatches": mismatches,
             "reported": snapshot,
         }
@@ -156,7 +229,12 @@ def service_status(
     paths = ContextPaths(home, team_home)
     path = service_record_path(paths, mode)
     record = JsonStore(paths).read_json(path, {})
-    pid = int(record.get("pid", 0) or 0)
+    raw_pid = record.get("pid", 0)
+    try:
+        pid = int(raw_pid or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    pid_invalid = bool(record) and (pid <= 0 or isinstance(raw_pid, bool))
     alive = process_alive(pid) if pid else False
     result: dict[str, Any] = {
         "status": "stopped",
@@ -165,6 +243,15 @@ def service_status(
         "record": redacted_service_record(record),
         "record_path": str(path),
     }
+    if pid_invalid:
+        result.update(
+            {
+                "status": "restart_required",
+                "reason": "service_record_pid_invalid",
+                "record_retained": True,
+            }
+        )
+        return result
     if not alive:
         return result
 
@@ -175,11 +262,19 @@ def service_status(
         else ["launch_contract"]
     )
     host = str(record.get("host", "")).strip()
+    service_instance_id = normalize_service_instance_id(
+        record.get("service_instance_id", "")
+    )
     try:
         port = int(record.get("port", 0) or 0)
     except (TypeError, ValueError):
         port = 0
-    if not host or port <= 0:
+    if not service_instance_id:
+        runtime_contract = {
+            "status": "unverified",
+            "reason": "service_record_instance_id_missing_or_invalid",
+        }
+    elif not host or port <= 0:
         runtime_contract = {
             "status": "unverified",
             "reason": "service_record_endpoint_missing",
@@ -190,13 +285,35 @@ def service_status(
             host,
             port,
             paths,
+            expected_service_instance_id=service_instance_id,
+            expected_pid=pid,
             timeout=SERVICE_HEALTH_TIMEOUT_SECONDS,
         )
     if launch_mismatches or runtime_contract.get("status") != "ok":
+        raw_runtime_mismatches = runtime_contract.get("mismatches", [])
+        runtime_mismatches = (
+            list(raw_runtime_mismatches)
+            if isinstance(raw_runtime_mismatches, (list, tuple))
+            else []
+        )
+        runtime_status = str(runtime_contract.get("status", ""))
+        identity_unverified = (
+            not service_instance_id
+            or runtime_status in {"unreachable", "unverified"}
+            or (runtime_status == "mismatch" and not runtime_mismatches)
+            or any(
+                mismatch in {"service_instance_id", "service_pid"}
+                for mismatch in runtime_mismatches
+            )
+        )
         result.update(
             {
                 "status": "restart_required",
-                "reason": "service_build_contract_unverified",
+                "reason": (
+                    "service_identity_unverified"
+                    if identity_unverified
+                    else "service_build_contract_unverified"
+                ),
                 "launch_contract_mismatches": launch_mismatches,
                 "runtime_contract": runtime_contract,
             }
@@ -277,6 +394,37 @@ def start_service(
 ) -> dict[str, Any]:
     mode = normalize_mode(mode)
     paths = ContextPaths(home, team_home)
+    try:
+        with process_file_lock(
+            service_launch_lock_path(paths, mode),
+            timeout=SERVICE_LAUNCH_LOCK_TIMEOUT_SECONDS,
+        ):
+            return _start_service_owned(
+                mode,
+                host=host,
+                port=port,
+                token=token,
+                paths=paths,
+                auto_port=auto_port,
+            )
+    except TimeoutError:
+        return {
+            "status": "failed",
+            "mode": mode,
+            "reason": f"{mode}_launch_owner_busy",
+            "hint": f"Check {service_log_path(paths, mode)}",
+        }
+
+
+def _start_service_owned(
+    mode: str,
+    *,
+    host: str,
+    port: int | None,
+    token: str,
+    paths: ContextPaths,
+    auto_port: bool,
+) -> dict[str, Any]:
     current = service_status(mode, paths.root, paths.team_root)
     if current["status"] == "running":
         return {**current, "status": "already_running"}
@@ -317,6 +465,8 @@ def start_service(
             "hint": f"Check {service_log_path(paths, mode)}",
         }
 
+    service_token = configure_service_token(paths, mode, token)
+    service_instance_id = new_service_instance_id()
     log_path = service_log_path(paths, mode)
     command = [
         sys.executable,
@@ -334,9 +484,8 @@ def start_service(
         str(selected_port),
     ]
     env = os.environ.copy()
-    if token:
-        env["SHARED_CONTEXT_SERVICE_TOKEN"] = token
-    probe_token = token or service_probe_token(paths, mode)
+    env["SHARED_CONTEXT_SERVICE_TOKEN"] = service_token
+    env[SERVICE_INSTANCE_ID_ENV] = service_instance_id
     creationflags = service_creation_flags()
     startupinfo = service_startupinfo()
     with log_path.open("ab") as log:
@@ -353,6 +502,7 @@ def start_service(
     record = {
         "mode": mode,
         "pid": process.pid,
+        "service_instance_id": service_instance_id,
         "host": host,
         "port": selected_port,
         "preferred_port": preferred_port,
@@ -374,14 +524,17 @@ def start_service(
         selected_port,
         process.pid,
         paths,
-        token=probe_token,
+        token=service_token,
+        expected_service_instance_id=service_instance_id,
         timeout=2.0,
     ):
-        if process_alive(process.pid):
-            kill_process(process.pid)
-        record_path = service_record_path(paths, mode)
-        if record_path.exists():
-            record_path.unlink()
+        stop_spawned_process(process)
+        record_removed = remove_service_record_if_owned(
+            paths,
+            mode,
+            expected_pid=process.pid,
+            expected_service_instance_id=service_instance_id,
+        )
         return {
             "status": "failed",
             "mode": mode,
@@ -391,6 +544,8 @@ def start_service(
             "port_changed": port_changed,
             "url": f"http://{host}:{selected_port}",
             "reason": "process_exited_or_health_contract_not_ready",
+            "record_removed": record_removed,
+            "record_retained": service_record_path(paths, mode).exists(),
             "log_path": str(log_path),
             "hint": f"Check {log_path}",
         }
@@ -408,6 +563,45 @@ def start_service(
         "background": True,
         "detached": os.name == "nt",
     }
+
+
+def remove_service_record_if_owned(
+    paths: ContextPaths,
+    mode: str,
+    *,
+    expected_pid: int,
+    expected_service_instance_id: str,
+) -> bool:
+    """Delete only the exact launch record created by the failing process."""
+
+    mode = normalize_mode(mode)
+    expected_instance = normalize_service_instance_id(
+        expected_service_instance_id
+    )
+    if expected_pid <= 0 or not expected_instance:
+        return False
+    path = service_record_path(paths, mode)
+    store = JsonStore(paths)
+    with store.lock():
+        record = store.read_json(path, {})
+        try:
+            record_pid = int(record.get("pid", 0) or 0)
+        except (TypeError, ValueError):
+            return False
+        record_instance = normalize_service_instance_id(
+            record.get("service_instance_id", "")
+        )
+        if (
+            record_pid != int(expected_pid)
+            or not record_instance
+            or not secrets.compare_digest(record_instance, expected_instance)
+        ):
+            return False
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return False
+    return True
 
 
 def redact_command_secrets(command: list[Any]) -> list[str]:
@@ -472,6 +666,7 @@ def wait_for_service_ready(
     paths: ContextPaths,
     *,
     token: str = "",
+    expected_service_instance_id: str = "",
     timeout: float = 2.0,
 ) -> bool:
     started = time.monotonic()
@@ -485,6 +680,10 @@ def wait_for_service_ready(
                 port,
                 paths,
                 token=token,
+                expected_service_instance_id=(
+                    expected_service_instance_id
+                ),
+                expected_pid=pid,
                 timeout=min(SERVICE_HEALTH_TIMEOUT_SECONDS, 0.5),
             )
             if probe.get("status") == "ok":
@@ -501,10 +700,34 @@ def wait_for_service_ready(
             port,
             paths,
             token=token,
+            expected_service_instance_id=expected_service_instance_id,
+            expected_pid=pid,
             timeout=min(SERVICE_HEALTH_TIMEOUT_SECONDS, 0.5),
         ).get("status")
         == "ok"
     )
+
+
+def stop_spawned_process(
+    process: subprocess.Popen[Any],
+    *,
+    timeout: float = 1.0,
+) -> None:
+    """Stop only the process represented by the launcher's live handle."""
+
+    if process.poll() is not None:
+        return
+    try:
+        process.terminate()
+        process.wait(timeout=max(0.0, float(timeout)))
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+            process.wait(timeout=max(0.0, float(timeout)))
+        except (OSError, subprocess.TimeoutExpired):
+            return
+    except OSError:
+        return
 
 
 def port_is_listening(host: str, port: int) -> bool:
@@ -530,25 +753,149 @@ def connect_probe_host(host: str) -> str:
     return normalized
 
 
-def stop_service(mode: str, home: Path | None = None, team_home: Path | None = None, timeout: float = 5.0) -> dict[str, Any]:
+def stop_service(
+    mode: str,
+    home: Path | None = None,
+    team_home: Path | None = None,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
     mode = normalize_mode(mode)
     paths = ContextPaths(home, team_home)
+    try:
+        with process_file_lock(
+            service_launch_lock_path(paths, mode),
+            timeout=SERVICE_LAUNCH_LOCK_TIMEOUT_SECONDS,
+        ):
+            return _stop_service_owned(mode, paths, timeout)
+    except TimeoutError as exc:
+        path = service_record_path(paths, mode)
+        return {
+            "status": "unverified",
+            "mode": mode,
+            "pid": None,
+            "reason": "service_stop_lock_timeout",
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+            "record_path": str(path),
+            "record_retained": path.exists(),
+        }
+
+
+def _stop_service_owned(
+    mode: str,
+    paths: ContextPaths,
+    timeout: float,
+) -> dict[str, Any]:
     path = service_record_path(paths, mode)
     store = JsonStore(paths)
     record = store.read_json(path, {})
-    pid = int(record.get("pid", 0) or 0)
+    raw_pid = record.get("pid", 0)
+    try:
+        pid = int(raw_pid or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    if record and (pid <= 0 or isinstance(raw_pid, bool)):
+        return {
+            "status": "unverified",
+            "mode": mode,
+            "pid": None,
+            "reason": "service_record_pid_invalid",
+            "record_path": str(path),
+            "record_retained": True,
+        }
     if not pid or not process_alive(pid):
         if path.exists():
             path.unlink()
         return {"status": "stopped", "mode": mode, "reason": "not_running"}
-    terminate_process(pid)
+
+    service_instance_id = normalize_service_instance_id(
+        record.get("service_instance_id", "")
+    )
+    launch_contract = record.get("launch_contract")
+    launch_mismatches = (
+        service_contract_mismatches(mode, launch_contract)
+        if isinstance(launch_contract, Mapping)
+        else ["launch_contract"]
+    )
+    host = str(record.get("host", "")).strip()
+    try:
+        port = int(record.get("port", 0) or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if (
+        not service_instance_id
+        or launch_mismatches
+        or not host
+        or port <= 0
+    ):
+        return {
+            "status": "unverified",
+            "mode": mode,
+            "pid": pid,
+            "reason": "service_identity_or_launch_contract_unverified",
+            "launch_contract_mismatches": launch_mismatches,
+            "record_path": str(path),
+            "record_retained": True,
+        }
+
+    expected_service = str(expected_service_contract(mode)["service"])
+    stop_timeout = max(0.0, float(timeout))
+    shutdown_request = shutdown_request_payload(
+        service=expected_service,
+        service_instance_id=service_instance_id,
+        service_pid=pid,
+    )
+    try:
+        shutdown_response = post_json(
+            service_shutdown_url(host, port),
+            shutdown_request,
+            token=service_probe_token(paths, mode),
+            timeout=max(SERVICE_HEALTH_TIMEOUT_SECONDS, stop_timeout),
+        )
+    except Exception as exc:
+        return {
+            "status": "unverified",
+            "mode": mode,
+            "pid": pid,
+            "reason": "service_shutdown_request_failed",
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+            "record_path": str(path),
+            "record_retained": True,
+        }
+    try:
+        validate_shutdown_response(
+            shutdown_response,
+            expected_service=expected_service,
+            expected_service_instance_id=service_instance_id,
+            expected_service_pid=pid,
+        )
+    except (TypeError, ValueError) as exc:
+        return {
+            "status": "unverified",
+            "mode": mode,
+            "pid": pid,
+            "reason": "service_shutdown_response_invalid",
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+            "record_path": str(path),
+            "record_retained": True,
+        }
+
     started = time.monotonic()
-    while time.monotonic() - started < timeout:
+    while time.monotonic() - started < stop_timeout:
         if not process_alive(pid):
             break
         time.sleep(0.1)
     if process_alive(pid):
-        kill_process(pid)
+        return {
+            "status": "failed",
+            "mode": mode,
+            "pid": pid,
+            "reason": "service_shutdown_timeout",
+            "record_path": str(path),
+            "record_retained": True,
+        }
     if path.exists():
         path.unlink()
     return {"status": "stopped", "mode": mode, "pid": pid}
@@ -618,7 +965,21 @@ def start_all(
 def stop_all(home: Path | None = None, team_home: Path | None = None) -> dict[str, Any]:
     sidecar = stop_service("sidecar", home=home, team_home=team_home)
     broker = stop_service("broker", home=home, team_home=team_home)
-    return {"status": "ok", "services": [sidecar, broker]}
+    services = [sidecar, broker]
+    unfinished = [
+        item for item in services if item.get("status") != "stopped"
+    ]
+    if unfinished:
+        return {
+            "status": (
+                "blocked"
+                if any(item.get("status") == "unverified" for item in unfinished)
+                else "failed"
+            ),
+            "reason": "one_or_more_services_not_confirmed_stopped",
+            "services": services,
+        }
+    return {"status": "ok", "services": services}
 
 
 def all_status(home: Path | None = None, team_home: Path | None = None) -> dict[str, Any]:
@@ -669,23 +1030,3 @@ def windows_process_alive(pid: int) -> bool:
         return exit_code.value == 259
     finally:
         ctypes.windll.kernel32.CloseHandle(handle)
-
-
-def terminate_process(pid: int) -> None:
-    try:
-        if os.name == "nt":
-            os.kill(pid, signal.CTRL_BREAK_EVENT)
-        else:
-            os.kill(pid, signal.SIGTERM)
-    except OSError:
-        return
-
-
-def kill_process(pid: int) -> None:
-    try:
-        if os.name == "nt":
-            os.kill(pid, signal.SIGTERM)
-        else:
-            os.kill(pid, signal.SIGKILL)
-    except OSError:
-        return

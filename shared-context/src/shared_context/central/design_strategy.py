@@ -101,7 +101,8 @@ _DESIGN_MANIFEST_FIELDS = frozenset(
         "object_aliases",
         "binding_evidence_hashes",
         "source_workspace_ids",
-        "source_window_hashes",
+        "source_refs",
+        "source_episode_refs",
         "artifact_refs",
         "artifact_members",
         "module_terms",
@@ -248,6 +249,15 @@ class DesignGeneratedRouteStrategy:
         ):
             raise GeneratedAssetValidationError(
                 "design_proposal_scope_attestation_mismatch"
+            )
+        change_kind = str(route_payload.get("change_kind", ""))
+        if change_kind == "artifact_identity_rebind" and (
+            not proposal.get("canonical_resource_id")
+            or int(proposal.get("base_canonical_revision", 0) or 0) < 1
+            or not manifest.get("artifact_refs")
+        ):
+            raise GeneratedAssetValidationError(
+                "design_artifact_identity_rebind_contract_invalid"
             )
         if proposal.get("owner_user_id") != principal.user_id:
             raise GeneratedAssetValidationError("design_proposal_owner_mismatch")
@@ -509,7 +519,11 @@ def _validate_design_proposal_shape(proposal: Mapping[str, Any]) -> None:
     _require_closed(
         route_payload, _DESIGN_ROUTE_PAYLOAD_FIELDS, "proposal.route_payload"
     )
-    if route_payload.get("change_kind") not in {"create", "extend"}:
+    if route_payload.get("change_kind") not in {
+        "create",
+        "extend",
+        "artifact_identity_rebind",
+    }:
         raise GeneratedAssetValidationError(
             "design_proposal_change_kind_invalid"
         )
@@ -561,7 +575,8 @@ def _validate_design_proposal_shape(proposal: Mapping[str, Any]) -> None:
         "object_aliases",
         "binding_evidence_hashes",
         "source_workspace_ids",
-        "source_window_hashes",
+        "source_refs",
+        "source_episode_refs",
         "artifact_refs",
         "artifact_members",
         "module_terms",
@@ -579,7 +594,8 @@ def _validate_design_proposal_shape(proposal: Mapping[str, Any]) -> None:
         "object_aliases",
         "binding_evidence_hashes",
         "source_workspace_ids",
-        "source_window_hashes",
+        "source_refs",
+        "source_episode_refs",
         "artifact_refs",
         "module_terms",
         "allowed_load_modes",

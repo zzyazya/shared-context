@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from ..agent_identity import canonical_agent_name
 from ..contracts.models import WorkspaceRecord
 from ..contracts.utils import now_iso, sha256_file, stable_id
 from .state import LocalState
@@ -121,7 +122,7 @@ class ArtifactInbox:
                 "mtime_ns": int(stat.st_mtime_ns if stat else 0),
                 "observed_content_hash": observed_content_hash,
                 "source_fingerprint": source_fingerprint,
-                "agent_name": normalize_agent_name(agent_name),
+                "agent_name": canonical_agent_name(agent_name)[:80],
                 "provenance": str(provenance)[:80],
                 "coverage": str(coverage)[:80],
                 "window_id_hash": str(window_id_hash)[:160],
@@ -420,11 +421,6 @@ def normalize_change_kind(value: str, exists: bool) -> str:
         # govern the file state that exists now.
         return "modified"
     return normalized if normalized in {"created", "modified", "deleted", "unknown"} else "unknown"
-
-
-def normalize_agent_name(value: str) -> str:
-    normalized = str(value or "unknown").strip().lower().replace("_", "-")
-    return {"claude": "claude-code", "claudecode": "claude-code"}.get(normalized, normalized)[:80]
 
 
 def safe_result(result: dict[str, Any]) -> dict[str, Any]:

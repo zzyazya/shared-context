@@ -40,7 +40,7 @@ from .models import (
 )
 
 
-USER_DISTILLATION_SCHEMA_VERSION = 16
+USER_DISTILLATION_SCHEMA_VERSION = 17
 ADMISSION_VERSION = "user_work_anchor_admission.v5"
 CARD_BINDING_STATUSES = frozenset(
     {"local_only", "pending", "bound", "conflict", "rejected"}
@@ -913,7 +913,7 @@ class UserDistillationStore:
                         subject_kind="work_episode",
                         semantic_value=(
                             f"{canonical_cluster_id}:"
-                            f"{payload['episode_slice_ref']}"
+                            f"{payload['episode_boundary_ref']}"
                         ),
                         subject_key=subject_key,
                     )
@@ -1290,7 +1290,8 @@ class UserDistillationStore:
                     owner_user_id=owner_user_id,
                 )
             existing = connection.execute(
-                "SELECT owner_user_id, candidate_anchor FROM knowledge_candidates WHERE candidate_ref=?",
+                """SELECT owner_user_id, candidate_anchor, payload_json
+                FROM knowledge_candidates WHERE candidate_ref=?""",
                 (candidate_ref,),
             ).fetchone()
             if existing and (
@@ -1300,6 +1301,100 @@ class UserDistillationStore:
                 raise UserDistillationConflict(
                     "knowledge_candidate_identity_conflict"
                 )
+            existing_payload = (
+                json.loads(str(existing["payload_json"]))
+                if existing is not None
+                else {}
+            )
+            existing_refs = {
+                str(row["claim_id"])
+                for row in connection.execute(
+                    """SELECT claim_id
+                    FROM knowledge_candidate_evidence_refs
+                    WHERE candidate_ref=?""",
+                    (candidate_ref,),
+                ).fetchall()
+            }
+            evidence_refs = sorted(existing_refs | set(evidence_refs))
+            card_types = sorted(
+                {
+                    *[
+                        str(item)
+                        for item in existing_payload.get("card_types", [])
+                        if str(item)
+                    ],
+                    *card_types,
+                }
+            )
+            semantic_match_terms = list(
+                dict.fromkeys(
+                    [
+                        *[
+                            str(item)
+                            for item in existing_payload.get(
+                                "semantic_match_terms", []
+                            )
+                            if str(item)
+                        ],
+                        *semantic_match_terms,
+                    ]
+                )
+            )[:24]
+            future_use_questions = list(
+                dict.fromkeys(
+                    [
+                        *[
+                            str(item)
+                            for item in existing_payload.get(
+                                "future_use_questions", []
+                            )
+                            if str(item)
+                        ],
+                        *future_use_questions,
+                    ]
+                )
+            )[:10]
+            if existing is not None:
+                missing_gaps = sorted(
+                    set(missing_gaps)
+                    & {
+                        str(item)
+                        for item in existing_payload.get(
+                            "missing_evidence", []
+                        )
+                        if str(item)
+                    }
+                )
+            state_order = {
+                "unbound_work_candidate": 0,
+                "insufficient_evidence": 1,
+                "ready_for_extraction": 2,
+                "formalizing": 3,
+                "formalized": 4,
+            }
+            existing_state = str(existing_payload.get("state", ""))
+            if state_order.get(existing_state, -1) > state_order[state]:
+                state = existing_state
+            payload_value.update(
+                {
+                    "candidate_label": str(
+                        existing_payload.get("candidate_label")
+                        or candidate_label
+                    )[:160],
+                    "card_types": card_types,
+                    "missing_evidence": missing_gaps,
+                    "evidence_refs": evidence_refs,
+                    "semantic_match_terms": semantic_match_terms,
+                    "future_use_questions": future_use_questions,
+                    "state": state,
+                    "created_at": str(
+                        existing_payload.get("created_at")
+                        or payload_value["created_at"]
+                    ),
+                    "updated_at": now_iso(),
+                }
+            )
+            payload = canonical_json(payload_value)
             if evidence_refs:
                 placeholders = ",".join("?" for _ in evidence_refs)
                 rows = connection.execute(
@@ -1342,13 +1437,9 @@ class UserDistillationStore:
                     payload_value["updated_at"],
                 ),
             )
-            connection.execute(
-                "DELETE FROM knowledge_candidate_evidence_refs WHERE candidate_ref=?",
-                (candidate_ref,),
-            )
             connection.executemany(
                 """
-                INSERT INTO knowledge_candidate_evidence_refs(
+                INSERT OR IGNORE INTO knowledge_candidate_evidence_refs(
                     candidate_ref, claim_id, created_at
                 ) VALUES(?,?,?)
                 """,
@@ -4742,6 +4833,7 @@ def redact_evidence_semantics(payload: dict[str, Any], claim_id: str, updated_at
             "claim_basis": "",
             "cluster_id": stable_deleted_ref("cluster", claim_id),
             "episode_id": stable_deleted_ref("episode", claim_id),
+            "episode_boundary_ref": "",
             "episode_slice_ref": "",
             "source_ref_id": "",
             "source_hmac_digest": "",

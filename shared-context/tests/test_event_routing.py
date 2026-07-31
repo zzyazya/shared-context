@@ -66,10 +66,15 @@ def test_event_registry_rejects_unknown_events_and_route_fields() -> None:
         prepare_event_payload("workspace_opened", {"route_scope": "fake_route"})
 
 
-def test_long_silence_v3_requires_repeat_interval_before_dispatch() -> None:
+def test_long_silence_v4_requires_repeat_interval_before_dispatch() -> None:
     payload = {
         "workspace_id": "workspace-test",
         "window_id_hash": "window-test",
+        "window_identity_reliable": True,
+        "window_episode_id": "window-episode-test",
+        "inbox_ref_id": "",
+        "inbox_high_watermark": 0,
+        "conversation_slice_available": False,
         "silence_seconds": 600,
         "threshold_seconds": 600,
         "silence_period_id_hash": "period-test",

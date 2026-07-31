@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import json
 import threading
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol, Sequence
 from urllib.error import HTTPError, URLError
 
 from ..contracts.governance import (
     AuthenticatedPrincipal,
     GovernedScopeDirectory,
     USER_OWNER_SYNC_CONTRACT,
+)
+from ..contracts.http_client import (
+    RequestBudgetExceeded,
+    current_request_budget,
 )
 from ..contracts.models import Identity
 from ..contracts.models import LocalPolicies
@@ -56,6 +60,12 @@ _ARTIFACT_NON_TERMINAL_STATUSES = frozenset(
 _ARTIFACT_TERMINAL_STATUSES = frozenset(
     {"completed", "rejected", "conflict", "cancelled"}
 )
+
+
+def _raise_if_request_budget_exhausted() -> None:
+    budget = current_request_budget()
+    if budget is not None:
+        budget.raise_if_exhausted()
 
 
 class GeneratedReceiptProjector(Protocol):
@@ -207,6 +217,54 @@ class GovernanceSyncService:
             )
             return result
 
+    def sync_artifact_commands_once(
+        self,
+        identity: Identity,
+        command_ids: Sequence[str],
+    ) -> dict[str, Any]:
+        """Advance only one caller-owned closed set of Artifact commands."""
+
+        if not identity.user_id or not identity.local_device_id:
+            raise ValueError("sync_identity_required")
+        targets = tuple(dict.fromkeys(str(item) for item in command_ids if str(item)))
+        budget = current_request_budget()
+        if budget is None:
+            acquired = self._sync_lock.acquire()
+        else:
+            budget.raise_if_exhausted()
+            acquired = self._sync_lock.acquire(
+                timeout=budget.remaining_seconds()
+            )
+        if not acquired:
+            if budget is not None:
+                budget.raise_if_exhausted()
+            raise RequestBudgetExceeded("request_deadline_exceeded")
+        try:
+            try:
+                _raise_if_request_budget_exhausted()
+                principal = AuthenticatedPrincipal.from_identity(identity)
+                artifact = self._sync_artifacts(
+                    principal,
+                    target_command_ids=targets,
+                )
+                result = {
+                    "status": "ok",
+                    "artifact": artifact,
+                    "completed_at": now_iso(),
+                }
+            except RequestBudgetExceeded:
+                raise
+            except Exception as exc:
+                classified = classify_sync_failure(exc)
+                result = {
+                    "status": classified[0],
+                    "reason": classified[1],
+                    "completed_at": now_iso(),
+                }
+            return result
+        finally:
+            self._sync_lock.release()
+
     def sync_scopes(self, identity: Identity) -> dict[str, Any]:
         principal = AuthenticatedPrincipal.from_identity(identity)
         cursor = 0
@@ -251,6 +309,7 @@ class GovernanceSyncService:
     ) -> dict[str, Any]:
         submitted = 0
         receipts = 0
+        remote_phases: dict[str, str] = {}
         for proposal in outbox.list_pending():
             status = outbox.get_status(proposal.proposal_id)
             if status is None or status.phase in {"queued", "retryable"}:
@@ -264,6 +323,10 @@ class GovernanceSyncService:
                 proposal.proposal_id,
                 proposal.proposal_payload_hash,
             )
+            if isinstance(remote, dict):
+                remote_phases[proposal.proposal_id] = str(
+                    remote.get("phase", "")
+                )
             terminal = remote.get("terminal_receipt") if isinstance(remote, dict) else None
             if isinstance(terminal, dict):
                 outbox.record_receipt(terminal)
@@ -318,11 +381,25 @@ class GovernanceSyncService:
                 projection_results.append(
                     dict(projector(principal, proposal, receipt))
                 )
+        pending = outbox.list_pending()
+        phase_counts: dict[str, int] = {}
+        for proposal in pending:
+            local_status = outbox.get_status(proposal.proposal_id)
+            phase = remote_phases.get(proposal.proposal_id) or str(
+                local_status.phase if local_status is not None else "unknown"
+            )
+            phase_counts[phase] = phase_counts.get(phase, 0) + 1
+        terminal_failure_count = int(phase_counts.get("failed", 0))
         return {
             "submitted": submitted,
             "receipts": receipts,
             "catalog_reconciled": reconciled,
             "receipt_projections": projection_results,
+            "pending_count": len(pending),
+            "terminal_failure_count": terminal_failure_count,
+            "phase_counts": phase_counts,
+            "converged": not pending,
+            "retry_required": bool(pending),
         }
 
     def _reconcile_generated_catalog(
@@ -360,16 +437,43 @@ class GovernanceSyncService:
     def _sync_artifacts(
         self,
         principal: AuthenticatedPrincipal,
+        *,
+        target_command_ids: Sequence[str] | None = None,
     ) -> dict[str, Any]:
+        _raise_if_request_budget_exhausted()
         submitted = 0
         receipts = 0
-        for command in self.artifact_registry.list_commands(
-            statuses=sorted(_ARTIFACT_NON_TERMINAL_STATUSES)
-        ):
+        if target_command_ids is None:
+            target_commands: list[dict[str, Any]] | None = None
+            commands = self.artifact_registry.list_commands(
+                statuses=sorted(_ARTIFACT_NON_TERMINAL_STATUSES)
+            )
+        else:
+            target_commands = []
+            for command_id in target_command_ids:
+                _raise_if_request_budget_exhausted()
+                command = self.artifact_registry.get_command(command_id)
+                if command is None:
+                    raise GovernanceSyncUnavailableError(
+                        "artifact_target_command_missing"
+                    )
+                target_commands.append(command)
+            target_commands.sort(
+                key=lambda command: int(command["command_sequence"])
+            )
+            commands = [
+                command
+                for command in target_commands
+                if command["status"] in _ARTIFACT_NON_TERMINAL_STATUSES
+            ]
+        for command in commands:
+            _raise_if_request_budget_exhausted()
             if command["status"] in {"queued", "retryable"}:
                 self.central.submit_artifact_command(command)
                 submitted += 1
+            _raise_if_request_budget_exhausted()
             receipt = self.central.artifact_command_receipt(str(command["command_id"]))
+            _raise_if_request_budget_exhausted()
             if not isinstance(receipt, dict):
                 raise GovernanceSyncUnavailableError(
                     "artifact_command_receipt_invalid"
@@ -383,6 +487,7 @@ class GovernanceSyncService:
                     "artifact_command_receipt_invalid"
                 )
             remote = self.central.artifact_command_status(str(command["command_id"]))
+            _raise_if_request_budget_exhausted()
             if not isinstance(remote, dict):
                 raise GovernanceSyncUnavailableError(
                     "artifact_command_status_invalid"
@@ -427,7 +532,49 @@ class GovernanceSyncService:
                 "artifact_command_status_invalid"
             )
 
-        grant_directives = self._sync_artifact_grant_directives()
+        _raise_if_request_budget_exhausted()
+        grant_directives = self._sync_artifact_grant_directives(
+            target_local_artifact_ids=(
+                {
+                    str(command["local_artifact_id"])
+                    for command in target_commands
+                }
+                if target_commands is not None
+                else None
+            )
+        )
+        _raise_if_request_budget_exhausted()
+
+        if target_command_ids is None:
+            pending_count = len(
+                self.artifact_registry.list_commands(
+                    statuses=sorted(_ARTIFACT_NON_TERMINAL_STATUSES)
+                )
+            )
+        else:
+            pending_count = 0
+            for command_id in target_command_ids:
+                _raise_if_request_budget_exhausted()
+                command = self.artifact_registry.get_command(command_id)
+                if (
+                    command is not None
+                    and command["status"]
+                    in _ARTIFACT_NON_TERMINAL_STATUSES
+                ):
+                    pending_count += 1
+            _raise_if_request_budget_exhausted()
+
+        if target_command_ids is not None:
+            return {
+                "submitted": submitted,
+                "receipts": receipts,
+                "pending_count": pending_count,
+                "grant_directives": grant_directives,
+                "catalog_reconciled": False,
+                "binding_reconciliations": {},
+                "targeted_command_sync": True,
+                "artifact_feed_sync": "not_required_for_target_barrier",
+            }
 
         state = self.store.read_json(self.root / "artifact-feed.json", {"cursor": 0})
         cursor = int(state.get("cursor", 0) or 0)
@@ -447,6 +594,7 @@ class GovernanceSyncService:
                 return {
                     "submitted": submitted,
                     "receipts": receipts,
+                    "pending_count": pending_count,
                     "grant_directives": grant_directives,
                     "catalog_reconciled": True,
                     "binding_reconciliations": (
@@ -463,6 +611,7 @@ class GovernanceSyncService:
         return {
             "submitted": submitted,
             "receipts": receipts,
+            "pending_count": pending_count,
             "grant_directives": grant_directives,
             "catalog_reconciled": False,
             "binding_reconciliations": (
@@ -481,25 +630,47 @@ class GovernanceSyncService:
             )
         }
 
-    def _sync_artifact_grant_directives(self) -> dict[str, Any]:
+    def _sync_artifact_grant_directives(
+        self,
+        *,
+        target_local_artifact_ids: set[str] | None = None,
+    ) -> dict[str, Any]:
+        _raise_if_request_budget_exhausted()
         response = self.central.pending_artifact_grant_directives()
+        _raise_if_request_budget_exhausted()
         if not isinstance(response, dict) or not isinstance(
             response.get("items"), list
         ):
             raise GovernanceSyncUnavailableError(
                 "artifact_grant_directives_invalid"
             )
+        raw_items = list(response["items"])
+        validated_items: list[Mapping[str, Any]] = []
+        for raw in raw_items:
+            _raise_if_request_budget_exhausted()
+            if (
+                not isinstance(raw, Mapping)
+                or not str(raw.get("local_artifact_id", "")).strip()
+            ):
+                raise GovernanceSyncUnavailableError(
+                    "artifact_grant_directive_identity_invalid"
+                )
+            validated_items.append(raw)
+        if target_local_artifact_ids is None:
+            selected_items = validated_items
+        else:
+            selected_items = []
+            for raw in validated_items:
+                _raise_if_request_budget_exhausted()
+                if (
+                    str(raw.get("local_artifact_id", ""))
+                    in target_local_artifact_ids
+                ):
+                    selected_items.append(raw)
         policies = self.policy_provider()
         results: list[dict[str, Any]] = []
-        for raw in response["items"]:
-            if not isinstance(raw, Mapping):
-                results.append(
-                    {
-                        "status": "retryable",
-                        "reason": "artifact_grant_directive_object_required",
-                    }
-                )
-                continue
+        for raw in selected_items:
+            _raise_if_request_budget_exhausted()
             directive = dict(raw)
             grant_id = str(directive.get("grant_id", ""))
             grant_revision = int(directive.get("grant_revision", 0) or 0)
@@ -668,6 +839,7 @@ class GovernanceSyncService:
                 self.central.acknowledge_artifact_grant_directive(
                     acknowledgement
                 )
+                _raise_if_request_budget_exhausted()
                 results.append(
                     {
                         "grant_id": grant_id,
@@ -679,6 +851,8 @@ class GovernanceSyncService:
                         ),
                     }
                 )
+            except RequestBudgetExceeded:
+                raise
             except Exception as exc:
                 results.append(
                     {
@@ -690,10 +864,11 @@ class GovernanceSyncService:
                     }
                 )
         return {
-            "pending_count": len(response["items"]),
+            "pending_count": len(selected_items),
             "processed_count": sum(
                 1 for item in results if item.get("status") != "retryable"
             ),
+            "unrelated_count": len(raw_items) - len(selected_items),
             "items": results,
         }
 

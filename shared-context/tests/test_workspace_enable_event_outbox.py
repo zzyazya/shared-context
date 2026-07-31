@@ -102,6 +102,7 @@ def test_active_window_does_not_block_workspace_event_delivery(
         workspace,
         {
             "window_id_hash": "active-window",
+            "window_identity_reliable": True,
             "agent_name": "codex",
             "native_hook_event": "PreToolUse",
             "observed_at": "2026-07-27T10:00:00+00:00",

@@ -8,6 +8,7 @@ from typing import Any
 
 from ...contracts.paths import ContextPaths
 from ...contracts.storage import JsonStore
+from ...contracts.text_quality import require_clean_canonical_text
 from ...contracts.utils import now_iso, sha256_text, stable_id, to_plain
 from .models import (
     CanonicalBinding,
@@ -66,6 +67,10 @@ class LocalGeneratedAssetRepository:
         self._validate_identity(route_scope, local_id)
         if not resource_type or not owner_user_id:
             raise ValueError("generated_asset_identity_incomplete")
+        require_clean_canonical_text(
+            manifest or {},
+            error_prefix="local_generated_manifest_text_quality_invalid",
+        )
         asset = LocalGeneratedAsset(
             route_scope=route_scope,
             local_resource_id=local_id,
@@ -137,6 +142,10 @@ class LocalGeneratedAssetRepository:
         *,
         expected_control_revision: int,
     ) -> LocalGeneratedAsset:
+        require_clean_canonical_text(
+            manifest,
+            error_prefix="local_generated_manifest_text_quality_invalid",
+        )
         with self.store.lock():
             self._require_active_asset(route_scope, local_resource_id)
             path = self._asset_dir(route_scope, local_resource_id) / "asset.json"
@@ -175,6 +184,13 @@ class LocalGeneratedAssetRepository:
             raise ValueError("generated_processing_unit_id_required")
         if not isinstance(content, str) or not content:
             raise ValueError("generated_content_required")
+        require_clean_canonical_text(
+            {
+                "content": content,
+                "route_payload": route_payload or {},
+            },
+            error_prefix="local_generated_revision_text_quality_invalid",
+        )
         content_hash = sha256_text(content)
         unit_payload_hash = sha256_text(json.dumps(
             {

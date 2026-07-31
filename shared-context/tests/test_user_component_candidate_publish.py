@@ -249,6 +249,7 @@ def test_component_terminal_binding_automatically_revises_card_and_queues_exact_
         claim_basis="observed_pattern",
         cluster_id="subject-hmac:cluster-component-auto-bind",
         episode_id="subject-hmac:episode-component-auto-bind",
+        episode_boundary_ref="safe-boundary-component-auto-bind",
         episode_slice_ref="safe-slice-component-auto-bind",
         source_ref_id="opaque-source-component-auto-bind",
         source_generation=1,

@@ -49,8 +49,10 @@ from .llm import (
     DESIGN_OBJECT_LEVELS,
     DESIGN_STANDALONE_VALUES,
     DesignThinkingLLMError,
+    design_identity_units,
     design_artifact_batch_json,
     design_llm_defer_reason,
+    normalize_design_identity_text,
     normalize_design_object_key,
 )
 
@@ -403,11 +405,61 @@ class DesignArtifactIndexer:
                     "aliases": metadata.get("object_aliases", []),
                 }
             )
+        known_evolutions: list[dict[str, Any]] = []
+        for resource in self.state.list_resources():
+            guard()
+            metadata = resource.source.metadata
+            if (
+                resource.resource_type != "design_evolution"
+                or resource.status == "revoked"
+                or metadata.get("manifest_kind")
+                != "generated_route_asset"
+                or metadata.get("identity_kind")
+                != "local_generated_asset"
+                or (
+                    resource.workspace_id != workspace.workspace_id
+                    and workspace.workspace_id
+                    not in metadata.get("source_workspace_ids", [])
+                )
+            ):
+                continue
+            known_evolutions.append(
+                {
+                    "resource_id": resource.resource_id,
+                    "title": resource.title,
+                    "summary": resource.content_index.summary[:1500],
+                    "design_domain": metadata.get("design_domain", ""),
+                    "object_kind": metadata.get("object_kind", ""),
+                    "object_level": metadata.get("object_level", ""),
+                    "standalone_value": metadata.get(
+                        "standalone_value", ""
+                    ),
+                    "parent_object_key": metadata.get(
+                        "parent_object_key", ""
+                    ),
+                    "design_object_key": metadata.get(
+                        "design_object_key", ""
+                    ),
+                    "canonical_name": metadata.get(
+                        "canonical_name", resource.title
+                    ),
+                    "aliases": metadata.get("object_aliases", []),
+                }
+            )
+        known_evolutions = rank_evolution_identity_candidates(
+            prepared,
+            known_evolutions,
+            limit=30,
+        )
+        known_evolution_ids = {
+            str(item["resource_id"]) for item in known_evolutions
+        }
         guard()
         raw = design_artifact_batch_json(
             {
                 "workspace": {"workspace_id": workspace.workspace_id, "display_name": workspace.display_name},
                 "known_parent_objects": known_parents[:30],
+                "known_evolution_objects": known_evolutions,
                 "documents": prepared,
                 "source_is_agent_modified_file": True,
                 "allowed_suffixes": [".md", ".mdc"],
@@ -432,7 +484,28 @@ class DesignArtifactIndexer:
                 continue
             seen.add(observation_id)
             try:
-                precomputed[observation_id] = validate_artifact_classification(item)
+                classification = validate_artifact_classification(item)
+                matched_evolution_id = str(
+                    classification.get(
+                        "matched_evolution_resource_id", ""
+                    )
+                )
+                if (
+                    matched_evolution_id
+                    and matched_evolution_id not in known_evolution_ids
+                ):
+                    raise DesignThinkingLLMError(
+                        "design_artifact_evolution_match_outside_candidates"
+                    )
+                if (
+                    matched_evolution_id
+                    and classification.get("artifact_disposition")
+                    != "standalone_resource"
+                ):
+                    raise DesignThinkingLLMError(
+                        "design_artifact_evolution_match_requires_standalone"
+                    )
+                precomputed[observation_id] = classification
             except DesignThinkingLLMError as exc:
                 classification_errors[observation_id] = str(exc)
         for observation_id in expected - seen:
@@ -1195,6 +1268,9 @@ def validate_artifact_classification(raw: dict[str, Any]) -> dict[str, Any]:
     role = str(raw.get("document_role", "unknown"))
     lifecycle = str(raw.get("lifecycle_state", "unknown"))
     scope_relation = str(raw.get("scope_relation", ""))
+    matched_evolution_resource_id = clean_string(
+        raw.get("matched_evolution_resource_id")
+    )[:200]
     if scope_relation in {"cross_scope", "unspecified"}:
         return {
             "is_design_artifact": False,
@@ -1232,6 +1308,11 @@ def validate_artifact_classification(raw: dict[str, Any]) -> dict[str, Any]:
         "lifecycle_state": lifecycle if lifecycle in LIFECYCLE_STATES else "unknown",
         "scope_relation": "current_scope",
         "classification_status": "llm_classified",
+        "matched_evolution_resource_id": (
+            matched_evolution_resource_id
+            if disposition == "standalone_resource"
+            else ""
+        ),
     }
 
 
@@ -1295,8 +1376,80 @@ def compact_classification(value: dict[str, Any]) -> dict[str, Any]:
         "lifecycle_state",
         "scope_relation",
         "classification_status",
+        "matched_evolution_resource_id",
     }
     return {key: value[key] for key in keys if key in value}
+
+
+def rank_evolution_identity_candidates(
+    documents: list[dict[str, Any]],
+    candidates: list[dict[str, Any]],
+    *,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Select the bounded Evolution identity set by document relevance."""
+
+    query_text = "\n".join(
+        " ".join(
+            (
+                str(item.get("relative_path", "")),
+                str(item.get("title", "")),
+                str(item.get("text_excerpt", "")),
+            )
+        )
+        for item in documents
+    )
+    normalized_query = normalize_design_identity_text(query_text)
+    query_units = design_identity_units(query_text)
+    ranked: list[
+        tuple[tuple[int, int, float], str, dict[str, Any]]
+    ] = []
+    for candidate in candidates:
+        identity_text = " ".join(
+            (
+                str(candidate.get("design_object_key", "")),
+                str(candidate.get("canonical_name", "")),
+                str(candidate.get("title", "")),
+                str(candidate.get("summary", "")),
+                *[
+                    str(item)
+                    for item in candidate.get("aliases", [])
+                    if str(item)
+                ],
+            )
+        )
+        normalized_identities = [
+            normalize_design_identity_text(item)
+            for item in (
+                candidate.get("design_object_key", ""),
+                candidate.get("canonical_name", ""),
+                candidate.get("title", ""),
+                *candidate.get("aliases", []),
+            )
+            if normalize_design_identity_text(item)
+        ]
+        exact = sum(
+            1
+            for item in normalized_identities
+            if len(item) >= 4 and item in normalized_query
+        )
+        candidate_units = design_identity_units(identity_text)
+        shared = len(query_units & candidate_units)
+        overlap = shared / max(1, len(candidate_units))
+        ranked.append(
+            (
+                (exact, shared, overlap),
+                str(candidate.get("resource_id", "")),
+                candidate,
+            )
+        )
+    ranked.sort(
+        key=lambda item: (item[0], item[1]),
+        reverse=True,
+    )
+    return [
+        item[2] for item in ranked[: max(0, int(limit))]
+    ]
 
 
 def dedupe_strings(values: Any, limit: int) -> list[str]:

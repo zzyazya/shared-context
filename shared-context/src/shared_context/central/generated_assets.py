@@ -35,6 +35,7 @@ from ..contracts.selectors import (
     validate_exact_resource_selector,
 )
 from ..contracts.storage import JsonStore, atomic_replace
+from ..contracts.text_quality import require_clean_canonical_text
 from ..contracts.utils import now_iso, sha256_text
 from .commit_coordinator import (
     CentralCommitCoordinator,
@@ -118,6 +119,11 @@ class GeneratedAssetValidationError(ValueError):
     pass
 
 
+class GeneratedAssetTextQualityError(ValueError):
+    """A generated decision is structurally valid but text-corrupted."""
+
+
+
 class GeneratedCatalogGapError(RuntimeError):
     pass
 
@@ -149,7 +155,6 @@ class GeneratedRouteDecision:
     actual_candidate_id: str = ""
     observed_target_revision: int = 0
     observed_target_content_hash: str = ""
-    same_content_revision_required: bool = False
 
 
 def generated_route_decision_from_mapping(
@@ -1357,8 +1362,9 @@ class CentralGeneratedAssetRepository:
                 if owner_sync_only:
                     partition = dict(entry.get("acl_partition", {}))
                     if (
-                        partition.get("kind") != "owner_private"
-                        or partition.get("owner_user_id") != principal.user_id
+                        entry.get("route_scope") != "user_distillation"
+                        or partition.get("kind") != "project"
+                        or entry.get("owner_user_id") != principal.user_id
                     ):
                         continue
                 projections = self._catalog_projections_for_principal(
@@ -2296,8 +2302,9 @@ class CentralGeneratedAssetRepository:
             if owner_sync_only:
                 partition = dict(manifest.get("acl_partition", {}))
                 if (
-                    partition.get("kind") != "owner_private"
-                    or partition.get("owner_user_id") != principal.user_id
+                    manifest.get("route_scope") != "user_distillation"
+                    or partition.get("kind") != "project"
+                    or manifest.get("owner_user_id") != principal.user_id
                 ):
                     continue
             try:
@@ -2372,6 +2379,18 @@ class CentralGeneratedAssetRepository:
             else generated_route_decision_from_mapping(decision)
         )
         self._validate_proposal(principal, proposal_value)
+        try:
+            require_clean_canonical_text(
+                {
+                    "content": decision_value.content,
+                    "manifest": decision_value.manifest,
+                    "search_projection": decision_value.search_projection,
+                    "reason": decision_value.reason,
+                },
+                error_prefix="central_generated_decision_text_quality_invalid",
+            )
+        except ValueError as exc:
+            raise GeneratedAssetTextQualityError(str(exc)) from exc
         proposal_id = str(proposal_value["proposal_id"])
         payload_hash = str(proposal_value["proposal_payload_hash"])
         terminal = self.coordinator.read_terminal_receipt(
@@ -2438,35 +2457,28 @@ class CentralGeneratedAssetRepository:
                 current_ref,
             )
 
-        if not base_matches:
-            if decision_value.stale_base_action == "review":
-                return self._commit_review_receipt(
-                    principal,
-                    proposal_value,
-                    decision_value,
-                    canonical_id,
-                    current_ref,
-                    reason=decision_value.reason or "canonical_base_conflict",
-                )
-            if decision_value.stale_base_action != "rebase":
-                raise GeneratedAssetConflictError(
-                    f"canonical_base_conflict:{input_base_revision}:{current_revision}"
-                )
-
-        content = decision_value.content or str(proposal_value.get("proposed_content_body", ""))
+        content = decision_value.content or str(
+            proposal_value.get("proposed_content_body", "")
+        )
         if not content:
-            raise GeneratedAssetValidationError("canonical_generated_content_required")
+            raise GeneratedAssetValidationError(
+                "canonical_generated_content_required"
+            )
         content_hash = sha256_text(content)
-        if (
-            current_ref
-            and content_hash == current_hash
-            and not decision_value.same_content_revision_required
-        ):
+        if current_ref and content_hash == current_hash:
             noop_decision = GeneratedRouteDecision(
-                route_decision_code=decision_value.route_decision_code or "duplicate",
+                route_decision_code=(
+                    decision_value.route_decision_code or "duplicate"
+                ),
                 engine_action="noop",
                 canonical_resource_id=canonical_id,
-                reason=decision_value.reason or "proposal_already_absorbed",
+                manifest=_json_clone(decision_value.manifest),
+                search_projection=_json_clone(
+                    decision_value.search_projection
+                ),
+                reason=(
+                    decision_value.reason or "proposal_already_absorbed"
+                ),
                 head_name=head_name,
                 grant_id=grant_id,
                 actual_candidate_id=decision_value.actual_candidate_id,
@@ -2484,6 +2496,21 @@ class CentralGeneratedAssetRepository:
                 canonical_id,
                 current_ref,
             )
+
+        if not base_matches:
+            if decision_value.stale_base_action == "review":
+                return self._commit_review_receipt(
+                    principal,
+                    proposal_value,
+                    decision_value,
+                    canonical_id,
+                    current_ref,
+                    reason=decision_value.reason or "canonical_base_conflict",
+                )
+            if decision_value.stale_base_action != "rebase":
+                raise GeneratedAssetConflictError(
+                    f"canonical_base_conflict:{input_base_revision}:{current_revision}"
+                )
 
         revision_number = int((manifest_before or {}).get("latest_canonical_revision", 0) or 0) + 1
         if revision_number < 1:
@@ -2526,6 +2553,51 @@ class CentralGeneratedAssetRepository:
             revision_number,
             content_hash,
         )
+        previous_access_update: dict[str, Any] | None = None
+        previous_access_hash = ""
+        if head_name == "latest_shared" and current_revision > 0:
+            previous_access, previous_access_hash = (
+                self._read_active_json_with_hash(
+                    self._revision_access_target(
+                        canonical_id,
+                        current_revision,
+                    ),
+                    None,
+                )
+            )
+            previous_grant = dict(
+                dict(
+                    (previous_access or {}).get(
+                        "publication_grants",
+                        {},
+                    )
+                ).get(grant_id, {})
+            )
+            if (
+                not previous_access
+                or previous_grant.get("scope_ref")
+                != acl_partition.get("scope_ref")
+                or previous_grant.get("state")
+                not in {"active", "needs_refresh"}
+                or int(previous_grant.get("exact_revision", 0) or 0)
+                != current_revision
+                or str(previous_grant.get("content_hash", ""))
+                != current_hash
+            ):
+                raise GeneratedAssetConflictError(
+                    "generated_previous_shared_revision_access_conflict"
+                )
+            previous_grant["state"] = "withdrawn"
+            previous_grant["superseded_by_revision"] = revision_number
+            previous_access_update = _json_clone(previous_access)
+            previous_access_update.setdefault(
+                "publication_grants",
+                {},
+            )[grant_id] = previous_grant
+            previous_access_update["control_revision"] = int(
+                previous_access.get("control_revision", 0) or 0
+            ) + 1
+            previous_access_update["updated_at"] = now_iso()
         heads_after = _json_clone(heads_before)
         heads_after["canonical_resource_id"] = canonical_id
         heads_after["generation"] = int(heads_before.get("generation", 0) or 0) + 1
@@ -2619,6 +2691,20 @@ class CentralGeneratedAssetRepository:
                     search_pointer_before_hash,
                 ),
             ]
+        previous_access_objects = (
+            [
+                self._mutable_json_object_at_hash(
+                    self._revision_access_target(
+                        canonical_id,
+                        current_revision,
+                    ),
+                    previous_access_update,
+                    previous_access_hash,
+                )
+            ]
+            if previous_access_update is not None
+            else []
+        )
         objects = [
             CommitObject.from_text(
                 self._revision_body_target(canonical_id, revision_number, content_hash),
@@ -2643,6 +2729,7 @@ class CentralGeneratedAssetRepository:
                 revision_access,
                 "",
             ),
+            *previous_access_objects,
             self._mutable_json_object_at_hash(
                 self._heads_target(canonical_id), heads_after, heads_before_hash
             ),
@@ -2728,6 +2815,13 @@ class CentralGeneratedAssetRepository:
                 self._manifest_target(canonical_id),
                 self._revision_access_target(canonical_id, revision_number),
             }
+            if current_revision > 0:
+                observed_target_controls.add(
+                    self._revision_access_target(
+                        canonical_id,
+                        current_revision,
+                    )
+                )
             if (
                 self._decision_has_observed_target(decision_value)
                 and exc.target_path in observed_target_controls
@@ -2749,6 +2843,13 @@ class CentralGeneratedAssetRepository:
                     self._manifest_target(canonical_id),
                     self._revision_access_target(canonical_id, revision_number),
                 })
+                if current_revision > 0:
+                    retryable_controls.add(
+                        self._revision_access_target(
+                            canonical_id,
+                            current_revision,
+                        )
+                    )
             if exc.target_path in retryable_controls and _projection_retry < 5:
                 return self.commit_revision(
                     principal,
@@ -2855,7 +2956,27 @@ class CentralGeneratedAssetRepository:
             receipt_cursor=cursor,
             binding_action="bound" if canonical_resource_id else "unchanged",
         )
-        visible_manifest = _json_clone(manifest) if manifest else self._receipt_partition_manifest(proposal, principal)
+        if (
+            manifest
+            and ref is not None
+            and decision.engine_action in {"bind_existing", "noop"}
+        ):
+            visible_manifest = self._canonical_manifest(
+                proposal,
+                decision,
+                principal,
+                canonical_resource_id,
+                ref,
+                heads_before,
+                self._proposal_partition(proposal, principal),
+                manifest,
+            )
+        else:
+            visible_manifest = (
+                _json_clone(manifest)
+                if manifest
+                else self._receipt_partition_manifest(proposal, principal)
+            )
         catalog_after: dict[str, Any] | None = None
         if manifest:
             visible_manifest["binding_receipts"] = self._append_binding_receipt(
@@ -3473,10 +3594,12 @@ class CentralGeneratedAssetRepository:
             raise GeneratedAssetConflictError("generated_control_route_scope_mismatch")
         partition = dict(manifest_before.get("acl_partition", {}))
         owner_user_id = str(partition.get("owner_user_id", ""))
+        if route_scope == "user_distillation" and not owner_user_id:
+            owner_user_id = str(manifest_before.get("owner_user_id", ""))
         owner_operation = operation in {"confirm", "share", "unshare", "revoke", "delete", "purge"}
         if owner_operation and owner_user_id and principal.user_id != owner_user_id:
             raise GeneratedAssetAuthorizationError("generated_control_owner_required")
-        if not owner_user_id:
+        if partition.get("kind") != "owner_private":
             self._authorize_manifest(
                 principal,
                 manifest_before,
@@ -3550,15 +3673,40 @@ class CentralGeneratedAssetRepository:
         control_action = operation
 
         if operation == "confirm":
-            if partition.get("kind") != "owner_private":
+            owner_private = partition.get("kind") == "owner_private"
+            owner_team_handbook = (
+                partition.get("kind") == "project"
+                and route_scope == "user_distillation"
+                and owner_user_id == principal.user_id
+            )
+            if not owner_private and not owner_team_handbook:
                 raise GeneratedAssetValidationError("confirm_requires_owner_private_canonical")
+            if owner_team_handbook:
+                current_shared_refs = [
+                    dict(item)
+                    for item in dict(
+                        heads_before.get("latest_shared", {})
+                    ).values()
+                    if isinstance(item, Mapping)
+                    and item.get("scope_ref") == partition.get("scope_ref")
+                    and item.get("state") in {"active", "needs_refresh"}
+                    and int(item.get("canonical_revision", 0) or 0)
+                    == exact_revision
+                    and str(item.get("canonical_content_hash", ""))
+                    == exact_hash
+                ]
+                if len(current_shared_refs) != 1:
+                    raise GeneratedAssetConflictError(
+                        "owner_team_handbook_confirm_head_conflict"
+                    )
             revision_access_after["confirmation_state"] = "owner_confirmed"
-            current = heads_before.get("latest_owner_confirmed")
-            if not current or exact_revision > int(current.get("canonical_revision", 0) or 0):
-                heads_after["latest_owner_confirmed"] = {
-                    "canonical_revision": exact_revision,
-                    "canonical_content_hash": exact_hash,
-                }
+            if owner_private:
+                current = heads_before.get("latest_owner_confirmed")
+                if not current or exact_revision > int(current.get("canonical_revision", 0) or 0):
+                    heads_after["latest_owner_confirmed"] = {
+                        "canonical_revision": exact_revision,
+                        "canonical_content_hash": exact_hash,
+                    }
         elif operation == "share":
             if partition.get("kind") != "owner_private":
                 raise GeneratedAssetValidationError("share_requires_owner_private_canonical")
@@ -4046,6 +4194,10 @@ class CentralGeneratedAssetRepository:
                 "generated_control_batch_route_scope_mismatch"
             )
         route_scope = next(iter(route_scopes))
+        if route_scope != "user_distillation":
+            raise GeneratedAssetValidationError(
+                "generated_evidence_maintenance_route_scope_invalid"
+            )
         batch_hash = _payload_hash(
             {"batch_id": batch_id, "commands": values}
         )
@@ -4115,13 +4267,21 @@ class CentralGeneratedAssetRepository:
                     "generated_control_route_scope_mismatch"
                 )
             partition = dict(manifest_before.get("acl_partition", {}))
+            scope_ref = str(partition.get("scope_ref", ""))
             if (
-                partition.get("kind") != "owner_private"
-                or partition.get("owner_user_id") != principal.user_id
+                partition.get("kind") != "project"
+                or not scope_ref
+                or manifest_before.get("owner_user_id") != principal.user_id
             ):
                 raise GeneratedAssetAuthorizationError(
                     "generated_control_owner_required"
                 )
+            self._authorize_manifest(
+                principal,
+                manifest_before,
+                "propose",
+                scope_ref=scope_ref,
+            )
             if manifest_before.get("lifecycle_status", "active") != "active":
                 raise GeneratedAssetConflictError(
                     "generated_control_requires_active_resource"
@@ -4178,18 +4338,24 @@ class CentralGeneratedAssetRepository:
                 raise GeneratedAssetConflictError(
                     "generated_control_exact_revision_conflict"
                 )
-            latest_owner = dict(heads_before.get("latest_owner") or {})
-            if (
-                int(latest_owner.get("canonical_revision", 0) or 0)
-                != exact_revision
-                or str(
-                    latest_owner.get("canonical_content_hash", "")
-                )
-                != exact_hash
-            ):
+            matching_grants = [
+                (str(grant_id), dict(raw))
+                for grant_id, raw in dict(
+                    heads_before.get("latest_shared", {})
+                ).items()
+                if isinstance(raw, Mapping)
+                and raw.get("scope_ref") == scope_ref
+                and raw.get("state") in {"active", "needs_refresh"}
+                and int(raw.get("canonical_revision", 0) or 0)
+                == exact_revision
+                and str(raw.get("canonical_content_hash", ""))
+                == exact_hash
+            ]
+            if len(matching_grants) != 1:
                 raise GeneratedAssetConflictError(
-                    "generated_control_latest_owner_conflict"
+                    "generated_control_current_shared_head_conflict"
                 )
+            grant_id, head_grant = matching_grants[0]
             access_target = self._revision_access_target(
                 canonical_id,
                 exact_revision,
@@ -4200,6 +4366,30 @@ class CentralGeneratedAssetRepository:
             if not revision_access_before:
                 raise GeneratedAssetConflictError(
                     "generated_revision_access_record_missing"
+                )
+            access_grant = dict(
+                dict(
+                    revision_access_before.get("publication_grants", {})
+                ).get(grant_id, {})
+            )
+            if (
+                access_grant.get("scope_ref") != scope_ref
+                or access_grant.get("state")
+                not in {"active", "needs_refresh"}
+                or int(access_grant.get("exact_revision", 0) or 0)
+                != exact_revision
+                or str(access_grant.get("content_hash", "")) != exact_hash
+                or int(head_grant.get("acl_version", 0) or 0)
+                != int(access_grant.get("acl_version", 0) or 0)
+                or int(
+                    head_grant.get("scope_lifecycle_epoch", 0) or 0
+                )
+                != int(
+                    access_grant.get("scope_lifecycle_epoch", 0) or 0
+                )
+            ):
+                raise GeneratedAssetConflictError(
+                    "generated_control_current_publication_grant_conflict"
                 )
 
             raw_refs = value.get("revoke_attestation_refs")
@@ -4275,8 +4465,8 @@ class CentralGeneratedAssetRepository:
                 "canonical_resource_id": canonical_id,
                 "exact_canonical_revision": exact_revision,
                 "exact_canonical_content_hash": exact_hash,
-                "grant_id": "",
-                "scope_ref": "",
+                "grant_id": grant_id,
+                "scope_ref": scope_ref,
                 "head_generation": heads_after["generation"],
                 "lifecycle_epoch": actual_lifecycle_epoch,
                 "change_feed_cursor": cursor,
@@ -4522,6 +4712,16 @@ class CentralGeneratedAssetRepository:
         local_hash = str(proposal.get("local_content_hash", ""))
         if not content or sha256_text(content) != local_hash:
             raise GeneratedAssetConflictError("generated_proposal_local_body_hash_mismatch")
+        try:
+            require_clean_canonical_text(
+                {
+                    "content": content,
+                    "route_payload": proposal.get("route_payload", {}),
+                },
+                error_prefix="central_generated_proposal_text_quality_invalid",
+            )
+        except ValueError as exc:
+            raise GeneratedAssetValidationError(str(exc)) from exc
         if int(proposal.get("local_revision", 0) or 0) < 1:
             raise GeneratedAssetValidationError("generated_proposal_local_revision_invalid")
 
@@ -6086,6 +6286,11 @@ class CentralGeneratedAssetRepository:
             (
                 partition.get("kind") == "owner_private"
                 and partition.get("owner_user_id") == principal.user_id
+            )
+            or (
+                manifest.get("route_scope") == "user_distillation"
+                and partition.get("kind") == "project"
+                and manifest.get("owner_user_id") == principal.user_id
             )
             or (
                 bool(manifest.get("origin_endpoint_id"))

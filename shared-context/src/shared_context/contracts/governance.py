@@ -16,6 +16,16 @@ from .utils import now_iso, stable_id, to_plain
 USER_OWNER_SYNC_CONTRACT = "user_owner_sync.v1"
 
 
+def owner_team_handbook_scope_ref(team_id: str, owner_user_id: str) -> str:
+    """Return the one stable team Handbook scope for an authenticated owner."""
+
+    team = str(team_id).strip()
+    owner = validate_user_id(str(owner_user_id).strip())
+    if not team:
+        raise GovernanceAuthorizationError("owner_team_handbook_team_required")
+    return stable_id("scope", f"owner-team-handbook:{team}:{owner}")
+
+
 class GovernanceAuthorizationError(PermissionError):
     pass
 
@@ -166,9 +176,9 @@ class GovernedScopeDirectory:
         """
 
         self._require_principal(principal)
-        scope_ref = stable_id(
-            "scope",
-            f"owner-team-handbook:{principal.team_id}:{principal.user_id}",
+        scope_ref = owner_team_handbook_scope_ref(
+            principal.team_id,
+            principal.user_id,
         )
         existing = self.get_governed_scope(scope_ref)
         if existing:

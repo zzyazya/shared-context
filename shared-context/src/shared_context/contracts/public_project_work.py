@@ -32,6 +32,7 @@ PUBLIC_PROJECT_WORK_CATALOG_PROPOSAL_SCHEMA = (
     "public_project_work_catalog_proposal.v1"
 )
 PUBLIC_PROJECT_WORK_SELECTOR_VERSION = "public_project_work_selector.v1"
+PUBLIC_PROJECT_WORK_QUERY_CURSOR_SCHEMA = "public_project_work_query_cursor.v1"
 PUBLIC_PROJECT_WORK_TARGET_SELECTOR_VERSION = (
     "public_project_work_target_selector.v1"
 )
@@ -289,6 +290,43 @@ def validate_public_project_work_filters(
             "public_project_work_filter_freshness_invalid"
         )
     return result
+
+
+def validate_public_project_work_query_cursor(
+    value: Mapping[str, Any],
+) -> dict[str, Any]:
+    cursor = _mapping(value, "public_project_work_query_cursor")
+    _require_exact_fields(
+        cursor,
+        {
+            "schema",
+            "query_digest",
+            "query_view_generation",
+            "next_offset",
+            "page_size",
+            "seal",
+        },
+        "public_project_work_query_cursor",
+    )
+    if cursor["schema"] != PUBLIC_PROJECT_WORK_QUERY_CURSOR_SCHEMA:
+        raise PublicProjectWorkContractError(
+            "public_project_work_query_cursor_schema_invalid"
+        )
+    page_size = _positive_int(cursor, "page_size")
+    if page_size > 50:
+        raise PublicProjectWorkContractError(
+            "public_project_work_query_cursor_page_size_range_invalid"
+        )
+    return {
+        "schema": PUBLIC_PROJECT_WORK_QUERY_CURSOR_SCHEMA,
+        "query_digest": _digest(cursor["query_digest"], "query_digest"),
+        "query_view_generation": _positive_int(
+            cursor, "query_view_generation"
+        ),
+        "next_offset": _positive_int(cursor, "next_offset"),
+        "page_size": page_size,
+        "seal": _digest(cursor["seal"], "seal"),
+    }
 
 
 def public_project_work_payload_hash(
@@ -2238,6 +2276,7 @@ __all__ = [
     "PUBLIC_PROJECT_WORK_PARTICIPATION_PREVIEW_SELECTOR_VERSION",
     "PUBLIC_PROJECT_WORK_ROUTE_SCOPE",
     "PUBLIC_PROJECT_WORK_QUERY_FILTER_FIELDS",
+    "PUBLIC_PROJECT_WORK_QUERY_CURSOR_SCHEMA",
     "PUBLIC_PROJECT_WORK_SELECTOR_VERSION",
     "PUBLIC_PROJECT_WORK_TARGET_SELECTOR_VERSION",
     "PUBLIC_PROJECT_WORK_VERIFICATION_COMMAND_SCHEMA",
@@ -2254,6 +2293,7 @@ __all__ = [
     "validate_public_project_work_catalog_transaction",
     "validate_public_project_work_contribution_command",
     "validate_public_project_work_filters",
+    "validate_public_project_work_query_cursor",
     "validate_public_project_work_observation",
     "validate_public_project_work_participation_command",
     "validate_public_project_work_selector",

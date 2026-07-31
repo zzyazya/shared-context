@@ -6,7 +6,10 @@ from typing import Any
 
 import pytest
 
-from shared_context.contracts.governance import AuthenticatedPrincipal
+from shared_context.contracts.governance import (
+    AuthenticatedPrincipal,
+    owner_team_handbook_scope_ref,
+)
 from shared_context.contracts.handbook import LOCAL_USER_HANDBOOK_INDEX_VERSION
 from shared_context.contracts.utils import sha256_text, stable_id
 from shared_context.plugin.artifact_registry import (
@@ -122,6 +125,7 @@ def _claim(sidecar: LocalSidecar, claim_id: str, card_type: str) -> EvidenceClai
         claim_basis="explicit_owner_statement",
         cluster_id=f"cluster-{claim_id}",
         episode_id=f"episode-{claim_id}",
+        episode_boundary_ref=f"boundary-{claim_id}",
         episode_slice_ref=f"safe-slice-{claim_id}",
         source_ref_id=f"source-{claim_id}",
         source_generation=1,
@@ -417,6 +421,21 @@ def test_consumption_interprets_exact_lexicon_context_without_returning_body(
     assert "content" not in result
     assert result["evidence_contract"]["must_not_speak_as_owner"] is True
 
+    # Owner-facing consumption may use a local formal card while Central is
+    # offline, but Assist Professional Lens is a teammate-facing mode and
+    # must fail closed instead of inheriting that owner-private fallback.
+    sidecar.state.enable_workspace(tmp_path)
+    assist_result = sidecar.assist_usage_ports.handbook.consume(
+        subject_user_id=OWNER,
+        question_type="interpret_expression",
+        text="他说这个技术文档没有心流，我应该怎么改？",
+        terms=("心流",),
+        workspace_path=str(tmp_path),
+    )
+    assert assist_result["status"] == "unknown"
+    assert assist_result["answer"] == {}
+    assert assist_result["selected_card"] == {}
+
 
 def test_consumption_returns_unknown_and_clarification_without_owner_evidence(
     tmp_path: Path,
@@ -434,6 +453,52 @@ def test_consumption_returns_unknown_and_clarification_without_owner_evidence(
     assert result["answer"] == {}
     assert result["clarification_questions"]
     assert result["raw_evidence_read"] is False
+
+
+def test_assist_handbook_requires_enabled_workspace_and_exact_owner_team_scope(
+    tmp_path: Path,
+) -> None:
+    class ObservingCentral:
+        def __init__(self) -> None:
+            self.queries: list[dict[str, Any]] = []
+
+        def search_user_handbook(
+            self,
+            query: dict[str, Any],
+            *,
+            limit: int,
+        ) -> dict[str, Any]:
+            self.queries.append({**query, "limit": limit})
+            return {"status": "unknown", "results": [], "count": 0}
+
+    sidecar = _sidecar(tmp_path)
+    central = ObservingCentral()
+    sidecar.team = central
+
+    blocked = sidecar.assist_usage_ports.handbook.consume(
+        subject_user_id=OWNER,
+        question_type="apply_method",
+        text="How should this method be applied?",
+        terms=(),
+        workspace_path=str(tmp_path),
+    )
+    assert blocked["status"] == "forbidden"
+    assert blocked["reason"] == "assist_workspace_not_enabled"
+    assert central.queries == []
+
+    sidecar.state.enable_workspace(tmp_path)
+    consumed = sidecar.assist_usage_ports.handbook.consume(
+        subject_user_id=OWNER,
+        question_type="apply_method",
+        text="How should this method be applied?",
+        terms=(),
+        workspace_path=str(tmp_path),
+    )
+    assert consumed["answer"] == {}
+    assert len(central.queries) == 1
+    assert central.queries[0]["governed_scope_ref"] == (
+        owner_team_handbook_scope_ref("team-a", OWNER)
+    )
 
 
 def test_local_origin_examples_do_not_drive_recall(

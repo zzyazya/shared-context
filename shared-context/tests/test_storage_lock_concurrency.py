@@ -2,19 +2,57 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import multiprocessing
 import os
 from pathlib import Path
-import subprocess
-import sys
+import queue
 import threading
 import time
 
+import pytest
+
+import shared_context.contracts.storage as storage_module
 from shared_context.contracts.paths import ContextPaths
 from shared_context.contracts.auth import AuthManager
 from shared_context.contracts.audit import AuditLog
-from shared_context.contracts.storage import JsonStore
+from shared_context.contracts.storage import JsonStore, ProcessFileLock
 from shared_context.plugin.state import LocalState
 from shared_context.plugin.user_distillation import UserDistillationStore
+
+
+def _crash_process_file_lock_owner(
+    lock_path: str,
+    acquired: object,
+) -> None:
+    lock = ProcessFileLock(Path(lock_path))
+    lock.acquire(timeout=5.0)
+    acquired.set()  # type: ignore[attr-defined]
+    os._exit(0)
+
+
+def _contend_process_file_lock(
+    lock_path: str,
+    ready: object,
+    start: object,
+    entered: object,
+    release: object,
+    results: object,
+) -> None:
+    ready.put(os.getpid())  # type: ignore[attr-defined]
+    if not start.wait(timeout=30):  # type: ignore[attr-defined]
+        results.put(("error", "start_timeout"))  # type: ignore[attr-defined]
+        return
+    lock = ProcessFileLock(Path(lock_path))
+    try:
+        lock.acquire(timeout=5.0)
+        entered.put(os.getpid())  # type: ignore[attr-defined]
+        if not release.wait(timeout=30):  # type: ignore[attr-defined]
+            raise RuntimeError("release_timeout")
+        results.put(("ok", os.getpid()))  # type: ignore[attr-defined]
+    except BaseException as exc:
+        results.put(("error", repr(exc)))  # type: ignore[attr-defined]
+    finally:
+        lock.release()
 
 
 def test_local_state_supports_concurrent_first_initialization(tmp_path: Path) -> None:
@@ -32,31 +70,143 @@ def test_local_state_supports_concurrent_first_initialization(tmp_path: Path) ->
 
     assert len(states) == count
     assert all(state.paths.policies.exists() for state in states)
-    assert not (home / ".lock").exists()
+    lock_path = home / ".lock"
+    assert lock_path.exists()
+    replacement = ProcessFileLock(lock_path)
+    replacement.acquire(timeout=0.0)
+    replacement.release()
 
 
-def test_json_store_reaps_lock_owned_by_dead_process(tmp_path: Path) -> None:
-    paths = ContextPaths(tmp_path / "home", tmp_path / "team")
-    store = JsonStore(paths)
-    process = subprocess.Popen([sys.executable, "-c", "pass"])
-    process.wait(timeout=10)
-    paths.lock_path.write_text(
-        json.dumps(
-            {
-                "pid": process.pid,
-                "owner_token": "dead-owner",
-                "created_at_epoch": time.time() - 60,
-            }
-        ),
-        encoding="utf-8",
+def test_process_file_lock_crash_releases_to_exactly_one_contender(
+    tmp_path: Path,
+) -> None:
+    lock_path = tmp_path / "persistent-process.lock"
+    context = multiprocessing.get_context("spawn")
+    owner_acquired = context.Event()
+    owner = context.Process(
+        target=_crash_process_file_lock_owner,
+        args=(str(lock_path), owner_acquired),
     )
-    old = time.time() - 60
-    os.utime(paths.lock_path, (old, old))
+    owner.start()
+    try:
+        assert owner_acquired.wait(timeout=15)
+        owner.join(timeout=15)
+        assert owner.exitcode == 0
+    finally:
+        if owner.is_alive():
+            owner.terminate()
+        owner.join(timeout=5)
+    assert lock_path.exists()
 
-    with store.lock(timeout=2):
-        assert paths.lock_path.exists()
+    ready = context.Queue()
+    start = context.Event()
+    entered = context.Queue()
+    release = context.Event()
+    results = context.Queue()
+    contenders = [
+        context.Process(
+            target=_contend_process_file_lock,
+            args=(
+                str(lock_path),
+                ready,
+                start,
+                entered,
+                release,
+                results,
+            ),
+        )
+        for _ in range(2)
+    ]
+    first_owner = 0
+    contender_results: list[tuple[str, object]] = []
+    try:
+        for contender in contenders:
+            contender.start()
+        for _ in contenders:
+            ready.get(timeout=30)
+        start.set()
+        first_owner = int(entered.get(timeout=30))
+        time.sleep(0.2)
+        with pytest.raises(queue.Empty):
+            entered.get_nowait()
+        release.set()
+        contender_results = [
+            results.get(timeout=30) for _ in contenders
+        ]
+        second_owner = int(entered.get(timeout=30))
+        assert second_owner != first_owner
+        for contender in contenders:
+            contender.join(timeout=15)
+        assert all(contender.exitcode == 0 for contender in contenders)
+    finally:
+        start.set()
+        release.set()
+        for contender in contenders:
+            if contender.is_alive():
+                contender.terminate()
+            contender.join(timeout=5)
+        for channel in (ready, entered, results):
+            channel.close()
+            channel.join_thread()
 
-    assert not paths.lock_path.exists()
+    assert [status for status, _value in contender_results] == ["ok", "ok"]
+    assert lock_path.exists()
+
+
+def test_process_file_lock_serializes_twenty_four_threads(
+    tmp_path: Path,
+) -> None:
+    lock_path = tmp_path / "thread-process.lock"
+    count = 24
+    barrier = threading.Barrier(count)
+    counter_guard = threading.Lock()
+    active = 0
+    max_active = 0
+
+    def enter(_: int) -> None:
+        nonlocal active, max_active
+        barrier.wait(timeout=10)
+        lock = ProcessFileLock(lock_path)
+        lock.acquire(timeout=10.0)
+        try:
+            with counter_guard:
+                active += 1
+                max_active = max(max_active, active)
+            time.sleep(0.005)
+            with counter_guard:
+                active -= 1
+        finally:
+            lock.release()
+
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        list(pool.map(enter, range(count)))
+
+    assert max_active == 1
+    assert lock_path.exists()
+    assert lock_path.stat().st_size == 1
+
+
+def test_process_file_lock_release_falls_back_to_descriptor_close(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock_path = tmp_path / "release-fallback.lock"
+    owner = ProcessFileLock(lock_path)
+    owner.acquire(timeout=0.0)
+
+    def fail_explicit_unlock(_fd: int) -> None:
+        raise OSError("injected_unlock_failure")
+
+    monkeypatch.setattr(
+        storage_module,
+        "_unlock_os_file",
+        fail_explicit_unlock,
+    )
+    owner.release()
+
+    contender = ProcessFileLock(lock_path)
+    contender.acquire(timeout=0.0)
+    contender.release()
 
 
 def test_jsonl_append_discards_interrupted_tail_before_next_record(tmp_path: Path) -> None:

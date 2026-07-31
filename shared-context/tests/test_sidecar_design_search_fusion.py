@@ -8,6 +8,7 @@ from shared_context.plugin.sidecar import (
     exact_local_canonical_pack_suppressions,
     merge_candidate_payloads,
 )
+from shared_context.plugin.generated_assets import CanonicalBinding
 
 
 def test_context_pack_load_state_never_conflates_remote_body_and_local_path() -> None:
@@ -161,6 +162,82 @@ def test_design_search_folds_real_central_metadata_projections() -> None:
     assert merged[0]["related_design_resources"][0][
         "design_object_key"
     ] == "shared-context-architecture"
+
+
+class BoundGeneratedRepository:
+    def get_canonical_binding(
+        self,
+        route_scope: str,
+        local_resource_id: str,
+    ) -> CanonicalBinding:
+        assert route_scope == "design_thinking"
+        assert local_resource_id == "local_evolution"
+        return CanonicalBinding(
+            route_scope=route_scope,
+            local_resource_id=local_resource_id,
+            binding_status="bound",
+            canonical_resource_id="canonical_evolution",
+            accepted_canonical_revision=3,
+            accepted_canonical_content_hash="sha256:" + "a" * 64,
+        )
+
+
+def test_bound_local_and_canonical_evolution_fold_to_canonical_primary() -> None:
+    local = [
+        {
+            "resource_id": "local_evolution",
+            "resource_type": "design_evolution",
+            "design_object_key": "old-key-before-artifact",
+            "title": "Local projection",
+            "source": {
+                "metadata": {
+                    "revision_ref": {"local_revision": 4},
+                }
+            },
+        }
+    ]
+    central = [
+        {
+            "resource_id": "canonical_evolution",
+            "resource_type": "design_evolution",
+            "design_object_key": "artifact-authoritative-key",
+            "title": "Canonical evolution",
+            "exact_selector": {
+                "selector_version": "exact_resource_selector.v1",
+                "plane": "generated",
+                "resource_id": "canonical_evolution",
+                "canonical_resource_id": "canonical_evolution",
+                "canonical_revision": 3,
+                "content_digest": "sha256:" + "a" * 64,
+                "scope_ref": "project:shared-context",
+                "grant_id": "grant-a",
+            },
+        }
+    ]
+
+    merged = merge_candidate_payloads(
+        local,
+        central,
+        10,
+        local_generated_repository=BoundGeneratedRepository(),  # type: ignore[arg-type]
+    )
+
+    assert [item["resource_id"] for item in merged] == [
+        "canonical_evolution"
+    ]
+    assert merged[0]["design_object_key"] == (
+        "artifact-authoritative-key"
+    )
+    assert merged[0]["rank_sources"] == [
+        {"source": "central", "rank": 1},
+        {"source": "local", "rank": 1},
+    ]
+    assert merged[0]["local_generated_projection"] == {
+        "resource_id": "local_evolution",
+        "local_revision": 4,
+        "binding_status": "bound",
+        "canonical_resource_id": "canonical_evolution",
+    }
 
 
 class ExactArtifactRegistry:

@@ -10,6 +10,7 @@ from shared_context.contracts.governance import GovernedScopeDirectory
 from shared_context.plugin.artifact_registry import (
     ArtifactObservation,
     ArtifactPrincipal,
+    ArtifactRecordConflict,
     ArtifactRouteClaim,
     LocalArtifactRegistry,
     stable_full_file_version,
@@ -183,13 +184,13 @@ def test_artifact_member_persists_stable_ref_and_full_digest(tmp_path: Path) -> 
     )
 
 
-def test_design_view_persistence_requires_exact_governed_scope(
+def test_design_view_persistence_requires_exact_scope_ref(
     tmp_path: Path,
 ) -> None:
     project, state, identity, workspace, indexer = setup_indexer(tmp_path)
     source = project / "design.md"
     source.write_text("# Combat", encoding="utf-8")
-    indexer._process_one(
+    result = indexer._process_one(
         {"relative_path": "design.md", "file_exists": True, "change_kind": "modified"},
         identity,
         workspace,
@@ -200,13 +201,27 @@ def test_design_view_persistence_requires_exact_governed_scope(
 
     assert resource.source.metadata["governed_view_scope_ref"]
     assert resource.source.metadata["grant_scope_ref"]
-    resource.source.metadata.pop("governed_view_scope_ref")
+    handle = indexer.artifacts.find_by_observation(
+        indexer._artifact_observation(
+            identity,
+            workspace,
+            source,
+            "design.md",
+        )
+    )
+    assert handle is not None
+    assert handle.local_artifact_id == result["local_artifact_id"]
 
     with pytest.raises(
-        KeyError,
-        match="design_artifact_governed_view_scope_ref_missing",
+        ArtifactRecordConflict,
+        match="artifact_route_view_identity_required",
     ):
-        indexer._persist_design_view(resource)
+        state.upsert_artifact_view(
+            handle,
+            route_scope="design_thinking",
+            scope_ref="",
+            resource=resource,
+        )
 
 
 def test_delete_only_marks_missing_and_enqueues_unregister(tmp_path: Path) -> None:

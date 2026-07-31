@@ -27,7 +27,13 @@ from shared_context.contracts.governance import (
 from shared_context.contracts.paths import ContextPaths
 from shared_context.contracts.utils import sha256_text
 from helpers import NoArtifactOwnerControl
-from test_user_knowledge_central import new_analysis, process_one, proposal
+from test_user_knowledge_central import (
+    active_shared_head,
+    canonical_projection,
+    new_analysis,
+    process_one,
+    proposal,
+)
 
 
 def _registered_owner(
@@ -50,7 +56,7 @@ def _latest_control(
     revoked_attestation_ref: str,
 ) -> dict:
     heads = repository.get_heads(canonical_resource_id)
-    latest = dict(heads["latest_owner"])
+    _, latest = active_shared_head(repository, canonical_resource_id)
     manifest = repository.get_manifest(canonical_resource_id)
     return {
         "local_resource_id": local_resource_id,
@@ -109,20 +115,24 @@ def test_delete_evidence_preflights_all_cards_then_recomputes_canonical_maintena
         if match is None:
             return {
                 "decision": "new",
+                "route_classification": "person_knowledge",
                 "candidate_canonical_resource_id": "",
                 "canonical_content": payload["proposal"][
                     "proposed_content_body"
                 ],
+                "canonical_projection": canonical_projection(payload),
                 "reason": "first canonical card",
             }
         return {
             "decision": "evolve",
+            "route_classification": "person_knowledge",
             "candidate_canonical_resource_id": match[
                 "canonical_resource_id"
             ],
             "canonical_content": payload["proposal"][
                 "proposed_content_body"
             ],
+            "canonical_projection": canonical_projection(payload),
             "reason": "same owner knowledge object",
         }
 
@@ -265,7 +275,10 @@ def test_delete_evidence_preflights_all_cards_then_recomputes_canonical_maintena
             injected_second_card_update = True
             second_heads = repository.get_heads(clean_card)
             second_manifest = repository.get_manifest(clean_card)
-            second_latest = dict(second_heads["latest_owner"])
+            _, second_latest = active_shared_head(
+                repository,
+                clean_card,
+            )
             concurrent = {
                 "command_id": "concurrent-second-card-control",
                 "route_scope": "user_distillation",
@@ -499,7 +512,7 @@ def test_owner_card_delete_immediately_fences_and_erases_related_budget_replay(
     )
     heads = repository.get_heads(canonical_id)
     manifest = repository.get_manifest(canonical_id)
-    latest = dict(heads["latest_owner"])
+    _, latest = active_shared_head(repository, canonical_id)
     handbook = UserCollaborationHandbook(
         paths,
         generated_repository=repository,
@@ -509,7 +522,7 @@ def test_owner_card_delete_immediately_fences_and_erases_related_budget_replay(
     handbook.rebuild_index()
     handbook_root = handbook.index_state_path.parent
     assert len(list((handbook_root / "generations").glob("*"))) >= 2
-    assert handbook_sentinel.encode() in b"".join(
+    assert handbook_sentinel.encode() not in b"".join(
         path.read_bytes().lower()
         for path in handbook_root.rglob("*")
         if path.is_file()
@@ -605,7 +618,7 @@ def test_owner_delete_stays_retryable_until_all_handbook_generations_are_removed
     assert handbook_root.exists()
     heads = repository.get_heads(canonical_id)
     manifest = repository.get_manifest(canonical_id)
-    latest = dict(heads["latest_owner"])
+    _, latest = active_shared_head(repository, canonical_id)
     control = UserKnowledgeControlPlane(
         paths,
         generated_repository=repository,

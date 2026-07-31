@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
+from ..agent_identity import canonical_agent_name
 
 PATCH_HEADER = re.compile(r"^\*\*\*\s+(Add|Update|Delete)\s+File:\s+(.+?)\s*$", re.MULTILINE)
 MOVE_HEADER = re.compile(r"^\*\*\*\s+Move\s+to:\s+(.+?)\s*$", re.MULTILINE | re.IGNORECASE)
@@ -60,7 +61,7 @@ def transcript_artifact_observations(
 
 def record_artifact_observations(record: dict[str, Any], agent_name: str, timestamp: str = "") -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
-    provenance = "codex_transcript" if normalize_agent(agent_name) == "codex" else "claude_tool_history"
+    provenance = "codex_transcript" if canonical_agent_name(agent_name) == "codex" else "claude_tool_history"
 
     for value in find_values(record, {"modified_files", "file_paths"}):
         if isinstance(value, list):
@@ -131,7 +132,7 @@ def observation(path: str, change_kind: str, provenance: str, timestamp: str, ag
         "change_kind": change_kind,
         "provenance": provenance,
         "observed_at": timestamp,
-        "agent_name": normalize_agent(agent_name),
+        "agent_name": canonical_agent_name(agent_name),
         "coverage": "transcript_tool_headers_only",
         "patch_content_stored": False,
     }
@@ -221,7 +222,6 @@ def dedupe_observations(values: list[dict[str, Any]]) -> list[dict[str, Any]]:
         result.append(item)
     return result
 
-
 def timestamp_is_recent(timestamp: str, boundary: str) -> bool:
     if not boundary:
         return True
@@ -235,8 +235,3 @@ def timestamp_is_recent(timestamp: str, boundary: str) -> bool:
     if minimum.tzinfo is None and observed.tzinfo is not None:
         minimum = minimum.replace(tzinfo=observed.tzinfo)
     return observed >= minimum
-
-
-def normalize_agent(value: str) -> str:
-    normalized = str(value or "unknown").strip().casefold().replace("_", "-")
-    return {"claude": "claude-code", "claudecode": "claude-code"}.get(normalized, normalized)

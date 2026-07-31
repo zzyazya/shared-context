@@ -207,6 +207,79 @@ def validate_search_query(
     )
 
 
+def compose_bounded_search_query(
+    values: Iterable[str],
+    *,
+    separator: str = "；",
+    reason_prefix: str = "search_query",
+) -> SearchQueryContract:
+    """Compose prioritized fragments into one query that is valid by construction.
+
+    Fragments are considered in caller order and deduplicated before joining.
+    When the next fragment would cross the public character or base-term limit,
+    the longest valid prefix is retained.  Lower-priority fragments are still
+    considered because they may add only punctuation or terms already present.
+    """
+
+    if not isinstance(separator, str):
+        raise ValueError(f"{reason_prefix}_separator_string_required")
+    if isinstance(values, (str, bytes)) or not isinstance(values, Iterable):
+        raise ValueError(f"{reason_prefix}_fragments_array_required")
+    fragments: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        if not isinstance(value, str):
+            raise ValueError(f"{reason_prefix}_fragment_string_required")
+        fragment = value.strip()
+        key = fragment.casefold()
+        if not fragment or key in seen:
+            continue
+        seen.add(key)
+        fragments.append(fragment)
+
+    selected = ""
+    for fragment in fragments:
+        joiner = separator if selected else ""
+        remaining = SEARCH_QUERY_MAX_CHARS - len(selected) - len(joiner)
+        if remaining <= 0:
+            break
+        candidate = selected + joiner + fragment[:remaining]
+        try:
+            selected = validate_search_query(
+                candidate,
+                reason_prefix=reason_prefix,
+            ).value
+            continue
+        except ValueError:
+            pass
+
+        raw_terms: set[str] = set()
+        cutoff = len(candidate)
+        for match in _QUERY_BASE_TERM.finditer(candidate.casefold()):
+            raw_terms.add(match.group(0))
+            if len(raw_terms) > SEARCH_QUERY_MAX_TERMS:
+                cutoff = match.start()
+                break
+        fragment_start = len(selected) + len(joiner)
+        fragment_prefix = candidate[fragment_start:cutoff].rstrip()
+        if not _QUERY_BASE_TERM.search(fragment_prefix):
+            continue
+        bounded = selected + joiner + fragment_prefix
+        if bounded == selected:
+            continue
+        try:
+            selected = validate_search_query(
+                bounded,
+                reason_prefix=reason_prefix,
+            ).value
+        except ValueError:
+            # A punctuation-only fragment can have no legal non-empty prefix.
+            # It contributes no retrieval value and is safely skipped.
+            continue
+
+    return validate_search_query(selected, reason_prefix=reason_prefix)
+
+
 def bounded_search_query_terms(
     value: Any,
     *,

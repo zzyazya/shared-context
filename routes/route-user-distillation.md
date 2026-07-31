@@ -8,7 +8,7 @@
 >
 > 事件与历史公共底座：`确定性上下文加载MVP技术方案拆分/07-通用触发时机与路由调度.md`
 
-本文只定义 Route 3 的治理对象、抽取门槛、权限和消费方式。事件生产、跨 Agent 历史发现、游标、lease、retry、长时静默和后台调度由公共 `ConversationGovernanceRuntime` 负责，Route 3 不重复实现。
+本文只定义 Route 3 的治理对象、抽取门槛、权限和消费方式。事件生产、跨 Agent 历史发现、游标、window governance slice、lease、retry、长时静默和后台调度由公共 `ConversationGovernanceRuntime` 负责，Route 3 不重复实现。
 
 ## 1. 产品目标
 
@@ -134,7 +134,7 @@ Lexicon 的核心判断不是“这个词是否技术上特殊”，而是“同
 
 ## 5. 来源与公共历史能力
 
-首次启用 workspace 后，公共 Runtime 自动发现当前设备上能够确定关联到该 workspace 的不同 Agent 历史。Route 3 与 Design Route 都使用 30 天 lookback，但各自拥有独立 triage、projection、cursor 和治理结果。
+首次启用 workspace 后，公共 Runtime 自动发现当前设备上能够确定关联到该 workspace 的不同 Agent 历史。Route 3 与 Design Route 都使用 30 天 lookback，但各自拥有独立 triage、projection、cursor 和治理结果。每个 safe Projection 成功 commit 后，Runtime 沿同一个冻结 window slice 立即续接下一页；它只复用已绑定 Source / locator，不重新扫描 Agent 历史，也不等待低频 reconcile。源快照瞬态异常只延后后续页，不回滚已经写入的 Evidence 或卡片 Effect。
 
 Route 3 不应只依赖聊天中的明确自述，还可以使用两类受控证据：
 
@@ -151,9 +151,19 @@ Route 3 不应只依赖聊天中的明确自述，还可以使用两类受控证
 - Artifact 必须有可靠 author/maintainer 或 owner 行为归属；仅位于 owner 当前 workspace 不构成个人归属；
 - 原始聊天正文不上传中央，中央只接收安全卡片正文和有界 evidence attestation；
 - 同一会话在 Codex、Cursor 或 Hook 中出现多份表示时，公共逻辑集群负责去重；
-- 同一长会话中的不同真实工作片段用 `work episode` 区分，不能因为属于同一个聊天窗口就永远只算一次证据。
+- 同一长会话可以按可靠活动周期形成多个 durable `work episode` 边界，不能因为属于同一个聊天窗口就永远只算一次证据；该边界是工程上可审计的近似，不声称已经完成工作阶段的语义切分。
 
-`work episode = canonical logical cluster + safe slice`。逻辑集群后续发生 alias repair 时必须重算 episode，既不能把同一次工作虚增成多份证据，也不能把同一会话内不同工作阶段全部压成一份。
+公共 `window_governance_slice` 与 Route 3 `work episode` 是两层身份。若长静默事件声明 `conversation_slice_available=false`，本 Route 只保留 no-op / coverage，不扫描 sibling window，也不把一次空静默计作 Evidence：
+
+```text
+window governance slice = 权威窗口 / source / logical cluster + activity generation + 冻结 cursor range
+work episode             = canonical logical cluster + durable episode boundary ref
+episode slice ref        = work episode 内部为控制输入大小形成的工程 safe slice
+```
+
+window slice 只决定某窗口这次可读取到哪里；它不能直接证明一次独立人物行为。一个 window slice 内的多个 safe slice 仍是同一个 work episode，同一 cursor 的重复静默也不能增加 Evidence 独立性。当前 Runtime 以可靠窗口的 activity generation + silence period 作为在线 episode 边界；历史回补则以 canonical logical cluster + source generation 作为保守边界。Route 3 在这些 episode 之上做候选和卡片的语义聚合，不自行按 chunk 重写 episode 身份。逻辑集群后续发生 alias repair 时必须用 durable boundary ref 重算，不能把同一次工作虚增成多份证据。
+
+可靠窗口恢复活跃时，只归还该窗口尚未提交的 Projection；已经提交到 Evidence Ledger 的 claim 永不删除。其他静默窗口继续抽取，已经脱离窗口原文的 candidate/card 聚合也继续。匿名 unknown 无法归窗时才对 workspace fail-closed。
 
 ## 6. 证据门槛
 
@@ -183,6 +193,8 @@ Admission 只决定“值得继续看什么”；Deep Extraction 负责生成卡
 
 禁止用“需要 owner 进一步解释”“暂无，等待更多证据”之类占位文本补齐正式卡。一个批次中单张卡不合格时只过滤该卡，保留同批其它有效卡；整批为空是正常治理结果，不为凑产物重复调用 LLM。
 
+Deep 对每个 Admission 都必须形成闭合处置：成功形成卡、模型明确给出语义拒绝，或保留为后续独立 Deep 子任务。模型只返回部分 Admission 时，工程层只记录真正被卡片或明确拒绝覆盖的 anchor；遗漏项保持 pending，不能用整批成功、空卡或虚构 rejection 消费掉。多个 Admission 合并成同一 card identity 时，它们都算已被有效处置。
+
 正文必须区分 `transferable_application_contexts` 与 `origin_examples`：
 
 - `transferable_application_contexts` 用于 Handbook 搜索，描述脱离当前项目后仍适用的领域、问题和工作场景；
@@ -211,13 +223,14 @@ Deep Extraction 采用召回优先：结构完整但证据仍偏窄的卡可以�
 
 ```text
 授权的 Agent 历史 / 当前窗口增量 / 可归属工作产物
-  -> 公共历史预筛与安全投影
+  -> 公共历史预筛或签名 window governance slice
+  -> 不越过冻结 high-watermark 的安全投影
   -> 低成本人物信号暂存
-  -> 跨窗口、跨 Agent、跨 work episode 语义聚类
+  -> 本机跨窗口、跨 Agent、跨 work episode Evidence 语义聚类
   -> Route 1/2 / 通用知识 / 人物知识归属判断
   -> Route 3 人物价值闸门
   -> 本机 Evidence Ledger + work episode
-  -> 达到证据门槛
+  -> 按 owner + candidate/card identity 串行集合并集、达到证据门槛
   -> Deep Extraction
   -> 卡片结构、真实查询、行动增量与安全门槛
   -> 本机不可变 formal revision
@@ -230,7 +243,9 @@ Deep Extraction 采用召回优先：结构完整但证据仍偏窄的卡可以�
   -> exact selector 读取
 ```
 
-中央只能在同一个 `owner_user_id` 内归并不同 Agent、不同窗口和不同设备的兼容候选。不同 owner 永不自动合并。中央 LLM 负责 `new / evolve / duplicate / new_sense / conflict / supersede / reclassify` 语义判断，并在不丢失证据边界的前提下把多个项目案例收敛为人物的稳定含义、判断、方法或协议；工程层负责 owner、Scope、revision、hash、CAS、幂等和 ACL。
+本机先在同一个 `owner_user_id` 内归并本 endpoint 的不同 Agent、窗口和 work episode Evidence。Evidence refs 必须在同一事务做集合并集；同一 candidate/card identity 使用 durable keyed lease，重新读取完整 Evidence 后再 Deep / CAS 写 revision，避免两个窗口并发时最后写入者丢掉另一份证据。不同 candidate 可以并发。
+
+中央只归并不同 endpoint 提交的同 owner 兼容候选，不替代上述本机聚合。不同 owner 永不自动合并。中央 LLM 负责 `new / evolve / duplicate / new_sense / conflict / supersede / reclassify` 语义判断，并在不丢失证据边界的前提下把多个项目案例收敛为人物的稳定含义、判断、方法或协议；工程层负责 owner、Scope、revision、hash、CAS、幂等和 ACL。
 
 中央不是只做文本去重。它必须再次执行三项治理：
 
@@ -356,7 +371,7 @@ Handbook 消费的默认产品不是“把卡片原文展示出来”，而是�
 - 模型选择 exact existing candidate 时，候选 identity、label 与 work domain 以本机既有事实为准；新 episode 的粗领域分类不能把同一人物候选分叉，也不会触发整批 schema retry；
 - Deep 的 `relation_refs` 只是可选增强，只能引用本次输入 `existing_card_candidates` 中的 exact `card_ref_id`；模型发明、遗漏或越界的关系由工程层局部丢弃，不能让已经合格的卡片整批失败并重复消耗 LLM；
 - Admission 使用稀疏正例契约：每个输入 window 必须回显，但只输出 admitted / unbound 人物知识候选，负例和未达到人物知识门槛的 anchor 由工程层按省略项确定性记为 rejected，不再要求 LLM 为大量负例生成完整对象；本机全候选匹配和中央 canonical 合并不因此缩小；
-- Admission 可批量并发，独立候选可并发 Deep；Evidence、revision、Proposal 和索引写入保持确定性串行/CAS；
+- Admission 可按不同窗口 slice 批量并发；同一 candidate/card identity 的 Evidence 集合并集、Deep、revision 与 Proposal 由 keyed lease 串行并重新读取最新集合，不同候选才可并发；
 - 已提交部分 Deep 分片但仍有剩余属于立即 continuation，不得伪装成 quota 并进入分钟级退避；
 - 单个 Admission / Deep 子片连空候选请求都超过输入契约属于 `internal:llm_input_contract_exceeded`，保留具体 detail code，不得伪装成额度耗尽；
 - quota、deadline、provider、schema、permission、stale 和 central unavailable 使用不同失败码；
@@ -364,14 +379,17 @@ Handbook 消费的默认产品不是“把卡片原文展示出来”，而是�
 - 不限额时 Deep 默认允许 8,000 output tokens，以容纳最多 6 张 strict 多卡结果；启用额度时按 cycle 输出池为 Admission 和配置的 Deep 调用数预留份额，避免单次预约反过来使调用次数配置失效；
 - Admission 和 Deep 都可能各自占满一次完整 provider 窗口，因此不要求它们在同一个 240 秒 pass 内连跑。Admission 已提交而 Deep 尚未启动时保留为无错误 continuation，由下一次公平时间片继续，不创建注定取消的预算预约；
 - 中央 Design / User canonical 长内容请求默认允许 180 秒；Proposal 审计记录每次 attempt duration、最近错误和完成/失败时间，避免只看到 `TimeoutError` 而不知道实际等待多久；
-- Schema 冲突、无效 JSON 或中央拒绝不能静默当作“没有画像”；processing unit 保持 retryable 或进入明确 review。HTTP 状态、URL 错误类型、strict length / content filter / refusal 等只记录无正文的稳定 detail code，不再全部压成 `provider unavailable`；
+- 本机卡片正文、Generated revision / Manifest、中央 Proposal 和中央 Decision 共用文本质量门；不可逆乱码、非法控制字符和 surrogate 不得进入 Handbook 正文或索引；
+- 中央 Provider 不可用、超时、非法模型响应和模型生成正文质量错误始终保持 durable retryable，并使用有上限指数退避；确定性的 Proposal schema、权限、身份或状态错误才 terminal。Schema 冲突、无效 JSON 或中央拒绝不能静默当作“没有画像”；HTTP 状态、URL 错误类型、strict length / content filter / refusal 等只记录无正文的稳定 detail code，不再全部压成 `provider unavailable`；
+- 中央最终卡片正文 hash 等于当前 write head 时绑定现有 exact revision，只刷新 evidence / binding metadata、Manifest、catalog / feed 与 Handbook 投影，不制造同正文 revision；
+- Route 3 的中央同步只有在所有 Generated Proposal 已取得终态且没有 terminal failure 时才 `converged`；pending、failed 或缺失 Generated 收敛事实都必须显式返回；
 - `distill_enabled=false`、没有新材料和整批安全过滤为空属于正常 no-op，不重试 LLM。
 
 ## 14. 当前实现与下一次验收
 
 - [x] 30 天跨 Agent 历史、当前窗口增量和 Route 独立游标。
 - [x] authenticated owner 主证据、assistant context-only 和跨 surface 逻辑去重。
-- [x] work episode 证据门槛及 alias repair。
+- [x] window governance slice 与 work episode / safe slice 分层；证据门槛按 durable boundary ref 计数，alias repair 不按工程 chunk 虚增 episode。
 - [x] 隐性 demonstrated workflow 不要求 owner 明确自述。
 - [x] 四类卡片专用 usefulness gate，拒绝空泛画像和占位卡。
 - [x] 本机 formal revision 与中央发布资格分离；窄场景卡保留本机，中央发布门按卡片类型、独立逻辑会话、行动增量和 Route 2 非重复复核。
@@ -381,6 +399,11 @@ Handbook 消费的默认产品不是“把卡片原文展示出来”，而是�
 - [x] Route 关闭后非 owner 搜索与旧 selector exact-read 立即失效；重开恢复。
 - [x] Playbook 与引用 Artifact 独立授权，卡片共享不泄露 Markdown 正文。
 - [x] 中央 Schema 闭合校验、Structured Output、重试、预算和定向自动化测试。
+- [x] Deep Admission 逐项闭合：卡片、明确语义拒绝或 durable continuation 三选一；部分模型结果不再吞掉遗漏项。
+- [x] 公共文本质量门覆盖本机卡、Proposal、中央 Decision 和索引；瞬态中央生成失败持续 retryable。
+- [x] 同正文 hash 绑定现有 canonical revision 并刷新证据/索引；Generated Proposal 未终态时不报告中央收敛。
+- [x] 窗口级 admission：A 活跃只归还 A 未提交 Projection，B 静默继续；同 generation / high-watermark 幂等，已提交 Evidence 保留。
+- [x] 同一 candidate/card identity 使用本机 keyed lease + Evidence 集合并集 + revision CAS；中央只负责跨 endpoint canonical 归并。
 
 本次开发状态如下；代码完成不等于旧中央数据自动符合新模型，Demo 必须 reset 后重新生成并用真实问题验收：
 

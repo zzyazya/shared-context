@@ -330,6 +330,7 @@ def design_note_maintenance_json(payload: dict[str, Any]) -> dict[str, Any]:
             "summary": "回答当前方案是什么，不写执行日志。",
             "object_boundary": "summary 只保留该对象自身能力、输入输出和稳定边界；上层产品闭环或下层模块只作为关系提及，不展开成重复摘要。",
             "evolution_text": "回答设计原因和有意义的模块变化，不写逐行 diff。",
+            "evidence_ordering": "同一 source 的 cursor 是硬顺序；不同窗口的时间只作提示。较旧材料晚到时可以补充演进，但不能无明确替代或恢复语义回退 existing Note 的当前摘要；无法判断先后时保留并行或冲突，不按任务领取顺序覆盖。",
             "evidence": "只能引用 input_chunks 给出的 source_id 和 cursor 范围。",
             "artifacts": "只能引用 allowed_artifact_refs。",
             "privacy": "不要输出绝对路径、聊天原文大段摘抄、密钥、思维链或内部 locator。",
@@ -343,6 +344,8 @@ def design_artifact_batch_json(payload: dict[str, Any]) -> dict[str, Any]:
         system=(
             "你是 shared-context 本机 Design Artifact 批量分类与父对象分组器。输入是一批由 Agent 实际创建、修改或删除的 Markdown 候选。"
             "对每个 observation_id 恰好输出一个结果。先在整批文档和 known_parent_objects 中识别共同上层对象，再决定 standalone_resource、parent_member 或 reject。"
+            "known_evolution_objects 是此前从聊天中形成的设计演进对象；只有当前文档与其中某项确定描述同一个设计对象时，"
+            "才原样填写 matched_evolution_resource_id，否则必须留空。不能只凭共同产品名、标题前缀或少量词重合绑定。"
             "产品/主要能力、系统/框架/跨模块约束、稳定高影响契约和整体视觉系统可以 standalone；单个路由、页面、组件、动画、图标、局部维护方案默认 parent_member。"
             "普通 README、会议记录、分享/汇报、执行日志、临时 TODO、仅描述代码改动的文档 reject。"
             "Codex/Cursor/Claude skill、开发守门 Agent、代码审查或测试评测工具、个人开发工作流也默认 reject；只有文档明确证明其本身是最终用户产品能力时才重新判断。"
@@ -365,6 +368,7 @@ def design_artifact_batch_json(payload: dict[str, Any]) -> dict[str, Any]:
             "group_first": "同一框架下的多个具体路由/能力文档应共享 parent_object_key，不各自提升成上层对象。",
             "half_life": "开发完成后查询价值低且不约束上层边界的局部功能不能 standalone。",
             "current_state": "summary 描述实际方案，不描述 AI 编辑过程。",
+            "evolution_binding": "matched_evolution_resource_id 只能从 known_evolution_objects.resource_id 精确选择；parent_member 和 reject 必须留空。",
             "scope": "明确为通用、跨项目或另一产品时 cross_scope，不能仅凭当前 workspace 覆盖。",
             "privacy": "不输出绝对路径、长正文、密钥或思维链。",
         },
@@ -534,6 +538,7 @@ def design_artifact_item_response_schema(
         "scope_relation": string_schema(
             enum=["current_scope", "cross_scope", "unspecified"]
         ),
+        "matched_evolution_resource_id": string_schema(),
     }
     if include_observation_id:
         properties = {
@@ -668,6 +673,13 @@ def material_payload(
             "scope_relation": str(note.get("scope_relation", "existing_scope")),
             "binding_basis": string_list(note.get("binding_basis", ["existing_note"]), 8, 120),
             "binding_status": str(note.get("binding_status", "")),
+            "last_evidence_at": str(note.get("last_evidence_at", "")),
+            "evidence_window_start": str(
+                note.get("evidence_window_start", "")
+            ),
+            "evidence_window_end": str(
+                note.get("evidence_window_end", "")
+            ),
         }
         if include_note_content:
             item["evolution_text"] = str(note.get("evolution_text", ""))[:6000]

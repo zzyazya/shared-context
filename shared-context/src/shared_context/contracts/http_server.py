@@ -46,7 +46,6 @@ class JsonHandler(BaseHTTPRequestHandler):
                 if principal is not None:
                     payload["_authenticated_principal"] = to_plain(principal)
             result = callback(payload)
-            self._send(result, HTTPStatus.OK)
         except RequestEntityTooLarge as exc:
             self._send(
                 {
@@ -79,6 +78,14 @@ class JsonHandler(BaseHTTPRequestHandler):
             )
         except Exception as exc:
             self._send({"status": "error", "error_type": type(exc).__name__, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        else:
+            # A control-plane shutdown must not interrupt its own response.
+            # Only a successfully serialized and flushed response can trigger
+            # the optional server callback.
+            self._send(result, HTTPStatus.OK)
+            after_response = getattr(self.server, "after_response", None)
+            if after_response is not None:
+                after_response(self.path, result)
 
     def _read_json(self) -> dict[str, Any]:
         raw_length = str(self.headers.get("Content-Length", "0") or "0").strip()
@@ -104,5 +111,6 @@ class JsonHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+        self.wfile.flush()
 
 

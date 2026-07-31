@@ -46,11 +46,12 @@ from .workspace import (
 )
 
 
-SCHEMA_VERSION = "local_artifact_registry.v11"
+SCHEMA_VERSION = "local_artifact_registry.v13"
 READ_OPERATIONS = frozenset({"summary", "search", "line_range", "full_text"})
 MOVE_PROOFS = frozenset({"move_event", "file_id", "vcs_rename", "case_only"})
 NON_TERMINAL_COMMAND_STATUSES = frozenset({"queued", "leased", "retryable", "review_required"})
 TERMINAL_COMMAND_STATUSES = frozenset({"completed", "rejected", "conflict", "cancelled"})
+MAX_COMPOSER_ARTIFACT_SEAL_PRUNE_BATCH_SIZE = 10_000
 
 
 class LocalArtifactRegistry:
@@ -60,11 +61,21 @@ class LocalArtifactRegistry:
     receipt marker, and sync cursor changes must have one real transaction boundary.
     """
 
-    def __init__(self, root: Path):
+    def __init__(
+        self,
+        root: Path,
+        *,
+        epoch_clock: Callable[[], int] | None = None,
+    ):
         self.root = Path(root).expanduser().resolve()
         self.registry_root = self.root / "registry"
         self.registry_root.mkdir(parents=True, exist_ok=True)
         self.db_path = self.registry_root / "artifacts.db"
+        if epoch_clock is not None and not callable(epoch_clock):
+            raise ArtifactRecordConflict(
+                "artifact_registry_epoch_clock_invalid"
+            )
+        self._epoch_clock = epoch_clock or (lambda: int(time.time()))
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
@@ -81,6 +92,24 @@ class LocalArtifactRegistry:
     def _initialize(self) -> None:
         ensure_runtime_sqlite_wal(self.db_path)
         with self._transaction() as db:
+            # Clean cutover must reject an older Registry before any v13 DDL
+            # references columns that do not exist in that database.
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS registry_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )"""
+            )
+            installed = db.execute(
+                "SELECT value FROM registry_meta WHERE key='schema_version'"
+            ).fetchone()
+            if (
+                installed is not None
+                and str(installed["value"]) != SCHEMA_VERSION
+            ):
+                raise ArtifactRecordConflict(
+                    "artifact_registry_schema_mismatch"
+                )
             statements = (
                 """CREATE TABLE IF NOT EXISTS registry_meta (
                     key TEXT PRIMARY KEY,
@@ -215,6 +244,15 @@ class LocalArtifactRegistry:
                     updated_at TEXT NOT NULL,
                     UNIQUE(artifact_view_id, binding_id, scope_ref)
                 )""",
+                """CREATE TABLE IF NOT EXISTS artifact_composer_handle_seals (
+                    handle_id TEXT PRIMARY KEY,
+                    artifact_view_id TEXT NOT NULL REFERENCES artifact_route_views(artifact_view_id) ON DELETE CASCADE,
+                    principal_fingerprint TEXT NOT NULL,
+                    project_id TEXT NOT NULL,
+                    handle_digest TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at_epoch INTEGER NOT NULL CHECK(expires_at_epoch > 0)
+                )""",
                 """CREATE INDEX IF NOT EXISTS artifact_bindings_by_record
                     ON artifact_bindings(local_artifact_id, binding_status)""",
                 """CREATE INDEX IF NOT EXISTS artifact_commands_by_status
@@ -225,6 +263,8 @@ class LocalArtifactRegistry:
                     ON artifact_canonical_views(canonical_view_id, artifact_view_id)""",
                 """CREATE INDEX IF NOT EXISTS artifact_receipts_by_cursor
                     ON artifact_command_receipts(sync_cursor)""",
+                """CREATE INDEX IF NOT EXISTS artifact_composer_handle_seals_by_expiry
+                    ON artifact_composer_handle_seals(expires_at_epoch, handle_id)""",
             )
             for statement in statements:
                 db.execute(statement)
@@ -297,6 +337,11 @@ class LocalArtifactRegistry:
                 "scope_ref", "acl_version", "scope_lifecycle_epoch",
                 "operations_json", "record_revision", "full_content_digest", "state",
                 "directive_digest", "command_id", "command_payload_hash", "created_at", "updated_at",
+            },
+            "artifact_composer_handle_seals": {
+                "handle_id", "artifact_view_id", "principal_fingerprint",
+                "project_id", "handle_digest", "created_at",
+                "expires_at_epoch",
             },
         }
         for table, expected_columns in required.items():
@@ -2641,6 +2686,281 @@ class LocalArtifactRegistry:
                 "status": str(row["binding_status"]),
                 "updated_at": str(row["updated_at"]),
             }
+
+    def get_active_scope_read_grant(
+        self,
+        artifact_view_id: str,
+        *,
+        governed_scope_ref: str,
+        acl_version: int,
+        scope_lifecycle_epoch: int,
+        required_operations: Sequence[str],
+    ) -> dict[str, Any] | None:
+        """Return the one current active grant for an exact Artifact view.
+
+        This is a read-only authority lookup for trusted local adapters.  It
+        deliberately accepts an Artifact view id rather than a locator or a
+        caller-assembled version fence.  The joins make stale grants,
+        withdrawn grants, inactive bindings, and grants detached from the
+        current record/view/canonical binding invisible to the caller.
+        """
+
+        operations = sorted(set(str(item) for item in required_operations))
+        if (
+            not artifact_view_id
+            or not governed_scope_ref
+            or isinstance(acl_version, bool)
+            or not isinstance(acl_version, int)
+            or acl_version < 1
+            or isinstance(scope_lifecycle_epoch, bool)
+            or not isinstance(scope_lifecycle_epoch, int)
+            or scope_lifecycle_epoch < 1
+            or not operations
+            or any(item not in READ_OPERATIONS for item in operations)
+        ):
+            raise ArtifactPermissionDenied(
+                "artifact_exact_scope_grant_query_invalid"
+            )
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """SELECT g.*
+                   FROM artifact_scope_grants g
+                   JOIN artifact_records r
+                     ON r.local_artifact_id=g.local_artifact_id
+                   JOIN artifact_bindings b
+                     ON b.binding_id=g.binding_id
+                    AND b.local_artifact_id=g.local_artifact_id
+                   JOIN artifact_route_views v
+                     ON v.artifact_view_id=g.artifact_view_id
+                    AND v.local_artifact_id=g.local_artifact_id
+                   JOIN artifact_canonical_views c
+                     ON c.artifact_view_id=g.artifact_view_id
+                    AND c.local_artifact_id=g.local_artifact_id
+                   WHERE g.artifact_view_id=?
+                     AND g.state='active'
+                     AND g.scope_ref=?
+                     AND g.governed_scope_ref=?
+                     AND g.acl_version=?
+                     AND g.scope_lifecycle_epoch=?
+                     AND r.lifecycle_status='active'
+                     AND b.binding_status='active'
+                     AND v.lifecycle_status='active'
+                     AND c.binding_status='bound'
+                     AND g.record_revision=r.record_revision
+                     AND g.full_content_digest=r.full_content_digest
+                     AND g.artifact_view_revision=v.view_revision
+                     AND v.source_record_revision=r.record_revision
+                     AND v.full_content_digest=r.full_content_digest
+                     AND g.route_scope=v.route_scope
+                     AND g.governed_scope_ref=v.scope_ref
+                     AND c.artifact_view_revision=v.view_revision
+                     AND c.route_scope=v.route_scope
+                     AND c.view_scope_ref=v.scope_ref
+                     AND c.canonical_resource_id=g.canonical_resource_id
+                     AND c.canonical_view_id=g.canonical_view_id
+                     AND c.canonical_view_revision=g.canonical_view_revision
+                     AND c.canonical_content_digest=r.full_content_digest
+                     AND c.accepted_local_record_revision=r.record_revision
+                     AND c.source_binding_id=g.source_binding_id
+                     AND c.source_binding_revision=g.source_binding_revision
+                     AND r.canonical_binding_status='bound'
+                     AND r.canonical_resource_id=g.canonical_resource_id
+                     AND r.canonical_record_revision=c.canonical_record_revision
+                     AND r.canonical_content_digest=r.full_content_digest
+                     AND r.canonical_local_record_revision=r.record_revision
+                     AND r.canonical_source_binding_id=g.source_binding_id
+                     AND r.canonical_source_binding_revision=g.source_binding_revision
+                   ORDER BY g.grant_revision DESC, g.updated_at DESC""",
+                (
+                    artifact_view_id,
+                    governed_scope_ref,
+                    governed_scope_ref,
+                    acl_version,
+                    scope_lifecycle_epoch,
+                ),
+            ).fetchall()
+            matching = [
+                row
+                for row in rows
+                if set(operations).issubset(
+                    {
+                        str(item)
+                        for item in json.loads(str(row["operations_json"]))
+                    }
+                )
+            ]
+            if not matching:
+                return None
+            if len(matching) != 1:
+                raise ArtifactRecordConflict(
+                    "artifact_active_scope_grant_ambiguous"
+                )
+            return self._scope_grant_proof(matching[0])
+
+    def seal_composer_artifact_handle(
+        self,
+        *,
+        handle_id: str,
+        artifact_view_id: str,
+        principal_fingerprint: str,
+        project_id: str,
+        handle_digest: str,
+        expires_at_epoch: int,
+    ) -> None:
+        """Persist or renew one exact server-issued Artifact handle seal."""
+
+        if (
+            not handle_id
+            or not artifact_view_id
+            or not principal_fingerprint.startswith("sha256:")
+            or not project_id
+            or not handle_digest.startswith("sha256:")
+            or isinstance(expires_at_epoch, bool)
+            or not isinstance(expires_at_epoch, int)
+        ):
+            raise ArtifactPermissionDenied(
+                "artifact_composer_handle_seal_invalid"
+            )
+        with self._transaction() as db:
+            if expires_at_epoch <= self._current_epoch():
+                raise ArtifactPermissionDenied(
+                    "artifact_composer_handle_seal_invalid"
+                )
+            view = db.execute(
+                "SELECT 1 FROM artifact_route_views WHERE artifact_view_id=?",
+                (artifact_view_id,),
+            ).fetchone()
+            if view is None:
+                raise ArtifactRecordConflict(
+                    "artifact_composer_handle_view_not_found"
+                )
+            existing = db.execute(
+                """SELECT artifact_view_id, principal_fingerprint,
+                          project_id, handle_digest, expires_at_epoch
+                   FROM artifact_composer_handle_seals WHERE handle_id=?""",
+                (handle_id,),
+            ).fetchone()
+            values = {
+                "artifact_view_id": artifact_view_id,
+                "principal_fingerprint": principal_fingerprint,
+                "project_id": project_id,
+                "handle_digest": handle_digest,
+            }
+            if existing is not None:
+                if any(
+                    str(existing[key]) != value
+                    for key, value in values.items()
+                ):
+                    raise ArtifactRecordConflict(
+                        "artifact_composer_handle_id_conflict"
+                    )
+                db.execute(
+                    """UPDATE artifact_composer_handle_seals
+                          SET expires_at_epoch=MAX(expires_at_epoch, ?)
+                        WHERE handle_id=?""",
+                    (expires_at_epoch, handle_id),
+                )
+                return
+            db.execute(
+                """INSERT INTO artifact_composer_handle_seals(
+                       handle_id, artifact_view_id, principal_fingerprint,
+                       project_id, handle_digest, created_at,
+                       expires_at_epoch
+                   ) VALUES(?,?,?,?,?,?,?)""",
+                (
+                    handle_id,
+                    artifact_view_id,
+                    principal_fingerprint,
+                    project_id,
+                    handle_digest,
+                    now_iso(),
+                    expires_at_epoch,
+                ),
+            )
+
+    def verify_composer_artifact_handle(
+        self,
+        *,
+        handle_id: str,
+        artifact_view_id: str,
+        principal_fingerprint: str,
+        project_id: str,
+        handle_digest: str,
+    ) -> bool:
+        """Verify an Artifact handle against its exact issuance payload."""
+
+        if (
+            not handle_id
+            or not artifact_view_id
+            or not principal_fingerprint.startswith("sha256:")
+            or not project_id
+            or not handle_digest.startswith("sha256:")
+        ):
+            return False
+        with closing(self._connect()) as db:
+            row = db.execute(
+                """SELECT 1 FROM artifact_composer_handle_seals
+                   WHERE handle_id=? AND artifact_view_id=?
+                     AND principal_fingerprint=? AND project_id=?
+                     AND handle_digest=? AND expires_at_epoch>?""",
+                (
+                    handle_id,
+                    artifact_view_id,
+                    principal_fingerprint,
+                    project_id,
+                    handle_digest,
+                    self._current_epoch(),
+                ),
+            ).fetchone()
+            return row is not None
+
+    def prune_composer_artifact_handle_seals(
+        self,
+        *,
+        limit: int = 1_000,
+    ) -> dict[str, int]:
+        """Delete only a bounded batch of expired Composer Artifact seals."""
+
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or limit < 1
+        ):
+            raise ArtifactRecordConflict(
+                "artifact_composer_handle_seal_prune_limit_invalid"
+            )
+        if limit > MAX_COMPOSER_ARTIFACT_SEAL_PRUNE_BATCH_SIZE:
+            raise ArtifactRecordConflict(
+                "artifact_composer_handle_seal_prune_limit_too_large"
+            )
+        with self._transaction() as db:
+            rows = db.execute(
+                """SELECT handle_id
+                     FROM artifact_composer_handle_seals
+                    WHERE expires_at_epoch<=?
+                    ORDER BY expires_at_epoch, handle_id
+                    LIMIT ?""",
+                (self._current_epoch(), limit),
+            ).fetchall()
+            handle_ids = [str(row["handle_id"]) for row in rows]
+            for handle_id in handle_ids:
+                db.execute(
+                    "DELETE FROM artifact_composer_handle_seals WHERE handle_id=?",
+                    (handle_id,),
+                )
+        return {"artifact_seals_deleted": len(handle_ids)}
+
+    def _current_epoch(self) -> int:
+        value = self._epoch_clock()
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value < 0
+        ):
+            raise ArtifactRecordConflict(
+                "artifact_registry_epoch_clock_invalid"
+            )
+        return value
 
     def get_exact_canonical_view_bindings(
         self,

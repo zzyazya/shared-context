@@ -15,7 +15,11 @@ from ..contracts.auth import AuthManager
 from ..contracts.broker_runtime import (
     BROKER_LLM_DOCTOR_CONTRACT,
     BROKER_LLM_DOCTOR_PROVIDER_TIMEOUT_SECONDS,
+    BROKER_SERVICE_NAME,
     broker_build_contract_payload,
+)
+from ..contracts.assist_public_work import (
+    ASSIST_PUBLIC_PROJECT_WORK_DELTA_REQUEST_SCHEMA,
 )
 from ..contracts.governance import (
     AuthenticatedPrincipal,
@@ -31,6 +35,7 @@ from ..contracts.models import Identity, WorkspaceRecord
 from ..contracts.policy import GovernedWorkspaceContext
 from ..contracts.public_project_work import (
     validate_public_project_work_filters,
+    validate_public_project_work_query_cursor,
     validate_public_project_work_selector,
 )
 from ..contracts.query import validate_search_query
@@ -38,6 +43,13 @@ from ..contracts.serde import identity_from_dict, manifest_from_dict, project_fr
 from ..contracts.selectors import (
     exact_selector_matches_manifest,
     validate_exact_resource_selector,
+)
+from ..contracts.service_identity import service_instance_id_from_environment
+from ..contracts.service_control import (
+    CONTROL_SHUTDOWN_PATH,
+    shutdown_response_payload,
+    validate_shutdown_request,
+    validate_shutdown_response,
 )
 from ..contracts.utils import now_iso, sha256_text, to_plain
 from .broker import TeamBroker, is_artifact_registry_resource_id
@@ -73,11 +85,14 @@ class BrokerHTTPServer(ThreadingHTTPServer):
         super().server_close()
 
 def make_broker_server(host: str, port: int, team_home: Path | None = None, token: str = "") -> ThreadingHTTPServer:
-    broker = TeamBroker(team_home)
     auth_paths = ContextPaths(team_home.parent if team_home else None, team_home)
+    service_instance_id = service_instance_id_from_environment()
+    auth_manager = AuthManager(auth_paths)
     if token:
-        store = broker.store
-        store.write_json(auth_paths.root / "auth.json", {"token": token})
+        auth_manager.configure_token(token)
+    else:
+        auth_manager.get_or_create_token()
+    broker = TeamBroker(team_home)
     endpoint_credentials = EndpointCredentialRegistry(broker.paths)
     governance = CentralGovernanceControlPlane(
         broker.paths,
@@ -273,6 +288,8 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                     else "ok"
                 ),
                 **broker_build_contract_payload(),
+                "service_instance_id": service_instance_id,
+                "service_pid": os.getpid(),
                 "team_home": str(broker.paths.team_root),
                 "background_maintenance": background,
                 "storage_planes": {
@@ -316,6 +333,19 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 "owner_private_scope": to_plain(owner_scope),
                 "owner_team_handbook_scope": to_plain(team_handbook_scope),
             }
+        if path == CONTROL_SHUTDOWN_PATH:
+            service_pid = os.getpid()
+            validate_shutdown_request(
+                payload,
+                expected_service=BROKER_SERVICE_NAME,
+                expected_service_instance_id=service_instance_id,
+                expected_service_pid=service_pid,
+            )
+            return shutdown_response_payload(
+                service=BROKER_SERVICE_NAME,
+                service_instance_id=service_instance_id,
+                service_pid=service_pid,
+            )
         principal = authenticated_principal_payload(payload)
         principal_identity = {
             "user_id": principal.user_id,
@@ -419,6 +449,11 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                     if isinstance(payload.get("filters"), Mapping)
                     else None
                 ),
+                cursor=(
+                    dict(payload["cursor"])
+                    if isinstance(payload.get("cursor"), Mapping)
+                    else None
+                ),
                 selector=(
                     dict(selector) if isinstance(selector, Mapping) else None
                 ),
@@ -431,6 +466,29 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 line_count=(
                     int(payload["line_count"])
                     if "line_count" in payload
+                    else None
+                ),
+            )
+        if path == "/public-project-work/assist/delta":
+            require_closed_public_project_work_http_payload(
+                payload, "assist_delta"
+            )
+            known_token = payload["known_work_view_token"]
+            return governance.public_project_work.query_assist_delta(
+                principal,
+                str(payload["project_id"]),
+                query=str(payload["query"]),
+                limit=int(payload["limit"]),
+                page_size=int(payload["page_size"]),
+                focus=dict(payload["focus"]),
+                known_work_view_token=(
+                    dict(known_token)
+                    if isinstance(known_token, Mapping)
+                    else None
+                ),
+                continuation=(
+                    dict(payload["continuation"])
+                    if isinstance(payload["continuation"], Mapping)
                     else None
                 ),
             )
@@ -1838,7 +1896,8 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
         return {"status": "not_found", "path": path}
 
     server = BrokerHTTPServer((host, port), JsonHandler)
-    server.auth_manager = AuthManager(auth_paths)  # type: ignore[attr-defined]
+    server.auth_manager = auth_manager  # type: ignore[attr-defined]
+    server.service_instance_id = service_instance_id  # type: ignore[attr-defined]
     server.route_get = route_get  # type: ignore[attr-defined]
     server.route_post = route_post  # type: ignore[attr-defined]
     server.governance_control_plane = governance  # type: ignore[attr-defined]
@@ -1847,6 +1906,29 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
         headers,
         endpoint_credentials,
     )  # type: ignore[attr-defined]
+    shutdown_schedule_lock = threading.Lock()
+    shutdown_scheduled = threading.Event()
+
+    def after_response(path: str, result: Mapping[str, Any]) -> None:
+        if path != CONTROL_SHUTDOWN_PATH:
+            return
+        validate_shutdown_response(
+            result,
+            expected_service=BROKER_SERVICE_NAME,
+            expected_service_instance_id=service_instance_id,
+            expected_service_pid=os.getpid(),
+        )
+        with shutdown_schedule_lock:
+            if shutdown_scheduled.is_set():
+                return
+            shutdown_scheduled.set()
+            threading.Thread(
+                target=server.shutdown,
+                name="shared-context-broker-control-shutdown",
+                daemon=True,
+            ).start()
+
+    server.after_response = after_response  # type: ignore[attr-defined]
     threading.Thread(
         target=run_fast_maintenance_worker,
         name="shared-context-central-fast-maintenance",
@@ -2616,7 +2698,11 @@ def authenticate_endpoint_request(
     headers: Any,
     credentials: EndpointCredentialRegistry,
 ) -> AuthenticatedPrincipal | None:
-    if path in {"/health", "/owner-endpoints/register"}:
+    if path in {
+        "/health",
+        "/owner-endpoints/register",
+        CONTROL_SHUTDOWN_PATH,
+    }:
         return None
     endpoint_id = str(headers.get("X-Shared-Context-Endpoint", ""))
     endpoint_secret = str(headers.get("X-Shared-Context-Endpoint-Token", ""))
@@ -2737,12 +2823,35 @@ def require_closed_public_project_work_http_payload(
                 "query",
                 "limit",
                 "filters",
+                "cursor",
                 "selector",
                 "operation",
                 "start_line",
                 "line_count",
             },
             {"project_id"},
+        ),
+        "assist_delta": (
+            {
+                "schema_version",
+                "project_id",
+                "query",
+                "limit",
+                "page_size",
+                "focus",
+                "known_work_view_token",
+                "continuation",
+            },
+            {
+                "schema_version",
+                "project_id",
+                "query",
+                "limit",
+                "page_size",
+                "focus",
+                "known_work_view_token",
+                "continuation",
+            },
         ),
         "catalog_apply": ({"transaction"}, {"transaction"}),
         "contribution_submit": ({"command"}, {"command"}),
@@ -2806,6 +2915,68 @@ def require_closed_public_project_work_http_payload(
                 "public_project_work_receipt_payload_hash_invalid"
             )
 
+    if operation == "assist_delta":
+        if payload.get("schema_version") != (
+            ASSIST_PUBLIC_PROJECT_WORK_DELTA_REQUEST_SCHEMA
+        ):
+            raise ValueError(
+                "assist_public_project_work_delta_request_schema_invalid"
+            )
+        if not isinstance(payload.get("project_id"), str):
+            raise ValueError(
+                "assist_public_project_work_delta_project_id_string_required"
+            )
+        if not isinstance(payload.get("query"), str):
+            raise ValueError(
+                "assist_public_project_work_delta_query_string_required"
+            )
+        limit = payload.get("limit")
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ValueError(
+                "assist_public_project_work_delta_limit_integer_required"
+            )
+        if not 1 <= int(limit) <= 16:
+            raise ValueError(
+                "assist_public_project_work_delta_limit_range_invalid"
+            )
+        page_size = payload.get("page_size")
+        if isinstance(page_size, bool) or not isinstance(page_size, int):
+            raise ValueError(
+                "assist_public_project_work_delta_page_size_integer_required"
+            )
+        if not 1 <= int(page_size) <= 3:
+            raise ValueError(
+                "assist_public_project_work_delta_page_size_range_invalid"
+            )
+        focus = payload.get("focus")
+        if not isinstance(focus, Mapping) or set(focus) != {
+            "workstream_ids",
+            "feature_ids",
+            "work_package_ids",
+        }:
+            raise ValueError(
+                "assist_public_project_work_delta_focus_contract_invalid"
+            )
+        for field in ("workstream_ids", "feature_ids", "work_package_ids"):
+            focus_ids = focus.get(field)
+            if isinstance(focus_ids, (str, bytes)) or not isinstance(
+                focus_ids, list
+            ):
+                raise ValueError(
+                    "assist_public_project_work_delta_focus_array_required"
+                )
+        known_token = payload.get("known_work_view_token")
+        if known_token is not None and not isinstance(known_token, Mapping):
+            raise ValueError(
+                "assist_public_project_work_delta_token_object_required"
+            )
+        continuation = payload.get("continuation")
+        if continuation is not None and not isinstance(continuation, Mapping):
+            raise ValueError(
+                "assist_public_project_work_delta_continuation_object_required"
+            )
+        return
+
     if operation == "context":
         for field in ("project_id", "query", "operation"):
             if field in supplied and not isinstance(payload.get(field), str):
@@ -2815,6 +2986,7 @@ def require_closed_public_project_work_http_payload(
         selector_supplied = "selector" in supplied
         selector = payload.get("selector")
         filters = payload.get("filters")
+        cursor = payload.get("cursor")
         if "filters" in supplied and not isinstance(filters, Mapping):
             raise ValueError(
                 "public_project_work_context_filters_object_required"
@@ -2822,6 +2994,12 @@ def require_closed_public_project_work_http_payload(
         validate_public_project_work_filters(
             filters if isinstance(filters, Mapping) else None
         )
+        if "cursor" in supplied:
+            if not isinstance(cursor, Mapping):
+                raise ValueError(
+                    "public_project_work_context_cursor_object_required"
+                )
+            validate_public_project_work_query_cursor(cursor)
         if selector_supplied and not isinstance(selector, Mapping):
             raise ValueError(
                 "public_project_work_context_selector_object_required"
@@ -2835,6 +3013,10 @@ def require_closed_public_project_work_http_payload(
             if "filters" in supplied:
                 raise ValueError(
                     "public_project_work_exact_read_filters_forbidden"
+                )
+            if "cursor" in supplied:
+                raise ValueError(
+                    "public_project_work_exact_read_cursor_forbidden"
                 )
             if "limit" in supplied:
                 raise ValueError(
@@ -2911,7 +3093,7 @@ def require_closed_public_project_work_http_payload(
                 raise ValueError(
                     f"public_project_work_context_{field}_integer_required"
                 )
-        if "limit" in supplied and not 1 <= int(payload["limit"]) <= 50:
+        if "limit" in supplied and not 1 <= int(payload["limit"]) <= 20:
             raise ValueError("public_project_work_context_limit_range_invalid")
         if "start_line" in supplied and int(payload["start_line"]) < 1:
             raise ValueError(
@@ -3234,7 +3416,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     server = make_broker_server(args.host, args.port, Path(args.team_home) if args.team_home else None, args.token)
     print(json.dumps({"status": "serving", "mode": "broker", "host": args.host, "port": args.port}, ensure_ascii=False), flush=True)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
     return 0
 
 

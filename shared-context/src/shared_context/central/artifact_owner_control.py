@@ -83,11 +83,34 @@ class CentralArtifactOwnerControl:
             raise GeneratedAssetConflictError(
                 "canonical_lifecycle_epoch_conflict"
             )
+        scope_ref = str(
+            dict(manifest.get("acl_partition", {})).get("scope_ref", "")
+        )
+        matching_grant_ids = [
+            str(grant_id)
+            for grant_id, raw in dict(
+                heads.get("latest_shared", {})
+            ).items()
+            if isinstance(raw, Mapping)
+            and raw.get("scope_ref") == scope_ref
+            and raw.get("state") == "active"
+            and int(raw.get("canonical_revision", 0) or 0)
+            == expected_revision
+            and str(raw.get("canonical_content_hash", ""))
+            == expected_hash
+        ]
+        if len(matching_grant_ids) != 1:
+            raise GeneratedAssetConflictError(
+                "canonical_component_bind_shared_head_conflict"
+            )
+        grant_id = matching_grant_ids[0]
         read = self.generated.read(
             principal,
             canonical_id,
             exact_revision=expected_revision,
             operation="full_text",
+            scope_ref=scope_ref,
+            grant_id=grant_id,
         )
         if str(read.get("content_hash", "")) != expected_hash:
             raise GeneratedAssetConflictError(
@@ -216,7 +239,7 @@ class CentralArtifactOwnerControl:
             content=content,
             manifest=manifest_after,
             search_projection=search_projection,
-            head_name="latest_owner",
+            head_name="latest_shared",
             stale_base_action="conflict",
             reason="owner_bound_exact_method_component",
         )
@@ -420,11 +443,23 @@ class CentralArtifactOwnerControl:
         if not manifest:
             raise FileNotFoundError("canonical_playbook_not_found")
         partition = dict(manifest.get("acl_partition", {}))
+        owner_scope = self.scopes.resolve_owner_team_handbook_scope(
+            principal
+        )
         if (
             manifest.get("route_scope") != "user_distillation"
             or manifest.get("resource_type") != "user_method_playbook"
-            or partition.get("kind") != "owner_private"
-            or partition.get("owner_user_id") != principal.user_id
+            or str(manifest.get("owner_user_id", ""))
+            != principal.user_id
+            or partition.get("kind") != "project"
+            or str(partition.get("scope_ref", ""))
+            != owner_scope.scope_ref
+            or int(partition.get("acl_version", 0) or 0)
+            != owner_scope.acl_version
+            or int(partition.get("lifecycle_epoch", 0) or 0)
+            != owner_scope.lifecycle_epoch
+            or set(partition.get("access_principals", []))
+            != set(owner_scope.access_principals)
         ):
             raise PermissionError("canonical_playbook_owner_required")
         if manifest.get("lifecycle_status", "active") != "active":

@@ -271,6 +271,11 @@ def test_owner_command_failures_are_terminalized_by_error_type(
     def fail_control(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         raise error
 
+    monkeypatch.setattr(
+        control,
+        "_owned_user_canonical_manifest",
+        lambda *_args, **_kwargs: {"route_scope": "user_distillation"},
+    )
     monkeypatch.setattr(repository, "apply_control_transition", fail_control)
     receipt = control.submit(principal, intent)
 
@@ -290,6 +295,11 @@ def test_temporary_storage_failure_stays_retryable_until_retry_succeeds(
     def unavailable(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         raise OSError("central storage temporarily unavailable")
 
+    monkeypatch.setattr(
+        control,
+        "_owned_user_canonical_manifest",
+        lambda *_args, **_kwargs: {"route_scope": "user_distillation"},
+    )
     monkeypatch.setattr(repository, "apply_control_transition", unavailable)
     status = control.submit(principal, intent)
 

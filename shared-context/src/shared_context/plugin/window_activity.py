@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 from datetime import datetime
+import json
 from pathlib import Path
 import sqlite3
+import threading
 import time
 from typing import Any, Iterator
 
@@ -18,7 +20,7 @@ from .lease_heartbeat import LeaseLostError
 
 
 WINDOW_ACTIVITY_DB = "window_activity.db"
-WINDOW_ACTIVITY_SCHEMA_VERSION = "window_activity.v9"
+WINDOW_ACTIVITY_SCHEMA_VERSION = "window_activity.v11"
 WINDOW_SILENCE_MAX_AGE_SECONDS = 24 * 60 * 60
 WINDOW_INACTIVE_RETENTION_SECONDS = WINDOW_SILENCE_MAX_AGE_SECONDS
 WINDOW_ACTIVE_OPERATION_LEASE_SECONDS = 2 * 60 * 60
@@ -27,6 +29,8 @@ WINDOW_SILENCE_MAX_CLAIMS = 1000
 WINDOW_SILENCE_MIN_SCAN = 1000
 WINDOW_SILENCE_MAX_SCAN = 10000
 WINDOW_SILENCE_SCAN_CURSOR_KEY = "silence_scan_cursor"
+HOOK_ACTIVITY_RECEIPT_RETENTION_SECONDS = 8 * 24 * 60 * 60
+MAX_HOOK_ACTIVITY_RECEIPT_PRUNE_ROWS = 10_000
 
 _OPERATION_START_EVENTS = frozenset(
     {
@@ -69,6 +73,7 @@ class WindowActivityTracker:
         self.state = state
         self.db_path = state.paths.runtime / WINDOW_ACTIVITY_DB
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._transaction_state = threading.local()
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
@@ -76,8 +81,16 @@ class WindowActivityTracker:
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
+        active = getattr(self._transaction_state, "connection", None)
+        if isinstance(active, sqlite3.Connection):
+            yield active
+            return
         with runtime_sqlite_transaction(self.db_path, foreign_keys=True) as db:
-            yield db
+            self._transaction_state.connection = db
+            try:
+                yield db
+            finally:
+                self._transaction_state.connection = None
 
     def _initialize(self) -> None:
         initialize_runtime_sqlite(
@@ -115,12 +128,20 @@ class WindowActivityTracker:
                     last_seen_at TEXT NOT NULL,
                     last_silence_period_id_hash TEXT NOT NULL DEFAULT '',
                     last_silence_emitted_at TEXT NOT NULL DEFAULT '',
+                    inbox_ref_id TEXT NOT NULL DEFAULT '',
+                    inbox_high_watermark INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY(window_id_hash, workspace_id)
                 )""",
                 """CREATE INDEX IF NOT EXISTS window_workspaces_workspace
                     ON window_workspaces(workspace_id, window_id_hash)""",
                 """CREATE TABLE IF NOT EXISTS silence_claims (
                     claim_id TEXT PRIMARY KEY,
+                    authority_id TEXT NOT NULL,
+                    authority_generation INTEGER NOT NULL,
+                    facts_digest TEXT NOT NULL,
+                    window_episode_id TEXT NOT NULL,
+                    inbox_ref_id TEXT NOT NULL,
+                    inbox_high_watermark INTEGER NOT NULL,
                     lease_token TEXT NOT NULL,
                     lease_owner TEXT NOT NULL,
                     window_id_hash TEXT NOT NULL,
@@ -145,34 +166,6 @@ class WindowActivityTracker:
                 )""",
                 """CREATE INDEX IF NOT EXISTS silence_claims_status
                     ON silence_claims(status, retry_at, lease_expires_at)""",
-                """CREATE TABLE IF NOT EXISTS workspace_silence_dispatches (
-                    workspace_id TEXT PRIMARY KEY,
-                    generation INTEGER NOT NULL,
-                    status TEXT NOT NULL,
-                    authority_id TEXT NOT NULL,
-                    lease_token TEXT NOT NULL,
-                    lease_owner TEXT NOT NULL,
-                    lease_expires_at INTEGER NOT NULL,
-                    representative_claim_id TEXT NOT NULL,
-                    representative_claim_lease_token TEXT NOT NULL,
-                    window_id_hash TEXT NOT NULL,
-                    activity_generation INTEGER NOT NULL,
-                    silence_period_id_hash TEXT NOT NULL,
-                    repeat_index INTEGER NOT NULL,
-                    silence_seconds INTEGER NOT NULL,
-                    threshold_seconds INTEGER NOT NULL,
-                    repeat_interval_seconds INTEGER NOT NULL,
-                    facts_digest TEXT NOT NULL,
-                    success_coverage_until INTEGER NOT NULL,
-                    last_success_at TEXT NOT NULL,
-                    attempt_count INTEGER NOT NULL,
-                    last_error TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )""",
-                """CREATE INDEX IF NOT EXISTS workspace_silence_dispatch_status
-                    ON workspace_silence_dispatches(
-                        status, lease_expires_at, success_coverage_until
-                    )""",
                 """CREATE TABLE IF NOT EXISTS workspace_activity_guards (
                     workspace_id TEXT NOT NULL,
                     agent_name TEXT NOT NULL,
@@ -186,6 +179,15 @@ class WindowActivityTracker:
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY(workspace_id, agent_name, guard_kind)
                 )""",
+                """CREATE TABLE IF NOT EXISTS hook_activity_receipts (
+                    observation_id TEXT PRIMARY KEY,
+                    payload_digest TEXT NOT NULL,
+                    result_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    created_at_epoch INTEGER NOT NULL
+                )""",
+                """CREATE INDEX IF NOT EXISTS hook_activity_receipts_created
+                    ON hook_activity_receipts(created_at_epoch, observation_id)""",
                 """CREATE TABLE IF NOT EXISTS background_recovery_receipts (
                     recovery_id TEXT PRIMARY KEY,
                     workspace_id TEXT NOT NULL,
@@ -197,8 +199,7 @@ class WindowActivityTracker:
                     confirmation_reason TEXT NOT NULL,
                     confirmed_at TEXT NOT NULL,
                     affected_workspace_ids TEXT NOT NULL,
-                    cancelled_claim_count INTEGER NOT NULL,
-                    invalidated_dispatch_count INTEGER NOT NULL
+                    cancelled_claim_count INTEGER NOT NULL
                 )""",
                 """CREATE INDEX IF NOT EXISTS background_recovery_workspace
                     ON background_recovery_receipts(workspace_id, confirmed_at)""",
@@ -209,13 +210,193 @@ class WindowActivityTracker:
             foreign_keys=True,
         )
 
+    @staticmethod
+    def _hook_observation_authority(
+        observation_id: str,
+        payload_digest: str,
+    ) -> tuple[str, str]:
+        normalized_id = str(observation_id).strip()
+        normalized_digest = str(payload_digest).strip()
+        if not normalized_id:
+            raise ValueError("hook_activity_observation_id_required")
+        if (
+            len(normalized_digest) != 71
+            or not normalized_digest.lower().startswith("sha256:")
+            or any(
+            character not in "0123456789abcdef"
+                for character in normalized_digest.lower()[7:]
+            )
+        ):
+            raise ValueError("hook_activity_payload_digest_invalid")
+        return normalized_id, normalized_digest.lower()
+
+    @staticmethod
+    def _replay_hook_observation_locked(
+        db: sqlite3.Connection,
+        observation_id: str,
+        payload_digest: str,
+    ) -> dict[str, Any] | None:
+        row = db.execute(
+            """SELECT payload_digest, result_json
+               FROM hook_activity_receipts WHERE observation_id=?""",
+            (observation_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        if str(row["payload_digest"]) != payload_digest:
+            raise ValueError("hook_activity_observation_payload_conflict")
+        result = json.loads(str(row["result_json"]))
+        if not isinstance(result, dict):
+            raise RuntimeError("hook_activity_receipt_result_invalid")
+        return {**result, "observation_replayed": True}
+
+    @staticmethod
+    def _insert_hook_observation_locked(
+        db: sqlite3.Connection,
+        observation_id: str,
+        payload_digest: str,
+        result: dict[str, Any],
+    ) -> None:
+        db.execute(
+            """INSERT INTO hook_activity_receipts(
+                observation_id, payload_digest, result_json, created_at,
+                created_at_epoch
+            ) VALUES(?, ?, ?, ?, ?)""",
+            (
+                observation_id,
+                payload_digest,
+                json.dumps(
+                    result,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+                now_iso(),
+                int(time.time()),
+            ),
+        )
+
+    def prune_hook_activity_receipts(
+        self,
+        *,
+        limit: int = 256,
+        retention_seconds: int = HOOK_ACTIVITY_RECEIPT_RETENTION_SECONDS,
+        now_epoch: int | None = None,
+        protected_observation_ids: tuple[str, ...] = (),
+    ) -> dict[str, int]:
+        """Bound replay receipts after the ingress delivery/restart horizon."""
+
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= MAX_HOOK_ACTIVITY_RECEIPT_PRUNE_ROWS
+        ):
+            raise ValueError("hook_activity_receipt_prune_limit_invalid")
+        if (
+            isinstance(retention_seconds, bool)
+            or not isinstance(retention_seconds, int)
+            or retention_seconds < 24 * 60 * 60
+        ):
+            raise ValueError("hook_activity_receipt_retention_invalid")
+        protected = tuple(
+            dict.fromkeys(
+                value
+                for value in (
+                    str(item).strip() for item in protected_observation_ids
+                )
+                if value
+            )
+        )
+        cutoff = (
+            int(time.time()) if now_epoch is None else int(now_epoch)
+        ) - retention_seconds
+        protected_sql = ""
+        parameters: list[Any] = [cutoff]
+        if protected:
+            placeholders = ",".join("?" for _ in protected)
+            protected_sql = f" AND observation_id NOT IN ({placeholders})"
+            parameters.extend(protected)
+        parameters.append(limit)
+        with self._transaction() as db:
+            rows = db.execute(
+                f"""SELECT observation_id FROM hook_activity_receipts
+                    WHERE created_at_epoch<=?{protected_sql}
+                    ORDER BY created_at_epoch, observation_id LIMIT ?""",
+                tuple(parameters),
+            ).fetchall()
+            if rows:
+                db.executemany(
+                    """DELETE FROM hook_activity_receipts
+                       WHERE observation_id=?""",
+                    ((str(row["observation_id"]),) for row in rows),
+                )
+        return {"hook_activity_receipts_deleted": len(rows)}
+
+    def record_hook_noop(
+        self,
+        *,
+        observation_id: str,
+        payload_digest: str,
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Linearize a definitive no-op even without identity/workspace facts."""
+
+        observation_id, payload_digest = self._hook_observation_authority(
+            observation_id,
+            payload_digest,
+        )
+        safe_result = dict(result)
+        with self._transaction() as db:
+            replay = self._replay_hook_observation_locked(
+                db,
+                observation_id,
+                payload_digest,
+            )
+            if replay is not None:
+                return replay
+            self._insert_hook_observation_locked(
+                db,
+                observation_id,
+                payload_digest,
+                safe_result,
+            )
+        return {**safe_result, "observation_replayed": False}
+
+    def record_hook_observation(
+        self,
+        workspace: Any,
+        payload: dict[str, Any],
+        *,
+        observation_id: str,
+        payload_digest: str,
+    ) -> dict[str, Any]:
+        """Commit activity and its replay receipt in one SQLite transaction."""
+
+        observation_id, payload_digest = self._hook_observation_authority(
+            observation_id,
+            payload_digest,
+        )
+        with self._transaction() as db:
+            replay = self._replay_hook_observation_locked(
+                db,
+                observation_id,
+                payload_digest,
+            )
+            if replay is not None:
+                return replay
+            result = self.record(workspace, payload)
+            self._insert_hook_observation_locked(
+                db,
+                observation_id,
+                payload_digest,
+                result,
+            )
+        return {**result, "observation_replayed": False}
+
     def record(self, workspace: Any, payload: dict[str, Any]) -> dict[str, Any]:
-        explicit_reliability = payload.get("window_identity_reliable")
         window_id = str(payload.get("window_id_hash", "")).strip()
         reliable = bool(window_id) and (
-            bool(explicit_reliability)
-            if explicit_reliability is not None
-            else True
+            payload.get("window_identity_reliable") is True
         )
         observed_at = str(payload.get("observed_at") or now_iso())
         observed_epoch = _iso_epoch(observed_at) or int(time.time())
@@ -235,7 +416,9 @@ class WindowActivityTracker:
             )
 
         payload_session_id = str(payload.get("session_id_hash", ""))
-        payload_session_reliable = bool(payload.get("session_identity_reliable"))
+        payload_session_reliable = (
+            payload.get("session_identity_reliable") is True
+        )
         updated_at = now_iso()
         with self._transaction() as db:
             current = db.execute(
@@ -451,24 +634,11 @@ class WindowActivityTracker:
             affected_placeholders = ",".join("?" for _ in affected_window_ids)
             db.execute(
                 f"""UPDATE silence_claims
-                SET status='cancelled', lease_expires_at=0, retry_at=0,
+                SET status='cancelled', authority_id='', facts_digest='',
+                    lease_expires_at=0, retry_at=0,
                     last_error='window_activity_observed', updated_at=?
                 WHERE status IN ('claimed', 'dispatching', 'retryable')
-                    AND workspace_id IN (
-                        SELECT workspace_id FROM window_workspaces
-                        WHERE window_id_hash IN ({affected_placeholders})
-                    )""",
-                (updated_at, *affected_window_ids),
-            )
-            db.execute(
-                f"""UPDATE workspace_silence_dispatches
-                SET status='invalidated', lease_token='',
-                    lease_expires_at=0, success_coverage_until=0,
-                    last_error='window_activity_observed', updated_at=?
-                WHERE workspace_id IN (
-                    SELECT workspace_id FROM window_workspaces
-                    WHERE window_id_hash IN ({affected_placeholders})
-                )""",
+                    AND window_id_hash IN ({affected_placeholders})""",
                 (updated_at, *affected_window_ids),
             )
             workspace_ids = [
@@ -499,6 +669,110 @@ class WindowActivityTracker:
             "raw_text_included": False,
         }
 
+    def record_inbox_checkpoint(
+        self,
+        workspace_id: str,
+        window_id_hash: str,
+        inbox_ref_id: str,
+        inbox_high_watermark: int,
+    ) -> dict[str, Any]:
+        """Bind a monotonic local inbox cursor without creating activity."""
+
+        workspace_key = str(workspace_id).strip()
+        window_key = str(window_id_hash).strip()
+        inbox_key = str(inbox_ref_id).strip()
+        try:
+            high_watermark = int(inbox_high_watermark)
+        except (TypeError, ValueError):
+            high_watermark = 0
+        if (
+            not workspace_key
+            or not window_key
+            or not inbox_key
+            or high_watermark <= 0
+        ):
+            return {
+                "status": "invalid_checkpoint",
+                "updated": False,
+                "workspace_id": workspace_key,
+                "window_id_hash": window_key,
+                "inbox_ref_id": inbox_key,
+                "inbox_high_watermark": max(0, high_watermark),
+                "activity_generation_changed": False,
+            }
+        with self._transaction() as db:
+            current = db.execute(
+                """SELECT ww.inbox_ref_id, ww.inbox_high_watermark,
+                    w.identity_reliable, w.activity_generation
+                FROM window_workspaces AS ww
+                JOIN window_activity AS w USING(window_id_hash)
+                WHERE ww.workspace_id=? AND ww.window_id_hash=?""",
+                (workspace_key, window_key),
+            ).fetchone()
+            if current is None or not bool(current["identity_reliable"]):
+                return {
+                    "status": "reliable_window_workspace_link_required",
+                    "updated": False,
+                    "workspace_id": workspace_key,
+                    "window_id_hash": window_key,
+                    "inbox_ref_id": inbox_key,
+                    "inbox_high_watermark": high_watermark,
+                    "activity_generation_changed": False,
+                }
+            current_ref = str(current["inbox_ref_id"])
+            current_high = int(current["inbox_high_watermark"])
+            if current_ref and current_ref != inbox_key:
+                return {
+                    "status": "inbox_checkpoint_identity_conflict",
+                    "updated": False,
+                    "workspace_id": workspace_key,
+                    "window_id_hash": window_key,
+                    "inbox_ref_id": current_ref,
+                    "inbox_high_watermark": current_high,
+                    "activity_generation": int(
+                        current["activity_generation"]
+                    ),
+                    "activity_generation_changed": False,
+                }
+            if high_watermark <= current_high:
+                return {
+                    "status": "unchanged",
+                    "updated": False,
+                    "workspace_id": workspace_key,
+                    "window_id_hash": window_key,
+                    "inbox_ref_id": current_ref or inbox_key,
+                    "inbox_high_watermark": current_high,
+                    "activity_generation": int(
+                        current["activity_generation"]
+                    ),
+                    "activity_generation_changed": False,
+                }
+            updated = db.execute(
+                """UPDATE window_workspaces
+                SET inbox_ref_id=?, inbox_high_watermark=?
+                WHERE workspace_id=? AND window_id_hash=?
+                    AND inbox_high_watermark<?""",
+                (
+                    inbox_key,
+                    high_watermark,
+                    workspace_key,
+                    window_key,
+                    high_watermark,
+                ),
+            )
+            if updated.rowcount != 1:
+                raise RuntimeError("inbox_checkpoint_compare_and_swap_lost")
+            return {
+                "status": "updated",
+                "updated": True,
+                "workspace_id": workspace_key,
+                "window_id_hash": window_key,
+                "inbox_ref_id": inbox_key,
+                "inbox_high_watermark": high_watermark,
+                "activity_generation": int(current["activity_generation"]),
+                "activity_generation_changed": False,
+            }
+
     def _ignored_window_observation(
         self,
         db: sqlite3.Connection,
@@ -519,19 +793,12 @@ class WindowActivityTracker:
         )
         db.execute(
             """UPDATE silence_claims
-            SET status='cancelled', lease_expires_at=0, retry_at=0,
+            SET status='cancelled', authority_id='', facts_digest='',
+                lease_expires_at=0, retry_at=0,
                 last_error='stale_window_observation', updated_at=?
-            WHERE workspace_id=?
+            WHERE window_id_hash=?
                 AND status IN ('claimed', 'dispatching', 'retryable')""",
-            (now_iso(), workspace_id),
-        )
-        db.execute(
-            """UPDATE workspace_silence_dispatches
-            SET status='invalidated', lease_token='', lease_expires_at=0,
-                success_coverage_until=0,
-                last_error='stale_window_observation', updated_at=?
-            WHERE workspace_id=?""",
-            (now_iso(), workspace_id),
+            (now_iso(), window_id),
         )
         workspace_ids = [
             str(row["workspace_id"])
@@ -650,17 +917,11 @@ class WindowActivityTracker:
             )
             db.execute(
                 """UPDATE silence_claims
-                SET status='cancelled', lease_expires_at=0, retry_at=0,
+                SET status='cancelled', authority_id='', facts_digest='',
+                    lease_expires_at=0, retry_at=0,
                     last_error=?, updated_at=?
                 WHERE workspace_id=?
                     AND status IN ('claimed', 'dispatching', 'retryable')""",
-                (guard_kind, updated_at, workspace_id),
-            )
-            db.execute(
-                """UPDATE workspace_silence_dispatches
-                SET status='invalidated', lease_token='', lease_expires_at=0,
-                    success_coverage_until=0, last_error=?, updated_at=?
-                WHERE workspace_id=?""",
                 (guard_kind, updated_at, workspace_id),
             )
         return {
@@ -698,12 +959,19 @@ class WindowActivityTracker:
         db: sqlite3.Connection,
         now_epoch: int,
     ) -> int:
-        """Bound state without ever inferring that active/unknown work ended."""
+        """Retain a terminal tombstone without guessing active work ended.
+
+        Conversation slices may remain retryable beyond the 24-hour silence
+        horizon.  Keeping the minimal window/workspace row lets their exact
+        origin admission prove a terminal idle state instead of becoming an
+        unresolvable ``origin_window_not_found`` loop.
+        """
 
         cutoff = int(now_epoch) - WINDOW_INACTIVE_RETENTION_SECONDS
         db.execute(
             """UPDATE silence_claims
-            SET status='cancelled', lease_expires_at=0, retry_at=0,
+            SET status='cancelled', authority_id='', facts_digest='',
+                lease_expires_at=0, retry_at=0,
                 last_error='window_silence_horizon_expired', updated_at=?
             WHERE status IN ('claimed', 'dispatching', 'retryable')
                 AND window_id_hash IN (
@@ -721,23 +989,12 @@ class WindowActivityTracker:
                 )""",
             (now_iso(), cutoff, int(now_epoch)),
         )
-        db.execute(
-            """UPDATE workspace_silence_dispatches
-            SET status='invalidated', lease_token='', lease_expires_at=0,
-                success_coverage_until=0,
-                last_error='window_silence_horizon_expired', updated_at=?
-            WHERE status='running' AND lease_expires_at<=?
-                AND representative_claim_id IN (
-                    SELECT claim_id FROM silence_claims
-                    WHERE status='cancelled'
-                        AND last_error='window_silence_horizon_expired'
-                )""",
-            (now_iso(), int(now_epoch)),
-        )
         cursor = db.execute(
-            """DELETE FROM window_activity
+            """UPDATE window_activity
+            SET lifecycle_status='archived'
             WHERE last_activity_epoch<?
                 AND active_operation_count=0
+                AND lifecycle_status<>'archived'
                 AND (
                     lifecycle_status='closed'
                     OR operation_liveness='idle'
@@ -808,6 +1065,24 @@ class WindowActivityTracker:
                     "silence",
                     f"{window_id}:{window['last_activity_epoch']}:{repeat_index}",
                 )
+                inbox_ref_id = str(window["inbox_ref_id"])
+                inbox_high_watermark = int(
+                    window["inbox_high_watermark"]
+                )
+                window_episode_id = stable_id(
+                    "window_episode",
+                    "\x1f".join(
+                        [
+                            workspace_id,
+                            window_id,
+                            str(window["activity_generation"]),
+                            period_id,
+                            str(repeat_index),
+                            inbox_ref_id,
+                            str(inbox_high_watermark),
+                        ]
+                    ),
+                )
                 if str(window["last_silence_period_id_hash"]) == period_id:
                     continue
                 existing = db.execute(
@@ -841,16 +1116,26 @@ class WindowActivityTracker:
                 attempt_count += 1
                 db.execute(
                     """INSERT INTO silence_claims(
-                        claim_id, lease_token, lease_owner, window_id_hash,
+                        claim_id, authority_id, authority_generation,
+                        facts_digest, window_episode_id, inbox_ref_id,
+                        inbox_high_watermark, lease_token, lease_owner,
+                        window_id_hash,
                         workspace_id, silence_period_id_hash,
                         activity_generation, repeat_index, silence_seconds,
                         threshold_seconds, repeat_interval_seconds, status,
                         attempt_count, lease_expires_at, retry_at,
                         last_error, created_at, updated_at
-                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed',
-                        ?, ?, 0, '', ?, ?)
+                    ) VALUES(?, '', ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?,
+                        'claimed', ?, ?, 0, '', ?, ?)
                     ON CONFLICT(window_id_hash, workspace_id,
                         silence_period_id_hash) DO UPDATE SET
+                        authority_id='',
+                        authority_generation=excluded.authority_generation,
+                        facts_digest='',
+                        window_episode_id=excluded.window_episode_id,
+                        inbox_ref_id=excluded.inbox_ref_id,
+                        inbox_high_watermark=excluded.inbox_high_watermark,
                         lease_token=excluded.lease_token,
                         lease_owner=excluded.lease_owner,
                         activity_generation=excluded.activity_generation,
@@ -864,6 +1149,10 @@ class WindowActivityTracker:
                         retry_at=0, last_error='', updated_at=excluded.updated_at""",
                     (
                         claim_id,
+                        attempt_count,
+                        window_episode_id,
+                        inbox_ref_id,
+                        inbox_high_watermark,
                         lease_token,
                         lease_owner,
                         window_id,
@@ -889,6 +1178,12 @@ class WindowActivityTracker:
                         "session_id_hash": str(window["session_id_hash"]),
                         "workspace_id": workspace_id,
                         "agent_name": str(window["agent_name"]),
+                        "window_episode_id": window_episode_id,
+                        "inbox_ref_id": inbox_ref_id,
+                        "inbox_high_watermark": inbox_high_watermark,
+                        "conversation_slice_available": bool(
+                            inbox_ref_id and inbox_high_watermark > 0
+                        ),
                         "activity_generation": int(window["activity_generation"]),
                         "silence_period_id_hash": period_id,
                         "repeat_index": int(repeat_index),
@@ -922,7 +1217,8 @@ class WindowActivityTracker:
         scan_limit: int,
     ) -> list[sqlite3.Row]:
         base = """SELECT w.*, ww.workspace_id,
-                ww.last_silence_period_id_hash, ww.last_silence_emitted_at
+                ww.last_silence_period_id_hash, ww.last_silence_emitted_at,
+                ww.inbox_ref_id, ww.inbox_high_watermark
             FROM window_activity AS w
             JOIN window_workspaces AS ww USING(window_id_hash)
             WHERE w.identity_reliable=1 AND w.lifecycle_status='active'
@@ -933,14 +1229,6 @@ class WindowActivityTracker:
                 AND NOT EXISTS (
                     SELECT 1 FROM workspace_activity_guards AS guard
                     WHERE guard.workspace_id=ww.workspace_id
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM window_workspaces AS active_link
-                    JOIN window_activity AS active_window USING(window_id_hash)
-                    WHERE active_link.workspace_id=ww.workspace_id
-                        AND active_window.lifecycle_status='active'
-                        AND active_window.operation_liveness<>'idle'
                 )"""
         time_params = (
             int(now_epoch) - int(threshold_seconds),
@@ -986,81 +1274,7 @@ class WindowActivityTracker:
         )
         return rows
 
-    def begin_dispatch(
-        self,
-        claim_id: str,
-        lease_token: str,
-        *,
-        now_epoch: int,
-        lease_seconds: int = 1800,
-    ) -> dict[str, Any] | None:
-        """Fence a silence claim immediately before Route dispatch."""
-
-        with self._transaction() as db:
-            self._mark_stale_operations_unknown(db, int(now_epoch))
-            self._expire_workspace_activity_guards(db, int(now_epoch))
-            row = db.execute(
-                """SELECT c.*, w.session_id_hash, w.agent_name,
-                    w.active_operation_count AS current_active_count,
-                    w.operation_liveness AS current_operation_liveness,
-                    w.activity_generation AS current_activity_generation,
-                    w.lifecycle_status AS current_lifecycle_status,
-                    (SELECT COUNT(*)
-                        FROM workspace_activity_guards AS guard
-                        WHERE guard.workspace_id=c.workspace_id
-                    ) AS current_unknown_guard_count,
-                    (SELECT COUNT(*)
-                        FROM window_workspaces AS active_link
-                        JOIN window_activity AS active_window USING(window_id_hash)
-                        WHERE active_link.workspace_id=c.workspace_id
-                            AND active_window.lifecycle_status='active'
-                            AND active_window.operation_liveness<>'idle'
-                    ) AS current_workspace_blocker_count
-                FROM silence_claims AS c
-                JOIN window_activity AS w USING(window_id_hash)
-                WHERE c.claim_id=? AND c.lease_token=?""",
-                (claim_id, lease_token),
-            ).fetchone()
-            if row is None or str(row["status"]) != "claimed":
-                return None
-            if int(row["lease_expires_at"]) < int(now_epoch):
-                return None
-            if (
-                int(row["current_active_count"]) != 0
-                or str(row["current_operation_liveness"]) != "idle"
-                or str(row["current_lifecycle_status"]) != "active"
-                or int(row["current_unknown_guard_count"]) != 0
-                or int(row["current_workspace_blocker_count"]) != 0
-                or int(row["current_activity_generation"])
-                != int(row["activity_generation"])
-            ):
-                db.execute(
-                    """UPDATE silence_claims
-                    SET status='cancelled', lease_expires_at=0,
-                        last_error='activity_or_liveness_changed_before_dispatch',
-                        updated_at=?
-                    WHERE claim_id=? AND lease_token=?""",
-                    (now_iso(), claim_id, lease_token),
-                )
-                return None
-            db.execute(
-                """UPDATE silence_claims
-                SET status='dispatching', lease_expires_at=?, updated_at=?
-                WHERE claim_id=? AND lease_token=?""",
-                (
-                    int(now_epoch) + max(30, int(lease_seconds)),
-                    now_iso(),
-                    claim_id,
-                    lease_token,
-                ),
-            )
-            return {
-                key: row[key]
-                for key in row.keys()
-                if not key.startswith("current_")
-            }
-
-    def begin_workspace_silence_dispatch(
+    def begin_silence_dispatch(
         self,
         claim_id: str,
         claim_lease_token: str,
@@ -1069,12 +1283,7 @@ class WindowActivityTracker:
         now_epoch: int,
         lease_seconds: int = 1800,
     ) -> dict[str, Any]:
-        """Acquire the one durable silence dispatch lease for a workspace.
-
-        Per-window claims remain evidence and completion cursors.  This
-        workspace lease is the execution authority, so separate Sidecars and
-        separate windows cannot run the subscribed Routes concurrently.
-        """
+        """Turn one claimed window period into its producer authority."""
 
         now_value = int(now_epoch)
         lease_duration = max(60, int(lease_seconds))
@@ -1086,150 +1295,81 @@ class WindowActivityTracker:
                 claim_id,
                 claim_lease_token,
             )
-            if not self._silence_claim_is_current(claim, expected_status="claimed"):
+            if not self._silence_claim_is_current(
+                claim,
+                expected_status="claimed",
+            ):
                 if claim is not None:
                     db.execute(
                         """UPDATE silence_claims
-                        SET status='cancelled', lease_expires_at=0,
-                            retry_at=0,
-                            last_error='activity_or_liveness_changed_before_dispatch',
+                        SET status='cancelled', authority_id='',
+                            facts_digest='', lease_expires_at=0, retry_at=0,
+                            last_error=
+                                'activity_or_liveness_changed_before_dispatch',
                             updated_at=?
                         WHERE claim_id=? AND lease_token=?""",
                         (now_iso(), claim_id, claim_lease_token),
                     )
                 return {"status": "cancelled", "claim_id": claim_id}
             if int(claim["lease_expires_at"]) < now_value:
-                return {"status": "claim_lease_expired", "claim_id": claim_id}
+                return {
+                    "status": "claim_lease_expired",
+                    "claim_id": claim_id,
+                }
+            if str(claim["lease_owner"]) != str(lease_owner):
+                return {
+                    "status": "claim_owner_mismatch",
+                    "claim_id": claim_id,
+                }
 
             workspace_id = str(claim["workspace_id"])
-            current = db.execute(
-                """SELECT * FROM workspace_silence_dispatches
-                WHERE workspace_id=?""",
-                (workspace_id,),
-            ).fetchone()
-            if (
-                current is not None
-                and str(current["status"]) == "running"
-                and int(current["lease_expires_at"]) > now_value
-            ):
-                retry_at = int(current["lease_expires_at"])
-                db.execute(
-                    """UPDATE silence_claims
-                    SET status='retryable', lease_expires_at=0, retry_at=?,
-                        last_error='workspace_silence_dispatch_running',
-                        updated_at=?
-                    WHERE claim_id=? AND lease_token=? AND status='claimed'""",
-                    (retry_at, now_iso(), claim_id, claim_lease_token),
-                )
-                return {
-                    "status": "coalesced_running",
-                    "workspace_id": workspace_id,
-                    "claim_id": claim_id,
-                    "covered_by_authority_id": str(current["authority_id"]),
-                    "retry_at": retry_at,
-                }
-            if (
-                current is not None
-                and str(current["status"]) == "succeeded"
-                and int(current["success_coverage_until"]) > now_value
-            ):
-                self._complete_silence_claim_row(db, claim, now_text=now_iso())
-                return {
-                    "status": "covered_by_success",
-                    "workspace_id": workspace_id,
-                    "claim_id": claim_id,
-                    "covered_by_authority_id": str(current["authority_id"]),
-                    "success_coverage_until": int(
-                        current["success_coverage_until"]
-                    ),
-                }
-
-            generation = int(current["generation"] if current else 0) + 1
-            attempt_count = int(current["attempt_count"] if current else 0) + 1
             authority_id = make_id("producer_authority")
-            workspace_lease_token = make_id("workspace_silence_lease")
+            generation = int(claim["authority_generation"])
             facts_digest = _silence_authority_facts_digest(
                 workspace_id=workspace_id,
                 authority_id=authority_id,
                 generation=generation,
-                workspace_lease_token=workspace_lease_token,
+                authority_lease_token=claim_lease_token,
                 claim_id=claim_id,
-                claim_lease_token=claim_lease_token,
                 window_id_hash=str(claim["window_id_hash"]),
+                window_episode_id=str(claim["window_episode_id"]),
+                inbox_ref_id=str(claim["inbox_ref_id"]),
+                inbox_high_watermark=int(
+                    claim["inbox_high_watermark"]
+                ),
                 activity_generation=int(claim["activity_generation"]),
-                silence_period_id_hash=str(claim["silence_period_id_hash"]),
+                silence_period_id_hash=str(
+                    claim["silence_period_id_hash"]
+                ),
                 repeat_index=int(claim["repeat_index"]),
                 silence_seconds=int(claim["silence_seconds"]),
                 threshold_seconds=int(claim["threshold_seconds"]),
-                repeat_interval_seconds=int(claim["repeat_interval_seconds"]),
+                repeat_interval_seconds=int(
+                    claim["repeat_interval_seconds"]
+                ),
             )
             lease_expires_at = now_value + lease_duration
-            db.execute(
+            updated = db.execute(
                 """UPDATE silence_claims
-                SET status='dispatching', lease_expires_at=?, updated_at=?
-                WHERE claim_id=? AND lease_token=? AND status='claimed'""",
+                SET status='dispatching', authority_id=?, facts_digest=?,
+                    lease_expires_at=?, updated_at=?
+                WHERE claim_id=? AND lease_token=? AND status='claimed'
+                    AND authority_generation=?""",
                 (
-                    lease_expires_at,
-                    now_iso(),
-                    claim_id,
-                    claim_lease_token,
-                ),
-            )
-            db.execute(
-                """INSERT INTO workspace_silence_dispatches(
-                    workspace_id, generation, status, authority_id,
-                    lease_token, lease_owner, lease_expires_at,
-                    representative_claim_id,
-                    representative_claim_lease_token, window_id_hash,
-                    activity_generation, silence_period_id_hash,
-                    repeat_index, silence_seconds, threshold_seconds,
-                    repeat_interval_seconds, facts_digest,
-                    success_coverage_until, last_success_at,
-                    attempt_count, last_error, updated_at
-                ) VALUES(?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, 0, ?, ?, '', ?)
-                ON CONFLICT(workspace_id) DO UPDATE SET
-                    generation=excluded.generation, status='running',
-                    authority_id=excluded.authority_id,
-                    lease_token=excluded.lease_token,
-                    lease_owner=excluded.lease_owner,
-                    lease_expires_at=excluded.lease_expires_at,
-                    representative_claim_id=excluded.representative_claim_id,
-                    representative_claim_lease_token=
-                        excluded.representative_claim_lease_token,
-                    window_id_hash=excluded.window_id_hash,
-                    activity_generation=excluded.activity_generation,
-                    silence_period_id_hash=excluded.silence_period_id_hash,
-                    repeat_index=excluded.repeat_index,
-                    silence_seconds=excluded.silence_seconds,
-                    threshold_seconds=excluded.threshold_seconds,
-                    repeat_interval_seconds=excluded.repeat_interval_seconds,
-                    facts_digest=excluded.facts_digest,
-                    success_coverage_until=0,
-                    attempt_count=excluded.attempt_count,
-                    last_error='', updated_at=excluded.updated_at""",
-                (
-                    workspace_id,
-                    generation,
                     authority_id,
-                    workspace_lease_token,
-                    lease_owner,
+                    facts_digest,
                     lease_expires_at,
+                    now_iso(),
                     claim_id,
                     claim_lease_token,
-                    str(claim["window_id_hash"]),
-                    int(claim["activity_generation"]),
-                    str(claim["silence_period_id_hash"]),
-                    int(claim["repeat_index"]),
-                    int(claim["silence_seconds"]),
-                    int(claim["threshold_seconds"]),
-                    int(claim["repeat_interval_seconds"]),
-                    facts_digest,
-                    str(current["last_success_at"] if current else ""),
-                    attempt_count,
-                    now_iso(),
+                    generation,
                 ),
             )
+            if updated.rowcount != 1:
+                return {
+                    "status": "claim_lease_lost",
+                    "claim_id": claim_id,
+                }
             authority = ProducerExecutionAuthority(
                 event_name="agent_window_long_silence_observed",
                 authority_owner="sidecar_window_activity_tracker",
@@ -1237,7 +1377,7 @@ class WindowActivityTracker:
                 workspace_id=workspace_id,
                 authority_id=authority_id,
                 generation=generation,
-                lease_token=workspace_lease_token,
+                lease_token=claim_lease_token,
                 facts={
                     "claim_id": claim_id,
                     "claim_lease_token_hash": stable_id(
@@ -1245,13 +1385,28 @@ class WindowActivityTracker:
                         claim_lease_token,
                     ),
                     "window_id_hash": str(claim["window_id_hash"]),
-                    "activity_generation": int(claim["activity_generation"]),
+                    "window_episode_id": str(
+                        claim["window_episode_id"]
+                    ),
+                    "inbox_ref_id": str(claim["inbox_ref_id"]),
+                    "inbox_high_watermark": int(
+                        claim["inbox_high_watermark"]
+                    ),
+                    "conversation_slice_available": bool(
+                        str(claim["inbox_ref_id"])
+                        and int(claim["inbox_high_watermark"]) > 0
+                    ),
+                    "activity_generation": int(
+                        claim["activity_generation"]
+                    ),
                     "silence_period_id_hash": str(
                         claim["silence_period_id_hash"]
                     ),
                     "repeat_index": int(claim["repeat_index"]),
                     "silence_seconds": int(claim["silence_seconds"]),
-                    "threshold_seconds": int(claim["threshold_seconds"]),
+                    "threshold_seconds": int(
+                        claim["threshold_seconds"]
+                    ),
                     "repeat_interval_seconds": int(
                         claim["repeat_interval_seconds"]
                     ),
@@ -1280,8 +1435,8 @@ class WindowActivityTracker:
         with self._transaction() as db:
             self._mark_stale_operations_unknown(db, now_value)
             self._expire_workspace_activity_guards(db, now_value)
-            row = self._workspace_authority_row(db, authority)
-            if not self._workspace_authority_is_current(
+            row = self._silence_authority_row(db, authority)
+            if not self._silence_authority_is_current(
                 row,
                 authority,
                 now_epoch=now_value,
@@ -1291,6 +1446,17 @@ class WindowActivityTracker:
             expected_payload = {
                 "workspace_id": authority.workspace_id,
                 "window_id_hash": str(authority.facts["window_id_hash"]),
+                "window_identity_reliable": True,
+                "window_episode_id": str(
+                    authority.facts["window_episode_id"]
+                ),
+                "inbox_ref_id": str(authority.facts["inbox_ref_id"]),
+                "inbox_high_watermark": int(
+                    authority.facts["inbox_high_watermark"]
+                ),
+                "conversation_slice_available": bool(
+                    authority.facts["conversation_slice_available"]
+                ),
                 "activity_generation": int(
                     authority.facts["activity_generation"]
                 ),
@@ -1307,12 +1473,22 @@ class WindowActivityTracker:
                 ),
                 "active_operation_count": 0,
             }
-            if any(payload.get(key) != value for key, value in expected_payload.items()):
-                raise LeaseLostError("producer_execution_authority_payload_mismatch")
-            if str(getattr(workspace, "workspace_id", "")) != authority.workspace_id:
-                raise LeaseLostError("producer_execution_authority_workspace_mismatch")
+            if any(
+                payload.get(key) != value
+                for key, value in expected_payload.items()
+            ):
+                raise LeaseLostError(
+                    "producer_execution_authority_payload_mismatch"
+                )
+            if (
+                str(getattr(workspace, "workspace_id", ""))
+                != authority.workspace_id
+            ):
+                raise LeaseLostError(
+                    "producer_execution_authority_workspace_mismatch"
+                )
 
-    def renew_workspace_silence_dispatch(
+    def renew_silence_dispatch(
         self,
         authority: ProducerExecutionAuthority,
         *,
@@ -1323,42 +1499,32 @@ class WindowActivityTracker:
         with self._transaction() as db:
             self._mark_stale_operations_unknown(db, now_value)
             self._expire_workspace_activity_guards(db, now_value)
-            row = self._workspace_authority_row(db, authority)
-            if not self._workspace_authority_is_current(
+            row = self._silence_authority_row(db, authority)
+            if not self._silence_authority_is_current(
                 row,
                 authority,
                 now_epoch=now_value,
             ):
                 return False
             lease_expires_at = now_value + max(60, int(lease_seconds))
-            workspace_update = db.execute(
-                """UPDATE workspace_silence_dispatches
+            updated = db.execute(
+                """UPDATE silence_claims
                 SET lease_expires_at=?, updated_at=?
-                WHERE workspace_id=? AND generation=? AND status='running'
-                    AND authority_id=? AND lease_token=?""",
+                WHERE claim_id=? AND authority_id=?
+                    AND authority_generation=? AND lease_token=?
+                    AND status='dispatching'""",
                 (
                     lease_expires_at,
                     now_iso(),
-                    authority.workspace_id,
-                    authority.generation,
+                    str(authority.facts["claim_id"]),
                     authority.authority_id,
+                    int(authority.generation),
                     authority.lease_token,
                 ),
             )
-            claim_update = db.execute(
-                """UPDATE silence_claims
-                SET lease_expires_at=?, updated_at=?
-                WHERE claim_id=? AND lease_token=? AND status='dispatching'""",
-                (
-                    lease_expires_at,
-                    now_iso(),
-                    str(row["representative_claim_id"]),
-                    str(row["representative_claim_lease_token"]),
-                ),
-            )
-            return workspace_update.rowcount == 1 and claim_update.rowcount == 1
+            return updated.rowcount == 1
 
-    def finish_workspace_silence_dispatch(
+    def finish_silence_dispatch(
         self,
         authority: ProducerExecutionAuthority,
         *,
@@ -1370,8 +1536,8 @@ class WindowActivityTracker:
         with self._transaction() as db:
             self._mark_stale_operations_unknown(db, now_value)
             self._expire_workspace_activity_guards(db, now_value)
-            row = self._workspace_authority_row(db, authority)
-            if not self._workspace_authority_is_current(
+            row = self._silence_authority_row(db, authority)
+            if not self._silence_authority_is_current(
                 row,
                 authority,
                 now_epoch=now_value,
@@ -1382,289 +1548,58 @@ class WindowActivityTracker:
                 }
             if success:
                 completed_at = now_iso()
-                completed_claim_ids: list[str] = []
-                cancelled_claim_ids: list[str] = []
-                claims = db.execute(
-                    """SELECT c.*, w.lifecycle_status AS current_lifecycle_status,
-                        w.operation_liveness AS current_operation_liveness,
-                        w.active_operation_count AS current_active_count,
-                        w.activity_generation AS current_activity_generation,
-                        0 AS current_unknown_guard_count,
-                        0 AS current_workspace_blocker_count
-                    FROM silence_claims AS c
-                    JOIN window_activity AS w USING(window_id_hash)
-                    WHERE c.workspace_id=?
-                        AND c.status IN (
-                            'claimed', 'dispatching', 'retryable'
-                        )""",
-                    (authority.workspace_id,),
-                ).fetchall()
-                for claim in claims:
-                    if self._silence_claim_is_current(claim):
-                        self._complete_silence_claim_row(
-                            db,
-                            claim,
-                            now_text=completed_at,
-                        )
-                        completed_claim_ids.append(str(claim["claim_id"]))
-                    else:
-                        db.execute(
-                            """UPDATE silence_claims
-                            SET status='cancelled', lease_expires_at=0,
-                                retry_at=0,
-                                last_error='activity_or_liveness_changed_during_dispatch',
-                                updated_at=? WHERE claim_id=?""",
-                            (completed_at, str(claim["claim_id"])),
-                        )
-                        cancelled_claim_ids.append(str(claim["claim_id"]))
-                coverage_until = now_value + int(
-                    row["repeat_interval_seconds"]
-                )
-                db.execute(
-                    """UPDATE workspace_silence_dispatches
-                    SET status='succeeded', lease_token='', lease_expires_at=0,
-                        success_coverage_until=?, last_success_at=?,
-                        last_error='', updated_at=?
-                    WHERE workspace_id=? AND generation=?
-                        AND authority_id=? AND lease_token=?""",
-                    (
-                        coverage_until,
-                        completed_at,
-                        completed_at,
-                        authority.workspace_id,
-                        authority.generation,
-                        authority.authority_id,
-                        authority.lease_token,
-                    ),
+                self._complete_silence_claim_row(
+                    db,
+                    row,
+                    now_text=completed_at,
                 )
                 return {
                     "status": "completed",
                     "authority_id": authority.authority_id,
-                    "completed_claim_ids": completed_claim_ids,
-                    "cancelled_claim_ids": cancelled_claim_ids,
-                    "success_coverage_until": coverage_until,
+                    "claim_id": str(row["claim_id"]),
+                    "completed_claim_ids": [str(row["claim_id"])],
+                    "cancelled_claim_ids": [],
                 }
 
-            representative_claim = db.execute(
-                """SELECT * FROM silence_claims
-                WHERE claim_id=? AND lease_token=?""",
-                (
-                    str(row["representative_claim_id"]),
-                    str(row["representative_claim_lease_token"]),
-                ),
-            ).fetchone()
             retry_delay = min(
                 3600,
                 30
                 * (
                     2
                     ** min(
-                        max(
-                            0,
-                            int(
-                                representative_claim["attempt_count"]
-                                if representative_claim
-                                else 1
-                            )
-                            - 1,
-                        ),
+                        max(0, int(row["attempt_count"]) - 1),
                         7,
                     )
                 ),
             )
             retry_at = now_value + retry_delay
-            db.execute(
+            updated = db.execute(
                 """UPDATE silence_claims
-                SET status='retryable', lease_expires_at=0, retry_at=?,
-                    last_error=?, updated_at=?
-                WHERE claim_id=? AND lease_token=? AND status='dispatching'""",
+                SET status='retryable', authority_id='', facts_digest='',
+                    lease_expires_at=0, retry_at=?, last_error=?, updated_at=?
+                WHERE claim_id=? AND authority_id=?
+                    AND authority_generation=? AND lease_token=?
+                    AND status='dispatching'""",
                 (
                     retry_at,
                     str(error)[:500],
                     now_iso(),
-                    str(row["representative_claim_id"]),
-                    str(row["representative_claim_lease_token"]),
-                ),
-            )
-            db.execute(
-                """UPDATE workspace_silence_dispatches
-                SET status='failed', lease_token='', lease_expires_at=0,
-                    success_coverage_until=0, last_error=?, updated_at=?
-                WHERE workspace_id=? AND generation=?
-                    AND authority_id=? AND lease_token=?""",
-                (
-                    str(error)[:500],
-                    now_iso(),
-                    authority.workspace_id,
-                    authority.generation,
+                    str(row["claim_id"]),
                     authority.authority_id,
+                    int(authority.generation),
                     authority.lease_token,
                 ),
             )
+            if updated.rowcount != 1:
+                return {
+                    "status": "cancelled_or_lease_lost",
+                    "authority_id": authority.authority_id,
+                }
             return {
                 "status": "retryable",
                 "authority_id": authority.authority_id,
+                "claim_id": str(row["claim_id"]),
                 "retry_at": retry_at,
-            }
-
-    def renew_dispatch(
-        self,
-        claim_id: str,
-        lease_token: str,
-        *,
-        now_epoch: int,
-        lease_seconds: int = 1800,
-    ) -> bool:
-        with self._transaction() as db:
-            self._mark_stale_operations_unknown(db, int(now_epoch))
-            self._expire_workspace_activity_guards(db, int(now_epoch))
-            row = db.execute(
-                """SELECT c.activity_generation, c.status,
-                    w.activity_generation AS current_generation,
-                    w.active_operation_count, w.operation_liveness,
-                    w.lifecycle_status,
-                    (SELECT COUNT(*)
-                        FROM workspace_activity_guards AS guard
-                        WHERE guard.workspace_id=c.workspace_id
-                    ) AS unknown_guard_count,
-                    (SELECT COUNT(*)
-                        FROM window_workspaces AS active_link
-                        JOIN window_activity AS active_window USING(window_id_hash)
-                        WHERE active_link.workspace_id=c.workspace_id
-                            AND active_window.lifecycle_status='active'
-                            AND active_window.operation_liveness<>'idle'
-                    ) AS workspace_blocker_count
-                FROM silence_claims AS c
-                JOIN window_activity AS w USING(window_id_hash)
-                WHERE c.claim_id=? AND c.lease_token=?""",
-                (claim_id, lease_token),
-            ).fetchone()
-            if (
-                row is None
-                or str(row["status"]) != "dispatching"
-                or str(row["lifecycle_status"]) != "active"
-                or str(row["operation_liveness"]) != "idle"
-                or int(row["active_operation_count"]) != 0
-                or int(row["unknown_guard_count"]) != 0
-                or int(row["workspace_blocker_count"]) != 0
-                or int(row["activity_generation"])
-                != int(row["current_generation"])
-            ):
-                return False
-            db.execute(
-                """UPDATE silence_claims SET lease_expires_at=?, updated_at=?
-                WHERE claim_id=? AND lease_token=? AND status='dispatching'""",
-                (
-                    int(now_epoch) + max(60, int(lease_seconds)),
-                    now_iso(),
-                    claim_id,
-                    lease_token,
-                ),
-            )
-            return True
-
-    def finish_dispatch(
-        self,
-        claim_id: str,
-        lease_token: str,
-        *,
-        success: bool,
-        now_epoch: int,
-        error: str = "",
-    ) -> dict[str, Any]:
-        with self._transaction() as db:
-            self._mark_stale_operations_unknown(db, int(now_epoch))
-            self._expire_workspace_activity_guards(db, int(now_epoch))
-            claim = db.execute(
-                "SELECT * FROM silence_claims WHERE claim_id=? AND lease_token=?",
-                (claim_id, lease_token),
-            ).fetchone()
-            if claim is None or str(claim["status"]) != "dispatching":
-                return {"status": "cancelled_or_lease_lost", "claim_id": claim_id}
-            window = db.execute(
-                "SELECT * FROM window_activity WHERE window_id_hash=?",
-                (str(claim["window_id_hash"]),),
-            ).fetchone()
-            workspace_blocked = db.execute(
-                """SELECT
-                    EXISTS(SELECT 1 FROM workspace_activity_guards
-                        WHERE workspace_id=?)
-                    OR EXISTS(
-                        SELECT 1 FROM window_workspaces AS active_link
-                        JOIN window_activity AS active_window USING(window_id_hash)
-                        WHERE active_link.workspace_id=?
-                            AND active_window.lifecycle_status='active'
-                            AND active_window.operation_liveness<>'idle'
-                    ) AS blocked""",
-                (str(claim["workspace_id"]), str(claim["workspace_id"])),
-            ).fetchone()
-            if (
-                window is None
-                or int(window["active_operation_count"]) != 0
-                or str(window["operation_liveness"]) != "idle"
-                or int(window["activity_generation"])
-                != int(claim["activity_generation"])
-                or bool(workspace_blocked["blocked"] if workspace_blocked else True)
-            ):
-                db.execute(
-                    """UPDATE silence_claims
-                    SET status='cancelled', lease_expires_at=0,
-                        last_error='activity_or_liveness_changed_during_dispatch',
-                        updated_at=? WHERE claim_id=? AND lease_token=?""",
-                    (now_iso(), claim_id, lease_token),
-                )
-                return {"status": "cancelled_by_activity", "claim_id": claim_id}
-            if success:
-                completed_at = now_iso()
-                db.execute(
-                    """UPDATE silence_claims
-                    SET status='completed', lease_expires_at=0, retry_at=0,
-                        last_error='', updated_at=?
-                    WHERE claim_id=? AND lease_token=?""",
-                    (completed_at, claim_id, lease_token),
-                )
-                db.execute(
-                    """UPDATE window_workspaces
-                    SET last_silence_period_id_hash=?,
-                        last_silence_emitted_at=?, last_seen_at=last_seen_at
-                    WHERE window_id_hash=? AND workspace_id=?
-                        AND EXISTS(
-                            SELECT 1 FROM window_activity
-                            WHERE window_id_hash=? AND activity_generation=?
-                                AND operation_liveness='idle'
-                                AND active_operation_count=0
-                        )""",
-                    (
-                        str(claim["silence_period_id_hash"]),
-                        completed_at,
-                        str(claim["window_id_hash"]),
-                        str(claim["workspace_id"]),
-                        str(claim["window_id_hash"]),
-                        int(claim["activity_generation"]),
-                    ),
-                )
-                return {"status": "completed", "claim_id": claim_id}
-            retry_delay = min(
-                3600,
-                30 * (2 ** min(max(0, int(claim["attempt_count"]) - 1), 7)),
-            )
-            db.execute(
-                """UPDATE silence_claims
-                SET status='retryable', lease_expires_at=0, retry_at=?,
-                    last_error=?, updated_at=?
-                WHERE claim_id=? AND lease_token=?""",
-                (
-                    int(now_epoch) + retry_delay,
-                    str(error)[:500],
-                    now_iso(),
-                    claim_id,
-                    lease_token,
-                ),
-            )
-            return {
-                "status": "retryable",
-                "claim_id": claim_id,
-                "retry_at": int(now_epoch) + retry_delay,
             }
 
     @staticmethod
@@ -1682,15 +1617,7 @@ class WindowActivityTracker:
                 (SELECT COUNT(*)
                     FROM workspace_activity_guards AS guard
                     WHERE guard.workspace_id=c.workspace_id
-                ) AS current_unknown_guard_count,
-                (SELECT COUNT(*)
-                    FROM window_workspaces AS active_link
-                    JOIN window_activity AS active_window
-                        USING(window_id_hash)
-                    WHERE active_link.workspace_id=c.workspace_id
-                        AND active_window.lifecycle_status='active'
-                        AND active_window.operation_liveness<>'idle'
-                ) AS current_workspace_blocker_count
+                ) AS current_unknown_guard_count
             FROM silence_claims AS c
             JOIN window_activity AS w USING(window_id_hash)
             WHERE c.claim_id=? AND c.lease_token=?""",
@@ -1713,7 +1640,6 @@ class WindowActivityTracker:
             and int(row["current_activity_generation"])
             == int(row["activity_generation"])
             and int(row["current_unknown_guard_count"]) == 0
-            and int(row["current_workspace_blocker_count"]) == 0
         )
 
     @staticmethod
@@ -1752,54 +1678,39 @@ class WindowActivityTracker:
         )
 
     @staticmethod
-    def _workspace_authority_row(
+    def _silence_authority_row(
         db: sqlite3.Connection,
         authority: ProducerExecutionAuthority,
     ) -> sqlite3.Row | None:
+        claim_id = str(authority.facts.get("claim_id", ""))
+        if not claim_id:
+            return None
         return db.execute(
-            """SELECT d.*,
-                c.status AS claim_status,
-                c.lease_token AS claim_current_lease_token,
-                c.window_id_hash AS claim_window_id_hash,
-                c.workspace_id AS claim_workspace_id,
-                c.activity_generation AS claim_activity_generation,
-                c.silence_period_id_hash AS claim_silence_period_id_hash,
-                c.repeat_index AS claim_repeat_index,
-                c.silence_seconds AS claim_silence_seconds,
-                c.threshold_seconds AS claim_threshold_seconds,
-                c.repeat_interval_seconds AS claim_repeat_interval_seconds,
+            """SELECT c.*, w.session_id_hash, w.agent_name,
                 w.lifecycle_status AS current_lifecycle_status,
                 w.operation_liveness AS current_operation_liveness,
                 w.active_operation_count AS current_active_count,
                 w.activity_generation AS current_activity_generation,
-                (SELECT COUNT(*) FROM workspace_activity_guards AS guard
-                    WHERE guard.workspace_id=d.workspace_id
-                ) AS current_unknown_guard_count,
                 (SELECT COUNT(*)
-                    FROM window_workspaces AS active_link
-                    JOIN window_activity AS active_window
-                        USING(window_id_hash)
-                    WHERE active_link.workspace_id=d.workspace_id
-                        AND active_window.lifecycle_status='active'
-                        AND active_window.operation_liveness<>'idle'
-                ) AS current_workspace_blocker_count
-            FROM workspace_silence_dispatches AS d
-            JOIN silence_claims AS c
-                ON c.claim_id=d.representative_claim_id
-            JOIN window_activity AS w
-                ON w.window_id_hash=d.window_id_hash
-            WHERE d.workspace_id=? AND d.generation=?
-                AND d.authority_id=? AND d.lease_token=?""",
+                    FROM workspace_activity_guards AS guard
+                    WHERE guard.workspace_id=c.workspace_id
+                ) AS current_unknown_guard_count
+            FROM silence_claims AS c
+            JOIN window_activity AS w USING(window_id_hash)
+            WHERE c.claim_id=? AND c.workspace_id=?
+                AND c.authority_id=? AND c.authority_generation=?
+                AND c.lease_token=?""",
             (
+                claim_id,
                 authority.workspace_id,
-                int(authority.generation),
                 authority.authority_id,
+                int(authority.generation),
                 authority.lease_token,
             ),
         ).fetchone()
 
     @staticmethod
-    def _workspace_authority_is_current(
+    def _silence_authority_is_current(
         row: sqlite3.Row | None,
         authority: ProducerExecutionAuthority,
         *,
@@ -1812,34 +1723,54 @@ class WindowActivityTracker:
             workspace_id=authority.workspace_id,
             authority_id=authority.authority_id,
             generation=int(authority.generation),
-            workspace_lease_token=authority.lease_token,
-            claim_id=str(row["representative_claim_id"]),
-            claim_lease_token=str(row["representative_claim_lease_token"]),
+            authority_lease_token=authority.lease_token,
+            claim_id=str(row["claim_id"]),
             window_id_hash=str(row["window_id_hash"]),
+            window_episode_id=str(row["window_episode_id"]),
+            inbox_ref_id=str(row["inbox_ref_id"]),
+            inbox_high_watermark=int(row["inbox_high_watermark"]),
             activity_generation=int(row["activity_generation"]),
-            silence_period_id_hash=str(row["silence_period_id_hash"]),
+            silence_period_id_hash=str(
+                row["silence_period_id_hash"]
+            ),
             repeat_index=int(row["repeat_index"]),
             silence_seconds=int(row["silence_seconds"]),
             threshold_seconds=int(row["threshold_seconds"]),
-            repeat_interval_seconds=int(row["repeat_interval_seconds"]),
+            repeat_interval_seconds=int(
+                row["repeat_interval_seconds"]
+            ),
         )
         return bool(
-            authority.event_name == "agent_window_long_silence_observed"
-            and authority.authority_owner == "sidecar_window_activity_tracker"
+            authority.event_name
+            == "agent_window_long_silence_observed"
+            and authority.authority_owner
+            == "sidecar_window_activity_tracker"
             and authority.authority_kind == "durable_producer_lease"
-            and str(row["status"]) == "running"
+            and str(row["workspace_id"]) == authority.workspace_id
+            and str(row["authority_id"]) == authority.authority_id
+            and int(row["authority_generation"])
+            == int(authority.generation)
+            and str(row["status"]) == "dispatching"
             and int(row["lease_expires_at"]) >= int(now_epoch)
             and str(row["facts_digest"]) == expected_digest
             and str(facts.get("facts_digest", "")) == expected_digest
             and str(facts.get("claim_id", ""))
-            == str(row["representative_claim_id"])
+            == str(row["claim_id"])
             and str(facts.get("claim_lease_token_hash", ""))
-            == stable_id(
-                "claim_lease_token",
-                str(row["representative_claim_lease_token"]),
-            )
+            == stable_id("claim_lease_token", authority.lease_token)
             and str(facts.get("window_id_hash", ""))
             == str(row["window_id_hash"])
+            and str(facts.get("window_episode_id", ""))
+            == str(row["window_episode_id"])
+            and str(facts.get("inbox_ref_id", ""))
+            == str(row["inbox_ref_id"])
+            and int(facts.get("inbox_high_watermark", -1))
+            == int(row["inbox_high_watermark"])
+            and bool(facts.get("conversation_slice_available", False))
+            == bool(
+                str(row["inbox_ref_id"])
+                and int(row["inbox_high_watermark"]) > 0
+            )
             and int(facts.get("activity_generation", -1))
             == int(row["activity_generation"])
             and str(facts.get("silence_period_id_hash", ""))
@@ -1852,43 +1783,13 @@ class WindowActivityTracker:
             == int(row["threshold_seconds"])
             and int(facts.get("repeat_interval_seconds", -1))
             == int(row["repeat_interval_seconds"])
-            and str(row["claim_status"]) == "dispatching"
-            and str(row["claim_current_lease_token"])
-            == str(row["representative_claim_lease_token"])
-            and str(row["claim_workspace_id"]) == authority.workspace_id
-            and str(row["claim_window_id_hash"])
-            == str(row["window_id_hash"])
-            and int(row["claim_activity_generation"])
-            == int(row["activity_generation"])
-            and str(row["claim_silence_period_id_hash"])
-            == str(row["silence_period_id_hash"])
-            and int(row["claim_repeat_index"]) == int(row["repeat_index"])
-            and int(row["claim_silence_seconds"])
-            == int(row["silence_seconds"])
-            and int(row["claim_threshold_seconds"])
-            == int(row["threshold_seconds"])
-            and int(row["claim_repeat_interval_seconds"])
-            == int(row["repeat_interval_seconds"])
             and str(row["current_lifecycle_status"]) == "active"
             and str(row["current_operation_liveness"]) == "idle"
             and int(row["current_active_count"]) == 0
             and int(row["current_activity_generation"])
             == int(row["activity_generation"])
             and int(row["current_unknown_guard_count"]) == 0
-            and int(row["current_workspace_blocker_count"]) == 0
         )
-
-    def get_workspace_silence_dispatch(
-        self,
-        workspace_id: str,
-    ) -> dict[str, Any] | None:
-        with closing(self._connect()) as db:
-            row = db.execute(
-                """SELECT * FROM workspace_silence_dispatches
-                WHERE workspace_id=?""",
-                (workspace_id,),
-            ).fetchone()
-            return dict(row) if row is not None else None
 
     def get_window(self, window_id_hash: str) -> dict[str, Any] | None:
         with closing(self._connect()) as db:
@@ -2175,34 +2076,39 @@ class WindowActivityTracker:
                 affected_workspace_ids = [workspace_key]
                 recovery_kind = "permanent_anonymous_unknown_guard_removed"
 
-            placeholders = ",".join("?" for _ in affected_workspace_ids)
-            cancelled_claims = db.execute(
-                f"""UPDATE silence_claims
-                SET status='cancelled', lease_expires_at=0, retry_at=0,
-                    last_error='explicit_background_recovery', updated_at=?
-                WHERE workspace_id IN ({placeholders})
-                    AND status IN ('claimed', 'dispatching', 'retryable')""",
-                (confirmed_at, *affected_workspace_ids),
-            ).rowcount
-            invalidated_dispatches = db.execute(
-                f"""UPDATE workspace_silence_dispatches
-                SET status='invalidated', lease_token='', lease_expires_at=0,
-                    success_coverage_until=0,
-                    last_error='explicit_background_recovery', updated_at=?
-                WHERE workspace_id IN ({placeholders})
-                    AND (
-                        status='running' OR success_coverage_until>0
-                    )""",
-                (confirmed_at, *affected_workspace_ids),
-            ).rowcount
+            if targets_window:
+                cancelled_claims = db.execute(
+                    """UPDATE silence_claims
+                    SET status='cancelled', authority_id='', facts_digest='',
+                        lease_expires_at=0, retry_at=0,
+                        last_error='explicit_background_recovery',
+                        updated_at=?
+                    WHERE window_id_hash=?
+                        AND status IN (
+                            'claimed', 'dispatching', 'retryable'
+                        )""",
+                    (confirmed_at, window_key),
+                ).rowcount
+            else:
+                cancelled_claims = db.execute(
+                    """UPDATE silence_claims
+                    SET status='cancelled', authority_id='', facts_digest='',
+                        lease_expires_at=0, retry_at=0,
+                        last_error='explicit_background_recovery',
+                        updated_at=?
+                    WHERE workspace_id=?
+                        AND status IN (
+                            'claimed', 'dispatching', 'retryable'
+                        )""",
+                    (confirmed_at, workspace_key),
+                ).rowcount
             db.execute(
                 """INSERT INTO background_recovery_receipts(
                     recovery_id, workspace_id, recovery_kind, target_kind,
                     target_key, expected_generation, confirmed_by,
                     confirmation_reason, confirmed_at,
-                    affected_workspace_ids, cancelled_claim_count,
-                    invalidated_dispatch_count
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    affected_workspace_ids, cancelled_claim_count
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     recovery_id,
                     workspace_key,
@@ -2215,7 +2121,6 @@ class WindowActivityTracker:
                     confirmed_at,
                     "|".join(affected_workspace_ids),
                     int(cancelled_claims),
-                    int(invalidated_dispatches),
                 ),
             )
             return {
@@ -2230,9 +2135,6 @@ class WindowActivityTracker:
                 "confirmation_reason": confirmation_reason,
                 "confirmed_at": confirmed_at,
                 "cancelled_claim_count": int(cancelled_claims),
-                "invalidated_workspace_dispatch_count": int(
-                    invalidated_dispatches
-                ),
                 "known_active_was_not_modified": True,
             }
 
@@ -2288,6 +2190,7 @@ class WindowActivityTracker:
         workspace_id: str,
         *,
         now_epoch: int | None = None,
+        origin_window_id_hash: str = "",
     ) -> dict[str, Any]:
         """Admit already-durable work unless an operation may still run.
 
@@ -2295,9 +2198,19 @@ class WindowActivityTracker:
         observed.  It is useful for deciding whether a *new* silence event may
         be produced, but it is not proof of an active operation and therefore
         cannot block work that already has a durable task and retry contract.
-        Reliable active windows and every unknown-liveness state remain
-        fail-closed.
+        When an exact reliable origin is supplied, sibling windows do not
+        participate in its admission.  Omitting the origin deliberately keeps
+        the conservative workspace-wide contract for Routes that have not
+        adopted window episodes.
         """
+
+        origin_window = str(origin_window_id_hash).strip()
+        if origin_window:
+            return self._origin_window_admission(
+                workspace_id,
+                origin_window,
+                now_epoch=now_epoch,
+            )
 
         return self._workspace_admission(
             workspace_id,
@@ -2305,6 +2218,173 @@ class WindowActivityTracker:
             recent_unreliable_activity_blocks=False,
             admission_kind="durable_route_work",
         )
+
+    def durable_detached_work_admission(
+        self,
+        workspace_id: str,
+        *,
+        now_epoch: int | None = None,
+    ) -> dict[str, Any]:
+        """Admit immutable detached work using only anonymous guards.
+
+        Route 2/3 use this as their outer workspace gate, then exclude the
+        exact reliable origins returned by :meth:`blocked_origin_window_ids`.
+        A reliable sibling window therefore cannot freeze unrelated episodes,
+        while an anonymous operation remains workspace-wide fail-closed.
+        """
+
+        now_value = int(time.time()) if now_epoch is None else int(now_epoch)
+        with self._transaction() as db:
+            newly_unknown = self._mark_stale_operations_unknown(
+                db,
+                now_value,
+            )
+            self._expire_workspace_activity_guards(db, now_value)
+            unknown_guards = db.execute(
+                """SELECT COUNT(*) AS count
+                FROM workspace_activity_guards
+                WHERE workspace_id=?
+                    AND guard_kind='operation_liveness_unknown'""",
+                (workspace_id,),
+            ).fetchone()
+            recent_guards = db.execute(
+                """SELECT COUNT(*) AS count
+                FROM workspace_activity_guards
+                WHERE workspace_id=?
+                    AND guard_kind='recent_unreliable_activity'""",
+                (workspace_id,),
+            ).fetchone()
+        unknown_guard_count = int(
+            unknown_guards["count"] if unknown_guards else 0
+        )
+        recent_guard_count = int(
+            recent_guards["count"] if recent_guards else 0
+        )
+        return {
+            "allowed": unknown_guard_count == 0,
+            "admission_kind": "durable_detached_route_work",
+            "workspace_id": workspace_id,
+            "origin_window_id_hash": "",
+            "active_window_count": 0,
+            "operation_liveness_unknown_count": unknown_guard_count,
+            "unknown_window_count": 0,
+            "unknown_guard_count": unknown_guard_count,
+            "recent_unreliable_activity_count": recent_guard_count,
+            "recent_unreliable_activity_blocks": False,
+            "reason": (
+                "anonymous_operation_liveness_unknown"
+                if unknown_guard_count
+                else "background_admitted"
+            ),
+            "newly_unknown_stale_operation_count": newly_unknown,
+        }
+
+    def blocked_origin_window_ids(
+        self,
+        workspace_id: str,
+        *,
+        now_epoch: int | None = None,
+    ) -> list[str]:
+        """Return reliable active/unknown origins without mutating state."""
+
+        del now_epoch
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """SELECT DISTINCT w.window_id_hash
+                FROM window_activity AS w
+                JOIN window_workspaces AS ww USING(window_id_hash)
+                WHERE ww.workspace_id=? AND w.identity_reliable=1
+                    AND w.lifecycle_status='active'
+                    AND w.operation_liveness IN ('active', 'unknown')
+                ORDER BY w.window_id_hash""",
+                (workspace_id,),
+            ).fetchall()
+        return [str(row["window_id_hash"]) for row in rows]
+
+    def _origin_window_admission(
+        self,
+        workspace_id: str,
+        origin_window_id_hash: str,
+        *,
+        now_epoch: int | None,
+    ) -> dict[str, Any]:
+        now_value = int(time.time()) if now_epoch is None else int(now_epoch)
+        with self._transaction() as db:
+            newly_unknown = self._mark_stale_operations_unknown(
+                db,
+                now_value,
+            )
+            self._expire_workspace_activity_guards(db, now_value)
+            window = db.execute(
+                """SELECT w.* FROM window_activity AS w
+                JOIN window_workspaces AS ww USING(window_id_hash)
+                WHERE ww.workspace_id=? AND w.window_id_hash=?
+                    AND w.identity_reliable=1""",
+                (workspace_id, origin_window_id_hash),
+            ).fetchone()
+            unknown_guards = db.execute(
+                """SELECT COUNT(*) AS count
+                FROM workspace_activity_guards
+                WHERE workspace_id=?
+                    AND guard_kind='operation_liveness_unknown'""",
+                (workspace_id,),
+            ).fetchone()
+            recent_guards = db.execute(
+                """SELECT COUNT(*) AS count
+                FROM workspace_activity_guards
+                WHERE workspace_id=?
+                    AND guard_kind='recent_unreliable_activity'""",
+                (workspace_id,),
+            ).fetchone()
+        unknown_guard_count = int(
+            unknown_guards["count"] if unknown_guards else 0
+        )
+        recent_guard_count = int(
+            recent_guards["count"] if recent_guards else 0
+        )
+        window_active = bool(
+            window is not None
+            and str(window["lifecycle_status"]) == "active"
+            and str(window["operation_liveness"]) == "active"
+        )
+        window_unknown = bool(
+            window is not None
+            and str(window["lifecycle_status"]) == "active"
+            and str(window["operation_liveness"]) == "unknown"
+        )
+        origin_missing = window is None
+        allowed = bool(
+            not origin_missing
+            and not window_active
+            and not window_unknown
+            and unknown_guard_count == 0
+        )
+        return {
+            "allowed": allowed,
+            "admission_kind": "durable_window_episode_work",
+            "workspace_id": workspace_id,
+            "origin_window_id_hash": origin_window_id_hash,
+            "active_window_count": int(window_active),
+            "operation_liveness_unknown_count": (
+                int(window_unknown) + unknown_guard_count
+            ),
+            "unknown_window_count": int(window_unknown),
+            "unknown_guard_count": unknown_guard_count,
+            "recent_unreliable_activity_count": recent_guard_count,
+            "recent_unreliable_activity_blocks": False,
+            "reason": (
+                "origin_window_not_found"
+                if origin_missing
+                else "window_operation_active"
+                if window_active
+                else "operation_liveness_unknown"
+                if window_unknown
+                else "anonymous_operation_liveness_unknown"
+                if unknown_guard_count
+                else "background_admitted"
+            ),
+            "newly_unknown_stale_operation_count": newly_unknown,
+        }
 
     def _workspace_admission(
         self,
@@ -2431,24 +2511,11 @@ class WindowActivityTracker:
         )
         db.execute(
             f"""UPDATE silence_claims
-            SET status='cancelled', lease_expires_at=0, retry_at=0,
+            SET status='cancelled', authority_id='', facts_digest='',
+                lease_expires_at=0, retry_at=0,
                 last_error='operation_liveness_unknown', updated_at=?
             WHERE status IN ('claimed', 'dispatching', 'retryable')
-                AND workspace_id IN (
-                    SELECT workspace_id FROM window_workspaces
-                    WHERE window_id_hash IN ({placeholders})
-                )""",
-            (unknown_at, *window_ids),
-        )
-        db.execute(
-            f"""UPDATE workspace_silence_dispatches
-            SET status='invalidated', lease_token='', lease_expires_at=0,
-                success_coverage_until=0,
-                last_error='operation_liveness_unknown', updated_at=?
-            WHERE workspace_id IN (
-                SELECT workspace_id FROM window_workspaces
-                WHERE window_id_hash IN ({placeholders})
-            )""",
+                AND window_id_hash IN ({placeholders})""",
             (unknown_at, *window_ids),
         )
         return len(window_ids)
@@ -2503,9 +2570,6 @@ def recovery_receipt_result(
         "confirmation_reason": str(row["confirmation_reason"]),
         "confirmed_at": str(row["confirmed_at"]),
         "cancelled_claim_count": int(row["cancelled_claim_count"]),
-        "invalidated_workspace_dispatch_count": int(
-            row["invalidated_dispatch_count"]
-        ),
         "known_active_was_not_modified": True,
     }
 
@@ -2530,10 +2594,12 @@ def _silence_authority_facts_digest(
     workspace_id: str,
     authority_id: str,
     generation: int,
-    workspace_lease_token: str,
+    authority_lease_token: str,
     claim_id: str,
-    claim_lease_token: str,
     window_id_hash: str,
+    window_episode_id: str,
+    inbox_ref_id: str,
+    inbox_high_watermark: int,
     activity_generation: int,
     silence_period_id_hash: str,
     repeat_index: int,
@@ -2548,10 +2614,12 @@ def _silence_authority_facts_digest(
                 workspace_id,
                 authority_id,
                 str(generation),
-                workspace_lease_token,
+                authority_lease_token,
                 claim_id,
-                claim_lease_token,
                 window_id_hash,
+                window_episode_id,
+                inbox_ref_id,
+                str(inbox_high_watermark),
                 str(activity_generation),
                 silence_period_id_hash,
                 str(repeat_index),
@@ -2573,6 +2641,8 @@ __all__ = [
     "WINDOW_SILENCE_MIN_SCAN",
     "WINDOW_SILENCE_MAX_SCAN",
     "WINDOW_SILENCE_SCAN_CURSOR_KEY",
+    "HOOK_ACTIVITY_RECEIPT_RETENTION_SECONDS",
+    "MAX_HOOK_ACTIVITY_RECEIPT_PRUNE_ROWS",
     "WindowActivityTracker",
     "operation_transition",
 ]

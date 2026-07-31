@@ -274,6 +274,62 @@ def test_first_user_card_without_central_llm_stays_retryable_and_unpublished(
     )["items"] == []
 
 
+def test_mojibake_from_central_user_llm_is_retryable_and_never_committed(
+    tmp_path: Path,
+) -> None:
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    credentials = EndpointCredentialRegistry(paths)
+    owner = credentials.register(
+        endpoint_id="device-a",
+        user_id="gz1001",
+        team_id="team-a",
+        endpoint_secret="secret-a",
+    )
+    control = CentralGovernanceControlPlane(
+        paths,
+        endpoint_credentials=credentials,
+    )
+
+    def corrupted_analyzer(
+        payload: dict[str, Any],
+        _max_completion_tokens: int,
+    ) -> dict[str, Any]:
+        result = new_analysis(payload)
+        result["canonical_content"] = "# 方法\n\n先调研�再验证。"
+        result["canonical_projection"]["summary"] = (
+            "先调研�再验证。"
+        )
+        return result
+
+    control.user_knowledge_strategy.analyzer = corrupted_analyzer
+    value = proposal(
+        control.scope_directory,
+        proposal_id="central-mojibake-retry",
+        local_id="local-central-mojibake-retry",
+        content="# 方法\n\n先调研再验证。",
+        owner=owner,
+    )
+    control.proposal_engine.submit(owner, value)
+
+    result = control.process_once(limit_per_route=1)
+    status = control.proposal_engine.get_status(
+        owner,
+        route_scope="user_distillation",
+        proposal_id=value["proposal_id"],
+        proposal_payload_hash=value["proposal_payload_hash"],
+    )
+
+    assert result["generated"]["user_distillation"]["retryable"] == 1
+    assert status is not None and status["phase"] == "retryable"
+    assert "user_central_invalid_text_quality" in str(
+        status["last_error"]
+    )
+    assert control.generated_repository.list_generated_route_assets(
+        owner,
+        route_scope="user_distillation",
+    )["items"] == []
+
+
 def test_disabling_quota_releases_deferred_proposal_without_waiting(
     tmp_path: Path,
 ) -> None:
@@ -1350,7 +1406,7 @@ def test_same_owner_cross_endpoint_proposals_converge_and_cross_owner_never_merg
     assert third["canonical_resource_id"] != canonical_id
 
 
-def test_same_content_duplicate_creates_revision_for_new_endpoint_attestation_only(
+def test_same_content_duplicate_binds_existing_revision_and_refreshes_metadata(
     tmp_path: Path,
 ) -> None:
     paths = ContextPaths(tmp_path / "local", tmp_path / "team")
@@ -1405,22 +1461,22 @@ def test_same_content_duplicate_creates_revision_for_new_endpoint_attestation_on
     )
 
     assert second["canonical_resource_id"] == canonical_id
-    assert second["accepted_canonical_revision"] == 2
+    assert second["accepted_canonical_revision"] == 1
     assert second["accepted_canonical_content_hash"] == first[
         "accepted_canonical_content_hash"
     ]
     first_metadata = repository.get_revision_metadata(canonical_id, 1)
     second_metadata = repository.get_revision_metadata(canonical_id, 2)
-    assert first_metadata is not None and second_metadata is not None
+    assert first_metadata is not None and second_metadata is None
     first_attestations = first_metadata["revision_manifest_snapshot"][
         "evidence_attestations"
     ]
-    second_attestations = second_metadata["revision_manifest_snapshot"][
+    current_attestations = repository.get_manifest(canonical_id)[
         "evidence_attestations"
     ]
     assert len(first_attestations) == 1
     assert {
-        item["endpoint_subject_hash"] for item in second_attestations
+        item["endpoint_subject_hash"] for item in current_attestations
     } == {
         sha256_text(f"{endpoint_a.user_id}:{endpoint_a.endpoint_id}"),
         sha256_text(f"{endpoint_b.user_id}:{endpoint_b.endpoint_id}"),
@@ -1437,10 +1493,10 @@ def test_same_content_duplicate_creates_revision_for_new_endpoint_attestation_on
             owner=endpoint_b,
         ),
     )
-    assert third["accepted_canonical_revision"] == 2
+    assert third["accepted_canonical_revision"] == 1
     assert repository.get_manifest(canonical_id)[
         "latest_canonical_revision"
-    ] == 2
+    ] == 1
     assert analyzer_calls == ["same-content-a"]
 
 
@@ -1465,14 +1521,22 @@ def test_default_shared_head_is_valid_duplicate_target(tmp_path: Path) -> None:
         owner=owner,
     )
     content_hash = sha256_text("default-shared-head")
+    partition = dict(value["route_payload"]["acl_partition"])
     candidate = {
         "canonical_resource_id": "canonical_default_shared",
+        "acl_partition": partition,
         "heads": {
             "latest_owner": None,
+            "latest_owner_confirmed": None,
             "latest_shared": {
                 "grant-default-team": {
+                    "grant_id": "grant-default-team",
                     "state": "active",
-                    "scope_ref": "scope-default-team",
+                    "scope_ref": partition["scope_ref"],
+                    "acl_version": partition["acl_version"],
+                    "scope_lifecycle_epoch": partition[
+                        "lifecycle_epoch"
+                    ],
                     "canonical_revision": 3,
                     "canonical_content_hash": content_hash,
                 }
@@ -1490,6 +1554,59 @@ def test_default_shared_head_is_valid_duplicate_target(tmp_path: Path) -> None:
     assert decision.canonical_resource_id == "canonical_default_shared"
     assert decision.observed_target_revision == 3
     assert decision.observed_target_content_hash == content_hash
+
+
+def test_default_shared_head_rejects_legacy_or_ambiguous_heads() -> None:
+    content_hash = sha256_text("default-shared-head")
+    partition = {
+        "kind": "project",
+        "scope_ref": "owner-team-scope",
+        "acl_version": 3,
+        "lifecycle_epoch": 2,
+        "access_principals": ["team:team-a"],
+    }
+    shared_ref = {
+        "grant_id": "grant-owner-team",
+        "state": "active",
+        "scope_ref": partition["scope_ref"],
+        "acl_version": partition["acl_version"],
+        "scope_lifecycle_epoch": partition["lifecycle_epoch"],
+        "canonical_revision": 3,
+        "canonical_content_hash": content_hash,
+    }
+    legacy_owner = {
+        "canonical_revision": 4,
+        "canonical_content_hash": sha256_text("legacy-owner-head"),
+    }
+    legacy_candidate = {
+        "acl_partition": partition,
+        "heads": {
+            "latest_owner": legacy_owner,
+            "latest_owner_confirmed": None,
+            "latest_shared": {"grant-owner-team": shared_ref},
+        },
+    }
+    ambiguous_candidate = {
+        "acl_partition": partition,
+        "heads": {
+            "latest_owner": None,
+            "latest_owner_confirmed": None,
+            "latest_shared": {
+                "grant-owner-team": shared_ref,
+                "grant-owner-team-duplicate": {
+                    **shared_ref,
+                    "grant_id": "grant-owner-team-duplicate",
+                },
+            },
+        },
+    }
+
+    assert UserKnowledgeGeneratedStrategy._candidate_head(
+        legacy_candidate
+    ) == ({}, "", "")
+    assert UserKnowledgeGeneratedStrategy._candidate_head(
+        ambiguous_candidate
+    ) == ({}, "", "")
 
 
 @pytest.mark.parametrize(

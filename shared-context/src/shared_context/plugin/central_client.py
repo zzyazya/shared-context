@@ -910,6 +910,15 @@ class HttpTeamBrokerClient:
             dict(request_payload),
         )
 
+    def query_public_project_work_assist_delta(
+        self,
+        request_payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/public-project-work/assist/delta",
+            dict(request_payload),
+        )
+
     def apply_public_project_work_catalog(
         self,
         transaction: Mapping[str, Any],
@@ -1162,6 +1171,12 @@ class DisabledTeamClient:
     resolve_artifact_read_binding = submit_generated_proposal
     read_artifact_through = submit_generated_proposal
     def public_project_work_context(
+        self, request_payload: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        del request_payload
+        return self._not_configured()
+
+    def query_public_project_work_assist_delta(
         self, request_payload: Mapping[str, Any]
     ) -> dict[str, Any]:
         del request_payload

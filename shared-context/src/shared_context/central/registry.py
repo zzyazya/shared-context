@@ -6,7 +6,6 @@ import re
 import shutil
 import sqlite3
 import time
-from contextlib import contextmanager
 from dataclasses import fields
 from pathlib import Path
 from typing import Any
@@ -45,7 +44,7 @@ from ..contracts.query import (
 from ..contracts.risk import blocks_full_read_for_risks, central_risk_flags, requires_confirmation_for_risks, risk_score_penalty, string_list
 from ..contracts.serde import maintenance_job_from_dict, manifest_from_dict
 from ..contracts.selectors import exact_resource_selector
-from ..contracts.storage import JsonStore
+from ..contracts.storage import JsonStore, process_file_lock
 from ..contracts.utils import (
     now_iso,
     safe_name,
@@ -753,9 +752,9 @@ class CentralRegistry:
             # First invalidate the O(1) authoritative pointer.  Old immutable
             # roots may still be held by slow Windows readers and are retired
             # later by age-based best-effort maintenance.
-            with generic_search_generation_lock(
-                self.paths.team_root
-                / ".generic-search-build-lock.sqlite3"
+            with process_file_lock(
+                self.paths.team_root / ".generic-search-build.lock",
+                timeout=30.0,
             ):
                 self._retire_search_pointer_under_generation_lock()
             catalog_version = self.catalog_version([], [], {})
@@ -1310,8 +1309,9 @@ class CentralRegistry:
         return {**result, "status": job.status, "action_type": action_type}
 
     def rebuild_indexes(self, *, rebuild_overview: bool = True) -> None:
-        with generic_search_generation_lock(
-            self.paths.team_root / ".generic-search-build-lock.sqlite3"
+        with process_file_lock(
+            self.paths.team_root / ".generic-search-build.lock",
+            timeout=30.0,
         ):
             self._rebuild_indexes_under_generation_lock(
                 rebuild_overview=rebuild_overview
@@ -3401,41 +3401,6 @@ def merge_artifact_members(existing: Any, incoming: Any) -> list[dict[str, Any]]
 
 def project_path(directory: Path, project_id: str) -> Path:
     return directory / f"{safe_name(project_id, 'project')}.json"
-
-
-@contextmanager
-def generic_search_generation_lock(
-    path: Path,
-    *,
-    timeout_seconds: float = 30.0,
-):
-    """Serialize immutable generation publication across threads/processes.
-
-    The lock database lives outside the replaceable search directory, so an
-    empty-authority maintenance pass can safely retire that directory on
-    Windows while still excluding a concurrent builder.
-    """
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(
-        path,
-        timeout=max(0.1, float(timeout_seconds)),
-        isolation_level=None,
-    )
-    try:
-        connection.execute(
-            f"PRAGMA busy_timeout={max(100, int(timeout_seconds * 1000))}"
-        )
-        connection.execute("BEGIN IMMEDIATE")
-        try:
-            yield
-        except BaseException:
-            connection.execute("ROLLBACK")
-            raise
-        else:
-            connection.execute("COMMIT")
-    finally:
-        connection.close()
 
 
 def publish_immutable_directory(staging: Path, target: Path) -> None:

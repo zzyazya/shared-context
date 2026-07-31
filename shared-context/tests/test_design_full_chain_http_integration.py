@@ -8,17 +8,17 @@ from typing import Any
 
 import pytest
 
-from helpers import start_broker, stop_server, write_runtime_config
+from helpers import (
+    call_fastmcp_tool,
+    start_broker,
+    stop_server,
+    write_runtime_config,
+)
 from shared_context.central.generated_assets import (
     generated_command_payload_hash,
 )
 from shared_context.contracts.governance import AuthenticatedPrincipal
 from shared_context.contracts.utils import now_iso, sha256_text, to_plain
-from shared_context.mcp.server import (
-    handle_json_rpc,
-    tool_descriptions,
-    tool_registry,
-)
 from shared_context.plugin.conversation_sources import (
     AgentHistoryResolverRegistry,
 )
@@ -206,19 +206,7 @@ def design_route_result(trigger_result: dict[str, Any]) -> dict[str, Any]:
 
 
 def mcp_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    response = handle_json_rpc(
-        {
-            "jsonrpc": "2.0",
-            "id": name,
-            "method": "tools/call",
-            "params": {"name": name, "arguments": arguments},
-        },
-        tool_registry(),
-        tool_descriptions(),
-    )
-    assert response is not None
-    assert "error" not in response, response
-    return response["result"]["structuredContent"]
+    return call_fastmcp_tool(name, arguments)
 
 
 def tree_text_hits(root: Path, needles: list[str]) -> list[str]:

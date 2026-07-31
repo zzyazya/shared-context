@@ -41,7 +41,7 @@ class ContextEventDispatcher:
         identity: Identity,
         workspace: WorkspaceRecord,
         policies: LocalPolicies,
-        execution_guard: Callable[[], None] | None = None,
+        execution_guard: Callable[..., None] | None = None,
         producer_execution_authority: ProducerExecutionAuthority | None = None,
         target_route_scopes: frozenset[str] | None = None,
         _llm_budget_bound: bool = False,
@@ -92,7 +92,19 @@ class ContextEventDispatcher:
                 "event_dispatcher_does_not_encode_route_behavior": True,
             }
 
-        def guard() -> None:
+        def guard(*, origin_window_id_hash: str = "") -> None:
+            if origin_window_id_hash:
+                event_window_id_hash = str(
+                    event.payload.get("window_id_hash", "")
+                ).strip()
+                if (
+                    event.action
+                    != "agent_window_long_silence_observed"
+                    or origin_window_id_hash != event_window_id_hash
+                ):
+                    raise LeaseLostError(
+                        "event_execution_origin_window_mismatch"
+                    )
             outer_guard()
             if producer_execution_authority is not None:
                 verifier = self.producer_authority_verifier

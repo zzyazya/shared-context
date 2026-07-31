@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 from pathlib import Path
@@ -9,6 +10,7 @@ from shared_context.central.http_server import make_broker_server
 from shared_context.contracts.governance import (
     AuthenticatedPrincipal,
 )
+from shared_context.mcp.server import build_fastmcp_server
 
 
 class NoArtifactOwnerControl:
@@ -22,6 +24,31 @@ class NoArtifactOwnerControl:
     ) -> dict[str, Any]:
         del principal, operation, payload
         raise AssertionError("artifact owner control must not be invoked")
+
+
+def call_fastmcp_tool(
+    name: str,
+    arguments: dict[str, Any],
+    *,
+    server: Any | None = None,
+) -> dict[str, Any]:
+    """Call the real FastMCP ToolManager and return the structured result."""
+
+    actual = server or build_fastmcp_server()
+    return asyncio.run(
+        actual._tool_manager.call_tool(  # noqa: SLF001
+            name,
+            arguments,
+            convert_result=False,
+        )
+    )
+
+
+def list_fastmcp_tools(*, server: Any | None = None) -> list[Any]:
+    """List tools through the real FastMCP server discovery path."""
+
+    actual = server or build_fastmcp_server()
+    return asyncio.run(actual.list_tools())
 
 
 def make_project(tmp_path: Path, name: str = "project") -> Path:

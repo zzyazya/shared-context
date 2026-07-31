@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
 import shutil
 import sqlite3
+import secrets
 import time
 import uuid
 from contextlib import closing, contextmanager
@@ -13,6 +16,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
+from ..contracts.assist_public_work import (
+    ASSIST_PUBLIC_PROJECT_WORK_DELTA_RESPONSE_SCHEMA,
+    PUBLIC_WORK_CONTINUATION_SCHEMA,
+    WORK_VIEW_TOKEN_SCHEMA,
+)
 from ..contracts.governance import (
     AuthenticatedPrincipal,
     GovernedScopeDirectory,
@@ -21,12 +29,14 @@ from ..contracts.governance import (
     GovernanceAuthorizationError,
     GovernanceConflictError,
 )
+from ..contracts.storage import atomic_replace, process_file_lock
 from ..contracts.http_server import HttpConflictError
 from ..contracts.models import ProjectRecord
 from ..contracts.paths import ContextPaths
 from ..contracts.public_project_work import (
     PUBLIC_PROJECT_WORK_APPLICATION_RECEIPT_SCHEMA,
     PUBLIC_PROJECT_WORK_OBSERVATION_SCHEMA,
+    PUBLIC_PROJECT_WORK_QUERY_CURSOR_SCHEMA,
     PUBLIC_PROJECT_WORK_ROUTE_SCOPE,
     PUBLIC_PROJECT_WORK_SELECTOR_VERSION,
     PUBLIC_PROJECT_WORK_TARGET_SELECTOR_VERSION,
@@ -35,6 +45,7 @@ from ..contracts.public_project_work import (
     validate_public_project_work_catalog_transaction,
     validate_public_project_work_contribution_command,
     validate_public_project_work_filters,
+    validate_public_project_work_query_cursor,
     validate_public_project_work_observation,
     validate_public_project_work_participation_command,
     validate_public_project_work_project_id,
@@ -81,6 +92,9 @@ _DELIVERY_CONTRIBUTION_TEXT_FIELDS = (
     "progress_delta",
     "blocker_delta",
     "next_action_delta",
+)
+_ACTOR_CURRENT_STATUS_SOURCE_KINDS = frozenset(
+    {"authenticated_mcp", "conversation_window"}
 )
 _PUBLIC_PROJECT_WORK_CONTROL_TABLES = frozenset(
     {
@@ -284,6 +298,38 @@ class PublicProjectWorkAttentionOverflowError(
     pass
 
 
+def _empty_public_project_work_query_result(
+    *, generation: int, offset: int
+) -> dict[str, Any]:
+    bounded_offset = max(0, int(offset))
+    return {
+        "generation": max(0, int(generation)),
+        "query_summary": {
+            "matched_total": 0,
+            "object_kind_counts": {},
+            "formal_status_counts": {},
+            "work_package_formal_status_counts": {},
+            "work_package_delivery_counts": {
+                "matched": 0,
+                "implementation_reported_complete": 0,
+                "verification_pending_after_completion_claim": 0,
+                "reported_blocker": 0,
+                "dependency_blocker": 0,
+            },
+            "workstream_count": 0,
+            "workstream_summaries": [],
+            "workstream_summaries_truncated": False,
+        },
+        "page": {
+            "offset": bounded_offset,
+            "returned_count": 0,
+            "matched_total": 0,
+            "has_more": False,
+        },
+        "items": [],
+    }
+
+
 class PublicProjectWorkStore:
     """Single authoritative WAL store for the Progress product plane."""
 
@@ -427,6 +473,14 @@ class PublicProjectWorkProjection:
         self.state_path = self.root / "state.json"
         self.generations.mkdir(parents=True, exist_ok=True)
 
+    def generation_db_path(self, generation: int) -> Path:
+        return (
+            self.generations
+            / str(int(generation))
+            / "query-index"
+            / "index.sqlite3"
+        )
+
     def state(self) -> dict[str, Any]:
         if not self.state_path.is_file():
             return {
@@ -448,7 +502,9 @@ class PublicProjectWorkProjection:
         documents: Sequence[Mapping[str, Any]],
     ) -> tuple[dict[str, Any], Path]:
         generation_id = str(int(generation))
-        generation_root = self.generations / generation_id
+        generation_root = (
+            self.generations / generation_id / "query-index"
+        )
         generation_root.mkdir(parents=True, exist_ok=True)
         staged_db = generation_root / f"index.{uuid.uuid4().hex}.stage"
         db = sqlite3.connect(staged_db)
@@ -597,6 +653,11 @@ class PublicProjectWorkProjection:
                 generation_root.iterdir()
             ):
                 generation_root.rmdir()
+            generation_parent = generation_root.parent
+            if generation_parent.is_dir() and not any(
+                generation_parent.iterdir()
+            ):
+                generation_parent.rmdir()
             raise
         else:
             db.close()
@@ -610,7 +671,7 @@ class PublicProjectWorkProjection:
 
     def generation_state(self, generation: int) -> dict[str, Any]:
         generation_id = str(int(generation))
-        db_path = self.generations / generation_id / "index.sqlite3"
+        db_path = self.generation_db_path(generation)
         if not db_path.is_file():
             raise PublicProjectWorkConflictError(
                 "public_project_work_index_generation_missing"
@@ -648,8 +709,10 @@ class PublicProjectWorkProjection:
     ) -> dict[str, Any]:
         generation = int(state["query_view_generation"])
         generation_id = str(generation)
-        generation_root = self.generations / generation_id
-        final_db = generation_root / "index.sqlite3"
+        generation_root = (
+            self.generations / generation_id / "query-index"
+        )
+        final_db = self.generation_db_path(generation)
         expected = {
             "schema_version": PUBLIC_PROJECT_WORK_INDEX_SCHEMA,
             "query_view_generation": generation,
@@ -712,11 +775,17 @@ class PublicProjectWorkProjection:
             except ValueError:
                 continue
             if child_generation <= generation:
-                for temporary in child.glob("*.stage"):
+                for temporary in child.rglob("*.stage"):
                     try:
                         temporary.unlink(missing_ok=True)
                     except OSError:
                         continue
+                legacy_db = child / "index.sqlite3"
+                if self.generation_db_path(child_generation).is_file():
+                    try:
+                        legacy_db.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             if (
                 child_generation >= generation
                 or child_generation in retained
@@ -738,12 +807,16 @@ class PublicProjectWorkProjection:
         query: str,
         filters: Mapping[str, str],
         limit: int,
+        offset: int = 0,
         default_visible_only: bool | None = None,
     ) -> dict[str, Any]:
         generation = int(generation)
         if generation < 1:
-            return {"generation": 0, "items": []}
-        db_path = self.generations / str(generation) / "index.sqlite3"
+            return _empty_public_project_work_query_result(
+                generation=0,
+                offset=offset,
+            )
+        db_path = self.generation_db_path(generation)
         if not db_path.is_file():
             raise PublicProjectWorkConflictError(
                 "public_project_work_index_generation_missing"
@@ -793,6 +866,7 @@ class PublicProjectWorkProjection:
             filter_parameters.append(filters["dependency_id"])
         where_sql = " AND ".join(clauses)
         bounded_limit = max(1, min(int(limit), 500))
+        bounded_offset = max(0, int(offset))
         relation_sql = """COALESCE(
             (
                 SELECT CAST(relation.value AS INTEGER)
@@ -820,43 +894,56 @@ class PublicProjectWorkProjection:
             if terms:
                 placeholders = ",".join("?" for _ in terms)
                 exact_query = _normalize_projection_exact_term(query)
+                match_cte = f"""WITH lexical AS (
+                        SELECT document_id, COUNT(*) AS lexical_score
+                        FROM postings
+                        WHERE term IN ({placeholders})
+                        GROUP BY document_id
+                    ), exact AS (
+                        SELECT document_id
+                        FROM exact_matches
+                        WHERE term=?
+                    )"""
+                match_from = """documents AS document
+                    LEFT JOIN lexical USING(document_id)
+                    LEFT JOIN exact USING(document_id)"""
+                match_where = (
+                    where_sql
+                    + " AND (lexical.document_id IS NOT NULL "
+                    + "OR exact.document_id IS NOT NULL)"
+                )
+                match_parameters: tuple[Any, ...] = (
+                    *terms,
+                    exact_query,
+                    *filter_parameters,
+                )
                 rows = db.execute(
-                    f"""WITH lexical AS (
-                            SELECT document_id, COUNT(*) AS lexical_score
-                            FROM postings
-                            WHERE term IN ({placeholders})
-                            GROUP BY document_id
-                        ), exact AS (
-                            SELECT document_id
-                            FROM exact_matches
-                            WHERE term=?
-                        )
+                    f"""{match_cte}
                         SELECT document.*,
                                {relation_sql} AS relation_priority,
                                COALESCE(lexical.lexical_score,0)
                                + CASE WHEN exact.document_id IS NOT NULL
                                       THEN 1000 ELSE 0 END AS score
-                        FROM documents AS document
-                        LEFT JOIN lexical USING(document_id)
-                        LEFT JOIN exact USING(document_id)
-                        WHERE {where_sql}
-                          AND (
-                              lexical.document_id IS NOT NULL
-                              OR exact.document_id IS NOT NULL
-                          )
+                        FROM {match_from}
+                        WHERE {match_where}
                         ORDER BY score DESC, relation_priority,
                                  document.updated_at DESC,
                                  document.document_id
-                        LIMIT ?""",
+                        LIMIT ? OFFSET ?""",
                     (
                         *terms,
                         exact_query,
                         *relation_parameters,
                         *filter_parameters,
                         bounded_limit,
+                        bounded_offset,
                     ),
                 ).fetchall()
             else:
+                match_cte = ""
+                match_from = "documents AS document"
+                match_where = where_sql
+                match_parameters = tuple(filter_parameters)
                 rows = db.execute(
                     f"""SELECT document.*,
                               {relation_sql} AS relation_priority,
@@ -865,15 +952,177 @@ class PublicProjectWorkProjection:
                        WHERE {where_sql}
                        ORDER BY relation_priority, updated_at DESC,
                                 document_id
-                       LIMIT ?""",
+                       LIMIT ? OFFSET ?""",
                     (
                         *relation_parameters,
                         *filter_parameters,
                         bounded_limit,
+                        bounded_offset,
                     ),
                 ).fetchall()
+            grouped_counts = db.execute(
+                f"""{match_cte}
+                    SELECT document.object_kind, document.status, COUNT(*) AS total
+                    FROM {match_from}
+                    WHERE {match_where}
+                    GROUP BY document.object_kind, document.status
+                    ORDER BY document.object_kind, document.status""",
+                match_parameters,
+            ).fetchall()
+            delivery_counts = db.execute(
+                f"""{match_cte}
+                    SELECT
+                      SUM(CASE WHEN document.object_kind='work_package'
+                               THEN 1 ELSE 0 END) AS work_packages,
+                      SUM(CASE WHEN document.object_kind='work_package'
+                                AND COALESCE(json_extract(
+                                  document.compact_json,
+                                  '$.delivery_state.implementation_reported_complete'
+                                ),0)=1 THEN 1 ELSE 0 END)
+                        AS implementation_reported_complete,
+                      SUM(CASE WHEN document.object_kind='work_package'
+                                AND COALESCE(json_extract(
+                                  document.compact_json,
+                                  '$.delivery_state.implementation_reported_complete'
+                                ),0)=1
+                                AND COALESCE(json_extract(
+                                  document.compact_json,
+                                  '$.delivery_state.verification_status'
+                                ),'missing')!='passed'
+                               THEN 1 ELSE 0 END) AS verification_pending,
+                      SUM(CASE WHEN document.object_kind='work_package'
+                                AND EXISTS(
+                                  SELECT 1 FROM json_each(
+                                    document.compact_json,
+                                    '$.delivery_state.blocked_reason_types'
+                                  ) WHERE value='reported_blocker'
+                                ) THEN 1 ELSE 0 END) AS reported_blocker,
+                      SUM(CASE WHEN document.object_kind='work_package'
+                                AND EXISTS(
+                                  SELECT 1 FROM json_each(
+                                    document.compact_json,
+                                    '$.delivery_state.blocked_reason_types'
+                                  ) WHERE value='dependency'
+                                ) THEN 1 ELSE 0 END) AS dependency_blocker
+                    FROM {match_from}
+                    WHERE {match_where}""",
+                match_parameters,
+            ).fetchone()
+            workstream_count = int(
+                db.execute(
+                    f"""{match_cte}
+                        SELECT COUNT(DISTINCT document.workstream_id)
+                        FROM {match_from}
+                        WHERE {match_where}
+                          AND document.workstream_id!=''""",
+                    match_parameters,
+                ).fetchone()[0]
+            )
+            workstream_rows = db.execute(
+                f"""{match_cte}
+                    SELECT document.workstream_id,
+                           MAX(COALESCE(json_extract(
+                             document.compact_json,
+                             '$.workstream_title'
+                           ),'')) AS title,
+                           COUNT(*) AS matched_objects,
+                           SUM(CASE WHEN document.object_kind='feature'
+                                    THEN 1 ELSE 0 END) AS features,
+                           SUM(CASE WHEN document.object_kind='work_package'
+                                    THEN 1 ELSE 0 END) AS work_packages,
+                           SUM(CASE WHEN document.object_kind='work_package'
+                                     AND document.status='done'
+                                    THEN 1 ELSE 0 END) AS formal_done,
+                           SUM(CASE WHEN document.object_kind='work_package'
+                                     AND COALESCE(json_extract(
+                                       document.compact_json,
+                                       '$.delivery_state.implementation_reported_complete'
+                                     ),0)=1 THEN 1 ELSE 0 END)
+                             AS implementation_reported_complete,
+                           SUM(CASE WHEN document.object_kind='work_package'
+                                     AND COALESCE(json_extract(
+                                       document.compact_json,
+                                       '$.delivery_state.implementation_reported_complete'
+                                     ),0)=1
+                                     AND COALESCE(json_extract(
+                                       document.compact_json,
+                                       '$.delivery_state.verification_status'
+                                     ),'missing')!='passed'
+                                    THEN 1 ELSE 0 END) AS verification_pending
+                    FROM {match_from}
+                    WHERE {match_where}
+                      AND document.workstream_id!=''
+                    GROUP BY document.workstream_id
+                    ORDER BY matched_objects DESC, document.workstream_id
+                    LIMIT 8""",
+                match_parameters,
+            ).fetchall()
+        object_kind_counts: dict[str, int] = {}
+        formal_status_counts: dict[str, int] = {}
+        work_package_formal_status_counts: dict[str, int] = {}
+        for count_row in grouped_counts:
+            kind = str(count_row["object_kind"])
+            status = str(count_row["status"])
+            total = int(count_row["total"])
+            object_kind_counts[kind] = object_kind_counts.get(kind, 0) + total
+            formal_status_counts[status] = (
+                formal_status_counts.get(status, 0) + total
+            )
+            if kind == "work_package":
+                work_package_formal_status_counts[status] = total
+        matched_total = sum(object_kind_counts.values())
+        delivery = delivery_counts or {}
+        query_summary = {
+            "matched_total": matched_total,
+            "object_kind_counts": dict(sorted(object_kind_counts.items())),
+            "formal_status_counts": dict(sorted(formal_status_counts.items())),
+            "work_package_formal_status_counts": dict(
+                sorted(work_package_formal_status_counts.items())
+            ),
+            "work_package_delivery_counts": {
+                "matched": int(delivery["work_packages"] or 0),
+                "implementation_reported_complete": int(
+                    delivery["implementation_reported_complete"] or 0
+                ),
+                "verification_pending_after_completion_claim": int(
+                    delivery["verification_pending"] or 0
+                ),
+                "reported_blocker": int(delivery["reported_blocker"] or 0),
+                "dependency_blocker": int(
+                    delivery["dependency_blocker"] or 0
+                ),
+            },
+            "workstream_count": workstream_count,
+            "workstream_summaries": [
+                {
+                    "workstream_id": str(row["workstream_id"]),
+                    "title": str(row["title"]),
+                    "matched_object_count": int(row["matched_objects"]),
+                    "feature_count": int(row["features"] or 0),
+                    "work_package_count": int(row["work_packages"] or 0),
+                    "formal_done_work_package_count": int(
+                        row["formal_done"] or 0
+                    ),
+                    "implementation_reported_complete_count": int(
+                        row["implementation_reported_complete"] or 0
+                    ),
+                    "verification_pending_after_completion_claim_count": int(
+                        row["verification_pending"] or 0
+                    ),
+                }
+                for row in workstream_rows
+            ],
+            "workstream_summaries_truncated": workstream_count > 8,
+        }
         return {
             "generation": generation,
+            "query_summary": query_summary,
+            "page": {
+                "offset": bounded_offset,
+                "returned_count": len(rows),
+                "matched_total": matched_total,
+                "has_more": bounded_offset + len(rows) < matched_total,
+            },
             "items": [
                 {
                     **_row_dict(row),
@@ -916,7 +1165,7 @@ class PublicProjectWorkProjection:
             raise PublicProjectWorkContractError(
                 "public_project_work_selector_object_kind_invalid"
             )
-        db_path = self.generations / str(generation) / "index.sqlite3"
+        db_path = self.generation_db_path(generation)
         with closing(
             sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         ) as db:
@@ -978,6 +1227,12 @@ class PublicProjectWorkService:
         self.generated_repository = generated_repository
         self.store = PublicProjectWorkStore(self.paths)
         self.projection = PublicProjectWorkProjection(self.paths)
+        self._assist_continuation_secret = _load_or_create_assist_secret(
+            self.paths.team_root
+            / "runtime"
+            / "public-project-work"
+            / "assist-continuation.key"
+        )
 
     def context(
         self,
@@ -986,6 +1241,7 @@ class PublicProjectWorkService:
         query: str | None = None,
         limit: int | None = None,
         filters: Mapping[str, Any] | None = None,
+        cursor: Mapping[str, Any] | None = None,
         selector: Mapping[str, Any] | None = None,
         operation: str = "context",
         start_line: int | None = None,
@@ -1011,6 +1267,17 @@ class PublicProjectWorkService:
             ):
                 raise PublicProjectWorkContractError(
                     "public_project_work_context_limit_range_invalid"
+                )
+            query_cursor = (
+                validate_public_project_work_query_cursor(cursor)
+                if cursor is not None
+                else None
+            )
+        else:
+            query_cursor = None
+            if cursor is not None:
+                raise PublicProjectWorkContractError(
+                    "public_project_work_exact_read_cursor_forbidden"
                 )
         query_filters = validate_public_project_work_filters(filters)
         if selector is not None and filters is not None:
@@ -1058,9 +1325,26 @@ class PublicProjectWorkService:
             except Exception:
                 pass
             state = self.store.current_project_state(project_id) or state
+        self._ensure_projection_index_current(
+            int(state["query_view_generation"])
+        )
         self._reconcile_projection_files_best_effort()
         selected_limit = 20 if limit is None else int(limit)
         context_query = "" if query is None else query
+        if query_cursor is not None and int(
+            query_cursor["page_size"]
+        ) != selected_limit:
+            raise PublicProjectWorkContractError(
+                "public_project_work_query_cursor_page_size_mismatch"
+            )
+        query_digest = _public_project_work_query_digest(
+            project_id=project_id,
+            principal=principal,
+            scope=scope,
+            query=context_query,
+            filters=query_filters,
+        )
+        page_offset = 0
         with self.store.transaction() as db:
             locked_state = db.execute(
                 "SELECT * FROM project_state WHERE project_id=?",
@@ -1073,6 +1357,28 @@ class PublicProjectWorkService:
             state = _row_dict(locked_state)
             catalog = json.loads(str(state["catalog_json"]))
             generation = int(state["query_view_generation"])
+            if query_cursor is not None:
+                if (
+                    int(query_cursor["query_view_generation"]) != generation
+                    or str(query_cursor["query_digest"]) != query_digest
+                ):
+                    raise PublicProjectWorkStaleError(
+                        "public_project_work_query_cursor_stale"
+                    )
+                expected_cursor_seal = _public_project_work_query_cursor_seal(
+                    self._assist_continuation_secret,
+                    query_digest=query_digest,
+                    query_view_generation=generation,
+                    next_offset=int(query_cursor["next_offset"]),
+                    page_size=selected_limit,
+                )
+                if not hmac.compare_digest(
+                    str(query_cursor["seal"]), expected_cursor_seal
+                ):
+                    raise PublicProjectWorkContractError(
+                        "public_project_work_query_cursor_seal_invalid"
+                    )
+                page_offset = int(query_cursor["next_offset"])
             projection_pending = int(state["query_view_generation"]) < int(
                 state["source_generation"]
             )
@@ -1081,7 +1387,10 @@ class PublicProjectWorkService:
                 projection_pending
                 and projection_filters.get("freshness") == "fresh"
             ):
-                recalled = {"generation": generation, "items": []}
+                recalled = _empty_public_project_work_query_result(
+                    generation=generation,
+                    offset=page_offset,
+                )
             else:
                 if (
                     projection_pending
@@ -1099,10 +1408,37 @@ class PublicProjectWorkService:
                     query=context_query,
                     filters=projection_filters,
                     limit=selected_limit,
+                    offset=page_offset,
                     default_visible_only=(
                         not context_query.strip() and not query_filters
                     ),
                 )
+        page = dict(recalled.get("page", {}))
+        next_cursor: dict[str, Any] | None = None
+        if bool(page.get("has_more", False)):
+            next_offset = int(page_offset + len(recalled.get("items", [])))
+            next_cursor = {
+                "schema": PUBLIC_PROJECT_WORK_QUERY_CURSOR_SCHEMA,
+                "query_digest": query_digest,
+                "query_view_generation": generation,
+                "next_offset": next_offset,
+                "page_size": selected_limit,
+                "seal": _public_project_work_query_cursor_seal(
+                    self._assist_continuation_secret,
+                    query_digest=query_digest,
+                    query_view_generation=generation,
+                    next_offset=next_offset,
+                    page_size=selected_limit,
+                ),
+            }
+            next_cursor = validate_public_project_work_query_cursor(next_cursor)
+        page.update(
+            {
+                "limit": selected_limit,
+                "query_view_generation": generation,
+                "next_cursor": next_cursor,
+            }
+        )
         items: list[dict[str, Any]] = []
         for item in recalled["items"]:
             try:
@@ -1219,6 +1555,12 @@ class PublicProjectWorkService:
             "applied_filters": query_filters,
             "source_generation": int(state["source_generation"]),
             "query_view_generation": generation,
+            "query_summary": {
+                **dict(recalled.get("query_summary", {})),
+                "complete_for_query_view_generation": True,
+                "source_projection_pending": projection_pending,
+            },
+            "page": page,
             "relevant_work_items": items,
             "pending_catalog_proposals": pending_proposals,
             "pending_clarifications": pending_clarifications,
@@ -1259,7 +1601,814 @@ class PublicProjectWorkService:
                 "max_payload_bytes": 256_000,
             },
             "allowed_next_actions": allowed_next_actions,
+            "status_semantics": {
+                "formal_done_requires_current_verification_and_dependencies": True,
+                "implementation_reported_complete_is_not_formal_done": True,
+                "missing_verification_does_not_mean_not_implemented": True,
+                "dependency_blocked_does_not_mean_not_implemented": True,
+                "catalog_stage_is_not_observed_execution_stage": True,
+                "answer_order": [
+                    "implementation_progress",
+                    "remaining_verification_or_blockers",
+                    "formal_completion",
+                ],
+                "must_not_infer": (
+                    "Do not infer that implementation has not started from "
+                    "formal done=0, verification=missing, dependency blocked, "
+                    "or a Catalog planning stage."
+                ),
+            },
             **assistant_guidance,
+        }
+
+    def query_assist_delta(
+        self,
+        principal: AuthenticatedPrincipal,
+        project_id: str,
+        *,
+        query: str,
+        limit: int,
+        focus: Mapping[str, Any],
+        known_work_view_token: Mapping[str, Any] | None,
+        page_size: int = 3,
+        continuation: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Return the role-visible Work delta used by the Assist runtime.
+
+        This is an internal Application Query, not a seventh Progress product
+        command.  A matching token is fenced against the current authority and
+        immutable projection generations before any projection documents are
+        materialized.  When a generation advanced, the visible focus is
+        materialized centrally so an unchanged digest can still refresh the
+        token without sending compact items back to the Sidecar.
+        """
+
+        validate_public_project_work_project_id(project_id)
+        if not isinstance(query, str):
+            raise PublicProjectWorkContractError(
+                "assist_public_project_work_delta_query_string_required"
+            )
+        try:
+            encoded_query = query.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise PublicProjectWorkContractError(
+                "assist_public_project_work_delta_query_utf8_invalid"
+            ) from exc
+        if len(encoded_query) > 8_000:
+            raise PublicProjectWorkContractError(
+                "assist_public_project_work_delta_query_too_large"
+            )
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 16:
+            raise PublicProjectWorkContractError(
+                "assist_public_project_work_delta_limit_range_invalid"
+            )
+        if (
+            isinstance(page_size, bool)
+            or not isinstance(page_size, int)
+            or not 1 <= page_size <= 3
+        ):
+            raise PublicProjectWorkContractError(
+                "assist_public_project_work_delta_page_size_range_invalid"
+            )
+        normalized_focus = _validate_assist_work_focus(focus)
+        known = _validate_assist_work_view_token(known_work_view_token)
+        normalized_continuation = _validate_assist_work_continuation(
+            continuation
+        )
+        if normalized_continuation is not None:
+            if known is None:
+                raise PublicProjectWorkContractError(
+                    "assist_public_project_work_delta_continuation_token_required"
+                )
+            if int(normalized_continuation["page_size"]) != page_size:
+                raise PublicProjectWorkContractError(
+                    "assist_public_project_work_delta_continuation_page_size_mismatch"
+                )
+            expected_seal = _assist_continuation_seal(
+                self._assist_continuation_secret,
+                token=known,
+                snapshot_digest=str(
+                    normalized_continuation["snapshot_digest"]
+                ),
+                next_offset=int(normalized_continuation["next_offset"]),
+                consumed_prefix_digest=str(
+                    normalized_continuation["consumed_prefix_digest"]
+                ),
+                page_size=page_size,
+            )
+            if not hmac.compare_digest(
+                str(normalized_continuation["seal"]), expected_seal
+            ):
+                raise PublicProjectWorkContractError(
+                    "assist_public_project_work_delta_continuation_seal_invalid"
+                )
+
+        project, scope = self._authorize_project(
+            principal,
+            project_id,
+            action="read_project_work",
+        )
+        self._ensure_project_state(project, scope)
+        state = self.store.current_project_state(project_id)
+        if state is None:
+            raise PublicProjectWorkConflictError(
+                "public_project_work_project_state_missing"
+            )
+        if int(state["query_view_generation"]) < int(state["source_generation"]):
+            try:
+                self._process_projection_once()
+            except Exception:
+                pass
+            state = self.store.current_project_state(project_id) or state
+        self._reconcile_projection_files_best_effort()
+
+        base_token = self._assist_work_view_token_base(
+            principal=principal,
+            project=project,
+            scope=scope,
+            state=state,
+            query=query,
+            limit=limit,
+            focus=normalized_focus,
+        )
+        if known is not None and _assist_work_view_base_matches(known, base_token):
+            # Recheck both the authority fence and mutable project generations
+            # after computing the candidate token.  The projection generation
+            # is immutable, so an equal base makes the known visible digest the
+            # current digest without querying or serializing any Work item.
+            post_project, post_scope = self._authorize_project(
+                principal,
+                project_id,
+                action="read_project_work",
+                expected_scope_ref=scope.scope_ref,
+                expected_acl_version=int(scope.acl_version),
+                expected_lifecycle_epoch=int(scope.lifecycle_epoch),
+            )
+            post_state = self.store.current_project_state(project_id)
+            if post_state is None:
+                raise PublicProjectWorkConflictError(
+                    "public_project_work_project_state_missing"
+                )
+            post_base = self._assist_work_view_token_base(
+                principal=principal,
+                project=post_project,
+                scope=post_scope,
+                state=post_state,
+                query=query,
+                limit=limit,
+                focus=normalized_focus,
+            )
+            if (
+                post_base == base_token
+                and not any(normalized_focus.values())
+                and normalized_continuation is None
+            ):
+                current_token = {
+                    **post_base,
+                    "visible_object_digest": str(known["visible_object_digest"]),
+                }
+                return self._assist_delta_response(
+                    status="not_modified",
+                    token=current_token,
+                    principal=principal,
+                    project=post_project,
+                    scope=post_scope,
+                    relevant_items=(),
+                    focus_closure={
+                        "workstream_ids": [],
+                        "work_package_ids": [],
+                        "feature_ids": [],
+                        "dependency_work_package_ids": [],
+                    },
+                    coverage={
+                        "complete": True,
+                        "reasons": [],
+                        "page_offset": 0,
+                        "total_items": 0,
+                        "next_continuation": None,
+                        "continuation_reset": False,
+                    },
+                )
+
+        context, relevant_items, focus_closure, coverage = (
+            self._assist_materialize_focus(
+                principal=principal,
+                project_id=project_id,
+                query=query,
+                limit=limit,
+                focus=normalized_focus,
+            )
+        )
+        context_project = context.get("project", {})
+        if not isinstance(context_project, Mapping):
+            raise PublicProjectWorkConflictError(
+                "assist_public_project_work_delta_project_missing"
+            )
+        # context() performs its own post-read authorization fence.  Rebuild
+        # the token from that exact returned view rather than the earlier fast
+        # snapshot, which may legitimately have advanced while materializing.
+        current_token = self._assist_work_view_token_from_context(
+            principal=principal,
+            context=context,
+            query=query,
+            limit=limit,
+            focus=normalized_focus,
+            visible_items=relevant_items,
+            coverage_complete=bool(coverage["complete"]),
+        )
+        page_offset = 0
+        continuation_reset = False
+        if normalized_continuation is not None:
+            requested_offset = int(normalized_continuation["next_offset"])
+            continuation_valid = (
+                known is not None
+                and known == current_token
+                and str(normalized_continuation["snapshot_digest"])
+                == str(current_token["visible_object_digest"])
+                and requested_offset <= len(relevant_items)
+                and str(normalized_continuation["consumed_prefix_digest"])
+                == _assist_page_prefix_digest(relevant_items, requested_offset)
+            )
+            if continuation_valid:
+                page_offset = requested_offset
+            else:
+                continuation_reset = True
+        identity_and_focus_current = (
+            known is not None
+            and str(known["project_id"]) == str(current_token["project_id"])
+            and str(known["principal_fingerprint"])
+            == str(current_token["principal_fingerprint"])
+            and int(known["scope_lifecycle_epoch"])
+            == int(current_token["scope_lifecycle_epoch"])
+            and int(known["acl_version"]) == int(current_token["acl_version"])
+            and str(known["focus_digest"]) == str(current_token["focus_digest"])
+        )
+        visible_unchanged = (
+            identity_and_focus_current
+            and bool(coverage["complete"])
+            and normalized_continuation is None
+            and str(known["visible_object_digest"])
+            == str(current_token["visible_object_digest"])
+        )
+        total_items = len(relevant_items) if bool(coverage["complete"]) else 0
+        page_end = min(total_items, page_offset + page_size)
+        response_items: Sequence[Mapping[str, Any]] = (
+            ()
+            if visible_unchanged or not bool(coverage["complete"])
+            else relevant_items[page_offset:page_end]
+        )
+        next_continuation: dict[str, Any] | None = None
+        if (
+            not visible_unchanged
+            and bool(coverage["complete"])
+            and page_end < total_items
+        ):
+            prefix_digest = _assist_page_prefix_digest(
+                relevant_items, page_end
+            )
+            next_continuation = {
+                "schema": PUBLIC_WORK_CONTINUATION_SCHEMA,
+                "snapshot_digest": str(current_token["visible_object_digest"]),
+                "next_offset": page_end,
+                "consumed_prefix_digest": prefix_digest,
+                "page_size": page_size,
+                "seal": _assist_continuation_seal(
+                    self._assist_continuation_secret,
+                    token=current_token,
+                    snapshot_digest=str(
+                        current_token["visible_object_digest"]
+                    ),
+                    next_offset=page_end,
+                    consumed_prefix_digest=prefix_digest,
+                    page_size=page_size,
+                ),
+            }
+        response_coverage = {
+            "complete": bool(coverage["complete"]),
+            "reasons": list(coverage["reasons"]),
+            "page_offset": page_offset,
+            "total_items": total_items,
+            "next_continuation": next_continuation,
+            "continuation_reset": continuation_reset,
+        }
+        response_context = dict(context)
+        response_context.pop("relevant_work_items", None)
+        response_context["status"] = str(context.get("status", "partial"))
+        return self._assist_delta_response(
+            status=("not_modified" if visible_unchanged else "changed"),
+            token=current_token,
+            principal=principal,
+            project=project,
+            scope=scope,
+            relevant_items=response_items,
+            focus_closure=focus_closure,
+            coverage=response_coverage,
+            context=response_context,
+        )
+
+    def _assist_work_view_token_base(
+        self,
+        *,
+        principal: AuthenticatedPrincipal,
+        project: ProjectRecord,
+        scope: GovernedScopeRecord,
+        state: Mapping[str, Any],
+        query: str,
+        limit: int,
+        focus: Mapping[str, tuple[str, ...]],
+    ) -> dict[str, Any]:
+        catalog = json.loads(str(state["catalog_json"]))
+        return {
+            "schema": WORK_VIEW_TOKEN_SCHEMA,
+            "project_id": project.project_id,
+            "principal_fingerprint": _assist_principal_fingerprint(
+                principal,
+                project_role=self._project_role(principal, project),
+            ),
+            "scope_lifecycle_epoch": int(scope.lifecycle_epoch),
+            "acl_version": int(scope.acl_version),
+            "catalog_revision": int(catalog["catalog_revision"]),
+            "source_generation": int(state["source_generation"]),
+            "query_view_generation": int(state["query_view_generation"]),
+            "focus_digest": _assist_focus_digest(
+                query=query,
+                limit=limit,
+                focus=focus,
+            ),
+        }
+
+    def _assist_work_view_token_from_context(
+        self,
+        *,
+        principal: AuthenticatedPrincipal,
+        context: Mapping[str, Any],
+        query: str,
+        limit: int,
+        focus: Mapping[str, tuple[str, ...]],
+        visible_items: Sequence[Mapping[str, Any]],
+        coverage_complete: bool,
+    ) -> dict[str, Any]:
+        project = context.get("project", {})
+        if not isinstance(project, Mapping):
+            raise PublicProjectWorkConflictError(
+                "assist_public_project_work_delta_project_missing"
+            )
+        return {
+            "schema": WORK_VIEW_TOKEN_SCHEMA,
+            "project_id": str(project["project_id"]),
+            "principal_fingerprint": _assist_principal_fingerprint(
+                principal,
+                project_role=str(project.get("role", "reader")),
+            ),
+            "scope_lifecycle_epoch": int(project["lifecycle_epoch"]),
+            "acl_version": int(project["acl_version"]),
+            "catalog_revision": int(context["catalog_revision"]),
+            "source_generation": int(context["source_generation"]),
+            "query_view_generation": int(context["query_view_generation"]),
+            "focus_digest": _assist_focus_digest(
+                query=query,
+                limit=limit,
+                focus=focus,
+                coverage_complete=coverage_complete,
+            ),
+            "visible_object_digest": sha256_text(
+                _canonical_json([dict(item) for item in visible_items])
+            ),
+        }
+
+    def _assist_materialize_focus(
+        self,
+        *,
+        principal: AuthenticatedPrincipal,
+        project_id: str,
+        query: str,
+        limit: int,
+        focus: Mapping[str, tuple[str, ...]],
+    ) -> tuple[
+        dict[str, Any],
+        list[dict[str, Any]],
+        dict[str, list[str]],
+        dict[str, Any],
+    ]:
+        coverage_reasons: set[str] = set()
+        if not any(focus.values()):
+            context = self.context(
+                principal,
+                project_id,
+                query=query,
+                limit=limit,
+            )
+            candidates = [
+                dict(item)
+                for item in context.get("relevant_work_items", [])
+                if isinstance(item, Mapping)
+            ]
+            return (
+                context,
+                candidates,
+                {
+                    "workstream_ids": [],
+                    "work_package_ids": [],
+                    "feature_ids": [],
+                    "dependency_work_package_ids": [],
+                },
+                {
+                    "complete": not coverage_reasons,
+                    "reasons": sorted(coverage_reasons),
+                },
+            )
+
+        contexts: list[dict[str, Any]] = []
+        direct_workstreams: list[dict[str, Any]] = []
+        direct_features: list[dict[str, Any]] = []
+        direct_work_packages: list[dict[str, Any]] = []
+        expanded_features: list[dict[str, Any]] = []
+        expanded_work_packages: list[dict[str, Any]] = []
+        parent_workstreams: list[dict[str, Any]] = []
+        dependency_work_packages: list[dict[str, Any]] = []
+        resolved_workstream_ids: list[str] = []
+        def matching_items(
+            source: Mapping[str, Any],
+            *,
+            object_kind: str,
+            workstream_id: str = "",
+            feature_id: str = "",
+            work_package_id: str = "",
+        ) -> list[dict[str, Any]]:
+            result: list[dict[str, Any]] = []
+            for raw in source.get("relevant_work_items", []):
+                if not isinstance(raw, Mapping):
+                    continue
+                item = dict(raw)
+                if str(item.get("object_kind", "")) != object_kind:
+                    continue
+                if workstream_id and str(item.get("workstream_id", "")) != workstream_id:
+                    continue
+                if feature_id and str(item.get("feature_id", "")) != feature_id:
+                    continue
+                if work_package_id and str(item.get("work_package_id", "")) != work_package_id:
+                    continue
+                result.append(item)
+            return result
+
+        def append_unique(
+            target: list[dict[str, Any]],
+            values: Sequence[Mapping[str, Any]],
+        ) -> None:
+            target_keys = {
+                (
+                    str(existing.get("object_kind", "")),
+                    str(
+                        existing.get("workstream_id", "")
+                        if str(existing.get("object_kind", "")) == "workstream"
+                        else existing.get("feature_id", "")
+                    ),
+                    str(existing.get("work_package_id", "")),
+                )
+                for existing in target
+            }
+            for raw in values:
+                item = dict(raw)
+                key = (
+                    str(item.get("object_kind", "")),
+                    str(
+                        item.get("workstream_id", "")
+                        if str(item.get("object_kind", "")) == "workstream"
+                        else item.get("feature_id", "")
+                    ),
+                    str(item.get("work_package_id", "")),
+                )
+                if key in target_keys:
+                    continue
+                target_keys.add(key)
+                target.append(item)
+
+        for workstream_id in focus["workstream_ids"]:
+            current = self.context(
+                principal,
+                project_id,
+                limit=50,
+                filters={"workstream_id": workstream_id},
+            )
+            contexts.append(current)
+            if len(current.get("relevant_work_items", [])) >= 50:
+                coverage_reasons.add("focus_expansion_limit")
+            if any(
+                isinstance(item, Mapping)
+                and str(item.get("workstream_id", "")) == workstream_id
+                for item in current.get("relevant_work_items", [])
+            ):
+                resolved_workstream_ids.append(workstream_id)
+            append_unique(
+                direct_workstreams,
+                matching_items(
+                    current,
+                    object_kind="workstream",
+                    workstream_id=workstream_id,
+                ),
+            )
+            append_unique(
+                expanded_features,
+                matching_items(
+                    current,
+                    object_kind="feature",
+                    workstream_id=workstream_id,
+                ),
+            )
+            append_unique(
+                expanded_work_packages,
+                matching_items(
+                    current,
+                    object_kind="work_package",
+                    workstream_id=workstream_id,
+                ),
+            )
+
+        for feature_id in focus["feature_ids"]:
+            current = self.context(
+                principal,
+                project_id,
+                limit=50,
+                filters={"feature_id": feature_id},
+            )
+            contexts.append(current)
+            if len(current.get("relevant_work_items", [])) >= 50:
+                coverage_reasons.add("focus_expansion_limit")
+            feature_values = matching_items(
+                current,
+                object_kind="feature",
+                feature_id=feature_id,
+            )
+            append_unique(direct_features, feature_values)
+            append_unique(
+                expanded_work_packages,
+                matching_items(
+                    current,
+                    object_kind="work_package",
+                    feature_id=feature_id,
+                ),
+            )
+            for feature in feature_values:
+                parent_id = str(feature.get("workstream_id", ""))
+                if not parent_id:
+                    continue
+                resolved_workstream_ids.append(parent_id)
+                parent = self.context(
+                    principal,
+                    project_id,
+                    limit=1,
+                    filters={"workstream_id": parent_id},
+                )
+                contexts.append(parent)
+                append_unique(
+                    parent_workstreams,
+                    matching_items(
+                        parent,
+                        object_kind="workstream",
+                        workstream_id=parent_id,
+                    ),
+                )
+
+        for work_package_id in focus["work_package_ids"]:
+            current = self.context(
+                principal,
+                project_id,
+                limit=1,
+                filters={"work_package_id": work_package_id},
+            )
+            contexts.append(current)
+            package_values = matching_items(
+                current,
+                object_kind="work_package",
+                work_package_id=work_package_id,
+            )
+            append_unique(direct_work_packages, package_values)
+
+        primary_packages = (
+            *direct_work_packages,
+            *expanded_work_packages,
+        )
+        parent_feature_ids = tuple(
+            dict.fromkeys(
+                str(item.get("feature_id", ""))
+                for item in primary_packages
+                if str(item.get("feature_id", ""))
+            )
+        )
+        for feature_id in parent_feature_ids:
+            current = self.context(
+                principal,
+                project_id,
+                limit=50,
+                filters={"feature_id": feature_id},
+            )
+            contexts.append(current)
+            if len(current.get("relevant_work_items", [])) >= 50:
+                coverage_reasons.add("focus_expansion_limit")
+            feature_values = matching_items(
+                current, object_kind="feature", feature_id=feature_id
+            )
+            append_unique(expanded_features, feature_values)
+            for feature in feature_values:
+                parent_id = str(feature.get("workstream_id", ""))
+                if not parent_id:
+                    continue
+                resolved_workstream_ids.append(parent_id)
+                parent = self.context(
+                    principal,
+                    project_id,
+                    limit=1,
+                    filters={"workstream_id": parent_id},
+                )
+                contexts.append(parent)
+                append_unique(
+                    parent_workstreams,
+                    matching_items(
+                        parent,
+                        object_kind="workstream",
+                        workstream_id=parent_id,
+                    ),
+                )
+
+        dependency_ids = tuple(
+            dict.fromkeys(
+                str(dependency_id)
+                for item in primary_packages
+                for dependency_id in item.get("dependencies", [])
+                if isinstance(dependency_id, str) and dependency_id
+            )
+        )
+        for work_package_id in dependency_ids:
+            current = self.context(
+                principal,
+                project_id,
+                limit=1,
+                filters={"work_package_id": work_package_id},
+            )
+            contexts.append(current)
+            append_unique(
+                dependency_work_packages,
+                matching_items(
+                    current,
+                    object_kind="work_package",
+                    work_package_id=work_package_id,
+                ),
+            )
+
+        if not contexts:
+            contexts.append(self.context(principal, project_id, query="", limit=1))
+        context = contexts[-1]
+        generation = int(context["query_view_generation"])
+        catalog_revision = int(context["catalog_revision"])
+        visible: list[dict[str, Any]] = []
+        visible_dependencies: set[str] = set()
+        visible_keys: set[tuple[str, str, str]] = set()
+        ordered = (
+            *((item, False) for item in direct_workstreams),
+            *((item, False) for item in direct_features),
+            *((item, False) for item in direct_work_packages),
+            *((item, False) for item in parent_workstreams),
+            *((item, False) for item in expanded_features),
+            *((item, False) for item in expanded_work_packages),
+            *((item, True) for item in dependency_work_packages),
+        )
+        for item, is_dependency in ordered:
+            key = (
+                str(item.get("object_kind", "")),
+                str(
+                    item.get("workstream_id", "")
+                    if str(item.get("object_kind", "")) == "workstream"
+                    else item.get("feature_id", "")
+                ),
+                str(item.get("work_package_id", "")),
+            )
+            if key in visible_keys:
+                continue
+            selector = item.get("exact_selector", {})
+            if not isinstance(selector, Mapping):
+                continue
+            if (
+                int(selector.get("query_view_generation", -1)) != generation
+                or int(selector.get("catalog_revision", -1)) != catalog_revision
+            ):
+                continue
+            if len(visible) >= 256:
+                coverage_reasons.add("focus_expansion_limit")
+                break
+            visible_keys.add(key)
+            visible.append(item)
+            if is_dependency:
+                visible_dependencies.add(str(item.get("work_package_id", "")))
+        focus_closure = {
+            "workstream_ids": list(
+                dict.fromkeys(
+                    (
+                        *resolved_workstream_ids,
+                        *(
+                            str(item["workstream_id"])
+                            for item in visible
+                            if str(item.get("object_kind", ""))
+                            == "workstream"
+                            and str(item.get("workstream_id", ""))
+                        ),
+                    )
+                )
+            ),
+            "work_package_ids": list(
+                dict.fromkeys(
+                    str(item["work_package_id"])
+                    for item in visible
+                    if str(item.get("object_kind", "")) == "work_package"
+                    and str(item.get("work_package_id", ""))
+                    not in visible_dependencies
+                )
+            ),
+            "feature_ids": list(
+                dict.fromkeys(
+                    str(item["feature_id"])
+                    for item in visible
+                    if str(item.get("object_kind", "")) == "feature"
+                    and str(item.get("feature_id", ""))
+                )
+            ),
+            "dependency_work_package_ids": [
+                str(item["work_package_id"])
+                for item in visible
+                if str(item.get("work_package_id", ""))
+                in visible_dependencies
+            ],
+        }
+        if (
+            not set(focus["workstream_ids"]).issubset(
+                focus_closure["workstream_ids"]
+            )
+            or not set(focus["feature_ids"]).issubset(
+                focus_closure["feature_ids"]
+            )
+            or not set(focus["work_package_ids"]).issubset(
+                focus_closure["work_package_ids"]
+            )
+        ):
+            coverage_reasons.add("focus_target_unresolved")
+        return (
+            context,
+            visible,
+            focus_closure,
+            {
+                "complete": not coverage_reasons,
+                "reasons": sorted(coverage_reasons),
+            },
+        )
+
+    def _assist_delta_response(
+        self,
+        *,
+        status: str,
+        token: Mapping[str, Any],
+        principal: AuthenticatedPrincipal,
+        project: ProjectRecord,
+        scope: GovernedScopeRecord,
+        relevant_items: Sequence[Mapping[str, Any]],
+        focus_closure: Mapping[str, Any],
+        coverage: Mapping[str, Any],
+        context: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        projection_pending = int(token["query_view_generation"]) < int(
+            token["source_generation"]
+        )
+        context_value = (
+            dict(context)
+            if context is not None
+            else {
+                "status": "partial" if projection_pending else "ok",
+                "project": {
+                    "project_id": project.project_id,
+                    "display_name": project.display_name,
+                    "role": self._project_role(principal, project),
+                    "governed_scope_ref": scope.scope_ref,
+                    "acl_version": int(scope.acl_version),
+                    "lifecycle_epoch": int(scope.lifecycle_epoch),
+                },
+                "catalog_revision": int(token["catalog_revision"]),
+                "source_generation": int(token["source_generation"]),
+                "query_view_generation": int(token["query_view_generation"]),
+            }
+        )
+        return {
+            "schema_version": ASSIST_PUBLIC_PROJECT_WORK_DELTA_RESPONSE_SCHEMA,
+            "status": status,
+            "freshness": "pending" if projection_pending else "current",
+            "reason": "projection_pending" if projection_pending else "",
+            "work_view_token": dict(token),
+            "context": context_value,
+            "relevant_work_items": [dict(item) for item in relevant_items],
+            "focus_closure": dict(focus_closure),
+            "coverage": dict(coverage),
+            "pending": {
+                "projection": projection_pending,
+                "source_generation": int(token["source_generation"]),
+                "query_view_generation": int(token["query_view_generation"]),
+            },
         }
 
     def apply_catalog_transaction(
@@ -4783,6 +5932,30 @@ class PublicProjectWorkService:
                 retained_generations=retained_generations,
             )
 
+    def _ensure_projection_index_current(self, generation: int) -> None:
+        generation = int(generation)
+        if generation < 1:
+            return
+        try:
+            self.projection.generation_state(generation)
+            return
+        except Exception:
+            pass
+        lock_path = self.projection.root / "projection-format-rebuild.lock"
+        with process_file_lock(lock_path, timeout=30.0):
+            try:
+                self.projection.generation_state(generation)
+                return
+            except Exception:
+                self.projection.generation_db_path(generation).unlink(
+                    missing_ok=True
+                )
+            snapshot = self._build_projection_snapshot(generation)
+            index_state, staged_db = self.projection.build(
+                generation, snapshot["documents"]
+            )
+            self.projection.install_generation(index_state, staged_db)
+
     def _reconcile_projection_files_best_effort(self) -> None:
         try:
             self._reconcile_projection_files()
@@ -4932,6 +6105,11 @@ class PublicProjectWorkService:
                     generation_root.iterdir()
                 ):
                     generation_root.rmdir()
+                generation_parent = generation_root.parent
+                if generation_parent.is_dir() and not any(
+                    generation_parent.iterdir()
+                ):
+                    generation_parent.rmdir()
             with self.store.transaction() as db:
                 db.execute(
                     """UPDATE projection_jobs SET state='retryable',
@@ -5863,20 +7041,47 @@ class PublicProjectWorkService:
         work_package_id: str,
         high_watermark: int | None = None,
     ) -> list[sqlite3.Row]:
-        """Return every current delivery source head used by status derivation.
+        """Return current status heads without making old windows immortal.
 
-        Source identity is part of the authoritative fact identity.  Two
-        current sources from the same user and role must therefore coexist;
-        folding them to an actor-level head would silently discard stage and
-        blocker/completion conflicts.
+        Conversation and foreground MCP updates are sequential status reports
+        from one actor/role, even when the transport allocates a new source id
+        for each window or command.  Their newest source-time head replaces
+        older stage, blocker, next-action and completion facts.  Distinct
+        bound documents remain independent because each document can own a
+        different delivery slice and blocker.
         """
 
-        return PublicProjectWorkService._current_delivery_contributions_locked(
-            db,
-            project_id,
-            feature_id,
-            work_package_id,
-            high_watermark,
+        delivery_rows = (
+            PublicProjectWorkService._current_delivery_contributions_locked(
+                db,
+                project_id,
+                feature_id,
+                work_package_id,
+                high_watermark,
+            )
+        )
+        heads: dict[tuple[str, str, str, str], sqlite3.Row] = {}
+        for row in delivery_rows:
+            source_kind = str(row["source_kind"])
+            source_channel = (
+                ""
+                if source_kind in _ACTOR_CURRENT_STATUS_SOURCE_KINDS
+                else str(row["source_id"])
+            )
+            heads[
+                (
+                    str(row["contributor_user_id"]),
+                    str(row["contributor_role"]),
+                    source_kind,
+                    source_channel,
+                )
+            ] = row
+        return sorted(
+            heads.values(),
+            key=lambda row: (
+                float(row["source_occurred_at_epoch"]),
+                int(row["contribution_seq"]),
+            ),
         )
 
     def _development_status_locked(
@@ -6078,6 +7283,12 @@ class PublicProjectWorkService:
             feature_id,
             work_package_id,
         )
+        status_contributions = self._current_status_contributions_locked(
+            db,
+            project_id,
+            feature_id,
+            work_package_id,
+        )
         contributions = self._current_note_render_contributions_locked(
             db,
             project_id,
@@ -6168,6 +7379,14 @@ class PublicProjectWorkService:
                     "source_hash": str(row["source_hash"]),
                 }
                 for row in delivery_contributions
+            ],
+            "status_current_heads": [
+                {
+                    "contribution_id": str(row["contribution_id"]),
+                    "payload_hash": str(row["payload_hash"]),
+                    "source_hash": str(row["source_hash"]),
+                }
+                for row in status_contributions
             ],
             "render_contributions": [
                 {
@@ -6353,6 +7572,9 @@ class PublicProjectWorkService:
             catalog_revision=int(item["catalog_revision"]),
             work_package_status=str(item["frozen_work_package_status"]),
             contributions=contributions,
+            current_status_contribution_ids={
+                str(row["contribution_id"]) for row in stage_rows
+            },
             stage_facts=[
                 {
                     "contributor_user_id": str(
@@ -6646,6 +7868,12 @@ class PublicProjectWorkService:
             ): _row_dict(row)
             for row in work_rows
         }
+        work_status_by_project_and_id = {
+            (str(row["project_id"]), str(row["work_package_id"])): str(
+                row["status"]
+            )
+            for row in work_rows
+        }
         feature_current = {
             (str(row["project_id"]), str(row["feature_id"])): _row_dict(row)
             for row in feature_rows
@@ -6740,6 +7968,17 @@ class PublicProjectWorkService:
                         str(work_package["work_package_id"]),
                     )
                     state = work_by_key.get(key)
+                    status_facts = status_facts_by_package.get(key, [])
+                    blocking_dependency_ids = sorted(
+                        str(dependency_id)
+                        for dependency_id in work_package.get(
+                            "dependency_work_package_ids", []
+                        )
+                        if work_status_by_project_and_id.get(
+                            (project_id, str(dependency_id))
+                        )
+                        != "done"
+                    )
                     package_entries.append(
                         {
                             "catalog": work_package,
@@ -6749,13 +7988,17 @@ class PublicProjectWorkService:
                             ),
                             "development_status": (
                                 _development_status_from_facts(
-                                    status_facts_by_package.get(key, [])
+                                    status_facts
                                 )
                             ),
                             "progress_provenance": (
                                 _progress_provenance_summary(
                                     status_facts_by_package.get(key, [])
                                 )
+                            ),
+                            "status_facts": status_facts,
+                            "blocking_dependency_ids": (
+                                blocking_dependency_ids
                             ),
                             "pending_merge": key in active_merge_keys,
                         }
@@ -6957,6 +8200,11 @@ class PublicProjectWorkService:
                             ),
                             progress_provenance=dict(
                                 entry["progress_provenance"]
+                            ),
+                            status_facts=list(entry["status_facts"]),
+                            observed_stages=list(entry["observed_stages"]),
+                            blocking_dependency_ids=list(
+                                entry["blocking_dependency_ids"]
                             ),
                             pending_merge=(
                                 project_id,
@@ -7174,6 +8422,320 @@ def _canonical_json(value: Any) -> str:
         sort_keys=True,
         separators=(",", ":"),
     )
+
+
+def _validate_assist_work_focus(
+    value: Mapping[str, Any],
+) -> dict[str, tuple[str, ...]]:
+    fields = {"workstream_ids", "feature_ids", "work_package_ids"}
+    if not isinstance(value, Mapping) or set(value) != fields:
+        raise PublicProjectWorkContractError(
+            "assist_public_project_work_delta_focus_contract_invalid"
+        )
+    result: dict[str, tuple[str, ...]] = {}
+    for field in ("workstream_ids", "feature_ids", "work_package_ids"):
+        raw = value.get(field)
+        if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+            raise PublicProjectWorkContractError(
+                "assist_public_project_work_delta_focus_array_required"
+            )
+        if len(raw) > 64:
+            raise PublicProjectWorkContractError(
+                "assist_public_project_work_delta_focus_too_many_items"
+            )
+        singular = field.removesuffix("s")
+        selected: list[str] = []
+        for item in raw:
+            validated = validate_public_project_work_filters(
+                {singular: item}
+            )[singular]
+            if validated in selected:
+                raise PublicProjectWorkContractError(
+                    "assist_public_project_work_delta_focus_duplicate"
+                )
+            selected.append(validated)
+        result[field] = tuple(selected)
+    return result
+
+
+def _validate_assist_work_view_token(
+    value: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise PublicProjectWorkContractError(
+            "assist_public_project_work_delta_token_object_required"
+        )
+    fields = {
+        "schema",
+        "project_id",
+        "principal_fingerprint",
+        "scope_lifecycle_epoch",
+        "acl_version",
+        "catalog_revision",
+        "source_generation",
+        "query_view_generation",
+        "focus_digest",
+        "visible_object_digest",
+    }
+    if set(value) != fields:
+        raise PublicProjectWorkContractError(
+            "assist_public_project_work_delta_token_contract_invalid"
+        )
+    if value.get("schema") != WORK_VIEW_TOKEN_SCHEMA:
+        raise PublicProjectWorkContractError(
+            "assist_public_project_work_delta_token_schema_invalid"
+        )
+    project_id = validate_public_project_work_project_id(value.get("project_id"))
+    digest_pattern = re.compile(r"^sha256:[0-9a-f]{64}$")
+    for field in (
+        "principal_fingerprint",
+        "focus_digest",
+        "visible_object_digest",
+    ):
+        if not isinstance(value.get(field), str) or digest_pattern.fullmatch(
+            str(value[field])
+        ) is None:
+            raise PublicProjectWorkContractError(
+                f"assist_public_project_work_delta_token_{field}_invalid"
+            )
+    result = dict(value)
+    result["project_id"] = project_id
+    for field in (
+        "scope_lifecycle_epoch",
+        "acl_version",
+        "catalog_revision",
+        "source_generation",
+        "query_view_generation",
+    ):
+        raw = value.get(field)
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise PublicProjectWorkContractError(
+                f"assist_public_project_work_delta_token_{field}_integer_required"
+            )
+        minimum = 1 if field in {"scope_lifecycle_epoch", "acl_version"} else 0
+        if int(raw) < minimum:
+            raise PublicProjectWorkContractError(
+                f"assist_public_project_work_delta_token_{field}_range_invalid"
+            )
+        result[field] = int(raw)
+    if int(result["query_view_generation"]) > int(result["source_generation"]):
+        raise PublicProjectWorkContractError(
+            "assist_public_project_work_delta_token_generation_invalid"
+        )
+    return result
+
+
+def _validate_assist_work_continuation(
+    value: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise PublicProjectWorkContractError(
+            "assist_public_project_work_delta_continuation_object_required"
+        )
+    fields = {
+        "schema",
+        "snapshot_digest",
+        "next_offset",
+        "consumed_prefix_digest",
+        "page_size",
+        "seal",
+    }
+    if set(value) != fields:
+        raise PublicProjectWorkContractError(
+            "assist_public_project_work_delta_continuation_contract_invalid"
+        )
+    if value.get("schema") != PUBLIC_WORK_CONTINUATION_SCHEMA:
+        raise PublicProjectWorkContractError(
+            "assist_public_project_work_delta_continuation_schema_invalid"
+        )
+    digest_pattern = re.compile(r"^sha256:[0-9a-f]{64}$")
+    for field in ("snapshot_digest", "consumed_prefix_digest", "seal"):
+        if not isinstance(value.get(field), str) or digest_pattern.fullmatch(
+            str(value[field])
+        ) is None:
+            raise PublicProjectWorkContractError(
+                f"assist_public_project_work_delta_continuation_{field}_invalid"
+            )
+    offset = value.get("next_offset")
+    if (
+        isinstance(offset, bool)
+        or not isinstance(offset, int)
+        or not 1 <= offset <= 4096
+    ):
+        raise PublicProjectWorkContractError(
+            "assist_public_project_work_delta_continuation_offset_invalid"
+        )
+    page_size = value.get("page_size")
+    if (
+        isinstance(page_size, bool)
+        or not isinstance(page_size, int)
+        or not 1 <= page_size <= 3
+    ):
+        raise PublicProjectWorkContractError(
+            "assist_public_project_work_delta_continuation_page_size_invalid"
+        )
+    return dict(value)
+
+
+def _load_or_create_assist_secret(path: Path) -> bytes:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    with process_file_lock(lock_path, timeout=10.0):
+        try:
+            value = path.read_bytes()
+        except FileNotFoundError:
+            value = b""
+        if len(value) == 32:
+            return value
+        value = secrets.token_bytes(32)
+        temporary = path.with_name(
+            f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        )
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o600,
+        )
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(value)
+            stream.flush()
+            os.fsync(stream.fileno())
+        atomic_replace(temporary, path)
+        return value
+
+
+def _assist_continuation_seal(
+    secret: bytes,
+    *,
+    token: Mapping[str, Any],
+    snapshot_digest: str,
+    next_offset: int,
+    consumed_prefix_digest: str,
+    page_size: int,
+) -> str:
+    material = _canonical_json(
+        {
+            "token": dict(token),
+            "snapshot_digest": snapshot_digest,
+            "next_offset": next_offset,
+            "consumed_prefix_digest": consumed_prefix_digest,
+            "page_size": page_size,
+        }
+    ).encode("utf-8")
+    return "sha256:" + hmac.new(secret, material, hashlib.sha256).hexdigest()
+
+
+def _public_project_work_query_digest(
+    *,
+    project_id: str,
+    principal: AuthenticatedPrincipal,
+    scope: GovernedScopeRecord,
+    query: str,
+    filters: Mapping[str, str],
+) -> str:
+    return sha256_text(
+        _canonical_json(
+            {
+                "project_id": project_id,
+                "principal_user_id": principal.user_id,
+                "principal_team_id": principal.team_id,
+                "governed_scope_ref": scope.scope_ref,
+                "acl_version": int(scope.acl_version),
+                "lifecycle_epoch": int(scope.lifecycle_epoch),
+                "query": query,
+                "filters": dict(sorted(filters.items())),
+            }
+        )
+    )
+
+
+def _public_project_work_query_cursor_seal(
+    secret: bytes,
+    *,
+    query_digest: str,
+    query_view_generation: int,
+    next_offset: int,
+    page_size: int,
+) -> str:
+    material = _canonical_json(
+        {
+            "schema": PUBLIC_PROJECT_WORK_QUERY_CURSOR_SCHEMA,
+            "query_digest": query_digest,
+            "query_view_generation": int(query_view_generation),
+            "next_offset": int(next_offset),
+            "page_size": int(page_size),
+        }
+    ).encode("utf-8")
+    return "sha256:" + hmac.new(secret, material, hashlib.sha256).hexdigest()
+
+
+def _assist_page_prefix_digest(
+    items: Sequence[Mapping[str, Any]], offset: int
+) -> str:
+    return sha256_text(
+        _canonical_json([dict(item) for item in items[:offset]])
+    )
+
+
+def _assist_focus_digest(
+    *,
+    query: str,
+    limit: int,
+    focus: Mapping[str, tuple[str, ...]],
+    coverage_complete: bool = True,
+) -> str:
+    material: dict[str, Any]
+    if any(focus.values()):
+        material = {
+            "mode": "explicit_object_closure",
+            "focus": {
+                field: list(focus[field])
+                for field in (
+                    "workstream_ids",
+                    "feature_ids",
+                    "work_package_ids",
+                )
+            },
+            "limit": int(limit),
+        }
+    else:
+        material = {
+            "mode": "role_query",
+            "query": query,
+            "limit": int(limit),
+        }
+    material["response_schema"] = ASSIST_PUBLIC_PROJECT_WORK_DELTA_RESPONSE_SCHEMA
+    material["coverage_complete"] = bool(coverage_complete)
+    return sha256_text(_canonical_json(material))
+
+
+def _assist_principal_fingerprint(
+    principal: AuthenticatedPrincipal,
+    *,
+    project_role: str,
+) -> str:
+    return sha256_text(
+        _canonical_json(
+            {
+                "user_id": principal.user_id,
+                "endpoint_id": principal.endpoint_id,
+                "team_id": principal.team_id,
+                "roles": sorted(principal.roles),
+                "project_role": project_role,
+            }
+        )
+    )
+
+
+def _assist_work_view_base_matches(
+    known: Mapping[str, Any],
+    current: Mapping[str, Any],
+) -> bool:
+    return all(known.get(field) == current.get(field) for field in current)
 
 
 def _json_clone(value: Any) -> Any:
@@ -7880,6 +9442,49 @@ def _progress_provenance_summary(
     }
 
 
+def _completion_claim_provenance(
+    status_facts: Sequence[Mapping[str, Any]],
+) -> str:
+    agent_reported = False
+    member_reported = False
+    for fact in status_facts:
+        if not bool(fact.get("completion_claim")):
+            continue
+        source = fact.get("source", {})
+        risk_flags = {
+            str(item)
+            for item in (
+                source.get("risk_flags", [])
+                if isinstance(source, Mapping)
+                else []
+            )
+        }
+        if "agent_reported_progress" in risk_flags:
+            agent_reported = True
+        else:
+            member_reported = True
+    if agent_reported and member_reported:
+        return "mixed"
+    if agent_reported:
+        return "agent_reported_unverified"
+    if member_reported:
+        return "member_reported"
+    return "none"
+
+
+def _latest_compact_status_text(
+    status_facts: Sequence[Mapping[str, Any]], field: str
+) -> str:
+    selected = ""
+    for fact in status_facts:
+        text = " ".join(str(fact.get(field, "")).split())
+        if text:
+            selected = text
+    if len(selected) <= 320:
+        return selected
+    return selected[:319].rstrip() + "…"
+
+
 def _verification_policy_basis(
     policy: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -8062,6 +9667,7 @@ def _render_work_package_note(
     catalog_revision: int,
     work_package_status: str,
     contributions: Sequence[Mapping[str, Any]],
+    current_status_contribution_ids: set[str],
     stage_facts: Sequence[Mapping[str, Any]],
     verification: Mapping[str, Any] | None,
     verification_roles_by_user: Mapping[str, Sequence[str]],
@@ -8145,6 +9751,12 @@ def _render_work_package_note(
         lines.extend(["", f"## {heading}", ""])
         entries: list[tuple[Mapping[str, Any], str]] = []
         for contribution in contributions:
+            if (
+                field in {"blocker_delta", "next_action_delta"}
+                and str(contribution["contribution_id"])
+                not in current_status_contribution_ids
+            ):
+                continue
             text = str(contribution["payload"].get(field, "")).strip()
             if not text:
                 continue
@@ -8644,6 +10256,37 @@ def _derive_feature_progress(
                 f"{work_package_id}:"
                 + (catalog_stage or statuses[work_package_id])
             )
+    implementation_reported_complete_ids = sorted(
+        str(entry["catalog"]["work_package_id"])
+        for entry in packages
+        if any(
+            bool(fact.get("completion_claim"))
+            for fact in entry.get("status_facts", [])
+        )
+    )
+    verification_pending_after_completion_claim_ids = sorted(
+        work_package_id
+        for work_package_id in implementation_reported_complete_ids
+        if statuses.get(work_package_id) != "done"
+    )
+    reported_blocker_ids = sorted(
+        str(entry["catalog"]["work_package_id"])
+        for entry in packages
+        if any(
+            str(fact.get("blocker_delta", "")).strip()
+            for fact in entry.get("status_facts", [])
+        )
+    )
+    dependency_blocker_ids = sorted(
+        str(entry["catalog"]["work_package_id"])
+        for entry in packages
+        if entry.get("blocking_dependency_ids")
+    )
+    work_package_status_counts: dict[str, int] = {}
+    for value in statuses.values():
+        work_package_status_counts[value] = (
+            work_package_status_counts.get(value, 0) + 1
+        )
     return {
         "schema_version": PUBLIC_PROJECT_WORK_PROJECTION_SCHEMA,
         "project_id": project_id,
@@ -8658,6 +10301,17 @@ def _derive_feature_progress(
         "overall_status": status,
         "active_work_packages": sorted(statuses),
         "status_by_work_package": statuses,
+        "work_package_status_counts": dict(
+            sorted(work_package_status_counts.items())
+        ),
+        "implementation_reported_complete_work_package_ids": (
+            implementation_reported_complete_ids
+        ),
+        "verification_pending_after_completion_claim_work_package_ids": (
+            verification_pending_after_completion_claim_ids
+        ),
+        "reported_blocker_work_package_ids": reported_blocker_ids,
+        "dependency_blocker_work_package_ids": dependency_blocker_ids,
         "current_stage_summary": "; ".join(stage_facts),
         "key_blockers": blockers,
         "feature_dependency_ids": sorted(
@@ -9198,6 +10852,30 @@ def _feature_projection_document(
             "conflict_work_package_ids": list(
                 progress["conflict_work_package_ids"]
             ),
+            "delivery_summary": {
+                "formal_status": str(progress["overall_status"]),
+                "work_package_status_counts": _json_clone(
+                    progress.get("work_package_status_counts", {})
+                ),
+                "implementation_reported_complete_count": len(
+                    progress.get(
+                        "implementation_reported_complete_work_package_ids",
+                        [],
+                    )
+                ),
+                "verification_pending_after_completion_claim_count": len(
+                    progress.get(
+                        "verification_pending_after_completion_claim_work_package_ids",
+                        [],
+                    )
+                ),
+                "reported_blocker_count": len(
+                    progress.get("reported_blocker_work_package_ids", [])
+                ),
+                "dependency_blocker_count": len(
+                    progress.get("dependency_blocker_work_package_ids", [])
+                ),
+            },
             "milestone_id": str(feature.get("milestone_id", "")),
             "module_id": str(feature.get("module_id", "")),
             "release": str(feature.get("release", "")),
@@ -9219,6 +10897,9 @@ def _work_package_projection_document(
     read_material: Mapping[str, Any],
     development_status: str,
     progress_provenance: Mapping[str, Any],
+    status_facts: Sequence[Mapping[str, Any]],
+    observed_stages: Sequence[str],
+    blocking_dependency_ids: Sequence[str],
     pending_merge: bool,
 ) -> dict[str, Any]:
     roles = ["maintainer"]
@@ -9258,6 +10939,15 @@ def _work_package_projection_document(
     pending = bool(
         pending_merge or _work_package_projection_pending(state)
     )
+    implementation_reported_complete = any(
+        bool(item.get("completion_claim")) for item in status_facts
+    )
+    completion_claim_provenance = _completion_claim_provenance(status_facts)
+    blocked_reason_types: list[str] = []
+    if any(str(item.get("blocker_delta", "")).strip() for item in status_facts):
+        blocked_reason_types.append("reported_blocker")
+    if blocking_dependency_ids:
+        blocked_reason_types.append("dependency")
     default_visible = bool(
         str(state["status"]) != "done"
         and str(work_package.get("business_lifecycle", "planned"))
@@ -9313,6 +11003,32 @@ def _work_package_projection_document(
             ),
             "progress_provenance": _json_clone(
                 dict(progress_provenance)
+            ),
+            "delivery_state": {
+                "formal_status": str(state["status"]),
+                "implementation_status": development_status,
+                "implementation_reported_complete": (
+                    implementation_reported_complete
+                ),
+                "completion_claim_provenance": completion_claim_provenance,
+                "verification_status": verification_state,
+                "catalog_stage_id": str(
+                    work_package.get("current_stage_id", "")
+                ),
+                "observed_stage_ids": sorted(
+                    {str(value) for value in observed_stages if str(value)}
+                ),
+                "blocked_reason_types": blocked_reason_types,
+                "blocking_dependency_ids": list(blocking_dependency_ids),
+            },
+            "latest_progress": _latest_compact_status_text(
+                status_facts, "progress_delta"
+            ),
+            "current_blocker": _latest_compact_status_text(
+                status_facts, "blocker_delta"
+            ),
+            "next_action": _latest_compact_status_text(
+                status_facts, "next_action_delta"
             ),
             "workstream_title": str(workstream.get("title", "")),
             "workstream_aliases": list(

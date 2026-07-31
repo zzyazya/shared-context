@@ -14,13 +14,13 @@ try {
   # local or central data.
   & "$PSScriptRoot\stop_services.ps1" -Mode all
   Initialize-SharedContextPythonEnvironment
-  Invoke-SharedContext config init --project-root $Script:ProjectRoot --overwrite
-  if ($Target -eq "codex-snippet") {
-    Invoke-SharedContext mcp install --target codex-snippet --path "$Script:ProjectRoot\shared-context-codex-mcp.toml"
-  } else {
-    Invoke-SharedContext mcp install --target $Target --workspace-path $WorkspacePath
-  }
   $statePaths = Get-SharedContextStatePaths
+  Invoke-SharedContext --home $statePaths.Home --team-home $statePaths.TeamHome config init --project-root $Script:ProjectRoot --overwrite
+  if ($Target -eq "codex-snippet") {
+    Invoke-SharedContext --home $statePaths.Home --team-home $statePaths.TeamHome mcp install --target codex-snippet --path "$Script:ProjectRoot\shared-context-codex-mcp.toml"
+  } else {
+    Invoke-SharedContext --home $statePaths.Home --team-home $statePaths.TeamHome mcp install --target $Target --workspace-path $WorkspacePath
+  }
   $config = Get-SharedContextLocalConfig -FallbackToProjectDefault
   $centralUrl = Get-SharedContextCentralUrl -Config $config
   $cleanCutoverArgs = @(
@@ -50,7 +50,7 @@ try {
     # Auto mode: central machine starts Broker + Sidecar; member machines start Sidecar only.
     & "$PSScriptRoot\start_services.ps1" -Mode auto -BrokerPort 8766 -SidecarPort 8765
   }
-  Invoke-SharedContext health
+  Invoke-SharedContext --home $statePaths.Home --team-home $statePaths.TeamHome health
 } finally {
   Pop-Location
 }
