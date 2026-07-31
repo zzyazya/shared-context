@@ -376,6 +376,7 @@ Handbook 消费的默认产品不是“把卡片原文展示出来”，而是�
 - 单个 Admission / Deep 子片连空候选请求都超过输入契约属于 `internal:llm_input_contract_exceeded`，保留具体 detail code，不得伪装成额度耗尽；
 - quota、deadline、provider、schema、permission、stale 和 central unavailable 使用不同失败码；
 - 本机 User Admission / Deep 单次 provider 默认允许 180 秒；durable dispatcher 给 Route 3 一个 240 秒时间片，并只在至少剩余 185 秒时启动新的 User LLM 阶段；
+- Route 3 与其它声明并发安全的 durable Route 同波启动，wave 上限直接使用 endpoint Provider 槽数；当前 4 槽、三条长 Route 时按公平顺序分配 `2/1/1`，总并发不放大，也不再让第三条 Route 因前两条占满时间片而整轮延期；
 - 不限额时 Deep 默认允许 8,000 output tokens，以容纳最多 6 张 strict 多卡结果；启用额度时按 cycle 输出池为 Admission 和配置的 Deep 调用数预留份额，避免单次预约反过来使调用次数配置失效；
 - Admission 和 Deep 都可能各自占满一次完整 provider 窗口，因此不要求它们在同一个 240 秒 pass 内连跑。Admission 已提交而 Deep 尚未启动时保留为无错误 continuation，由下一次公平时间片继续，不创建注定取消的预算预约；
 - 中央 Design / User canonical 长内容请求默认允许 180 秒；Proposal 审计记录每次 attempt duration、最近错误和完成/失败时间，避免只看到 `TimeoutError` 而不知道实际等待多久；

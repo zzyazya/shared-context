@@ -750,7 +750,7 @@ def test_concurrent_routes_receive_independent_provider_shares(
     assert maximum_global == 4
 
 
-def test_queued_durable_route_receives_a_fresh_wave_deadline(
+def test_all_concurrency_safe_routes_receive_first_wave_runway(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -759,7 +759,7 @@ def test_queued_durable_route_receives_a_fresh_wave_deadline(
     root = tmp_path / "workspace"
     root.mkdir()
     sidecar.state.enable_workspace(root, workspace_id="workspace-a")
-    first_wave = threading.Barrier(2, timeout=5)
+    first_wave = threading.Barrier(3, timeout=5)
     lock = threading.Lock()
 
     class Clock:
@@ -809,12 +809,11 @@ def test_queued_durable_route_receives_a_fresh_wave_deadline(
             execution_guard,
         ):
             execution_guard()
-            if self.route_scope != "user_distillation":
-                first_wave.wait()
-                clock.advance_once(60.0)
-            else:
-                assert_llm_start_window(100.0)
+            assert_llm_start_window(100.0)
             attempted.append(self.route_scope)
+            first_wave.wait()
+            if self.route_scope == "design_thinking":
+                clock.advance_once(60.0)
             return {"status": "ok", "processed_count": 1}
 
     sidecar.route_registry = RouteRegistry(
@@ -829,15 +828,19 @@ def test_queued_durable_route_receives_a_fresh_wave_deadline(
         maintenance_deadline=1_500.0,
     )
 
-    assert set(attempted[:2]) == {
+    assert set(attempted) == {
         "design_thinking",
         "project_context_assets",
+        "user_distillation",
     }
-    assert attempted[2] == "user_distillation"
     assert [
         item["status"] for item in result["route_results"]
     ] == ["ok", "ok", "ok"]
     assert result["deadline_deferred_routes"] == []
+    assert [
+        item["provider_concurrency_limit"]
+        for item in result["route_results"]
+    ] == [2, 1, 1]
 
 
 def test_event_routes_receive_fair_time_slices(

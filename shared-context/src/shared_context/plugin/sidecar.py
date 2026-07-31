@@ -222,7 +222,6 @@ ROUTE1_ARTIFACT_COMMAND_ID_MAX_LENGTH = 160
 # service_reconcile event keep explicit reservations so Route work can never
 # consume the entire discovery opportunity.
 DURABLE_ROUTE_TIME_SLICE_SECONDS = 30.0
-DURABLE_ROUTE_CONCURRENCY = 2
 BACKGROUND_DISCOVERY_RESERVE_MAX_SECONDS = 60.0
 BACKGROUND_RECONCILE_RESERVE_FRACTION = 0.5
 CONTEXT_TRIGGER_CONFIGS: dict[str, dict[str, Any]] = {
@@ -3514,7 +3513,14 @@ class LocalSidecar:
                     for route in runnable_routes
                 )
             )
-            max_wave_size = DURABLE_ROUTE_CONCURRENCY if run_concurrently else 1
+            # A concurrency-safe wave may occupy every endpoint Provider slot.
+            # Keeping a separate, smaller worker limit makes the third long
+            # Route wait behind a 240-second first wave even though Provider
+            # capacity is still available.  The endpoint gate remains the
+            # single global ceiling.
+            max_wave_size = (
+                endpoint_llm_concurrency() if run_concurrently else 1
+            )
             pending_routes = list(runnable_routes)
             while pending_routes:
                 if time.monotonic() >= maintenance_deadline:
@@ -3558,14 +3564,23 @@ class LocalSidecar:
                 if not wave:
                     continue
 
-                # A wave owns both its worker slots and an equal share of the
-                # endpoint provider slots.  Deadlines are created here, when
+                # A wave owns both its worker slots and a fair bounded share
+                # of the endpoint provider slots.  Deadlines are created here, when
                 # the wave can actually start, never while a Route is queued
                 # behind earlier work.
-                provider_concurrency_limit = max(
-                    1,
-                    endpoint_llm_concurrency() // len(wave),
+                endpoint_slots = endpoint_llm_concurrency()
+                base_provider_share, extra_provider_slots = divmod(
+                    endpoint_slots,
+                    len(wave),
                 )
+                provider_limit_by_scope = {
+                    route.route_scope: max(
+                        1,
+                        base_provider_share
+                        + (1 if index < extra_provider_slots else 0),
+                    )
+                    for index, (route, _route_slice) in enumerate(wave)
+                }
                 outcomes_by_scope: dict[str, dict[str, Any]] = {}
                 if len(wave) > 1:
                     with ThreadPoolExecutor(
@@ -3592,7 +3607,7 @@ class LocalSidecar:
                                 route_deadline=route_deadline,
                                 route_time_slice_seconds=route_slice,
                                 provider_concurrency_limit=(
-                                    provider_concurrency_limit
+                                    provider_limit_by_scope[route.route_scope]
                                 ),
                                 execution_guard=route_guard,
                                 window_partition_aware=(
@@ -3627,7 +3642,7 @@ class LocalSidecar:
                             route_deadline=route_deadline,
                             route_time_slice_seconds=route_slice,
                             provider_concurrency_limit=(
-                                provider_concurrency_limit
+                                provider_limit_by_scope[route.route_scope]
                             ),
                             execution_guard=route_guard,
                             window_partition_aware=(
@@ -3742,7 +3757,7 @@ class LocalSidecar:
                 event_llm_time_budget_seconds("service_reconcile"),
             ),
             "route_time_slice_seconds": DURABLE_ROUTE_TIME_SLICE_SECONDS,
-            "durable_route_concurrency": DURABLE_ROUTE_CONCURRENCY,
+            "durable_route_concurrency": endpoint_llm_concurrency(),
             "workspace_route_cursor_persisted": True,
             "continuous_drain_recommended": bool(
                 deadline_deferred_workspace_ids
