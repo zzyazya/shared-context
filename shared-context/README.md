@@ -72,7 +72,7 @@ python -m pip install -e .
 
 Windows 一键安装要求 Python 3.11 或更高版本。脚本始终使用同一个 Python 解释器执行版本检查、`ensurepip`、项目与 `jsonschema / mcp / orjson` 依赖安装、依赖验证和后续 CLI；任一步失败都会立即停止，不会在缺依赖时继续注册 MCP 或启动服务。机器存在多套 Python 时可将 `SHARED_CONTEXT_PYTHON` 指向明确的 `python.exe`，无需手工逐个安装依赖。
 
-安装更新会在启动服务前校验 Progress 本机与中央控制库的最终 schema。schema 已是当前形态时不清理任何状态；只有精确校验返回 reset-required 才执行一次 clean cutover。成员机只重建本机派生状态；配置的 Broker URL 必须指向本机接口且端口与安装目标 `8766` 一致，安装器才会清理本机中央 Demo 状态。该流程不做 migration、双写或旧结构兼容，并保留 Identity、Device、Workspace 登记、LocalPolicies、运行配置、凭据和业务工作区文件。
+安装更新会在改动 Agent 配置或停止服务前，只读校验 Progress 本机中央控制库的最终 schema。schema 已是当前形态时继续安装；随后先认证停止 Broker / Sidecar，本机派生 schema 不兼容时才重建可派生状态。普通 `install_or_update` 没有中央删除能力：本机中央 schema 不兼容时会停止安装，中央、本机派生状态、运行中的服务以及 MCP / Hook 配置都保持原样。只有独立的显式中央重置流程才可能删除中央数据。成功安装仍按原有产品契约用团队默认配置刷新 shared-context 自己的运行配置，中央检查使用的正是刷新后将连接的地址；它不会修改 Agent 账号、模型参数或其它 MCP 配置。该流程不做 migration、双写或旧结构兼容，并保留 Identity、Device、Workspace 登记、LocalPolicies、凭据和业务工作区文件。
 
 或直接使用 CLI：
 

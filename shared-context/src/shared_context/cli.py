@@ -50,6 +50,10 @@ def main(argv: list[str] | None = None) -> int:
         result = run_dev_reset(args)
         print(json.dumps(to_plain(result), ensure_ascii=False, indent=2))
         return 0 if is_success_status(str(result.get("status", "ok"))) else 1
+    if is_dev_check_central_schema_command(args):
+        result = run_dev_check_central_schema(args)
+        print(json.dumps(to_plain(result), ensure_ascii=False, indent=2))
+        return 0 if is_success_status(str(result.get("status", "ok"))) else 1
     if is_dev_clean_cutover_command(args):
         result = run_dev_clean_cutover(args)
         print(json.dumps(to_plain(result), ensure_ascii=False, indent=2))
@@ -96,7 +100,7 @@ def cli_runtime_error_result(error: Exception) -> dict[str, Any]:
             "status": "reset_required",
             "reason": reason,
             "action": (
-                "scripts/windows/install_or_update.bat"
+                "preserve_central_and_request_operator_review"
                 if central_progress_reset
                 else "ctx dev reset --yes"
             ),
@@ -110,9 +114,9 @@ def cli_runtime_error_result(error: Exception) -> dict[str, Any]:
                 "business_workspace_files",
             ],
             "next_step": (
-                "Run install/update on the configured Broker machine; it "
-                "proves the local interface, port, home, and team home before "
-                "the conditional clean cutover."
+                "Automatic install/update preserves central data and will "
+                "stop on this mismatch. Back up and review the central state, "
+                "then choose an explicit migration or intentional reset."
                 if central_progress_reset
                 else (
                     "Reset disposable derived local state, restart the "
@@ -135,6 +139,13 @@ def is_dev_clean_cutover_command(args: argparse.Namespace) -> bool:
     return (
         getattr(args, "command", "") == "dev"
         and getattr(args, "dev_command", "") == "clean-cutover"
+    )
+
+
+def is_dev_check_central_schema_command(args: argparse.Namespace) -> bool:
+    return (
+        getattr(args, "command", "") == "dev"
+        and getattr(args, "dev_command", "") == "check-central-schema"
     )
 
 
@@ -180,29 +191,10 @@ def run_dev_clean_cutover(args: argparse.Namespace) -> dict[str, Any]:
         Path(args.home) if args.home else None,
         Path(args.team_home) if args.team_home else None,
     )
-    from .central.public_project_work import PublicProjectWorkStore
     from .plugin.public_project_work_progress.storage import (
         PublicProjectWorkProgressStore,
     )
 
-    reset_reasons: list[str] = []
-    try:
-        PublicProjectWorkProgressStore(paths)
-    except RuntimeError as exc:
-        reason = str(exc)
-        if reason != "public_project_work_progress_schema_reset_required":
-            raise
-        reset_reasons.append(reason)
-    central_reset_required = False
-    if args.include_central:
-        try:
-            PublicProjectWorkStore(paths)
-        except RuntimeError as exc:
-            reason = str(exc)
-            if reason != "public_project_work_control_schema_reset_required":
-                raise
-            reset_reasons.append(reason)
-            central_reset_required = True
     preserved = [
         "identity",
         "device",
@@ -212,30 +204,88 @@ def run_dev_clean_cutover(args: argparse.Namespace) -> dict[str, Any]:
         "credentials",
         "business_workspace_files",
     ]
+    reset_reasons: list[str] = []
+    try:
+        PublicProjectWorkProgressStore(paths)
+    except RuntimeError as exc:
+        reason = str(exc)
+        if reason != "public_project_work_progress_schema_reset_required":
+            raise
+        reset_reasons.append(reason)
     if not reset_reasons:
         return {
             "status": "ok",
             "clean_cutover_performed": False,
-            "checked_central": bool(args.include_central),
             "preserved": preserved,
         }
     reset_result = reset_dev_state(
         paths,
-        remove_central=central_reset_required,
+        remove_central=False,
         remove_mcp=False,
         clear_workspaces=False,
         workspace_path=Path.cwd(),
+        stop_all_local_services=True,
     )
     if not is_success_status(str(reset_result.get("status", ""))):
         return reset_result
     PublicProjectWorkProgressStore(paths)
-    if central_reset_required:
-        PublicProjectWorkStore(paths)
     return {
         "status": "ok",
         "clean_cutover_performed": True,
         "schema_reset_reasons": reset_reasons,
         "reset": reset_result,
+        "preserved": preserved,
+    }
+
+
+def run_dev_check_central_schema(args: argparse.Namespace) -> dict[str, Any]:
+    """Inspect the central Progress authority without touching either data plane."""
+
+    paths = ContextPaths(
+        Path(args.home) if args.home else None,
+        Path(args.team_home) if args.team_home else None,
+    )
+    from .central.public_project_work import assert_public_project_work_control_schema
+
+    preserved = [
+        "central_data",
+        "local_derived_state",
+        "identity",
+        "device",
+        "enabled_workspaces",
+        "local_policies",
+        "runtime_config",
+        "credentials",
+        "business_workspace_files",
+    ]
+    try:
+        assert_public_project_work_control_schema(paths)
+    except RuntimeError as exc:
+        reason = str(exc)
+        if reason == "public_project_work_control_schema_reset_required":
+            return {
+                "status": "reset_required",
+                "reason": "central_schema_requires_operator_action",
+                "schema_reset_reasons": [reason],
+                "checked_central": True,
+                "central_data_preserved": True,
+                "action": "preserve_central_and_request_operator_review",
+                "preserved": preserved,
+            }
+        if reason == "public_project_work_control_schema_check_retry_required":
+            return {
+                "status": "retryable",
+                "reason": reason,
+                "checked_central": True,
+                "central_data_preserved": True,
+                "action": "retry_install_when_central_schema_is_stable",
+                "preserved": preserved,
+            }
+        raise
+    return {
+        "status": "ok",
+        "checked_central": True,
+        "central_data_preserved": True,
         "preserved": preserved,
     }
 
@@ -247,11 +297,8 @@ def reset_preflight_safety_error(args: argparse.Namespace) -> dict[str, Any] | N
         return None
     paths = ContextPaths(Path(args.home) if args.home else None, Path(args.team_home) if args.team_home else None)
     targets = [paths.root]
-    include_central = bool(
-        getattr(args, "all", False)
-        or getattr(args, "include_central", False)
-    )
-    if include_central:
+    include_central_reset = bool(getattr(args, "all", False))
+    if include_central_reset:
         if not getattr(args, "allow_central_reset", False):
             return {
                 "status": "safety_error",
@@ -586,15 +633,9 @@ def build_parser() -> argparse.ArgumentParser:
     reset.add_argument("--workspace-path", default=".", help="Workspace whose .mcp.json should be cleaned when --remove-mcp is used")
     clean_cutover = dev_sub.add_parser("clean-cutover")
     clean_cutover.add_argument("--yes", action="store_true")
-    clean_cutover.add_argument(
-        "--include-central",
-        action="store_true",
-        help="Check and, only on exact schema rejection, reset central demo state",
-    )
-    clean_cutover.add_argument(
-        "--allow-central-reset",
-        action="store_true",
-        help="Required with --include-central to permit a conditional central reset",
+    dev_sub.add_parser(
+        "check-central-schema",
+        help="Inspect the local central progress schema without changing central or local state",
     )
     return parser
 
@@ -949,6 +990,7 @@ def reset_dev_state(
     remove_mcp: bool,
     clear_workspaces: bool,
     workspace_path: Path,
+    stop_all_local_services: bool = False,
 ) -> dict[str, Any]:
     for target in [paths.root, paths.team_root] if remove_central else [paths.root]:
         reason = unsafe_reset_target_reason(target)
@@ -956,7 +998,7 @@ def reset_dev_state(
             return {"status": "safety_error", "reason": reason, "target": str(target)}
     mcp_workspace_paths: list[Path] = []
     mcp_workspace_discovery: dict[str, Any] = {}
-    if remove_central:
+    if remove_central or stop_all_local_services:
         stop_result = stop_all(home=paths.root, team_home=paths.team_root)
     else:
         sidecar_stop = stop_service(

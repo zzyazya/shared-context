@@ -9,6 +9,7 @@ import re
 import shutil
 import sqlite3
 import secrets
+import tempfile
 import time
 import uuid
 from contextlib import closing, contextmanager
@@ -350,6 +351,77 @@ def _empty_public_project_work_query_result(
     }
 
 
+def assert_public_project_work_control_schema(
+    paths: ContextPaths,
+) -> None:
+    """Validate an existing central Progress store without creating or writing it."""
+
+    db_path = (
+        paths.team_root
+        / "transactions"
+        / "public-project-work-progress"
+        / "control.sqlite3"
+    )
+    _assert_public_project_work_control_schema_snapshot(db_path)
+
+
+def _assert_public_project_work_control_schema_path(db_path: Path) -> None:
+    assert_exact_runtime_sqlite_schema(
+        db_path,
+        table_columns=_PUBLIC_PROJECT_WORK_CONTROL_COLUMNS,
+        meta_table="control_meta",
+        schema_version=PUBLIC_PROJECT_WORK_CONTROL_SCHEMA,
+        reset_required_error=(
+            "public_project_work_control_schema_reset_required"
+        ),
+    )
+
+
+def _assert_public_project_work_control_schema_snapshot(db_path: Path) -> None:
+    """Inspect main DB + WAL from a stable temp snapshot, never the authority."""
+
+    if not db_path.is_file():
+        return
+    source_wal = Path(f"{db_path}-wal")
+    with tempfile.TemporaryDirectory(prefix="shared-context-schema-check-") as raw:
+        snapshot_root = Path(raw)
+        snapshot_db = snapshot_root / db_path.name
+        snapshot_wal = Path(f"{snapshot_db}-wal")
+        for _attempt in range(3):
+            try:
+                before = _sqlite_snapshot_signature(db_path, source_wal)
+                if before[0] is None:
+                    raise FileNotFoundError(db_path)
+                snapshot_db.unlink(missing_ok=True)
+                snapshot_wal.unlink(missing_ok=True)
+                shutil.copyfile(db_path, snapshot_db)
+                if before[1] is not None:
+                    shutil.copyfile(source_wal, snapshot_wal)
+                after = _sqlite_snapshot_signature(db_path, source_wal)
+            except OSError:
+                time.sleep(0.01)
+                continue
+            if before == after:
+                _assert_public_project_work_control_schema_path(snapshot_db)
+                return
+            time.sleep(0.01)
+    raise RuntimeError("public_project_work_control_schema_check_retry_required")
+
+
+def _sqlite_snapshot_signature(
+    db_path: Path,
+    wal_path: Path,
+) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
+    def signature(path: Path) -> tuple[int, int] | None:
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            return None
+        return (int(stat.st_size), int(stat.st_mtime_ns))
+
+    return signature(db_path), signature(wal_path)
+
+
 class PublicProjectWorkStore:
     """Single authoritative WAL store for the Progress product plane."""
 
@@ -362,15 +434,7 @@ class PublicProjectWorkStore:
         )
         self.db_path = self.root / "control.sqlite3"
         self.root.mkdir(parents=True, exist_ok=True)
-        assert_exact_runtime_sqlite_schema(
-            self.db_path,
-            table_columns=_PUBLIC_PROJECT_WORK_CONTROL_COLUMNS,
-            meta_table="control_meta",
-            schema_version=PUBLIC_PROJECT_WORK_CONTROL_SCHEMA,
-            reset_required_error=(
-                "public_project_work_control_schema_reset_required"
-            ),
-        )
+        _assert_public_project_work_control_schema_path(self.db_path)
         initialize_runtime_sqlite(
             self.db_path,
             schema_statements=_CONTROL_SCHEMA,
@@ -12514,4 +12578,5 @@ __all__ = [
     "PublicProjectWorkService",
     "PublicProjectWorkStaleError",
     "PublicProjectWorkStore",
+    "assert_public_project_work_control_schema",
 ]

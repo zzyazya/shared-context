@@ -6,9 +6,14 @@ import tomllib
 from contextlib import closing
 from pathlib import Path
 
+import pytest
+
 from shared_context.cli import cli_runtime_error_result, main as cli_main
 from shared_context.central.public_project_work import PublicProjectWorkStore
 from shared_context.contracts.paths import ContextPaths
+from shared_context.plugin.public_project_work_progress.storage import (
+    PublicProjectWorkProgressStore,
+)
 from shared_context.installer import (
     CODEX_ADDITIONAL_CONTEXT_LIMIT,
     CODEX_HOOK_DESCRIPTION,
@@ -947,7 +952,7 @@ def test_dev_reset_local_preserves_identity_policies_workspaces_unknown_files_an
     assert (team_home / "marker.txt").exists()
 
 
-def test_dev_clean_cutover_replaces_rejected_central_schema_and_preserves_local_facts(
+def test_dev_check_central_schema_reports_mismatch_without_deleting_it(
     tmp_path: Path,
     capsys,
 ) -> None:
@@ -955,31 +960,241 @@ def test_dev_clean_cutover_replaces_rejected_central_schema_and_preserves_local_
     team_home = tmp_path / "team-home"
     paths = ContextPaths(ctx_home, team_home)
     ctx_home.mkdir()
-    preserved = {
-        "identity.json": '{"user_id":"owner"}',
-        "device.json": '{"local_device_id":"endpoint"}',
-        "workspaces.json": '{"workspaces":[{"workspace_id":"demo"}]}',
-        "policies.local.json": '{"distill_enabled":true}',
-        "config.json": '{"central":{"url":"http://127.0.0.1:8766"}}',
-        "auth.json": '{"token":"keep"}',
-        "owner-note.txt": "keep",
-    }
-    for name, content in preserved.items():
-        (ctx_home / name).write_text(content, encoding="utf-8")
-    (ctx_home / "runtime" / "old-derived").mkdir(parents=True)
-    (ctx_home / "runtime" / "old-derived" / "marker.txt").write_text(
-        "old", encoding="utf-8"
-    )
+    (ctx_home / "local-marker.txt").write_text("keep-local", encoding="utf-8")
     current = PublicProjectWorkStore(paths)
-    (team_home / "old-central-marker.txt").write_text(
-        "old", encoding="utf-8"
-    )
+    central_marker = team_home / "central-marker.txt"
+    central_marker.write_text("keep", encoding="utf-8")
     with closing(sqlite3.connect(current.db_path)) as db:
         db.execute("DROP INDEX contributions_package_current")
         db.execute(
             "ALTER TABLE contributions DROP COLUMN source_occurred_at_epoch"
         )
         db.commit()
+    local_before = {
+        str(path.relative_to(ctx_home)): path.read_bytes()
+        for path in ctx_home.rglob("*")
+        if path.is_file()
+    }
+    central_before = {
+        str(path.relative_to(team_home)): path.read_bytes()
+        for path in team_home.rglob("*")
+        if path.is_file()
+    }
+
+    code = cli_main(
+        [
+            "--home",
+            str(ctx_home),
+            "--team-home",
+            str(team_home),
+            "dev",
+            "check-central-schema",
+        ]
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert payload["status"] == "reset_required"
+    assert payload["reason"] == "central_schema_requires_operator_action"
+    assert payload["schema_reset_reasons"] == [
+        "public_project_work_control_schema_reset_required"
+    ]
+    assert payload["central_data_preserved"] is True
+    assert {
+        str(path.relative_to(ctx_home)): path.read_bytes()
+        for path in ctx_home.rglob("*")
+        if path.is_file()
+    } == local_before
+    assert {
+        str(path.relative_to(team_home)): path.read_bytes()
+        for path in team_home.rglob("*")
+        if path.is_file()
+    } == central_before
+
+
+def test_central_schema_snapshot_reads_active_wal_without_touching_authority(
+    tmp_path: Path,
+    capsys,
+) -> None:
+    ctx_home = tmp_path / "ctx-home"
+    team_home = tmp_path / "team-home"
+    paths = ContextPaths(ctx_home, team_home)
+    current = PublicProjectWorkStore(paths)
+
+    with closing(sqlite3.connect(current.db_path)) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("DROP INDEX contributions_package_current")
+        writer.execute(
+            "ALTER TABLE contributions DROP COLUMN source_occurred_at_epoch"
+        )
+        writer.commit()
+        source_before = {
+            str(path.relative_to(team_home)): path.read_bytes()
+            for path in team_home.rglob("*")
+            if path.is_file()
+        }
+
+        code = cli_main(
+            [
+                "--home",
+                str(ctx_home),
+                "--team-home",
+                str(team_home),
+                "dev",
+                "check-central-schema",
+            ]
+        )
+
+        payload = json.loads(capsys.readouterr().out)
+        assert code == 1
+        assert payload["reason"] == "central_schema_requires_operator_action"
+        assert {
+            str(path.relative_to(team_home)): path.read_bytes()
+            for path in team_home.rglob("*")
+            if path.is_file()
+        } == source_before
+        with pytest.raises(
+            RuntimeError,
+            match="^public_project_work_control_schema_reset_required$",
+        ):
+            PublicProjectWorkStore(paths)
+
+
+def test_central_schema_snapshot_copy_failure_is_retryable_and_non_mutating(
+    tmp_path: Path,
+    capsys,
+    monkeypatch,
+) -> None:
+    ctx_home = tmp_path / "ctx-home"
+    team_home = tmp_path / "team-home"
+    paths = ContextPaths(ctx_home, team_home)
+    PublicProjectWorkStore(paths)
+    source_before = {
+        str(path.relative_to(team_home)): path.read_bytes()
+        for path in team_home.rglob("*")
+        if path.is_file()
+    }
+
+    def fail_copy(_source: Path, _target: Path) -> None:
+        raise PermissionError("source temporarily locked")
+
+    monkeypatch.setattr(
+        "shared_context.central.public_project_work.shutil.copyfile",
+        fail_copy,
+    )
+    code = cli_main(
+        [
+            "--home",
+            str(ctx_home),
+            "--team-home",
+            str(team_home),
+            "dev",
+            "check-central-schema",
+        ]
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert payload["status"] == "retryable"
+    assert (
+        payload["reason"]
+        == "public_project_work_control_schema_check_retry_required"
+    )
+    assert payload["central_data_preserved"] is True
+    assert {
+        str(path.relative_to(team_home)): path.read_bytes()
+        for path in team_home.rglob("*")
+        if path.is_file()
+    } == source_before
+
+
+def test_dev_check_central_schema_does_not_create_missing_store(
+    tmp_path: Path,
+    capsys,
+) -> None:
+    ctx_home = tmp_path / "ctx-home"
+    team_home = tmp_path / "team-home"
+
+    code = cli_main(
+        [
+            "--home",
+            str(ctx_home),
+            "--team-home",
+            str(team_home),
+            "dev",
+            "check-central-schema",
+        ]
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert payload["checked_central"] is True
+    assert not team_home.exists()
+
+
+def test_dev_check_central_schema_current_store_is_non_mutating(
+    tmp_path: Path,
+    capsys,
+) -> None:
+    ctx_home = tmp_path / "ctx-home"
+    team_home = tmp_path / "team-home"
+    paths = ContextPaths(ctx_home, team_home)
+    PublicProjectWorkStore(paths)
+    (team_home / "central-marker.txt").write_text("keep", encoding="utf-8")
+    central_before = {
+        str(path.relative_to(team_home)): path.read_bytes()
+        for path in team_home.rglob("*")
+        if path.is_file()
+    }
+
+    code = cli_main(
+        [
+            "--home",
+            str(ctx_home),
+            "--team-home",
+            str(team_home),
+            "dev",
+            "check-central-schema",
+        ]
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert payload["status"] == "ok"
+    assert payload["checked_central"] is True
+    assert payload["central_data_preserved"] is True
+    assert {
+        str(path.relative_to(team_home)): path.read_bytes()
+        for path in team_home.rglob("*")
+        if path.is_file()
+    } == central_before
+
+
+def test_dev_clean_cutover_rebuilds_only_stale_local_progress_state(
+    tmp_path: Path,
+    capsys,
+) -> None:
+    ctx_home = tmp_path / "ctx-home"
+    team_home = tmp_path / "team-home"
+    paths = ContextPaths(ctx_home, team_home)
+    PublicProjectWorkStore(paths)
+    local = PublicProjectWorkProgressStore(paths)
+    preserved = {
+        "identity.json": '{"user_id":"owner"}',
+        "workspaces.json": '{"workspaces":[{"workspace_id":"demo"}]}',
+        "config.json": '{"central":{"url":"http://127.0.0.1:8766"}}',
+    }
+    for name, content in preserved.items():
+        (ctx_home / name).write_text(content, encoding="utf-8")
+    (team_home / "central-marker.txt").write_text("keep", encoding="utf-8")
+    with closing(sqlite3.connect(local.db_path)) as db:
+        db.execute("CREATE TABLE obsolete_progress_state(value TEXT)")
+        db.commit()
+    central_before = {
+        str(path.relative_to(team_home)): path.read_bytes()
+        for path in team_home.rglob("*")
+        if path.is_file()
+    }
 
     code = cli_main(
         [
@@ -990,8 +1205,6 @@ def test_dev_clean_cutover_replaces_rejected_central_schema_and_preserves_local_
             "dev",
             "clean-cutover",
             "--yes",
-            "--include-central",
-            "--allow-central-reset",
         ]
     )
 
@@ -999,24 +1212,80 @@ def test_dev_clean_cutover_replaces_rejected_central_schema_and_preserves_local_
     assert code == 0
     assert payload["clean_cutover_performed"] is True
     assert payload["schema_reset_reasons"] == [
-        "public_project_work_control_schema_reset_required"
+        "public_project_work_progress_schema_reset_required"
     ]
-    assert payload["reset"]["removed_central"] is True
-    assert payload["reset"]["cleared_workspaces"] is False
+    assert payload["reset"]["removed_central"] is False
     for name, content in preserved.items():
         assert (ctx_home / name).read_text(encoding="utf-8") == content
-    assert not (ctx_home / "runtime" / "old-derived").exists()
-    assert not (team_home / "old-central-marker.txt").exists()
-    rebuilt = PublicProjectWorkStore(paths)
+    assert {
+        str(path.relative_to(team_home)): path.read_bytes()
+        for path in team_home.rglob("*")
+        if path.is_file()
+    } == central_before
+    rebuilt = PublicProjectWorkProgressStore(paths)
     with closing(sqlite3.connect(rebuilt.db_path)) as db:
-        columns = {
-            str(row[1])
-            for row in db.execute("PRAGMA table_info(contributions)")
+        assert db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            ("obsolete_progress_state",),
+        ).fetchone() is None
+
+
+def test_dev_clean_cutover_stops_broker_and_sidecar_before_runtime_reset(
+    tmp_path: Path,
+    capsys,
+    monkeypatch,
+) -> None:
+    ctx_home = tmp_path / "ctx-home"
+    team_home = tmp_path / "team-home"
+    paths = ContextPaths(ctx_home, team_home)
+    local = PublicProjectWorkProgressStore(paths)
+    with closing(sqlite3.connect(local.db_path)) as db:
+        db.execute("CREATE TABLE obsolete_progress_state(value TEXT)")
+        db.commit()
+    broker_record = paths.runtime / "services" / "broker.json"
+    broker_record.parent.mkdir(parents=True, exist_ok=True)
+    broker_record.write_text('{"mode":"broker"}', encoding="utf-8")
+    stop_calls: list[tuple[Path, Path]] = []
+
+    def stop_all_services(*, home: Path, team_home: Path) -> dict[str, object]:
+        assert broker_record.exists()
+        stop_calls.append((Path(home), Path(team_home)))
+        return {
+            "status": "ok",
+            "services": [
+                {"status": "stopped", "mode": "sidecar"},
+                {"status": "stopped", "mode": "broker"},
+            ],
         }
-    assert "source_occurred_at_epoch" in columns
+
+    monkeypatch.setattr("shared_context.cli.stop_all", stop_all_services)
+    monkeypatch.setattr(
+        "shared_context.cli.stop_service",
+        lambda *_args, **_kwargs: pytest.fail(
+            "clean-cutover must not stop only the Sidecar"
+        ),
+    )
+
+    code = cli_main(
+        [
+            "--home",
+            str(ctx_home),
+            "--team-home",
+            str(team_home),
+            "dev",
+            "clean-cutover",
+            "--yes",
+        ]
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert payload["clean_cutover_performed"] is True
+    assert stop_calls == [(ctx_home, team_home)]
+    assert not broker_record.exists()
 
 
-def test_dev_clean_cutover_is_a_noop_for_current_schemas(
+def test_dev_clean_cutover_is_a_noop_for_current_local_schema(
     tmp_path: Path,
     capsys,
 ) -> None:
@@ -1024,6 +1293,7 @@ def test_dev_clean_cutover_is_a_noop_for_current_schemas(
     team_home = tmp_path / "team-home"
     paths = ContextPaths(ctx_home, team_home)
     PublicProjectWorkStore(paths)
+    PublicProjectWorkProgressStore(paths)
     ctx_home.mkdir(parents=True, exist_ok=True)
     local_marker = ctx_home / "owner-note.txt"
     central_marker = team_home / "current-central-marker.txt"
@@ -1039,8 +1309,6 @@ def test_dev_clean_cutover_is_a_noop_for_current_schemas(
             "dev",
             "clean-cutover",
             "--yes",
-            "--include-central",
-            "--allow-central-reset",
         ]
     )
 
@@ -1051,16 +1319,14 @@ def test_dev_clean_cutover_is_a_noop_for_current_schemas(
     assert central_marker.read_text(encoding="utf-8") == "keep"
 
 
-def test_central_progress_schema_error_points_to_the_proven_install_flow() -> None:
+def test_central_progress_schema_error_requires_preserving_operator_review() -> None:
     result = cli_runtime_error_result(
         RuntimeError("public_project_work_control_schema_reset_required")
     )
 
     assert result["status"] == "reset_required"
-    assert result["action"] == "scripts/windows/install_or_update.bat"
-    assert "proves the local interface, port, home, and team home" in result[
-        "next_step"
-    ]
+    assert result["action"] == "preserve_central_and_request_operator_review"
+    assert "Automatic install/update preserves central data" in result["next_step"]
 
 
 def test_dev_reset_refuses_user_home_before_creating_state(tmp_path: Path, monkeypatch) -> None:

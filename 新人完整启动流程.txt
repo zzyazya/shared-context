@@ -27,12 +27,12 @@ shared-context 是团队共享上下文与能力推荐插件。
 
 | 文件 | 产品同事怎么理解 | 什么时候点 |
 |---|---|---|
-| install_or_update.bat | 一键安装 / 更新 shared-context，并注册 Cursor / Codex / Claude Code 的 MCP；默认启动本机 Sidecar，只有中央服地址指向本机时才启动中央 Broker | 第一次使用、代码更新后、MCP 配置可能坏了时 |
+| install_or_update.bat | 一键安装 / 更新 shared-context，并注册 Cursor / Codex / Claude Code 的 MCP；默认启动本机 Sidecar，只有中央服地址指向本机时才启动中央 Broker；安装过程永不自动删除中央数据 | 第一次使用、代码更新后、MCP 配置可能坏了时 |
 | start_services.bat | 自动启动后台服务：中央服机器启动 Broker + Sidecar，普通成员机器只启动 Sidecar | 安装后服务没起来、重启电脑后要继续试用时 |
 | stop_services.bat | 自动停止后台服务：中央服机器停止 Broker + Sidecar，普通成员机器只停止本机 Sidecar | 测试结束、想手动关掉 shared-context 后台服务时 |
 | check_status.bat | 检查当前状态：服务是否启动、身份是否存在、工作区是否启用、中央服配置是否正常 | Agent 没反应、资源加载失败、想确认环境是否健康时 |
 | enable_workspace.bat | 启用一个项目工作区；双击后粘贴项目目录，如果没填 user_id 会继续提示填写 | Agent 里首次 @shared-context 没有自动完成启用时，作为备用入口 |
-| reset_local_state.bat | 停止本机 Sidecar，并只清理本机 shared-context 状态：身份、工作区记录、缓存、队列等；不清中央服资源，不移除 MCP 注册 | 想重新做本机初始化，但不想影响团队资源和 MCP 注册时 |
+| reset_local_state.bat | 停止本机 Sidecar，并只清理本机可重建的缓存、运行态、队列和派生索引；保留身份、工作区登记、配置和凭据，不清中央服资源，不移除 MCP 注册 | 想重建本机派生状态，但不想影响团队资源、工作区登记和 MCP 注册时 |
 | reset_all.bat | 自动判断清理范围：中央服机器会做中央服全量重置；普通成员机器会降级为本机重置 + 移除 MCP 注册，不会停止或清理远端中央服 | 做产品冒烟测试、想从“刚装过之前”回到接近空白状态时 |
 
 中央服文件默认不放在仓库目录里，而是在当前 Windows 用户目录：
@@ -114,6 +114,8 @@ user_id 当前规则：
   5. 注册 Claude Code 当前工作区 MCP 配置。
   6. 默认启动本机 owner Sidecar；如果这台机器就是团队配置里的中央服地址，则同时启动中央 Broker。
   7. 执行基础健康检查。
+
+安装脚本会在停止服务、更新运行配置或写入 MCP / Hook 前，只读检查团队项目配置指向的本机中央服 schema，但不存在中央删除能力。如果中央 schema 与当前代码不兼容，安装会明确停止，中央和本机状态、原服务、Agent 配置都保持原样，必须由负责人备份和评估后另行处理。正常安装仍会按团队项目配置刷新 shared-context 自己的中央地址、token 和 LLM budget；不会修改 Codex / Cursor / Claude 的账号、模型参数或其它 MCP 配置。
 
 一般新人直接双击 install_or_update.bat 即可。
 
@@ -361,6 +363,8 @@ Agent 应该先说明要发布的资源、可见范围和风险边界，再继�
   双击 reset_local_state.bat。
 
 这会停止本机 Sidecar，并只清理本机 shared-context 状态；不修改你的业务项目文件，不移除 MCP 注册，也不清中央服资源。
+
+如果还要同时加载最新代码、刷新 shared-context 自己的 MCP / Hook 并重启后台服务，接着双击 install_or_update.bat。正常安装完成后再完整退出并重新打开 Agent，使已经打开的 MCP 会话加载新配置。这个组合保留中央数据；若本机中央 schema 不兼容，安装会在任何服务或 Agent 配置变更前停止，等待负责人处理。
 
 如果是产品冒烟测试，想回到接近空白状态重新测：
 

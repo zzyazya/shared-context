@@ -150,8 +150,8 @@ def test_windows_powershell_shortcuts_call_current_cli_contract(
     )
     assert f"--home {isolated_home}" in clean_cutover
     assert f"--team-home {isolated_team_home}" in clean_cutover
-    assert "--include-central" not in clean_cutover
     assert "--allow-central-reset" not in clean_cutover
+    assert not any("dev check-central-schema" in line for line in install)
     health = next(
         line
         for line in install
@@ -181,9 +181,12 @@ def test_windows_powershell_shortcuts_call_current_cli_contract(
     )
     clean_cutover_index = install.index(clean_cutover)
     assert (
-        max(stop_sidecar, stop_broker)
-        < install_package
+        install_package
+        < min(stop_sidecar, stop_broker)
+        <= max(stop_sidecar, stop_broker)
         < clean_cutover_index
+        < install.index(config_init)
+        < install.index(mcp_install)
         < start_sidecar
     )
     assert not any(" dev reset " in f" {line} " for line in install)
@@ -265,6 +268,7 @@ def test_install_stops_immediately_when_dependency_install_fails(
     )
     calls = log.read_text(encoding="utf-8").splitlines()
     assert any("-m pip install" in line for line in calls)
+    assert not any("service stop" in line for line in calls)
     assert not any(
         "shared_context.cli" in line and "config init" in line
         for line in calls
@@ -322,7 +326,7 @@ def _write_reset_fixture(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows install clean-cutover contract")
-def test_install_allows_central_clean_cutover_only_for_its_exact_local_target(
+def test_install_separates_read_only_central_check_from_local_cutover(
     tmp_path: Path,
 ) -> None:
     home, team_home, workspace, env, log = _write_reset_fixture(
@@ -353,21 +357,84 @@ def test_install_allows_central_clean_cutover_only_for_its_exact_local_target(
     calls = [
         line.strip() for line in log.read_text(encoding="utf-8").splitlines()
     ]
+    central_check = next(
+        line for line in calls if "dev check-central-schema" in line
+    )
     clean_cutover = next(
         line for line in calls if "dev clean-cutover --yes" in line
     )
-    assert f"--home {home}" in clean_cutover
-    assert f"--team-home {team_home}" in clean_cutover
-    assert "--include-central" in clean_cutover
-    assert "--allow-central-reset" in clean_cutover
+    for command in (central_check, clean_cutover):
+        assert f"--home {home}" in command
+        assert f"--team-home {team_home}" in command
+        assert "--allow-central-reset" not in command
+    stop_indices = [
+        index
+        for index, line in enumerate(calls)
+        if "service stop sidecar" in line or "service stop broker" in line
+    ]
+    assert calls.index(central_check) < min(stop_indices)
+    assert max(stop_indices) < calls.index(clean_cutover)
     assert (
-        "Clean cutover proof: local Broker http://127.0.0.1:8766"
+        "Central schema check: local Broker http://127.0.0.1:8766"
         in completed.stdout
     )
+    assert "Central data will be preserved" in completed.stdout
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows install clean-cutover contract")
-def test_install_refuses_local_central_reset_when_configured_port_differs(
+def test_install_central_schema_failure_preserves_agent_config_and_services(
+    tmp_path: Path,
+) -> None:
+    _home, _team_home, workspace, env, log = _write_reset_fixture(
+        tmp_path,
+        central_url="http://127.0.0.1:8766",
+        record_port=None,
+    )
+    shim_python = tmp_path / "shim" / "python.cmd"
+    shim_python.write_text(
+        "@echo off\r\n"
+        ">>\"%SHARED_CONTEXT_SHORTCUT_LOG%\" echo %*\r\n"
+        "echo %* | %SystemRoot%\\System32\\findstr.exe /C:\"dev check-central-schema\" >nul\r\n"
+        "if not errorlevel 1 exit /b 42\r\n"
+        "exit /b 0\r\n",
+        encoding="utf-8",
+    )
+
+    completed = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(WINDOWS_SCRIPTS / "install_or_update.ps1"),
+            "-WorkspacePath",
+            str(workspace),
+        ],
+        cwd=ROOT,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    calls = [
+        line.strip() for line in log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert completed.returncode != 0
+    assert any("-m pip install" in line for line in calls)
+    assert any("dev check-central-schema" in line for line in calls)
+    assert not any("dev clean-cutover" in line for line in calls)
+    assert not any("service stop" in line for line in calls)
+    assert not any("config init" in line for line in calls)
+    assert not any("mcp install" in line for line in calls)
+    assert not any("service start" in line for line in calls)
+    assert not any(line.endswith(" health") for line in calls)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows install clean-cutover contract")
+def test_install_refuses_local_central_check_when_configured_port_differs(
     tmp_path: Path,
 ) -> None:
     _home, _team_home, workspace, env, log = _write_reset_fixture(
@@ -399,9 +466,10 @@ def test_install_refuses_local_central_reset_when_configured_port_differs(
         line.strip() for line in log.read_text(encoding="utf-8").splitlines()
     ]
     assert completed.returncode != 0
-    assert "does not match the install target 8766" in (
+    assert "Refuse central schema check" in (
         completed.stdout + completed.stderr
     )
+    assert not any("dev check-central-schema" in line for line in calls)
     assert not any("dev clean-cutover" in line for line in calls)
     assert not any("service start broker" in line for line in calls)
 

@@ -355,7 +355,7 @@ Catalog 编排是另一条显式链：Collector 只签发 Current Turn、Convers
 | 分享 | Route 3 正式卡默认进入 owner-team Handbook；`distill_enabled=false` 统一关闭非 owner 消费。卡片引用的 Artifact 仍独立授权，绝不随卡片自动共享正文。 |
 | 搜索索引 | Generic、Design、中央 Handbook 与本机 Handbook 都是派生状态；请求只读当前 generation/index，缺失时 fail-closed，由启动或 maintenance 重建。 |
 | 删除 | 普通删除先 fail-closed 失效搜索、grant 与关系，再通过 durable command、purge proof 和 ack 收敛。`delete_evidence` 固定为本机全量只读 CAS、中央 canonical 全量 CAS 并持久化计划；所有受影响卡的 manifest、head、revision access、目录、feed、搜索指针与 receipts 进入同一个 WAL commit，在单一 control transaction 中一次发布，任一卡冲突时零卡改变。Generated purge / canonical control 生效后，中央必须物理删除 `indexes/user-handbook/state.json` 与全部 generations，成功后才能写 `central_content_purge=completed`；删除失败保持 retryable。Handbook rebuild 与 purge 共用全局锁，不能在 purge 后写回旧 generation。中央提交后才下发 purge directive，最后由各 endpoint 删除本机 Ledger；中央冲突不能先删本机 Evidence。任何删除都不能把“已受理”冒充所有离线 endpoint 已物理删除。 |
-| 状态维护 | 当前 clean-cutover、代码更新和黑盒验收均保留 Workspace、本地 Assist authority、Receipt、Lease 与中央事实，不把状态清空作为升级或验证步骤。需要加载新代码时只对精确识别的进程执行受管重启；任何破坏性维护都不属于本轮产品验收链路。 |
+| 状态维护 | 当前 clean-cutover、代码更新和黑盒验收均保留 Workspace、本地 Assist authority、Receipt、Lease 与中央事实，不把中央状态清空作为升级或验证步骤。普通 `install_or_update` 先通过独立只读命令检查本机中央 schema，成功后认证停止 Broker / Sidecar，再运行只能重建本机派生状态的 clean-cutover；两条命令都不存在中央 reset 参数或分支。不兼容时中央与本机状态零改变、安装失败可见、原服务和 Agent MCP / Hook 配置保持不动，只有独立显式维护流程可以取得中央删除权限。安装继续以团队项目配置为 shared-context 运行配置 authority，检查与覆盖后重启使用同一中央地址；Host 账号、模型参数和其它 MCP 不在其写入边界。 |
 
 ## 6. Route 边界
 
