@@ -16,6 +16,7 @@ from shared_context.plugin.assist_runtime.domain import (
     ModeTargets,
     ProjectContextGuardModePayload,
     PublicWorkPulseCursorPayload,
+    PublicWorkQueryBaseline,
 )
 from shared_context.plugin.assist_runtime.ports.consumption import UsagePorts
 from shared_context.plugin.assist_runtime.profiles.consumption_profiles import (
@@ -69,6 +70,7 @@ def _kernel(failing_route_scope: str) -> ConsumptionKernel:
     return ConsumptionKernel(
         UsagePorts(
             recall=unused,  # type: ignore[arg-type]
+            design_subjects=unused,  # type: ignore[arg-type]
             exact_read=unused,  # type: ignore[arg-type]
             handbook=unused,  # type: ignore[arg-type]
             progress=unused,  # type: ignore[arg-type]
@@ -92,6 +94,7 @@ def _binding(binding_id: str, route_scope: str) -> EvidenceBinding:
             goal_fingerprint=sha256_text("goal"),
             planned_actions_fingerprint=sha256_text("actions"),
             output_target_fingerprint=sha256_text("output"),
+            required_subjects_fingerprint=sha256_text("[]"),
             task_phase="implement",
         ),
         source_applicability=BindingSourceApplicability(),
@@ -149,9 +152,16 @@ def _aggregate() -> AssistTaskAggregate:
         payload=PublicWorkPulseCursorPayload(
             project_id=base.project_id,
             role_view="member",
-            focus_workstream_ids=(),
-            focus_feature_ids=(),
-            focus_work_package_ids=("wp_adapter_failure",),
+            query_baseline=PublicWorkQueryBaseline.create(
+                query="wp_adapter_failure",
+                analysis_kind="none",
+                result_extent="bounded",
+                max_total_items=3,
+                page_size=3,
+                focus_workstream_ids=(),
+                focus_feature_ids=(),
+                focus_work_package_ids=("wp_adapter_failure",),
+            ),
             known_work_view_token=None,
             last_delivered_fingerprint="",
             work_item_binding_ids=(work.binding_id,),

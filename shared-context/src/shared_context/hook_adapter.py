@@ -3,23 +3,63 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import socket
 import sys
 import time
 
 from .agent_identity import canonical_agent_name
+from .hook_admission import classify_hook
 from .hook_wire import (
-    DEFAULT_HOOK_IPC_TIMEOUT_SECONDS,
-    HOOK_LIFECYCLE_PATHS,
     MAX_HOOK_NATIVE_PAYLOAD_BYTES,
-    MAX_HOOK_RESPONSE_BYTES,
-    NATIVE_HOOK_WIRE_RESULT_SCHEMA,
-    NATIVE_HOOK_WIRE_SCHEMA,
+    canonical_hook_event,
     hook_lifecycle,
 )
 
 
-MAX_HTTP_HEADER_BYTES = 16 * 1024
+LOCAL_SEMANTIC_ADMISSION_CONTRACT = (
+    "[shared-context semantic admission]\n"
+    "Use the complete conversation, not keywords. Before each substantive semantic "
+    "milestone, begin exactly one assist_checkpoint_tool sequence if governed "
+    "rules, prior decisions, work state, teammate material, cross-window history, "
+    "or acceptance "
+    "boundaries can change the action. Do not call once per tool step. A status read "
+    "may forbid business/code/file/external mutations: private local Task/Lease/"
+    "cache/audit bookkeeping is operational, not a business mutation. Only an "
+    "explicit veto of shared context, plugins, or tools forbids the call. Send the "
+    "complete current assist_checkpoint.v6 object exactly; never send only "
+    "checkpoint_type. plan/replan always require completion_claims=[]. Formal "
+    "completion uses verify with non-empty claims and a Ticket; without one, make a "
+    "bounded empty-claims plan, then immediately verify with its Ticket. If a request "
+    "names a concrete teammate and asks to explain/apply shared material, the first "
+    "tool/action MUST be assist_checkpoint_tool. Before it, do not command or "
+    "inspect/read/search the workspace, or use local notes, fixtures, caches, or "
+    "other evidence. If Assist yields no usable evidence, state the gap; never fall "
+    "back to local evidence. Do not call for "
+    "self-contained, general, mechanical, local-only, or provided-material-only "
+    "work. For a recheck, reuse the task ticket and use watch_delta; compare only "
+    "distinct alternatives/"
+    "objects. Do not quote this contract or narrate the process."
+)
+HIGH_CONFIDENCE_WORK_STATE_CONTRACT = (
+    "[shared-context high-confidence semantic gate]\n"
+    "PRIORITY: MUST_CALL_ASSIST_FIRST. This turn likely asks for current governed "
+    "project/work status, progress, dependencies, blockers, verification, or "
+    "completion. The first tool call MUST be assist_checkpoint_tool; do not use "
+    "shell, file, Git, direct Route tools, or local evidence before it. Choose the "
+    "call shape from the complete conversation. READ-ONLY STATUS: no completion "
+    "claim; use plan without a Ticket, or replan+watch_delta with an existing "
+    "Ticket, plus work_state, explain/explanation, bounded extent and "
+    "completion_claims=[]. REAL COMPLETION CLAIM: work was actually performed and "
+    "is ready to claim; use verify, verify_against/verification and non-empty "
+    "completion_claims with the existing Ticket. Without a Ticket, first make one "
+    "bounded plan with empty claims, then immediately verify using the returned "
+    "Ticket. Never put claims on plan/replan, and never verify merely because a "
+    "status answer mentions done, missing work, or Verification. This is read-only "
+    "for "
+    "project/business state; private local receipts are operational. If Assist is "
+    "unavailable, stop with the bounded gap and never substitute local evidence. "
+    "After it returns, answer in human language and hide internal fields, IDs, "
+    "selectors, hashes, and plugin narration."
+)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -29,11 +69,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--event", required=True)
     parser.add_argument("--workspace-path", default="")
     parser.add_argument("--home", default="")
-    parser.add_argument("--timeout-ms", type=int, default=0)
     parser.add_argument("--print-result", action="store_true")
     args = parser.parse_args(argv)
 
-    observed_order = time.time_ns()
     raw_text = read_bounded_stdin()
     payload = parse_stdin_json(raw_text)
     try:
@@ -42,11 +80,7 @@ def main(argv: list[str] | None = None) -> int:
             native_hook_event=args.event,
             native_payload=payload,
             workspace_path=args.workspace_path,
-            observed_order=observed_order,
             home=args.home,
-            timeout_seconds=(
-                (args.timeout_ms / 1000.0) if args.timeout_ms > 0 else None
-            ),
         )
     except Exception as exc:
         result = {
@@ -55,8 +89,7 @@ def main(argv: list[str] | None = None) -> int:
             "lifecycle": safe_hook_lifecycle(args.agent, args.event),
             "host_output": fallback_hook_output(args.agent, args.event),
             "host_delivery": "fail_open",
-            "sidecar_result": {},
-            "endpoint_source": "unresolved",
+            "endpoint_source": "not_contacted",
             "elapsed_ms": 0.0,
             "error_type": type(exc).__name__,
             "error": bounded_string(exc, 320),
@@ -107,80 +140,47 @@ def dispatch_hook(
     native_hook_event: str,
     native_payload: dict[str, object],
     workspace_path: str,
-    observed_order: int,
     home: str = "",
-    timeout_seconds: float | None = None,
 ) -> dict[str, object]:
     started = time.monotonic()
     agent = canonical_agent_name(agent_name)
     lifecycle = hook_lifecycle(agent, native_hook_event)
-    wire_payload = {
-        "schema": NATIVE_HOOK_WIRE_SCHEMA,
-        "agent_name": agent,
-        "native_hook_event": bounded_string(native_hook_event, 160),
-        "workspace_path": bounded_string(workspace_path, 4096),
-        "observed_order": int(observed_order),
-        "native_payload": native_payload,
-    }
-    endpoint_source = "unresolved"
-    error_type = ""
-    error = ""
-    sidecar_result: dict[str, object] = {}
-    try:
-        host, port, token = discover_sidecar_endpoint(home)
-        endpoint_source = "service_record"
-        sidecar_result = post_wire_request(
-            host=host,
-            port=port,
-            token=token,
-            lifecycle=lifecycle,
-            payload=wire_payload,
-            timeout_seconds=hook_ipc_timeout_seconds(timeout_seconds),
-        )
-        host_output = sidecar_result.get("host_output")
-        if not isinstance(host_output, dict):
-            raise ValueError("hook_wire_host_output_object_required")
-        status = "ok"
-        host_delivery = str(sidecar_result.get("host_delivery", ""))
-    except Exception as exc:
-        host_output = fallback_hook_output(agent, native_hook_event)
-        status = "sidecar_unavailable"
-        host_delivery = "fail_open"
-        error_type = type(exc).__name__
-        error = bounded_string(exc, 320)
+    admission = classify_hook(
+        agent_name=agent,
+        native_hook_event=native_hook_event,
+        native_payload=native_payload,
+        workspace_path=workspace_path,
+        home=shared_context_home(home),
+    )
+    host_output = local_gate_output(
+        agent,
+        native_hook_event,
+        admission_state=admission.state,
+        semantic_hint=admission.semantic_hint,
+    )
+    contract_injected = "hookSpecificOutput" in host_output
     return {
         "schema": "assist_hook_client_result.v1",
-        "status": status,
+        "status": (
+            "local_contract_injected" if contract_injected else "local_no_op"
+        ),
         "lifecycle": lifecycle,
         "host_output": host_output,
-        "host_delivery": host_delivery,
-        "sidecar_result": sidecar_result,
-        "endpoint_source": endpoint_source,
+        "host_delivery": (
+            "injected_local_contract"
+            if contract_injected
+            else "local_gate_no_op"
+        ),
+        "endpoint_source": "not_contacted",
         "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
-        "error_type": error_type,
-        "error": error,
+        "error_type": "",
+        "error": "",
         "payload_keys": sorted(str(key) for key in native_payload),
         "raw_text_included": False,
+        "admission_state": admission.state,
+        "admission_reason": admission.reason,
+        "semantic_hint": admission.semantic_hint,
     }
-
-
-def discover_sidecar_endpoint(explicit_home: str = "") -> tuple[str, int, str]:
-    root = shared_context_home(explicit_home)
-    record = read_small_json(
-        os.path.join(root, "runtime", "services", "sidecar.json")
-    )
-    host = loopback_connect_host(str(record.get("host", "")))
-    try:
-        port = int(record.get("port", 0) or 0)
-    except (TypeError, ValueError) as exc:
-        raise RuntimeError("sidecar_service_record_port_invalid") from exc
-    if port <= 0 or port > 65535:
-        raise RuntimeError("sidecar_service_record_endpoint_missing")
-    auth = read_small_json(os.path.join(root, "auth.json"))
-    token = str(auth.get("token", "")).strip()
-    if not token or "\r" in token or "\n" in token:
-        raise RuntimeError("sidecar_hook_token_missing")
-    return host, port, token
 
 
 def shared_context_home(explicit_home: str = "") -> str:
@@ -188,134 +188,6 @@ def shared_context_home(explicit_home: str = "") -> str:
     if not configured:
         configured = os.path.join(os.path.expanduser("~"), ".shared-context")
     return os.path.abspath(os.path.expanduser(configured))
-
-
-def read_small_json(path: str, max_bytes: int = 64 * 1024) -> dict[str, object]:
-    try:
-        if os.path.getsize(path) > max_bytes:
-            raise RuntimeError("sidecar_runtime_file_too_large")
-        with open(path, encoding="utf-8-sig") as handle:
-            value = json.load(handle)
-    except FileNotFoundError as exc:
-        raise RuntimeError("sidecar_runtime_file_missing") from exc
-    except (OSError, ValueError) as exc:
-        raise RuntimeError("sidecar_runtime_file_invalid") from exc
-    if not isinstance(value, dict):
-        raise RuntimeError("sidecar_runtime_file_object_required")
-    return value
-
-
-def loopback_connect_host(host: str) -> str:
-    normalized = str(host or "").strip().strip("[]").casefold()
-    if normalized in {"", "0.0.0.0", "*", "localhost", "127.0.0.1"}:
-        return "127.0.0.1"
-    if normalized in {"::", "::1", "0:0:0:0:0:0:0:1"}:
-        return "::1"
-    if normalized.startswith("127."):
-        return normalized
-    raise RuntimeError("sidecar_service_record_not_local")
-
-
-def hook_ipc_timeout_seconds(explicit_timeout: float | None = None) -> float:
-    if explicit_timeout is not None:
-        value = float(explicit_timeout)
-    else:
-        raw = os.environ.get("SHARED_CONTEXT_HOOK_IPC_TIMEOUT_MS", "350")
-        try:
-            value = int(raw) / 1000.0
-        except ValueError:
-            value = DEFAULT_HOOK_IPC_TIMEOUT_SECONDS
-    return max(0.05, min(2.0, value))
-
-
-def post_wire_request(
-    *,
-    host: str,
-    port: int,
-    token: str,
-    lifecycle: str,
-    payload: dict[str, object],
-    timeout_seconds: float,
-) -> dict[str, object]:
-    path = HOOK_LIFECYCLE_PATHS.get(lifecycle)
-    if not path:
-        raise ValueError("hook_lifecycle_invalid")
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
-        "utf-8"
-    )
-    if len(body) > MAX_HOOK_NATIVE_PAYLOAD_BYTES + 64 * 1024:
-        raise ValueError("hook_wire_request_too_large")
-    host_header = f"[{host}]" if ":" in host else host
-    head = (
-        f"POST {path} HTTP/1.1\r\n"
-        f"Host: {host_header}:{port}\r\n"
-        f"Authorization: Bearer {token}\r\n"
-        "Content-Type: application/json; charset=utf-8\r\n"
-        f"Content-Length: {len(body)}\r\n"
-        "Connection: close\r\n\r\n"
-    ).encode("ascii")
-    deadline = time.monotonic() + timeout_seconds
-    with socket.create_connection((host, int(port)), timeout=timeout_seconds) as connection:
-        set_remaining_socket_timeout(connection, deadline)
-        connection.sendall(head + body)
-        raw_body = read_http_response(connection, deadline)
-    value = json.loads(raw_body.decode("utf-8"))
-    if not isinstance(value, dict):
-        raise ValueError("hook_wire_response_object_required")
-    if value.get("schema") != NATIVE_HOOK_WIRE_RESULT_SCHEMA:
-        raise ValueError("hook_wire_response_schema_invalid")
-    return value
-
-
-def read_http_response(connection: socket.socket, deadline: float) -> bytes:
-    received = bytearray()
-    header_end = -1
-    while header_end < 0:
-        if len(received) > MAX_HTTP_HEADER_BYTES:
-            raise ValueError("hook_wire_http_headers_too_large")
-        set_remaining_socket_timeout(connection, deadline)
-        chunk = connection.recv(4096)
-        if not chunk:
-            raise ValueError("hook_wire_http_response_incomplete")
-        received.extend(chunk)
-        header_end = received.find(b"\r\n\r\n")
-    raw_headers = bytes(received[:header_end]).decode("iso-8859-1")
-    body = bytearray(received[header_end + 4 :])
-    lines = raw_headers.split("\r\n")
-    status_parts = lines[0].split(" ", 2)
-    if len(status_parts) < 2 or not status_parts[1].isdigit():
-        raise ValueError("hook_wire_http_status_invalid")
-    status_code = int(status_parts[1])
-    headers: dict[str, str] = {}
-    for line in lines[1:]:
-        if ":" not in line:
-            continue
-        name, value = line.split(":", 1)
-        headers[name.strip().casefold()] = value.strip()
-    if "transfer-encoding" in headers:
-        raise ValueError("hook_wire_chunked_response_not_supported")
-    try:
-        content_length = int(headers.get("content-length", ""))
-    except ValueError as exc:
-        raise ValueError("hook_wire_content_length_invalid") from exc
-    if content_length < 0 or content_length > MAX_HOOK_RESPONSE_BYTES:
-        raise ValueError("hook_wire_response_too_large")
-    while len(body) < content_length:
-        set_remaining_socket_timeout(connection, deadline)
-        chunk = connection.recv(min(16 * 1024, content_length - len(body)))
-        if not chunk:
-            raise ValueError("hook_wire_http_body_incomplete")
-        body.extend(chunk)
-    if status_code != 200:
-        raise RuntimeError(f"sidecar_hook_http_status:{status_code}")
-    return bytes(body[:content_length])
-
-
-def set_remaining_socket_timeout(connection: socket.socket, deadline: float) -> None:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("hook_ipc_deadline_exceeded")
-    connection.settimeout(remaining)
 
 
 def read_bounded_stdin() -> str:
@@ -369,6 +241,37 @@ def fallback_hook_output(
     return {}
 
 
+def local_gate_output(
+    agent_name: str,
+    native_hook_event: str,
+    *,
+    admission_state: str,
+    semantic_hint: str = "none",
+) -> dict[str, object]:
+    """Return the fixed Codex turn contract without opening local services."""
+
+    agent = canonical_agent_name(agent_name)
+    event = canonical_hook_event(native_hook_event)
+    if (
+        agent == "codex"
+        and event == "userpromptsubmit"
+        and admission_state != "paused"
+    ):
+        contract = (
+            HIGH_CONFIDENCE_WORK_STATE_CONTRACT
+            if semantic_hint == "work_state"
+            else LOCAL_SEMANTIC_ADMISSION_CONTRACT
+        )
+        return {
+            "continue": True,
+            "hookSpecificOutput": {
+                "hookEventName": native_hook_event,
+                "additionalContext": contract,
+            },
+        }
+    return fallback_hook_output(agent, native_hook_event)
+
+
 def bounded_string(value: object, limit: int) -> str:
     text = str(value or "")
     return text if len(text) <= limit else text[:limit]
@@ -382,14 +285,8 @@ def hook_diagnostic_payload(
     payload: dict[str, object],
     result: dict[str, object],
 ) -> dict[str, object]:
-    sidecar_result = result.get("sidecar_result", {})
-    governance = (
-        sidecar_result.get("governance", {})
-        if isinstance(sidecar_result, dict)
-        else {}
-    )
     return {
-        "schema_version": "hook_adapter_diagnostic.v3",
+        "schema_version": "hook_adapter_diagnostic.v4",
         "agent_name": agent_name,
         "native_hook_event": native_hook_event,
         "workspace_path_arg": workspace_path,
@@ -400,16 +297,10 @@ def hook_diagnostic_payload(
         "error_type": str(result.get("error_type", "")),
         "lifecycle": str(result.get("lifecycle", "")),
         "host_delivery": str(result.get("host_delivery", "")),
-        "assist_status": (
-            str(sidecar_result.get("assist_status", ""))
-            if isinstance(sidecar_result, dict)
-            else ""
-        ),
-        "governance_status": (
-            str(governance.get("status", ""))
-            if isinstance(governance, dict)
-            else ""
-        ),
+        "endpoint_source": str(result.get("endpoint_source", "not_contacted")),
+        "admission_state": str(result.get("admission_state", "")),
+        "admission_reason": str(result.get("admission_reason", "")),
+        "semantic_hint": str(result.get("semantic_hint", "none")),
         "does_not_cache_raw_text": True,
     }
 

@@ -20,7 +20,10 @@ from shared_context.plugin.artifact_registry import (
     stable_full_file_version,
 )
 from shared_context.plugin.sidecar import LocalSidecar
-from shared_context.plugin.user_handbook import _index_bytes
+from shared_context.plugin.user_handbook import (
+    LocalUserHandbookIndex,
+    _index_bytes,
+)
 from shared_context.plugin.user_distillation.engine import safe_card_metadata
 from shared_context.plugin.user_distillation.models import (
     EvidenceClaim,
@@ -284,6 +287,147 @@ def _sidecar(tmp_path: Path) -> LocalSidecar:
     return sidecar
 
 
+def test_sidecar_construction_with_existing_identity_does_not_maintain_handbook(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    team = tmp_path / "team"
+    bootstrap = LocalSidecar(home, team)
+    bootstrap.state.register_identity(OWNER, team_id="team-a")
+    maintenance_calls: list[str] = []
+    monkeypatch.setattr(
+        LocalUserHandbookIndex,
+        "maintenance_rebuild_if_needed",
+        lambda _self, owner_user_id: maintenance_calls.append(owner_user_id),
+    )
+
+    rebuilt = LocalSidecar(home, team)
+
+    assert rebuilt.state.get_identity() is not None
+    assert maintenance_calls == []
+
+
+def test_owner_search_lazily_maintains_local_handbook(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sidecar = _sidecar(tmp_path)
+    sidecar.team = UnknownCentral()
+    _install_card(sidecar, marker="LAZY_OWNER_SEARCH_TOKEN")
+    maintenance_calls: list[str] = []
+    original = sidecar._maintain_local_user_handbook
+
+    def maintain(owner_user_id: str) -> dict[str, Any]:
+        maintenance_calls.append(owner_user_id)
+        return original(owner_user_id)
+
+    monkeypatch.setattr(sidecar, "_maintain_local_user_handbook", maintain)
+
+    found = sidecar.search_user_handbook(
+        OWNER,
+        text="LAZY_OWNER_SEARCH_TOKEN",
+    )
+
+    assert maintenance_calls == [OWNER]
+    assert found["status"] == "ok"
+    assert found["sources"]["local"]["status"] == "ok"
+    assert found["results"][0]["local_resource_id"] == (
+        "lcard-local-method"
+    )
+
+
+def test_shared_handbook_consume_never_maintains_owner_local_index(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sidecar = _sidecar(tmp_path)
+    sidecar.state.enable_workspace(tmp_path)
+    sidecar.team = UnknownCentral()
+    monkeypatch.setattr(
+        sidecar,
+        "_maintain_local_user_handbook",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("shared consume must not maintain local handbook")
+        ),
+    )
+
+    result = sidecar.consume_shared_user_handbook(
+        "gz1002",
+        question_types=["apply_method"],
+        text="Apply the teammate's method to this task.",
+        retrieval_query="method execution steps",
+        workspace_path=str(tmp_path),
+        focus_mode="broad",
+        focus_identity="",
+    )
+
+    assert result["status"] == "unknown"
+    assert result["selected_card"] == {}
+    assert not sidecar.local_user_handbook.index_path.exists()
+
+
+def test_shared_broad_consume_does_not_select_lexical_first_on_ranking_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sidecar = _sidecar(tmp_path)
+    sidecar.state.enable_workspace(tmp_path)
+    candidate = {
+        "candidate_ref_id": "candidate-a",
+        "canonical_resource_id": "lart_candidate_a",
+        "owner_user_id": "gz1002",
+        "resource_type": "user_method_playbook",
+        "title": "候选方法",
+        "summary": "候选摘要",
+        "handbook_read_selector": {
+            "selector_version": "user_handbook_read_selector.v1",
+            "source": "central",
+            "owner_user_id": "gz1002",
+            "canonical_resource_id": "lart_candidate_a",
+            "exact_revision": 1,
+            "expected_content_hash": "sha256:" + "a" * 64,
+            "scope_ref": "owner_team_handbook:team-a:gz1002",
+            "grant_id": "grant-a",
+        },
+    }
+    monkeypatch.setattr(
+        sidecar,
+        "search_user_handbook",
+        lambda *_args, **_kwargs: {
+            "status": "partial",
+            "reason": "handbook_rerank_budget_exhausted",
+            "results": [candidate],
+            "count": 1,
+            "ranking_resolution": "deadline_exhausted",
+            "ranking_reason": "handbook_rerank_budget_exhausted",
+            "semantic_applied": False,
+            "deterministic_fallback": False,
+            "deadline_exhausted": True,
+            "clarification_questions": ["你更希望优先看哪一种方法？"],
+        },
+    )
+
+    def fail_exact_read(*_args, **_kwargs):
+        raise AssertionError("ambiguous broad result must not exact-read")
+
+    monkeypatch.setattr(sidecar, "read_user_handbook_card", fail_exact_read)
+    result = sidecar.consume_shared_user_handbook(
+        "gz1002",
+        question_types=["apply_method"],
+        text="把同事的方法应用到当前任务",
+        retrieval_query="当前任务的方法选择",
+        workspace_path=str(tmp_path),
+        focus_mode="broad",
+        focus_identity="",
+    )
+
+    assert result["status"] == "partial"
+    assert result["selected_card"] == {}
+    assert result["ranking_resolution"] == "deadline_exhausted"
+    assert result["alternative_candidates"][0]["title"] == "候选方法"
+
+
 def test_local_only_card_is_maintained_searched_and_progressively_read(
     tmp_path: Path,
 ) -> None:
@@ -302,6 +446,9 @@ def test_local_only_card_is_maintained_searched_and_progressively_read(
     assert found["retryable"] is True
     assert found["sources"]["local"]["status"] == "ok"
     assert found["sources"]["central"]["status"] == "central_unavailable"
+    assert found["sources"]["central"]["ranking_resolution"] == "not_needed"
+    assert found["sources"]["central"]["deterministic_fallback"] is False
+    assert found["sources"]["central"]["deadline_exhausted"] is False
     assert found["count"] == 1
     assert found["results"][0]["central_freshness_unverified"] is True
     assert "canonical_freshness_unverified" not in found["results"][0]
@@ -427,9 +574,11 @@ def test_consumption_interprets_exact_lexicon_context_without_returning_body(
     sidecar.state.enable_workspace(tmp_path)
     assist_result = sidecar.assist_usage_ports.handbook.consume(
         subject_user_id=OWNER,
-        question_type="interpret_expression",
+        question_types=("interpret_expression",),
         text="他说这个技术文档没有心流，我应该怎么改？",
-        terms=("心流",),
+        retrieval_query="",
+        focus_mode="named",
+        focus_identity="心流",
         workspace_path=str(tmp_path),
     )
     assert assist_result["status"] == "unknown"
@@ -477,9 +626,11 @@ def test_assist_handbook_requires_enabled_workspace_and_exact_owner_team_scope(
 
     blocked = sidecar.assist_usage_ports.handbook.consume(
         subject_user_id=OWNER,
-        question_type="apply_method",
+        question_types=("apply_method",),
         text="How should this method be applied?",
-        terms=(),
+        retrieval_query="method application steps",
+        focus_mode="broad",
+        focus_identity="",
         workspace_path=str(tmp_path),
     )
     assert blocked["status"] == "forbidden"
@@ -487,18 +638,387 @@ def test_assist_handbook_requires_enabled_workspace_and_exact_owner_team_scope(
     assert central.queries == []
 
     sidecar.state.enable_workspace(tmp_path)
+    long_goal = " ".join(
+        f"task-constraint-{index}" for index in range(40)
+    )
     consumed = sidecar.assist_usage_ports.handbook.consume(
         subject_user_id=OWNER,
-        question_type="apply_method",
-        text="How should this method be applied?",
-        terms=(),
+        question_types=("apply_method",),
+        text=long_goal,
+        retrieval_query="method application steps",
+        focus_mode="broad",
+        focus_identity="",
         workspace_path=str(tmp_path),
     )
     assert consumed["answer"] == {}
     assert len(central.queries) == 1
+    assert central.queries[0]["text"] == "method application steps"
     assert central.queries[0]["governed_scope_ref"] == (
         owner_team_handbook_scope_ref("team-a", OWNER)
     )
+
+
+def test_assist_handbook_resolves_one_exact_card_across_compatible_types(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sidecar = _sidecar(tmp_path)
+    sidecar.state.enable_workspace(tmp_path)
+    selector = {
+        "source": "central",
+        "owner_user_id": OWNER,
+        "canonical_resource_id": "canonical_judgment_frequency",
+        "exact_revision": 1,
+        "expected_content_hash": "sha256:" + "a" * 64,
+        "scope_ref": owner_team_handbook_scope_ref("team-a", OWNER),
+        "grant_id": "grant_judgment_frequency",
+    }
+    searches: list[dict[str, Any]] = []
+    reads: list[dict[str, Any]] = []
+
+    def search(owner_user_id: str, **kwargs: Any) -> dict[str, Any]:
+        searches.append({"owner_user_id": owner_user_id, **kwargs})
+        return {
+            "status": "ok",
+            "reason": "",
+            "results": [
+                {
+                    "owner_user_id": OWNER,
+                    "resource_type": "user_judgment_lens",
+                    "title": "能力沉淀按独立任务计频",
+                    "summary": "按独立任务观察重复需求。",
+                    "confirmation_state": "inferred",
+                    "maintenance_state": "clean",
+                    "inferred": True,
+                    "handbook_read_selector": selector,
+                }
+            ],
+            "count": 1,
+        }
+
+    def read_exact(
+        handbook_read_selector: dict[str, Any],
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        reads.append(
+            {"selector": dict(handbook_read_selector), **kwargs}
+        )
+        return {
+            "status": "readable_now",
+            "content": (
+                "## 决策问题\n何时把重复需求沉淀为能力？\n\n"
+                "## 判断信号优先级\n- 至少两个独立任务重复出现\n\n"
+                "## 对协作者行动的影响\n- 同一长线程的返工不重复计频"
+            ),
+        }
+
+    monkeypatch.setattr(sidecar, "search_user_handbook", search)
+    monkeypatch.setattr(sidecar, "read_user_handbook_card", read_exact)
+
+    result = sidecar.assist_usage_ports.handbook.consume(
+        subject_user_id=OWNER,
+        question_types=(
+            "understand_judgment",
+            "interpret_expression",
+            "apply_method",
+        ),
+        text=(
+            "根据当前项目的正式工作事实找出唯一优先工作包，再应用 "
+            "gz0777 已分享的“能力沉淀按独立任务计频”方法判断是否适合"
+            "沉淀为团队可复用能力；正式事实优先，不按来源分段。"
+        ),
+        retrieval_query="",
+        focus_mode="named",
+        focus_identity="能力沉淀按独立任务计频",
+        workspace_path=str(tmp_path),
+    )
+
+    assert result["status"] == "ok"
+    assert result["question_type"] == "understand_judgment"
+    assert result["selected_card"]["resource_type"] == (
+        "user_judgment_lens"
+    )
+    assert result["answer"]["signal_priority"] == [
+        "至少两个独立任务重复出现"
+    ]
+    assert len(searches) == 1
+    assert searches[0]["question_type"] == ""
+    assert searches[0]["text"] == "能力沉淀按独立任务计频"
+    assert searches[0]["terms"] == ["能力沉淀按独立任务计频"]
+    assert searches[0]["resource_types"] == [
+        "user_judgment_lens",
+        "user_lexicon_entry",
+        "user_method_playbook",
+    ]
+    assert len(reads) == 1
+    assert reads[0]["selector"] == selector
+
+
+def test_assist_named_focus_skips_ranked_near_match_and_reads_exact_title(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sidecar = _sidecar(tmp_path)
+    sidecar.state.enable_workspace(tmp_path)
+    scope_ref = owner_team_handbook_scope_ref("team-a", OWNER)
+
+    def candidate(title: str, suffix: str) -> dict[str, Any]:
+        return {
+            "owner_user_id": OWNER,
+            "resource_type": "user_method_playbook",
+            "title": title,
+            "summary": f"Summary for {title}",
+            "confirmation_state": "confirmed",
+            "maintenance_state": "clean",
+            "inferred": False,
+            "handbook_read_selector": {
+                "source": "central",
+                "owner_user_id": OWNER,
+                "canonical_resource_id": f"canonical_{suffix}",
+                "exact_revision": 1,
+                "expected_content_hash": "sha256:" + suffix * 64,
+                "scope_ref": scope_ref,
+                "grant_id": f"grant_{suffix}",
+            },
+        }
+
+    wrong = candidate("提示词优化二段法", "b")
+    exact = candidate("提示词优化三段法", "c")
+    reads: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        sidecar,
+        "search_user_handbook",
+        lambda *_args, **_kwargs: {
+            "status": "ok",
+            "reason": "",
+            "results": [wrong, exact],
+            "count": 2,
+        },
+    )
+
+    def read_exact(selector: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        reads.append(dict(selector))
+        return {
+            "status": "readable_now",
+            "content": "## 步骤\n- 先明确目标\n- 再识别约束\n- 最后生成结果",
+        }
+
+    monkeypatch.setattr(sidecar, "read_user_handbook_card", read_exact)
+
+    result = sidecar.assist_usage_ports.handbook.consume(
+        subject_user_id=OWNER,
+        question_types=("apply_method",),
+        text="用 gz0777 的提示词优化三段法生成提示词",
+        retrieval_query="",
+        focus_mode="named",
+        focus_identity="提示词优化三段法",
+        workspace_path=str(tmp_path),
+    )
+
+    assert result["status"] == "ok"
+    assert result["selected_card"]["title"] == "提示词优化三段法"
+    assert reads == [exact["handbook_read_selector"]]
+
+
+def test_assist_named_focus_without_exact_title_performs_no_exact_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sidecar = _sidecar(tmp_path)
+    sidecar.state.enable_workspace(tmp_path)
+    near_match = {
+        "owner_user_id": OWNER,
+        "resource_type": "user_method_playbook",
+        "title": "提示词优化二段法",
+        "summary": "名称相近但不是用户指定的方法。",
+        "maintenance_state": "clean",
+        "handbook_read_selector": {
+            "source": "central",
+            "owner_user_id": OWNER,
+            "canonical_resource_id": "canonical_near_match",
+            "exact_revision": 1,
+            "expected_content_hash": "sha256:" + "d" * 64,
+            "scope_ref": owner_team_handbook_scope_ref("team-a", OWNER),
+            "grant_id": "grant_near_match",
+        },
+    }
+    monkeypatch.setattr(
+        sidecar,
+        "search_user_handbook",
+        lambda *_args, **_kwargs: {
+            "status": "ok",
+            "reason": "",
+            "results": [near_match],
+            "count": 1,
+        },
+    )
+    monkeypatch.setattr(
+        sidecar,
+        "read_user_handbook_card",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("near match must not be read")
+        ),
+    )
+
+    result = sidecar.assist_usage_ports.handbook.consume(
+        subject_user_id=OWNER,
+        question_types=("apply_method",),
+        text="用 gz0777 的提示词优化三段法生成提示词",
+        retrieval_query="",
+        focus_mode="named",
+        focus_identity="提示词优化三段法",
+        workspace_path=str(tmp_path),
+    )
+
+    assert result["status"] == "unknown"
+    assert result["reason"] == "handbook_named_identity_not_found"
+    assert result["selected_card"] == {}
+
+
+def test_assist_named_focus_does_not_claim_missing_when_candidates_saturate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sidecar = _sidecar(tmp_path)
+    sidecar.state.enable_workspace(tmp_path)
+    monkeypatch.setattr(
+        sidecar,
+        "search_user_handbook",
+        lambda *_args, **_kwargs: {
+            "status": "ok",
+            "reason": "",
+            "retryable": False,
+            "truncated": False,
+            "results": [{}, {}, {}],
+            "count": 3,
+        },
+    )
+    monkeypatch.setattr(
+        sidecar,
+        "read_user_handbook_card",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("a saturated lookup must not perform an exact read")
+        ),
+    )
+
+    result = sidecar.assist_usage_ports.handbook.consume(
+        subject_user_id=OWNER,
+        question_types=("apply_method",),
+        text="用 gz0777 的提示词优化三段法生成提示词",
+        retrieval_query="",
+        focus_mode="named",
+        focus_identity="提示词优化三段法",
+        workspace_path=str(tmp_path),
+    )
+
+    assert result["status"] == "unknown"
+    assert result["reason"] == "handbook_named_identity_lookup_unavailable"
+    assert result["selected_card"] == {}
+
+
+def test_assist_named_focus_central_outage_does_not_claim_title_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sidecar = _sidecar(tmp_path)
+    sidecar.state.enable_workspace(tmp_path)
+    monkeypatch.setattr(
+        sidecar,
+        "search_user_handbook",
+        lambda *_args, **_kwargs: {
+            "status": "partial",
+            "reason": (
+                "handbook_search_sources_partial:"
+                "URLError:connection_refused"
+            ),
+            "retryable": True,
+            "results": [],
+            "count": 0,
+            "sources": {
+                "local": {
+                    "status": "not_applicable",
+                    "reason": (
+                        "assist_shared_handbook_requires_central_grant"
+                    ),
+                    "retryable": False,
+                    "count": 0,
+                    "truncated": False,
+                },
+                "central": {
+                    "status": "central_unavailable",
+                    "reason": "URLError:connection_refused",
+                    "retryable": True,
+                    "count": 0,
+                    "truncated": False,
+                },
+            },
+        },
+    )
+    monkeypatch.setattr(
+        sidecar,
+        "read_user_handbook_card",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("an unavailable lookup must not perform an exact read")
+        ),
+    )
+
+    result = sidecar.assist_usage_ports.handbook.consume(
+        subject_user_id=OWNER,
+        question_types=("apply_method",),
+        text="用 gz0777 的提示词优化三段法生成提示词",
+        retrieval_query="",
+        focus_mode="named",
+        focus_identity="提示词优化三段法",
+        workspace_path=str(tmp_path),
+    )
+
+    assert result["status"] == "unknown"
+    assert result["reason"] == (
+        "handbook_named_identity_lookup_unavailable"
+    )
+    assert result["retryable"] is True
+    assert result["selected_card"] == {}
+
+
+def test_named_focus_partial_mixed_lookup_does_not_claim_title_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sidecar = _sidecar(tmp_path)
+    monkeypatch.setattr(
+        sidecar,
+        "search_user_handbook",
+        lambda *_args, **_kwargs: {
+            "status": "partial",
+            "reason": "handbook_search_sources_partial:index_rebuilding",
+            "retryable": False,
+            "truncated": False,
+            "results": [],
+            "count": 0,
+        },
+    )
+    monkeypatch.setattr(
+        sidecar,
+        "read_user_handbook_card",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("a partial lookup must not perform an exact read")
+        ),
+    )
+
+    result = sidecar.consume_user_handbook(
+        OWNER,
+        question_type="apply_method",
+        text="用提示词优化三段法生成提示词",
+        _central_shared_only=False,
+        _exact_identity_value="提示词优化三段法",
+    )
+
+    assert result["status"] == "unknown"
+    assert result["reason"] == (
+        "handbook_named_identity_lookup_unavailable"
+    )
+    assert result["retryable"] is False
+    assert result["selected_card"] == {}
 
 
 def test_local_origin_examples_do_not_drive_recall(

@@ -6,6 +6,7 @@ from typing import Any, Mapping
 
 from ._validation import (
     AssistDomainError,
+    MAX_OUTPUT_TARGET_LENGTH,
     bounded_text,
     bounded_token,
     opaque_id,
@@ -14,9 +15,10 @@ from ._validation import (
     require_mapping,
     string_tuple,
 )
+from .output_use import ASSIST_OUTPUT_USES
 
 
-LEDGER_ENTRY_SCHEMA = "assist_context_ledger_entry.v1"
+LEDGER_ENTRY_SCHEMA = "assist_context_ledger_entry.v2"
 
 
 def timestamp(value: Any, label: str) -> str:
@@ -43,6 +45,7 @@ class LedgerEntry:
     evidence_claim_ref: str
     consumption_capability: str
     output_target: str
+    output_use: str
     action_delta: str
     usage_boundary: tuple[str, ...]
     delivered_at: str
@@ -58,7 +61,18 @@ class LedgerEntry:
         opaque_id(self.evidence_binding_id, "evidence_binding_id")
         opaque_id(self.evidence_claim_ref, "evidence_claim_ref")
         bounded_token(self.consumption_capability, "consumption_capability")
-        bounded_token(self.output_target, "output_target")
+        # Keep the ledger representation identical to ConsumptionRequest and
+        # ConsumptionEnvelope: Agents may provide a bounded natural-language
+        # output target, including whitespace and Unicode.
+        bounded_text(
+            self.output_target,
+            "output_target",
+            maximum=MAX_OUTPUT_TARGET_LENGTH,
+            required=True,
+        )
+        output_use = bounded_token(self.output_use, "output_use")
+        if output_use not in ASSIST_OUTPUT_USES:
+            raise AssistDomainError("ledger_output_use_invalid")
         bounded_text(self.action_delta, "action_delta", maximum=4000, required=True)
         string_tuple(
             self.usage_boundary,
@@ -83,6 +97,7 @@ class LedgerEntry:
             "evidence_claim_ref": self.evidence_claim_ref,
             "consumption_capability": self.consumption_capability,
             "output_target": self.output_target,
+            "output_use": self.output_use,
             "action_delta": self.action_delta,
             "usage_boundary": list(self.usage_boundary),
             "delivered_at": self.delivered_at,
@@ -106,6 +121,7 @@ class LedgerEntry:
                 "evidence_claim_ref",
                 "consumption_capability",
                 "output_target",
+                "output_use",
                 "action_delta",
                 "usage_boundary",
                 "delivered_at",
@@ -133,7 +149,13 @@ class LedgerEntry:
             consumption_capability=bounded_token(
                 data["consumption_capability"], "consumption_capability"
             ),
-            output_target=bounded_token(data["output_target"], "output_target"),
+            output_target=bounded_text(
+                data["output_target"],
+                "output_target",
+                maximum=MAX_OUTPUT_TARGET_LENGTH,
+                required=True,
+            ),
+            output_use=bounded_token(data["output_use"], "output_use"),
             action_delta=bounded_text(
                 data["action_delta"], "action_delta", maximum=4000, required=True
             ),

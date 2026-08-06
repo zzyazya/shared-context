@@ -1293,8 +1293,14 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             candidate,
             engine_action=engine_action,
         )
-        if normalized_user_revision_metadata(candidate) == (
-            normalized_user_revision_metadata(duplicate.manifest)
+        # Evidence and scope-attestation updates are binding/catalog metadata:
+        # they must be merged into the current manifest, but must not create a
+        # new immutable card revision when the canonical body is unchanged.
+        # Other normalized fields (including method components) are revision
+        # material and therefore deliberately promote this same-body proposal
+        # to an explicit metadata-only revision.
+        if normalized_user_revision_material(candidate) == (
+            normalized_user_revision_material(duplicate.manifest)
         ):
             return duplicate
         return self._decision(
@@ -1839,6 +1845,25 @@ def normalized_user_revision_metadata(
             if isinstance(item, Mapping)
         ]
         result[field] = sorted(values, key=canonical_json)
+    return result
+
+
+def normalized_user_revision_material(
+    manifest: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Return the immutable semantic part of a User revision.
+
+    ``evidence_attestations`` and ``scope_application_attestations`` describe
+    the observations and current publication fence supporting a card.  They
+    are intentionally refreshed on the existing exact revision for a
+    same-body duplicate.  Structured method components and the remaining
+    manifest fields are part of the card's exact meaning and must advance the
+    revision when they change.
+    """
+
+    result = normalized_user_revision_metadata(manifest)
+    result.pop("evidence_attestations", None)
+    result.pop("scope_application_attestations", None)
     return result
 
 

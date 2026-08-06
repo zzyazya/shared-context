@@ -13,6 +13,7 @@ class ExactReadPolicy:
 class ConsumptionProfile:
     profile_id: str
     route_scope: str
+    semantic_dependencies: frozenset[str]
     resource_kinds: frozenset[str]
     supported_capabilities: frozenset[str]
     activation_modes: frozenset[str]
@@ -30,6 +31,7 @@ class ConsumptionProfile:
 PROJECT_CONTEXT_PROFILE = ConsumptionProfile(
     profile_id="project_context.v1",
     route_scope="project_context_assets",
+    semantic_dependencies=frozenset({"project_rules"}),
     resource_kinds=frozenset(
         {
             "project_rule",
@@ -67,6 +69,7 @@ PROJECT_CONTEXT_PROFILE = ConsumptionProfile(
 DESIGN_DECISION_PROFILE = ConsumptionProfile(
     profile_id="design_decision.v1",
     route_scope="design_thinking",
+    semantic_dependencies=frozenset({"design_history"}),
     resource_kinds=frozenset({"design_artifact", "design_evolution"}),
     supported_capabilities=frozenset(
         {"explain", "apply", "review_against", "compare", "watch_delta", "verify_against"}
@@ -93,6 +96,7 @@ DESIGN_DECISION_PROFILE = ConsumptionProfile(
 PROFESSIONAL_LENS_PROFILE = ConsumptionProfile(
     profile_id="user_professional_lens.v1",
     route_scope="user_distillation",
+    semantic_dependencies=frozenset({"team_methods"}),
     resource_kinds=frozenset(
         {
             "user_lexicon_entry",
@@ -102,7 +106,13 @@ PROFESSIONAL_LENS_PROFILE = ConsumptionProfile(
         }
     ),
     supported_capabilities=frozenset(
-        {"explain", "generate_from", "activate_lens", "review_against"}
+        {
+            "explain",
+            "apply",
+            "generate_from",
+            "activate_lens",
+            "review_against",
+        }
     ),
     activation_modes=frozenset({"one_shot_action", "persistent_mode"}),
     exact_read_policy=ExactReadPolicy(
@@ -126,6 +136,7 @@ PROFESSIONAL_LENS_PROFILE = ConsumptionProfile(
 PUBLIC_WORK_PROFILE = ConsumptionProfile(
     profile_id="public_work.v1",
     route_scope="public_project_work_progress",
+    semantic_dependencies=frozenset({"work_state"}),
     resource_kinds=frozenset({"catalog", "feature", "work_package"}),
     supported_capabilities=frozenset(
         {"explain", "apply", "review_against", "watch_delta", "verify_against"}
@@ -155,6 +166,11 @@ DEFAULT_PROFILES = (
     PROFESSIONAL_LENS_PROFILE,
     PUBLIC_WORK_PROFILE,
 )
+DIRECT_SEMANTIC_DEPENDENCIES = frozenset(
+    dependency
+    for profile in DEFAULT_PROFILES
+    for dependency in profile.semantic_dependencies
+)
 
 
 class ConsumptionProfileRegistry:
@@ -178,6 +194,7 @@ __all__ = [
     "ConsumptionProfileRegistry",
     "DEFAULT_PROFILES",
     "DESIGN_DECISION_PROFILE",
+    "DIRECT_SEMANTIC_DEPENDENCIES",
     "ExactReadPolicy",
     "PROFESSIONAL_LENS_PROFILE",
     "PROJECT_CONTEXT_PROFILE",

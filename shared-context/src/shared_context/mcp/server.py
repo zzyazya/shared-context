@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import inspect
 import os
+import re
 import threading
 import time
 from functools import lru_cache
@@ -18,13 +20,29 @@ from ..plugin.assist_runtime.application.attention_contracts import (
     ATTENTION_CONTROL_SOURCES,
 )
 from ..plugin.assist_runtime.application.contracts import (
+    CONSUMPTION_RESULT_EXTENTS,
+    MAX_OUTPUT_TARGET_LENGTH,
     REPORTED_CONFLICTS_AGENT_GUIDANCE,
+    SEMANTIC_CONTEXT_DEPENDENCIES,
+    SEMANTIC_TRIGGER_SOURCES,
+    SEMANTIC_EXPLICIT_CONTEXT_VETOES,
+    TEAM_METHOD_FOCUS_SCHEMA,
 )
 from ..plugin.assist_runtime.domain.attention_policy import (
     DELIVERY_MODES,
     SUPPRESSIBLE_NOTICE_KINDS,
 )
+from ..plugin.assist_runtime.domain.output_use import (
+    ASSIST_OUTPUT_USES,
+    PROFESSIONAL_LENS_ALLOWED_USES,
+)
+from ..plugin.assist_runtime.domain.mode_instance import (
+    professional_lens_focus_identity_is_valid,
+)
 from ..plugin.assist_runtime.domain.task_aggregate import TASK_PHASES
+from ..plugin.assist_runtime.profiles.consumption_profiles import (
+    DEFAULT_PROFILES,
+)
 from ..contracts.design_member import DESIGN_MEMBER_QUERY_MAX_CHARS
 from ..contracts.public_project_work import (
     ATTENTION_MODES,
@@ -37,9 +55,454 @@ from ..contracts.public_project_work import (
 )
 from ..contracts.query import SEARCH_QUERY_MAX_CHARS, SEARCH_QUERY_MAX_TERMS
 from ..version import __version__
+from .surface import (
+    mcp_surface_tool_names,
+    resolve_mcp_surface,
+    select_mcp_surface_catalog,
+)
 
 
 _SIDECAR_COMPOSITION_ROOT_LOCK = threading.Lock()
+_ASSIST_CAPABILITIES = tuple(
+    sorted(
+        {
+            capability
+            for profile in DEFAULT_PROFILES
+            for capability in profile.supported_capabilities
+        }
+    )
+)
+_ASSIST_DEFAULT_LIMITS = {
+    "max_candidates": 8,
+    "max_context_tokens": 6000,
+}
+_ASSIST_MEMBER_ID_PATTERN = r"^gz[0-9]{4}$"
+_ASSIST_MEMBER_ID_RE = re.compile(_ASSIST_MEMBER_ID_PATTERN)
+_ASSIST_TEAM_METHODS_MEMBER_HINT = (
+    "hint:team_methods_requires_concrete_member_id;"
+    "copy_exactly_one_verbatim_gz####_member_id_to_task_understanding.users;"
+    "do_not_use_collective_labels_empty_users_or_multiple_members"
+)
+_ASSIST_SEMANTIC_ADMISSION_FIRST_GUIDANCE = (
+    "Primary semantic admission MUST come first. If the answer may depend on "
+    "any governed project fact—especially status, progress, dependency, blocker, "
+    "verification, or completion—call this tool before any shell command, local "
+    "workspace read, or Git action and before claiming governed context unavailable. "
+    "Read-only/no-business-change allows this; local receipts are operational; "
+    "shared-context/tool veto only. "
+)
+_ASSIST_CONTEXT_DEPENDENCY_TOKENS = tuple(
+    sorted(SEMANTIC_CONTEXT_DEPENDENCIES)
+)
+_ASSIST_CONTEXT_DEPENDENCY_AGENT_GUIDANCE = (
+    "CLOSED context_dependencies TOKENS:"
+    + json.dumps(
+        list(_ASSIST_CONTEXT_DEPENDENCY_TOKENS),
+        ensure_ascii=True,
+        separators=(",", ":"),
+    )
+    + ". authoritative_work_state/acceptance_boundaries invalid. "
+)
+_ASSIST_ROUTE4_READ_ONLY_FIRST_PLAN_GUIDANCE = (
+    "ROUTE 4 READ-ONLY FIRST PLAN: status/entry/dependency/blocker/"
+    "progress/Verification => context_dependencies=[\"work_state\"], "
+    "capabilities=[\"explain\"], "
+    "output_use=\"explanation\", result_extent=\"bounded\", and "
+    "completion_claims=[]. First agent_window plan: "
+    "work_focus_selectors MUST be []; exact Work titles stay in "
+    "task_understanding, never selectors. "
+)
+_ASSIST_MODE_CALL_SHAPES = (
+    "Professional Lens call shapes are closed. Fresh activation without a "
+    "Ticket uses plan, empty task_id/directive_nonce, zero generation/revision, "
+    "capabilities=[\"activate_lens\"], and exactly one activate command. With a "
+    "Ticket, copy all four fields and use the real milestone's checkpoint type "
+    "with that same pair. A later output that only applies the active Lens "
+    "copies the latest Ticket, uses checkpoint_type=replan, capabilities=[] and "
+    "mode_commands=[], keeps output_use in allowed_uses, and never uses plan, "
+    "watch_delta, or another Handbook read. Pause or close copies the latest "
+    "non-empty Ticket, uses checkpoint_type=replan, capabilities=[], and exactly "
+    "one matching transition. Every transition requires named focus and the "
+    "exact Lens identity verbatim in the goal; broad and none can never mutate a "
+    "Lens. Without that Ticket and exact active Mode, do not claim the transition "
+    "succeeded. One-shot use selects one ordinary capability and zero commands. "
+    "watch_delta is only for rechecking the same governed object or baseline, "
+    "not for continuing a Lens. "
+)
+_ASSIST_TEAM_METHOD_FOCUS_GUIDANCE = (
+    "Closed Route 3 focus, independent of Design and Route 4. A new lookup has "
+    "exactly one gz#### user. none requires empty identity_value and "
+    "retrieval_query and means no new lookup or valid active-Lens reuse. broad is "
+    "one-shot discovery when no exact shared-card title was supplied; "
+    "it requires empty identity_value and a non-empty compact retrieval_query "
+    "containing only the concrete artifact, decision, or checklist topics the "
+    "method should shape. Exclude the member id, the request to use shared methods, "
+    "delivery/mode/safety constraints, and the full artifact. Generic references "
+    "such as ‘已分享的方法’, ‘他的方法’, ‘a relevant method’, or ‘the method’ stay "
+    "broad even when quoted unless the user explicitly declares an exact shared "
+    "method/card title. named requires that exact formal title verbatim in "
+    "identity_value and the goal, with "
+    "retrieval_query empty. Task topics and unrelated quotes are not method names. "
+    "Persistent activate/pause/close requires named; activate declares team_methods, "
+    "while pause/close are local transitions."
+)
+_ASSIST_CHECKPOINT_V6_CALL_SHAPE = (
+    "CALL SHAPE — assist_checkpoint.v6. "
+    + _ASSIST_CONTEXT_DEPENDENCY_AGENT_GUIDANCE
+    + _ASSIST_ROUTE4_READ_ONLY_FIRST_PLAN_GUIDANCE
+    + "BEFORE COPYING THE JSON EXAMPLE, "
+    "classify Design identity from the complete current Agent window exactly "
+    "once. If any Design domain is declared and the user explicitly names one "
+    "or more governed Design objects, the first Checkpoint MUST use "
+    "subject_mode=named with one assist_required_subject.v1 per explicitly "
+    "named object; copy each identity_value verbatim and keep that exact value "
+    "verbatim inside task_understanding.goal. If the task needs broad Design "
+    "discovery but names no exact governed Design object, use "
+    "subject_mode=broad with required_subjects=[]. Only when no Design domain "
+    "is declared may the first call use subject_mode=none with "
+    "required_subjects=[]. The JSON example below is only that no-Design case, "
+    "not a default for Design. Never send subject_mode=none first to learn "
+    "from a validation error and then issue a corrective second Checkpoint; "
+    "classify before the one Checkpoint call. This request has no legacy "
+    "aliases and every key "
+    "shown here is required. Copy this exact nesting and change values only: "
+    '{"schema":"assist_checkpoint.v6","request_id":"new-uuid",'
+    '"checkpoint_type":"plan","task_id":"","task_generation":0,'
+    '"expected_task_revision":0,"directive_nonce":"",'
+    '"workspace_ref":{"workspace_id":"","project_id":"",'
+    '"workspace_path":"C:/absolute/host/cwd"},'
+    '"task_understanding":{"goal":"bounded non-Design goal",'
+    '"task_phase":"review","files":[],"modules":[],"features":[],'
+    '"users":[]},"planned_actions":[],"uncertainties":[],'
+    '"known_evidence":[],"reported_conflicts":[],"context_needs":[],'
+    '"semantic_admission":{"trigger_source":"agent_window",'
+    '"context_dependencies":[],"explicit_context_vetoes":[]},'
+    '"consumption_request":{"capabilities":["explain"],'
+    '"output_target":"intended deliverable",'
+    '"output_use":"explanation","result_extent":"bounded",'
+    '"mode_commands":[],"work_focus_selectors":[],'
+    '"team_method_focus":{"schema":"assist_team_method_focus.v3",'
+    '"focus_mode":"none","identity_value":"","retrieval_query":""},'
+    '"subject_mode":"none",'
+    '"required_subjects":[]},'
+    '"conversation_coverage":{"window_ref":"",'
+    '"compaction_generation":0,"memory_status":"active"},'
+    '"completion_claims":[]}. '
+    "Do not move consumption_request fields into semantic_admission or "
+    "task_understanding. On a schema error, use the reported missing fields "
+    "and this shape for one corrected call; never guess another schema name, "
+    "loop on speculative fields, or fall back to direct Route search/read "
+    "tools. For a first plan, keep known_evidence=[], reported_conflicts=[], "
+    "and semantic_admission.explicit_context_vetoes=[] unless you hold the exact "
+    "typed data they require. known_evidence accepts closed evidence objects, "
+    "never free-text user instructions. explicit_context_vetoes accepts only "
+    "no_shared_context, local_only, provided_material_only, or no_tools; "
+    "ordinary output limits, impersonation boundaries, and a request not to "
+    "read local code/documents are not values for this field. "
+    "When semantic_admission.context_dependencies contains team_methods, "
+    "task_understanding.users must contain exactly one concrete gz#### member "
+    "id copied from the user request; never leave it empty, include multiple "
+    "members, or use team/团队/同事. "
+    "In that first plan, classify team_method_focus as named or broad before "
+    "the call; none is invalid. "
+    + _ASSIST_TEAM_METHOD_FOCUS_GUIDANCE
+)
+_ASSIST_REQUEST_ID_AGENT_GUIDANCE = (
+    "Create a globally unique opaque request_id for every new checkpoint "
+    "attempt; a UUID is recommended. Never derive it only from a date, task "
+    "name, turn number, or another value that can repeat across windows. Reuse "
+    "an id only for an exact transport retry with an identical payload; after "
+    "correcting any field, use a new globally unique id."
+)
+_ASSIST_TRIGGER_SOURCE_AGENT_GUIDANCE = (
+    "trigger_source exists only at semantic_admission.trigger_source; never "
+    "send a top-level trigger_source field. Use "
+    "semantic_admission.trigger_source=hook_directive only while copying a current Hook "
+    "Ticket's non-empty task_id, task_generation, expected_task_revision, and "
+    "directive_nonce into the same request. If those Ticket fields are absent, "
+    "use trigger_source=agent_window inside semantic_admission (that is, "
+    "semantic_admission.trigger_source=agent_window) even when a Hook ran or is visible in the "
+    "Host; never submit an empty first plan as hook_directive. A plan with "
+    "trigger_source=agent_window is only the first no-Ticket call and therefore "
+    "uses empty task_id/directive_nonce and zero generation/revision. A plan "
+    "with a non-empty Ticket is reserved for the current Hook Ticket and must "
+    "use hook_directive. After Assist itself returns a Ticket, every later "
+    "Agent-window semantic milestone uses replan (or verify for a real "
+    "completion claim), never plan. If a completion check starts without any "
+    "Ticket, first establish the bounded task with agent_window plan and "
+    "completion_claims=[]; then immediately copy the returned Ticket into "
+    "checkpoint_type=verify and submit the non-empty completion claims. Never "
+    "put completion claims on plan or replan."
+)
+_ASSIST_PUBLIC_WORK_DOMAIN_GUIDANCE = (
+    "For Route 4, a question about the Catalog dependency root or entry Work "
+    "Package, why it is the entry, its prerequisite chain, downstream unlocks, "
+    "blockers, or actionability uses work_state only. Phrases such as ‘entry "
+    "rule’ or ‘dependency rule’ describe Catalog state and graph facts; they "
+    "must not add project_rules. Add project_rules only when an operative norm "
+    "independently constrains the requested action. A read-only Work Package, "
+    "Feature, or Catalog status question—including what is reported implemented, "
+    "what remains, why it is not formally complete, dependencies, blockers, or "
+    "missing Verification—uses explain with empty completion_claims. It is not a "
+    "completion check merely because the answer discusses completion boundaries. "
+    "Use verify_against only when the Agent is about to submit a non-empty "
+    "completion claim for work it performed or independently verified. Never "
+    "combine explain with verify_against for an ordinary read-only status answer. "
+    "Treat a quoted exact work-object title as opaque identity; do not decompose "
+    "terms such as Current Head into Git HEAD or another local concept. After a "
+    "closed Work Application View answers the governed status question, do not "
+    "inspect local code, Git, tests, or documents unless the user separately asked "
+    "for an independent local comparison. In Agent-facing delivery, "
+    "no_progress_observed means only that Central has not received visible progress; "
+    "never turn it into not started, not implemented, pending implementation, or an "
+    "implementation-completion ratio. Keep waiting_on_dependency separate from "
+    "reported_blocker: only the latter is a reported real blocker, while formal "
+    "blocked may reflect a dependency or verification gate."
+)
+_ASSIST_RESULT_EXTENT_AGENT_GUIDANCE = (
+    "Choose semantic completeness from the complete current Agent window; "
+    "never infer it from a keyword list. Use bounded unless the answer must "
+    "enumerate every authorized matching object. A focused why/how/what-changed "
+    "question about one named design object MUST be bounded, even for its "
+    "direction, rationale, history, abandoned alternatives, or all disallowed "
+    "old directions. For example, ‘Why did Design A choose X, what did it "
+    "abandon, and which old directions remain disallowed?’ is bounded: words "
+    "such as what, which, or every do not turn claims inside one object into an "
+    "object set. Bounded also covers representative summaries and a count or "
+    "unique dependency entry proven by Central Query Closure; inspecting enough "
+    "evidence does not make it exhaustive. Use exhaustive only when the answer "
+    "must list every separate object, such as ‘list every design object matching "
+    "this scope’. Never combine exhaustive with non-empty Route 4 selectors in "
+    "plan/replan: scoped exhaustive fails closed. A verify checkpoint always "
+    "uses bounded typed focus."
+)
+_ASSIST_DECLARATION_SCOPE_GUIDANCE = (
+    "Preserve every explicitly named project object or exact domain term—"
+    "especially the named subject of a why, how, or what-changed question—"
+    "verbatim as an opaque identity string in the task goal and the matching "
+    "modules or features entry; "
+    "never omit it or replace it with a generic phrase. A question about a "
+    "design's current direction, rationale, abandoned alternatives, or whether "
+    "an old direction remains disallowed uses design_history alone unless an "
+    "independent operative project norm also constrains the requested action."
+)
+_ASSIST_REQUIRED_SUBJECT_GUIDANCE = (
+    "subject_mode is the mandatory closed identity mode for Design consumption. "
+    "Use none only without a Design domain; broad with required_subjects=[] for "
+    "discovery; named with every explicitly named governed Design object. This "
+    "list is the sole named-identity declaration; keep it [] for code modules, "
+    "files, broad discovery, or no exact Design object. For each named object "
+    "add one assist_required_subject.v1 with authority_domain=design_decision, "
+    "subject_kind=design_object, and its verbatim identity_value. Sidecar derives "
+    "the stable identity: never submit subject_ref, infer from recall, split into "
+    "keywords, or copy modules/features. Select the governed entity being asked "
+    "about, not a decision, property, rule, rationale, or rejected alternative. "
+    "For ‘A why chose B instead of C’, A is the required Design subject; B and C "
+    "are claims unless independently named as governed objects. Quotation marks "
+    "are a strong identity boundary but are not required: preserve the "
+    "grammatical subject of why, how, or what-changed. Keep it on replan/verify "
+    "while in scope so persisted Subject Coverage supports revalidation."
+)
+_ASSIST_WINDOW_REUSE_GUIDANCE = (
+    "Within the same active Agent window, a follow-up that only turns an "
+    "already delivered conclusion into a plan, checklist, summary, wording, "
+    "or another presentation form is not a semantic replan only when it is a "
+    "lossless derivation from facts and judgments already delivered in that "
+    "window. It must add no governed fact, object, scope, freshness "
+    "requirement, conflict, completion claim, implementation strategy, "
+    "acceptance criterion, risk judgment, or project-rule/method dependency. "
+    "Use the complete window memory directly in that bounded case; do not "
+    "call a checkpoint, search, read, or watch_delta merely to reshape the "
+    "existing answer. If the follow-up needs any new judgment above, perform "
+    "normal semantic admission even when the named object is unchanged."
+)
+_ASSIST_AUTHORITY_FAILURE_GUIDANCE = (
+    "When a request for current governed truth returns partial, invalid, "
+    "incomplete, or no usable result, do not substitute local workspace "
+    "documents, test fixtures, Truth Manifests, Git history, caches, or older "
+    "snapshots as current authority, and do not submit another checkpoint for "
+    "the same failure unless a required directive was returned or a real "
+    "recheck condition changed. State the bounded inability naturally."
+)
+_ASSIST_PUBLIC_WORK_FOCUS_GUIDANCE = (
+    "For Route 4, keep three operations separate. To recheck the same bound "
+    "Work View, reuse the latest Assist Ticket with checkpoint_type=replan, "
+    "include watch_delta, and send work_focus_selectors=[]; Sidecar restores "
+    "the complete authoritative query baseline from its local Cursor, so do "
+    "not restate or reconstruct that view. Use non-empty work_focus_selectors "
+    "only when the user newly requests an exact work object already disclosed "
+    "by this Assist task, copying only object_kind plus its authoritative "
+    "object id from a Work Application Item's typed facts. Never copy or "
+    "convert an exact_selector, Work View Token, Query Closure selector, proof "
+    "field, Resume Context field, title, summary, or guessed value into an "
+    "Assist focus. An exact_selector belongs only to its dedicated exact-read "
+    "tool."
+)
+_ASSIST_CHECKPOINT_FIELD_GUIDANCE = (
+    "Fill the closed request from the input schema. Keep direct authority "
+    "domains minimal; preserve every explicitly named Design object verbatim "
+    "and declare all of them through subject_mode and required_subjects. "
+    "Follow the corresponding field contracts for Ticket identity, result "
+    "extent, Route 4 focus and delta, reported conflicts, and Professional "
+    "Lens focus/commands. A schema, authority, permission, or availability failure "
+    "never permits fallback to direct Route search or read tools. "
+)
+_ASSIST_MODE_AGENT_GUIDANCE = (
+    _ASSIST_MODE_CALL_SHAPES
+    + "A Mode is explicit task-scoped state; one-shot use leaves mode_commands "
+    "empty. capability, task_phase, and output_use are independent. Apply an "
+    "active Lens only when output_use is in allowed_uses; never apply paused, "
+    "closed, dirty, pending_delivery, or out-of-boundary state. active_modes "
+    "contains currently applicable Modes; mode_updates is the typed receipt for "
+    "a transition. activated_for_future_use is success, but its claims stay "
+    "uninjected until an allowed use. For one-shot method use choose exactly one "
+    "of explain, apply, review_against, or generate_from; all are valid with "
+    "mode_commands=[]. An identified teammate's already-shared method is not "
+    "self-contained evidence: call with team_methods unless shared context/tools "
+    "are vetoed or supplied material is the only allowed source. Persistent "
+    "activation requires an explicit request, exactly one gz#### member, "
+    "activate_lens, one activate command, named focus copied verbatim into the "
+    "goal, minimal allowed_uses, activation_source=explicit_user_request, and a "
+    "current-turn evidence ref. Do not announce activation before success; then "
+    "state its boundary and close phrase once. Reuse the returned Ticket without "
+    "another activation or Handbook search. Pause/close keeps that member and "
+    "named focus with an empty transition payload. Without that Ticket and active "
+    "Mode, do not claim a transition succeeded."
+)
+_ASSIST_CHECKPOINT_TOOL_CORE_GUIDANCE = (
+    " Use this entry even when the user did not mention shared-context and no "
+    "Hook Ticket was injected. When the user asks you to check, rely on, or "
+    "distinguish governed/official/team project facts, historical rationale, "
+    "abandoned choices, or authoritative work state, do not first conclude that "
+    "no evidence exists or ask the user to supply documents: call this tool once "
+    "unless the request is self-contained from the complete window or an explicit "
+    "constraint requires provided-material-only, local-only, no tools, or no "
+    "shared context. After the call, if no usable result is returned, explicitly "
+    "say that no accessible governed evidence was obtained. A Hook event, tool "
+    "availability, or explicit @shared-context mention is only a trigger signal, "
+    "never proof that governed context has value. Do not manufacture a context "
+    "need merely to validate an otherwise self-contained answer. Do not call for "
+    "self-contained/general questions or mechanical local-only work. Include "
+    "local_only in semantic_admission.explicit_context_vetoes only when the user "
+    "explicitly requires using local materials and also forbids shared or "
+    "external context. A request to avoid inspecting local code or documents while "
+    "requiring governed shared-context evidence has the opposite meaning: keep "
+    "explicit_context_vetoes empty unless another explicit veto applies. Likewise, do "
+    "not call when the user says not to use shared context/plugins/tools, to "
+    "inspect only local code, or to use only provided material. When semantic "
+    "admission is needed without a Ticket, use checkpoint_type=plan with "
+    "task_id='', task_generation=0, expected_task_revision=0, and "
+    "directive_nonce=''; the Orchestrator atomically creates the task and returns the "
+    "only Ticket to reuse. When a Ticket exists, copy its identity, revision, and "
+    "directive_nonce exactly. "
+)
+_ASSIST_CHECKPOINT_TOOL_MILESTONE_GUIDANCE = (
+    "Call again only for a real semantic replan, a returned required "
+    "next_checkpoint_directive, or before claiming that an implementation, "
+    "modification, executed review, or other deliverable is complete. Ending a "
+    "read-only answer, reporting project status, explaining dependencies, or "
+    "proposing an unexecuted plan is not a completion claim and must not trigger "
+    "verify. Submit a closed structured declaration based on the complete current "
+    "Agent window, never hidden reasoning or full chat. Compare only distinct "
+    "alternatives or objects; use watch_delta when the same Assist task rechecks "
+    "an earlier bound object or baseline—even for one follow-up rather than "
+    "persistent monitoring—and verify_against only for a real completion check. "
+    "Candidate and context budgets are product policy and are "
+    "applied internally; do not invent tuning fields. "
+)
+_ASSIST_CHECKPOINT_TOOL_DELIVERY_GUIDANCE = (
+    "This tool performs a second value gate: it may return no_op or reuse a "
+    "Lease and does not imply a Central query. It may perform authorized recall "
+    "and exact reads and update only the local Assist aggregate; it cannot modify "
+    "source resources, Catalog state, code, files, or external systems. For "
+    "priority/dependency closures, coverage_complete=true with zero or multiple "
+    "dependency roots is a closed negative answer even though answer_ready=false; "
+    "answer from the proof-bound conclusion and do not read an arbitrary Work "
+    "Package. A unique dependency root requires both the returned priority query "
+    "facts to be answer_ready=true and their matching minimal Work Brief before "
+    "answering. Only coverage_complete=false, invalid, partial, or internally "
+    "inconsistent priority results are unclosed; do not reconstruct a global proof "
+    "by paging the ordinary Catalog, and explain only the bounded evidence gap. "
+    "For ordinary Work Package, Feature, or aggregate status questions, follow "
+    "the returned Interaction Guidance and source-bound typed Work Facts. "
+    "consumption_envelopes are the sole Agent-facing semantic projection: use "
+    "their facts and boundaries, never try to reconstruct hidden Work View Tokens, "
+    "Exact Selectors, proof digests, revisions, or hashes. Treat Facts as analysis "
+    "data: organize them into a human conclusion, supporting facts, impact, and "
+    "next step instead of forwarding field names or payloads. Do not enumerate "
+    "the Catalog, repeat an exact read, or call verify for the same closed "
+    "read-only question unless result_extent=exhaustive or a returned recheck "
+    "condition has become true. Apply returned Consumption Envelopes within their "
+    "action_delta, authority, freshness, and must_not_claim boundaries; "
+    "intervention expresses context-action value, not user visibility. Treat "
+    "interaction_guidance as the sole cross-Route delivery contract for this "
+    "result: it describes how shared context should participate in the current "
+    "action, not whether to answer the user. Fulfil the user's goal first; never "
+    "forward the raw result or narrate the plugin/query process. Preserve "
+    "must_convey, decision_required, authority, freshness, permission, and "
+    "must_not_claim boundaries while hiding the categories listed in "
+    "hide_by_default. Choose natural language, a list, options, a table, a diagram, "
+    "another Host-native form, or silent application from the complete window and "
+    "Host capabilities; no fixed Route renderer is implied. A silent intent "
+    "suppresses only an extra shared-context notice, never the normal answer to "
+    "the user. notification_decision.message is already incorporated into visible "
+    "interaction guidance and must not be dumped separately. When resume_context "
+    "is present, restore only its bounded task state. Revalidate every dirty Mode "
+    "and every paused or dirty Cursor before use; never auto-resume a user-paused "
+    "Professional Lens."
+)
+MCP_SERVER_INSTRUCTIONS = (
+    "Governed-context contract. assist_checkpoint_tool is the sole normal Route 1-4 "
+    "consumption entry. From the complete Agent window, call at most once per real "
+    "semantic milestone before action only when governed facts may change the result. "
+    "Stay silent for self-contained/general/mechanical/local work. "
+    "Hook/tool/@shared-context is a signal, never proof. Explicit no-shared-context/"
+    "no-tool/provided-material-only, or local-only plus no shared/external context, "
+    "vetoes Assist.\n\n"
+    "Read-only/no-business-change constraints allow Assist; local Task/Lease receipts "
+    "are operational, not governed or external mutation.\n\n"
+    "For an identified teammate's already-shared method, Assist is the first "
+    "tool/action; never substitute local evidence or direct Handbook tools before it "
+    "or after an Assist failure. team_methods uses exactly one gz#### member. Use "
+    "broad focus for a topic and named only for an exact user-supplied card title. "
+    "Generating or restructuring with that method uses generate_from + generation; "
+    "explain + explanation is only for non-transforming description or facts.\n\n"
+    "Declare the smallest sufficient independent domains: project_rules for operative "
+    "norms, design_history for current/prior choices and rationale, work_state for "
+    "tasks/progress/dependencies/blockers/verification, and team_methods for one "
+    "member's shared method. Preserve every named governed object verbatim as an "
+    "opaque identity. A Route 4 dependency root, entry Work Package, unlock, blocker, "
+    "or completion-status question uses work_state only; do not add project_rules "
+    "unless a separate operative norm matters. no_progress_observed means only that "
+    "Central has no visible progress fact; waiting_on_dependency is not a "
+    "reported_blocker.\n\n"
+    "Use the exact Ticket and closed request shape in assist_checkpoint_tool. A "
+    "lossless same-window reformat needs no call. Replan only for new governed facts, "
+    "scope, freshness, conflict, strategy, acceptance, risk, or a returned directive. "
+    "alternatives. Before claiming an implementation, modification, executed review, "
+    "or other deliverable complete, copy the Ticket and use verify with non-empty "
+    "completion_claims. If a fresh formal completion check has no Ticket, first use "
+    "plan with completion_claims=[], then immediately verify with the returned Ticket; "
+    "this documented bootstrap is not a retry loop. A read-only answer or unexecuted "
+    "plan is not verification.\n\n"
+    "Fail closed on partial, invalid, unavailable, stale, or inconsistent authority: "
+    "do not replace it with local files, Git, caches, old snapshots, Catalog paging, "
+    "or direct Route tools, and do not repeat an unchanged failed call. Apply only "
+    "consumption_envelopes within their authority, freshness, permission, action_delta, "
+    "and must_not_claim boundaries. interaction_guidance is the delivery contract: "
+    "answer the user's goal with a human conclusion, supporting facts, impact, and "
+    "next step; never forward raw payloads, field names, internal ids, selectors, "
+    "hashes, or plugin/query narration. Choose prose, options, list, table, diagram, "
+    "another Host-native form, or silent application. Silent suppresses only an extra "
+    "context notice, never the normal answer.\n\n"
+    "A Professional Lens is explicit task-scoped state. Activate, pause, or close it "
+    "only on an explicit user request, with the current Ticket, named focus, and one "
+    "closed mode command. broad/none never mutate it. Apply only an active Lens to an "
+    "allowed output use; never apply or auto-resume paused, closed, dirty, or "
+    "pending-delivery state. One-shot use creates no Mode. Never impersonate the "
+    "teammate or treat the Lens as formal verification; after activation, convey its "
+    "boundary and close phrase once, then reuse the Ticket without another search."
+)
 
 
 def route_shared_context_command(
@@ -346,9 +809,9 @@ def assist_checkpoint(
     known_evidence: list[dict[str, Any]],
     reported_conflicts: list[dict[str, Any]],
     context_needs: list[str],
+    semantic_admission: dict[str, Any],
     consumption_request: dict[str, Any],
     conversation_coverage: dict[str, Any],
-    limits: dict[str, Any],
     completion_claims: list[str],
 ) -> dict[str, Any]:
     return sidecar().assist_checkpoint(
@@ -367,9 +830,10 @@ def assist_checkpoint(
             "known_evidence": known_evidence,
             "reported_conflicts": reported_conflicts,
             "context_needs": context_needs,
+            "semantic_admission": semantic_admission,
             "consumption_request": consumption_request,
             "conversation_coverage": conversation_coverage,
-            "limits": limits,
+            "limits": dict(_ASSIST_DEFAULT_LIMITS),
             "completion_claims": completion_claims,
         }
     )
@@ -965,22 +1429,33 @@ def tool_registry() -> dict[str, Callable[..., dict[str, Any]]]:
 
 
 def tool_descriptions() -> dict[str, str]:
-    return {
-        "route_shared_context_command_tool": "MANDATORY router for every user message that literally starts with @shared-context. Use this tool first for Chinese triggers such as “@shared-context 启用当前项目”“@shared-context 加载当前项目规则”“@shared-context 关闭团队分享”. Do not interpret “启用当前项目” as starting/running a server, npm script, backend service, database, or business app; in shared-context it means enabling/registering the current Agent-opened workspace through MCP setup. Pass command_text as the full user message and workspace_path as the absolute path of the current business project, not the shared-context plugin repository unless that repository is the target. If the result includes agent_setup_flow or next_mcp_call, continue with that exact MCP call after collecting any missing user_id in chat; do not tell normal users to run CLI commands.",
+    descriptions = {
+        "route_shared_context_command_tool": "Use this Router only for explicit shared-context control and setup commands, such as “@shared-context 启用当前项目”“@shared-context 加载当前项目规则”“@shared-context 关闭团队分享”. A literal @shared-context prefix alone does not make this or any other tool call mandatory. For a self-contained, general, or mechanical request whose answer cannot be changed by governed context, answer normally without calling shared-context. For a content request that may depend on governed project facts, use assist_checkpoint_tool for semantic admission instead of treating the request as a control command. Do not interpret “启用当前项目” as starting/running a server, npm script, backend service, database, or business app; in shared-context it means enabling/registering the current Agent-opened workspace through MCP setup. Pass command_text as the full user message and workspace_path as the absolute path of the current business project, not the shared-context plugin repository unless that repository is the target. If the result includes agent_setup_flow or next_mcp_call, continue with that exact MCP call after collecting any missing user_id in chat; do not tell normal users to run CLI commands.",
         "ensure_workspace_ready_tool": "Read-only readiness check for the current Agent-opened project. Use only for governance flows that explicitly enable, refresh, index, or publish the current project. Do not call this before normal central search/recommend/read usage; those only require identity. It never writes state. If status is identity_required for a usage-only flow, prefer setup_identity_tool; for an explicit project-enable flow, ask for gz#### user_id and then call setup_workspace_tool.",
         "setup_identity_tool": "Use to create the immutable local owner/team identity, or later update only its display name, for usage-side central search and reads. A different owner or team requires a separate local state; this endpoint is never silently rebound. This writes identity/device state and owner endpoint registration only; it does not enable, index, publish, or govern the current project.",
         "setup_workspace_tool": "Enable the current Agent-opened directory as a private local workspace after the user_id is known. This writes only the local workspace fact and a durable workspace_enabled event, then returns without waiting for any Route, project index, or central convergence. Independent background consumers handle subscriptions and retries. It does not promote to a Git/SVN root and does not create a public project. workspace_path must be the business project the user has open; confirmed_by_user should be true only after the user has accepted this workspace path.",
         "set_personal_permissions_tool": "Use to view, preview, or update the current user's local shared-context permissions. Progress Participation is intentionally not part of this tool; use set_public_project_work_participation_tool for that project-specific grant. distill_enabled is the Route 3 master permission. This tool never changes team roles, project maintainers, Progress roles, or central resource ACL records. For any real mutation, explain changed_fields and call again with confirmed_by_user=true; use dry_run=true for a preview.",
-        "get_public_project_work_context_tool": "Query the current workspace's uniquely bound public project before discussing or changing scope, assignments, progress, blockers, testing, acceptance, lifecycle, or completion. Returns a complete matched-set summary plus a bounded page of role-aware compact work items, stable next cursor, Catalog revision, capabilities, pending proposals/clarifications, Participation, exact read selectors, and submission target selectors. Treat implementation claims, formal status, verification, and dependency blockers as separate dimensions: done=0 or verification=missing never proves that code is not implemented. Copy next_cursor unchanged while has_more=true when item-level completeness matters. Composer source handles are omitted unless explicitly requested. It is query-only and never performs exact content reads or writes.",
-        "read_public_project_work_item_tool": "Use to exact-read one public-project Feature Progress, Work Package Note, pre-Note Work Package, or Catalog object. Copy the complete public_project_work_selector.v1 unchanged from get_public_project_work_context_tool. The selector never silently advances when Catalog, scope, ACL, Note, or frozen read material changes.",
+        "get_public_project_work_context_tool": "Direct bounded public-work read for an explicit full-Catalog, item-detail, selector, or diagnostic request; it is not a mandatory preflight before discussing project work. Ordinary semantic questions about current work state, priority, dependency, blocker, assignment, verification, or completion use assist_checkpoint_tool so the result can be closed, leased, deduplicated, and delivered through Interaction Guidance. Returns a complete matched-set progress summary, Feature summaries, observation coverage, and a bounded page of role-aware compact work items plus stable pagination and control selectors. limit is a page size from 1 through 20, defaults to 20 when omitted, and values above 20 are invalid; never probe with 50 or 100. A natural-language query containing one unique complete title, alias, or id resolves only that target; ranked matches remain when several independent objects are named. Treat no progress observed, implementation in progress, implementation reported complete, formal completion, reported blockers, dependency waiting, and verification as separate facts: done=0, planning, dependency waiting, or verification=missing never proves that code is not implemented. If the same question already has an Assist Work Application View with a complete Query Closure, do not call this tool. If a priority/dependency Query Closure is incomplete, do not reconstruct it by paging the ordinary Catalog; say that the global conclusion is not reliably closed and use only bounded safe facts. Copy next_cursor unchanged while has_more=true only when the user explicitly needs item-level completeness, such as an explicit request for the full Catalog. Composer source handles are omitted unless explicitly requested. It is query-only and never performs exact content reads or writes.",
+        "read_public_project_work_item_tool": "Use to exact-read one public-project Feature Progress, Work Package Note, pre-Note Work Package, or Catalog object. Copy the complete public_project_work_selector.v1 unchanged from get_public_project_work_context_tool, and copy it only into this exact-read tool. It is not an Assist focus selector and must never be converted into work_focus_selectors. The selector never silently advances when Catalog, scope, ACL, Note, or frozen read material changes. Do not re-read the same selector when the current Assist Work Application View already contains its exact Work Brief or the complete active window already contains that exact read, unless a returned recheck condition became true or the user explicitly needs additional content detail.",
         "apply_public_project_work_catalog_tool": "Use this maintainer-only atomic Catalog command to submit all user-confirmed Workstream, Feature, Work Package, assignment, dependency, lifecycle, stage, verification-profile, and proposal decisions in one call. The service validates the complete resultant Catalog, then uses one CAS, one transaction, and at most one new Catalog revision; any invalid item leaves all Catalog and proposal business state unchanged. Use client_ref only inside this command to express new-object relationships. Do not generate authority envelopes or make one call per object.",
         "submit_public_project_work_contribution_tool": "Submit one bounded business Contribution to an exact Work Package selector: understanding, approach, execution plan, progress, blockers, next actions, completion claim, ordinary verification claim, and opaque evidence references. The handler derives the authenticated user's authorized role and builds the internal source envelope. This is not a formal tester/acceptance Attestation and does not enable background observation.",
         "submit_public_project_work_verification_tool": "Submit or withdraw one formal Verification Attestation for an exact Feature or Work Package. Requires the exact submission target selector, current verification revision, authorized tester/acceptance role, required check results, and an independent delivery subject for attest. Copy the prior attestation id for withdraw. It never accepts ordinary chat or Contribution as formal passing evidence.",
         "set_public_project_work_participation_tool": "Use to preview or change only the current user's Progress Participation for the current workspace's public project. Always preview first with dry_run=true, explain what will and will not be read/submitted plus local gate gaps, obtain explicit user confirmation, then copy participation_preview_selector unchanged with confirmed_by_user=true and dry_run=false. This never creates roles, expands ACL, submits formal Attestations, or changes another user.",
-        "assist_checkpoint_tool": "Call at the injected Assist checkpoint before the first substantive task action, again only when a returned recheck_condition becomes true, and once with checkpoint_type=verify before the final completion answer. Submit a bounded structured declaration based on the complete current Agent window, never hidden reasoning or full chat. Copy the Assist Ticket task identity, revision, and directive_nonce exactly. " + REPORTED_CONFLICTS_AGENT_GUIDANCE + " This tool may perform authorized recall and exact reads and update only the local Assist aggregate; it cannot modify source resources, Catalog state, code, files, or external systems. Apply returned Consumption Envelopes within their action_delta, authority, freshness, and must_not_claim boundaries; intervention expresses context-action value, not user visibility. Present notification_decision.message to the user only when notification_decision.delivery=deliver. When resume_context is present, restore only its bounded task state and revalidate every paused or dirty Mode/Cursor before use.",
+        "assist_checkpoint_tool": (
+            _ASSIST_SEMANTIC_ADMISSION_FIRST_GUIDANCE
+            + _ASSIST_CHECKPOINT_V6_CALL_SHAPE
+            + _ASSIST_CHECKPOINT_TOOL_CORE_GUIDANCE
+            + _ASSIST_WINDOW_REUSE_GUIDANCE
+            + " "
+            + _ASSIST_AUTHORITY_FAILURE_GUIDANCE
+            + " "
+            + _ASSIST_CHECKPOINT_FIELD_GUIDANCE
+            + _ASSIST_CHECKPOINT_TOOL_MILESTONE_GUIDANCE
+            + _ASSIST_CHECKPOINT_TOOL_DELIVERY_GUIDANCE
+        ),
         "assist_control_task_attention_tool": "Call only when the user explicitly asks to change proactive notices for the current Assist task; never infer or silently apply a preference from the Agent's judgment. Copy task_id, task_generation, expected_task_revision, directive_nonce, and any exact notice_key from the latest Assist result. 中文自然语言映射：‘这个任务先别主动提示’→ set_policy + critical_only；‘只在设计变化时告诉我’→ set_policy + allowlist + allowed_notice_kinds=[design_delta]；‘恢复正常提示’→ set_policy + standard，若用户要求清空本任务全部提示偏好与记录则用 reset；‘忽略这条建议’→ dismiss_notice + 精确 notice_key。control_source 必须是 explicit_user_request，control_evidence_ref 只记录该用户请求的不透明引用；本工具不修改 Route 数据、权限或公共任务业务状态，且不能静音强制边界通知。",
         "assist_collect_work_catalog_sources_tool": "Call before assist_compose_work_catalog_tool when the user explicitly wants a public Work Catalog derived or revised. This collector accepts only the enabled workspace/project ids, one bounded closed Agent declaration for the current turn, an optional filter over Conversation Runtime safe projections, and already-disclosed local Artifact view ids with closed full/line ranges. It rejects paths, central resource ids, Exact Selectors, raw chats, arbitrary chat summaries, and caller-authored authority fields. Current-turn material is always sealed as agent_report, never as Host-attested or maintainer authority. Copy the three returned handle arrays directly into the matching assist_compose_work_catalog_tool arrays; acquire Central and Progress handles only from their existing exact query/read responses.",
-        "assist_compose_work_catalog_tool": "Use only when the user explicitly wants to derive or revise a public Work Catalog structure from already-issued Authorized Source Handles. Provide each sealed source kind in its dedicated array and never pass bare paths, resource IDs, arbitrary summaries, raw chats, or guessed handles. The tool resolves exact sources locally, aligns them to the current Catalog, compresses decisions, and returns a non-authoritative proposal plus application_business_args only after the existing compiler and dry-run accept it. It never writes Catalog state. After showing the whole proposal and receiving user confirmation, pass application_business_args once to apply_public_project_work_catalog_tool; do not submit per object.",
+        "assist_compose_work_catalog_tool": "Use only when the user explicitly wants to derive or revise a public Work Catalog structure from already-issued Authorized Source Handles. Provide each sealed source kind in its dedicated array and never pass bare paths, resource IDs, arbitrary summaries, raw chats, or guessed handles. The tool resolves exact sources locally, aligns them to the current Catalog, compresses decisions, and returns an Agent-facing catalog_delivery projection plus interaction_guidance. Present the overall proposal, default recommendations, and the smallest remaining decision queue in human terms; do not dump source receipts, source failures, proposal digests, operation provenance, fact IDs, selectors, revisions, or schema/transport fields. Treat application_business_args as opaque copy-through data: never display, edit, infer, or execute it before explicit user confirmation. The tool never writes Catalog state. After the user confirms the whole proposal, pass application_business_args once to apply_public_project_work_catalog_tool; do not submit per object. For refine, copy only the returned composition_session_id, composition_revision, decision_ref/option_ref and the documented answer shape.",
         "run_context_trigger_tool": "Run one explicit shared-context trigger. Use explicit_refresh when the user or Agent asks to refresh project context, and service_reconcile for low-frequency Sidecar startup/recovery compensation across enabled workspaces. Observed-context events such as agent_window_long_silence_observed enter through the generic event pipeline rather than this manual trigger tool. This does not watch files, does not poll continuously, and does not enable a workspace; call setup_workspace_tool first when the workspace is not ready.",
         "inspect_background_recovery_tool": "Use to inspect the opaque fail-closed window/guard targets that currently prevent automatic background work in one enabled workspace. It returns no native identifiers or chat text and never changes liveness. Call it before asking the user whether a crashed or stale Agent window has really ended.",
         "confirm_background_recovery_tool": "Use to resolve exactly one opaque unknown window or permanent anonymous operation guard only after the user explicitly confirms that the old Agent operation ended. Copy the exact target fields from inspect_background_recovery_tool, provide a reason, and set confirmed_by_user=true. It rejects known-active work, is audited, and is not a TTL cleanup or Route-specific control.",
@@ -988,10 +1463,10 @@ def tool_descriptions() -> dict[str, str]:
         "recommend_context_resources_tool": "Recommend visible Context Resource Manifests for a specific task/query. Use when the user asks whether there is an available workflow, skill, rule, method, teammate resource, example, demo flow, reusable context, or current design方案, including Chinese requests like “有没有做 demo 的工作流” and “有没有 AIMC2 的设计方案”. Requires shared-context identity but does not require the current project to be enabled; workspace_path is optional relevance context only. Returns metadata, summaries, reasons, and resource_id values only; never returns raw source text. Design results are folded by governed scope + design_object_key: the query-ranked current spec or evolution stays primary and same-object current/local/canonical resources appear in related_design_resources with their own exact selectors; treat them as complementary views, not competing designs. A top-level design_artifact may include design_artifact_members: report it as one current design object plus its current/candidate subplans, not as “only one document”. Each Artifact member carries its own exact_selector. If a member also has preferred_read.read_path=local_agent_file_tools_preferred, inspect/read its local_artifact_view_id to obtain the authorized native path and use Agent file tools; otherwise load the member cview with read_context_resource_tool and its exact_selector. For “为什么/如何迭代/为何改动”, prefer a matching design_evolution result; canonical revision numbers describe Central registration, never source-design history. source_observed_at and central_indexed_at are distinct and must not be described as the source document's update time. Show candidates for the user/Agent to choose, then progressively load only what the task needs.",
         "list_context_resources_tool": "List visible Context Resource Manifests with optional query/scope filters. Use for browsing or debugging available resources, not for loading content. It does not reindex and never returns raw source text or private locators. Prefer recommend_context_resources_tool when the user has a concrete task intent.",
         "inspect_user_context_tool": "Inspect one gz#### user's visible shared-context footprint across Generic resources, Artifact contributions, Design canonicals, and compact User Handbook cards. Use when the user asks what projects/resources/capabilities or reusable working knowledge a teammate has, such as “gz1188 这个用户有什么项目”. Requires identity but does not require the current project to be enabled. Every plane uses bounded permission-partitioned recall and authoritative ACL rechecks; permission-hidden resources, projects, titles, and counts are not disclosed. Handbook cards return a dedicated handbook_read_selector for the specialized exact-read tool, never a generic resource selector.",
-        "search_user_handbook_tool": "Search User Collaboration Handbooks for owner-specific work terminology, judgment criteria, reusable methods, or collaboration protocols. Set owner_user_id for questions such as “他所说的心流是什么意思” or “他怎样设计 Unity 架构来减少 Bug”; leave it empty only for a real cross-member question such as “团队里谁共享过这类方法”. This is not a general user profile or personality search. Results may be system-inferred from repeated owner-directed workflows or observed patterns; use the returned claim basis, inferred marker, confidence, scope, and boundaries instead of requiring owner confirmation. It returns only ACL-filtered exact card revisions and compact component contracts, never raw evidence. If status is unknown, report insufficient evidence and use clarification_questions rather than inventing an answer.",
-        "consume_user_handbook_tool": "Preferred entry for a concrete question about one member's expression, judgment, method, or collaboration signal. It performs authorized Handbook search, exact-revision read, and deterministic intent-specific projection in one call. Pass the member's gz#### owner_user_id, the user's full current question in text, and exactly one of interpret_expression, understand_judgment, apply_method, or collaborate_with. The result returns grounded meaning/actions/steps/boundaries instead of the raw Markdown body. If status is unknown, use its clarification_questions and do not fill gaps with generic knowledge or Route 2 project details. It never speaks as the owner and never reads raw conversation evidence.",
-        "read_user_handbook_card_tool": "Use this to read one exact User Collaboration Handbook card selected by search_user_handbook_tool. Copy that result's complete handbook_read_selector unchanged; it is a closed central-or-local selector and must not be reconstructed from flat fields. This reads only the exact generated card snapshot, never raw chats or evidence, and supports summary/search/line_range/full_text progressive reads. Treat stale, owner_offline, and permission states as unreadable.",
-        "resolve_user_handbook_step_components_tool": "Resolve only one step of an exact User Method Playbook selected by search_user_handbook_tool. Copy the complete handbook_read_selector unchanged, then pass the exact step_key and one explicit availability/summary/search/line_range/full_text operation. Local-only Playbooks resolve exact owner-private local Artifact components without falling back to Central; central selectors use the private broker wire. full_text is one bounded page for Artifact components: follow next_start_line with the same exact selector until at_source_end=true, and claim a complete source only after a contiguous read from line 1. Missing, permission_required, owner_offline, and stale components are not readable.",
+        "search_user_handbook_tool": "Explicit Handbook catalog browsing/diagnostic entry only; it is never the entry for ordinary task reasoning, one-shot teammate-method use, or Professional Lens activation. Those flows must call assist_checkpoint_tool first, and a checkpoint schema, authority, permission, or availability failure must never fall back here. Search User Collaboration Handbooks only when the user explicitly asks to browse or diagnose cards/candidates. Set owner_user_id for one concrete gz#### member and leave it empty only for a real cross-member catalog question. This is not a general user profile or personality search. It returns only ACL-filtered exact card revisions and compact component contracts, never raw evidence.",
+        "consume_user_handbook_tool": "Use only as an explicitly requested low-level Handbook projection/diagnostic entry; this is not an Agent task-consumption entry. Ordinary interpretation, method application, collaboration assistance, and every Professional Lens flow must use assist_checkpoint_tool so admission, exact evidence, Lease, Mode, deduplication, and Interaction Guidance remain one transaction. Never call this before Assist or as fallback after any Assist failure. For an explicitly requested low-level diagnostic, it performs authorized search, exact-revision read, and deterministic projection. Shared system-inferred cards are included by default; set include_inferred=false only when the user explicitly requires owner-confirmed wording. It never speaks as the owner or reads raw conversation evidence.",
+        "read_user_handbook_card_tool": "Use only for explicit exact-card inspection, after the user asks to inspect a card and a prior explicit Handbook browse returned its complete handbook_read_selector. It is not a fallback for assist_checkpoint_tool and must never be used to build or repair a Professional Lens. Copy the selector unchanged. This reads only the exact generated card snapshot, never raw chats or evidence, and supports summary/search/line_range/full_text progressive reads. Treat stale, owner_offline, and permission states as unreadable.",
+        "resolve_user_handbook_step_components_tool": "Use only for explicit card-component inspection, after the user asks for source-level detail and an explicit Handbook browse returned the exact selector. It is not a fallback for assist_checkpoint_tool and must never be used to build or repair a Professional Lens. Copy the complete handbook_read_selector unchanged, then pass the exact step_key and one bounded operation. Missing, permission_required, owner_offline, and stale components are not readable.",
         "resolve_design_artifact_member_tool": "Use this only to resolve one immutable artifact_members snapshot entry from an exact generated Design Evolution result. Copy the generated parent exact_selector unchanged and use one canonical_view_id disclosed by that result. Current design_artifact search results already disclose independently authorized design_artifact_members with exact_selector values; read those through read_context_resource_tool instead. operation=availability checks the binding without reading either parent or member body; summary/search/line_range/full_text loads only that member. Artifact full_text is one bounded page, not a promise that the source ends there: keep the same exact selector/content hash, continue from next_start_line, and only claim the complete source after contiguous pages from line 1 reach at_source_end=true. Stale parent revisions, withdrawn permission, mismatched cview/digest/scope, and offline owners fail closed.",
         "manage_user_knowledge_tool": "Explicit owner control for User Collaboration Handbook knowledge. Use only when the current user asks to teach, correct, review, confirm, revoke, delete a card, or delete its evidence. Route 3 cards are shared with the authenticated team automatically while distill_enabled=true; disable that Route permission to stop non-owner search and reads. Identity always comes from the authenticated local endpoint; this tool accepts no owner, endpoint, team, actor, or requester identity fields. Owner-authored text is not written to the shared-context audit log.",
         "retry_user_knowledge_command_tool": "Retry one previously submitted non-terminal Owner Knowledge command by its exact command_id. The stored immutable command payload is reused; do not submit replacement text or changed CAS values under the same id. Use after a retryable central/network result or an interrupted deletion/purge flow.",
@@ -1010,10 +1485,343 @@ def tool_descriptions() -> dict[str, str]:
         "revoke_context_resource_tool": "Revoke an eligible generic owner-published resource by resource_id. Artifact identities require Artifact Registry owner commands; Route-generated assets require their generated-asset owner control and are rejected here. Use only when the owner/user explicitly asks to revoke the generic resource.",
         "doctor_context_tool": "Run local diagnostics for Sidecar, MCP registration health, Team Broker connectivity and build contract, identity/workspace state, registry, policy, queue, audit, caches, local plugin LLM configuration, and Broker-owned Central Steward LLM configuration. Use when setup/install/status seems broken. check_llm asks both owning processes to make bounded live LLM probes; keep it false unless the user asks to verify connectivity.",
     }
+    descriptions["assist_checkpoint_tool"] += (
+        " " + _ASSIST_DECLARATION_SCOPE_GUIDANCE
+    )
+    return descriptions
+
+
+def _compact_metadata_text(value: str, *, max_chars: int) -> str:
+    """Keep discovery guidance bounded without weakening runtime validation."""
+
+    normalized = " ".join(value.split())
+    if len(normalized) <= max_chars:
+        return normalized
+    sentence_end = normalized.rfind(". ", 0, max_chars)
+    if sentence_end >= max_chars // 2:
+        return normalized[: sentence_end + 1]
+    return normalized[: max_chars - 1].rstrip() + "…"
+
+
+def _assist_checkpoint_discovery_example() -> str:
+    prefix = "shown here is required. Copy this exact nesting and change values only: "
+    suffix = ". Do not move consumption_request"
+    encoded = _ASSIST_CHECKPOINT_V6_CALL_SHAPE.split(prefix, 1)[1]
+    return encoded.split(suffix, 1)[0]
+
+
+def _assist_checkpoint_discovery_description() -> str:
+    return (
+        "Primary semantic admission. From the complete Agent window, call at most "
+        "once per real semantic milestone before shell, local workspace, or Git "
+        "action when governed project facts may change the result. Skip "
+        "self-contained/general/mechanical/local work. Hook visibility and "
+        "@shared-context are signals only. Explicit no-shared-context, no-tools, "
+        "provided-material-only, or local-only plus no shared/external context is a "
+        "veto; read-only/no-business-change is not. Never fall back to direct Route "
+        "tools after an Assist failure.\n\n"
+        "Use the closed assist_checkpoint.v6 shape below; every shown key is required, "
+        "there are no legacy aliases, and values move only within their shown object:\n"
+        + _assist_checkpoint_discovery_example()
+        + "\n\n"
+        "Without a Ticket use plan with empty task_id/directive_nonce and zero "
+        "generation/revision. Copy the returned Ticket exactly for later milestones. "
+        "Use replan only for a real semantic change or returned directive. Use verify "
+        "only immediately before a non-empty deliverable completion claim. A fresh "
+        "formal completion check without a Ticket first establishes one with plan and "
+        "completion_claims=[], then immediately verifies with that Ticket; do not loop. "
+        "Read-only answers and unexecuted plans never verify.\n\n"
+        "Declare only independent direct domains: project_rules, design_history, "
+        "work_state, or team_methods. Route 4 status/root/dependency/blocker/verification "
+        "uses work_state. Preserve named Design objects verbatim and use named subjects; "
+        "use broad only for discovery. team_methods has exactly one gz#### member: broad "
+        "for a topic, named only for an exact user-supplied card title. One-shot use has "
+        "no mode command. A Professional Lens transition requires an explicit user "
+        "request, current Ticket, named focus, and one activate/pause/close command; "
+        "never auto-resume or impersonate the teammate.\n\n"
+        "Use only returned consumption_envelopes within authority, freshness, permission, "
+        "action_delta, and must_not_claim. interaction_guidance controls presentation: "
+        "answer with a human conclusion, supporting facts, impact, and next step; never "
+        "dump raw payloads, fields, ids, selectors, hashes, or plugin narration. Choose "
+        "natural prose, options, list, table, diagram, another Host-native form, or silent "
+        "application. Silent hides only an extra context notice, never the user's answer."
+    )
 
 
 @lru_cache(maxsize=1)
-def tool_schemas() -> dict[str, dict[str, Any]]:
+def tool_discovery_descriptions() -> dict[str, str]:
+    """Return bounded descriptions actually advertised over MCP discovery."""
+
+    full = tool_descriptions()
+    compact = {
+        name: _compact_metadata_text(description, max_chars=560)
+        for name, description in full.items()
+    }
+    compact.update(
+        {
+            "route_shared_context_command_tool": (
+                "Router only for explicit shared-context setup/control commands such as "
+                "‘@shared-context 启用当前项目’. The prefix alone never forces a call: "
+                "answer self-contained/general/mechanical requests normally, and send "
+                "content questions that may depend on governed facts to "
+                "assist_checkpoint_tool. ‘启用项目’ means registering the current "
+                "business workspace, not starting its server. Pass the full message and "
+                "absolute Host workspace path; follow any returned next_mcp_call exactly."
+            ),
+            "assist_checkpoint_tool": _assist_checkpoint_discovery_description(),
+            "assist_control_task_attention_tool": (
+                "Call only after an explicit user request to change proactive notices "
+                "for the current Assist Ticket; never infer a preference. Copy Ticket "
+                "identity/revision/nonce and any exact notice_key. Examples: ‘这个任务先别"
+                "主动提示’ = set_policy/critical_only; ‘只在设计变化时告诉我’ = "
+                "set_policy/allowlist with design_delta; ‘恢复正常提示’ = standard (or "
+                "reset only when explicitly clearing all task-local state); ‘忽略这条建议’ "
+                "= dismiss_notice with the exact notice_key."
+            ),
+            "set_personal_permissions_tool": (
+                "View or preview/update only this user's local shared-context policy. "
+                "Progress Participation is separate. Mutations require dry_run preview, "
+                "a human explanation of changed_fields, explicit confirmation, then "
+                "confirmed_by_user=true; never infer consent or alter team/project ACLs."
+            ),
+            "get_public_project_work_context_tool": (
+                "Direct bounded Route 4 read only for an explicit full Catalog, exact "
+                "item, selector, or diagnostic request; ordinary status/priority/"
+                "dependency questions use assist_checkpoint_tool. Page limit is 1..20. "
+                "Do not page to reconstruct an incomplete global closure or repeat a "
+                "closed Assist view. Keep no-progress, implementation, dependency wait, "
+                "reported blocker, verification, and formal done as separate facts."
+            ),
+            "read_public_project_work_item_tool": (
+                "Exact-read one Route 4 object only from the complete selector returned "
+                "by get_public_project_work_context_tool. Copy it unchanged; it is never "
+                "an Assist work_focus_selector and never advances revisions. Do not "
+                "re-read content already present in the active Assist Work Brief unless "
+                "a documented recheck condition changed or the user asks for detail."
+            ),
+            "apply_public_project_work_catalog_tool": (
+                "Maintainer-only atomic application of one fully user-confirmed Work "
+                "Catalog proposal. Copy Composer application_business_args unchanged and "
+                "submit once, never per object. The service validates the complete result "
+                "and commits at most one CAS revision; any invalid item changes nothing."
+            ),
+            "assist_collect_work_catalog_sources_tool": (
+                "Collect authorized bounded source handles before Composer. Accept only "
+                "the enabled workspace/project ids, one closed current-turn Agent report, "
+                "safe Conversation Runtime filters, and already-disclosed Artifact views; "
+                "never paths, raw chats, arbitrary summaries, resource ids, or invented "
+                "authority. Copy returned handle arrays unchanged into Composer."
+            ),
+            "assist_compose_work_catalog_tool": (
+                "Compose or refine a local non-authoritative Work Catalog proposal from "
+                "authorized source handles. Present catalog_delivery as a human proposal, "
+                "default recommendations, and the smallest decision queue; hide receipts, "
+                "failures, digests, provenance, ids, selectors, revisions, and schemas. "
+                "application_business_args is opaque: never display/edit/execute it until "
+                "the user confirms the whole proposal, then copy it once to the apply tool."
+            ),
+            "recommend_context_resources_tool": (
+                "Recommend ACL-visible governed resources for a concrete task. It returns "
+                "metadata and exact selectors, never source text. Treat same Design "
+                "object's canonical/evolution/member views as complementary. Prefer a "
+                "matching evolution for why/how/what-changed; Central revision and indexing "
+                "time are not source history. Select only useful results, then progressively "
+                "read with the exact selector."
+            ),
+            "search_user_handbook_tool": (
+                "Explicit Route 3 card browsing/diagnostics only. Ordinary method use and "
+                "every Professional Lens flow start with assist_checkpoint_tool; never use "
+                "this before Assist or as fallback after its failure. Search one concrete "
+                "gz#### owner unless the user explicitly requests a cross-member catalog."
+            ),
+            "consume_user_handbook_tool": (
+                "Low-level explicit Route 3 projection diagnostics only, never ordinary "
+                "method use or Professional Lens. Those flows must use Assist so admission, "
+                "exact evidence, Lease, Mode, deduplication, and delivery remain atomic. "
+                "Never call before Assist or after an Assist failure."
+            ),
+            "read_context_resource_tool": (
+                "Progressively read one selected resource using its exact selector. Never "
+                "advance a stale revision silently. Artifact full_text is paged: preserve "
+                "selector/hash and continue next_start_line; claim completeness only after "
+                "contiguous pages from line 1 reach at_source_end=true. For same-endpoint "
+                "local files, use the returned native path and Agent file tools. Hide "
+                "internal resource ids unless diagnostics were requested."
+            ),
+            "get_context_pack_tool": (
+                "Build a bounded Context Pack only from selected resource ids plus their "
+                "matching exact selectors. Same-endpoint files return native local file "
+                "references; stale or missing central selectors are skipped, never upgraded. "
+                "Respect max_tokens, load_mode, activation, and usage instructions."
+            ),
+            "manage_user_knowledge_tool": (
+                "Explicit Route 3 owner control for teaching, correcting, reviewing, "
+                "confirming, revoking, or deleting the current user's Handbook knowledge. "
+                "Never infer owner identity or consent. Use exact command/CAS receipts for "
+                "follow-ups; owner-authored text must not enter audit logs."
+            ),
+        }
+    )
+    return compact
+
+
+def _schema_without_descriptions(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _schema_without_descriptions(item)
+            for key, item in value.items()
+            if key != "description"
+        }
+    if isinstance(value, list):
+        return [_schema_without_descriptions(item) for item in value]
+    return value
+
+
+def _set_schema_guidance(
+    schema: dict[str, Any],
+    path: tuple[str, ...],
+    description: str,
+) -> None:
+    current: Any = schema
+    for key in path:
+        current = current[key]
+    current["description"] = description
+
+
+_ASSIST_DISCOVERY_SCHEMA_GUIDANCE: dict[tuple[str, ...], str] = {
+    ("properties", "request_id"): (
+        "Fresh global UUID for every changed request; reuse only for an identical "
+        "transport retry."
+    ),
+    ("properties", "checkpoint_type"): (
+        "plan creates the first Ticket; replan is a real semantic change/directive; "
+        "verify immediately precedes a non-empty completion claim."
+    ),
+    ("properties", "task_id"): "Copy from the current Ticket; empty only for first plan.",
+    ("properties", "task_generation"): "Copy from Ticket; zero only for first plan.",
+    ("properties", "expected_task_revision"): "Copy latest Ticket revision; zero only for first plan.",
+    ("properties", "directive_nonce"): "Copy latest Ticket nonce; empty only for first plan.",
+    ("properties", "workspace_ref", "properties", "workspace_path"): (
+        "Absolute current Host cwd; establishes scope and never authorizes a local read."
+    ),
+    ("properties", "task_understanding", "properties", "goal"): (
+        "Bounded goal/constraints; preserve every exact governed object name verbatim."
+    ),
+    ("properties", "task_understanding", "properties", "users"): (
+        "Exactly one concrete gz#### for team_methods; otherwise no collective labels."
+    ),
+    ("properties", "known_evidence"): "Closed evidence objects already held; never raw prompt text.",
+    ("properties", "reported_conflicts"): (
+        "Only bounded typed conflicts already observed; never code, diffs, chat, or hidden reasoning."
+    ),
+    ("properties", "semantic_admission"): "Closed semantic admission; never place its fields at tool root.",
+    ("properties", "semantic_admission", "properties", "trigger_source"): (
+        "agent_window for a first no-Ticket plan; hook_directive only while copying a current Hook Ticket."
+    ),
+    ("properties", "semantic_admission", "properties", "context_dependencies"): (
+        "Smallest independent enum set: project_rules, design_history, work_state, or team_methods."
+    ),
+    ("properties", "semantic_admission", "properties", "explicit_context_vetoes"): (
+        "Only explicit no_shared_context/local_only/provided_material_only/no_tools vetoes; ordinary constraints are not vetoes."
+    ),
+    ("properties", "consumption_request"): "Closed requested use, identity focus, and delivery extent.",
+    ("properties", "consumption_request", "properties", "capabilities"): (
+        "Minimal capability set; use verify_against only with checkpoint_type=verify."
+    ),
+    ("properties", "consumption_request", "properties", "output_target"): (
+        "Concise delivery objective for this checkpoint, not a copy of the full prompt."
+    ),
+    ("properties", "consumption_request", "properties", "output_use"): (
+        "Intended use; teammate-shaped artifact/checklist generation uses generation."
+    ),
+    ("properties", "consumption_request", "properties", "result_extent"): (
+        "bounded unless every separate authorized matching object must be enumerated."
+    ),
+    ("properties", "consumption_request", "properties", "mode_commands"): (
+        "Empty for one-shot use; Lens transition requires explicit request, Ticket, named focus, and one command."
+    ),
+    ("properties", "consumption_request", "properties", "work_focus_selectors"): (
+        "First Route 4 plan uses []; later exact focus copies only disclosed typed object kind/id."
+    ),
+    ("properties", "consumption_request", "properties", "team_method_focus"): (
+        "none without lookup/reuse; broad for one member/topic; named only for exact formal card title."
+    ),
+    ("properties", "consumption_request", "properties", "subject_mode"): (
+        "none without Design, broad for Design discovery, named for explicit governed Design objects."
+    ),
+    ("properties", "consumption_request", "properties", "required_subjects"): (
+        "Every explicitly named governed Design object, preserved verbatim; [] for broad/none."
+    ),
+    ("properties", "conversation_coverage"): "Opaque coverage only; never full conversation text.",
+    ("properties", "completion_claims"): (
+        "Non-empty only on verify. Fresh check without Ticket: empty plan, then verify with returned Ticket."
+    ),
+}
+
+
+@lru_cache(maxsize=1)
+def tool_discovery_schemas() -> dict[str, dict[str, Any]]:
+    """Return shape-equivalent schemas with bounded Agent-facing guidance."""
+
+    full = tool_schemas()
+    compact = {
+        tool_name: _schema_without_descriptions(source_schema)
+        for tool_name, source_schema in full.items()
+    }
+    assist_schema = compact["assist_checkpoint_tool"]
+    for path, description in _ASSIST_DISCOVERY_SCHEMA_GUIDANCE.items():
+        _set_schema_guidance(assist_schema, path, description)
+    return compact
+
+
+_READ_ONLY_MCP_TOOLS = frozenset(
+    {
+        "ensure_workspace_ready_tool",
+        "get_public_project_work_context_tool",
+        "read_public_project_work_item_tool",
+        "inspect_background_recovery_tool",
+        "get_background_recovery_status_tool",
+        "recommend_context_resources_tool",
+        "list_context_resources_tool",
+        "inspect_user_context_tool",
+        "search_user_handbook_tool",
+        "read_user_handbook_card_tool",
+        "resolve_user_handbook_step_components_tool",
+        "resolve_design_artifact_member_tool",
+        "get_user_knowledge_command_status_tool",
+        "inspect_context_resource_tool",
+        "check_context_access_tool",
+        "read_context_resource_tool",
+    }
+)
+_DESTRUCTIVE_MCP_TOOLS = frozenset({"revoke_context_resource_tool"})
+
+
+@lru_cache(maxsize=1)
+def tool_annotation_hints() -> dict[str, dict[str, bool]]:
+    """Conservative MCP hints; empty means the mixed effect is unspecified."""
+
+    hints = {tool_name: {} for tool_name in tool_registry()}
+    for tool_name in _READ_ONLY_MCP_TOOLS:
+        hints[tool_name] = {"readOnlyHint": True, "destructiveHint": False}
+    for tool_name in _DESTRUCTIVE_MCP_TOOLS:
+        hints[tool_name] = {"readOnlyHint": False, "destructiveHint": True}
+    return hints
+
+
+@lru_cache(maxsize=2)
+def tool_schemas(
+    *,
+    include_cross_field_conditions: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Return portable exposed schemas or the full local validation schemas.
+
+    The public MCP catalog intentionally omits the Assist checkpoint's large
+    top-level conditional block because some Hosts reject ``if``/``then``/``allOf``.
+    It retains one compact portable ``anyOf`` for the completion-claim gate.
+    The local runtime validator asks for ``include_cross_field_conditions=True``
+    and therefore keeps every remaining cross-field fail-closed rule.
+    """
     def text(description: str, default: str | None = None, enum: list[str] | None = None, pattern: str | None = None) -> dict[str, Any]:
         value: dict[str, Any] = {"type": "string", "description": description}
         if default is not None:
@@ -2292,15 +3100,19 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
         maximum_items: int,
         maximum_length: int,
         minimum_items: int = 0,
+        enum: list[str] | None = None,
     ) -> dict[str, Any]:
+        items: dict[str, Any] = {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": maximum_length,
+        }
+        if enum is not None:
+            items["enum"] = enum
         return {
             "type": "array",
             "description": description,
-            "items": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": maximum_length,
-            },
+            "items": items,
             "minItems": minimum_items,
             "maxItems": maximum_items,
             "uniqueItems": True,
@@ -2322,17 +3134,23 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 4096,
-                "description": "Absolute path of the current Agent workspace; it remains local.",
+                "description": "Required non-empty absolute path of the current Agent working directory. Copy the Host cwd even when the user forbids reading local code or documents: this field establishes workspace scope and does not authorize any local read. It remains local.",
             },
         },
         ["workspace_id", "project_id", "workspace_path"],
     )
     assist_task_understanding = schema(
         {
-            "goal": {"type": "string", "minLength": 1, "maxLength": 4000},
+            "goal": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4000,
+        "description": "Bounded task goal and constraints in the user's language. Preserve every explicitly named project object or term verbatim, especially the subject of a why, how, or what-changed question. Route-specific broad retrieval text belongs in team_method_focus.retrieval_query, not here.",
+            },
             "task_phase": {
                 "type": "string",
                 "enum": sorted(TASK_PHASES),
+                "description": "Current task phase; choose the closest offered lifecycle value without inventing a completion claim.",
             },
             "files": assist_strings(
                 "Only files directly involved in this task; never scan the workspace for this field.",
@@ -2340,23 +3158,26 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 maximum_length=1024,
             ),
             "modules": assist_strings(
-                "Modules directly involved in the task.",
+                "Only modules, Routes, artifacts, subsystems, or other project objects directly involved in the task. If the user explicitly names one—especially as the subject of a why, how, or what-changed question—copy the complete name verbatim in the original language as one opaque item; never omit, translate, paraphrase, broaden, split, or replace it with an inferred category.",
                 maximum_items=128,
                 maximum_length=256,
             ),
             "features": assist_strings(
-                "Product or code features directly involved in the task.",
+                "Only product/code features or exact domain terms directly involved in the task. Copy user-supplied names and terms verbatim in the original language as opaque items; never translate, paraphrase, broaden, split, or add generic inferred topics.",
                 maximum_items=128,
                 maximum_length=512,
             ),
             "users": assist_strings(
-                "Explicitly involved shared-context user ids only.",
+                "Explicitly involved shared-context member ids in gz#### form only. Collective labels such as team/团队/同事 are not user ids; leave this empty unless a concrete member is addressed. Every checkpoint that declares team_methods or carries a broad/named team_method_focus must contain exactly one member here.",
                 maximum_items=32,
                 maximum_length=128,
             ),
         },
         ["goal", "task_phase", "files", "modules", "features", "users"],
     )
+    assist_task_understanding["properties"]["users"]["items"][
+        "pattern"
+    ] = _ASSIST_MEMBER_ID_PATTERN
     assist_known_evidence = schema(
         {
             "kind": {"type": "string", "minLength": 1, "maxLength": 96},
@@ -2411,13 +3232,13 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 256,
-                "description": "Exact Design Evidence Binding previously returned by Assist.",
+                "description": "Single opaque binding ref attached to the exact current Design claim previously returned by Assist.",
             },
             "authoritative_evidence_claim_ref": {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 256,
-                "description": "Exact authoritative claim ref previously returned with that Binding.",
+                "description": "Exact current Design claim detail_ref returned with that binding ref.",
             },
             "authoritative_claim": {
                 "type": "string",
@@ -2451,7 +3272,7 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
             },
             "mode_kind": {
                 "type": "string",
-                "enum": ["professional_lens", "project_context_guard"],
+                "enum": ["professional_lens"],
             },
             "subject_user_id": {"type": "string", "maxLength": 128},
             "allowed_uses": assist_strings(
@@ -2474,6 +3295,74 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
             "activation_evidence_ref",
         ],
     )
+    assist_mode_command["allOf"] = [
+        {
+            "if": {
+                "properties": {
+                    "mode_kind": {"const": "professional_lens"},
+                },
+                "required": ["mode_kind"],
+            },
+            "then": {
+                "properties": {
+                    "subject_user_id": {
+                        "type": "string",
+                        "pattern": r"^gz\d{4}$",
+                    },
+                }
+            },
+        },
+        {
+            "if": {
+                "properties": {
+                    "mode_kind": {"const": "professional_lens"},
+                    "operation": {"const": "activate"},
+                },
+                "required": ["mode_kind", "operation"],
+            },
+            "then": {
+                "properties": {
+                    "allowed_uses": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": sorted(PROFESSIONAL_LENS_ALLOWED_USES),
+                        },
+                        "minItems": 1,
+                        "maxItems": 16,
+                        "uniqueItems": True,
+                    },
+                    "activation_source": {
+                        "const": "explicit_user_request"
+                    },
+                    "activation_evidence_ref": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                    },
+                }
+            },
+        },
+        {
+            "if": {
+                "properties": {
+                    "mode_kind": {"const": "professional_lens"},
+                    "operation": {"enum": ["pause", "close"]},
+                },
+                "required": ["mode_kind", "operation"],
+            },
+            "then": {
+                "properties": {
+                    "allowed_uses": {
+                        "type": "array",
+                        "maxItems": 0,
+                    },
+                    "activation_source": {"const": ""},
+                    "activation_evidence_ref": {"const": ""},
+                }
+            },
+        },
+    ]
     assist_work_focus = schema(
         {
             "object_kind": {
@@ -2484,40 +3373,195 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
         },
         ["object_kind", "object_id"],
     )
+    assist_work_focus["description"] = (
+        "One newly requested exact Route 4 object already identified in a "
+        "prior Work Application Item's typed facts for this Assist task. Copy "
+        "only object_kind plus the corresponding authoritative object id from "
+        "those facts. Never derive this value from exact_selector, a Work View "
+        "Token, Query Closure, title, summary, topic, guess, or free text. This "
+        "schema is not used for a same-bound-view recheck."
+    )
+    assist_required_subject = schema(
+        {
+            "schema": {"const": "assist_required_subject.v1"},
+            "authority_domain": {"const": "design_decision"},
+            "subject_kind": {"const": "design_object"},
+            "identity_value": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512,
+            },
+        },
+        [
+            "schema",
+            "authority_domain",
+            "subject_kind",
+            "identity_value",
+        ],
+    )
+    assist_team_method_focus = schema(
+        {
+            "schema": {"const": TEAM_METHOD_FOCUS_SCHEMA},
+            "focus_mode": {
+                "type": "string",
+                "enum": ["none", "broad", "named"],
+            },
+            "identity_value": {
+                "type": "string",
+                "maxLength": 512,
+                "pattern": r"^[^\x00-\x1F\x7F]*$",
+            },
+            "retrieval_query": {
+                "type": "string",
+                "maxLength": 512,
+                "pattern": r"^[^\x00-\x1F\x7F]*$",
+            },
+        },
+        ["schema", "focus_mode", "identity_value", "retrieval_query"],
+    )
+    assist_team_method_focus["allOf"] = [
+        {
+            "if": {
+                "properties": {"focus_mode": {"const": "named"}},
+                "required": ["focus_mode"],
+            },
+            "then": {
+                "properties": {
+                    "identity_value": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "pattern": (
+                            r"^[^\s\x00-\x1F\x7F]"
+                            r"(?:[^\x00-\x1F\x7F]*[^\s\x00-\x1F\x7F])?$"
+                        ),
+                    },
+                },
+            },
+            "else": {
+                "properties": {"identity_value": {"const": ""}},
+            },
+        },
+        {
+            "if": {
+                "properties": {"focus_mode": {"const": "broad"}},
+                "required": ["focus_mode"],
+            },
+            "then": {
+                "properties": {
+                    "retrieval_query": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "pattern": (
+                            r"^[^\s\x00-\x1F\x7F]"
+                            r"(?:[^\x00-\x1F\x7F]*[^\s\x00-\x1F\x7F])?$"
+                        ),
+                    },
+                },
+            },
+            "else": {
+                "properties": {"retrieval_query": {"const": ""}},
+            },
+        },
+    ]
+    assist_team_method_focus["description"] = (
+        _ASSIST_TEAM_METHOD_FOCUS_GUIDANCE
+    )
     assist_consumption_request = schema(
         {
             "capabilities": assist_strings(
-                "How authorized context may help the current output, such as apply, review_against, explain, or verify_against.",
+                "How authorized context may help. Use explain with output_use=explanation for ordinary non-transforming facts or status. With team_methods, explain only to describe the method without transforming an artifact; use generate_from with output_use=generation when the method shapes generation, reordering, rewriting, or restructuring of a checklist, template, draft, summary, or other artifact, including chat-only output. Use apply for a plan or implementation, review_against for review, compare only for an A-vs-B comparison between distinct alternatives or objects. Use activate_lens for an explicitly requested professional lens, and watch_delta only with checkpoint_type=replan when the same Assist task rechecks an earlier bound object or baseline; for Route 4 this requires work_focus_selectors=[] because Sidecar reuses the local Cursor. Use verify_against only with a real non-empty deliverable completion claim. Do not combine explain and verify_against for an ordinary read-only status answer, including an explanation of why formal completion is still unavailable.",
                 maximum_items=16,
                 maximum_length=64,
+                enum=list(_ASSIST_CAPABILITIES),
             ),
             "output_target": {
                 "type": "string",
                 "minLength": 1,
-                "maxLength": 128,
+                "maxLength": MAX_OUTPUT_TARGET_LENGTH,
+                "description": (
+                    "Concise natural-language description of the intended "
+                    f"result, at most {MAX_OUTPUT_TARGET_LENGTH} characters. "
+                    "Summarize the delivery objective rather than copying the "
+                    "full user message."
+                ),
+            },
+            "output_use": {
+                "type": "string",
+                "enum": sorted(ASSIST_OUTPUT_USES),
+                "description": (
+                    "The single policy category of the current deliverable, "
+                    "separate from capability and task_phase. It is the only "
+                    "key used to match a persistent Professional Lens against "
+                    "its user-authorized allowed_uses. Choose the narrowest "
+                    "applicable value: use generation for team_methods-shaped generation, "
+                    "reordering, rewriting, or restructuring, including chat output. Use "
+                    "explanation for non-transforming facts, status, or method description. "
+                    "verification "
+                    "is reserved for formal "
+                    "completion checking and can never be authorized by a "
+                    "Professional Lens. Do not invent custom values."
+                ),
+            },
+            "result_extent": {
+                "type": "string",
+                "enum": sorted(CONSUMPTION_RESULT_EXTENTS),
+                "description": _ASSIST_RESULT_EXTENT_AGENT_GUIDANCE,
             },
             "mode_commands": {
                 "type": "array",
                 "items": assist_mode_command,
                 "maxItems": 16,
+                "description": _ASSIST_MODE_AGENT_GUIDANCE,
             },
             "work_focus_selectors": {
                 "type": "array",
                 "items": assist_work_focus,
                 "maxItems": 64,
+                "description": (
+                    "Closed Route 4 focus. Items are objects {object_kind, "
+                    "object_id}; titles and strings are invalid. An agent_window "
+                    "plan must be exactly []; keep exact user-supplied Work titles "
+                    "in task_understanding. Same-view replan + watch_delta also "
+                    "uses []; non-empty is only a newly requested exact disclosed "
+                    "object and is incompatible with exhaustive plan/replan; "
+                    "verify is bounded."
+                ),
+            },
+            "team_method_focus": assist_team_method_focus,
+            "required_subjects": {
+                "type": "array",
+                "items": assist_required_subject,
+                "maxItems": 16,
+                "description": _ASSIST_REQUIRED_SUBJECT_GUIDANCE,
+            },
+            "subject_mode": {
+                "type": "string",
+                "enum": ["none", "named", "broad"],
+                "description": (
+                    "none means no Design domain; broad means Design discovery "
+                    "without an exact named object; named means every explicitly "
+                    "named Design object is listed in required_subjects."
+                ),
             },
         },
         [
             "capabilities",
             "output_target",
+            "output_use",
+            "result_extent",
             "mode_commands",
             "work_focus_selectors",
+            "team_method_focus",
+            "subject_mode",
+            "required_subjects",
         ],
     )
     assist_checkpoint_tool_schema = schema(
         {
             "schema": {
-                "const": "assist_checkpoint.v2",
+                "const": "assist_checkpoint.v6",
                 "description": "Closed Assist checkpoint request schema.",
             },
             "request_id": {
@@ -2525,42 +3569,40 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 "minLength": 1,
                 "maxLength": 192,
                 "pattern": r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$",
-                "description": "Immutable idempotency key for this exact checkpoint payload.",
+                "description": _ASSIST_REQUEST_ID_AGENT_GUIDANCE,
             },
             "checkpoint_type": {
                 "type": "string",
                 "enum": ["plan", "replan", "verify"],
-                "description": "Plan once, replan only on a returned recheck condition, and verify before completion.",
+                "description": "Use plan for either an injected Ticket or an Agent-initiated first semantic admission; replan only for a real task-semantic change or returned recheck condition; verify only before a non-empty deliverable completion claim.",
             },
             "task_id": {
                 "type": "string",
                 "maxLength": 192,
                 "pattern": r"^(?:|[A-Za-z0-9][A-Za-z0-9._:-]{0,191})$",
-                "description": "Exact task id from the Assist Ticket; empty only for an explicit first plan without Hook support.",
+                "description": "Exact task id from the Assist Ticket; use an empty string for the first Agent-initiated semantic plan when no Hook Ticket exists.",
             },
             "task_generation": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Exact task generation from the Assist Ticket; zero only with an empty task_id first plan.",
+                "description": "Exact task generation from the Assist Ticket; use zero with an empty task_id for the first Agent-initiated plan.",
             },
             "expected_task_revision": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Exact aggregate revision observed by the Agent.",
+                "description": "Exact aggregate revision observed by the Agent; use zero for the first Agent-initiated plan without a Ticket.",
             },
             "directive_nonce": {
                 "type": "string",
                 "maxLength": 192,
                 "pattern": r"^(?:|[A-Za-z0-9][A-Za-z0-9._:-]{0,191})$",
-                "description": "Exact nonce from the injected directive; empty only for explicit no-Hook task establishment.",
+                "description": "Exact nonce from the latest Ticket/directive; use an empty string for the first Agent-initiated plan without a Ticket.",
             },
             "workspace_ref": {
                 **assist_workspace_ref,
-                "description": "Current local workspace and optional public-project binding.",
             },
             "task_understanding": {
                 **assist_task_understanding,
-                "description": "Bounded task semantics derived from the complete current window.",
             },
             "planned_actions": assist_strings(
                 "Bounded action summaries, never hidden reasoning.",
@@ -2590,9 +3632,62 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 maximum_items=64,
                 maximum_length=192,
             ),
+            "semantic_admission": {
+                **schema(
+                    {
+                        "trigger_source": {
+                            "type": "string",
+                            "enum": sorted(SEMANTIC_TRIGGER_SOURCES),
+                            "description": _ASSIST_TRIGGER_SOURCE_AGENT_GUIDANCE,
+                        },
+                        "context_dependencies": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "enum": sorted(SEMANTIC_CONTEXT_DEPENDENCIES),
+                            },
+                            "maxItems": 8,
+                            "uniqueItems": True,
+                            "description": (
+                                "Closed: copy items.enum exactly; "
+                                "authoritative_work_state/acceptance_boundaries invalid. "
+                                "Choose the smallest sufficient set of independent "
+                                "authority domains that may change the action, not "
+                                "search keywords. "
+                                "design_history covers current/prior choices, "
+                                "rationale and abandoned directions; add "
+                                "project_rules only for a separately operative "
+                                "norm. work_state covers task/progress/assignment/"
+                                "dependency/blocker/verification. A Route 4 entry/root "
+                                "or dependency-chain question uses work_state alone. "
+                                "team_methods is one concrete gz#### member method or "
+                                "protocol, not a generic team decision. Use several "
+                                "direct domains only for independent needs. "
+                                "cross_window_history, acceptance_boundary and "
+                                "shared_resources are modifiers requiring a direct "
+                                "domain. Use [] when none apply."
+                            ),
+                        },
+                        "explicit_context_vetoes": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "enum": sorted(SEMANTIC_EXPLICIT_CONTEXT_VETOES),
+                            },
+                            "maxItems": 4,
+                            "uniqueItems": True,
+                            "description": "Only explicit context/tool vetoes. Any value prevents Recall, Progress Query, Exact Read, and local task creation. Keep empty for ordinary output, behavior, identity, mutation, code-reading, formatting, or delivery constraints. Set local_only only when the user explicitly requires using local materials and also forbids shared or external context. A request to avoid inspecting local code or documents while using governed shared-context evidence is the opposite and must not set local_only.",
+                        },
+                    },
+                    [
+                        "trigger_source",
+                        "context_dependencies",
+                        "explicit_context_vetoes",
+                    ],
+                ),
+            },
             "consumption_request": {
                 **assist_consumption_request,
-                "description": "Requested usage capabilities, output target, explicit modes, and Progress focus.",
             },
             "conversation_coverage": {
                 **schema(
@@ -2608,26 +3703,8 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 ),
                 "description": "Opaque window coverage state; never full conversation text.",
             },
-            "limits": {
-                **schema(
-                    {
-                        "max_candidates": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "maximum": 16,
-                        },
-                        "max_context_tokens": {
-                            "type": "integer",
-                            "minimum": 256,
-                            "maximum": 8000,
-                        },
-                    },
-                    ["max_candidates", "max_context_tokens"],
-                ),
-                "description": "Per-checkpoint candidate and context budgets.",
-            },
             "completion_claims": assist_strings(
-                "Claims to verify before completion; verify requires at least one.",
+                "Claims to verify before completion. Must be empty for plan/replan; verify requires at least one.",
                 maximum_items=64,
                 maximum_length=2000,
             ),
@@ -2647,12 +3724,459 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
             "known_evidence",
             "reported_conflicts",
             "context_needs",
+            "semantic_admission",
             "consumption_request",
             "conversation_coverage",
-            "limits",
             "completion_claims",
         ],
     )
+    # Keep the completion gate in the portable discovery schema.  This compact
+    # anyOf is Host-friendly and prevents verify-without-claims before Domain
+    # validation, while plan/replan still require an empty list.
+    assist_checkpoint_tool_schema["anyOf"] = [
+        {
+            "properties": {
+                "checkpoint_type": {"enum": ["plan", "replan"]},
+                "completion_claims": {"maxItems": 0},
+                "consumption_request": {
+                    "properties": {
+                        "capabilities": {
+                            "not": {
+                                "contains": {"const": "verify_against"},
+                            },
+                        },
+                    },
+                    "required": ["capabilities"],
+                },
+            },
+            "required": [
+                "checkpoint_type",
+                "completion_claims",
+                "consumption_request",
+            ],
+        },
+        {
+            "properties": {
+                "checkpoint_type": {"const": "verify"},
+                "completion_claims": {"minItems": 1},
+            },
+            "required": ["checkpoint_type", "completion_claims"],
+        },
+    ]
+    professional_lens_activate_selector = {
+        "type": "object",
+        "properties": {
+            "mode_kind": {"const": "professional_lens"},
+            "operation": {"const": "activate"},
+        },
+        "required": ["mode_kind", "operation"],
+    }
+    professional_lens_transition_selector = {
+        "type": "object",
+        "properties": {
+            "mode_kind": {"const": "professional_lens"},
+            "operation": {"enum": ["pause", "close"]},
+        },
+        "required": ["mode_kind", "operation"],
+    }
+    named_team_method_focus = {
+        "type": "object",
+        "properties": {
+            "focus_mode": {"const": "named"},
+            "identity_value": {"type": "string", "minLength": 1},
+            "retrieval_query": {"const": ""},
+        },
+        "required": ["focus_mode", "identity_value", "retrieval_query"],
+    }
+    exact_professional_lens_activation = {
+        "properties": {
+            "task_understanding": {
+                "properties": {
+                    "users": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 1,
+                    },
+                },
+                "required": ["users"],
+            },
+            "consumption_request": {
+                "properties": {
+                    "capabilities": {"const": ["activate_lens"]},
+                    "mode_commands": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 1,
+                        "contains": professional_lens_activate_selector,
+                    },
+                    "team_method_focus": named_team_method_focus,
+                },
+                "required": [
+                    "capabilities",
+                    "mode_commands",
+                    "team_method_focus",
+                ],
+            }
+        },
+        "required": ["task_understanding", "consumption_request"],
+    }
+    nonempty_assist_ticket = {
+        "properties": {
+            "task_id": {"type": "string", "minLength": 1},
+            "task_generation": {"type": "integer", "minimum": 1},
+            "expected_task_revision": {"type": "integer", "minimum": 1},
+            "directive_nonce": {"type": "string", "minLength": 1},
+        },
+        "required": [
+            "task_id",
+            "task_generation",
+            "expected_task_revision",
+            "directive_nonce",
+        ],
+    }
+    assist_checkpoint_cross_field_conditions = [
+        {
+            "if": {
+                "properties": {
+                    "checkpoint_type": {"const": "verify"},
+                },
+                "required": ["checkpoint_type"],
+            },
+            "then": {
+                "properties": {
+                    "consumption_request": {
+                        "properties": {
+                            "output_use": {"const": "verification"},
+                        },
+                        "required": ["output_use"],
+                    },
+                    "completion_claims": {"minItems": 1},
+                }
+            },
+            "else": {
+                "properties": {
+                    "consumption_request": {
+                        "properties": {
+                            "output_use": {
+                                "not": {"const": "verification"},
+                            },
+                            "capabilities": {
+                                "not": {
+                                    "contains": {
+                                        "const": "verify_against",
+                                    },
+                                },
+                            },
+                        },
+                        "required": ["output_use", "capabilities"],
+                    },
+                    "completion_claims": {"maxItems": 0},
+                }
+            },
+        },
+        {
+            "if": {
+                "allOf": [
+                    {
+                        "properties": {
+                            "checkpoint_type": {"const": "plan"},
+                        },
+                        "required": ["checkpoint_type"],
+                    },
+                    {
+                        "properties": {
+                            "semantic_admission": {
+                                "properties": {
+                                    "trigger_source": {
+                                        "const": "agent_window",
+                                    }
+                                },
+                                "required": ["trigger_source"],
+                            }
+                        },
+                        "required": ["semantic_admission"],
+                    },
+                ]
+            },
+            "then": {
+                "properties": {
+                    "task_id": {"const": ""},
+                    "task_generation": {"const": 0},
+                    "expected_task_revision": {"const": 0},
+                    "directive_nonce": {"const": ""},
+                    "consumption_request": {
+                        "properties": {
+                            "work_focus_selectors": {"const": []},
+                        },
+                    },
+                },
+                "required": [
+                    "task_id",
+                    "task_generation",
+                    "expected_task_revision",
+                    "directive_nonce",
+                ],
+            },
+        },
+        {
+            "if": {
+                "allOf": [
+                    {
+                        "properties": {
+                            "checkpoint_type": {"const": "plan"},
+                        },
+                        "required": ["checkpoint_type"],
+                    },
+                    nonempty_assist_ticket,
+                ]
+            },
+            "then": {
+                "properties": {
+                    "semantic_admission": {
+                        "properties": {
+                            "trigger_source": {"const": "hook_directive"},
+                        },
+                        "required": ["trigger_source"],
+                    }
+                },
+                "required": ["semantic_admission"],
+            },
+        },
+        {
+            "if": {
+                "properties": {
+                    "semantic_admission": {
+                        "properties": {
+                            "trigger_source": {"const": "hook_directive"},
+                        },
+                        "required": ["trigger_source"],
+                    }
+                },
+                "required": ["semantic_admission"],
+            },
+            "then": nonempty_assist_ticket,
+        },
+        {
+            "if": {
+                "properties": {
+                    "consumption_request": {
+                        "properties": {
+                            "capabilities": {
+                                "contains": {"const": "activate_lens"},
+                            }
+                        },
+                        "required": ["capabilities"],
+                    }
+                },
+                "required": ["consumption_request"],
+            },
+            "then": exact_professional_lens_activation,
+        },
+        {
+            "if": {
+                "properties": {
+                    "consumption_request": {
+                        "properties": {
+                            "mode_commands": {
+                                "contains": professional_lens_activate_selector,
+                            }
+                        },
+                        "required": ["mode_commands"],
+                    }
+                },
+                "required": ["consumption_request"],
+            },
+            "then": exact_professional_lens_activation,
+        },
+        {
+            "if": {
+                "properties": {
+                    "consumption_request": {
+                        "properties": {
+                            "mode_commands": {
+                                "contains": professional_lens_transition_selector,
+                            }
+                        },
+                        "required": ["mode_commands"],
+                    }
+                },
+                "required": ["consumption_request"],
+            },
+            "then": {
+                "properties": {
+                    "checkpoint_type": {"const": "replan"},
+                    "task_id": {"type": "string", "minLength": 1},
+                    "task_generation": {"type": "integer", "minimum": 1},
+                    "expected_task_revision": {
+                        "type": "integer",
+                        "minimum": 1,
+                    },
+                    "directive_nonce": {"type": "string", "minLength": 1},
+                    "semantic_admission": {
+                        "properties": {
+                            "context_dependencies": {
+                                "not": {
+                                    "contains": {"const": "team_methods"},
+                                },
+                            },
+                        },
+                        "required": ["context_dependencies"],
+                    },
+                    "consumption_request": {
+                        "properties": {
+                            "capabilities": {
+                                "type": "array",
+                                "maxItems": 0,
+                            },
+                            "mode_commands": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 1,
+                                "contains": professional_lens_transition_selector,
+                            },
+                            "team_method_focus": named_team_method_focus,
+                        },
+                        "required": [
+                            "capabilities",
+                            "mode_commands",
+                            "team_method_focus",
+                        ],
+                    },
+                    "task_understanding": {
+                        "properties": {
+                            "users": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 1,
+                            },
+                        },
+                        "required": ["users"],
+                    },
+                },
+                "required": [
+                    "checkpoint_type",
+                    "task_id",
+                    "task_generation",
+                    "expected_task_revision",
+                    "directive_nonce",
+                    "task_understanding",
+                    "semantic_admission",
+                    "consumption_request",
+                ],
+            },
+        },
+        {
+            "if": {
+                "allOf": [
+                    {
+                        "properties": {
+                            "consumption_request": {
+                                "properties": {
+                                    "team_method_focus": {
+                                        "properties": {
+                                            "focus_mode": {
+                                                "enum": ["broad", "named"],
+                                            },
+                                        },
+                                        "required": ["focus_mode"],
+                                    },
+                                },
+                                "required": ["team_method_focus"],
+                            },
+                        },
+                        "required": ["consumption_request"],
+                    },
+                    {
+                        "not": {
+                            "properties": {
+                                "consumption_request": {
+                                    "properties": {
+                                        "mode_commands": {
+                                            "contains": professional_lens_transition_selector,
+                                        },
+                                    },
+                                    "required": ["mode_commands"],
+                                },
+                            },
+                            "required": ["consumption_request"],
+                        },
+                    },
+                ],
+            },
+            "then": {
+                "properties": {
+                    "semantic_admission": {
+                        "properties": {
+                            "context_dependencies": {
+                                "contains": {"const": "team_methods"},
+                            },
+                        },
+                        "required": ["context_dependencies"],
+                    },
+                    "task_understanding": {
+                        "properties": {
+                            "users": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 1,
+                            },
+                        },
+                        "required": ["users"],
+                    },
+                },
+                "required": ["semantic_admission", "task_understanding"],
+            },
+        },
+        {
+            "if": {
+                "properties": {
+                    "semantic_admission": {
+                        "properties": {
+                            "context_dependencies": {
+                                "contains": {"const": "team_methods"},
+                            },
+                        },
+                    },
+                },
+            },
+            "then": {
+                "properties": {
+                    "consumption_request": {
+                        "properties": {
+                            "team_method_focus": {
+                                "properties": {
+                                    "focus_mode": {
+                                        "enum": ["broad", "named"],
+                                    },
+                                },
+                                "required": ["focus_mode"],
+                            },
+                        },
+                        "required": ["team_method_focus"],
+                    },
+                    "task_understanding": {
+                        "properties": {
+                            "users": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 1,
+                            },
+                        },
+                        "required": ["users"],
+                    },
+                },
+                "required": [
+                    "consumption_request",
+                    "task_understanding",
+                ],
+            },
+        },
+    ]
+
+    if include_cross_field_conditions:
+        assist_checkpoint_tool_schema["allOf"] = (
+            assist_checkpoint_cross_field_conditions
+        )
 
     assist_control_task_attention_tool_schema = schema(
         {
@@ -3393,7 +4917,7 @@ def tool_schemas() -> dict[str, dict[str, Any]]:
                 ),
                 "governed_scope_ref": governed_scope_ref,
                 "include_inferred": boolean_prop(
-                    "Include system-inferred formal cards.",
+                    "Include system-inferred formal cards. Keep true for ordinary shared-material questions; set false only when the user explicitly requires owner-confirmed wording.",
                     default=True,
                 ),
             },
@@ -3632,12 +5156,51 @@ def _tool_argument_validator(tool_name: str) -> Any:
 
     from jsonschema.validators import validator_for
 
-    schema = tool_schemas().get(tool_name)
+    schema = tool_schemas(include_cross_field_conditions=True).get(tool_name)
     if schema is None:
         raise KeyError(f"mcp_tool_schema_missing:{tool_name}")
     validator_type = validator_for(schema)
     validator_type.check_schema(schema)
     return validator_type(schema)
+
+
+_SAFE_SCHEMA_TOKEN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+
+
+def _safe_schema_token(value: Any) -> str:
+    """Expose only bounded field identifiers, never arbitrary user-authored keys."""
+
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    text = str(value)
+    if _SAFE_SCHEMA_TOKEN.fullmatch(text):
+        return text
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+    return f"unexpected#{digest}"
+
+
+def _schema_error_path(error: Any) -> str:
+    parts = tuple(_safe_schema_token(part) for part in error.absolute_path)
+    return ".".join(parts) or "root"
+
+
+def _unexpected_schema_properties(error: Any) -> tuple[str, ...]:
+    if not isinstance(error.instance, dict) or not isinstance(error.schema, dict):
+        return ()
+    properties = error.schema.get("properties", {})
+    allowed = set(properties) if isinstance(properties, dict) else set()
+    raw_patterns = error.schema.get("patternProperties", {})
+    patterns = tuple(raw_patterns) if isinstance(raw_patterns, dict) else ()
+    unexpected: list[str] = []
+    for key in error.instance:
+        if not isinstance(key, str) or key in allowed:
+            continue
+        if any(re.search(pattern, key) is not None for pattern in patterns):
+            continue
+        token = _safe_schema_token(key)
+        if token not in unexpected:
+            unexpected.append(token)
+    return tuple(sorted(unexpected))
 
 
 def validate_mcp_tool_arguments(
@@ -3658,12 +5221,134 @@ def validate_mcp_tool_arguments(
         ),
     )
     if not errors:
+        if tool_name == "assist_checkpoint_tool":
+            consumption_request = arguments.get("consumption_request")
+            team_method_focus = (
+                consumption_request.get("team_method_focus")
+                if isinstance(consumption_request, dict)
+                else None
+            )
+            if (
+                isinstance(team_method_focus, dict)
+                and team_method_focus.get("focus_mode") == "named"
+                and not professional_lens_focus_identity_is_valid(
+                    team_method_focus.get("identity_value")
+                )
+            ):
+                raise ValueError(
+                    "mcp_tool_arguments_schema_invalid:assist_checkpoint_tool:"
+                    "consumption_request.team_method_focus.identity_value:"
+                    "runtimeLexical"
+                )
         return
-    error = errors[0]
-    path = ".".join(str(part) for part in error.absolute_path) or "root"
-    validator = str(error.validator or "schema")
+    details: list[str] = []
+    for error in errors:
+        path = _schema_error_path(error)
+        validator = str(error.validator or "schema")
+        if (
+            validator == "required"
+            and isinstance(error.instance, dict)
+            and isinstance(error.validator_value, list)
+        ):
+            missing = tuple(
+                _safe_schema_token(field)
+                for field in error.validator_value
+                if isinstance(field, str) and field not in error.instance
+            )
+            if missing:
+                validator += ":missing=" + ",".join(missing)
+        elif validator == "additionalProperties":
+            unexpected = _unexpected_schema_properties(error)
+            if unexpected:
+                validator += ":unexpected=" + ",".join(unexpected)
+        elif validator == "type":
+            expected = error.validator_value
+            if isinstance(expected, str):
+                validator += ":expected=" + expected
+            elif isinstance(expected, list) and all(
+                isinstance(item, str) for item in expected
+            ):
+                validator += ":expected=" + ",".join(expected)
+        elif validator == "enum" and isinstance(
+            error.validator_value, list
+        ):
+            allowed = tuple(
+                str(item)
+                for item in error.validator_value
+                if isinstance(item, (str, int, float, bool))
+            )
+            if allowed:
+                validator += ":allowed=" + ",".join(allowed)
+        elif validator == "const" and isinstance(
+            error.validator_value, (str, int, float, bool)
+        ):
+            validator += ":expected=" + str(error.validator_value)
+        elif validator in {
+            "maxItems",
+            "minItems",
+            "maxLength",
+            "minLength",
+            "maximum",
+            "minimum",
+        } and isinstance(error.validator_value, (int, float)):
+            validator += ":expected=" + str(error.validator_value)
+        detail = f"{path}:{validator}"
+        if detail not in details:
+            details.append(detail)
+    selected = details[:16]
+    if len(details) > len(selected):
+        selected.append(f"remaining_error_count={len(details) - len(selected)}")
+    if tool_name == "assist_checkpoint_tool" and (
+        set(arguments).issubset({"checkpoint_type"})
+        or any(
+            field in arguments
+            for field in ("task", "constraints", "generate_from", "output_use")
+        )
+    ):
+        selected.append(
+            "hint:retry_with_complete_assist_checkpoint.v6_nested_input;"
+            "do_not_send_shorthand_or_tool_root_fields"
+        )
+    if tool_name == "assist_checkpoint_tool":
+        semantic_admission = arguments.get("semantic_admission")
+        task_understanding = arguments.get("task_understanding")
+        dependencies = (
+            semantic_admission.get("context_dependencies")
+            if isinstance(semantic_admission, dict)
+            else None
+        )
+        users = (
+            task_understanding.get("users")
+            if isinstance(task_understanding, dict)
+            else None
+        )
+        if (
+            isinstance(dependencies, list)
+            and "team_methods" in dependencies
+            and (
+                not isinstance(users, list)
+                or len(users) != 1
+                or any(
+                    not isinstance(user_id, str)
+                    or _ASSIST_MEMBER_ID_RE.fullmatch(user_id) is None
+                    for user_id in users
+                )
+            )
+        ):
+            selected.append(_ASSIST_TEAM_METHODS_MEMBER_HINT)
+        completion_claims = arguments.get("completion_claims")
+        if (
+            arguments.get("checkpoint_type") in {"plan", "replan"}
+            and isinstance(completion_claims, list)
+            and completion_claims
+        ):
+            selected.append(
+                "hint:completion_claims_require_checkpoint_type=verify;"
+                "reuse_latest_ticket_or_establish_empty_plan_first"
+            )
     raise ValueError(
-        f"mcp_tool_arguments_schema_invalid:{tool_name}:{path}:{validator}"
+        f"mcp_tool_arguments_schema_invalid:{tool_name}:"
+        + "|".join(selected)
     )
 
 
@@ -3705,17 +5390,18 @@ def logged_tool_call(name: str, callback: Callable[..., dict[str, Any]], kwargs:
     return result
 
 
-def build_fastmcp_server() -> Any:
+def build_fastmcp_server(surface: str | None = None) -> Any:
     """Build the sole MCP runtime from the authoritative tool schemas.
 
     FastMCP normally derives a second, weaker schema from Python annotations.
-    These Tool instances advertise and validate ``tool_schemas()`` directly so
-    portable business objects, bounds, patterns and nested closed properties
-    cannot drift or degrade to unknown arguments during client discovery.
+    These Tool instances advertise ``tool_discovery_schemas()`` and validate
+    against the full ``tool_schemas()`` contract so compact metadata cannot
+    weaken bounds, closed objects, or cross-field fail-closed rules.
     """
 
     from mcp.server.fastmcp import FastMCP
     from mcp.server.fastmcp.tools import Tool
+    from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
     class AuthoritativeSchemaTool(Tool):
         async def run(
@@ -3725,6 +5411,26 @@ def build_fastmcp_server() -> Any:
             convert_result: bool = False,
         ) -> Any:
             validate_mcp_tool_arguments(self.name, arguments)
+            if self.name == "assist_checkpoint_tool" and convert_result:
+                # Current Assist wire contract: one compact text projection,
+                # never FastMCP's duplicated text + structured-output pair.
+                raw_result = await super().run(
+                    arguments,
+                    context=context,
+                    convert_result=False,
+                )
+                return CallToolResult(
+                    content=[
+                        TextContent(
+                            type="text",
+                            text=json.dumps(
+                                raw_result,
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            ),
+                        )
+                    ],
+                )
             return await super().run(
                 arguments,
                 context=context,
@@ -3732,10 +5438,26 @@ def build_fastmcp_server() -> Any:
             )
 
     registry = tool_registry()
-    descriptions = tool_descriptions()
-    schemas = tool_schemas()
-    if set(registry) != set(descriptions) or set(registry) != set(schemas):
+    descriptions = tool_discovery_descriptions()
+    schemas = tool_discovery_schemas()
+    annotation_hints = tool_annotation_hints()
+    if (
+        set(registry) != set(descriptions)
+        or set(registry) != set(schemas)
+        or set(registry) != set(annotation_hints)
+    ):
         raise ValueError("mcp_tool_catalog_authority_mismatch")
+    selected_names = mcp_surface_tool_names(
+        resolve_mcp_surface(surface),
+        registry,
+    )
+    registry = select_mcp_surface_catalog(registry, selected_names)
+    descriptions = select_mcp_surface_catalog(descriptions, selected_names)
+    schemas = select_mcp_surface_catalog(schemas, selected_names)
+    annotation_hints = select_mcp_surface_catalog(
+        annotation_hints,
+        selected_names,
+    )
     tools: list[Tool] = []
     for tool_name, callback in registry.items():
         tool = AuthoritativeSchemaTool.from_function(
@@ -3746,10 +5468,20 @@ def build_fastmcp_server() -> Any:
             ),
             name=tool_name,
             description=descriptions[tool_name],
+            annotations=(
+                ToolAnnotations(**annotation_hints[tool_name])
+                if annotation_hints[tool_name]
+                else None
+            ),
+            structured_output=(False if tool_name == "assist_checkpoint_tool" else None),
         )
         tool.parameters = schemas[tool_name]
         tools.append(tool)
-    server = FastMCP("shared-context", tools=tools)
+    server = FastMCP(
+        "shared-context",
+        instructions=MCP_SERVER_INSTRUCTIONS,
+        tools=tools,
+    )
     # FastMCP currently exposes no constructor argument for the application
     # version even though its low-level Server does.  Keep the installed
     # shared-context version authoritative in the real initialize response.

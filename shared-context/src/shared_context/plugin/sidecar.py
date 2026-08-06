@@ -37,6 +37,12 @@ from ..contracts.http_client import (
     request_budget_scope,
 )
 from ..contracts.design_member import validate_design_member_response
+from ..contracts.design_subject_resolution import (
+    DESIGN_SUBJECT_RESOLUTION_REQUEST_SCHEMA,
+    design_subject_unavailable_response,
+    validate_design_subject_resolution_request,
+    validate_design_subject_resolution_response,
+)
 from ..contracts.generated_read import (
     validate_canonical_generated_exact_read_response,
 )
@@ -176,11 +182,18 @@ from .assist_runtime.adapters import (
     source_collection_failure,
 )
 from .assist_runtime.application.assist_orchestrator import (
-    CHECKPOINT_RESULT_SCHEMA,
     AssistOrchestrator,
 )
 from .assist_runtime.application.consumption_kernel import ConsumptionKernel
+from .assist_runtime.application.interaction_guidance import (
+    checkpoint_terminal_result,
+)
+from .assist_runtime.domain.mode_instance import (
+    normalize_professional_lens_focus_identity,
+    professional_lens_focus_identity_is_valid,
+)
 from .assist_runtime.ports.consumption import (
+    CallableDesignSubjectResolutionPort,
     CallableExactReadPort,
     CallableHandbookConsumptionPort,
     CallableProgressQueryPort,
@@ -189,6 +202,7 @@ from .assist_runtime.ports.consumption import (
 )
 from .assist_runtime.composer import (
     COMPOSITION_RESULT_SCHEMA,
+    project_composition_result,
     ComposerContractError,
     CompositionSessionStore,
     CompositionStoreConflict,
@@ -297,28 +311,21 @@ def _assist_catalog_composer_failure(
         reason = "assist_catalog_composer_" + status
         if raw:
             reason += ":" + sha256_text(raw).removeprefix("sha256:")[:16]
-    return {
-        "schema": COMPOSITION_RESULT_SCHEMA,
-        "status": status,
-        "reason": reason,
-        "retryable": status == "unavailable",
-        "composition_session_id": "",
-        "composition_revision": 0,
-        "source_receipts": [],
-        "source_failures": [],
-        "proposal": {},
-        "decision_queue": [],
-        "validation_summary": {
+    return project_composition_result(
+        status=status,
+        session_id="",
+        revision=0,
+        proposal=None,
+        decisions=(),
+        validation_summary={
             "valid": False,
             "status": "not_run",
             "reason": reason,
         },
-        "application_business_args": None,
-        "boundaries": [
-            "proposal_is_local_and_non_authoritative",
-            "catalog_not_modified",
-        ],
-    }
+        application_business_args=None,
+        reason=reason,
+        retryable=status == "unavailable",
+    )
 
 
 class LocalSidecar:
@@ -472,7 +479,12 @@ class LocalSidecar:
         )
         self.assist_task_store = SQLiteAssistTaskStore(self.paths)
         self.assist_usage_ports = UsagePorts(
-            recall=CallableRecallPort(self.recommend_context_resources),
+            recall=CallableRecallPort(
+                self.recommend_context_resources_for_assist
+            ),
+            design_subjects=CallableDesignSubjectResolutionPort(
+                self.resolve_design_subjects_for_assist
+            ),
             exact_read=CallableExactReadPort(self.read_context_resource),
             handbook=CallableHandbookConsumptionPort(
                 self.consume_shared_user_handbook,
@@ -508,8 +520,6 @@ class LocalSidecar:
             self._assist_catalog_composer_database_path
         )
         self._assist_catalog_composer = None
-        if identity is not None:
-            self._maintain_local_user_handbook(identity.user_id)
 
     def assist_checkpoint(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         # MCP may omit ids, but it may never author workspace/project
@@ -538,20 +548,16 @@ class LocalSidecar:
                 except (OSError, ValueError):
                     workspace = None
                 if workspace is None:
-                    return {
-                        "schema": CHECKPOINT_RESULT_SCHEMA,
-                        "status": "invalid_request",
-                        "reason": "assist_workspace_not_enabled",
-                    }
+                    return checkpoint_terminal_result(
+                        "invalid_request", "assist_workspace_not_enabled"
+                    )
                 if (
                     supplied_workspace_id
                     and supplied_workspace_id != workspace.workspace_id
                 ):
-                    return {
-                        "schema": CHECKPOINT_RESULT_SCHEMA,
-                        "status": "invalid_request",
-                        "reason": "assist_workspace_id_mismatch",
-                    }
+                    return checkpoint_terminal_result(
+                        "invalid_request", "assist_workspace_id_mismatch"
+                    )
 
                 canonical_project_id = ""
                 identity = self.state.get_identity()
@@ -574,11 +580,9 @@ class LocalSidecar:
                     not canonical_project_id
                     or supplied_project_id != canonical_project_id
                 ):
-                    return {
-                        "schema": CHECKPOINT_RESULT_SCHEMA,
-                        "status": "invalid_request",
-                        "reason": "assist_project_id_mismatch",
-                    }
+                    return checkpoint_terminal_result(
+                        "invalid_request", "assist_project_id_mismatch"
+                    )
 
                 canonical_workspace_ref = dict(workspace_ref)
                 canonical_workspace_ref["workspace_id"] = workspace.workspace_id
@@ -4938,6 +4942,128 @@ class LocalSidecar:
         workspace_path: str = ".",
         limit: int = 10,
     ) -> dict[str, Any]:
+        return self._recommend_context_resources(
+            query=query,
+            scope=scope,
+            workspace_path=workspace_path,
+            limit=limit,
+            rerank="auto",
+        )
+
+    def recommend_context_resources_for_assist(
+        self,
+        query: str = "",
+        scope: str = "all",
+        workspace_path: str = ".",
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """Bounded deterministic recall for the latency-sensitive Assist gate."""
+
+        return self._recommend_context_resources(
+            query=query,
+            scope=scope,
+            workspace_path=workspace_path,
+            limit=limit,
+            rerank="off",
+        )
+
+    def resolve_design_subjects_for_assist(
+        self,
+        *,
+        subjects: tuple[str, ...],
+        workspace_path: str,
+    ) -> dict[str, Any]:
+        selected = validate_design_subject_resolution_request(
+            {
+                "schema": DESIGN_SUBJECT_RESOLUTION_REQUEST_SCHEMA,
+                "subjects": list(subjects),
+            }
+        )
+        identity = self.state.get_identity()
+        if identity is None:
+            return design_subject_unavailable_response(
+                selected,
+                reason="design_subject_identity_required",
+                retryable=False,
+            )
+        workspace = self.state.find_workspace(
+            workspace_path=Path(workspace_path),
+            exact=True,
+        )
+        try:
+            PolicyGate(self.state.get_policies()).require(
+                ContextEvent(
+                    identity.user_id,
+                    "recommend",
+                    "assist_design_subject_resolution",
+                    workspace_path=workspace_path,
+                    payload={
+                        "subject_count": len(selected),
+                        "subject_fingerprint": sha256_text(
+                            json.dumps(
+                                list(selected),
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            )
+                        ),
+                    },
+                ),
+                identity=identity,
+                workspace=workspace,
+            )
+        except PolicyError as exc:
+            return design_subject_unavailable_response(
+                selected,
+                reason=f"design_subject_policy_denied:{type(exc).__name__}",
+                retryable=False,
+            )
+        result = self.team.resolve_design_subjects(
+            identity,
+            workspace,
+            subjects=selected,
+        )
+        try:
+            validated = validate_design_subject_resolution_response(
+                result,
+                expected_subjects=selected,
+            )
+        except (TypeError, ValueError):
+            validated = design_subject_unavailable_response(
+                selected,
+                reason="design_subject_resolution_invalid_response",
+                retryable=True,
+            )
+        self.audit.record(
+            "resolve_design_subjects",
+            identity.user_id,
+            "recommend",
+            "allow" if validated["status"] == "ok" else "deny",
+            str(validated.get("reason", "")),
+            payload={
+                "subject_count": len(selected),
+                "unique_count": sum(
+                    1
+                    for item in validated["frontiers"]
+                    if item["status"] == "unique"
+                ),
+                "partial_count": sum(
+                    1
+                    for item in validated["frontiers"]
+                    if item["status"] == "partial"
+                ),
+            },
+        )
+        return validated
+
+    def _recommend_context_resources(
+        self,
+        *,
+        query: str,
+        scope: str,
+        workspace_path: str,
+        limit: int,
+        rerank: str,
+    ) -> dict[str, Any]:
         query_contract = validate_search_query(query)
         identity = self.state.get_identity()
         if identity is None:
@@ -4962,7 +5088,14 @@ class LocalSidecar:
             return {"status": "forbidden", "reason": str(exc), "resources": []}
         local = self.state.list_resources_for_access(identity, workspace)
         local_candidates = self.recommender.recommend(local, identity, workspace, query=query, scope=scope, limit=limit)
-        central_result, cache_status = self._central_search_resources(identity, workspace, query=query, scope=scope, limit=max(limit * 2, limit))
+        central_result, cache_status = self._central_search_resources(
+            identity,
+            workspace,
+            query=query,
+            scope=scope,
+            limit=max(limit * 2, limit),
+            rerank=rerank,
+        )
         candidates = merge_candidate_payloads(
             local_candidates,
             central_result.get("resources", []),
@@ -5124,16 +5257,19 @@ class LocalSidecar:
         focus_feature_ids: tuple[str, ...],
         focus_work_package_ids: tuple[str, ...],
         known_work_view_token: Mapping[str, Any] | None,
-        limit: int,
+        max_total_items: int,
+        result_extent: str,
         page_size: int = 3,
         continuation: Mapping[str, Any] | None = None,
+        analysis_kind: str = "none",
+        baseline_mode: str,
     ) -> dict[str, Any]:
         """Internal conditional query used only by the Assist consumption port."""
 
         return self._request_public_project_work(
             workspace_path,
             query=query,
-            limit=limit,
+            max_total_items=max_total_items,
             operation="context",
             assist_delta=True,
             assist_focus_workstream_ids=focus_workstream_ids,
@@ -5142,6 +5278,9 @@ class LocalSidecar:
             known_work_view_token=known_work_view_token,
             assist_page_size=page_size,
             assist_continuation=continuation,
+            assist_analysis_kind=analysis_kind,
+            assist_result_extent=result_extent,
+            assist_baseline_mode=baseline_mode,
         )
 
     def _request_public_project_work(
@@ -5163,6 +5302,10 @@ class LocalSidecar:
         known_work_view_token: Mapping[str, Any] | None = None,
         assist_page_size: int = 3,
         assist_continuation: Mapping[str, Any] | None = None,
+        assist_analysis_kind: str = "none",
+        assist_result_extent: str = "bounded",
+        assist_baseline_mode: str = "establish",
+        max_total_items: int | None = None,
     ) -> dict[str, Any]:
         identity = self.state.get_identity()
         if identity is None:
@@ -5251,12 +5394,20 @@ class LocalSidecar:
                     "assist_public_project_work_delta_query_string_required"
                 )
             if (
-                isinstance(limit, bool)
-                or not isinstance(limit, int)
-                or not 1 <= limit <= 16
+                isinstance(max_total_items, bool)
+                or not isinstance(max_total_items, int)
+                or not 1 <= max_total_items <= 256
+                or (
+                    assist_result_extent == "bounded"
+                    and max_total_items > 16
+                )
             ):
                 raise ValueError(
-                    "assist_public_project_work_delta_limit_range_invalid"
+                    "assist_public_project_work_delta_max_total_items_range_invalid"
+                )
+            if assist_result_extent not in {"bounded", "exhaustive"}:
+                raise ValueError(
+                    "assist_public_project_work_delta_result_extent_invalid"
                 )
             if (
                 isinstance(assist_page_size, bool)
@@ -5300,13 +5451,36 @@ class LocalSidecar:
                 raise ValueError(
                     "assist_public_project_work_delta_continuation_object_required"
                 )
+            if assist_analysis_kind not in {"none", "priority_entry"}:
+                raise ValueError(
+                    "assist_public_project_work_delta_analysis_kind_invalid"
+                )
+            if assist_baseline_mode not in {"establish", "recheck"}:
+                raise ValueError(
+                    "assist_public_project_work_delta_baseline_mode_invalid"
+                )
+            if assist_baseline_mode == "establish" and (
+                known_work_view_token is not None
+                or assist_continuation is not None
+            ):
+                raise ValueError(
+                    "assist_public_project_work_delta_establish_state_invalid"
+                )
+            if (
+                assist_baseline_mode == "recheck"
+                and known_work_view_token is None
+            ):
+                raise ValueError(
+                    "assist_public_project_work_delta_recheck_token_required"
+                )
             request_payload = {
                 "schema_version": (
                     ASSIST_PUBLIC_PROJECT_WORK_DELTA_REQUEST_SCHEMA
                 ),
                 "project_id": project.project_id,
                 "query": query,
-                "limit": limit,
+                "max_total_items": max_total_items,
+                "result_extent": assist_result_extent,
                 "page_size": assist_page_size,
                 "focus": focus_values,
                 "known_work_view_token": (
@@ -5319,6 +5493,8 @@ class LocalSidecar:
                     if assist_continuation is not None
                     else None
                 ),
+                "analysis_kind": assist_analysis_kind,
+                "baseline_mode": assist_baseline_mode,
             }
             try:
                 return self.team.query_public_project_work_assist_delta(
@@ -6190,14 +6366,15 @@ class LocalSidecar:
                 default=["clean"],
             ),
         }
-        local_result = (
-            self.local_user_handbook.search(
+        if owner_user_id == identity.user_id and not _central_shared_only:
+            self._maintain_local_user_handbook(identity.user_id)
+            local_result = self.local_user_handbook.search(
                 identity.user_id,
                 query_payload,
                 limit=limit,
             )
-            if owner_user_id == identity.user_id and not _central_shared_only
-            else {
+        else:
+            local_result = {
                 "status": "not_applicable",
                 "reason": (
                     "assist_shared_handbook_requires_central_grant"
@@ -6213,7 +6390,6 @@ class LocalSidecar:
                 "index_kind": "",
                 "catalog_version": "",
             }
-        )
         if not policies.team_broker_enabled:
             central_result: dict[str, Any] = {
                 "status": "disabled",
@@ -6433,14 +6609,37 @@ class LocalSidecar:
             }
             for item in ranked_internal
         ]
-        source_partial = not bool(local_health["healthy"]) or not bool(
-            central_health["healthy"]
+        central_ranking_partial = (
+            str(central_result.get("status", "")) == "partial"
+            or (
+                bool(central_result.get("reranker_invoked", False))
+                and str(
+                    central_result.get("ranking_resolution", "not_needed")
+                )
+                != "semantic_applied"
+            )
+        )
+        source_partial = (
+            not bool(local_health["healthy"])
+            or not bool(central_health["healthy"])
+            or central_ranking_partial
         )
         partial_reasons = [
             str(item["reason"])
             for item in (local_health, central_health)
             if not item["healthy"] and str(item["reason"])
         ]
+        if central_ranking_partial:
+            ranking_reason = str(
+                central_result.get("ranking_reason")
+                or central_result.get("reason")
+                or "handbook_semantic_ranking_unavailable"
+            )
+            if ranking_reason not in partial_reasons:
+                partial_reasons.append(ranking_reason)
+        central_questions = central_result.get("clarification_questions", [])
+        if not isinstance(central_questions, list):
+            central_questions = []
         result = {
             "status": (
                 "partial"
@@ -6466,6 +6665,9 @@ class LocalSidecar:
                 or central_health["retryable"]
             ),
             "partial_reasons": partial_reasons,
+            "clarification_questions": [
+                str(item) for item in central_questions if str(item).strip()
+            ],
             "owner_user_id": owner_user_id,
             "results": ranked,
             "count": len(ranked),
@@ -6489,6 +6691,22 @@ class LocalSidecar:
                     central_result
                 ),
             },
+            "ranking_resolution": str(
+                central_result.get("ranking_resolution", "not_needed")
+            ),
+            "ranking_reason": str(
+                central_result.get("ranking_reason")
+                or central_result.get("reason", "")
+            ),
+            "semantic_applied": bool(
+                central_result.get("semantic_applied", False)
+            ),
+            "deterministic_fallback": bool(
+                central_result.get("deterministic_fallback", False)
+            ),
+            "deadline_exhausted": bool(
+                central_result.get("deadline_exhausted", False)
+            ),
             "raw_evidence_read": False,
         }
         self.audit.record(
@@ -6520,35 +6738,90 @@ class LocalSidecar:
         governed_scope_ref: str = "",
         include_inferred: bool = True,
         _central_shared_only: bool = False,
+        _compatible_question_types: tuple[str, ...] = (),
+        _exact_identity_value: str = "",
+        _retrieval_query: str = "",
     ) -> dict[str, Any]:
         """Answer one person-specific question from an exact Handbook card."""
 
-        if question_type not in HANDBOOK_CONSUMPTION_INTENTS:
+        requested_question_types = tuple(
+            dict.fromkeys(
+                _compatible_question_types or (question_type,)
+            )
+        )
+        if not requested_question_types or any(
+            item not in HANDBOOK_CONSUMPTION_INTENTS
+            for item in requested_question_types
+        ):
             raise ValueError("handbook_consumption_intent_invalid")
         if not str(owner_user_id).strip():
             raise ValueError("handbook_consumption_owner_required")
-        query_contract = validate_search_query(
-            text,
+        if _central_shared_only:
+            if not isinstance(text, str):
+                raise ValueError(
+                    "handbook_consumption_interpretation_text_string_required"
+                )
+            interpretation_text = text.strip()
+            if not interpretation_text:
+                raise ValueError(
+                    "handbook_consumption_interpretation_text_required"
+                )
+            if len(interpretation_text) > 4000:
+                raise ValueError(
+                    "handbook_consumption_interpretation_text_too_long"
+                )
+        else:
+            validate_search_query(
+                text,
+                allow_empty=False,
+                reason_prefix="handbook_consumption_query",
+            )
+            interpretation_text = text
+        term_values = handbook_string_list(terms, "terms")
+        exact_identity_value = str(_exact_identity_value).strip()
+        retrieval_query = str(_retrieval_query).strip()
+        if _central_shared_only:
+            if bool(exact_identity_value) == bool(retrieval_query):
+                raise ValueError(
+                    "handbook_assist_retrieval_source_required"
+                )
+            retrieval_text = exact_identity_value or retrieval_query
+        else:
+            retrieval_text = exact_identity_value or text
+        retrieval_contract = validate_search_query(
+            retrieval_text,
             allow_empty=False,
-            reason_prefix="handbook_consumption_query",
+            reason_prefix="handbook_consumption_retrieval_query",
         )
-        resource_type = HANDBOOK_INTENT_CARD_TYPES[question_type]
+        resource_types = [
+            HANDBOOK_INTENT_CARD_TYPES[item]
+            for item in requested_question_types
+        ]
+        search_question_type = (
+            requested_question_types[0]
+            if len(requested_question_types) == 1
+            else ""
+        )
+        search_limit = min(8, max(3, len(requested_question_types) * 2))
         search = self.search_user_handbook(
             owner_user_id,
-            question_type=question_type,
-            text=text,
-            resource_types=[resource_type],
+            question_type=search_question_type,
+            # A typed Assist identity owns the bounded recall query. Keep the
+            # full user goal only for exact-card interpretation.
+            text=retrieval_text,
+            resource_types=resource_types,
             work_domains=work_domains,
-            terms=terms,
+            terms=term_values,
             problem_types=problem_types,
             question_types=None,
             governed_scope_ref=governed_scope_ref,
             include_inferred=include_inferred,
             maintenance_states=["clean"],
-            limit=3,
+            limit=search_limit,
             _central_shared_only=_central_shared_only,
         )
         raw_results = search.get("results", [])
+        raw_result_count = len(raw_results) if isinstance(raw_results, list) else 0
         candidates = (
             [dict(item) for item in raw_results if isinstance(item, Mapping)]
             if isinstance(raw_results, list)
@@ -6563,22 +6836,141 @@ class LocalSidecar:
                     owner_user_id=owner_user_id,
                 )
             ]
+        if exact_identity_value:
+            normalized_identity = normalize_professional_lens_focus_identity(
+                exact_identity_value
+            )
+            candidates = [
+                item
+                for item in candidates
+                if normalize_professional_lens_focus_identity(
+                    str(item.get("title", ""))
+                )
+                == normalized_identity
+            ]
+            type_priority = {
+                HANDBOOK_INTENT_CARD_TYPES[item]: index
+                for index, item in enumerate(requested_question_types)
+            }
+            candidates.sort(
+                key=lambda item: (
+                    type_priority.get(
+                        str(item.get("resource_type", "")),
+                        len(type_priority),
+                    ),
+                    str(item.get("canonical_resource_id", "")),
+                    str(item.get("candidate_ref_id", "")),
+                )
+            )
+        ranking_resolution = str(search.get("ranking_resolution", "not_needed"))
+        if (
+            _central_shared_only
+            and not exact_identity_value
+            and candidates
+            and (
+                str(search.get("status", "")) == "partial"
+                or ranking_resolution
+                in {"deterministic_fallback", "deadline_exhausted"}
+            )
+        ):
+            # A broad query without semantic ordering is ambiguous.  Do not
+            # silently exact-read the lexical first card; let the Agent ask a
+            # bounded clarification or let the user choose an alternative.
+            return {
+                "status": "partial",
+                "reason": str(
+                    search.get("reason")
+                    or search.get("ranking_reason")
+                    or "handbook_broad_ranking_incomplete"
+                ),
+                "retryable": bool(search.get("retryable", False)),
+                "owner_user_id": owner_user_id,
+                "question_type": requested_question_types[0],
+                "answer": {},
+                "clarification_questions": list(
+                    search.get("clarification_questions", [])
+                )
+                or handbook_consumption_clarifications(
+                    requested_question_types[0]
+                ),
+                "selected_card": {},
+                "alternative_candidates": _handbook_consumption_candidates(
+                    candidates
+                ),
+                "ranking_resolution": ranking_resolution,
+                "ranking_reason": str(search.get("ranking_reason", "")),
+                "semantic_applied": bool(search.get("semantic_applied", False)),
+                "deterministic_fallback": bool(
+                    search.get("deterministic_fallback", False)
+                ),
+                "deadline_exhausted": bool(
+                    search.get("deadline_exhausted", False)
+                ),
+                "raw_card_body_returned": False,
+                "raw_evidence_read": False,
+            }
         if not candidates:
+            named_identity_lookup_complete = (
+                str(search.get("status", "")).casefold()
+                in {"ok", "unknown"}
+                and not bool(search.get("retryable", False))
+                and not bool(search.get("truncated", False))
+                and raw_result_count < search_limit
+            )
+            if exact_identity_value and _central_shared_only:
+                raw_sources = search.get("sources", {})
+                sources = (
+                    dict(raw_sources)
+                    if isinstance(raw_sources, Mapping)
+                    else {}
+                )
+                raw_central_source = sources.get("central", search)
+                central_source = (
+                    dict(raw_central_source)
+                    if isinstance(raw_central_source, Mapping)
+                    else {}
+                )
+                central_health = handbook_search_source_health(
+                    central_source
+                )
+                named_identity_lookup_complete = bool(
+                    named_identity_lookup_complete
+                    and central_health["healthy"]
+                )
             return {
                 "status": "unknown",
                 "reason": str(
-                    search.get("reason")
+                    "handbook_named_identity_not_found"
+                    if exact_identity_value
+                    and named_identity_lookup_complete
+                    else "handbook_named_identity_lookup_unavailable"
+                    if exact_identity_value
+                    else search.get("reason")
                     or "insufficient_owner_specific_evidence"
                 ),
                 "retryable": bool(search.get("retryable", False)),
                 "owner_user_id": owner_user_id,
-                "question_type": question_type,
+                "question_type": requested_question_types[0],
                 "answer": {},
                 "clarification_questions": (
-                    handbook_consumption_clarifications(question_type)
+                    list(search.get("clarification_questions", []))
+                    or handbook_consumption_clarifications(
+                        requested_question_types[0]
+                    )
                 ),
                 "selected_card": {},
                 "alternative_candidates": [],
+                "ranking_resolution": str(
+                    search.get("ranking_resolution", "not_needed")
+                ),
+                "ranking_reason": str(search.get("ranking_reason", "")),
+                "semantic_applied": bool(search.get("semantic_applied", False)),
+                "deterministic_fallback": bool(
+                    search.get("deterministic_fallback", False)
+                ),
+                "deadline_exhausted": bool(
+                    search.get("deadline_exhausted", False)
+                ),
                 "raw_card_body_returned": False,
                 "raw_evidence_read": False,
             }
@@ -6613,7 +7005,7 @@ class LocalSidecar:
                 "retryable": str(blocked.get("status", ""))
                 in {"owner_offline", "central_unavailable"},
                 "owner_user_id": owner_user_id,
-                "question_type": question_type,
+                "question_type": requested_question_types[0],
                 "answer": {},
                 "clarification_questions": [],
                 "selected_card": {},
@@ -6624,9 +7016,21 @@ class LocalSidecar:
                 "raw_evidence_read": False,
             }
 
+        selected_resource_type = str(selected.get("resource_type", ""))
+        selected_question_type = next(
+            (
+                item
+                for item in requested_question_types
+                if HANDBOOK_INTENT_CARD_TYPES[item]
+                == selected_resource_type
+            ),
+            "",
+        )
+        if not selected_question_type:
+            raise ValueError("handbook_consumption_card_type_mismatch")
         interpretation = build_handbook_interpretation(
-            question_type=question_type,
-            question_text=text,
+            question_type=selected_question_type,
+            question_text=interpretation_text,
             card=selected,
             content=str(exact_read.get("content", "")),
         )
@@ -6642,12 +7046,22 @@ class LocalSidecar:
             ),
             "retryable": bool(search.get("retryable", False)),
             "owner_user_id": owner_user_id,
-            "question_type": question_type,
+            "question_type": selected_question_type,
             "answer_schema": interpretation["answer_schema"],
             "answer": answer,
             "clarification_questions": list(
-                answer.get("clarifying_questions", [])
+                search.get("clarification_questions", [])
+                or answer.get("clarifying_questions", [])
             ),
+            "ranking_resolution": str(
+                search.get("ranking_resolution", "not_needed")
+            ),
+            "ranking_reason": str(search.get("ranking_reason", "")),
+            "semantic_applied": bool(search.get("semantic_applied", False)),
+            "deterministic_fallback": bool(
+                search.get("deterministic_fallback", False)
+            ),
+            "deadline_exhausted": bool(search.get("deadline_exhausted", False)),
             "selected_card": _handbook_consumption_card(selected),
             "alternative_candidates": _handbook_consumption_candidates(
                 [item for item in candidates if item is not selected]
@@ -6677,14 +7091,14 @@ class LocalSidecar:
             self.audit.record(
                 "consume_user_handbook",
                 identity.user_id,
-                question_type,
+                selected_question_type,
                 "allow",
                 str(result["status"]),
                 payload={
                     "owner_user_id": owner_user_id,
                     "source": str(selector.get("source", "")),
-                    "resource_type": resource_type,
-                    **query_contract.audit_fields(),
+                    "resource_type": selected_resource_type,
+                    **retrieval_contract.audit_fields(),
                 },
             )
         return result
@@ -6693,11 +7107,13 @@ class LocalSidecar:
         self,
         owner_user_id: str,
         *,
-        question_type: str,
+        question_types: list[str],
         text: str,
+        retrieval_query: str,
         workspace_path: str,
         work_domains: list[str] | None = None,
-        terms: list[str] | None = None,
+        focus_mode: str,
+        focus_identity: str,
         problem_types: list[str] | None = None,
         include_inferred: bool = True,
     ) -> dict[str, Any]:
@@ -6709,10 +7125,41 @@ class LocalSidecar:
         currently authorized to consume through ``latest_shared[grant_id]``.
         """
 
+        if not question_types:
+            raise ValueError("handbook_consumption_intent_required")
+        if focus_mode not in {"broad", "named"}:
+            raise ValueError("handbook_assist_focus_mode_invalid")
+        if not isinstance(focus_identity, str):
+            raise ValueError("handbook_assist_focus_identity_mismatch")
+        if not isinstance(retrieval_query, str):
+            raise ValueError("handbook_assist_retrieval_query_mismatch")
+        normalized_focus_identity = focus_identity
+        if (
+            focus_mode == "named"
+            and not professional_lens_focus_identity_is_valid(
+                normalized_focus_identity
+            )
+        ) or (focus_mode == "broad" and normalized_focus_identity):
+            raise ValueError("handbook_assist_focus_identity_mismatch")
+        normalized_retrieval_query = retrieval_query.strip()
+        if retrieval_query != normalized_retrieval_query or (
+            focus_mode == "broad" and not normalized_retrieval_query
+        ) or (focus_mode == "named" and normalized_retrieval_query):
+            raise ValueError("handbook_assist_retrieval_query_mismatch")
+        if normalized_retrieval_query:
+            validate_search_query(
+                normalized_retrieval_query,
+                allow_empty=False,
+                reason_prefix="handbook_assist_retrieval_query",
+            )
+
         identity = self.state.get_identity()
         if identity is None:
             return identity_required_for_central_usage(
-                query=text,
+                query=(
+                    normalized_focus_identity
+                    or normalized_retrieval_query
+                ),
                 workspace_path=workspace_path,
             )
         workspace = self.state.find_workspace(
@@ -6724,7 +7171,7 @@ class LocalSidecar:
                 "status": "forbidden",
                 "reason": "assist_workspace_not_enabled",
                 "owner_user_id": owner_user_id,
-                "question_type": question_type,
+                "question_type": question_types[0] if question_types else "",
                 "answer": {},
                 "clarification_questions": [],
                 "selected_card": {},
@@ -6738,14 +7185,21 @@ class LocalSidecar:
         )
         return self.consume_user_handbook(
             owner_user_id,
-            question_type=question_type,
+            question_type=question_types[0] if question_types else "",
             text=text,
             work_domains=work_domains,
-            terms=terms,
+            terms=(
+                [normalized_focus_identity]
+                if normalized_focus_identity
+                else []
+            ),
             problem_types=problem_types,
             governed_scope_ref=shared_scope_ref,
             include_inferred=include_inferred,
             _central_shared_only=True,
+            _compatible_question_types=tuple(question_types),
+            _exact_identity_value=normalized_focus_identity,
+            _retrieval_query=normalized_retrieval_query,
         )
 
     def read_user_handbook_card(
@@ -7677,6 +8131,14 @@ class LocalSidecar:
         result["allowed_next_actions"] = ["inspect_context_resource", "get_context_pack", "request_context_access"]
         if selected is not None:
             result["exact_selector"] = selected
+            identity_projection = (
+                design_identity_projection_for_exact_read(resource, selected)
+                if str(result.get("status", ""))
+                in {"ok", "readable_now", "summary_only"}
+                else None
+            )
+            if identity_projection is not None:
+                result["design_identity_projection"] = identity_projection
         if issue_composer_handle and selected is not None:
             result = self._attach_assist_central_source_handle(
                 result,
@@ -8147,7 +8609,23 @@ class LocalSidecar:
                     context_pack.get("skipped_resources", [])
                 ),
             }
-        return self.recommend_context_resources(query=query, workspace_path=workspace_path, limit=limit)
+        return {
+            "status": "agent_semantic_admission",
+            "reason": "shared_context_control_intent_not_detected",
+            "trigger_intent": "content_request",
+            "resources": [],
+            "central_query_skipped": True,
+            "requires_user_confirmation": False,
+            "allowed_next_actions": [
+                "answer_without_shared_context",
+                "assist_checkpoint_tool",
+            ],
+            "agent_instruction": (
+                "这不是 shared-context 控制命令。请根据完整聊天窗口判断治理上下文"
+                "是否会改变当前答案或动作；不会则直接回答且不要调用其它 shared-context "
+                "工具，会则通过 assist_checkpoint_tool 做语义准入。"
+            ),
+        }
 
     def create_public_project_view(
         self,
@@ -8334,12 +8812,20 @@ class LocalSidecar:
             ),
         }
 
-    def _central_search_resources(self, identity: Identity, workspace, query: str, scope: str = "all", limit: int = 10) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _central_search_resources(
+        self,
+        identity: Identity,
+        workspace,
+        query: str,
+        scope: str = "all",
+        limit: int = 10,
+        rerank: str = "auto",
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         policies = self.state.get_policies()
         if not policies.team_broker_enabled:
             return {"status": "disabled", "resources": []}, {"status": "disabled", "reason": "team_broker_disabled"}
         cache = CentralSearchResultCache(self.state.store)
-        key = cache.key(identity, workspace, query, scope, limit)
+        key = cache.key(identity, workspace, query, scope, limit, rerank)
         if not hasattr(self.team, "search_meta"):
             return {"status": "central_search_unavailable", "resources": []}, {"status": "miss", "reason": "central_search_meta_unavailable"}
         meta = self.team.search_meta(identity, workspace)
@@ -8367,7 +8853,14 @@ class LocalSidecar:
                 }
         if not hasattr(self.team, "search_resources"):
             return {"status": "central_search_unavailable", "resources": []}, {"status": "miss", "reason": "central_search_unavailable", "meta": meta}
-        result = self.team.search_resources(identity, workspace, query=query, scope=scope, limit=limit, rerank="auto")
+        result = self.team.search_resources(
+            identity,
+            workspace,
+            query=query,
+            scope=scope,
+            limit=limit,
+            rerank=rerank,
+        )
         if result.get("status") == "ok" and meta_status == "ok":
             write_status = cache.write(key, result)
             return result, {"status": "refreshed", "cache_key": key, "write": write_status, "meta": meta}
@@ -9372,6 +9865,18 @@ def _unavailable_handbook_search(exc: Exception) -> dict[str, Any]:
         "retryable": True,
         "results": [],
         "count": 0,
+        # The transport failed before the central search service could report
+        # whether semantic ranking was needed or attempted.  Keep transport
+        # availability separate from a real deterministic ranking fallback.
+        "rerank_status": "not_invoked",
+        "reranker_invoked": False,
+        "semantic_judgment_completed": False,
+        "ranking_resolution": "not_needed",
+        "ranking_reason": "",
+        "semantic_applied": False,
+        "deterministic_fallback": False,
+        "deadline_exhausted": False,
+        "clarification_questions": [],
         "candidate_scan_budget": 0,
         "candidate_scanned": 0,
         "truncated": False,
@@ -9408,6 +9913,7 @@ def handbook_search_source_payload(
     value: Mapping[str, Any],
 ) -> dict[str, Any]:
     health = handbook_search_source_health(value)
+    ranking_resolution = str(value.get("ranking_resolution", "not_needed"))
     return {
         "status": str(value.get("status", "unknown")),
         "reason": str(value.get("reason", "")),
@@ -9422,6 +9928,16 @@ def handbook_search_source_payload(
         "truncated": bool(value.get("truncated", False)),
         "catalog_version": str(value.get("catalog_version", "")),
         "index_kind": str(value.get("index_kind", "")),
+        "ranking_resolution": ranking_resolution,
+        "ranking_reason": str(value.get("ranking_reason", "")),
+        "semantic_applied": bool(value.get("semantic_applied", False)),
+        "deterministic_fallback": bool(
+            value.get(
+                "deterministic_fallback",
+                ranking_resolution == "deterministic_fallback",
+            )
+        ),
+        "deadline_exhausted": bool(value.get("deadline_exhausted", False)),
     }
 
 
@@ -9436,6 +9952,11 @@ _CENTRAL_HANDBOOK_SEARCH_FIELDS = frozenset(
         "rerank_status",
         "reranker_invoked",
         "semantic_judgment_completed",
+        "ranking_resolution",
+        "ranking_reason",
+        "semantic_applied",
+        "deterministic_fallback",
+        "deadline_exhausted",
         "acl_filtered_before_ranking",
         "exact_revision_results",
         "evidence_content_read",
@@ -9498,6 +10019,7 @@ def _validate_central_handbook_search_response(
     status = str(result.get("status", ""))
     if status not in {
         "ok",
+        "partial",
         "unknown",
         "broker_unavailable",
         "central_unavailable",
@@ -9506,7 +10028,7 @@ def _validate_central_handbook_search_response(
     items = result.get("results", [])
     if not isinstance(items, list):
         raise ValueError("handbook_central_search_results_invalid")
-    if status != "ok" and items:
+    if status not in {"ok", "partial"} and items:
         raise ValueError("handbook_central_search_denied_results_forbidden")
     if "raw_evidence_read" in result and result["raw_evidence_read"] is not False:
         raise ValueError("handbook_central_search_raw_evidence_forbidden")
@@ -9517,6 +10039,45 @@ def _validate_central_handbook_search_response(
             raise ValueError("handbook_central_search_item_unknown_fields")
         if any(key in raw for key in ("content", "body", "raw_evidence")):
             raise ValueError("handbook_central_search_content_forbidden")
+    ranking_resolution = str(
+        result.get("ranking_resolution", "not_needed")
+    )
+    if ranking_resolution not in {
+        "not_needed",
+        "semantic_applied",
+        "deterministic_fallback",
+        "deadline_exhausted",
+    }:
+        raise ValueError("handbook_central_search_ranking_resolution_invalid")
+    result["ranking_resolution"] = ranking_resolution
+    result["ranking_reason"] = str(result.get("ranking_reason", ""))
+    result["semantic_applied"] = bool(result.get("semantic_applied", False))
+    result["deterministic_fallback"] = bool(
+        result.get("deterministic_fallback", ranking_resolution == "deterministic_fallback")
+    )
+    result["deadline_exhausted"] = bool(
+        result.get("deadline_exhausted", ranking_resolution == "deadline_exhausted")
+    )
+    expected_flags = (
+        (False, False, False)
+        if ranking_resolution == "not_needed"
+        else (
+            ranking_resolution == "semantic_applied",
+            ranking_resolution == "deterministic_fallback",
+            ranking_resolution == "deadline_exhausted",
+        )
+    )
+    if (
+        result["semantic_applied"],
+        result["deterministic_fallback"],
+        result["deadline_exhausted"],
+    ) != expected_flags:
+        raise ValueError("handbook_central_search_ranking_flags_conflict")
+    clarification_questions = result.get("clarification_questions", [])
+    if not isinstance(clarification_questions, list) or any(
+        not isinstance(item, str) for item in clarification_questions
+    ):
+        raise ValueError("handbook_central_search_clarification_questions_invalid")
     result["results"] = [dict(item) for item in items]
     result["count"] = len(items)
     return result
@@ -10405,6 +10966,7 @@ def compact_related_design_resource(
     allowed_fields = (
         "resource_id",
         "resource_type",
+        "route_scope",
         "title",
         "summary",
         "access_status",
@@ -10420,12 +10982,105 @@ def compact_related_design_resource(
         "document_role",
         "lifecycle_state",
         "canonical_name",
+        "object_aliases",
         "recommend_reason",
+        "covered_context_types",
+        "context_types",
+        "applicable_modules",
+        "applicable_files",
+        "file_patterns",
+        "applicable_features",
+        "applicable_phases",
+        "task_phases",
+        "applicable_tools",
+        "applicability",
+        "central_applicability",
+        "anti_applicability",
+        "central_anti_applicability",
     )
     return {
         field: candidate[field]
         for field in allowed_fields
         if field in candidate
+    }
+
+
+def design_identity_projection_for_exact_read(
+    resource: ResourceManifest,
+    exact_selector: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    if (
+        str(exact_selector.get("plane", "")) not in {"artifact", "generated"}
+        or not exact_selector_matches_manifest(exact_selector, resource)
+    ):
+        return None
+    if resource.resource_type not in {"design_artifact", "design_evolution"}:
+        return None
+    metadata = resource.source.metadata
+    object_key = str(metadata.get("design_object_key", "")).strip()
+    canonical_name = str(metadata.get("canonical_name", "")).strip()
+    if (
+        not object_key
+        or len(object_key) > 512
+        or not canonical_name
+        or len(canonical_name) > 512
+    ):
+        return None
+    raw_aliases = metadata.get("object_aliases", [])
+    if (
+        not isinstance(raw_aliases, (list, tuple))
+        or len(raw_aliases) > 64
+        or any(
+            not isinstance(item, str)
+            or not str(item).strip()
+            or len(str(item).strip()) > 512
+            for item in raw_aliases
+        )
+    ):
+        return None
+    governed_scope_ref = str(metadata.get("governed_scope_ref", "")).strip()
+    selector_scope_ref = str(exact_selector.get("scope_ref", ""))
+    if (
+        not governed_scope_ref
+        or len(governed_scope_ref) > 512
+        or selector_scope_ref != governed_scope_ref
+    ):
+        return None
+    aliases = sorted(
+        {
+            str(item).strip()
+            for item in raw_aliases
+            if isinstance(item, str) and str(item).strip()
+        }
+    )
+    identity_material = {
+        "canonical_object_key": object_key,
+        "canonical_name": canonical_name,
+        "governed_aliases": aliases,
+        "governed_scope_ref": governed_scope_ref,
+    }
+    return {
+        "schema": "design_identity_projection.v1",
+        "authority_basis": "exact_selected_governed_manifest",
+        "resource_id": resource.resource_id,
+        "resource_kind": resource.resource_type,
+        **identity_material,
+        "identity_digest": sha256_text(
+            json.dumps(
+                identity_material,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        ),
+        "exact_selector_digest": sha256_text(
+            json.dumps(
+                dict(exact_selector),
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        ),
     }
 
 
@@ -10450,6 +11105,7 @@ def normalize_design_candidate_fields(
     bundle = result.get("design_object_bundle")
     bundle_fields = dict(bundle) if isinstance(bundle, Mapping) else {}
     for field in (
+        "route_scope",
         "design_domain",
         "object_kind",
         "object_level",
@@ -10462,6 +11118,19 @@ def normalize_design_candidate_fields(
         "document_role",
         "lifecycle_state",
         "governed_scope_ref",
+        "covered_context_types",
+        "context_types",
+        "applicable_modules",
+        "applicable_files",
+        "file_patterns",
+        "applicable_features",
+        "applicable_phases",
+        "task_phases",
+        "applicable_tools",
+        "applicability",
+        "central_applicability",
+        "anti_applicability",
+        "central_anti_applicability",
     ):
         if result.get(field) not in (None, "", []):
             continue

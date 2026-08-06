@@ -17,9 +17,13 @@ if TYPE_CHECKING:
     from .consumption_kernel import KernelDecision
 
 
-_PROFILE_NOTICE_KINDS = {
+_PROFILE_NOTICE_KINDS: dict[str, str | None] = {
     "project_context.v1": "project_context_delta",
-    "design_decision.v1": "design_delta",
+    # Route 2 owns design-delta semantics because only the Adapter can
+    # distinguish an initial explain/apply Envelope from a real semantic
+    # watch delta.  ``None`` prevents this presentation policy from guessing
+    # a delta merely from the transport profile.
+    "design_decision.v1": None,
     "user_professional_lens.v1": "professional_lens",
     "public_work.v1": "work_delta",
 }
@@ -79,6 +83,8 @@ class NotificationPolicy:
                 envelope.profile_id,
                 "general_context_suggestion",
             )
+            if notice_kind is None:
+                continue
             values.append(
                 NotificationOpportunity(
                     notice_key=sha256_text(

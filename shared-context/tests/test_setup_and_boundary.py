@@ -694,7 +694,10 @@ def test_explicit_route1_coalesced_result_never_reports_converged(
     assert result["status"] == "partial"
     assert result["reason"] == "coalesced_running"
     assert result["local_index_completed"] is False
-    assert result["central_convergence_status"] == "converged"
+    assert (
+        result["central_convergence_status"]
+        == "generated_convergence_unknown"
+    )
     assert result["retry_required"] is True
 
 
@@ -1596,22 +1599,22 @@ def test_hook_diagnostic_payload_does_not_include_raw_text() -> None:
         '{"prompt":"SECRET_RAW_PROMPT"}',
         {"prompt": "SECRET_RAW_PROMPT", "cwd": "D:/project"},
         {
-            "status": "ok",
+            "status": "local_contract_injected",
             "lifecycle": "turn_start",
-            "host_delivery": "injected_same_turn",
-            "sidecar_result": {
-                "assist_status": "ok",
-                "governance": {"status": "accepted"},
-            },
+            "host_delivery": "injected_local_contract",
+            "endpoint_source": "not_contacted",
+            "admission_state": "cold",
+            "admission_reason": "no_shared_context_signal",
         },
     )
     text = json.dumps(diagnostic, ensure_ascii=False)
 
     assert diagnostic["payload_keys"] == ["cwd", "prompt"]
     assert diagnostic["stdin_length"] > 0
+    assert diagnostic["schema_version"] == "hook_adapter_diagnostic.v4"
     assert diagnostic["lifecycle"] == "turn_start"
-    assert diagnostic["assist_status"] == "ok"
-    assert diagnostic["governance_status"] == "accepted"
+    assert diagnostic["endpoint_source"] == "not_contacted"
+    assert diagnostic["admission_state"] == "cold"
     assert diagnostic["does_not_cache_raw_text"] is True
     assert "SECRET_RAW_PROMPT" not in text
 
@@ -1955,6 +1958,16 @@ def test_background_maintenance_runs_local_jobs_when_owner_control_fails(
     )
     monkeypatch.setattr(
         sidecar,
+        "_drain_due_route_work",
+        lambda *_args, **_kwargs: calls.append("durable")
+        or {
+            "status": "ok",
+            "continuous_drain_recommended": False,
+            "next_due_at_epoch": 0,
+        },
+    )
+    monkeypatch.setattr(
+        sidecar,
         "_emit_long_silence_events",
         lambda _identity: calls.append("silence") or [],
     )
@@ -1967,7 +1980,7 @@ def test_background_maintenance_runs_local_jobs_when_owner_control_fails(
 
     result = sidecar.run_background_maintenance_once()
 
-    assert calls == ["silence", "reconcile"]
+    assert calls == ["durable", "silence", "reconcile"]
     assert result["status"] == "partial"
     assert result["owner_controls"]["stage"] == "owner_controls"
     assert result["stage_failures"] == [result["owner_controls"]]

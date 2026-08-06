@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from typing import Any, Mapping, TypeAlias
+import unicodedata
 
 from ._validation import (
     AssistDomainError,
@@ -13,16 +14,24 @@ from ._validation import (
     string_tuple,
     workspace_identifier,
 )
+from .output_use import PROFESSIONAL_LENS_ALLOWED_USES
 
 
-MODE_INSTANCE_SCHEMA = "assist_mode_instance.v1"
-PROFESSIONAL_LENS_PAYLOAD_SCHEMA = "professional_lens_mode_payload.v1"
+MODE_INSTANCE_SCHEMA = "assist_mode_instance.v2"
+PROFESSIONAL_LENS_PAYLOAD_SCHEMA = "professional_lens_mode_payload.v2"
 PROJECT_CONTEXT_GUARD_PAYLOAD_SCHEMA = "project_context_guard_mode_payload.v1"
-MODE_STATES = frozenset({"active", "dirty", "paused", "closed"})
+MODE_STATES = frozenset(
+    {"pending_delivery", "active", "dirty", "paused", "closed"}
+)
 _MODE_TRANSITIONS = {
+    "pending_delivery": frozenset(
+        {"pending_delivery", "active", "dirty", "paused", "closed"}
+    ),
     "active": frozenset({"active", "dirty", "paused", "closed"}),
     "dirty": frozenset({"dirty", "active", "paused", "closed"}),
-    "paused": frozenset({"paused", "active", "dirty", "closed"}),
+    "paused": frozenset(
+        {"paused", "pending_delivery", "active", "dirty", "closed"}
+    ),
     "closed": frozenset({"closed"}),
 }
 PROFESSIONAL_LENS_FORBIDDEN_USES = frozenset(
@@ -33,6 +42,32 @@ PROFESSIONAL_LENS_FORBIDDEN_USES = frozenset(
         "staffing_or_performance_judgment",
     }
 )
+
+
+def normalize_professional_lens_focus_identity(value: str) -> str:
+    return " ".join(
+        unicodedata.normalize("NFKC", str(value)).split()
+    ).casefold()
+
+
+def professional_lens_focus_identity_is_valid(value: Any) -> bool:
+    return bool(
+        isinstance(value, str)
+        and value
+        and value == value.strip()
+        and len(value) <= 512
+        and value.isprintable()
+    )
+
+
+def professional_lens_identity(
+    subject_user_id: str,
+    focus_identity: str,
+) -> tuple[str, str]:
+    return (
+        str(subject_user_id),
+        normalize_professional_lens_focus_identity(focus_identity),
+    )
 
 
 @dataclass(frozen=True)
@@ -88,6 +123,7 @@ class ModeTargets:
 @dataclass(frozen=True)
 class ProfessionalLensModePayload:
     subject_user_id: str
+    focus_identity: str
     allowed_uses: tuple[str, ...]
     forbidden_uses: tuple[str, ...] = tuple(
         sorted(PROFESSIONAL_LENS_FORBIDDEN_USES)
@@ -96,13 +132,19 @@ class ProfessionalLensModePayload:
 
     def __post_init__(self) -> None:
         opaque_id(self.subject_user_id, "subject_user_id")
-        string_tuple(
+        if not professional_lens_focus_identity_is_valid(
+            self.focus_identity
+        ):
+            raise AssistDomainError("professional_lens_focus_identity_invalid")
+        allowed_uses = string_tuple(
             self.allowed_uses,
             "professional_lens_allowed_uses",
             maximum_items=16,
             item_maximum=64,
             allow_empty=False,
         )
+        if not set(allowed_uses).issubset(PROFESSIONAL_LENS_ALLOWED_USES):
+            raise AssistDomainError("professional_lens_allowed_use_invalid")
         forbidden = string_tuple(
             self.forbidden_uses,
             "professional_lens_forbidden_uses",
@@ -119,6 +161,7 @@ class ProfessionalLensModePayload:
         return {
             "schema": PROFESSIONAL_LENS_PAYLOAD_SCHEMA,
             "subject_user_id": self.subject_user_id,
+            "focus_identity": self.focus_identity,
             "allowed_uses": list(self.allowed_uses),
             "forbidden_uses": list(self.forbidden_uses),
             "precedence": self.precedence,
@@ -134,6 +177,7 @@ class ProfessionalLensModePayload:
             {
                 "schema",
                 "subject_user_id",
+                "focus_identity",
                 "allowed_uses",
                 "forbidden_uses",
                 "precedence",
@@ -144,6 +188,11 @@ class ProfessionalLensModePayload:
             raise AssistDomainError("professional_lens_payload_schema_invalid")
         return cls(
             subject_user_id=opaque_id(data["subject_user_id"], "subject_user_id"),
+            focus_identity=(
+                str(data["focus_identity"])
+                if isinstance(data["focus_identity"], str)
+                else ""
+            ),
             allowed_uses=string_tuple(
                 data["allowed_uses"],
                 "professional_lens_allowed_uses",
@@ -280,6 +329,10 @@ class ModeInstance:
             assert isinstance(self.payload, ProfessionalLensModePayload)
             if self.payload.subject_user_id not in self.targets.member_ids:
                 raise AssistDomainError("professional_lens_subject_target_mismatch")
+            if self.allowed_outputs != self.payload.allowed_uses:
+                raise AssistDomainError(
+                    "professional_lens_allowed_uses_mismatch"
+                )
         if self.mode_kind == "project_context_guard":
             assert isinstance(self.payload, ProjectContextGuardModePayload)
             if self.payload.workspace_id not in self.targets.workspace_ids:
@@ -381,6 +434,9 @@ __all__ = [
     "ModeInstance",
     "ModePayload",
     "ModeTargets",
+    "normalize_professional_lens_focus_identity",
+    "professional_lens_focus_identity_is_valid",
+    "professional_lens_identity",
     "ProfessionalLensModePayload",
     "ProjectContextGuardModePayload",
 ]

@@ -42,6 +42,7 @@ DEFAULT_SIDECAR_PORT = 8765
 SIDECAR_FALLBACK_START = 18765
 SIDECAR_FALLBACK_END = 18865
 SERVICE_HEALTH_TIMEOUT_SECONDS = 1.0
+SERVICE_STARTUP_TIMEOUT_SECONDS = 15.0
 SERVICE_LAUNCH_LOCK_TIMEOUT_SECONDS = 15.0
 
 
@@ -526,7 +527,7 @@ def _start_service_owned(
         paths,
         token=service_token,
         expected_service_instance_id=service_instance_id,
-        timeout=2.0,
+        timeout=SERVICE_STARTUP_TIMEOUT_SECONDS,
     ):
         stop_spawned_process(process)
         record_removed = remove_service_record_if_owned(
@@ -817,6 +818,19 @@ def _stop_service_owned(
         if isinstance(launch_contract, Mapping)
         else ["launch_contract"]
     )
+    # A process that needs a build/schema upgrade must still be stoppable.
+    # Stop authority comes from the stable service identity recorded at
+    # launch, the authenticated control token, and the shutdown endpoint's
+    # exact instance-id/PID response.  Requiring the old process to advertise
+    # the *new* package/build/schema contract makes every clean cutover
+    # impossible and tempts callers to fall back to an unsafe PID kill.
+    stop_identity_mismatches = [
+        mismatch
+        for mismatch in launch_mismatches
+        if mismatch in {"launch_contract", "service", "service_contract"}
+    ]
+    if str(record.get("mode", "")) != mode:
+        stop_identity_mismatches.append("mode")
     host = str(record.get("host", "")).strip()
     try:
         port = int(record.get("port", 0) or 0)
@@ -824,7 +838,7 @@ def _stop_service_owned(
         port = 0
     if (
         not service_instance_id
-        or launch_mismatches
+        or stop_identity_mismatches
         or not host
         or port <= 0
     ):
@@ -833,7 +847,7 @@ def _stop_service_owned(
             "mode": mode,
             "pid": pid,
             "reason": "service_identity_or_launch_contract_unverified",
-            "launch_contract_mismatches": launch_mismatches,
+            "launch_contract_mismatches": stop_identity_mismatches,
             "record_path": str(path),
             "record_retained": True,
         }

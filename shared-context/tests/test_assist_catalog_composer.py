@@ -371,6 +371,21 @@ def _service(
     return service, compiler, store
 
 
+def _session(store: CompositionSessionStore, result: Mapping[str, Any]) -> dict[str, Any]:
+    """Read the private Composer session used for replay/refine assertions.
+
+    Agent-facing results intentionally contain only ``catalog_delivery``;
+    receipts, provenance and raw decision codes remain local session data.
+    """
+
+    return store.load(
+        str(result["composition_session_id"]),
+        principal_fingerprint=PRINCIPAL,
+        workspace_id=WORKSPACE_ID,
+        project_id=PROJECT_ID,
+    )
+
+
 def test_authorized_source_handle_is_closed_and_rejects_bare_paths() -> None:
     content = {"work_facts": []}
     handle = _current_handle("source-a", content)
@@ -565,7 +580,36 @@ def test_compose_two_authorized_source_kinds_produces_closed_non_authoritative_a
     )
 
     assert result["status"] == "ready_for_confirmation"
-    assert len(result["source_receipts"]) == 2
+    session = _session(store, result)
+    assert len(session["source_receipts"]) == 2
+    delivery = result["catalog_delivery"]
+    assert delivery["proposal_overview"]["change_count"] == 2
+    assert [
+        item["title"]
+        for item in delivery["proposal_overview"]["features"]
+    ] == ["登录可靠性"]
+    assert [
+        item["title"]
+        for item in delivery["proposal_overview"]["work_packages"]
+    ] == ["实现幂等重试"]
+    assert delivery["decision_queue"] == []
+    assert delivery["validation"]["ready_for_confirmation"] is True
+    assert delivery["source_coverage"] == {
+        "provided": 2,
+        "resolved": 2,
+        "unresolved": 0,
+        "failure_events": 0,
+    }
+    delivered_json = json.dumps(delivery, ensure_ascii=False)
+    for hidden in (
+        "source_receipts",
+        "proposal_digest",
+        "operation_provenance",
+        "application_business_args",
+        "submission_target_selector",
+        "client_ref",
+    ):
+        assert hidden not in delivered_json
     args = result["application_business_args"]
     assert args is not None
     assert len(args["feature_creates"]) == 1
@@ -578,17 +622,11 @@ def test_compose_two_authorized_source_kinds_produces_closed_non_authoritative_a
     assert "dry_run" not in args
     assert len(compiler.calls) == 1
     assert result["boundaries"] == [
-        "proposal_is_local_and_non_authoritative",
-        "catalog_not_modified",
-        "user_confirmation_required_before_existing_catalog_apply",
+        "方案只在本机生成，当前不会修改公共工作目录。",
+        "只有用户明确确认整体方案后，才可执行一次原子提交。",
+        "建议、执行计划和验证提示不是正式 Catalog 事实或 Verification Attestation。",
     ]
 
-    session = store.load(
-        result["composition_session_id"],
-        principal_fingerprint=PRINCIPAL,
-        workspace_id=WORKSPACE_ID,
-        project_id=PROJECT_ID,
-    )
     assert session["application_business_args"] == args
     serialized = json.dumps(session, ensure_ascii=False)
     assert "locator" not in serialized
@@ -621,7 +659,7 @@ def test_complementary_equal_authority_facts_merge_with_both_provenance_refs(
             )
         ]
     }
-    service, _, _ = _service(
+    service, _, store = _service(
         tmp_path,
         {"source-boundary": boundary, "source-owner": ownership},
         {
@@ -643,9 +681,8 @@ def test_complementary_equal_authority_facts_merge_with_both_provenance_refs(
     created = result["application_business_args"]["feature_creates"]
     assert len(created) == 1
     assert created[0]["primary_owner_user_id"] == "user_maintainer"
-    provenance_groups = list(
-        result["proposal"]["operation_provenance"].values()
-    )
+    session = _session(store, result)
+    provenance_groups = list(session["proposal"]["operation_provenance"].values())
     assert len(provenance_groups) == 1
     assert {
         item["source_handle_id"] for item in provenance_groups[0]
@@ -681,7 +718,7 @@ def test_equal_authority_conflict_requires_stable_choice_before_compilation(
             )
         ]
     }
-    service, compiler, _ = _service(
+    service, compiler, store = _service(
         tmp_path,
         {"source-a": first_content, "source-b": second_content},
         {
@@ -701,7 +738,7 @@ def test_equal_authority_conflict_requires_stable_choice_before_compilation(
     )
     assert first["status"] == "decision_required"
     assert compiler.calls == []
-    decision = first["decision_queue"][0]
+    decision = first["catalog_delivery"]["decision_queue"][0]
     selected = decision["options"][0]
     refined = service.compose(
         _request(
@@ -711,9 +748,9 @@ def test_equal_authority_conflict_requires_stable_choice_before_compilation(
             revision=first["composition_revision"],
             answers=[
                 {
-                    "decision_id": decision["decision_id"],
+                    "decision_id": decision["decision_ref"],
                     "answer_kind": "select_options",
-                    "selected_option_ids": [selected["option_id"]],
+                    "selected_option_ids": [selected["option_ref"]],
                     "value": "",
                 }
             ],
@@ -721,7 +758,7 @@ def test_equal_authority_conflict_requires_stable_choice_before_compilation(
         principal_fingerprint=PRINCIPAL,
     )
     assert refined["status"] == "ready_for_confirmation"
-    assert refined["decision_queue"] == []
+    assert refined["catalog_delivery"]["decision_queue"] == []
     assert refined["application_business_args"]["feature_creates"][0][
         "goal_and_boundary"
     ] in {"边界 A", "边界 B"}
@@ -757,7 +794,7 @@ def test_decision_compression_and_refine_fill_multiple_owner_facts_once(
             for index in (1, 2)
         ]
     }
-    service, compiler, _ = _service(
+    service, compiler, store = _service(
         tmp_path,
         {"turn-source": content},
         {"turn-source": "maintainer_explicit"},
@@ -772,8 +809,8 @@ def test_decision_compression_and_refine_fill_multiple_owner_facts_once(
     )
     assert first["status"] == "decision_required"
     assert first["application_business_args"] is None
-    assert len(first["decision_queue"]) == 1
-    decision = first["decision_queue"][0]
+    assert len(first["catalog_delivery"]["decision_queue"]) == 1
+    decision = _session(store, first)["decision_queue"][0]
     assert decision["code"] == "catalog_required_fact_missing"
     assert len(decision["resolution_paths"]) == 2
 
@@ -795,7 +832,7 @@ def test_decision_compression_and_refine_fill_multiple_owner_facts_once(
         principal_fingerprint=PRINCIPAL,
     )
     assert refined["status"] == "ready_for_confirmation"
-    assert refined["decision_queue"] == []
+    assert refined["catalog_delivery"]["decision_queue"] == []
     owners = {
         item["primary_owner_user_id"]
         for item in refined["application_business_args"][
@@ -829,7 +866,7 @@ def test_handbook_and_development_evidence_cannot_create_public_tasks(
             )
         ]
     }
-    service, compiler, _ = _service(
+    service, compiler, store = _service(
         tmp_path,
         {"turn-source": content},
         {"turn-source": "development_evidence"},
@@ -843,7 +880,7 @@ def test_handbook_and_development_evidence_cannot_create_public_tasks(
     )
     assert result["status"] == "no_catalog_changes"
     assert result["application_business_args"] is None
-    assert result["proposal"]["ignored"][0]["reason"] == (
+    assert _session(store, result)["proposal"]["ignored"][0]["reason"] == (
         "non_authoritative_source_cannot_create_or_update_catalog"
     )
     assert compiler.calls == []
@@ -866,7 +903,7 @@ def test_failed_source_can_be_removed_without_losing_independent_valid_source(
         ]
     }
     missing_content = {"work_facts": []}
-    service, compiler, _ = _service(
+    service, compiler, store = _service(
         tmp_path,
         {"valid-source": valid_content},
         {"valid-source": "maintainer_explicit"},
@@ -880,11 +917,12 @@ def test_failed_source_can_be_removed_without_losing_independent_valid_source(
         principal_fingerprint=PRINCIPAL,
     )
     assert first["status"] == "decision_required"
-    assert len(first["source_receipts"]) == 1
-    assert first["source_failures"][0]["handle_id"] == "missing-source"
+    first_session = _session(store, first)
+    assert len(first_session["source_receipts"]) == 1
+    assert first_session["source_failures"][0]["handle_id"] == "missing-source"
     decision = next(
         item
-        for item in first["decision_queue"]
+        for item in first_session["decision_queue"]
         if item["code"] == "source_resolution_failed"
     )
     remove_option = next(
@@ -908,8 +946,9 @@ def test_failed_source_can_be_removed_without_losing_independent_valid_source(
         principal_fingerprint=PRINCIPAL,
     )
     assert refined["status"] == "ready_for_confirmation"
-    assert refined["source_failures"] == []
-    assert len(refined["source_receipts"]) == 1
+    refined_session = _session(store, refined)
+    assert refined_session["source_failures"] == []
+    assert len(refined_session["source_receipts"]) == 1
     assert len(refined["application_business_args"]["feature_creates"]) == 1
     assert len(compiler.calls) == 1
 
@@ -1095,7 +1134,7 @@ def test_refine_enforces_source_limit_over_full_session_handle_set(
         ]
     }
     added_content = {"work_facts": []}
-    service, _, _ = _service(
+    service, _, store = _service(
         tmp_path,
         {
             "turn-source": initial_content,
@@ -1113,7 +1152,7 @@ def test_refine_enforces_source_limit_over_full_session_handle_set(
         ),
         principal_fingerprint=PRINCIPAL,
     )
-    decision = first["decision_queue"][0]
+    decision = _session(store, first)["decision_queue"][0]
     refine = _request(
         request_id="compose-source-limit-refine-a",
         operation="refine",
@@ -1186,7 +1225,7 @@ def test_refine_and_discard_receipts_replay_after_session_has_advanced(
         ),
         principal_fingerprint=PRINCIPAL,
     )
-    decision = first["decision_queue"][0]
+    decision = _session(store, first)["decision_queue"][0]
     refine_request = _request(
         request_id="compose-replay-chain-refine-a",
         operation="refine",
@@ -1306,7 +1345,7 @@ def test_idempotency_cas_and_discard_are_atomic(tmp_path: Path) -> None:
         principal_fingerprint=PRINCIPAL,
     )
     assert discarded["status"] == "discarded"
-    assert discarded["proposal"] == {}
+    assert discarded["catalog_delivery"]["proposal_overview"]["change_count"] == 0
     session = store.load(
         first["composition_session_id"],
         principal_fingerprint=PRINCIPAL,

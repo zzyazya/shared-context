@@ -6,6 +6,7 @@ from typing import Any, Mapping, TypeAlias
 
 from ._validation import (
     AssistDomainError,
+    MAX_OUTPUT_TARGET_LENGTH,
     boolean,
     bounded_text,
     bounded_token,
@@ -19,10 +20,11 @@ from ._validation import (
     workspace_identifier,
 )
 from .ledger import timestamp
+from .output_use import ASSIST_OUTPUT_USES
 from .verification_outcome import VerificationOutcome
 
 
-USAGE_RECEIPT_SCHEMA = "assist_usage_receipt.v2"
+USAGE_RECEIPT_SCHEMA = "assist_usage_receipt.v3"
 RESUME_RECEIPT_SCHEMA = "assist_resume_receipt.v1"
 MUTATION_SUMMARY_SCHEMA = "assist_mutation_summary.v1"
 
@@ -136,6 +138,7 @@ class UsageReceipt:
     evidence_claim_refs: tuple[str, ...]
     consumption_capabilities: tuple[str, ...]
     output_targets: tuple[str, ...]
+    output_uses: tuple[str, ...]
     mode_instance_ids: tuple[str, ...]
     application_cursor_ids: tuple[str, ...]
     verification_outcome: VerificationOutcome
@@ -154,14 +157,37 @@ class UsageReceipt:
             self.aggregate_revision,
             self.created_at,
         )
-        for label, values, maximum in (
-            ("usage_evidence_claim_refs", self.evidence_claim_refs, 512),
-            ("usage_consumption_capabilities", self.consumption_capabilities, 32),
-            ("usage_output_targets", self.output_targets, 64),
-            ("usage_mode_instance_ids", self.mode_instance_ids, 128),
-            ("usage_application_cursor_ids", self.application_cursor_ids, 128),
+        for label, values, maximum, item_maximum in (
+            ("usage_evidence_claim_refs", self.evidence_claim_refs, 512, 192),
+            (
+                "usage_consumption_capabilities",
+                self.consumption_capabilities,
+                32,
+                192,
+            ),
+            (
+                "usage_output_targets",
+                self.output_targets,
+                64,
+                MAX_OUTPUT_TARGET_LENGTH,
+            ),
+            ("usage_output_uses", self.output_uses, 16, 64),
+            ("usage_mode_instance_ids", self.mode_instance_ids, 128, 192),
+            (
+                "usage_application_cursor_ids",
+                self.application_cursor_ids,
+                128,
+                192,
+            ),
         ):
-            string_tuple(values, label, maximum_items=maximum)
+            string_tuple(
+                values,
+                label,
+                maximum_items=maximum,
+                item_maximum=item_maximum,
+            )
+        if not set(self.output_uses).issubset(ASSIST_OUTPUT_USES):
+            raise AssistDomainError("usage_output_use_invalid")
         if not isinstance(self.verification_outcome, VerificationOutcome):
             raise AssistDomainError("usage_verification_outcome_invalid")
         bounded_text(
@@ -180,6 +206,7 @@ class UsageReceipt:
             "evidence_claim_refs": list(self.evidence_claim_refs),
             "consumption_capabilities": list(self.consumption_capabilities),
             "output_targets": list(self.output_targets),
+            "output_uses": list(self.output_uses),
             "mode_instance_ids": list(self.mode_instance_ids),
             "application_cursor_ids": list(self.application_cursor_ids),
             "verification_outcome": self.verification_outcome.to_dict(),
@@ -201,6 +228,7 @@ class UsageReceipt:
                 "evidence_claim_refs",
                 "consumption_capabilities",
                 "output_targets",
+                "output_uses",
                 "mode_instance_ids",
                 "application_cursor_ids",
                 "verification_outcome",
@@ -229,7 +257,16 @@ class UsageReceipt:
                 maximum_items=32,
             ),
             output_targets=string_tuple(
-                data["output_targets"], "usage_output_targets", maximum_items=64
+                data["output_targets"],
+                "usage_output_targets",
+                maximum_items=64,
+                item_maximum=MAX_OUTPUT_TARGET_LENGTH,
+            ),
+            output_uses=string_tuple(
+                data["output_uses"],
+                "usage_output_uses",
+                maximum_items=16,
+                item_maximum=64,
             ),
             mode_instance_ids=string_tuple(
                 data["mode_instance_ids"],

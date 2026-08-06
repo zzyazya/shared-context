@@ -17,6 +17,9 @@ from ..hook_wire import (
     canonical_hook_event,
     hook_lifecycle,
 )
+from .assist_runtime.application.assist_orchestrator import (
+    CHECKPOINT_DIRECTIVE_SCHEMA,
+)
 from .assist_runtime.application.contracts import (
     REPORTED_CONFLICTS_AGENT_GUIDANCE,
 )
@@ -41,12 +44,18 @@ HOOK_REQUEST_SCHEMA = "assist_host_hook_request.v1"
 HOOK_EVENT_SCHEMA = "assist_hook_event.v1"
 HOOK_RESULT_SCHEMA = "assist_host_hook_result.v1"
 HOST_CAPABILITY_SCHEMA = "assist_host_capability.v2"
-CHECKPOINT_DIRECTIVE_SCHEMA = "assist_checkpoint_directive.v1"
 ASSIST_TICKET_SCHEMA = "assist_ticket.v1"
 HOOK_ADAPTER_VERSION = "assist_native_hook.v1"
 
 MAX_CHECKPOINT_INSTRUCTION_CHARS = 12_000
-MAX_EXPLICIT_CHECKPOINT_INSTRUCTION_CHARS = 2_000
+MAX_EXPLICIT_CHECKPOINT_INSTRUCTION_CHARS = 1_800
+CHECKPOINT_RESULT_CONSUMPTION_GUIDANCE = (
+    "Consume the result's interaction_guidance with the complete window: "
+    "fulfil the user goal, never forward the raw payload or narrate the "
+    "plugin process, hide internal protocol fields by default, and choose "
+    "the presentation form yourself. A silent intent does not suppress the "
+    "normal answer to the user."
+)
 ASSIST_MAINTENANCE_INTERVAL_SECONDS = 5 * 60
 SINGLE_OCCURRENCE_LIFECYCLE_EVENT_KEYS = frozenset(
     {
@@ -142,6 +151,17 @@ class AgentHostAdapter:
         sidecar_result: dict[str, Any],
     ) -> tuple[dict[str, Any], str]:
         instruction = checkpoint_instruction(sidecar_result)
+        supported_events = {
+            canonical_hook_event(item)
+            for item in self.capability.turn_start_events
+        }
+        if canonical_hook_event(native_hook_event) not in supported_events:
+            status = (
+                "pending_explicit_degradation"
+                if instruction and not self.capability.same_turn_injection
+                else "turn_start_transport_unsupported"
+            )
+            return self.no_op(native_hook_event), status
         if not instruction or not self.capability.same_turn_injection:
             status = (
                 "pending_explicit_degradation"
@@ -226,10 +246,10 @@ class CodexHostAdapter(AgentHostAdapter):
         capability_level="A",
         same_turn_injection=True,
         directive_transport="hookSpecificOutput.additionalContext",
-        turn_start_events=("SessionStart", "UserPromptSubmit"),
-        observes_pre_tool_use=True,
-        injects_at_pre_tool_use=True,
-        completion_check_before_answer=True,
+        turn_start_events=("UserPromptSubmit",),
+        observes_pre_tool_use=False,
+        injects_at_pre_tool_use=False,
+        completion_check_before_answer=False,
         degradation="none",
     )
 
@@ -245,66 +265,6 @@ class CodexHostAdapter(AgentHostAdapter):
                 "additionalContext": instruction,
             },
         }
-
-    def observable_event(
-        self,
-        native_hook_event: str,
-        sidecar_result: dict[str, Any],
-    ) -> tuple[dict[str, Any], str]:
-        directive = sidecar_result.get("checkpoint_directive")
-        checkpoint_type = (
-            str(directive.get("checkpoint_type", ""))
-            if isinstance(directive, dict)
-            else ""
-        )
-        if checkpoint_type == "verify":
-            # ``verify`` is a latent completion gate.  Repeating it on every
-            # Pre/PostToolUse adds prompt noise throughout the implementation
-            # loop; Codex receives it at Stop (and turn boundaries) instead.
-            return self.no_op(native_hook_event), "verification_deferred_to_stop"
-        instruction = checkpoint_instruction(sidecar_result)
-        if not instruction:
-            return self.no_op(native_hook_event), "observed_no_injection"
-        if canonical_hook_event(native_hook_event) not in {
-            "sessionstart",
-            "pretooluse",
-            "posttooluse",
-        }:
-            return self.no_op(native_hook_event), "directive_transport_unsupported"
-        # PreToolUse does not support the common `continue` field. Returning
-        # only hookSpecificOutput is valid for SessionStart, PreToolUse and
-        # PostToolUse and lets Codex add the directive to the same turn.
-        return (
-            {
-                "hookSpecificOutput": {
-                    "hookEventName": native_hook_event,
-                    "additionalContext": instruction,
-                }
-            },
-            "injected_same_turn",
-        )
-
-    def stop(
-        self,
-        native_hook_event: str,
-        sidecar_result: dict[str, Any],
-    ) -> tuple[dict[str, Any], str]:
-        directive = sidecar_result.get("checkpoint_directive")
-        checkpoint_type = (
-            str(directive.get("checkpoint_type", ""))
-            if isinstance(directive, dict)
-            else ""
-        )
-        instruction = checkpoint_instruction(sidecar_result)
-        if checkpoint_type != "verify" or not instruction:
-            return self.no_op(native_hook_event), "stop_no_verification_required"
-        # Codex turns this reason into a continuation prompt. Assist Core
-        # suppresses a second continuation using stop_hook_active and clears
-        # the pending checkpoint after a successful verify call.
-        return (
-            {"decision": "block", "reason": instruction},
-            "continued_for_verify",
-        )
 
 
 class UnknownHostAdapter(AgentHostAdapter):
@@ -343,7 +303,8 @@ def checkpoint_instruction(sidecar_result: dict[str, Any]) -> str:
         bounded = explicit.strip()[:MAX_EXPLICIT_CHECKPOINT_INSTRUCTION_CHARS]
         return (
             "[shared-context explicit checkpoint required]\n"
-            f"{bounded}\n{REPORTED_CONFLICTS_AGENT_GUIDANCE}"
+            f"{bounded}\n{REPORTED_CONFLICTS_AGENT_GUIDANCE}\n"
+            f"{CHECKPOINT_RESULT_CONSUMPTION_GUIDANCE}"
         )
     ticket = sidecar_result.get("assist_ticket")
     directive = sidecar_result.get("checkpoint_directive")
@@ -374,7 +335,11 @@ def checkpoint_instruction(sidecar_result: dict[str, Any]) -> str:
     action = {
         "plan": "before the first substantive action",
         "replan": "before continuing after the observed task change",
-        "verify": "before completing the final answer",
+        "verify": (
+            "only before claiming an implementation, modification, executed "
+            "review, or other deliverable complete; a read-only answer, status "
+            "explanation, or unexecuted plan is not a completion claim"
+        ),
     }[checkpoint_type]
     instruction = (
         "[shared-context assist checkpoint]\n"
@@ -383,6 +348,7 @@ def checkpoint_instruction(sidecar_result: dict[str, Any]) -> str:
         "Return the ticket identity and directive nonce exactly; do not call "
         "once per tool step. Recheck only when the tool returns a matching "
         "recheck condition.\n"
+        f"{CHECKPOINT_RESULT_CONSUMPTION_GUIDANCE}\n"
         f"{REPORTED_CONFLICTS_AGENT_GUIDANCE}\n"
         f"assist_ticket={ticket_json}\n"
         "checkpoint_directive="

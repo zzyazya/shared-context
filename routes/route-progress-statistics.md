@@ -14,6 +14,8 @@
 
 本文定义 Route 如何理解和治理已登记事件。事件名、payload、节流、生产器状态和正式订阅矩阵仍以 07 为唯一事实源；Route 已进入代码级 `RouteRegistry`，一次性注册 13 个既有通用事件订阅，没有新增 Route 专用 `EventDefinitionRegistry` 事件。
 
+本 Route 的唯一设计身份是 `design_object_key=shared-context-public-project-work-progress-route`，正式名称只使用“公共项目工作进度 Route”。“进度状态治理 Route”、`shared-context-progress-statistics-route` 和文件名 `route-progress-statistics.md` 都只是同一方案收敛前的历史名称 / 存储别名，不能再次建立为并行 active 设计对象；若 Route 2 已把旧名称保留成独立 canonical，正确修复是由 Route 2 建立 supersedes / alias 关系，而不是让 Route 4 运行两套逻辑、双写两份 Note 或兼容两个 route scope。
+
 ---
 
 ## 1. 产品定位
@@ -365,14 +367,18 @@ catalog
   - current revision / compact items / pagination
   - 每个对象的 exact read selector 与 submission target selector
 query_summary
+  - target_resolution：自然语言问题包含唯一完整 title / alias / id 时收敛为一个 exact target；多个独立对象同时出现时保留 ranked matches，不能擅自选一个
   - 整个匹配集合而非当前页的 object kind / formal status 计数
-  - Work Package 的 implementation reported complete、verification pending、reported blocker、dependency blocker 计数
+  - Work Package 的 no progress observed、implementation in progress、implementation reported complete、verification pending、reported blocker、waiting on dependency、formal done、verification failed 计数
+  - Feature summaries：每个命中 Feature 的目标边界、正式状态、完整子 Work Package 数量、上述进度维度、最近工作事实时间，以及“实现已报告完成 / 实现中 / 真实阻塞 / 验证失败”的少量代表性 Work Package 标题与事实；总览不能等翻到第二页才看到 Feature，也不能为了说明完成了什么而遍历全部 Work Package 页面
   - 唯一或少量命中 Workstream 的身份与子树聚合；不能靠当前页猜测整个 Workstream
+  - observation coverage：只覆盖中央已经接受并投影的 Route 4 事实；当前活跃窗口是否已全部提交必须保持 unknown，不能把 source projection fresh 误写成“已观察所有最新开发”
 page
   - returned_count / matched_total / has_more / next_cursor
 status_semantics
   - formal status、implementation claim、verification 和 dependency 是四个不同维度
   - `done=0` 或 `verification=missing` 只表示尚未正式交付，禁止据此声称代码尚未实现
+  - reported blocker 与 waiting on dependency 分开；no progress observed 表示没有收到当前进度事实，不等于代码没有开始
 pending_catalog_proposals[] / pending_clarifications[]
 participation
   - current mode / allowed attention modes / grant revision
@@ -387,7 +393,23 @@ assistant_guidance
   - missing_critical_fact / suggested_question / must_not_ask_fields[]
 ```
 
-动态响应提供的是“当前 actor 在当前项目现在能做什么”和可引用的 profile / selector，不是几百行底层 JSON Schema。工具自身的客户端可见 schema 负责说明业务字段；查询响应不要求 AI学习 scope、ACL、source、hash、receipt 或数据库契约。
+动态响应提供的是“当前 actor 在当前项目现在能做什么”、可复用的结构化进度事实和可引用的 profile / selector，不是几百行底层 JSON Schema。工具自身的客户端可见 schema 负责说明业务字段；查询响应不要求 AI学习 scope、ACL、source、hash、receipt 或数据库契约。Route 4 不生成固定的最终话术：Agent、管理看板、执行面板可以消费同一事实形成不同表达；但不能要求消费端从 `blocked + planning + missing` 自行猜测到底是代码未做、等待依赖、真实受阻还是实现完成待验证。
+
+##### Priority Entry Query Closure
+
+“当前唯一应该先推进什么、为什么它是入口、完成后直接解锁什么”不是普通相关性搜索。最终只读契约为 `public_work_query_closure.v2`：中央在同一个授权 Work View 上覆盖完整 Catalog，返回工作包总量、正式状态分布、`dependency_root_count / dependency_root_ids`、唯一入口、直接后继、假设入口完成后各后继仍剩的阻塞、`coverage_complete / answer_ready / proof_digest`。旧 `actionable_root_count / actionable_root_ids` 不再存在，也不兼容读取。
+
+使用端通过 checkpoint v5 的必填 `consumption_request.result_extent` 声明最终结果范围：`bounded` 用于唯一入口、根数量、直接后继图结论、聚合结论和代表性摘要；`exhaustive` 仅用于最终答案必须逐项完整枚举当前授权匹配对象。Priority Entry 固定为 `bounded`，虽然中央为证明它需要覆盖完整授权 Catalog。当前 Demo 的 exhaustive 只接受无 typed Work Focus 的冻结查询快照；`exhaustive + work_focus_selectors` 必须在中央查询前 fail closed，Feature 子树使用聚合 Summary，聚焦 Work Package 的 Completion Gate 固定使用 bounded typed focus。Route 4 不扫描“全部、完整目录”等关键词，也不从 `goal / output_target / context_needs / planned_actions / uncertainties` 猜测范围；缺失或非法枚举直接 fail closed。
+
+checkpoint v5 还要求每次声明一个且仅一个 `output_use`，全局闭合集合为 `plan / implementation / debug / testing / review / explanation / generation / collaboration / question_ordering / decision_support / verification`。它表达当前交付物的政策用途；`capabilities` 表达共享上下文如何参与交付，`task_phase` 表达任务进行到哪里，三者不得互相推导或替代。持续 Professional Lens 的 `allowed_uses` 只能取前十项，不能包含 `verification`；活动 Lens 是否覆盖后续交付，在用途维度只判断当前 `output_use ∈ allowed_uses`，不再以 capability、task phase 或 `output_target` 文字近似匹配。正式 Route 4 完成验证使用 `output_use=verification`，因此任何 Professional Lens 都不能充当 Verification 或完成证据。
+
+`output_use` 是逐轮消费授权键，不进入任务 Intent fingerprint、Binding declaration applicability 或 source applicability；同一工作事实从解释切换到计划、Review 或验证，不应仅因用途变化创建新语义任务或使证据失效。`output_target` 可以保留在 Binding applicability 与审计中，但 Route 4 Completion Gate 不比较 Agent 自由文案 `goal / output_target` 的精确 intent hash；任务连续性由 task generation / revision CAS、实体 scope、typed Work Focus、Lease / Binding 和 Verification proof 保证。`output_use` 仍进入完整 Checkpoint / request-id 幂等 payload，并由 `assist_context_ledger_entry.v2.output_use` 和 `assist_usage_receipt.v3.output_uses[]` 审计实际交付。跨 Route Result 唯一为 `assist_checkpoint_result.v5`：`active_modes` 只交付当前 `output_use` 可实际应用的 active Mode，显式 activate / pause / close 状态变化单独进入 `mode_updates`；paused / dirty 或用途不匹配的 Lens 不能被 Route 4 答案误当作当前可用上下文。
+
+依赖根固定定义为：未完成、非终态，且没有未完成 Catalog 前置依赖的 Work Package。`formal_status=blocked`、reported blocker、权限、Verification 或其它推进 gate 只说明该根当前应如何处理，不能取消它在依赖图中的根资格；仍有未完成前置依赖的对象也不能因为 formal status 活跃而成为根。
+
+零根和多根都是覆盖完整后的成功负结论：Closure 明确返回根数量和证明边界，不选择任何与根证明无关的 active item，也不触发 Exact Read。负结论的 Selector 与 Binding 必须同时绑定 project、principal fingerprint、ACL version、lifecycle epoch、Catalog revision、source generation、query-view generation、focus digest、visible-object digest 和 proof digest；任一 fence 变化都使旧负结论 stale。只有覆盖完整且恰有一个依赖根时，响应才携带该根的一个 compact item 和绑定同一快照的完整 Exact Selector；使用端随后至多执行一次 Exact Read，把实现状态、完成声明来源、Verification、依赖、真实 blocker、Catalog 计划阶段、observed 执行阶段、最新进展和下一动作编译成 Work Facts。`answer_ready` 只证明该 Priority Entry 查询得到了唯一根，不证明任何工作已经实现、通过验证或正式完成。
+
+每个直接后继必须分别返回 business lifecycle、`has_reported_blocker`、`dependency_gate_cleared_after_entry`、`becomes_actionable_after_entry` 和 `actionability_after_entry`。当前入口完成会移除对应依赖边；只有模拟后没有其它未完成依赖时，整个 dependency gate 才算 cleared。即使依赖门已经清除，terminal lifecycle、paused、done、reported blocker 或其它自身正式 gate 仍会使后继不可行动；reported blocker 必须来自同一 query-view generation 的权威 projection，不能由消费端猜测。Route 4 只提供这些 typed Work Facts，只有 `becomes_actionable_after_entry=true` 时 Agent 才能将其整理为“入口完成后可立即推进”。
 
 #### 3.10.2 Catalog 原子命令
 
@@ -505,6 +527,8 @@ allowed_next_actions[]
 #### 3.10.5 黑盒 Agent 与未来 UI 的共同边界
 
 正式人工验收中的 Agent 只能依赖 MCP 工具声明、工具响应、用户消息和用户主动提供的文档；不得读取本项目源码、contracts、测试代码、数据库或本机临时脚本来反推请求。只要完成正常用户流程仍需要读取本地实现，MCP 产品面即判定失败，不能把“最终写入成功”算作通过。
+
+Route 4 与使用端的职责必须分开：Route 4 对事实的正确性、聚合层级、唯一目标解析、覆盖范围和可裁剪查询负责；它返回稳定的结构化事实，不锁死一段面向某类用户的固定文案。Agent 或未来 UI 对受众、措辞、卡片、进度条和信息展开方式负责，也不得把 Route 4 的内部对象、selector、revision 或状态参数未经整理直接当成面向人的最终答案。后者属于使用端产品化，不在 Route 4 中建立第二套事实判断。
 
 未来 UI 可以通过 HTTP facade 或 MCP adapter 调用同一 Application Command Handler，但不能有第二套 Catalog writer、另一套表单专用 schema 或客户端自行补齐 authority envelope：
 
@@ -640,12 +664,17 @@ manifest：overall_status / freshness / review_state / conflict_fields / updated
 正文 Identity and control：project / feature / work package / Catalog revision / owner / lifecycle / stage / status
 正文 Goal and boundary
 正文 Observed stage facts
+正文 Dependency status：声明依赖与当前尚未正式 done 的阻塞依赖
 正文 Current understanding / Technical approach summary / Execution plan
 正文 Progress / Blockers / Next actions / Verification claims
 正文 Verification summary / Evidence references / Contribution ledger
 ```
 
 `goal_and_boundary / current_understanding / technical_approach_summary / execution_plan / progress / blockers / next_actions` 以自然语言为主，用来保留成员真实开发细节。工程只结构化对象身份、人员、关系、状态、阶段、完成门、revision、来源和权限。
+
+Catalog `current_stage_id` 是 maintainer 编写的计划 / 编排元数据，Note 必须标成 `Catalog planned stage (maintainer-authored)`，不能写成含混的 `Current stage`。成员真实执行到哪里只来自当前 Contribution heads 的 `observed_stage`，单独列在 `Observed stage facts`；缺少 observed stage 时只能说“没有当前执行阶段事实”，不能从 Catalog planning 反推尚未实现。
+
+Work Package 声明了 `dependency_work_package_ids` 时，Note 必须直接列出全部声明依赖以及当前 `status != done` 的 `blocking_dependency_ids`。依赖导致的 formal `blocked` 不能只显示一个无解释的 Overall status；依赖全部正式完成后也要明确写出当前没有依赖阻塞。依赖状态变化属于 Note 输入，即使目标 Work Package 仍然保持 blocked，也必须刷新阻塞集合，不能等该任务出现新聊天才更新。
 
 Execution Plan 可以随着成员与 Agent 的交互持续变化，但它是 Note 的内部内容。新增一个开发步骤不会自动增加 Catalog 条目或公共资源数量。
 
@@ -930,6 +959,8 @@ agent_teammate_idle_observed
 
 triage、Catalog Extractor 和 Work Package Extractor 的每个请求都必须显式设置 completion cap；每轮 Progress LLM 调用数有统一硬上限。达到上限后，未处理 triage preview、history-preview projection、candidate shard 和 catch-up range 都保留为 durable continuation，由 `runnable_backlog` 立即驱动后续 drain。未穷尽的 inventory page 独立保存 durable cursor 和 `next_due_at_epoch`：只有到期时才令 `runnable_backlog=true`，未来页由通用后台调度唤醒，不能在到期前空转，也不建立 Route 专用 timer。
 
+首个可见价值不能被人为拆成三次 maintenance：本轮先完成已经存在的 Projection，再做 history triage；如果 triage 在本轮新建立 relevant Projection，且仍有 LLM 调用预算与 deadline，则同轮立即再处理最多一个新 Projection，随后沿用同一轮既有 outbox drain 提交首条 Contribution。任何一步预算不足都保留原有 durable continuation，不为“快速路径”新增另一套模型、临时队列、fallback 或双写。
+
 30 天窗口不因材料稀少自动扩大。Work Package 已开始超过 30 天时，当前权威状态优先来自 Catalog、绑定开发文档、已有中央 Note revision 和正式 Attestation；更早聊天不静默回放。在候选 Source 数不变时，首次接管的 LLM 输入、LLM 调用数和历史 projection 数不随单个窗口的消息数增长；总成本仍随 inventory 页数、候选 Source 数、triage 装箱批次及 relevant / uncertain 窗口数变化。本机 inventory / safe projection 对冷 Source snapshot 仍有与候选文件大小线性相关的解析成本，但同一 preview 只允许一次 batch 解析，不能把 14 个采样 range 放大成 14 次整文件解析。
 
 ### 9.2 稳态增量
@@ -1141,6 +1172,7 @@ Work Package Extractor completion：max_completion_tokens = 8,000
 Catalog 工程候选：每个请求最多 40 个
 Work Package 工程候选：每个请求最多 24 个
 每次 maintenance drain 的 Progress LLM 调用：最多 4 次
+单次 Progress provider 请求：最终硬超时 110 秒；启动至少保留 115 秒完整 runway
 ```
 
 64 KiB 统计最终真正交给 provider 的完整 JSON 请求体，包含 model、system / user messages、规则、输出 schema、preview / material、候选和 completion cap；不能只统计正文或某个 payload 子树。必须在取得 provider slot、记账和发起网络请求之前完成 UTF-8 序列化与字节校验；65,537 bytes 起 fail closed，不能先发送再依赖 provider 截断。
@@ -1148,6 +1180,8 @@ Work Package 工程候选：每个请求最多 24 个
 history triage 按最终 request bytes 动态装箱，而不是只按窗口数量装箱。Catalog / Work Package 候选先由工程召回，再在上述候选上限和请求字节上限内确定性装箱。stable ID / exact phrase 强命中、父链闭包和歧义闭包不能为凑预算而静默丢弃；若必选闭包无法放入单个请求，则使用稳定 operation identity 确定性分批，无法安全分批时 fail closed。completion cap 必须显式出现在每次 provider 请求中，不能使用 provider 默认值。
 
 同一个 processing unit 的所有 candidate shard 共同消耗每轮 4 次调用预算。预算耗尽不把剩余工作标成成功，也不在当前线程继续调用；未完成的 triage、projection 或 candidate shard 保持 durable continuation，并以 `runnable_backlog=true` 进入下一次连续 drain。inventory page 不消耗 LLM 预算，按自身 durable cursor 与 `next_due_at_epoch` 到期调度。
+
+110 / 115 秒是 Route 4 的最终运行预算，不继承上层约 125 秒维护窗口的全部剩余时间。这样给快照、租约、持久化和 outbox 留出确定性余量，避免 Route 4 因 `timeout + 5` 恰好等于整个可用窗口而在少量前置开销后永远无法启动；超时仍保持 retryable / continuation，不降级为关键词抽取。
 
 ### 12.4 共同工程校验
 
@@ -1394,7 +1428,7 @@ public project + current user role
   -> stable_object_id 裸文本、带 kind ID、alias、title 和父 Workstream title / alias 做确定性 exact / lexical recall
   -> 在同一正式 generation 内对完整匹配集合先派生 query_summary，再按 exact 命中、当前用户角色关系、更新时间和稳定 object id 确定性排序，以签名 cursor 分页返回有界 compact 结果
   -> 中央直接返回结构化 Feature Progress / Work Package 摘要、交付状态维度和闭合 exact selector，不运行查询解释 LLM
-  -> 调用 MCP 的当前 Agent 只基于返回结果回答；需要正文时原样回传 selector，读取候选对象内的授权 Note revision 或 Feature Progress
+  -> 调用 MCP 的当前 Agent 只基于返回结果组织面向人的答案；需要正文时原样回传 selector，读取候选对象内的授权 Note revision 或 Feature Progress
 ```
 
 查询结果必须返回闭合 `public_project_work_selector.v1`，至少固定：
@@ -1417,7 +1451,7 @@ Catalog selector 的等价性继续包含项目级 `catalog_revision`；Feature 
 
 空 query 且没有显式 filters 时只返回默认可见对象：排除自身 `overall_status=done`、自身 terminal lifecycle，以及父 Feature / Workstream terminal lifecycle 关闭的 Work Package；父 Feature 已 done 但仍未完成的 optional Work Package 可以继续展示风险。任一非空 query 或显式 filter 可以召回中央保留的历史对象。`paused` 是 warm 而非历史，仍可进入默认查询。
 
-工具的机器响应必须携带 `feature_id、work_package_id、catalog_revision、note / feature_progress revision、updated_at、freshness、verification_state` 并区分正式状态、实现声明、pending、conflict 和未读取证据。Work Package compact 还必须包含 `formal_status / implementation_status / implementation_reported_complete / completion_claim_provenance / catalog_stage_id / observed_stage_ids / blocked_reason_types`，以及有界的最新 progress、当前 blocker 和 next action；Feature compact 必须给出其直属 Work Package 的正式状态、实现完成声明和待验证聚合。Catalog `current_stage_id=planning` 是负责人维护的目录计划字段，不能覆盖成员窗口的 `observed_stage=implementation / verification`。
+工具的机器响应必须携带 `feature_id、work_package_id、catalog_revision、note / feature_progress revision、updated_at、freshness、verification_state` 并区分正式状态、实现声明、pending、conflict 和未读取证据。Work Package compact 还必须包含 `formal_status / implementation_status / implementation_reported_complete / completion_claim_provenance / catalog_stage_id / observed_stage_ids / blocked_reason_types`，以及有界的最新 progress、当前 blocker 和 next action；`declared_dependencies / blocking_dependencies` 必须在当前可见范围内同时给出稳定 ID 与人可辨认标题，不能只交付裸 ID。Feature compact 必须给出其直属 Work Package 的正式状态、实现完成声明和待验证聚合。Catalog `current_stage_id=planning` 是负责人维护的目录计划字段，不能覆盖成员窗口的 `observed_stage=implementation / verification`。`delivery_state`、`delivery_summary` 和 `query_summary` 必须由当前 Work View Token 与对象 Selector 或聚合 digest 完整约束；`allowed_next_actions` 只表示当前角色获准执行的动作集合，不代表推荐顺序，也不能被消费端取第一项冒充 Next Best Action。
 
 AI 对状态的解释必须遵循下表，不能把不同维度压成一个“完成/未完成”：
 
@@ -1428,7 +1462,7 @@ AI 对状态的解释必须遵循下表，不能把不同维度压成一个“�
 | `formal_status=blocked` 且包含 `reported_blocker` | 当前来源仍报告一个真实运行或交付 blocker；同时独立展示已有实现进展与完成声明。 | 所有实现都未开始。 |
 | `formal_status=done` | 当前验证、交付输入和依赖门均满足，可以称正式完成。 | 只依据旧 Attestation 或 Agent completion claim 称 done。 |
 
-当前 AI必须保留这些字段用于后续调用，但普通用户回答默认先给“实现到了哪里、还缺什么、为什么没正式 done”，不倾倒 ID / revision / selector。只有对象歧义、用户要求追溯或人工验收诊断时才展示工程身份。后续 inspect / read 必须原样回传 selector；ACL / scope fence 变化立即 stale。对象的新输入尚未进入正式 query generation 时，上一正式 generation 的 selector 仍精确读取旧材料，不读取 current mutable pointer；新的正式材料发布后，pins 或 `object_read_digest` 不再相等的旧 selector 返回 stale。其它项目或无关对象推进 generation、但目标对象正式材料完全相同时，不使 selector 失效；任何读取都不能按裸 ID 静默前进到新版本。
+当前 AI必须保留这些字段用于后续调用，但普通用户回答默认先给“实现到了哪里、还缺什么、为什么没正式 done”，不倾倒 ID / revision / selector。Route 4 负责事实正确、分层和可裁剪，不生成固定人话文案；typed Work Facts 也不是 UI schema。使用端的 Interaction Guidance 告诉 Agent 哪些结论、影响和边界必须表达，Agent 再结合完整聊天、用户专业程度和 Host 能力选择自然语言、列表、选项、表格、图示或静默应用。只有对象歧义、用户要求追溯或人工验收诊断时才展示工程身份。后续 inspect / read 必须原样回传 selector；ACL / scope fence 变化立即 stale。对象的新输入尚未进入正式 query generation 时，上一正式 generation 的 selector 仍精确读取旧材料，不读取 current mutable pointer；新的正式材料发布后，pins 或 `object_read_digest` 不再相等的旧 selector 返回 stale。其它项目或无关对象推进 generation、但目标对象正式材料完全相同时，不使 selector 失效；任何读取都不能按裸 ID 静默前进到新版本。
 
 ### 15.5 后续使用端产品化
 
@@ -1998,3 +2032,42 @@ Route 4 现统一闭合四类被抢占任务：
 - 普通 Progress 查询默认不附带 Composer source handle；只有调用方显式请求时才为当前有界页生成。查询单页上限固定为 20，避免再次以 50 个完整 selector 和 handle 制造不可消费输出。
 - `status_semantics` 明确要求 AI先回答“实现到了哪里、还缺什么、为何尚未正式 done”，禁止从缺少 Attestation、依赖 blocked 或 Catalog planning stage反推未实现。
 - 专用查询索引保持唯一最终契约 `public_project_work_index.v1`，但 clean cutover 到 generation 内唯一的 `query-index` 派生形态。中央首次读取现有正式 generation 时只从 Control Store 与 current heads 重建同 generation 的当前索引并清理旧位置的派生文件；不改 Catalog、Contribution、Note、Attestation 或 selector 的业务事实，不读取旧 compact、不双写、不保留 fallback，也不为这次字段增加中间 schema 版本。
+
+### 21.7 2026-07-31 使用端复核遗留项的 Route 4 归属与收敛
+
+本轮结合中央正式数据、本机 Route 4 Control Store 和最终源码复核使用端代码 Review 的遗留项。`public_project_work_index.v1 / v2` 反馈已过时：当前唯一最终查询契约就是 `public_project_work_index.v1`，源码没有 v2；generation 内 `query-index` 是 v1 的唯一派生落盘形态，不新增 schema 版本或兼容读取。22 个 Work Package 由 gz1270 同时开发、测试和验收、Reviewer 为空，以及 Verification Policy 相似，均是负责人初始化 Catalog 时明确提交的业务数据，Route 不擅自强制职责分离。`bound_development_document_refs=[] / document_sources=0` 说明这轮黑盒测试只验证了聊天来源；绑定文档必须由 Catalog 显式授权，Route 不能自动扫描或猜测绑定任意本地文件。
+
+真正属于 Route 4 的问题收敛为四项：
+
+1. 本地 Catalog no-op preflight 过去按 workstream / feature / work package 三个字段全等寻找任何对象。真实 Work Package Proposal 的 target 只以 `feature_id + work_package_id` 定位，而 snapshot 候选还携带非空父 workstream，导致 32 条角色完全相同的 patch 没在本地过滤，中央才全部终结为 `no_op`。最终对象身份改为 Workstream=`workstream_id`、Feature=`feature_id`、Work Package=`feature_id + work_package_id`，随后才比较 resultant fields；中央 no-op 仍是最后一道权威防线。
+2. 首次接管原顺序是“已有 Projection -> history triage -> outbox”。triage 新建的 history-preview Projection 必须等待下一轮，真实运行从 adoption boundary 到首条 Contribution 约 12 分钟、首份 Note 约 17 分钟。最终链路在 triage 产生新 Projection、预算和 deadline 仍允许时，同轮处理最多一个并立即 drain outbox；既有 Projection 仍优先，剩余历史仍 durable continuation。Progress provider 硬超时收紧到 110 秒，Route 完整启动 runway 为 115 秒，避免与约 125 秒维护窗口贴边。
+3. 中央 Delta / query compact 已计算 `blocking_dependency_ids`，但正式 Note 只显示 `Overall status: blocked`。最终 Note 新增 Dependency status，列出声明依赖、当前未 done 依赖，并把 blocker 集合纳入 Note 输入；依赖状态变化会刷新下游 Note，即使下游 formal status 仍保持 blocked。
+4. Note 的 `Current stage` 实际来自 maintainer Catalog，而非成员执行事实。最终正文改为 `Catalog planned stage (maintainer-authored)`，并明确它不是 observed execution stage；当前执行阶段继续只展示 Contribution current heads 的 `Observed stage facts`。
+
+图中 Route 2 同时存在“进度状态治理 Route”和“公共项目工作进度 Route”两个 active 设计资产，不表示 Route 4 同时运行两套路由。前者是泛化旧方案，后者已明确收敛为公共项目专用最终方案；缺口属于 Route 2 canonical identity / supersedes 合并。本文件已声明唯一 design object key 与历史别名，Route 4 不修改 Route 2 代码、不直接编辑中央 generated 数据，也不增加旧 route scope 兼容层。
+
+本轮只运行 Route 4 专项：`test_public_project_work_progress_route.py` 102 项、`test_public_project_work_control_store.py` 114 项、`test_public_project_work_application_api.py` 与 `test_public_project_work_clean_cutover.py` 合计 10 项，共 226 项全部通过；没有运行 Route 1–3 或全仓测试。回归直接覆盖真实四角色 no-op patch、triage 后同轮 Projection / outbox、110 / 115 秒预算、Note 阶段权威标签、依赖阻塞显示和依赖 done 后的下游 Note revision 更新。pytest 临时目录已在验收后删除，未修改现有 `shared-context.team.env`。
+
+### 21.8 2026-08-04 Priority Entry Closure v2 与使用端 Work Facts
+
+真实 R401 数据暴露了旧 `actionable root` 把依赖图入口和 formal actionability 混为一谈：唯一无未完成前置依赖的 Work Package 因 reported blocker 被排除，随后旧实现又按稳定 ID 选择一个与根证明无关的 active item。最终实现一次性 clean cutover 到 `public_work_query_closure.v2`：
+
+- 只保留 `dependency_root_count / dependency_root_ids`；依赖根按“未完成、非终态、无未完成 Catalog 前置依赖”计算，formal blocked、reported blocker、权限和 Verification 不改变根资格。
+- 删除 `actionable_root_*` 和 active-item fallback。零根或多根只返回 proof-bound 负结论与 0 正文；唯一根才返回一个 compact item 和完整 Exact Selector。
+- Closure schema 进入 Focus / Work View fence，旧 v1 Token 不得通过 `not_modified` 复用。
+- Assist transport 当前唯一契约为 request v6 / response v5、continuation v2 与 cursor payload v5；Cursor 必须带 `public_work_query_baseline.v1`，续页必须以 `baseline_mode=recheck` 携带同一 authority fences、完整 Query Baseline、单调 offset 和 rolling prefix，旧 request v5 / Cursor v4 不兼容读取。
+- Route 4 的 `delivery_state / delivery_summary / query_summary` 由使用端分别编译成 Work Package、Feature 和聚合 typed Work Facts；缺字段、未知字段、非法类型、超长、超量或 Selector / digest / Token 不一致均 fail closed。
+- Query Summary v2 只建立一个 source-bound aggregate Binding；普通状态问题与 Priority Entry 都由 Answer Closure 决定能否直接回答。pending、partial、invalid 或 authority / digest 不一致不能进入 `answer`；`exhaustive` 的 query page、Feature summary、notable references 或正文任一截断也必须保持 open。`bounded` 可以交付带 truncation 标记的代表项，但必须保留“代表项不能当作完整列表”的边界。
+- `allowed_next_actions` 只表示权限能力，不能取第一项冒充 Next Best Action。最终文字、列表、表格或图示仍由 Agent 根据问题与 Host 能力决定，Route 4 不生成固定 UI 文案。
+- 使用端 checkpoint 唯一接受 `assist_checkpoint.v6` 并只返回 `assist_checkpoint_result.v5`；`consumption_request.output_use` 与 `result_extent` 都是必填闭合枚举，任何非 v6 输入与关键词式 full-catalog 判定都不兼容。Priority Entry 为 `bounded`，只有最终答案逐项完整枚举授权匹配对象才是 `exhaustive`；`exhaustive` 下任何分页、子摘要、代表项或正文截断都必须 fail closed。`output_use` 只描述交付用途，不改变 Route 4 的查询范围、权威或完成门；它不进入 Intent / Binding applicability，但进入幂等 payload 与 Ledger / Usage Receipt 审计。Result v5 的 `active_modes / mode_updates` 必须继续保持“当前可用”和“显式状态变化”的分离。
+- 直接后继同时返回 lifecycle、依赖门解除和实际可行动性；负结论绑定完整 authority fences。解除一条依赖不能被消费端概括成“立即解锁”，旧 closure selector/facts 也不能跨 clean cutover 复用。
+
+上一轮在当时的 clean-cutover 上独立重跑 567 项相关确定性测试并全部通过；它覆盖的是历史 v5 / v2 / v4 transport、rolling prefix、Query Summary v2、三类 typed Work Facts、完整 authority selector、同 query-view reported blocker、successor gate、bounded 代表项、exhaustive fail-closed、Hook 低干扰、持久化和 MCP 交付契约，只保留为旧契约回归证据。
+
+当前唯一 transport 已切换为 request v6 / response v5、continuation v2 与 Cursor payload v5。`R401-v6-final2-20260804 → R402-v6-final2-20260804 → B02-v6-final2-20260804` 已在同一 ephemeral session 依次通过：R401 恰好一次 Assist 且 0 普通 Catalog / 独立 Exact Read / 本地命令；R402 直接复用窗口记忆且 0 MCP；B02 恰好一次 `replan + watch_delta`，返回 `not_modified + satisfied_by_valid_binding`，0 Envelope、0 Application View、0 Exact Read 和 0 Ledger 增量。因此 R401、R402 与 B02 的无变化半场按当前契约为 `PASS`；B02 有变化 Delta、R403 语义准入、R404 混合状态聚合仍各自按使用端验收方案单独复验，不能由这组三轮倒推通过。
+
+### 21.9 2026-08-06 使用端聚合交付复核
+
+Feature 与 Query Summary 的消费投影已补齐并固定为正交事实：`implementation_reported_complete`、`verification_pending_after_completion_claim`、`implementation_in_progress`、`reported_blocker`、`waiting_on_dependency`、`verification_failed`、`no_progress_observed` 与 `formal_done` 可以同时成立，不能相加当作总数，也不能据此推导未定义的完成率。每个聚合摘要保留 observation coverage；Feature、Workstream 或 notable 列表发生分页裁剪时显式标记 `truncated`，`exhaustive` 未闭合前不得回答“完整列表”。一个 Query Summary 只产生一个聚合 Binding，代表项不各自制造 Binding。
+
+使用端 Agent Delivery 只接收可组织成人话的 typed facts、动作和边界，隐藏 selector、token、proof、revision、完整 Binding 与内部诊断字段；最终表达形式仍由 Agent 自主选择，不在 Route 4 写死 UI。相关 Feature / Work Facts、Delivery Projection、聚合 Binding、MCP 与 Interaction Guidance 定向回归已通过；真实混合状态 Fixture 仍需补齐后再进行 R404 黑盒验收。

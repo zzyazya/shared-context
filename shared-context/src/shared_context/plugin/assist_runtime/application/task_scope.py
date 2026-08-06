@@ -62,8 +62,20 @@ def declaration_applicability_scope(
                 [item.casefold() for item in declaration.planned_actions]
             )
         ),
+        # output_use is a consumption-authorization key, not a fact-source
+        # applicability input.  Including it here would make every legal
+        # plan/review -> verification transition invalidate the very evidence
+        # that formal verification must check.
         output_target_fingerprint=sha256_text(
             declaration.consumption_request.output_target.casefold()
+        ),
+        required_subjects_fingerprint=sha256_text(
+            _canonical_json(
+                [
+                    item.to_dict()
+                    for item in declaration.consumption_request.required_subjects
+                ]
+            )
         ),
         task_phase=declaration.task_understanding.task_phase,
     )

@@ -9,6 +9,7 @@ from typing import Any
 SHA256_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
 ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$")
 TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,511}$")
+MAX_OUTPUT_TARGET_LENGTH = 256
 
 
 class AssistDomainError(ValueError):

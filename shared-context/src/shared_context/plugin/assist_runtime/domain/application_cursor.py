@@ -6,6 +6,10 @@ from typing import Any, Mapping, TypeAlias
 
 from shared_context.contracts.assist_public_work import (
     PUBLIC_WORK_CONTINUATION_SCHEMA,
+    PUBLIC_WORK_ANALYSIS_KINDS,
+    PUBLIC_WORK_EXHAUSTIVE_MAX_TOTAL_ITEMS,
+    PUBLIC_WORK_RESULT_EXTENTS,
+    public_work_focus_digest,
 )
 from shared_context.contracts.utils import sha256_text
 
@@ -26,7 +30,9 @@ from .work_view_token import WorkViewToken
 
 
 APPLICATION_CURSOR_SCHEMA = "assist_application_cursor.v3"
-PUBLIC_WORK_PULSE_CURSOR_SCHEMA = "public_work_pulse_cursor_payload.v3"
+PUBLIC_WORK_PULSE_CURSOR_SCHEMA = "public_work_pulse_cursor_payload.v5"
+PUBLIC_WORK_QUERY_BASELINE_SCHEMA = "public_work_query_baseline.v1"
+PUBLIC_WORK_MATCH_TRAVERSAL_SCHEMA = "public_work_match_traversal.v1"
 VERIFICATION_SWEEP_CURSOR_SCHEMA = "verification_sweep_cursor_payload.v1"
 VERIFICATION_SWEEP_TARGET_SCHEMA = "verification_sweep_target_ref.v1"
 VERIFICATION_POLICY_CLAIM_SCHEMA = "verification_policy_claim.v1"
@@ -80,16 +86,27 @@ class PublicWorkContinuation:
     next_offset: int
     consumed_prefix_digest: str
     page_size: int
+    total_items: int
+    max_total_items: int
+    result_extent: str
     seal: str
 
     def __post_init__(self) -> None:
         sha256_digest(self.snapshot_digest, "snapshot_digest")
         positive_int(self.next_offset, "next_offset")
-        if self.next_offset > 4096:
+        if self.next_offset > 256:
             raise AssistDomainError("next_offset_too_large")
         sha256_digest(self.consumed_prefix_digest, "consumed_prefix_digest")
         if self.page_size not in {1, 2, 3}:
             raise AssistDomainError("continuation_page_size_invalid")
+        positive_int(self.total_items, "continuation_total_items")
+        if self.total_items > 256 or self.next_offset > self.total_items:
+            raise AssistDomainError("continuation_total_items_invalid")
+        positive_int(self.max_total_items, "continuation_max_total_items")
+        if self.max_total_items > 256 or self.total_items > self.max_total_items:
+            raise AssistDomainError("continuation_max_total_items_invalid")
+        if self.result_extent not in {"bounded", "exhaustive"}:
+            raise AssistDomainError("continuation_result_extent_invalid")
         sha256_digest(self.seal, "continuation_seal")
 
     def to_dict(self) -> dict[str, Any]:
@@ -99,6 +116,9 @@ class PublicWorkContinuation:
             "next_offset": self.next_offset,
             "consumed_prefix_digest": self.consumed_prefix_digest,
             "page_size": self.page_size,
+            "total_items": self.total_items,
+            "max_total_items": self.max_total_items,
+            "result_extent": self.result_extent,
             "seal": self.seal,
         }
 
@@ -113,6 +133,9 @@ class PublicWorkContinuation:
                 "next_offset",
                 "consumed_prefix_digest",
                 "page_size",
+                "total_items",
+                "max_total_items",
+                "result_extent",
                 "seal",
             },
             "public_work_continuation",
@@ -128,7 +151,339 @@ class PublicWorkContinuation:
                 data["consumed_prefix_digest"], "consumed_prefix_digest"
             ),
             page_size=positive_int(data["page_size"], "page_size"),
+            total_items=positive_int(data["total_items"], "total_items"),
+            max_total_items=positive_int(
+                data["max_total_items"], "max_total_items"
+            ),
+            result_extent=bounded_token(
+                data["result_extent"], "result_extent"
+            ),
             seal=sha256_digest(data["seal"], "continuation_seal"),
+        )
+
+
+@dataclass(frozen=True)
+class PublicWorkMatchTraversal:
+    state: str
+    query: str
+    result_extent: str
+    max_total_items: int
+    total_items: int
+    delivered_item_count: int
+    delivered_prefix_digest: str
+    continuation: PublicWorkContinuation | None
+
+    def __post_init__(self) -> None:
+        if self.state not in {"reading", "complete"}:
+            raise AssistDomainError("public_work_traversal_state_invalid")
+        bounded_text(self.query, "public_work_traversal_query", maximum=8000)
+        try:
+            query_bytes = self.query.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise AssistDomainError("public_work_traversal_query_invalid") from exc
+        if len(query_bytes) > 8000:
+            raise AssistDomainError("public_work_traversal_query_too_large")
+        if self.result_extent != "exhaustive":
+            raise AssistDomainError("public_work_traversal_extent_invalid")
+        positive_int(self.max_total_items, "public_work_traversal_max_total_items")
+        if self.max_total_items > 256:
+            raise AssistDomainError("public_work_traversal_max_total_items_invalid")
+        nonnegative_int(self.total_items, "public_work_traversal_total_items")
+        if self.total_items > self.max_total_items:
+            raise AssistDomainError("public_work_traversal_total_items_invalid")
+        nonnegative_int(
+            self.delivered_item_count,
+            "public_work_traversal_delivered_item_count",
+        )
+        if self.delivered_item_count > self.total_items:
+            raise AssistDomainError("public_work_traversal_delivered_count_invalid")
+        sha256_digest(
+            self.delivered_prefix_digest,
+            "public_work_traversal_delivered_prefix_digest",
+        )
+        if self.state == "reading":
+            if (
+                not isinstance(self.continuation, PublicWorkContinuation)
+                or self.continuation.result_extent != self.result_extent
+                or self.continuation.max_total_items != self.max_total_items
+                or self.continuation.total_items != self.total_items
+                or self.continuation.next_offset != self.delivered_item_count
+                or self.continuation.consumed_prefix_digest
+                != self.delivered_prefix_digest
+            ):
+                raise AssistDomainError("public_work_traversal_continuation_invalid")
+        elif (
+            self.continuation is not None
+            or self.delivered_item_count != self.total_items
+        ):
+            raise AssistDomainError("public_work_traversal_completion_invalid")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": PUBLIC_WORK_MATCH_TRAVERSAL_SCHEMA,
+            "state": self.state,
+            "query": self.query,
+            "result_extent": self.result_extent,
+            "max_total_items": self.max_total_items,
+            "total_items": self.total_items,
+            "delivered_item_count": self.delivered_item_count,
+            "delivered_prefix_digest": self.delivered_prefix_digest,
+            "continuation": (
+                self.continuation.to_dict()
+                if self.continuation is not None
+                else None
+            ),
+        }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "PublicWorkMatchTraversal":
+        data = require_mapping(value, "public_work_match_traversal")
+        require_exact_fields(
+            data,
+            {
+                "schema",
+                "state",
+                "query",
+                "result_extent",
+                "max_total_items",
+                "total_items",
+                "delivered_item_count",
+                "delivered_prefix_digest",
+                "continuation",
+            },
+            "public_work_match_traversal",
+        )
+        if data["schema"] != PUBLIC_WORK_MATCH_TRAVERSAL_SCHEMA:
+            raise AssistDomainError("public_work_match_traversal_schema_invalid")
+        continuation = data["continuation"]
+        return cls(
+            state=bounded_token(data["state"], "public_work_traversal_state"),
+            query=bounded_text(
+                data["query"], "public_work_traversal_query", maximum=8000
+            ),
+            result_extent=bounded_token(
+                data["result_extent"], "public_work_traversal_extent"
+            ),
+            max_total_items=positive_int(
+                data["max_total_items"], "public_work_traversal_max_total_items"
+            ),
+            total_items=nonnegative_int(
+                data["total_items"], "public_work_traversal_total_items"
+            ),
+            delivered_item_count=nonnegative_int(
+                data["delivered_item_count"],
+                "public_work_traversal_delivered_item_count",
+            ),
+            delivered_prefix_digest=sha256_digest(
+                data["delivered_prefix_digest"],
+                "public_work_traversal_delivered_prefix_digest",
+            ),
+            continuation=(
+                None
+                if continuation is None
+                else PublicWorkContinuation.from_dict(
+                    require_mapping(continuation, "public_work_continuation")
+                )
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class PublicWorkQueryBaseline:
+    query: str
+    analysis_kind: str
+    result_extent: str
+    max_total_items: int
+    page_size: int
+    focus_workstream_ids: tuple[str, ...]
+    focus_feature_ids: tuple[str, ...]
+    focus_work_package_ids: tuple[str, ...]
+    focus_digest: str
+
+    def __post_init__(self) -> None:
+        bounded_text(self.query, "public_work_baseline_query", maximum=8000)
+        try:
+            query_bytes = self.query.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise AssistDomainError(
+                "public_work_baseline_query_invalid"
+            ) from exc
+        if len(query_bytes) > 8000:
+            raise AssistDomainError("public_work_baseline_query_too_large")
+        if self.analysis_kind not in PUBLIC_WORK_ANALYSIS_KINDS:
+            raise AssistDomainError(
+                "public_work_baseline_analysis_kind_invalid"
+            )
+        if self.result_extent not in PUBLIC_WORK_RESULT_EXTENTS:
+            raise AssistDomainError("public_work_baseline_extent_invalid")
+        positive_int(
+            self.max_total_items,
+            "public_work_baseline_max_total_items",
+        )
+        if (
+            self.max_total_items > PUBLIC_WORK_EXHAUSTIVE_MAX_TOTAL_ITEMS
+            or (
+                self.result_extent == "bounded"
+                and self.max_total_items > 16
+            )
+        ):
+            raise AssistDomainError(
+                "public_work_baseline_max_total_items_invalid"
+            )
+        if self.page_size not in {1, 2, 3}:
+            raise AssistDomainError("public_work_baseline_page_size_invalid")
+        for label, values in (
+            ("focus_workstream_ids", self.focus_workstream_ids),
+            ("focus_feature_ids", self.focus_feature_ids),
+            ("focus_work_package_ids", self.focus_work_package_ids),
+        ):
+            string_tuple(values, label, maximum_items=128)
+        has_focus = any(
+            (
+                self.focus_workstream_ids,
+                self.focus_feature_ids,
+                self.focus_work_package_ids,
+            )
+        )
+        if self.result_extent == "exhaustive" and has_focus:
+            raise AssistDomainError(
+                "public_work_baseline_exhaustive_focus_forbidden"
+            )
+        if self.analysis_kind == "priority_entry" and (
+            self.result_extent != "bounded" or has_focus
+        ):
+            raise AssistDomainError(
+                "public_work_baseline_priority_entry_scope_invalid"
+            )
+        sha256_digest(self.focus_digest, "public_work_baseline_focus_digest")
+        if self.focus_digest != public_work_focus_digest(
+            query=self.query,
+            max_total_items=self.max_total_items,
+            result_extent=self.result_extent,
+            focus={
+                "workstream_ids": self.focus_workstream_ids,
+                "feature_ids": self.focus_feature_ids,
+                "work_package_ids": self.focus_work_package_ids,
+            },
+            analysis_kind=self.analysis_kind,
+        ):
+            raise AssistDomainError(
+                "public_work_baseline_focus_digest_mismatch"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": PUBLIC_WORK_QUERY_BASELINE_SCHEMA,
+            "query": self.query,
+            "analysis_kind": self.analysis_kind,
+            "result_extent": self.result_extent,
+            "max_total_items": self.max_total_items,
+            "page_size": self.page_size,
+            "focus_workstream_ids": list(self.focus_workstream_ids),
+            "focus_feature_ids": list(self.focus_feature_ids),
+            "focus_work_package_ids": list(self.focus_work_package_ids),
+            "focus_digest": self.focus_digest,
+        }
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        query: str,
+        analysis_kind: str,
+        result_extent: str,
+        max_total_items: int,
+        page_size: int,
+        focus_workstream_ids: tuple[str, ...],
+        focus_feature_ids: tuple[str, ...],
+        focus_work_package_ids: tuple[str, ...],
+    ) -> "PublicWorkQueryBaseline":
+        return cls(
+            query=query,
+            analysis_kind=analysis_kind,
+            result_extent=result_extent,
+            max_total_items=max_total_items,
+            page_size=page_size,
+            focus_workstream_ids=focus_workstream_ids,
+            focus_feature_ids=focus_feature_ids,
+            focus_work_package_ids=focus_work_package_ids,
+            focus_digest=public_work_focus_digest(
+                query=query,
+                max_total_items=max_total_items,
+                result_extent=result_extent,
+                focus={
+                    "workstream_ids": focus_workstream_ids,
+                    "feature_ids": focus_feature_ids,
+                    "work_package_ids": focus_work_package_ids,
+                },
+                analysis_kind=analysis_kind,
+            ),
+        )
+
+    @classmethod
+    def from_dict(
+        cls, value: Mapping[str, Any]
+    ) -> "PublicWorkQueryBaseline":
+        data = require_mapping(value, "public_work_query_baseline")
+        require_exact_fields(
+            data,
+            {
+                "schema",
+                "query",
+                "analysis_kind",
+                "result_extent",
+                "max_total_items",
+                "page_size",
+                "focus_workstream_ids",
+                "focus_feature_ids",
+                "focus_work_package_ids",
+                "focus_digest",
+            },
+            "public_work_query_baseline",
+        )
+        if data["schema"] != PUBLIC_WORK_QUERY_BASELINE_SCHEMA:
+            raise AssistDomainError(
+                "public_work_query_baseline_schema_invalid"
+            )
+        return cls(
+            query=bounded_text(
+                data["query"],
+                "public_work_baseline_query",
+                maximum=8000,
+            ),
+            analysis_kind=bounded_token(
+                data["analysis_kind"],
+                "public_work_baseline_analysis_kind",
+            ),
+            result_extent=bounded_token(
+                data["result_extent"], "public_work_baseline_extent"
+            ),
+            max_total_items=positive_int(
+                data["max_total_items"],
+                "public_work_baseline_max_total_items",
+            ),
+            page_size=positive_int(
+                data["page_size"], "public_work_baseline_page_size"
+            ),
+            focus_workstream_ids=string_tuple(
+                data["focus_workstream_ids"],
+                "focus_workstream_ids",
+                maximum_items=128,
+            ),
+            focus_feature_ids=string_tuple(
+                data["focus_feature_ids"],
+                "focus_feature_ids",
+                maximum_items=128,
+            ),
+            focus_work_package_ids=string_tuple(
+                data["focus_work_package_ids"],
+                "focus_work_package_ids",
+                maximum_items=128,
+            ),
+            focus_digest=sha256_digest(
+                data["focus_digest"],
+                "public_work_baseline_focus_digest",
+            ),
         )
 
 
@@ -136,37 +491,29 @@ class PublicWorkContinuation:
 class PublicWorkPulseCursorPayload:
     project_id: str
     role_view: str
-    focus_workstream_ids: tuple[str, ...]
-    focus_feature_ids: tuple[str, ...]
-    focus_work_package_ids: tuple[str, ...]
+    query_baseline: PublicWorkQueryBaseline
     known_work_view_token: WorkViewToken | None
     last_delivered_fingerprint: str
     work_item_binding_ids: tuple[str, ...]
-    continuation: PublicWorkContinuation | None = None
+    traversal: PublicWorkMatchTraversal | None = None
 
     def __post_init__(self) -> None:
         public_project_id(self.project_id)
         bounded_token(self.role_view, "role_view")
-        string_tuple(
-            self.focus_workstream_ids,
-            "focus_workstream_ids",
-            maximum_items=128,
-        )
-        string_tuple(
-            self.focus_feature_ids,
-            "focus_feature_ids",
-            maximum_items=128,
-        )
-        string_tuple(
-            self.focus_work_package_ids,
-            "focus_work_package_ids",
-            maximum_items=128,
-        )
+        if not isinstance(self.query_baseline, PublicWorkQueryBaseline):
+            raise AssistDomainError("public_work_query_baseline_invalid")
         if self.known_work_view_token is not None:
             if not isinstance(self.known_work_view_token, WorkViewToken):
                 raise AssistDomainError("known_work_view_token_invalid")
             if self.known_work_view_token.project_id != self.project_id:
                 raise AssistDomainError("work_view_token_project_mismatch")
+            if (
+                self.known_work_view_token.focus_digest
+                != self.query_baseline.focus_digest
+            ):
+                raise AssistDomainError(
+                    "work_view_token_baseline_scope_mismatch"
+                )
         sha256_digest(
             self.last_delivered_fingerprint,
             "last_delivered_fingerprint",
@@ -175,21 +522,30 @@ class PublicWorkPulseCursorPayload:
         string_tuple(
             self.work_item_binding_ids,
             "work_item_binding_ids",
-            maximum_items=256,
+            maximum_items=512,
         )
-        if self.continuation is not None and not isinstance(
-            self.continuation, PublicWorkContinuation
+        if self.traversal is not None and not isinstance(
+            self.traversal, PublicWorkMatchTraversal
         ):
-            raise AssistDomainError("public_work_continuation_invalid")
+            raise AssistDomainError("public_work_traversal_invalid")
+        if self.traversal is not None and (
+            self.traversal.query != self.query_baseline.query
+            or self.traversal.result_extent
+            != self.query_baseline.result_extent
+            or self.traversal.max_total_items
+            != self.query_baseline.max_total_items
+            or self.query_baseline.analysis_kind != "none"
+        ):
+            raise AssistDomainError(
+                "public_work_traversal_baseline_mismatch"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema": PUBLIC_WORK_PULSE_CURSOR_SCHEMA,
             "project_id": self.project_id,
             "role_view": self.role_view,
-            "focus_workstream_ids": list(self.focus_workstream_ids),
-            "focus_feature_ids": list(self.focus_feature_ids),
-            "focus_work_package_ids": list(self.focus_work_package_ids),
+            "query_baseline": self.query_baseline.to_dict(),
             "known_work_view_token": (
                 self.known_work_view_token.to_dict()
                 if self.known_work_view_token is not None
@@ -197,9 +553,9 @@ class PublicWorkPulseCursorPayload:
             ),
             "last_delivered_fingerprint": self.last_delivered_fingerprint,
             "work_item_binding_ids": list(self.work_item_binding_ids),
-            "continuation": (
-                self.continuation.to_dict()
-                if self.continuation is not None
+            "traversal": (
+                self.traversal.to_dict()
+                if self.traversal is not None
                 else None
             ),
         }
@@ -215,37 +571,25 @@ class PublicWorkPulseCursorPayload:
                 "schema",
                 "project_id",
                 "role_view",
-                "focus_workstream_ids",
-                "focus_feature_ids",
-                "focus_work_package_ids",
+                "query_baseline",
                 "known_work_view_token",
                 "last_delivered_fingerprint",
                 "work_item_binding_ids",
-                "continuation",
+                "traversal",
             },
             "public_work_pulse_cursor",
         )
         if data["schema"] != PUBLIC_WORK_PULSE_CURSOR_SCHEMA:
             raise AssistDomainError("public_work_pulse_cursor_schema_invalid")
         token = data["known_work_view_token"]
-        continuation = data["continuation"]
+        traversal = data["traversal"]
         return cls(
             project_id=public_project_id(data["project_id"]),
             role_view=bounded_token(data["role_view"], "role_view"),
-            focus_workstream_ids=string_tuple(
-                data["focus_workstream_ids"],
-                "focus_workstream_ids",
-                maximum_items=128,
-            ),
-            focus_feature_ids=string_tuple(
-                data["focus_feature_ids"],
-                "focus_feature_ids",
-                maximum_items=128,
-            ),
-            focus_work_package_ids=string_tuple(
-                data["focus_work_package_ids"],
-                "focus_work_package_ids",
-                maximum_items=128,
+            query_baseline=PublicWorkQueryBaseline.from_dict(
+                require_mapping(
+                    data["query_baseline"], "public_work_query_baseline"
+                )
             ),
             known_work_view_token=(
                 None
@@ -262,13 +606,13 @@ class PublicWorkPulseCursorPayload:
             work_item_binding_ids=string_tuple(
                 data["work_item_binding_ids"],
                 "work_item_binding_ids",
-                maximum_items=256,
+                maximum_items=512,
             ),
-            continuation=(
+            traversal=(
                 None
-                if continuation is None
-                else PublicWorkContinuation.from_dict(
-                    require_mapping(continuation, "public_work_continuation")
+                if traversal is None
+                else PublicWorkMatchTraversal.from_dict(
+                    require_mapping(traversal, "public_work_match_traversal")
                 )
             ),
         )
@@ -740,7 +1084,10 @@ __all__ = [
     "ApplicationCursor",
     "CursorPayload",
     "PublicWorkContinuation",
+    "PublicWorkMatchTraversal",
     "PublicWorkPulseCursorPayload",
+    "PublicWorkQueryBaseline",
+    "PUBLIC_WORK_QUERY_BASELINE_SCHEMA",
     "VERIFICATION_SWEEP_CURSOR_SCHEMA",
     "VERIFICATION_POLICY_CLAIM_SCHEMA",
     "VERIFICATION_POLICY_CLAIM_ROLES",

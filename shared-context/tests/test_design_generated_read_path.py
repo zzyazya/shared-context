@@ -76,6 +76,10 @@ def _local_design_resource(
                 "route_scope": "design_thinking",
                 "resource_ref": local_id,
                 "revision_ref": revision_ref,
+                "design_object_key": "battle-system",
+                "canonical_name": "战斗系统",
+                "object_aliases": ["战斗事件系统"],
+                "governed_scope_ref": "project:workspace-a",
             },
         ),
         content_strategy=ContentStrategy(
@@ -162,6 +166,8 @@ def test_local_generated_progressive_read_and_pack_stay_local(
     assert summary["source_boundary"] == "local_generated_exact_revision"
     assert "伤害结算模块改成流水线" in searched["content"]
     assert line_range["content"].startswith("# 战斗系统")
+    for local_read in (summary, searched, line_range):
+        assert "design_identity_projection" not in local_read
     assert packed["loaded_resources"] == [
         {
             "resource_id": resource.resource_id,

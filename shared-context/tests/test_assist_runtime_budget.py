@@ -43,6 +43,7 @@ def _ports() -> UsagePorts:
     port = _NeverCalledPort()
     return UsagePorts(
         recall=port,
+        design_subjects=port,
         exact_read=port,
         handbook=port,
         progress=port,
@@ -52,7 +53,7 @@ def _ports() -> UsagePorts:
 def _declaration() -> CheckpointDeclaration:
     return CheckpointDeclaration.from_dict(
         {
-            "schema": "assist_checkpoint.v2",
+            "schema": "assist_checkpoint.v6",
             "request_id": "req_budget",
             "checkpoint_type": "plan",
             "task_id": "task_budget",
@@ -77,11 +78,26 @@ def _declaration() -> CheckpointDeclaration:
             "known_evidence": [],
             "reported_conflicts": [],
             "context_needs": [],
+            "semantic_admission": {
+                "trigger_source": "hook_directive",
+                "context_dependencies": ["shared_resources"],
+                "explicit_context_vetoes": [],
+            },
             "consumption_request": {
                 "capabilities": ["apply"],
                 "output_target": "implementation_plan",
+                "output_use": "implementation",
+                "result_extent": "bounded",
                 "mode_commands": [],
                 "work_focus_selectors": [],
+                "team_method_focus": {
+                    "schema": "assist_team_method_focus.v3",
+                    "focus_mode": "none",
+                    "identity_value": "",
+                    "retrieval_query": "",
+                },
+                "subject_mode": "none",
+                "required_subjects": [],
             },
             "conversation_coverage": {
                 "window_ref": "window_budget",
@@ -131,8 +147,12 @@ def test_kernel_recall_query_is_valid_by_public_contract_under_both_limits() -> 
 
     assert contract.value == query
     assert len(query) <= 2_000
-    assert query.startswith("Implement bounded shared context recall；feature_term_0")
-    assert "uncertainty_after_context_budget" not in query
+    assert query.startswith(
+        "feature_term_0；module_after_feature_budget；"
+        "Implement bounded shared context recall"
+    )
+    assert "feature_term_1" in query
+    assert "uncertainty_after_context_budget" in query
 
     character_limited = replace(
         declaration,
@@ -149,6 +169,38 @@ def test_kernel_recall_query_is_valid_by_public_contract_under_both_limits() -> 
     long_query = ConsumptionKernel._recall_query(character_limited)
     assert len(long_query) == 2_000
     assert validate_search_query(long_query, allow_empty=False).value == long_query
+
+
+def test_kernel_recall_prioritizes_identity_and_deduplicates_semantic_hints() -> None:
+    declaration = replace(
+        _declaration(),
+        task_understanding=replace(
+            _declaration().task_understanding,
+            goal="判断团队为什么放弃旧方向",
+            features=("项目上下文资产治理",),
+            modules=("共享上下文资产发现与治理",),
+            files=("routes/route-1-project-context-assets.md",),
+        ),
+        context_needs=(
+            "design_history",
+            "核对路径发现机制的历史取舍",
+            "project_rules",
+            "shared_resources",
+        ),
+        uncertainties=("是否应该恢复旧做法",),
+    )
+
+    query = ConsumptionKernel._recall_query(declaration)
+
+    assert query.startswith(
+        "项目上下文资产治理；共享上下文资产发现与治理；"
+        "design_history；project_rules；判断团队为什么放弃旧方向"
+    )
+    assert "核对路径发现机制的历史取舍" in query
+    assert "routes/route-1-project-context-assets.md" in query
+    assert query.count("design_history") == 1
+    assert query.count("project_rules") == 1
+    assert "shared_resources" not in query
 
 
 class _NoReadAdapter(BaseRouteAdapter):
@@ -316,10 +368,11 @@ def test_kernel_hard_timeout_cancels_adapter_still_queued() -> None:
         assert not executor.submitted[0].cancelled()
         assert executor.submitted[1].cancelled()
         assert second.consume_calls == 0
-        assert {
-            "channel": "checkpoint_budget",
-            "status": "hard_timeout",
-        } in decision.query_statuses
+        assert any(
+            item["channel"] == "checkpoint_budget"
+            and item["status"] == "hard_timeout"
+            for item in decision.query_statuses
+        )
     finally:
         executor.shutdown(wait=True, cancel_futures=True)
 
@@ -349,7 +402,10 @@ def test_one_adapter_timeout_preserves_an_already_completed_route_result() -> No
             item.get("route_scope") != DESIGN_DECISION_PROFILE.route_scope
             for item in decision.skipped
         )
-        assert {"channel": "none", "status": "ok"} in decision.query_statuses
+        assert any(
+            item["channel"] == "none" and item["status"] == "ok"
+            for item in decision.query_statuses
+        )
     finally:
         executor.shutdown(wait=True, cancel_futures=True)
 

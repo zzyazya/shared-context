@@ -1,7 +1,7 @@
 param(
   [string] $HostAddress = "",
   [string] $BrokerHostAddress = "0.0.0.0",
-  [string] $SidecarHostAddress = "0.0.0.0",
+  [string] $SidecarHostAddress = "127.0.0.1",
   [int] $BrokerPort = 8766,
   [int] $SidecarPort = 8765,
   [string] $Token = "",

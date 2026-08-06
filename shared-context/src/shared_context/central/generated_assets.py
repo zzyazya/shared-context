@@ -58,6 +58,7 @@ _GENERATED_SEARCH_MAX_DOCUMENT_TERMS = SEARCH_DOCUMENT_MAX_TERMS
 _GENERATED_SEARCH_ROUTE_SCOPES = frozenset({"design_thinking"})
 _GENERATED_SEARCH_GENERATIONS_TO_KEEP = 3
 _GENERATED_CATALOG_SNAPSHOT_TTL_SECONDS = 900
+_DESIGN_IDENTITY_CATALOG_SCAN_LIMIT = 5000
 _DESIGN_SEARCH_COMPACT_MEMBER_LIMIT = 20
 _DESIGN_SEARCH_COMPACT_MEMBER_TERM_LIMIT = 12
 _GENERATED_BINDING_RECEIPT_FIELDS = frozenset(
@@ -1833,6 +1834,491 @@ class CentralGeneratedAssetRepository:
             "index_kind": GENERATED_SEARCH_INDEX_SCHEMA,
         }
 
+    def resolve_design_subject_identity_catalog(
+        self,
+        principal: AuthenticatedPrincipal,
+        *,
+        governed_scope_ref: str,
+        max_resources: int = _DESIGN_IDENTITY_CATALOG_SCAN_LIMIT,
+    ) -> dict[str, Any]:
+        """Return the complete ACL-visible Design identity catalog.
+
+        This is an authority lookup, not Recall.  It fixes one immutable
+        Generated search generation, enumerates every resource in the
+        caller's exact current scope partition, and re-authorizes every exact
+        selector against the current canonical manifest and revision access
+        record.  Sparse lexical postings are intentionally not consulted.
+
+        The method either returns a complete visible catalog or raises.  A
+        caller must therefore map every exception to ``partial``; an error is
+        never evidence that an identity was not obtained.
+        """
+
+        self._require_principal(principal)
+        scope_ref = str(governed_scope_ref).strip()
+        if not scope_ref:
+            raise GeneratedAssetValidationError(
+                "design_identity_governed_scope_required"
+            )
+        scan_limit = max(1, min(int(max_resources), 50_000))
+        route_scope = "design_thinking"
+
+        scope_fence: dict[str, Any]
+        if self.scope_directory is not None:
+            authorized = self.scope_directory.collect_authorized_governed_scopes(
+                principal,
+                "read",
+                max_records=scan_limit,
+            )
+            matching_scopes = [
+                dict(item)
+                for item in authorized.get("items", [])
+                if isinstance(item, Mapping)
+                and str(item.get("scope_ref", "")) == scope_ref
+            ]
+            if len(matching_scopes) != 1:
+                raise GovernanceAuthorizationError(
+                    "design_identity_governed_scope_not_authorized"
+                )
+            scope = matching_scopes[0]
+            acl_version = int(scope.get("acl_version", 0) or 0)
+            lifecycle_epoch = int(scope.get("lifecycle_epoch", 0) or 0)
+            partition = _generated_scope_partition(
+                scope_ref,
+                acl_version,
+                lifecycle_epoch,
+            )
+            if not partition:
+                raise GovernanceConflictError(
+                    "design_identity_governed_scope_fence_invalid"
+                )
+            partitions = [partition]
+            scope_fence = {
+                "scope_catalog_revision": int(
+                    authorized.get("catalog_revision", 0) or 0
+                ),
+                "scope_ref": scope_ref,
+                "acl_version": acl_version,
+                "lifecycle_epoch": lifecycle_epoch,
+            }
+        else:
+            # Standalone repositories do not own a Scope Directory.  Their
+            # immutable index still records the exact scope/principal grant,
+            # and _search_selectors_for_entry performs the final grant check.
+            partitions = [
+                f"access-scope:{scope_ref}:user:{principal.user_id}",
+                f"access-scope:{scope_ref}:team:{principal.team_id}",
+            ]
+            scope_fence = {
+                "scope_catalog_revision": 0,
+                "scope_ref": scope_ref,
+                "acl_version": 0,
+                "lifecycle_epoch": 0,
+            }
+
+        def current_scope_fence() -> dict[str, Any]:
+            if self.scope_directory is None:
+                return dict(scope_fence)
+            current = (
+                self.scope_directory.collect_authorized_governed_scopes(
+                    principal,
+                    "read",
+                    max_records=scan_limit,
+                )
+            )
+            matches = [
+                dict(item)
+                for item in current.get("items", [])
+                if isinstance(item, Mapping)
+                and str(item.get("scope_ref", "")) == scope_ref
+            ]
+            if len(matches) != 1:
+                raise GovernanceAuthorizationError(
+                    "design_identity_governed_scope_not_authorized"
+                )
+            selected = matches[0]
+            return {
+                "scope_catalog_revision": int(
+                    current.get("catalog_revision", 0) or 0
+                ),
+                "scope_ref": scope_ref,
+                "acl_version": int(selected.get("acl_version", 0) or 0),
+                "lifecycle_epoch": int(
+                    selected.get("lifecycle_epoch", 0) or 0
+                ),
+            }
+
+        catalog_before = self._catalog(route_scope)
+        pointer_before = self._read_active_json(
+            self._search_pointer_target(route_scope),
+            {},
+        )
+        generation_id = str(pointer_before.get("generation_id", ""))
+        active_entries = [
+            item
+            for item in catalog_before.get("entries", [])
+            if isinstance(item, Mapping)
+            and item.get("lifecycle_status", "active") == "active"
+        ]
+        if not generation_id:
+            if active_entries:
+                raise GeneratedAssetConflictError(
+                    "design_identity_generation_unavailable"
+                )
+            if (
+                _canonical_json(catalog_before)
+                != _canonical_json(self._catalog(route_scope))
+                or _canonical_json(pointer_before)
+                != _canonical_json(
+                    self._read_active_json(
+                        self._search_pointer_target(route_scope),
+                        {},
+                    )
+                )
+                or current_scope_fence() != scope_fence
+            ):
+                raise GovernanceConflictError(
+                    "design_identity_empty_catalog_fence_changed"
+                )
+            permission_version = sha256_text(
+                _canonical_json(
+                    {
+                        "principal_partition": self._principal_partition(
+                            principal
+                        ),
+                        **scope_fence,
+                    }
+                )
+            )
+            return {
+                "status": "ok",
+                "reason": "",
+                "resources": [],
+                "candidate_scanned": 0,
+                "candidate_total_hint": 0,
+                "truncated": False,
+                "catalog_version": (
+                    "generated:design_thinking:"
+                    f"{int(catalog_before.get('catalog_revision', 0) or 0)}:"
+                    f"{int(catalog_before.get('high_watermark', 0) or 0)}"
+                ),
+                "permission_version": permission_version,
+                "index_kind": GENERATED_SEARCH_INDEX_SCHEMA,
+                "index_generation": "generated:design_thinking:empty",
+                "scope_fence": dict(scope_fence),
+            }
+        if (
+            pointer_before.get("index_schema_version")
+            != GENERATED_SEARCH_INDEX_SCHEMA
+            or pointer_before.get("route_scope") != route_scope
+            or int(pointer_before.get("catalog_high_watermark", -1))
+            != int(catalog_before.get("high_watermark", 0) or 0)
+        ):
+            raise GeneratedAssetConflictError(
+                "design_identity_pointer_catalog_mismatch"
+            )
+
+        generation = self._read_active_json(
+            self._search_generation_target(route_scope, generation_id),
+            None,
+        )
+        if (
+            not isinstance(generation, Mapping)
+            or generation.get("index_schema_version")
+            != GENERATED_SEARCH_INDEX_SCHEMA
+            or generation.get("route_scope") != route_scope
+            or generation.get("generation_id") != generation_id
+            or int(generation.get("document_count", -1))
+            != int(pointer_before.get("document_count", -2))
+        ):
+            raise GeneratedAssetConflictError(
+                "design_identity_generation_metadata_invalid"
+            )
+
+        try:
+            index_path = self.coordinator.resolve_committed_target(
+                self._search_sqlite_target(route_scope, generation_id)
+            )
+        except FileNotFoundError as exc:
+            raise GeneratedAssetConflictError(
+                "design_identity_generation_index_missing"
+            ) from exc
+        connection = sqlite3.connect(
+            index_path.as_uri() + "?mode=ro&immutable=1",
+            uri=True,
+        )
+        connection.row_factory = sqlite3.Row
+        try:
+            connection.execute("PRAGMA query_only = ON")
+            meta = {
+                str(row["key"]): str(row["value"])
+                for row in connection.execute(
+                    "SELECT key, value FROM search_meta"
+                )
+            }
+            if (
+                meta.get("index_schema_version")
+                != GENERATED_SEARCH_INDEX_SCHEMA
+                or meta.get("route_scope") != route_scope
+                or meta.get("generation_id") != generation_id
+            ):
+                raise GeneratedAssetConflictError(
+                    "design_identity_generation_index_metadata_invalid"
+                )
+            global_count = int(
+                connection.execute(
+                    "SELECT COUNT(DISTINCT resource_id) FROM resource_partitions"
+                ).fetchone()[0]
+                or 0
+            )
+            if global_count != int(generation.get("document_count", 0) or 0):
+                raise GeneratedAssetConflictError(
+                    "design_identity_generation_document_count_mismatch"
+                )
+            marks = ",".join("?" for _ in partitions)
+            visible_count = int(
+                connection.execute(
+                    "SELECT COUNT(DISTINCT resource_id) "
+                    "FROM resource_partitions "
+                    f"WHERE partition_key IN ({marks})",
+                    partitions,
+                ).fetchone()[0]
+                or 0
+            )
+            if visible_count > scan_limit:
+                raise GeneratedAssetConflictError(
+                    "design_identity_catalog_scan_limit_exceeded"
+                )
+            rows = connection.execute(
+                "SELECT DISTINCT resource_id FROM resource_partitions "
+                f"WHERE partition_key IN ({marks}) "
+                "ORDER BY resource_id",
+                partitions,
+            ).fetchall()
+            resource_ids = [str(row["resource_id"]) for row in rows]
+        except sqlite3.DatabaseError as exc:
+            raise GeneratedAssetConflictError(
+                "design_identity_generation_index_invalid"
+            ) from exc
+        finally:
+            connection.close()
+        if len(resource_ids) != visible_count:
+            raise GeneratedAssetConflictError(
+                "design_identity_visible_catalog_incomplete"
+            )
+
+        resources: list[dict[str, Any]] = []
+        catalog_entries = {
+            str(item.get("canonical_resource_id", "")): item
+            for item in active_entries
+            if str(item.get("canonical_resource_id", ""))
+        }
+        if len(catalog_entries) != len(active_entries):
+            raise GeneratedAssetConflictError(
+                "design_identity_catalog_identity_invalid"
+            )
+        for canonical_id in resource_ids:
+            catalog_entry = catalog_entries.get(canonical_id)
+            entry = self.get_manifest(canonical_id)
+            if (
+                not isinstance(catalog_entry, Mapping)
+                or not isinstance(entry, Mapping)
+                or entry.get("lifecycle_status", "active") != "active"
+                or entry.get("route_scope") != route_scope
+                or entry.get("resource_type") != "design_evolution"
+                or _canonical_json(dict(entry))
+                != _canonical_json(dict(catalog_entry))
+                or int(entry.get("latest_canonical_revision", 0) or 0)
+                != int(
+                    catalog_entry.get("latest_canonical_revision", 0) or 0
+                )
+            ):
+                raise GeneratedAssetConflictError(
+                    "design_identity_canonical_manifest_mismatch"
+                )
+            document = self._read_active_json(
+                self._search_document_target(
+                    route_scope,
+                    generation_id,
+                    canonical_id,
+                ),
+                None,
+            )
+            if (
+                not isinstance(document, Mapping)
+                or document.get("canonical_resource_id") != canonical_id
+                or document.get("route_scope") != route_scope
+                or document.get("resource_type") != "design_evolution"
+            ):
+                raise GeneratedAssetConflictError(
+                    "design_identity_generation_document_invalid"
+                )
+            selectors = [
+                item
+                for item in self._search_selectors_for_entry(principal, entry)
+                if str(item.get("scope_ref", "")) == scope_ref
+            ]
+            matching_selectors = [
+                item
+                for item in selectors
+                if int(item.get("exact_revision", 0) or 0)
+                == int(document.get("canonical_revision", 0) or 0)
+                and str(item.get("content_hash", ""))
+                == str(document.get("canonical_content_hash", ""))
+            ]
+            if not matching_selectors:
+                raise GeneratedAssetConflictError(
+                    "design_identity_exact_selector_unavailable"
+                )
+            for selector in matching_selectors:
+                revision = int(selector["exact_revision"])
+                metadata = self.get_revision_metadata(canonical_id, revision)
+                snapshot = (
+                    metadata.get("revision_manifest_snapshot")
+                    if isinstance(metadata, Mapping)
+                    else None
+                )
+                if (
+                    not isinstance(snapshot, Mapping)
+                    or snapshot.get("route_scope") != route_scope
+                    or snapshot.get("resource_type") != "design_evolution"
+                ):
+                    raise GeneratedAssetConflictError(
+                        "design_identity_revision_manifest_invalid"
+                    )
+                search_projection = snapshot.get("search_projection", {})
+                search_projection = (
+                    dict(search_projection)
+                    if isinstance(search_projection, Mapping)
+                    else {}
+                )
+                identity_source = {**dict(snapshot), **search_projection}
+                object_key = str(
+                    identity_source.get("design_object_key", "")
+                ).strip()
+                canonical_name = str(
+                    identity_source.get("canonical_name", "")
+                ).strip()
+                raw_aliases = identity_source.get("object_aliases", [])
+                document_aliases = document.get("object_aliases", [])
+                if (
+                    not object_key
+                    or not canonical_name
+                    or not isinstance(raw_aliases, list)
+                    or not isinstance(document_aliases, list)
+                    or any(
+                        not isinstance(item, str) or not item.strip()
+                        for item in raw_aliases
+                    )
+                    or str(document.get("design_object_key", "")).strip()
+                    != object_key
+                    or str(document.get("canonical_name", "")).strip()
+                    != canonical_name
+                    or sorted(
+                        str(item).strip()
+                        for item in document_aliases
+                    )
+                    != sorted(str(item).strip() for item in raw_aliases)
+                ):
+                    raise GeneratedAssetConflictError(
+                        "design_identity_projection_mismatch"
+                    )
+                exact_selector = validate_exact_resource_selector(
+                    {
+                        "selector_version": EXACT_RESOURCE_SELECTOR_VERSION,
+                        "plane": "generated",
+                        "resource_id": canonical_id,
+                        "canonical_resource_id": canonical_id,
+                        "canonical_revision": revision,
+                        "content_digest": str(selector["content_hash"]),
+                        "scope_ref": scope_ref,
+                        "grant_id": str(selector.get("grant_id", "")),
+                    },
+                    expected_resource_id=canonical_id,
+                )
+                projected_metadata = {
+                    key: _json_clone(value)
+                    for key, value in identity_source.items()
+                    if key
+                    in {
+                        "design_domain",
+                        "object_kind",
+                        "object_level",
+                        "standalone_value",
+                        "parent_object_key",
+                        "design_object_key",
+                        "canonical_name",
+                        "object_aliases",
+                        "module_terms",
+                        "document_role",
+                        "lifecycle_state",
+                        "covered_context_types",
+                        "context_types",
+                        "applicability",
+                        "anti_applicability",
+                    }
+                }
+                projected_metadata["governed_scope_ref"] = scope_ref
+                resources.append(
+                    {
+                        "resource_id": canonical_id,
+                        "resource_type": "design_evolution",
+                        "governed_scope_ref": scope_ref,
+                        "design_object_key": object_key,
+                        "canonical_name": canonical_name,
+                        "object_aliases": [
+                            str(item).strip() for item in raw_aliases
+                        ],
+                        "source": {"metadata": projected_metadata},
+                        "exact_selector": exact_selector,
+                    }
+                )
+                if len(resources) > scan_limit:
+                    raise GeneratedAssetConflictError(
+                        "design_identity_catalog_scan_limit_exceeded"
+                    )
+
+        catalog_after = self._catalog(route_scope)
+        pointer_after = self._read_active_json(
+            self._search_pointer_target(route_scope),
+            {},
+        )
+        if (
+            _canonical_json(catalog_before) != _canonical_json(catalog_after)
+            or _canonical_json(pointer_before) != _canonical_json(pointer_after)
+            or current_scope_fence() != scope_fence
+        ):
+            raise GeneratedAssetConflictError(
+                "design_identity_generation_changed"
+            )
+        permission_version = sha256_text(
+            _canonical_json(
+                {
+                    "principal_partition": self._principal_partition(principal),
+                    **scope_fence,
+                }
+            )
+        )
+        return {
+            "status": "ok",
+            "reason": "",
+            "resources": resources,
+            "candidate_scanned": len(resource_ids),
+            "candidate_total_hint": visible_count,
+            "truncated": False,
+            "catalog_version": (
+                "generated:design_thinking:"
+                f"{int(catalog_before.get('catalog_revision', 0) or 0)}:"
+                f"{int(catalog_before.get('high_watermark', 0) or 0)}"
+            ),
+            "permission_version": permission_version,
+            "index_kind": GENERATED_SEARCH_INDEX_SCHEMA,
+            "index_generation": (
+                f"generated:design_thinking:{generation_id}"
+            ),
+            "scope_fence": dict(scope_fence),
+        }
+
     def inspect_user_contributions(
         self,
         principal: AuthenticatedPrincipal,
@@ -2465,7 +2951,16 @@ class CentralGeneratedAssetRepository:
                 "canonical_generated_content_required"
             )
         content_hash = sha256_text(content)
-        if current_ref and content_hash == current_hash:
+        # A strategy may deliberately request a metadata-only revision (for
+        # example, when a User card keeps the same body but upgrades one of its
+        # structured method components).  The earlier bind/no-commit branch
+        # already handles genuine duplicate/bind decisions.  Do not let a
+        # content-hash shortcut erase an explicit create-revision decision.
+        if (
+            current_ref
+            and content_hash == current_hash
+            and decision_value.engine_action != "create_revision"
+        ):
             noop_decision = GeneratedRouteDecision(
                 route_decision_code=(
                     decision_value.route_decision_code or "duplicate"

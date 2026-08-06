@@ -30,6 +30,17 @@ USER_KNOWLEDGE_CANONICAL_CONTRACT = (
     "user_knowledge_canonical_maintenance.v3"
 )
 
+# A broad Handbook recall runs inside the Assist checkpoint's much smaller
+# end-to-end budget.  Keep the provider cap independent for direct browsing,
+# but when the caller supplies its remaining budget leave enough wall-clock
+# time for the broker response, deterministic ordering and the subsequent
+# exact read.
+HANDBOOK_RERANK_PROVIDER_TIMEOUT_SECONDS = 6.0
+HANDBOOK_RERANK_ASSIST_PROVIDER_TIMEOUT_SECONDS = 1.20
+HANDBOOK_RERANK_POST_RESPONSE_RESERVE_SECONDS = 0.70
+HANDBOOK_RERANK_MIN_PROVIDER_TIMEOUT_SECONDS = 0.05
+HANDBOOK_RERANK_MAX_CALLER_BUDGET_MS = 120_000
+
 
 def _provider_failure_kind(exc: Exception) -> str:
     """Return a bounded diagnostic without persisting provider response bodies."""
@@ -603,7 +614,12 @@ def central_steward_input_upper_bound(
     )
 
 
-def central_search_rerank_json(query: str, query_plan: dict[str, Any], candidates: list[dict[str, Any]], timeout: float = 6.0) -> dict[str, Any]:
+def central_search_rerank_json(
+    query: str,
+    query_plan: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    timeout: float = HANDBOOK_RERANK_PROVIDER_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
     validate_search_query(query)
     config = load_llm_config()
     if not config.has_api_key:
@@ -650,6 +666,10 @@ def central_search_rerank_json(query: str, query_plan: dict[str, Any], candidate
         },
         method="POST",
     )
+    if float(timeout) < HANDBOOK_RERANK_MIN_PROVIDER_TIMEOUT_SECONDS:
+        raise CentralStewardLLMUnavailable(
+            "search_rerank_deadline_exhausted"
+        )
     started = time.monotonic()
     try:
         with request.urlopen(req, timeout=timeout) as resp:
@@ -661,6 +681,10 @@ def central_search_rerank_json(query: str, query_plan: dict[str, Any], candidate
         return structured_output_from_chat_completion(data)
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
+    except TimeoutError as exc:
+        raise CentralStewardLLMUnavailable(
+            "search_rerank_deadline_exhausted"
+        ) from exc
     except Exception as exc:
         raise CentralStewardLLMUnavailable(
             f"search_rerank_failed:{_provider_failure_kind(exc)}"
@@ -670,9 +694,20 @@ def central_search_rerank_json(query: str, query_plan: dict[str, Any], candidate
 def central_handbook_rerank(
     query: Mapping[str, Any],
     candidates: list[dict[str, Any]],
-) -> list[str]:
-    """Bounded User Handbook adapter for the central compact reranker."""
+    *,
+    remaining_budget_ms: int | None = None,
+) -> dict[str, Any]:
+    """Bounded User Handbook adapter for the central compact reranker.
 
+    The caller's remaining budget is advisory transport metadata, not an
+    authorization input.  It only bounds the provider call; ACL and exact
+    revision checks remain in ``UserCollaborationHandbook.search``.
+    """
+
+    if remaining_budget_ms is None:
+        raw_budget = query.get("_remaining_budget_ms")
+        if raw_budget is not None:
+            remaining_budget_ms = raw_budget
     query_text = str(query.get("text", "")).strip() or " ".join(
         str(item) for item in query.get("terms", []) if str(item).strip()
     )
@@ -694,29 +729,95 @@ def central_handbook_rerank(
         for item in candidates[:8]
         if str(item.get("candidate_ref_id", ""))
     ]
-    result = central_search_rerank_json(
-        query_text,
-        {
-            "question_type": str(query.get("question_type", "")),
-            "resource_types": [
-                str(item) for item in query.get("resource_types", [])
-            ][:8],
-            "work_domains": [
-                str(item) for item in query.get("work_domains", [])
-            ][:8],
-            "problem_types": [
-                str(item) for item in query.get("problem_types", [])
-            ][:8],
-        },
-        compact,
-        timeout=6.0,
-    )
+    try:
+        caller_budget = None
+        if remaining_budget_ms is not None:
+            if (
+                isinstance(remaining_budget_ms, bool)
+                or not isinstance(remaining_budget_ms, int)
+                or not 1 <= remaining_budget_ms <= HANDBOOK_RERANK_MAX_CALLER_BUDGET_MS
+            ):
+                raise ValueError("handbook_rerank_remaining_budget_invalid")
+            caller_budget = remaining_budget_ms / 1000.0
+        provider_timeout = HANDBOOK_RERANK_PROVIDER_TIMEOUT_SECONDS
+        if caller_budget is not None:
+            provider_timeout = min(
+                HANDBOOK_RERANK_ASSIST_PROVIDER_TIMEOUT_SECONDS,
+                caller_budget - HANDBOOK_RERANK_POST_RESPONSE_RESERVE_SECONDS,
+            )
+        if provider_timeout < HANDBOOK_RERANK_MIN_PROVIDER_TIMEOUT_SECONDS:
+            return {
+                "resource_ids": [],
+                "ranking_resolution": "deadline_exhausted",
+                "semantic_applied": False,
+                "deterministic_fallback": False,
+                "deadline_exhausted": True,
+                "reason": "handbook_rerank_budget_exhausted_before_provider",
+            }
+        result = central_search_rerank_json(
+            query_text,
+            {
+                "question_type": str(query.get("question_type", "")),
+                "resource_types": [
+                    str(item) for item in query.get("resource_types", [])
+                ][:8],
+                "work_domains": [
+                    str(item) for item in query.get("work_domains", [])
+                ][:8],
+                "problem_types": [
+                    str(item) for item in query.get("problem_types", [])
+                ][:8],
+            },
+            compact,
+            timeout=provider_timeout,
+        )
+    except CentralStewardLLMUnavailable as exc:
+        reason = str(exc)
+        deadline_exhausted = "deadline_exhausted" in reason
+        return {
+            "resource_ids": [],
+            "ranking_resolution": (
+                "deadline_exhausted"
+                if deadline_exhausted
+                else "deterministic_fallback"
+            ),
+            "semantic_applied": False,
+            "deterministic_fallback": not deadline_exhausted,
+            "deadline_exhausted": deadline_exhausted,
+            "reason": reason or "handbook_rerank_unavailable",
+        }
+    except (CentralStewardLLMInvalidResponse, ValueError) as exc:
+        return {
+            "resource_ids": [],
+            "ranking_resolution": "deterministic_fallback",
+            "semantic_applied": False,
+            "deterministic_fallback": True,
+            "deadline_exhausted": False,
+            "reason": f"{type(exc).__name__}:{exc}",
+        }
     allowed = {item["resource_id"] for item in compact}
-    return [
+    resource_ids = [
         str(item)
         for item in result.get("resource_ids", [])
         if str(item) in allowed
     ]
+    if not resource_ids:
+        return {
+            "resource_ids": [],
+            "ranking_resolution": "deterministic_fallback",
+            "semantic_applied": False,
+            "deterministic_fallback": True,
+            "deadline_exhausted": False,
+            "reason": "handbook_rerank_returned_no_allowed_candidates",
+        }
+    return {
+        "resource_ids": resource_ids,
+        "ranking_resolution": "semantic_applied",
+        "semantic_applied": True,
+        "deterministic_fallback": False,
+        "deadline_exhausted": False,
+        "reason": "handbook_rerank_applied",
+    }
 
 
 def central_design_search_json(

@@ -317,13 +317,57 @@ class ProgressLLMRunBudget:
         self.used += 1
 
 
+def combine_progress_projection_drains(
+    first: Mapping[str, Any],
+    second: Mapping[str, Any],
+) -> dict[str, Any]:
+    processed = [
+        *list(first.get("processed", [])),
+        *list(second.get("processed", [])),
+    ]
+    deferred = [
+        *list(first.get("deferred", [])),
+        *list(second.get("deferred", [])),
+    ]
+    continued = [
+        *list(first.get("continued", [])),
+        *list(second.get("continued", [])),
+    ]
+    released = [
+        *list(first.get("released", [])),
+        *list(second.get("released", [])),
+    ]
+    if deferred or (continued and (processed or released)):
+        status = "partial"
+    elif continued:
+        status = "continued"
+    elif released and processed:
+        status = "partial"
+    elif released:
+        status = "released"
+    elif processed:
+        status = "ok"
+    else:
+        status = "idle"
+    result = {
+        "status": status,
+        "processed": processed,
+        "deferred": deferred,
+        "continued": continued,
+        "due": dict(second.get("due") or first.get("due") or {}),
+    }
+    if released:
+        result["released"] = released
+    return result
+
+
 class PublicProjectWorkProgressRoute:
     route_scope = PUBLIC_PROJECT_WORK_ROUTE_SCOPE
     subscriptions = FINAL_SUBSCRIPTIONS
     durable_concurrency_safe = True
     durable_window_partition_aware = True
     durable_time_slice_seconds = 240.0
-    durable_minimum_start_seconds = 125.0
+    durable_minimum_start_seconds = 115.0
 
     def __init__(
         self,
@@ -742,6 +786,23 @@ class PublicProjectWorkProgressRoute:
             ),
         )
         guard()
+        if triage.get("processed") and llm_run_budget.remaining:
+            projections = combine_progress_projection_drains(
+                projections,
+                self._drain_projections(
+                    identity,
+                    workspace,
+                    snapshot,
+                    reactivation_boundaries=reactivation_boundaries,
+                    llm_run_budget=llm_run_budget,
+                    execution_guard=guard,
+                    origin_window_id_hash=origin_window_id_hash,
+                    excluded_origin_window_id_hashes=(
+                        excluded_origin_window_id_hashes
+                    ),
+                ),
+            )
+            guard()
         retain_document_boundaries = {
             item.work_package_id
             for item in snapshot.hot_attention
@@ -4286,11 +4347,25 @@ def catalog_proposal_is_resultant_no_op(
             item
             for item in snapshot.catalog_candidates
             if item.object_kind == target_kind
-            and item.workstream_id
-            == str(target.get("workstream_id", ""))
-            and item.feature_id == str(target.get("feature_id", ""))
-            and item.work_package_id
-            == str(target.get("work_package_id", ""))
+            and (
+                (
+                    target_kind == "workstream"
+                    and item.workstream_id
+                    == str(target.get("workstream_id", ""))
+                )
+                or (
+                    target_kind == "feature"
+                    and item.feature_id
+                    == str(target.get("feature_id", ""))
+                )
+                or (
+                    target_kind == "work_package"
+                    and item.feature_id
+                    == str(target.get("feature_id", ""))
+                    and item.work_package_id
+                    == str(target.get("work_package_id", ""))
+                )
+            )
         ),
         None,
     )

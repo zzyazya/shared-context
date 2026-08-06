@@ -22,9 +22,20 @@ class CentralSearchResultCache:
         self.paths = store.paths
         self.ttl_seconds = ttl_seconds
 
-    def key(self, identity: Identity, workspace: WorkspaceRecord | None, query: str, scope: str, limit: int) -> str:
+    def key(
+        self,
+        identity: Identity,
+        workspace: WorkspaceRecord | None,
+        query: str,
+        scope: str,
+        limit: int,
+        rerank: str,
+    ) -> str:
         workspace_id = workspace.workspace_id if workspace else "no-workspace"
-        fingerprint = sha256_text(f"{identity.team_id}|{identity.user_id}|{workspace_id}|{scope}|{limit}|{query}")[:32]
+        fingerprint = sha256_text(
+            f"{identity.team_id}|{identity.user_id}|{workspace_id}|"
+            f"{scope}|{limit}|{rerank}|{query}"
+        )[:32]
         return safe_name(f"central_search_{fingerprint}", "central_search")
 
     def read(self, key: str, expected_catalog_version: str = "", expected_permission_version: str = "") -> tuple[dict[str, Any] | None, dict[str, Any]]:

@@ -12,14 +12,19 @@ import pytest
 
 from shared_context.contracts.utils import sha256_text
 from shared_context.plugin.assist_runtime import (
+    AssistDomainError,
     AssistIdempotencyConflict,
     AssistRevisionConflict,
     AssistTaskAggregate,
     BindingApplicabilityScope,
     BindingSourceApplicability,
+    ConsumptionEnvelope,
     ContextLease,
     DecisionRequest,
     EvidenceBinding,
+    EvidenceClaim,
+    EvidenceClaimsPayload,
+    InteractionGuidance,
     LedgerEntry,
     MutationRequest,
     MutationSummary,
@@ -28,9 +33,31 @@ from shared_context.plugin.assist_runtime import (
     UsageReceipt,
     VerificationOutcome,
 )
+from shared_context.plugin.assist_runtime.application.contracts import (
+    CheckpointDeclaration,
+)
 
 
 NOW = "2026-07-29T10:00:00+08:00"
+
+
+def _interaction_guidance() -> dict[str, object]:
+    return InteractionGuidance(
+        delivery_intent="apply",
+        confidence="high",
+        impact="low",
+        decision_required=False,
+        must_convey=(),
+        hide_by_default=(
+            "internal_identifiers",
+            "revision_and_selector",
+            "transport_and_schema_fields",
+            "diagnostic_details",
+        ),
+        recommended_direction="把已授权约束应用到当前产物。",
+        detail_refs=("claim_retry_rule",),
+        agent_instruction="完成用户目标，不要原样转发工具结果。",
+    ).to_dict()
 
 
 def _exit_while_holding_checkpoint_guard(
@@ -59,6 +86,7 @@ def _binding() -> EvidenceBinding:
             goal_fingerprint=sha256_text("goal"),
             planned_actions_fingerprint=sha256_text("actions"),
             output_target_fingerprint=sha256_text("output"),
+            required_subjects_fingerprint=sha256_text("[]"),
             task_phase="implement",
         ),
         source_applicability=BindingSourceApplicability(),
@@ -93,6 +121,69 @@ def _aggregate(task_id: str = "task_1") -> AssistTaskAggregate:
     )
 
 
+def _checkpoint_declaration(output_target: str) -> CheckpointDeclaration:
+    return CheckpointDeclaration.from_dict(
+        {
+            "schema": "assist_checkpoint.v6",
+            "request_id": "output_target_boundary_request",
+            "checkpoint_type": "plan",
+            "task_id": "task_output_target_boundary",
+            "task_generation": 1,
+            "expected_task_revision": 1,
+            "directive_nonce": "output_target_boundary_nonce",
+            "workspace_ref": {
+                "workspace_id": "workspace_1",
+                "project_id": "project_1",
+                "workspace_path": "D:/project",
+            },
+            "task_understanding": {
+                "goal": "Use the governed retry rule.",
+                "task_phase": "plan",
+                "files": [],
+                "modules": ["auth.login"],
+                "features": [],
+                "users": [],
+            },
+            "planned_actions": ["Plan the bounded change."],
+            "uncertainties": [],
+            "known_evidence": [],
+            "reported_conflicts": [],
+            "context_needs": ["Current governed retry rule."],
+            "semantic_admission": {
+                "trigger_source": "hook_directive",
+                "context_dependencies": ["shared_resources"],
+                "explicit_context_vetoes": [],
+            },
+            "consumption_request": {
+                "capabilities": ["apply"],
+                "output_target": output_target,
+                "output_use": "implementation",
+                "result_extent": "bounded",
+                "mode_commands": [],
+                "work_focus_selectors": [],
+                "team_method_focus": {
+                    "schema": "assist_team_method_focus.v3",
+                    "focus_mode": "none",
+                    "identity_value": "",
+                    "retrieval_query": "",
+                },
+                "subject_mode": "none",
+                "required_subjects": [],
+            },
+            "conversation_coverage": {
+                "window_ref": "window_output_target_boundary",
+                "compaction_generation": 0,
+                "memory_status": "active",
+            },
+            "limits": {
+                "max_candidates": 8,
+                "max_context_tokens": 2500,
+            },
+            "completion_claims": [],
+        }
+    )
+
+
 def _create(store: SQLiteAssistTaskStore, aggregate: AssistTaskAggregate):
     request = MutationRequest(
         request_id=f"req_create_{aggregate.task_id}",
@@ -124,7 +215,7 @@ def test_store_uses_exact_wal_schema_and_survives_restart(tmp_path: Path) -> Non
     assert not created.replayed
     health = store.health()
     assert health["journal_mode"] == "wal"
-    assert health["schema_version"] == "assist_runtime_local.v9"
+    assert health["schema_version"] == "assist_runtime_local.v13"
 
     reopened = SQLiteAssistTaskStore(tmp_path / "home")
     restored = reopened.load("task_1", 1)
@@ -147,6 +238,27 @@ def test_store_uses_exact_wal_schema_and_survives_restart(tmp_path: Path) -> Non
         "parent_task_generation",
         "parent_task_revision",
     }.intersection(task_columns)
+
+
+@pytest.mark.parametrize(
+    "legacy_schema",
+    ("assist_runtime_local.v10", "assist_runtime_local.v11"),
+)
+def test_legacy_checkpoint_receipt_authority_requires_clean_local_reset(
+    tmp_path: Path,
+    legacy_schema: str,
+) -> None:
+    home = tmp_path / "home"
+    store = SQLiteAssistTaskStore(home)
+    with sqlite3.connect(store.db_path) as db:
+        db.execute(
+            "UPDATE schema_meta SET value=? WHERE key='schema_version'",
+            (legacy_schema,),
+        )
+        db.commit()
+
+    with pytest.raises(RuntimeError, match="assist_runtime_schema_reset_required"):
+        SQLiteAssistTaskStore(home)
 
 
 def test_checkpoint_guard_is_bounded_striped_and_not_global(
@@ -367,7 +479,8 @@ def test_commit_atomically_persists_aggregate_ledger_and_receipts(
         evidence_binding_id="binding_1",
         evidence_claim_ref="claim_retry_rule",
         consumption_capability="apply",
-        output_target="implementation_plan",
+        output_target="针对当前重试方案给出三步实施计划",
+        output_use="implementation",
         action_delta="Add idempotency handling before retries.",
         usage_boundary=("do not claim the endpoint is already idempotent",),
         delivered_at="2026-07-29T10:01:00+08:00",
@@ -380,6 +493,7 @@ def test_commit_atomically_persists_aggregate_ledger_and_receipts(
         evidence_claim_refs=("claim_retry_rule",),
         consumption_capabilities=("apply",),
         output_targets=("implementation_plan",),
+        output_uses=("implementation",),
         mode_instance_ids=(),
         application_cursor_ids=(),
         verification_outcome=VerificationOutcome.not_applicable(),
@@ -397,9 +511,9 @@ def test_commit_atomically_persists_aggregate_ledger_and_receipts(
             ledger_entry_ids=(entry.entry_id,),
             task_receipt_ids=(usage.receipt_id,),
             result_payload={
-                "schema": "assist_checkpoint_result.v3",
+                "schema": "assist_checkpoint_result.v5",
                 "intervention": "silent_load",
-                "agent_instruction": "Add idempotency handling before retries.",
+                "interaction_guidance": _interaction_guidance(),
             },
         ),
     )
@@ -438,18 +552,142 @@ def test_commit_atomically_persists_aggregate_ledger_and_receipts(
             ledger_entry_ids=(entry.entry_id,),
             task_receipt_ids=(usage.receipt_id,),
             result_payload={
-                "schema": "assist_checkpoint_result.v3",
+                "schema": "assist_checkpoint_result.v5",
                 "intervention": "silent_load",
-                "agent_instruction": "Add idempotency handling before retries.",
+                "interaction_guidance": _interaction_guidance(),
             },
         ),
     )
     assert replay.replayed
     assert replay.aggregate.task_revision == 2
-    assert replay.receipt.summary.result_payload["agent_instruction"].startswith(
-        "Add idempotency"
+    assert replay.receipt.summary.result_payload["interaction_guidance"] == (
+        _interaction_guidance()
     )
     assert store.load("task_1", 1).task_revision == 3  # type: ignore[union-attr]
+
+
+def test_output_target_boundary_survives_domain_and_sqlite_round_trips(
+    tmp_path: Path,
+) -> None:
+    accepted_target = "交" * 256
+    rejected_target = accepted_target + "付"
+    declaration = _checkpoint_declaration(accepted_target)
+    assert CheckpointDeclaration.from_dict(declaration.to_dict()) == declaration
+
+    binding = _binding()
+    claim = EvidenceClaim.from_evidence(
+        exact_selector=binding.exact_selector,
+        fragment_locator=binding.fragment_locator,
+        claim="重试动作必须保持幂等。",
+        role="must_follow",
+        boundaries=("仅在当前实现中应用。",),
+    )
+    envelope = ConsumptionEnvelope(
+        envelope_id="envelope_output_target_boundary",
+        profile_id="design_decision.v1",
+        payload_type="evidence_claims",
+        evidence_binding_ids=(binding.binding_id,),
+        capability="apply",
+        output_target=accepted_target,
+        authority_domain="design_decision",
+        freshness="current",
+        confidence="high",
+        applies_to=("module:auth.login",),
+        action_delta="Apply the governed retry rule.",
+        must_not_claim=(),
+        conflict_keys=(),
+        invalidation_keys=("module_changed",),
+        payload=EvidenceClaimsPayload(claims=(claim,)),
+    )
+    assert ConsumptionEnvelope.from_dict(envelope.to_dict()) == envelope
+
+    home = tmp_path / "home"
+    store = SQLiteAssistTaskStore(home)
+    current = _aggregate("task_output_target_boundary")
+    _create(store, current)
+    request = MutationRequest(
+        request_id="req_output_target_boundary_commit",
+        operation="plan",
+        task_id=current.task_id,
+        task_generation=current.task_generation,
+        expected_task_revision=current.task_revision,
+        idempotency_payload={"checkpoint_type": "plan"},
+    )
+    updated = current.evolve(
+        updated_at="2026-07-29T10:01:00+08:00",
+        task_phase="implement",
+        ledger_watermark=1,
+    )
+    entry = LedgerEntry(
+        entry_id="ledger_output_target_boundary",
+        ledger_sequence=1,
+        task_id=current.task_id,
+        task_generation=current.task_generation,
+        aggregate_revision=updated.task_revision,
+        decision_id="decision_output_target_boundary",
+        request_id=request.request_id,
+        evidence_binding_id=binding.binding_id,
+        evidence_claim_ref=claim.evidence_claim_ref,
+        consumption_capability="apply",
+        output_target=accepted_target,
+        output_use="implementation",
+        action_delta=envelope.action_delta,
+        usage_boundary=("仅在当前实现中应用。",),
+        delivered_at="2026-07-29T10:01:00+08:00",
+    )
+    usage = UsageReceipt(
+        receipt_id="usage_output_target_boundary",
+        task_id=current.task_id,
+        task_generation=current.task_generation,
+        aggregate_revision=updated.task_revision,
+        evidence_claim_refs=(claim.evidence_claim_ref,),
+        consumption_capabilities=("apply",),
+        output_targets=(accepted_target,),
+        output_uses=("implementation",),
+        mode_instance_ids=(),
+        application_cursor_ids=(),
+        verification_outcome=VerificationOutcome.not_applicable(),
+        verification_summary="",
+        created_at="2026-07-29T10:01:00+08:00",
+    )
+    assert LedgerEntry.from_dict(entry.to_dict()) == entry
+    assert UsageReceipt.from_dict(usage.to_dict()) == usage
+
+    store.commit(
+        updated,
+        request,
+        ledger_entries=(entry,),
+        task_receipts=(usage,),
+        summary=MutationSummary(
+            outcome="extended",
+            ledger_entry_ids=(entry.entry_id,),
+            task_receipt_ids=(usage.receipt_id,),
+        ),
+    )
+    reopened = SQLiteAssistTaskStore(home)
+    assert reopened.list_ledger(current.task_id, 1) == (entry,)
+    assert reopened.list_task_receipts(current.task_id, 1) == (usage,)
+
+    with pytest.raises(AssistDomainError, match="assist_output_target_too_long"):
+        _checkpoint_declaration(rejected_target)
+
+    invalid_envelope = envelope.to_dict()
+    invalid_envelope["output_target"] = rejected_target
+    with pytest.raises(AssistDomainError, match="output_target_too_long"):
+        ConsumptionEnvelope.from_dict(invalid_envelope)
+
+    invalid_entry = entry.to_dict()
+    invalid_entry["output_target"] = rejected_target
+    with pytest.raises(AssistDomainError, match="output_target_too_long"):
+        LedgerEntry.from_dict(invalid_entry)
+
+    invalid_usage = usage.to_dict()
+    invalid_usage["output_targets"] = [rejected_target]
+    with pytest.raises(
+        AssistDomainError,
+        match="usage_output_targets_item_too_long",
+    ):
+        UsageReceipt.from_dict(invalid_usage)
 
 
 def test_revision_cas_allows_only_one_concurrent_successor(tmp_path: Path) -> None:

@@ -27,11 +27,16 @@ from .application_cursor import (
 from .attention_policy import TaskAttentionPolicy
 from .evidence_binding import ContextLease
 from .ledger import timestamp
-from .mode_instance import ModeInstance, ProjectContextGuardModePayload
+from .mode_instance import (
+    ModeInstance,
+    ProfessionalLensModePayload,
+    ProjectContextGuardModePayload,
+    professional_lens_identity,
+)
 
 
 ASSIST_TICKET_SCHEMA = "assist_ticket.v1"
-ASSIST_TASK_AGGREGATE_SCHEMA = "assist_task_aggregate.v6"
+ASSIST_TASK_AGGREGATE_SCHEMA = "assist_task_aggregate.v8"
 ADAPTER_FAILURE_INVALIDATION_PREFIX = "adapter_failure:"
 TASK_STATUSES = frozenset({"active", "resumable", "closed"})
 PENDING_CHECKPOINTS = frozenset({"", "plan", "replan", "verify"})
@@ -184,6 +189,27 @@ class AssistTaskAggregate:
         _require_unique_ids(
             (item.mode_instance_id for item in self.mode_instances),
             "mode_instance_duplicate",
+        )
+        _require_unique_ids(
+            (
+                (
+                    (
+                        "professional_lens",
+                        *professional_lens_identity(
+                            item.payload.subject_user_id,
+                            item.payload.focus_identity,
+                        ),
+                    )
+                    if isinstance(item.payload, ProfessionalLensModePayload)
+                    else (
+                        "project_context_guard",
+                        item.payload.workspace_id,
+                    )
+                )
+                for item in self.mode_instances
+                if item.state != "closed"
+            ),
+            "mode_semantic_identity_duplicate",
         )
         _require_unique_ids(
             (item.cursor_id for item in self.application_cursors),
@@ -363,7 +389,7 @@ class AssistTaskAggregate:
         }
         modes = tuple(
             item.transition("dirty")
-            if item.state in {"active", "paused"}
+            if item.state == "active"
             and (
                 ordinary_dirty_keys.intersection(item.expires_on)
                 or dirtied_binding_ids.intersection(item.evidence_binding_ids)
@@ -446,7 +472,7 @@ class AssistTaskAggregate:
 
     def make_resumable(self, *, updated_at: str) -> "AssistTaskAggregate":
         modes = tuple(
-            item.transition("paused") if item.state == "active" else item
+            item.transition("dirty") if item.state == "active" else item
             for item in self.mode_instances
         )
         cursors = tuple(
@@ -530,6 +556,14 @@ class AssistTaskAggregate:
             transition=lambda before, after: before.transition(after.state),
             label="mode_instance",
         )
+        previous_modes = {
+            item.mode_instance_id: item for item in self.mode_instances
+        }
+        successor_modes = {
+            item.mode_instance_id: item for item in successor.mode_instances
+        }
+        for mode_id, before in previous_modes.items():
+            _validate_mode_successor_identity(before, successor_modes[mode_id])
         _validate_child_state_transitions(
             self.application_cursors,
             successor.application_cursors,
@@ -751,6 +785,44 @@ def _validate_child_state_transitions(
     for item_id, before_item in before.items():
         after_item = after[item_id]
         transition(before_item, after_item)
+
+
+def _validate_mode_successor_identity(
+    before: ModeInstance,
+    after: ModeInstance,
+) -> None:
+    immutable = (
+        "mode_kind",
+        "profile_id",
+        "activation_source",
+        "allowed_outputs",
+        "expires_on",
+    )
+    if any(getattr(before, name) != getattr(after, name) for name in immutable):
+        raise AssistDomainError("mode_instance_identity_changed")
+
+    if before.mode_kind == "professional_lens":
+        if before.targets != after.targets or before.payload != after.payload:
+            raise AssistDomainError("mode_instance_identity_changed")
+        return
+
+    if before.mode_kind == "project_context_guard":
+        if not isinstance(
+            before.payload, ProjectContextGuardModePayload
+        ) or not isinstance(after.payload, ProjectContextGuardModePayload):
+            raise AssistDomainError("mode_instance_identity_changed")
+        if (
+            before.targets.member_ids != after.targets.member_ids
+            or before.targets.workspace_ids != after.targets.workspace_ids
+            or not set(before.targets.modules).issubset(after.targets.modules)
+            or not set(before.targets.feature_ids).issubset(
+                after.targets.feature_ids
+            )
+            or before.payload.workspace_id != after.payload.workspace_id
+            or before.payload.task_generation != after.payload.task_generation
+            or before.payload.precedence != after.payload.precedence
+        ):
+            raise AssistDomainError("mode_instance_identity_changed")
 
 
 __all__ = [

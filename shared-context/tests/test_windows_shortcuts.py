@@ -189,7 +189,11 @@ def test_windows_powershell_shortcuts_call_current_cli_contract(
     assert not any(" dev reset " in f" {line} " for line in install)
 
     start = run("start_services.ps1", "-Mode", "auto")
-    assert any("-m shared_context.cli service start sidecar" in line for line in start)
+    assert any(
+        "-m shared_context.cli service start sidecar" in line
+        and "--host 127.0.0.1" in line
+        for line in start
+    )
     assert any("-m shared_context.cli service status all" in line for line in start)
 
     stop = run("stop_services.ps1", "-Mode", "auto")

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import json
+import unicodedata
 from typing import Any, Mapping
+
+from shared_context.contracts.utils import sha256_text, stable_id
 
 from ._validation import (
     AssistDomainError,
@@ -18,10 +22,12 @@ from ._validation import (
 )
 
 
-BINDING_APPLICABILITY_SCOPE_SCHEMA = "assist_binding_applicability_scope.v1"
+BINDING_APPLICABILITY_SCOPE_SCHEMA = "assist_binding_applicability_scope.v2"
 BINDING_SOURCE_APPLICABILITY_SCHEMA = "assist_binding_source_applicability.v1"
-EVIDENCE_BINDING_SCHEMA = "assist_evidence_binding.v4"
-CONTEXT_LEASE_SCHEMA = "assist_context_lease.v3"
+NON_NAMED_IDENTITY_FENCE_SCHEMA = "assist_non_named_identity_fence.v1"
+EVIDENCE_SUBJECT_COVERAGE_SCHEMA = "assist_evidence_subject_coverage.v2"
+EVIDENCE_BINDING_SCHEMA = "assist_evidence_binding.v6"
+CONTEXT_LEASE_SCHEMA = "assist_context_lease.v5"
 EVIDENCE_STATES = frozenset({"valid", "dirty", "invalid", "closed"})
 LEASE_STATES = frozenset({"empty", "valid", "dirty", "invalid", "closed"})
 USAGE_ROLES = frozenset(
@@ -33,6 +39,217 @@ _EVIDENCE_TRANSITIONS = {
     "invalid": frozenset({"invalid", "closed"}),
     "closed": frozenset({"closed"}),
 }
+
+
+def non_named_design_identity_fence_digests(
+    *,
+    subject_ref: str,
+    resource_id: str,
+    canonical_object_key: str,
+    canonical_name: str,
+    exact_selector_digest: str,
+    identity_digest: str,
+) -> tuple[str, str]:
+    """Fence broad Design coverage to one exact authority identity proof.
+
+    Broad consumption has no named-subject completeness frontier.  These
+    digests therefore bind only the exact selected object's governed identity
+    snapshot and explicitly record that the frontier kind is non-named.  They
+    must never be interpreted as proof that a subject-wide scan was complete.
+    """
+
+    bounded_text(
+        subject_ref,
+        "non_named_identity_subject_ref",
+        maximum=512,
+        required=True,
+    )
+    bounded_text(
+        resource_id,
+        "non_named_identity_resource_id",
+        maximum=512,
+        required=True,
+    )
+    bounded_text(
+        canonical_object_key,
+        "non_named_identity_canonical_object_key",
+        maximum=512,
+        required=True,
+    )
+    bounded_text(
+        canonical_name,
+        "non_named_identity_canonical_name",
+        maximum=512,
+        required=True,
+    )
+    selector_digest = sha256_digest(
+        exact_selector_digest,
+        "non_named_identity_exact_selector_digest",
+    )
+    governed_identity_digest = sha256_digest(
+        identity_digest,
+        "non_named_identity_digest",
+    )
+    snapshot_material = {
+        "schema": NON_NAMED_IDENTITY_FENCE_SCHEMA,
+        "fence_kind": "non_named_exact_authority_snapshot",
+        "resource_id": resource_id,
+        "exact_selector_digest": selector_digest,
+        "identity_digest": governed_identity_digest,
+    }
+    snapshot_digest = sha256_text(
+        json.dumps(
+            snapshot_material,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    )
+    frontier_material = {
+        "schema": NON_NAMED_IDENTITY_FENCE_SCHEMA,
+        "frontier_kind": "non_named_exact_authority",
+        "complete_subject_frontier": False,
+        "subject_ref": subject_ref,
+        "resource_id": resource_id,
+        "canonical_object_key": canonical_object_key,
+        "canonical_name": canonical_name,
+        "identity_snapshot_fence_digest": snapshot_digest,
+    }
+    return snapshot_digest, sha256_text(
+        json.dumps(
+            frontier_material,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    )
+
+
+@dataclass(frozen=True)
+class EvidenceSubjectCoverage:
+    authority_domain: str
+    subject_kind: str
+    subject_ref: str
+    identity_value: str
+    canonical_object_key: str
+    canonical_name: str
+    matched_identity: str
+    match_basis: str
+    resource_id: str
+    exact_selector_digest: str
+    identity_digest: str
+    identity_snapshot_fence_digest: str
+    identity_frontier_digest: str
+
+    def __post_init__(self) -> None:
+        if self.authority_domain != "design_decision" or self.subject_kind != "design_object":
+            raise AssistDomainError("evidence_subject_coverage_domain_invalid")
+        for label, value in (
+            ("ref", self.subject_ref),
+            ("identity", self.identity_value),
+            ("object_key", self.canonical_object_key),
+            ("canonical_name", self.canonical_name),
+            ("matched_identity", self.matched_identity),
+            ("resource_id", self.resource_id),
+        ):
+            bounded_text(value, f"subject_coverage_{label}", maximum=512, required=True)
+        if self.match_basis not in {
+            "canonical_name", "design_object_key", "governed_alias", "bound_canonical_object"
+        }:
+            raise AssistDomainError("evidence_subject_coverage_match_basis_invalid")
+        normalized_identity = " ".join(
+            unicodedata.normalize("NFKC", self.identity_value).split()
+        ).casefold()
+        expected_ref = stable_id(
+            "design_subject",
+            f"{self.authority_domain}:{self.subject_kind}:{normalized_identity}",
+        )
+        if self.subject_ref != expected_ref:
+            raise AssistDomainError("evidence_subject_coverage_ref_mismatch")
+        normalized_match = " ".join(
+            unicodedata.normalize("NFKC", self.matched_identity).split()
+        ).casefold()
+        normalized_name = " ".join(
+            unicodedata.normalize("NFKC", self.canonical_name).split()
+        ).casefold()
+        normalized_key = " ".join(
+            unicodedata.normalize("NFKC", self.canonical_object_key).split()
+        ).casefold()
+        if self.match_basis == "canonical_name" and (
+            normalized_identity != normalized_name
+            or normalized_match != normalized_name
+        ):
+            raise AssistDomainError("evidence_subject_coverage_match_mismatch")
+        if self.match_basis == "design_object_key" and (
+            normalized_identity != normalized_key
+            or normalized_match != normalized_key
+        ):
+            raise AssistDomainError("evidence_subject_coverage_match_mismatch")
+        if self.match_basis == "governed_alias" and (
+            normalized_match != normalized_identity
+        ):
+            raise AssistDomainError("evidence_subject_coverage_match_mismatch")
+        if self.match_basis == "bound_canonical_object" and (
+            normalized_identity != normalized_name
+            or normalized_match != normalized_key
+        ):
+            raise AssistDomainError("evidence_subject_coverage_match_mismatch")
+        sha256_digest(self.exact_selector_digest, "subject_coverage_selector_digest")
+        sha256_digest(self.identity_digest, "subject_coverage_identity_digest")
+        sha256_digest(
+            self.identity_snapshot_fence_digest,
+            "subject_coverage_identity_snapshot_fence_digest",
+        )
+        sha256_digest(
+            self.identity_frontier_digest,
+            "subject_coverage_identity_frontier_digest",
+        )
+        if self.match_basis == "bound_canonical_object":
+            expected_snapshot, expected_frontier = (
+                non_named_design_identity_fence_digests(
+                    subject_ref=self.subject_ref,
+                    resource_id=self.resource_id,
+                    canonical_object_key=self.canonical_object_key,
+                    canonical_name=self.canonical_name,
+                    exact_selector_digest=self.exact_selector_digest,
+                    identity_digest=self.identity_digest,
+                )
+            )
+            if (
+                self.identity_snapshot_fence_digest != expected_snapshot
+                or self.identity_frontier_digest != expected_frontier
+            ):
+                raise AssistDomainError(
+                    "evidence_subject_coverage_non_named_fence_mismatch"
+                )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"schema": EVIDENCE_SUBJECT_COVERAGE_SCHEMA, **self.__dict__}
+
+    @property
+    def semantic_ref(self) -> str:
+        """Human-readable subject identity exposed to the Agent surface."""
+
+        identity = (
+            self.canonical_name
+            if self.match_basis == "bound_canonical_object"
+            else self.identity_value
+        )
+        return f"design_object:{identity}"
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "EvidenceSubjectCoverage":
+        data = require_mapping(value, "evidence_subject_coverage")
+        fields = {
+            "schema", "authority_domain", "subject_kind", "subject_ref", "identity_value",
+            "canonical_object_key", "canonical_name", "matched_identity", "match_basis",
+            "resource_id", "exact_selector_digest", "identity_digest",
+            "identity_snapshot_fence_digest", "identity_frontier_digest",
+        }
+        require_exact_fields(data, fields, "evidence_subject_coverage")
+        if data["schema"] != EVIDENCE_SUBJECT_COVERAGE_SCHEMA:
+            raise AssistDomainError("evidence_subject_coverage_schema_invalid")
+        return cls(**{key: str(data[key]) for key in fields if key != "schema"})
 
 
 @dataclass(frozen=True)
@@ -52,6 +269,7 @@ class BindingApplicabilityScope:
     goal_fingerprint: str
     planned_actions_fingerprint: str
     output_target_fingerprint: str
+    required_subjects_fingerprint: str
     task_phase: str
 
     def __post_init__(self) -> None:
@@ -67,6 +285,10 @@ class BindingApplicabilityScope:
             self.output_target_fingerprint,
             "applicability_output_target_fingerprint",
         )
+        sha256_digest(
+            self.required_subjects_fingerprint,
+            "applicability_required_subjects_fingerprint",
+        )
         bounded_token(self.task_phase, "applicability_task_phase")
 
     def to_dict(self) -> dict[str, Any]:
@@ -78,6 +300,7 @@ class BindingApplicabilityScope:
             "goal_fingerprint": self.goal_fingerprint,
             "planned_actions_fingerprint": self.planned_actions_fingerprint,
             "output_target_fingerprint": self.output_target_fingerprint,
+            "required_subjects_fingerprint": self.required_subjects_fingerprint,
             "task_phase": self.task_phase,
         }
 
@@ -96,6 +319,7 @@ class BindingApplicabilityScope:
                 "goal_fingerprint",
                 "planned_actions_fingerprint",
                 "output_target_fingerprint",
+                "required_subjects_fingerprint",
                 "task_phase",
             },
             "binding_applicability_scope",
@@ -120,6 +344,10 @@ class BindingApplicabilityScope:
             output_target_fingerprint=sha256_digest(
                 data["output_target_fingerprint"],
                 "applicability_output_target_fingerprint",
+            ),
+            required_subjects_fingerprint=sha256_digest(
+                data["required_subjects_fingerprint"],
+                "applicability_required_subjects_fingerprint",
             ),
             task_phase=bounded_token(
                 data["task_phase"], "applicability_task_phase"
@@ -249,6 +477,7 @@ class EvidenceBinding:
     permission_fence: str
     lifecycle_fence: str
     invalidation_keys: tuple[str, ...]
+    subject_coverage: tuple[EvidenceSubjectCoverage, ...] = ()
     state: str = "valid"
 
     def __post_init__(self) -> None:
@@ -303,6 +532,28 @@ class EvidenceBinding:
         )
         if self.state not in EVIDENCE_STATES:
             raise AssistDomainError("evidence_state_invalid")
+        if any(
+            not isinstance(item, EvidenceSubjectCoverage)
+            for item in self.subject_coverage
+        ):
+            raise AssistDomainError("evidence_subject_coverage_invalid")
+        refs = tuple(item.subject_ref for item in self.subject_coverage)
+        if len(refs) != len(set(refs)):
+            raise AssistDomainError("evidence_subject_coverage_duplicate")
+        selector_digest = sha256_text(
+            json.dumps(
+                self.exact_selector,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+        if any(
+            item.resource_id != self.resource_id
+            or item.exact_selector_digest != selector_digest
+            for item in self.subject_coverage
+        ):
+            raise AssistDomainError("evidence_subject_coverage_source_mismatch")
 
     @property
     def usable(self) -> bool:
@@ -340,6 +591,9 @@ class EvidenceBinding:
             "permission_fence": self.permission_fence,
             "lifecycle_fence": self.lifecycle_fence,
             "invalidation_keys": list(self.invalidation_keys),
+            "subject_coverage": [
+                item.to_dict() for item in self.subject_coverage
+            ],
             "state": self.state,
         }
 
@@ -365,6 +619,7 @@ class EvidenceBinding:
                 "permission_fence",
                 "lifecycle_fence",
                 "invalidation_keys",
+                "subject_coverage",
                 "state",
             },
             "evidence_binding",
@@ -439,6 +694,10 @@ class EvidenceBinding:
                 maximum_items=32,
                 item_maximum=192,
                 allow_empty=False,
+            ),
+            subject_coverage=tuple(
+                EvidenceSubjectCoverage.from_dict(item)
+                for item in data["subject_coverage"]
             ),
             state=bounded_token(data["state"], "state"),
         )
@@ -593,12 +852,16 @@ __all__ = [
     "BINDING_SOURCE_APPLICABILITY_SCHEMA",
     "CONTEXT_LEASE_SCHEMA",
     "EVIDENCE_BINDING_SCHEMA",
+    "EVIDENCE_SUBJECT_COVERAGE_SCHEMA",
     "EVIDENCE_STATES",
     "LEASE_STATES",
+    "NON_NAMED_IDENTITY_FENCE_SCHEMA",
     "BindingApplicabilityScope",
     "BindingSourceApplicability",
     "ContextLease",
     "EvidenceBinding",
+    "EvidenceSubjectCoverage",
     "derive_covered_context_types",
     "derive_lease_state",
+    "non_named_design_identity_fence_digests",
 ]

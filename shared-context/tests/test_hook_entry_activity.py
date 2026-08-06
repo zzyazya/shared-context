@@ -6,14 +6,12 @@ import io
 import json
 import threading
 import time
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
 import shared_context.hook_adapter as hook_entry
 import shared_context.plugin.hook_ingress as hook_ingress_module
-from shared_context.contracts.http_server import JsonHandler
 from shared_context.plugin.hook_ingress import (
     DEFAULT_RECEIPT_RETENTION_SECONDS,
     DurableHookGovernanceIngress,
@@ -150,7 +148,7 @@ def test_sidecar_assist_runtime_maintenance_covers_all_durable_stores(
     }
 
 
-def test_hook_entry_is_a_thin_fail_open_ipc_client(
+def test_hook_entry_is_a_local_fail_open_host_adapter(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -325,11 +323,8 @@ def test_session_start_lifecycle_is_host_specific_and_closed(
         ingress.close()
 
     assert codex["lifecycle"] == "turn_start"
-    assert codex["host_delivery"] == "injected_same_turn"
-    assert (
-        "assist_checkpoint_tool"
-        in codex["host_output"]["hookSpecificOutput"]["additionalContext"]
-    )
+    assert codex["host_delivery"] == "turn_start_transport_unsupported"
+    assert codex["host_output"] == {"continue": True}
     assert claude["lifecycle"] == "observable_event"
     assert claude["host_delivery"] == "observed_no_injection"
     assert claude["host_output"] == {}
@@ -373,7 +368,7 @@ def test_unenabled_workspace_is_linearized_by_assist_and_keeps_governance(
 
     assert result["status"] == "ok"
     assert result["assist_status"] == "ignored"
-    assert result["host_delivery"] == "no_directive"
+    assert result["host_delivery"] == "turn_start_transport_unsupported"
     assert result["host_output"] == {"continue": True}
     assert len(sidecar.assist_payloads) == 1
     assert sidecar.assist_payloads[0][1]["workspace_id"] == ""
@@ -457,14 +452,26 @@ def test_native_session_end_is_resumable_and_never_injects_or_claims_verified(
         "session_id": "native-session-end",
         "thread_id": "native-session-end-task",
     }
-    started_wire = {
-        "schema": "assist_native_hook_wire.v1",
-        "agent_name": "codex",
-        "native_hook_event": "SessionStart",
-        "workspace_path": str(project),
-        "observed_order": 206,
-        "native_payload": native_identity,
+    start_request = build_hook_request(
+        agent_name="codex",
+        native_hook_event="UserPromptSubmit",
+        native_payload={
+            **native_identity,
+            "prompt": "@shared-context inspect project work dependencies",
+        },
+        workspace_path=str(project),
+        observed_order=206,
+    )
+    assist_start = {
+        key: value
+        for key, value in start_request.items()
+        if key != "governance_input"
     }
+    assist_start["schema"] = HOOK_EVENT_SCHEMA
+    assist_start["workspace_id"] = "workspace_session_end"
+    # Public Codex prompt hooks no longer contact Sidecar. Seed only the
+    # internal durable state needed to exercise the later observable event.
+    seeded = sidecar.assist_hook_turn_start(assist_start)
     ended_wire = {
         "schema": "assist_native_hook_wire.v1",
         "agent_name": "codex",
@@ -474,38 +481,28 @@ def test_native_session_end_is_resumable_and_never_injects_or_claims_verified(
         "native_payload": {**native_identity, "reason": "window_closed"},
     }
     try:
-        started = ingress.handle_native("turn_start", started_wire)
         ended = ingress.handle_native("observable_event", ended_wire)
         assert ingress.wait_until_idle()
     finally:
         ingress.close()
 
-    assert started["host_delivery"] == "injected_same_turn"
+    ticket = seeded["assist_ticket"]
+    assert ticket["checkpoint_required"] is True
+    assert seeded["checkpoint_directive"]["checkpoint_type"] == "plan"
     assert ended["assist_status"] == "resumable"
     assert ended["host_delivery"] == "observed_no_injection"
     assert ended["host_output"] == {}
-    request = build_hook_request(
-        agent_name="codex",
-        native_hook_event="SessionEnd",
-        native_payload=ended_wire["native_payload"],
-        workspace_path=str(project),
-        observed_order=207,
+    aggregate = sidecar.assist_task_store.load(
+        ticket["task_id"], ticket["task_generation"]
     )
-    assist_payload = {
-        key: value for key, value in request.items() if key != "governance_input"
-    }
-    assist_payload["schema"] = HOOK_EVENT_SCHEMA
-    assist_payload["workspace_id"] = "workspace_session_end"
-    task_id = sidecar.assist_orchestrator._hook_task_id(assist_payload)
-    aggregate = sidecar.assist_task_store.load_latest(task_id)
     assert aggregate is not None and aggregate.status == "resumable"
     usage = sidecar.assist_task_store.list_task_receipts(
-        task_id, aggregate.task_generation, receipt_kind="usage"
+        ticket["task_id"], aggregate.task_generation, receipt_kind="usage"
     )[-1]
     assert usage.verification_outcome.status == "incomplete"
 
 
-def test_codex_pre_tool_use_carries_existing_pending_session_directive(
+def test_codex_pre_tool_use_never_reissues_pending_directive(
     tmp_path: Path,
 ) -> None:
     project = tmp_path / "project"
@@ -522,14 +519,24 @@ def test_codex_pre_tool_use_carries_existing_pending_session_directive(
         "thread_id": "thread-pending",
         "turn_id": "turn-pending",
     }
-    session_start = {
-        "schema": "assist_native_hook_wire.v1",
-        "agent_name": "codex",
-        "native_hook_event": "SessionStart",
-        "workspace_path": str(project),
-        "observed_order": 211,
-        "native_payload": native_identity,
+    start_request = build_hook_request(
+        agent_name="codex",
+        native_hook_event="UserPromptSubmit",
+        native_payload={
+            **native_identity,
+            "prompt": "@shared-context inspect project work dependencies",
+        },
+        workspace_path=str(project),
+        observed_order=211,
+    )
+    assist_start = {
+        key: value
+        for key, value in start_request.items()
+        if key != "governance_input"
     }
+    assist_start["schema"] = HOOK_EVENT_SCHEMA
+    assist_start["workspace_id"] = "共享上下文能力推荐插件_工作区"
+    seeded = sidecar.assist_hook_turn_start(assist_start)
     pre_tool = {
         "schema": "assist_native_hook_wire.v1",
         "agent_name": "codex",
@@ -543,20 +550,21 @@ def test_codex_pre_tool_use_carries_existing_pending_session_directive(
         },
     }
     try:
-        started = ingress.handle_native("turn_start", session_start)
         carried = ingress.handle_native("observable_event", pre_tool)
         assert ingress.wait_until_idle()
     finally:
         ingress.close()
 
-    assert started["host_delivery"] == "injected_same_turn"
+    ticket = seeded["assist_ticket"]
+    assert ticket["checkpoint_required"] is True
+    assert seeded["checkpoint_directive"]["checkpoint_type"] == "plan"
     assert carried["assist_status"] == "ok"
-    assert carried["host_delivery"] == "injected_same_turn"
-    assert "continue" not in carried["host_output"]
-    assert (
-        "assist_checkpoint_tool"
-        in carried["host_output"]["hookSpecificOutput"]["additionalContext"]
+    assert carried["host_delivery"] == "observed_no_injection"
+    assert carried["host_output"] == {}
+    aggregate = sidecar.assist_task_store.load(
+        ticket["task_id"], ticket["task_generation"]
     )
+    assert aggregate is not None and aggregate.pending_checkpoint == "plan"
 
 
 def test_turn_and_generation_ids_never_split_the_durable_assist_task() -> None:
@@ -635,8 +643,9 @@ def test_host_capability_adapters_fail_closed_until_probe_verified() -> None:
     assert capability["contract_status"] == "verified"
     assert capability["probe_verified"] is True
     assert capability["capability_level"] == "A"
-    assert capability["injects_at_pre_tool_use"] is True
-    assert capability["completion_check_before_answer"] is True
+    assert capability["injects_at_pre_tool_use"] is False
+    assert capability["observes_pre_tool_use"] is False
+    assert capability["completion_check_before_answer"] is False
     for agent_name in ("cursor", "claude-code"):
         unverified = host_adapter(agent_name).capability_report()
         assert unverified["schema"] == HOST_CAPABILITY_SCHEMA
@@ -736,10 +745,12 @@ def test_unreliable_conversation_identity_injects_bounded_explicit_checkpoint(
         assert result["host_delivery"] == "injected_same_turn"
         assert "assist_checkpoint_tool" in rendered
         assert "reported_conflicts=[]" in rendered
-        assert "previously returned by Assist" in rendered
+        assert "exact current Design claim" in rendered
         assert "copy authoritative_claim exactly" in rendered
         assert "raw code, diffs" in rendered
         assert "hidden reasoning" in rendered
+        assert "interaction_guidance" in rendered
+        assert "never forward the raw payload" in rendered
         assert "[shared-context explicit checkpoint required]" in rendered
         assert len(rendered) < 3_000
     else:
@@ -766,11 +777,12 @@ def test_unknown_host_keeps_explicit_mcp_degradation() -> None:
     assert adapter.capability.directive_transport == "explicit_mcp_only"
 
 
-def test_codex_pre_post_and_stop_use_each_events_supported_output_shape() -> None:
+def test_codex_retained_renderer_only_injects_turn_start() -> None:
     adapter = host_adapter("codex")
     replan = _ticket_result("replan")
     verify = _ticket_result("verify")
 
+    turn_output, turn_status = adapter.turn_start("UserPromptSubmit", replan)
     pre_output, pre_status = adapter.observable_event("PreToolUse", replan)
     post_output, post_status = adapter.observable_event("PostToolUse", replan)
     verify_tool_output, verify_tool_status = adapter.observable_event(
@@ -778,15 +790,16 @@ def test_codex_pre_post_and_stop_use_each_events_supported_output_shape() -> Non
     )
     stop_output, stop_status = adapter.stop("Stop", verify)
 
-    assert pre_status == post_status == "injected_same_turn"
-    assert "continue" not in pre_output
-    assert "assist_checkpoint_tool" in pre_output["hookSpecificOutput"]["additionalContext"]
-    assert "assist_checkpoint_tool" in post_output["hookSpecificOutput"]["additionalContext"]
+    assert turn_status == "injected_same_turn"
+    assert "assist_checkpoint_tool" in turn_output["hookSpecificOutput"][
+        "additionalContext"
+    ]
+    assert pre_status == post_status == "observed_no_injection"
+    assert pre_output == post_output == {}
     assert verify_tool_output == {}
-    assert verify_tool_status == "verification_deferred_to_stop"
-    assert stop_status == "continued_for_verify"
-    assert stop_output["decision"] == "block"
-    assert "before completing the final answer" in stop_output["reason"]
+    assert verify_tool_status == "observed_no_injection"
+    assert stop_status == "post_answer_stop_no_injection"
+    assert stop_output == {}
     assert adapter.stop("Stop", _ticket_result("plan"))[0] == {}
 
 
@@ -1325,78 +1338,170 @@ def test_assist_failure_does_not_drop_existing_governance_event(
     assert len(sidecar.governance_events) == 1
 
 
-def test_thin_client_discovers_only_authenticated_loopback_service(
+def test_dispatch_keeps_explicit_request_off_sidecar_and_out_of_result(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    home = tmp_path / "home"
-    services = home / "runtime" / "services"
-    services.mkdir(parents=True)
-    (services / "sidecar.json").write_text(
-        json.dumps({"host": "0.0.0.0", "port": 18765}),
-        encoding="utf-8",
-    )
-    (home / "auth.json").write_text(
-        json.dumps({"token": "local-hook-token"}),
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("SHARED_CONTEXT_HTTP_TOKEN", "stale-env-token")
-
-    endpoint = hook_entry.discover_sidecar_endpoint(str(home))
-
-    assert endpoint == ("127.0.0.1", 18765, "local-hook-token")
-
-    (services / "sidecar.json").write_text(
-        json.dumps({"host": "192.0.2.10", "port": 18765}),
-        encoding="utf-8",
-    )
-    with pytest.raises(RuntimeError, match="sidecar_service_record_not_local"):
-        hook_entry.discover_sidecar_endpoint(str(home))
-
-
-def test_dispatch_uses_sidecar_ticket_without_exposing_native_text(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        hook_entry,
-        "discover_sidecar_endpoint",
-        lambda _home="": ("127.0.0.1", 18765, "token"),
-    )
-
-    def fake_post(*, host, port, token, lifecycle, payload, timeout_seconds):
-        assert (host, port, token) == ("127.0.0.1", 18765, "token")
-        assert payload["native_payload"]["prompt"] == "SECRET_PROMPT"
-        assert lifecycle == "turn_start"
-        assert timeout_seconds <= 2.0
-        return {
-            "schema": "assist_native_hook_wire_result.v1",
-            "status": "ok",
-            "request_id": "hookreq_test",
-            "lifecycle": "turn_start",
-            "assist_status": "ignored",
-            "assist_error_type": "",
-            "host_output": {"continue": True},
-            "host_delivery": "no_directive",
-            "capability_report": host_adapter("cursor").capability_report(),
-            "governance": {"status": "accepted"},
-            "elapsed_ms": 1.0,
-            "raw_text_returned": False,
-        }
-
-    monkeypatch.setattr(hook_entry, "post_wire_request", fake_post)
-
     result = hook_entry.dispatch_hook(
         agent_name="cursor",
         native_hook_event="beforeSubmitPrompt",
-        native_payload={"prompt": "SECRET_PROMPT", "session_id": "session-a"},
+        native_payload={"prompt": "@shared-context SECRET_PROMPT", "session_id": "session-a"},
         workspace_path="D:/project",
-        observed_order=300,
+        home=str(tmp_path),
     )
 
-    assert result["status"] == "ok"
-    assert result["host_delivery"] == "no_directive"
-    assert result["host_output"] == {"continue": True}
+    assert result["status"] == "local_no_op"
+    assert result["endpoint_source"] == "not_contacted"
+    assert result["admission_reason"] == "agent_semantic_admission"
     assert "SECRET_PROMPT" not in json.dumps(result, ensure_ascii=False)
+
+
+def test_local_gate_keeps_ordinary_tool_loop_off_sidecar(
+    tmp_path: Path,
+) -> None:
+    common = {
+        "session_id": "ordinary-session",
+        "thread_id": "ordinary-thread",
+    }
+    prompt = hook_entry.dispatch_hook(
+        agent_name="codex",
+        native_hook_event="UserPromptSubmit",
+        native_payload={**common, "prompt": "请实现这个本地函数并运行测试"},
+        workspace_path="D:/project",
+        home=str(tmp_path),
+    )
+    implicit_semantic = hook_entry.dispatch_hook(
+        agent_name="codex",
+        native_hook_event="UserPromptSubmit",
+        native_payload={
+            "session_id": "semantic-session",
+            "thread_id": "semantic-thread",
+            "prompt": "这个接口为什么这样设计？实现前确认团队以前的取舍",
+        },
+        workspace_path="D:/project",
+        home=str(tmp_path),
+    )
+    tool = hook_entry.dispatch_hook(
+        agent_name="codex",
+        native_hook_event="PostToolUse",
+        native_payload={**common, "tool_name": "shell_command"},
+        workspace_path="D:/project",
+        home=str(tmp_path),
+    )
+    stop = hook_entry.dispatch_hook(
+        agent_name="codex",
+        native_hook_event="Stop",
+        native_payload=common,
+        workspace_path="D:/project",
+        home=str(tmp_path),
+    )
+
+    assert [
+        prompt["status"],
+        implicit_semantic["status"],
+        tool["status"],
+        stop["status"],
+    ] == [
+        "local_contract_injected",
+        "local_contract_injected",
+        "local_no_op",
+        "local_no_op",
+    ]
+    assert all(
+        "assist_checkpoint_tool"
+        in value["host_output"]["hookSpecificOutput"]["additionalContext"]
+        for value in (prompt, implicit_semantic)
+    )
+    assert all(
+        value["endpoint_source"] == "not_contacted"
+        for value in (prompt, implicit_semantic, tool, stop)
+    )
+
+
+def test_local_work_state_contract_covers_read_and_completion_checkpoint_shapes(
+    tmp_path: Path,
+) -> None:
+    read_only = hook_entry.dispatch_hook(
+        agent_name="codex",
+        native_hook_event="UserPromptSubmit",
+        native_payload={
+            "session_id": "work-read-session",
+            "thread_id": "work-read-thread",
+            "prompt": "Current Head 当前做到哪里、还缺什么，不要修改状态。",
+        },
+        workspace_path="D:/project",
+        home=str(tmp_path),
+    )
+    completion = hook_entry.dispatch_hook(
+        agent_name="codex",
+        native_hook_event="UserPromptSubmit",
+        native_payload={
+            "session_id": "work-complete-session",
+            "thread_id": "work-complete-thread",
+            "prompt": "Current Head 已实现并测试完成，请正式检查能否宣称完成。",
+        },
+        workspace_path="D:/project",
+        home=str(tmp_path),
+    )
+
+    assert read_only["semantic_hint"] == "work_state"
+    assert completion["semantic_hint"] == "work_state"
+    for result in (read_only, completion):
+        contract = result["host_output"]["hookSpecificOutput"]["additionalContext"]
+        assert "READ-ONLY STATUS" in contract
+        assert "REAL COMPLETION CLAIM" in contract
+        assert "Never put claims on plan/replan" in contract
+        assert result["endpoint_source"] == "not_contacted"
+
+
+def test_local_policy_fence_defers_explicit_request_and_honors_pause(
+    tmp_path: Path,
+) -> None:
+    identity = {
+        "session_id": "admitted-session",
+        "thread_id": "admitted-thread",
+    }
+    admitted = hook_entry.dispatch_hook(
+        agent_name="codex",
+        native_hook_event="UserPromptSubmit",
+        native_payload={
+            **identity,
+            "prompt": "请使用共享上下文告诉我当前应该先推进什么",
+        },
+        workspace_path="D:/project",
+        home=str(tmp_path),
+    )
+    paused = hook_entry.dispatch_hook(
+        agent_name="codex",
+        native_hook_event="UserPromptSubmit",
+        native_payload={**identity, "prompt": "@shared-context off"},
+        workspace_path="D:/project",
+        home=str(tmp_path),
+    )
+    resumed = hook_entry.dispatch_hook(
+        agent_name="codex",
+        native_hook_event="UserPromptSubmit",
+        native_payload={
+            **identity,
+            "prompt": "@shared-context 查询当前项目的正式依据",
+        },
+        workspace_path="D:/project",
+        home=str(tmp_path),
+    )
+    stopped = hook_entry.dispatch_hook(
+        agent_name="codex",
+        native_hook_event="Stop",
+        native_payload=identity,
+        workspace_path="D:/project",
+        home=str(tmp_path),
+    )
+
+    assert admitted["status"] == "local_contract_injected"
+    assert admitted["admission_reason"] == "agent_semantic_admission"
+    assert paused["admission_state"] == "paused"
+    assert paused["host_output"] == {"continue": True}
+    assert resumed["status"] == "local_contract_injected"
+    assert resumed["admission_reason"] == "explicit_resume"
+    assert stopped["status"] == "local_no_op"
 
 
 def test_governance_ingress_persists_backlog_without_dropping_on_pressure(
@@ -1913,63 +2018,3 @@ def test_persistent_hook_activity_generation_is_committed_only_synchronously(
     assert persisted is not None
     assert persisted["activity_generation"] == 2
     assert activity_calls == [451, 452]
-
-
-def test_native_socket_client_completes_authenticated_http_round_trip(
-    tmp_path: Path,
-) -> None:
-    class StaticAuth:
-        def verify_header(self, value: str) -> bool:
-            return value == "Bearer hook-token"
-
-    sidecar = FakePersistentSidecar()
-    ingress = PersistentHookIngress(sidecar, root=tmp_path)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), JsonHandler)
-    server.auth_manager = StaticAuth()  # type: ignore[attr-defined]
-    server.route_get = lambda _path, _payload: {"status": "not_found"}  # type: ignore[attr-defined]
-    server.route_post = (  # type: ignore[attr-defined]
-        lambda path, payload: ingress.handle_native("turn_start", payload)
-        if path == "/assist/turn-start"
-        else {"status": "not_found"}
-    )
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    wire = {
-        "schema": "assist_native_hook_wire.v1",
-        "agent_name": "cursor",
-        "native_hook_event": "beforeSubmitPrompt",
-        "workspace_path": "D:/project",
-        "observed_order": 500,
-        "native_payload": {
-            "prompt": "SECRET_HTTP_PROMPT",
-            "session_id": "session-a",
-            "turn_id": "turn-http",
-        },
-    }
-    try:
-        result = hook_entry.post_wire_request(
-            host="127.0.0.1",
-            port=server.server_port,
-            token="hook-token",
-            lifecycle="turn_start",
-            payload=wire,
-            timeout_seconds=1.0,
-        )
-        assert ingress.wait_until_idle()
-    finally:
-        server.shutdown()
-        server.server_close()
-        ingress.close()
-        thread.join(timeout=2)
-
-    assert result["schema"] == "assist_native_hook_wire_result.v1"
-    assert result["assist_status"] == "ignored"
-    assert result["host_delivery"] == "no_directive"
-    assert result["host_output"] == {"continue": True}
-    assert result["capability_report"]["contract_status"] == (
-        "candidate_unverified"
-    )
-    assert result["capability_report"]["probe_verified"] is False
-    assert sidecar.assist_payloads == []
-    assert "SECRET_HTTP_PROMPT" not in json.dumps(result, ensure_ascii=False)
-    assert sidecar.governance_events[0]["raw_input"]["prompt"] == "SECRET_HTTP_PROMPT"

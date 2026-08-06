@@ -18,8 +18,15 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from ..contracts.assist_public_work import (
     ASSIST_PUBLIC_PROJECT_WORK_DELTA_RESPONSE_SCHEMA,
+    PUBLIC_WORK_ANALYSIS_KINDS,
     PUBLIC_WORK_CONTINUATION_SCHEMA,
+    PUBLIC_WORK_EMPTY_PREFIX_DIGEST,
+    PUBLIC_WORK_EXHAUSTIVE_MAX_TOTAL_ITEMS,
+    PUBLIC_WORK_QUERY_CLOSURE_SCHEMA,
+    PUBLIC_WORK_RESULT_EXTENTS,
     WORK_VIEW_TOKEN_SCHEMA,
+    public_work_consumed_prefix_digest,
+    public_work_focus_digest,
 )
 from ..contracts.governance import (
     AuthenticatedPrincipal,
@@ -306,16 +313,29 @@ def _empty_public_project_work_query_result(
         "generation": max(0, int(generation)),
         "query_summary": {
             "matched_total": 0,
+            "target_resolution": {
+                "mode": "no_match",
+                "is_unique": False,
+                "resolved_object": {},
+            },
             "object_kind_counts": {},
             "formal_status_counts": {},
             "work_package_formal_status_counts": {},
-            "work_package_delivery_counts": {
+            "work_package_progress_counts": {
                 "matched": 0,
+                "no_progress_observed": 0,
+                "implementation_in_progress": 0,
                 "implementation_reported_complete": 0,
                 "verification_pending_after_completion_claim": 0,
                 "reported_blocker": 0,
-                "dependency_blocker": 0,
+                "waiting_on_dependency": 0,
+                "formal_done": 0,
+                "verification_failed": 0,
             },
+            "latest_matched_work_update_at": "",
+            "feature_count": 0,
+            "feature_summaries": [],
+            "feature_summaries_truncated": False,
             "workstream_count": 0,
             "workstream_summaries": [],
             "workstream_summaries_truncated": False,
@@ -891,9 +911,18 @@ class PublicProjectWorkProjection:
         )
         with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
+            exact_query = _normalize_projection_exact_term(query)
+            resolved_target = _resolve_projection_query_target(
+                db,
+                normalized_query=exact_query,
+                where_sql=where_sql,
+                where_parameters=filter_parameters,
+            )
+            if resolved_target is not None:
+                where_sql += " AND document.document_id=?"
+                filter_parameters.append(resolved_target["document_id"])
             if terms:
                 placeholders = ",".join("?" for _ in terms)
-                exact_query = _normalize_projection_exact_term(query)
                 match_cte = f"""WITH lexical AS (
                         SELECT document_id, COUNT(*) AS lexical_score
                         FROM postings
@@ -909,6 +938,8 @@ class PublicProjectWorkProjection:
                     LEFT JOIN exact USING(document_id)"""
                 match_where = (
                     where_sql
+                    if resolved_target is not None
+                    else where_sql
                     + " AND (lexical.document_id IS NOT NULL "
                     + "OR exact.document_id IS NOT NULL)"
                 )
@@ -977,6 +1008,18 @@ class PublicProjectWorkProjection:
                       SUM(CASE WHEN document.object_kind='work_package'
                                 AND COALESCE(json_extract(
                                   document.compact_json,
+                                  '$.delivery_state.implementation_status'
+                                ),'not_started')='not_started'
+                               THEN 1 ELSE 0 END) AS no_progress_observed,
+                      SUM(CASE WHEN document.object_kind='work_package'
+                                AND COALESCE(json_extract(
+                                  document.compact_json,
+                                  '$.delivery_state.implementation_status'
+                                ),'not_started')='in_progress'
+                               THEN 1 ELSE 0 END) AS implementation_in_progress,
+                      SUM(CASE WHEN document.object_kind='work_package'
+                                AND COALESCE(json_extract(
+                                  document.compact_json,
                                   '$.delivery_state.implementation_reported_complete'
                                 ),0)=1 THEN 1 ELSE 0 END)
                         AS implementation_reported_complete,
@@ -1003,7 +1046,16 @@ class PublicProjectWorkProjection:
                                     document.compact_json,
                                     '$.delivery_state.blocked_reason_types'
                                   ) WHERE value='dependency'
-                                ) THEN 1 ELSE 0 END) AS dependency_blocker
+                                ) THEN 1 ELSE 0 END) AS waiting_on_dependency,
+                      SUM(CASE WHEN document.object_kind='work_package'
+                                AND document.status='done'
+                               THEN 1 ELSE 0 END) AS formal_done,
+                      SUM(CASE WHEN document.object_kind='work_package'
+                                AND document.status='verification_failed'
+                               THEN 1 ELSE 0 END) AS verification_failed,
+                      MAX(CASE WHEN document.object_kind='work_package'
+                               THEN document.updated_at ELSE '' END)
+                        AS latest_work_update_at
                     FROM {match_from}
                     WHERE {match_where}""",
                 match_parameters,
@@ -1057,6 +1109,123 @@ class PublicProjectWorkProjection:
                     LIMIT 8""",
                 match_parameters,
             ).fetchall()
+            feature_count = int(
+                db.execute(
+                    f"""{match_cte}
+                        SELECT COUNT(DISTINCT document.feature_id)
+                        FROM {match_from}
+                        WHERE {match_where}
+                          AND document.feature_id!=''""",
+                    match_parameters,
+                ).fetchone()[0]
+            )
+            feature_match_rows = db.execute(
+                f"""{match_cte}
+                    SELECT document.feature_id,
+                           COUNT(*) AS matched_objects,
+                           SUM(CASE WHEN document.object_kind='work_package'
+                                    THEN 1 ELSE 0 END) AS matched_work_packages
+                    FROM {match_from}
+                    WHERE {match_where}
+                      AND document.feature_id!=''
+                    GROUP BY document.feature_id
+                    ORDER BY document.feature_id
+                    LIMIT 16""",
+                match_parameters,
+            ).fetchall()
+            feature_ids = [str(row["feature_id"]) for row in feature_match_rows]
+            feature_documents: dict[str, dict[str, Any]] = {}
+            feature_progress_by_id: dict[str, dict[str, Any]] = {}
+            feature_work_items_by_id: dict[str, list[dict[str, Any]]] = {}
+            if feature_ids:
+                feature_placeholders = ",".join("?" for _ in feature_ids)
+                for feature_row in db.execute(
+                    f"""SELECT feature_id, status, lifecycle, freshness,
+                                compact_json, updated_at
+                         FROM documents
+                         WHERE project_id=? AND object_kind='feature'
+                           AND feature_id IN ({feature_placeholders})""",
+                    (project_id, *feature_ids),
+                ).fetchall():
+                    feature_documents[str(feature_row["feature_id"])] = {
+                        **_row_dict(feature_row),
+                        "compact": json.loads(str(feature_row["compact_json"])),
+                    }
+                for progress_row in db.execute(
+                    f"""SELECT feature_id,
+                                COUNT(*) AS work_packages,
+                                SUM(CASE WHEN status='done' THEN 1 ELSE 0 END)
+                                  AS formal_done,
+                                SUM(CASE WHEN status='verification_failed'
+                                         THEN 1 ELSE 0 END)
+                                  AS verification_failed,
+                                SUM(CASE WHEN COALESCE(json_extract(
+                                      compact_json,
+                                      '$.delivery_state.implementation_status'
+                                    ),'not_started')='not_started'
+                                    THEN 1 ELSE 0 END)
+                                  AS no_progress_observed,
+                                SUM(CASE WHEN COALESCE(json_extract(
+                                      compact_json,
+                                      '$.delivery_state.implementation_status'
+                                    ),'not_started')='in_progress'
+                                    THEN 1 ELSE 0 END)
+                                  AS implementation_in_progress,
+                                SUM(CASE WHEN COALESCE(json_extract(
+                                      compact_json,
+                                      '$.delivery_state.implementation_reported_complete'
+                                    ),0)=1 THEN 1 ELSE 0 END)
+                                  AS implementation_reported_complete,
+                                SUM(CASE WHEN COALESCE(json_extract(
+                                      compact_json,
+                                      '$.delivery_state.implementation_reported_complete'
+                                    ),0)=1 AND COALESCE(json_extract(
+                                      compact_json,
+                                      '$.delivery_state.verification_status'
+                                    ),'missing')!='passed'
+                                    THEN 1 ELSE 0 END)
+                                  AS verification_pending,
+                                SUM(CASE WHEN EXISTS(
+                                      SELECT 1 FROM json_each(
+                                        compact_json,
+                                        '$.delivery_state.blocked_reason_types'
+                                      ) WHERE value='reported_blocker'
+                                    ) THEN 1 ELSE 0 END)
+                                  AS reported_blocker,
+                                SUM(CASE WHEN EXISTS(
+                                      SELECT 1 FROM json_each(
+                                        compact_json,
+                                        '$.delivery_state.blocked_reason_types'
+                                      ) WHERE value='dependency'
+                                    ) THEN 1 ELSE 0 END)
+                                  AS waiting_on_dependency,
+                                MAX(updated_at) AS latest_work_update_at
+                         FROM documents
+                         WHERE project_id=? AND object_kind='work_package'
+                           AND feature_id IN ({feature_placeholders})
+                         GROUP BY feature_id""",
+                    (project_id, *feature_ids),
+                ).fetchall():
+                    feature_progress_by_id[str(progress_row["feature_id"])] = (
+                        _row_dict(progress_row)
+                    )
+                for work_row in db.execute(
+                    f"""SELECT feature_id, work_package_id, status,
+                                compact_json, updated_at
+                         FROM documents
+                         WHERE project_id=? AND object_kind='work_package'
+                           AND feature_id IN ({feature_placeholders})
+                         ORDER BY feature_id, updated_at DESC, work_package_id""",
+                    (project_id, *feature_ids),
+                ).fetchall():
+                    feature_work_items_by_id.setdefault(
+                        str(work_row["feature_id"]), []
+                    ).append(
+                        {
+                            **_row_dict(work_row),
+                            "compact": json.loads(str(work_row["compact_json"])),
+                        }
+                    )
         object_kind_counts: dict[str, int] = {}
         formal_status_counts: dict[str, int] = {}
         work_package_formal_status_counts: dict[str, int] = {}
@@ -1072,15 +1241,158 @@ class PublicProjectWorkProjection:
                 work_package_formal_status_counts[status] = total
         matched_total = sum(object_kind_counts.values())
         delivery = delivery_counts or {}
+        resolved_object: dict[str, Any] = {}
+        if resolved_target is not None and rows:
+            resolved_row = rows[0]
+            resolved_compact = json.loads(str(resolved_row["compact_json"]))
+            resolved_object = {
+                "object_kind": str(resolved_row["object_kind"]),
+                "title": str(resolved_compact.get("title", "")),
+                "feature_id": str(resolved_row["feature_id"]),
+                "work_package_id": str(resolved_row["work_package_id"]),
+            }
+        target_resolution = {
+            "mode": (
+                "unique_title_or_alias"
+                if resolved_object
+                else "no_match"
+                if matched_total == 0
+                else "ranked_matches"
+                if str(query).strip()
+                else "unfiltered"
+            ),
+            "is_unique": bool(resolved_object),
+            "resolved_object": resolved_object,
+        }
+        feature_summaries: list[dict[str, Any]] = []
+        for match_row in feature_match_rows:
+            feature_id = str(match_row["feature_id"])
+            feature_document = feature_documents.get(feature_id, {})
+            feature_compact = dict(feature_document.get("compact", {}))
+            feature_progress = feature_progress_by_id.get(feature_id, {})
+            notable_categories: dict[str, list[dict[str, Any]]] = {
+                "implementation_reported_complete": [],
+                "implementation_in_progress": [],
+                "reported_blocker": [],
+                "waiting_on_dependency": [],
+                "verification_failed": [],
+            }
+            notable_truncated: dict[str, bool] = {
+                key: False for key in notable_categories
+            }
+            for work_item in feature_work_items_by_id.get(feature_id, []):
+                work_compact = work_item.get("compact", {})
+                if not isinstance(work_compact, Mapping):
+                    continue
+                delivery_state = work_compact.get("delivery_state", {})
+                if not isinstance(delivery_state, Mapping):
+                    delivery_state = {}
+                categories: list[str] = []
+                if bool(delivery_state.get("implementation_reported_complete")):
+                    categories.append("implementation_reported_complete")
+                if str(delivery_state.get("implementation_status", "")) == (
+                    "in_progress"
+                ):
+                    categories.append("implementation_in_progress")
+                blocked_reason_types = {
+                    str(value)
+                    for value in delivery_state.get("blocked_reason_types", [])
+                }
+                if "reported_blocker" in blocked_reason_types:
+                    categories.append("reported_blocker")
+                if "dependency" in blocked_reason_types:
+                    categories.append("waiting_on_dependency")
+                if str(work_item.get("status", "")) == "verification_failed":
+                    categories.append("verification_failed")
+                reference = {
+                    "work_package_id": str(work_item["work_package_id"]),
+                    "title": str(work_compact.get("title", "")),
+                    "latest_progress": str(
+                        work_compact.get("latest_progress", "")
+                    ),
+                    "current_blocker": str(
+                        work_compact.get("current_blocker", "")
+                    ),
+                    "next_action": str(work_compact.get("next_action", "")),
+                    "updated_at": str(work_item.get("updated_at", "")),
+                }
+                for category in categories:
+                    if len(notable_categories[category]) < 8:
+                        notable_categories[category].append(reference)
+                    else:
+                        notable_truncated[category] = True
+            feature_summaries.append(
+                {
+                    "feature_id": feature_id,
+                    "title": str(feature_compact.get("title", "")),
+                    "goal_and_boundary": str(feature_compact.get("summary", "")),
+                    "formal_status": str(feature_document.get("status", "")),
+                    "business_lifecycle": str(
+                        feature_document.get("lifecycle", "")
+                    ),
+                    "freshness": str(feature_document.get("freshness", "")),
+                    "updated_at": str(feature_document.get("updated_at", "")),
+                    "matched_object_count": int(match_row["matched_objects"]),
+                    "matched_work_package_count": int(
+                        match_row["matched_work_packages"] or 0
+                    ),
+                    "work_package_count": int(
+                        feature_progress.get("work_packages", 0) or 0
+                    ),
+                    "work_package_progress_counts": {
+                        "no_progress_observed": int(
+                            feature_progress.get("no_progress_observed", 0) or 0
+                        ),
+                        "implementation_in_progress": int(
+                            feature_progress.get("implementation_in_progress", 0)
+                            or 0
+                        ),
+                        "implementation_reported_complete": int(
+                            feature_progress.get(
+                                "implementation_reported_complete", 0
+                            )
+                            or 0
+                        ),
+                        "verification_pending_after_completion_claim": int(
+                            feature_progress.get("verification_pending", 0)
+                            or 0
+                        ),
+                        "reported_blocker": int(
+                            feature_progress.get("reported_blocker", 0) or 0
+                        ),
+                        "waiting_on_dependency": int(
+                            feature_progress.get("waiting_on_dependency", 0) or 0
+                        ),
+                        "formal_done": int(
+                            feature_progress.get("formal_done", 0) or 0
+                        ),
+                        "verification_failed": int(
+                            feature_progress.get("verification_failed", 0) or 0
+                        ),
+                    },
+                    "latest_work_update_at": str(
+                        feature_progress.get("latest_work_update_at", "") or ""
+                    ),
+                    "notable_work_packages": notable_categories,
+                    "notable_work_packages_truncated": notable_truncated,
+                }
+            )
         query_summary = {
             "matched_total": matched_total,
+            "target_resolution": target_resolution,
             "object_kind_counts": dict(sorted(object_kind_counts.items())),
             "formal_status_counts": dict(sorted(formal_status_counts.items())),
             "work_package_formal_status_counts": dict(
                 sorted(work_package_formal_status_counts.items())
             ),
-            "work_package_delivery_counts": {
+            "work_package_progress_counts": {
                 "matched": int(delivery["work_packages"] or 0),
+                "no_progress_observed": int(
+                    delivery["no_progress_observed"] or 0
+                ),
+                "implementation_in_progress": int(
+                    delivery["implementation_in_progress"] or 0
+                ),
                 "implementation_reported_complete": int(
                     delivery["implementation_reported_complete"] or 0
                 ),
@@ -1088,10 +1400,20 @@ class PublicProjectWorkProjection:
                     delivery["verification_pending"] or 0
                 ),
                 "reported_blocker": int(delivery["reported_blocker"] or 0),
-                "dependency_blocker": int(
-                    delivery["dependency_blocker"] or 0
+                "waiting_on_dependency": int(
+                    delivery["waiting_on_dependency"] or 0
+                ),
+                "formal_done": int(delivery["formal_done"] or 0),
+                "verification_failed": int(
+                    delivery["verification_failed"] or 0
                 ),
             },
+            "latest_matched_work_update_at": str(
+                delivery["latest_work_update_at"] or ""
+            ),
+            "feature_count": feature_count,
+            "feature_summaries": feature_summaries,
+            "feature_summaries_truncated": feature_count > 16,
             "workstream_count": workstream_count,
             "workstream_summaries": [
                 {
@@ -1440,6 +1762,19 @@ class PublicProjectWorkService:
             }
         )
         items: list[dict[str, Any]] = []
+        work_packages_by_id = {
+            str(work_package["work_package_id"]): dict(work_package)
+            for work_package in catalog.get("work_packages", [])
+        }
+
+        def work_package_reference(work_package_id: Any) -> dict[str, str]:
+            selected_id = str(work_package_id)
+            selected_package = work_packages_by_id.get(selected_id, {})
+            return {
+                "work_package_id": selected_id,
+                "title": str(selected_package.get("title", "")),
+            }
+
         for item in recalled["items"]:
             try:
                 exact = self._selector_for_document(
@@ -1469,6 +1804,74 @@ class PublicProjectWorkService:
                 if object_kind != "catalog"
                 else {}
             )
+            compact = _json_clone(dict(item["compact"]))
+            if object_kind == "work_package":
+                delivery_state = compact.get("delivery_state", {})
+                if not isinstance(delivery_state, Mapping):
+                    delivery_state = {}
+                delivery_state = dict(delivery_state)
+                declared_dependency_ids = [
+                    str(value) for value in item.get("dependencies", [])
+                ]
+                blocking_dependency_ids = [
+                    str(value)
+                    for value in delivery_state.get(
+                        "blocking_dependency_ids", []
+                    )
+                ]
+                delivery_state.update(
+                    {
+                        "has_progress_observation": str(
+                            delivery_state.get(
+                                "implementation_status", "not_started"
+                            )
+                        )
+                        != "not_started",
+                        "has_reported_blocker": bool(
+                            str(compact.get("current_blocker", "")).strip()
+                        ),
+                        "declared_dependencies": [
+                            work_package_reference(value)
+                            for value in declared_dependency_ids
+                        ],
+                        "blocking_dependencies": [
+                            work_package_reference(value)
+                            for value in blocking_dependency_ids
+                        ],
+                    }
+                )
+                compact["delivery_state"] = delivery_state
+            elif object_kind == "feature":
+                progress = read_material.get("progress", {})
+                if not isinstance(progress, Mapping):
+                    progress = {}
+                delivery_summary = compact.get("delivery_summary", {})
+                if not isinstance(delivery_summary, Mapping):
+                    delivery_summary = {}
+                delivery_summary = dict(delivery_summary)
+                for source_field, target_field in (
+                    (
+                        "implementation_reported_complete_work_package_ids",
+                        "implementation_reported_complete_items",
+                    ),
+                    (
+                        "verification_pending_after_completion_claim_work_package_ids",
+                        "verification_pending_after_completion_claim_items",
+                    ),
+                    (
+                        "reported_blocker_work_package_ids",
+                        "reported_blocker_items",
+                    ),
+                    (
+                        "dependency_blocker_work_package_ids",
+                        "waiting_on_dependency_items",
+                    ),
+                ):
+                    delivery_summary[target_field] = [
+                        work_package_reference(value)
+                        for value in progress.get(source_field, [])
+                    ]
+                compact["delivery_summary"] = delivery_summary
             items.append(
                 {
                     "object_kind": object_kind,
@@ -1487,7 +1890,7 @@ class PublicProjectWorkService:
                         else item["freshness"]
                     ),
                     "updated_at": item["updated_at"],
-                    "compact": item["compact"],
+                    "compact": compact,
                     "exact_selector": exact,
                     **submission_control,
                 }
@@ -1559,6 +1962,18 @@ class PublicProjectWorkService:
                 **dict(recalled.get("query_summary", {})),
                 "complete_for_query_view_generation": True,
                 "source_projection_pending": projection_pending,
+                "observation_coverage": {
+                    "covers": "central_accepted_route4_facts",
+                    "observed_through": str(
+                        recalled.get("query_summary", {}).get(
+                            "latest_matched_work_update_at", ""
+                        )
+                    ),
+                    "current_active_windows_fully_observed": "unknown",
+                    "limitations": [
+                        "current_or_active_window_facts_not_yet_submitted_are_not_visible"
+                    ],
+                },
             },
             "page": page,
             "relevant_work_items": items,
@@ -1607,6 +2022,8 @@ class PublicProjectWorkService:
                 "missing_verification_does_not_mean_not_implemented": True,
                 "dependency_blocked_does_not_mean_not_implemented": True,
                 "catalog_stage_is_not_observed_execution_stage": True,
+                "reported_blocker_is_distinct_from_waiting_on_dependency": True,
+                "no_progress_observed_is_not_proof_of_no_implementation": True,
                 "answer_order": [
                     "implementation_progress",
                     "remaining_verification_or_blockers",
@@ -1627,11 +2044,14 @@ class PublicProjectWorkService:
         project_id: str,
         *,
         query: str,
-        limit: int,
+        max_total_items: int,
+        result_extent: str,
         focus: Mapping[str, Any],
         known_work_view_token: Mapping[str, Any] | None,
         page_size: int = 3,
         continuation: Mapping[str, Any] | None = None,
+        analysis_kind: str = "none",
+        baseline_mode: str,
     ) -> dict[str, Any]:
         """Return the role-visible Work delta used by the Assist runtime.
 
@@ -1658,9 +2078,18 @@ class PublicProjectWorkService:
             raise PublicProjectWorkContractError(
                 "assist_public_project_work_delta_query_too_large"
             )
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 16:
+        if (
+            isinstance(max_total_items, bool)
+            or not isinstance(max_total_items, int)
+            or not 1 <= max_total_items <= PUBLIC_WORK_EXHAUSTIVE_MAX_TOTAL_ITEMS
+            or (result_extent == "bounded" and max_total_items > 16)
+        ):
             raise PublicProjectWorkContractError(
-                "assist_public_project_work_delta_limit_range_invalid"
+                "assist_public_project_work_delta_max_total_items_range_invalid"
+            )
+        if result_extent not in PUBLIC_WORK_RESULT_EXTENTS:
+            raise PublicProjectWorkContractError(
+                "assist_public_project_work_delta_result_extent_invalid"
             )
         if (
             isinstance(page_size, bool)
@@ -1670,11 +2099,43 @@ class PublicProjectWorkService:
             raise PublicProjectWorkContractError(
                 "assist_public_project_work_delta_page_size_range_invalid"
             )
+        if analysis_kind not in PUBLIC_WORK_ANALYSIS_KINDS:
+            raise PublicProjectWorkContractError(
+                "assist_public_project_work_delta_analysis_kind_invalid"
+            )
+        if baseline_mode not in {"establish", "recheck"}:
+            raise PublicProjectWorkContractError(
+                "assist_public_project_work_delta_baseline_mode_invalid"
+            )
+        if analysis_kind == "priority_entry" and result_extent != "bounded":
+            raise PublicProjectWorkContractError(
+                "assist_public_project_work_priority_entry_extent_invalid"
+            )
         normalized_focus = _validate_assist_work_focus(focus)
+        if result_extent == "exhaustive" and any(normalized_focus.values()):
+            raise PublicProjectWorkContractError(
+                "assist_public_project_work_exhaustive_focus_forbidden"
+            )
+        if analysis_kind == "priority_entry" and any(
+            normalized_focus.values()
+        ):
+            raise PublicProjectWorkContractError(
+                "assist_public_project_work_priority_entry_focus_forbidden"
+            )
         known = _validate_assist_work_view_token(known_work_view_token)
         normalized_continuation = _validate_assist_work_continuation(
             continuation
         )
+        if baseline_mode == "establish" and (
+            known is not None or normalized_continuation is not None
+        ):
+            raise PublicProjectWorkContractError(
+                "assist_public_project_work_delta_establish_state_invalid"
+            )
+        if baseline_mode == "recheck" and known is None:
+            raise PublicProjectWorkContractError(
+                "assist_public_project_work_delta_recheck_token_required"
+            )
         if normalized_continuation is not None:
             if known is None:
                 raise PublicProjectWorkContractError(
@@ -1683,6 +2144,15 @@ class PublicProjectWorkService:
             if int(normalized_continuation["page_size"]) != page_size:
                 raise PublicProjectWorkContractError(
                     "assist_public_project_work_delta_continuation_page_size_mismatch"
+                )
+            if (
+                int(normalized_continuation["max_total_items"])
+                != max_total_items
+                or str(normalized_continuation["result_extent"])
+                != result_extent
+            ):
+                raise PublicProjectWorkContractError(
+                    "assist_public_project_work_delta_continuation_extent_mismatch"
                 )
             expected_seal = _assist_continuation_seal(
                 self._assist_continuation_secret,
@@ -1695,6 +2165,9 @@ class PublicProjectWorkService:
                     normalized_continuation["consumed_prefix_digest"]
                 ),
                 page_size=page_size,
+                total_items=int(normalized_continuation["total_items"]),
+                max_total_items=max_total_items,
+                result_extent=result_extent,
             )
             if not hmac.compare_digest(
                 str(normalized_continuation["seal"]), expected_seal
@@ -1728,9 +2201,27 @@ class PublicProjectWorkService:
             scope=scope,
             state=state,
             query=query,
-            limit=limit,
+            max_total_items=max_total_items,
+            result_extent=result_extent,
             focus=normalized_focus,
+            analysis_kind=analysis_kind,
         )
+        if baseline_mode == "recheck" and known is not None:
+            admissible_scope_digests = {
+                str(base_token["focus_digest"]),
+                public_work_focus_digest(
+                    query=query,
+                    max_total_items=max_total_items,
+                    result_extent=result_extent,
+                    focus=normalized_focus,
+                    coverage_complete=False,
+                    analysis_kind=analysis_kind,
+                ),
+            }
+            if str(known["focus_digest"]) not in admissible_scope_digests:
+                raise PublicProjectWorkContractError(
+                    "assist_public_project_work_delta_recheck_scope_mismatch"
+                )
         if known is not None and _assist_work_view_base_matches(known, base_token):
             # Recheck both the authority fence and mutable project generations
             # after computing the candidate token.  The projection generation
@@ -1755,8 +2246,10 @@ class PublicProjectWorkService:
                 scope=post_scope,
                 state=post_state,
                 query=query,
-                limit=limit,
+                max_total_items=max_total_items,
+                result_extent=result_extent,
                 focus=normalized_focus,
+                analysis_kind=analysis_kind,
             )
             if (
                 post_base == base_token
@@ -1785,20 +2278,233 @@ class PublicProjectWorkService:
                         "reasons": [],
                         "page_offset": 0,
                         "total_items": 0,
+                        "consumed_prefix_digest": "",
                         "next_continuation": None,
                         "continuation_reset": False,
                     },
+                    query_closure={},
                 )
 
-        context, relevant_items, focus_closure, coverage = (
-            self._assist_materialize_focus(
+        if result_extent == "exhaustive":
+            continuation_reset = bool(
+                normalized_continuation is not None
+                and (known is None or not _assist_work_view_base_matches(known, base_token))
+            )
+            requested_offset = (
+                0
+                if continuation_reset or normalized_continuation is None
+                else int(normalized_continuation["next_offset"])
+            )
+
+            def read_exhaustive_page(offset: int) -> dict[str, Any]:
+                source_cursor: dict[str, Any] | None = None
+                if offset:
+                    query_digest = _public_project_work_query_digest(
+                        project_id=project_id,
+                        principal=principal,
+                        scope=scope,
+                        query=query,
+                        filters={},
+                    )
+                    generation = int(state["query_view_generation"])
+                    source_cursor = {
+                        "schema": PUBLIC_PROJECT_WORK_QUERY_CURSOR_SCHEMA,
+                        "query_digest": query_digest,
+                        "query_view_generation": generation,
+                        "next_offset": offset,
+                        "page_size": page_size,
+                        "seal": _public_project_work_query_cursor_seal(
+                            self._assist_continuation_secret,
+                            query_digest=query_digest,
+                            query_view_generation=generation,
+                            next_offset=offset,
+                            page_size=page_size,
+                        ),
+                    }
+                return self.context(
+                    principal,
+                    project_id,
+                    query=query,
+                    limit=page_size,
+                    cursor=source_cursor,
+                )
+
+            context = read_exhaustive_page(requested_offset)
+            page = context.get("page", {})
+            if not isinstance(page, Mapping):
+                raise PublicProjectWorkConflictError(
+                    "assist_public_project_work_exhaustive_page_missing"
+                )
+            matched_total = int(page.get("matched_total", 0))
+            coverage_complete = bool(
+                matched_total <= max_total_items
+            )
+            coverage_reasons = (
+                ["exhaustive_result_limit_exceeded"]
+                if matched_total > max_total_items
+                else []
+            )
+            relevant_items = [
+                dict(item)
+                for item in context.get("relevant_work_items", [])
+                if isinstance(item, Mapping)
+            ]
+            if not coverage_complete:
+                relevant_items = []
+                requested_offset = 0
+            current_token = self._assist_work_view_token_from_context(
+                principal=principal,
+                context=context,
+                query=query,
+                max_total_items=max_total_items,
+                result_extent=result_extent,
+                focus=normalized_focus,
+                visible_items=relevant_items,
+                coverage_complete=coverage_complete,
+                analysis_kind=analysis_kind,
+                query_closure={},
+            )
+            if (
+                normalized_continuation is not None
+                and not continuation_reset
+                and (
+                    known != current_token
+                    or str(normalized_continuation["snapshot_digest"])
+                    != str(current_token["visible_object_digest"])
+                    or int(normalized_continuation["total_items"])
+                    != matched_total
+                )
+            ):
+                continuation_reset = True
+                requested_offset = 0
+                context = read_exhaustive_page(0)
+                page = dict(context.get("page", {}))
+                matched_total = int(page.get("matched_total", 0))
+                relevant_items = [
+                    dict(item)
+                    for item in context.get("relevant_work_items", [])
+                    if isinstance(item, Mapping)
+                ]
+                coverage_complete = matched_total <= max_total_items
+                coverage_reasons = (
+                    ["exhaustive_result_limit_exceeded"]
+                    if not coverage_complete
+                    else []
+                )
+                if not coverage_complete:
+                    relevant_items = []
+                current_token = self._assist_work_view_token_from_context(
+                    principal=principal,
+                    context=context,
+                    query=query,
+                    max_total_items=max_total_items,
+                    result_extent=result_extent,
+                    focus=normalized_focus,
+                    visible_items=relevant_items,
+                    coverage_complete=coverage_complete,
+                    analysis_kind=analysis_kind,
+                    query_closure={},
+                )
+            page_offset = requested_offset if coverage_complete else 0
+            page_end = page_offset + len(relevant_items)
+            prior_prefix = (
+                str(normalized_continuation["consumed_prefix_digest"])
+                if normalized_continuation is not None
+                and not continuation_reset
+                else PUBLIC_WORK_EMPTY_PREFIX_DIGEST
+            )
+            consumed_prefix = (
+                public_work_consumed_prefix_digest(
+                    prior_prefix, page_offset, relevant_items
+                )
+                if relevant_items
+                else prior_prefix
+            )
+            next_continuation: dict[str, Any] | None = None
+            if coverage_complete and page_end < matched_total:
+                next_continuation = {
+                    "schema": PUBLIC_WORK_CONTINUATION_SCHEMA,
+                    "snapshot_digest": str(current_token["visible_object_digest"]),
+                    "next_offset": page_end,
+                    "consumed_prefix_digest": consumed_prefix,
+                    "page_size": page_size,
+                    "total_items": matched_total,
+                    "max_total_items": max_total_items,
+                    "result_extent": result_extent,
+                    "seal": _assist_continuation_seal(
+                        self._assist_continuation_secret,
+                        token=current_token,
+                        snapshot_digest=str(current_token["visible_object_digest"]),
+                        next_offset=page_end,
+                        consumed_prefix_digest=consumed_prefix,
+                        page_size=page_size,
+                        total_items=matched_total,
+                        max_total_items=max_total_items,
+                        result_extent=result_extent,
+                    ),
+                }
+            response_context = dict(context)
+            response_context.pop("relevant_work_items", None)
+            return self._assist_delta_response(
+                status="changed",
+                token=current_token,
+                principal=principal,
+                project=project,
+                scope=scope,
+                relevant_items=(relevant_items if coverage_complete else ()),
+                focus_closure={
+                    "workstream_ids": [],
+                    "work_package_ids": [],
+                    "feature_ids": [],
+                    "dependency_work_package_ids": [],
+                },
+                coverage={
+                    "complete": coverage_complete,
+                    "reasons": coverage_reasons,
+                    "page_offset": page_offset,
+                    "total_items": matched_total,
+                    "consumed_prefix_digest": (
+                        consumed_prefix if coverage_complete else ""
+                    ),
+                    "next_continuation": next_continuation,
+                    "continuation_reset": continuation_reset,
+                },
+                context=response_context,
+                query_closure={},
+            )
+
+        query_closure: dict[str, Any] = {}
+        if analysis_kind == "priority_entry":
+            (
+                context,
+                relevant_items,
+                focus_closure,
+                coverage,
+                query_closure,
+            ) = self._assist_priority_entry_query_closure(
                 principal=principal,
                 project_id=project_id,
-                query=query,
-                limit=limit,
-                focus=normalized_focus,
+                page_size=page_size,
             )
-        )
+        else:
+            context, relevant_items, focus_closure, coverage = (
+                self._assist_materialize_focus(
+                    principal=principal,
+                    project_id=project_id,
+                    query=query,
+                    limit=max_total_items,
+                    focus=normalized_focus,
+                )
+            )
+            if (
+                result_extent == "bounded"
+                and len(relevant_items) > max_total_items
+            ):
+                relevant_items = []
+                coverage = {
+                    "complete": False,
+                    "reasons": ["bounded_result_limit_exceeded"],
+                }
         context_project = context.get("project", {})
         if not isinstance(context_project, Mapping):
             raise PublicProjectWorkConflictError(
@@ -1811,10 +2517,13 @@ class PublicProjectWorkService:
             principal=principal,
             context=context,
             query=query,
-            limit=limit,
+            max_total_items=max_total_items,
+            result_extent=result_extent,
             focus=normalized_focus,
             visible_items=relevant_items,
             coverage_complete=bool(coverage["complete"]),
+            analysis_kind=analysis_kind,
+            query_closure=query_closure,
         )
         page_offset = 0
         continuation_reset = False
@@ -1825,9 +2534,9 @@ class PublicProjectWorkService:
                 and known == current_token
                 and str(normalized_continuation["snapshot_digest"])
                 == str(current_token["visible_object_digest"])
+                and int(normalized_continuation["total_items"])
+                == len(relevant_items)
                 and requested_offset <= len(relevant_items)
-                and str(normalized_continuation["consumed_prefix_digest"])
-                == _assist_page_prefix_digest(relevant_items, requested_offset)
             )
             if continuation_valid:
                 page_offset = requested_offset
@@ -1857,21 +2566,35 @@ class PublicProjectWorkService:
             if visible_unchanged or not bool(coverage["complete"])
             else relevant_items[page_offset:page_end]
         )
+        prior_prefix_digest = (
+            str(normalized_continuation["consumed_prefix_digest"])
+            if normalized_continuation is not None and not continuation_reset
+            else PUBLIC_WORK_EMPTY_PREFIX_DIGEST
+        )
+        prefix_digest = (
+            public_work_consumed_prefix_digest(
+                prior_prefix_digest,
+                page_offset,
+                response_items,
+            )
+            if response_items
+            else prior_prefix_digest
+        )
         next_continuation: dict[str, Any] | None = None
         if (
             not visible_unchanged
             and bool(coverage["complete"])
             and page_end < total_items
         ):
-            prefix_digest = _assist_page_prefix_digest(
-                relevant_items, page_end
-            )
             next_continuation = {
                 "schema": PUBLIC_WORK_CONTINUATION_SCHEMA,
                 "snapshot_digest": str(current_token["visible_object_digest"]),
                 "next_offset": page_end,
                 "consumed_prefix_digest": prefix_digest,
                 "page_size": page_size,
+                "total_items": total_items,
+                "max_total_items": max_total_items,
+                "result_extent": result_extent,
                 "seal": _assist_continuation_seal(
                     self._assist_continuation_secret,
                     token=current_token,
@@ -1881,6 +2604,9 @@ class PublicProjectWorkService:
                     next_offset=page_end,
                     consumed_prefix_digest=prefix_digest,
                     page_size=page_size,
+                    total_items=total_items,
+                    max_total_items=max_total_items,
+                    result_extent=result_extent,
                 ),
             }
         response_coverage = {
@@ -1888,6 +2614,10 @@ class PublicProjectWorkService:
             "reasons": list(coverage["reasons"]),
             "page_offset": page_offset,
             "total_items": total_items,
+            "consumed_prefix_digest": (
+                "" if visible_unchanged or not bool(coverage["complete"])
+                else prefix_digest
+            ),
             "next_continuation": next_continuation,
             "continuation_reset": continuation_reset,
         }
@@ -1904,6 +2634,307 @@ class PublicProjectWorkService:
             focus_closure=focus_closure,
             coverage=response_coverage,
             context=response_context,
+            query_closure=(
+                {} if visible_unchanged else query_closure
+            ),
+        )
+
+    def _assist_priority_entry_query_closure(
+        self,
+        *,
+        principal: AuthenticatedPrincipal,
+        project_id: str,
+        page_size: int,
+    ) -> tuple[
+        dict[str, Any],
+        list[dict[str, Any]],
+        dict[str, list[str]],
+        dict[str, Any],
+        dict[str, Any],
+    ]:
+        """Prove the global priority-entry conclusion without reading all Notes.
+
+        The Catalog and formal Work Package states are the authority for the
+        dependency graph.  Exact content is still read later for the selected
+        entry Work Brief; this proof only replaces Agent-side enumeration of
+        every Work Package when the requested answer is a graph aggregate.
+        """
+
+        with self.store.transaction() as db:
+            state_row = db.execute(
+                "SELECT * FROM project_state WHERE project_id=?",
+                (project_id,),
+            ).fetchone()
+            if state_row is None:
+                raise PublicProjectWorkConflictError(
+                    "public_project_work_project_state_missing"
+                )
+            state = _row_dict(state_row)
+            catalog = json.loads(str(state["catalog_json"]))
+            state_rows = db.execute(
+                """SELECT work_package_id, status
+                   FROM work_package_state
+                   WHERE project_id=?""",
+                (project_id,),
+            ).fetchall()
+
+        packages = [
+            dict(item)
+            for item in catalog.get("work_packages", [])
+            if isinstance(item, Mapping)
+        ]
+        package_by_id = {
+            str(item.get("work_package_id", "")): item
+            for item in packages
+            if str(item.get("work_package_id", ""))
+        }
+        status_by_id = {
+            str(row["work_package_id"]): str(row["status"])
+            for row in state_rows
+        }
+        missing_state_ids = sorted(
+            set(package_by_id).difference(status_by_id)
+        )
+        formal_status_counts: dict[str, int] = {}
+        for work_package_id in sorted(package_by_id):
+            status = status_by_id.get(work_package_id, "missing")
+            formal_status_counts[status] = (
+                formal_status_counts.get(status, 0) + 1
+            )
+
+        active_package_ids = [
+            work_package_id
+            for work_package_id, item in sorted(package_by_id.items())
+            if status_by_id.get(work_package_id) != "done"
+            and str(item.get("business_lifecycle", "planned"))
+            not in _TERMINAL_CATALOG_LIFECYCLES
+        ]
+
+        def declared_dependencies(work_package_id: str) -> list[str]:
+            return sorted(
+                {
+                    str(value)
+                    for value in package_by_id[work_package_id].get(
+                        "dependency_work_package_ids", []
+                    )
+                    if str(value)
+                }
+            )
+
+        def blocking_dependencies(work_package_id: str) -> list[str]:
+            return [
+                dependency_id
+                for dependency_id in declared_dependencies(work_package_id)
+                if status_by_id.get(dependency_id) != "done"
+            ]
+
+        dependency_root_ids = sorted(
+            work_package_id
+            for work_package_id in active_package_ids
+            if not blocking_dependencies(work_package_id)
+        )
+        coverage_complete = not missing_state_ids
+        unique_entry_id = (
+            dependency_root_ids[0]
+            if coverage_complete and len(dependency_root_ids) == 1
+            else ""
+        )
+        selected_ids = [unique_entry_id] if unique_entry_id else []
+        contexts: list[dict[str, Any]] = []
+        relevant_items: list[dict[str, Any]] = []
+        for work_package_id in selected_ids:
+            current = self.context(
+                principal,
+                project_id,
+                limit=1,
+                filters={"work_package_id": work_package_id},
+            )
+            contexts.append(current)
+            relevant_items.extend(
+                dict(item)
+                for item in current.get("relevant_work_items", [])
+                if isinstance(item, Mapping)
+                and str(item.get("work_package_id", ""))
+                == work_package_id
+            )
+        if contexts:
+            context = contexts[-1]
+        else:
+            context = self.context(
+                principal,
+                project_id,
+                query="",
+                limit=1,
+            )
+        if (
+            int(context.get("catalog_revision", -1))
+            != int(catalog["catalog_revision"])
+            or int(context.get("query_view_generation", -1))
+            != int(state["query_view_generation"])
+        ):
+            raise PublicProjectWorkStaleError(
+                "assist_public_work_priority_entry_snapshot_changed"
+            )
+
+        compact_by_id = {
+            str(item.get("work_package_id", "")): dict(
+                item.get("compact", {})
+            )
+            for item in relevant_items
+            if isinstance(item.get("compact"), Mapping)
+        }
+        unique_entry: dict[str, Any] = {}
+        direct_successors: list[dict[str, Any]] = []
+        if unique_entry_id:
+            entry = package_by_id[unique_entry_id]
+            entry_compact = compact_by_id.get(unique_entry_id, {})
+            delivery = entry_compact.get("delivery_state", {})
+            delivery = (
+                dict(delivery) if isinstance(delivery, Mapping) else {}
+            )
+            unique_entry = {
+                "work_package_id": unique_entry_id,
+                "title": str(entry.get("title", "")),
+                "status": status_by_id.get(unique_entry_id, "missing"),
+                "goal_summary": str(entry.get("goal_and_boundary", "")),
+                "declared_dependency_ids": declared_dependencies(
+                    unique_entry_id
+                ),
+                "current_blocking_dependency_ids": blocking_dependencies(
+                    unique_entry_id
+                ),
+                "verification_status": str(
+                    delivery.get("verification_status", "missing")
+                ),
+            }
+            for successor_id, successor in sorted(package_by_id.items()):
+                declared = declared_dependencies(successor_id)
+                if unique_entry_id not in declared:
+                    continue
+                successor_document = self.projection.read_document(
+                    generation=int(state["query_view_generation"]),
+                    project_id=project_id,
+                    object_kind="work_package",
+                    feature_id=str(successor.get("feature_id", "")),
+                    work_package_id=successor_id,
+                )
+                successor_compact = successor_document.get("compact", {})
+                successor_compact = (
+                    dict(successor_compact)
+                    if isinstance(successor_compact, Mapping)
+                    else {}
+                )
+                successor_delivery = successor_compact.get(
+                    "delivery_state", {}
+                )
+                successor_delivery = (
+                    dict(successor_delivery)
+                    if isinstance(successor_delivery, Mapping)
+                    else {}
+                )
+                successor_blocked_reason_types = {
+                    str(value)
+                    for value in successor_delivery.get(
+                        "blocked_reason_types", []
+                    )
+                    if str(value)
+                }
+                has_reported_blocker = (
+                    "reported_blocker" in successor_blocked_reason_types
+                )
+                current_blocking = blocking_dependencies(successor_id)
+                remaining = [
+                    dependency_id
+                    for dependency_id in current_blocking
+                    if dependency_id != unique_entry_id
+                ]
+                successor_status = status_by_id.get(
+                    successor_id, "missing"
+                )
+                successor_lifecycle = str(
+                    successor.get("business_lifecycle", "planned")
+                )
+                if successor_lifecycle in _TERMINAL_CATALOG_LIFECYCLES:
+                    actionability_after_entry = "terminal_lifecycle"
+                elif successor_status == "done":
+                    actionability_after_entry = "already_done"
+                elif successor_lifecycle == "paused":
+                    actionability_after_entry = "paused"
+                elif remaining:
+                    actionability_after_entry = "remaining_dependencies"
+                elif has_reported_blocker:
+                    actionability_after_entry = "reported_blocker"
+                else:
+                    actionability_after_entry = "actionable"
+                direct_successors.append(
+                    {
+                        "work_package_id": successor_id,
+                        "title": str(successor.get("title", "")),
+                        "status": successor_status,
+                        "business_lifecycle": successor_lifecycle,
+                        "declared_dependency_ids": declared,
+                        "current_blocking_dependency_ids": current_blocking,
+                        "remaining_blocking_dependency_ids_after_entry": (
+                            remaining
+                        ),
+                        "has_reported_blocker": has_reported_blocker,
+                        "dependency_gate_cleared_after_entry": not remaining,
+                        "becomes_actionable_after_entry": (
+                            actionability_after_entry == "actionable"
+                        ),
+                        "actionability_after_entry": (
+                            actionability_after_entry
+                        ),
+                    }
+                )
+
+        reasons: list[str] = []
+        if missing_state_ids:
+            reasons.append("work_package_state_missing")
+        if coverage_complete and len(dependency_root_ids) != 1:
+            reasons.append("dependency_root_not_unique")
+        proof: dict[str, Any] = {
+            "schema": PUBLIC_WORK_QUERY_CLOSURE_SCHEMA,
+            "analysis_kind": "priority_entry",
+            "coverage_complete": coverage_complete,
+            "answer_ready": bool(unique_entry),
+            "catalog_revision": int(catalog["catalog_revision"]),
+            "query_view_generation": int(state["query_view_generation"]),
+            "total_work_packages": len(packages),
+            "unfinished_work_packages": len(active_package_ids),
+            "formal_status_counts": dict(
+                sorted(formal_status_counts.items())
+            ),
+            "dependency_root_count": len(dependency_root_ids),
+            "dependency_root_ids": dependency_root_ids,
+            "unique_entry": unique_entry,
+            "direct_successors": direct_successors,
+            "must_not_claim": [
+                "answer_ready 只证明当前只读优先级问题已闭合",
+                "不能据此声称任一 Work Package 已实现或完成验证",
+                "dependency_gate_cleared_after_entry 只表示该依赖门会解除，不代表后继工作可立即推进",
+            ],
+            "reasons": reasons,
+        }
+        proof["proof_digest"] = sha256_text(_canonical_json(proof))
+        return (
+            context,
+            relevant_items[:page_size],
+            {
+                "workstream_ids": [],
+                "work_package_ids": [],
+                "feature_ids": [],
+                "dependency_work_package_ids": [],
+            },
+            {
+                "complete": coverage_complete,
+                "reasons": (
+                    []
+                    if coverage_complete
+                    else ["priority_entry_state_missing"]
+                ),
+            },
+            proof,
         )
 
     def _assist_work_view_token_base(
@@ -1914,8 +2945,10 @@ class PublicProjectWorkService:
         scope: GovernedScopeRecord,
         state: Mapping[str, Any],
         query: str,
-        limit: int,
+        max_total_items: int,
+        result_extent: str,
         focus: Mapping[str, tuple[str, ...]],
+        analysis_kind: str,
     ) -> dict[str, Any]:
         catalog = json.loads(str(state["catalog_json"]))
         return {
@@ -1930,10 +2963,12 @@ class PublicProjectWorkService:
             "catalog_revision": int(catalog["catalog_revision"]),
             "source_generation": int(state["source_generation"]),
             "query_view_generation": int(state["query_view_generation"]),
-            "focus_digest": _assist_focus_digest(
+            "focus_digest": public_work_focus_digest(
                 query=query,
-                limit=limit,
+                max_total_items=max_total_items,
+                result_extent=result_extent,
                 focus=focus,
+                analysis_kind=analysis_kind,
             ),
         }
 
@@ -1943,10 +2978,13 @@ class PublicProjectWorkService:
         principal: AuthenticatedPrincipal,
         context: Mapping[str, Any],
         query: str,
-        limit: int,
+        max_total_items: int,
+        result_extent: str,
         focus: Mapping[str, tuple[str, ...]],
         visible_items: Sequence[Mapping[str, Any]],
         coverage_complete: bool,
+        analysis_kind: str,
+        query_closure: Mapping[str, Any],
     ) -> dict[str, Any]:
         project = context.get("project", {})
         if not isinstance(project, Mapping):
@@ -1965,14 +3003,55 @@ class PublicProjectWorkService:
             "catalog_revision": int(context["catalog_revision"]),
             "source_generation": int(context["source_generation"]),
             "query_view_generation": int(context["query_view_generation"]),
-            "focus_digest": _assist_focus_digest(
+            "focus_digest": public_work_focus_digest(
                 query=query,
-                limit=limit,
+                max_total_items=max_total_items,
+                result_extent=result_extent,
                 focus=focus,
                 coverage_complete=coverage_complete,
+                analysis_kind=analysis_kind,
             ),
             "visible_object_digest": sha256_text(
-                _canonical_json([dict(item) for item in visible_items])
+                _canonical_json(
+                    (
+                        {
+                            "schema": "public_work_exhaustive_snapshot.v1",
+                            "project_id": str(project["project_id"]),
+                            "principal_fingerprint": _assist_principal_fingerprint(
+                                principal,
+                                project_role=str(project.get("role", "reader")),
+                            ),
+                            "scope_lifecycle_epoch": int(project["lifecycle_epoch"]),
+                            "acl_version": int(project["acl_version"]),
+                            "catalog_revision": int(context["catalog_revision"]),
+                            "source_generation": int(context["source_generation"]),
+                            "query_view_generation": int(context["query_view_generation"]),
+                            "focus_digest": public_work_focus_digest(
+                                query=query,
+                                max_total_items=max_total_items,
+                                result_extent=result_extent,
+                                focus=focus,
+                                coverage_complete=coverage_complete,
+                                analysis_kind=analysis_kind,
+                            ),
+                            "query_summary": dict(
+                                context.get("query_summary", {})
+                                if isinstance(context.get("query_summary"), Mapping)
+                                else {}
+                            ),
+                            "matched_total": int(
+                                dict(context.get("page", {})).get("matched_total", 0)
+                                if isinstance(context.get("page"), Mapping)
+                                else 0
+                            ),
+                        }
+                        if result_extent == "exhaustive"
+                        else {
+                            "items": [dict(item) for item in visible_items],
+                            "query_closure": dict(query_closure),
+                        }
+                    )
+                )
             ),
         }
 
@@ -2372,6 +3451,7 @@ class PublicProjectWorkService:
         focus_closure: Mapping[str, Any],
         coverage: Mapping[str, Any],
         context: Mapping[str, Any] | None = None,
+        query_closure: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         projection_pending = int(token["query_view_generation"]) < int(
             token["source_generation"]
@@ -2404,6 +3484,7 @@ class PublicProjectWorkService:
             "relevant_work_items": [dict(item) for item in relevant_items],
             "focus_closure": dict(focus_closure),
             "coverage": dict(coverage),
+            "query_closure": dict(query_closure or {}),
             "pending": {
                 "projection": projection_pending,
                 "source_generation": int(token["source_generation"]),
@@ -4608,7 +5689,12 @@ class PublicProjectWorkService:
                 )
                 changed_packages = (
                     self._recalculate_project_work_package_statuses_locked(
-                        db, project.project_id, catalog
+                        db,
+                        project.project_id,
+                        catalog,
+                        changed_dependency_work_package_ids=(
+                            work_package_id,
+                        ),
                     )
                 )
                 resulting_status = str(
@@ -7221,13 +8307,26 @@ class PublicProjectWorkService:
         db: sqlite3.Connection,
         project_id: str,
         catalog: Mapping[str, Any],
+        *,
+        changed_dependency_work_package_ids: Sequence[str] = (),
     ) -> set[tuple[str, str]]:
         changed: set[tuple[str, str]] = set()
+        affected_dependency_ids = {
+            str(value)
+            for value in changed_dependency_work_package_ids
+            if str(value)
+        }
         for work_package in _topological_catalog_work_packages(
             catalog.get("work_packages", [])
         ):
             feature_id = str(work_package["feature_id"])
             work_package_id = str(work_package["work_package_id"])
+            dependency_input_changed = any(
+                str(dependency_id) in affected_dependency_ids
+                for dependency_id in work_package.get(
+                    "dependency_work_package_ids", []
+                )
+            )
             before = str(
                 self._work_package_state_locked(
                     db, project_id, feature_id, work_package_id
@@ -7240,8 +8339,9 @@ class PublicProjectWorkService:
                 work_package_id,
                 catalog,
             )
-            if before != after:
+            if before != after or dependency_input_changed:
                 changed.add((feature_id, work_package_id))
+                affected_dependency_ids.add(work_package_id)
         return changed
 
     def _ensure_merge_unit_locked(
@@ -7326,6 +8426,13 @@ class PublicProjectWorkService:
             raise PublicProjectWorkConflictError(
                 "public_project_work_package_not_in_catalog"
             )
+        _, blocking_dependency_ids = (
+            _work_package_dependency_status_locked(
+                db,
+                project_id=project_id,
+                work_package=work_package,
+            )
+        )
         control_base_revision = int(work_state["note_revision"])
         control_base_hash = str(work_state["note_content_hash"])
         generated_base_revision = (
@@ -7360,6 +8467,7 @@ class PublicProjectWorkService:
                 work_package
             ),
             "work_package_status": str(work_state["status"]),
+            "blocking_dependency_ids": blocking_dependency_ids,
             "contribution_high_watermark": contribution_high_watermark,
             "delivery_contribution_high_watermark": (
                 delivery_contribution_high_watermark
@@ -7496,6 +8604,24 @@ class PublicProjectWorkService:
                     "public_project_work_frozen_catalog_missing"
                 )
             catalog = json.loads(str(catalog_row["catalog_json"]))
+            work_package = _find_catalog_item(
+                catalog["work_packages"],
+                "work_package_id",
+                str(item["work_package_id"]),
+                feature_id=str(item["feature_id"]),
+            )
+            if work_package is None:
+                raise PublicProjectWorkConflictError(
+                    "public_project_work_frozen_package_missing"
+                )
+            (
+                declared_dependency_ids,
+                blocking_dependency_ids,
+            ) = _work_package_dependency_status_locked(
+                db,
+                project_id=str(item["project_id"]),
+                work_package=work_package,
+            )
             rows = self._current_note_render_contributions_locked(
                 db,
                 str(item["project_id"]),
@@ -7537,16 +8663,6 @@ class PublicProjectWorkService:
                 verification = json.loads(
                     str(verification_row["resulting_state_json"])
                 )
-        work_package = _find_catalog_item(
-            catalog["work_packages"],
-            "work_package_id",
-            str(item["work_package_id"]),
-            feature_id=str(item["feature_id"]),
-        )
-        if work_package is None:
-            raise PublicProjectWorkConflictError(
-                "public_project_work_frozen_package_missing"
-            )
         contributions = [
             {
                 "ledger_revision": int(row["contribution_seq"]),
@@ -7599,6 +8715,8 @@ class PublicProjectWorkService:
                 }
                 for row in stage_rows
             ],
+            declared_dependency_ids=declared_dependency_ids,
+            blocking_dependency_ids=blocking_dependency_ids,
             verification=verification,
             verification_roles_by_user=_work_package_roles_by_user(
                 catalog, work_package
@@ -8542,6 +9660,9 @@ def _validate_assist_work_continuation(
         "next_offset",
         "consumed_prefix_digest",
         "page_size",
+        "total_items",
+        "max_total_items",
+        "result_extent",
         "seal",
     }
     if set(value) != fields:
@@ -8564,7 +9685,7 @@ def _validate_assist_work_continuation(
     if (
         isinstance(offset, bool)
         or not isinstance(offset, int)
-        or not 1 <= offset <= 4096
+        or not 1 <= offset <= PUBLIC_WORK_EXHAUSTIVE_MAX_TOTAL_ITEMS
     ):
         raise PublicProjectWorkContractError(
             "assist_public_project_work_delta_continuation_offset_invalid"
@@ -8577,6 +9698,25 @@ def _validate_assist_work_continuation(
     ):
         raise PublicProjectWorkContractError(
             "assist_public_project_work_delta_continuation_page_size_invalid"
+        )
+    total_items = value.get("total_items")
+    max_total_items = value.get("max_total_items")
+    if (
+        isinstance(total_items, bool)
+        or not isinstance(total_items, int)
+        or not 1 <= total_items <= PUBLIC_WORK_EXHAUSTIVE_MAX_TOTAL_ITEMS
+        or offset > total_items
+        or isinstance(max_total_items, bool)
+        or not isinstance(max_total_items, int)
+        or not 1 <= max_total_items <= PUBLIC_WORK_EXHAUSTIVE_MAX_TOTAL_ITEMS
+        or total_items > max_total_items
+    ):
+        raise PublicProjectWorkContractError(
+            "assist_public_project_work_delta_continuation_total_invalid"
+        )
+    if value.get("result_extent") not in PUBLIC_WORK_RESULT_EXTENTS:
+        raise PublicProjectWorkContractError(
+            "assist_public_project_work_delta_continuation_result_extent_invalid"
         )
     return dict(value)
 
@@ -8616,6 +9756,9 @@ def _assist_continuation_seal(
     next_offset: int,
     consumed_prefix_digest: str,
     page_size: int,
+    total_items: int,
+    max_total_items: int,
+    result_extent: str,
 ) -> str:
     material = _canonical_json(
         {
@@ -8624,6 +9767,9 @@ def _assist_continuation_seal(
             "next_offset": next_offset,
             "consumed_prefix_digest": consumed_prefix_digest,
             "page_size": page_size,
+            "total_items": total_items,
+            "max_total_items": max_total_items,
+            "result_extent": result_extent,
         }
     ).encode("utf-8")
     return "sha256:" + hmac.new(secret, material, hashlib.sha256).hexdigest()
@@ -8671,46 +9817,6 @@ def _public_project_work_query_cursor_seal(
         }
     ).encode("utf-8")
     return "sha256:" + hmac.new(secret, material, hashlib.sha256).hexdigest()
-
-
-def _assist_page_prefix_digest(
-    items: Sequence[Mapping[str, Any]], offset: int
-) -> str:
-    return sha256_text(
-        _canonical_json([dict(item) for item in items[:offset]])
-    )
-
-
-def _assist_focus_digest(
-    *,
-    query: str,
-    limit: int,
-    focus: Mapping[str, tuple[str, ...]],
-    coverage_complete: bool = True,
-) -> str:
-    material: dict[str, Any]
-    if any(focus.values()):
-        material = {
-            "mode": "explicit_object_closure",
-            "focus": {
-                field: list(focus[field])
-                for field in (
-                    "workstream_ids",
-                    "feature_ids",
-                    "work_package_ids",
-                )
-            },
-            "limit": int(limit),
-        }
-    else:
-        material = {
-            "mode": "role_query",
-            "query": query,
-            "limit": int(limit),
-        }
-    material["response_schema"] = ASSIST_PUBLIC_PROJECT_WORK_DELTA_RESPONSE_SCHEMA
-    material["coverage_complete"] = bool(coverage_complete)
-    return sha256_text(_canonical_json(material))
 
 
 def _assist_principal_fingerprint(
@@ -9659,6 +10765,42 @@ def _is_verification_only_contribution(
     )
 
 
+def _work_package_dependency_status_locked(
+    db: sqlite3.Connection,
+    *,
+    project_id: str,
+    work_package: Mapping[str, Any],
+) -> tuple[list[str], list[str]]:
+    declared = sorted(
+        {
+            str(value)
+            for value in work_package.get(
+                "dependency_work_package_ids", []
+            )
+            if str(value)
+        }
+    )
+    if not declared:
+        return [], []
+    placeholders = ",".join("?" for _ in declared)
+    rows = db.execute(
+        f"""SELECT work_package_id, status
+            FROM work_package_state
+            WHERE project_id=?
+              AND work_package_id IN ({placeholders})""",
+        (project_id, *declared),
+    ).fetchall()
+    status_by_id = {
+        str(row["work_package_id"]): str(row["status"])
+        for row in rows
+    }
+    return declared, [
+        dependency_id
+        for dependency_id in declared
+        if status_by_id.get(dependency_id) != "done"
+    ]
+
+
 def _render_work_package_note(
     *,
     project_id: str,
@@ -9669,6 +10811,8 @@ def _render_work_package_note(
     contributions: Sequence[Mapping[str, Any]],
     current_status_contribution_ids: set[str],
     stage_facts: Sequence[Mapping[str, Any]],
+    declared_dependency_ids: Sequence[str],
+    blocking_dependency_ids: Sequence[str],
     verification: Mapping[str, Any] | None,
     verification_roles_by_user: Mapping[str, Sequence[str]],
     delivery_contribution_high_watermark: int,
@@ -9706,7 +10850,8 @@ def _render_work_package_note(
         f"- Catalog revision: `{catalog_revision}`",
         f"- Primary owner: `{work_package.get('primary_owner_user_id', '')}`",
         f"- Business lifecycle: `{lifecycle}`",
-        f"- Current stage: `{stage}`",
+        f"- Catalog planned stage (maintainer-authored): `{stage}`",
+        "- Catalog stage is an observed execution fact: `false`",
         f"- Overall status: `{work_package_status}`",
         f"- Review state: `{review_state}`",
         f"- Progress provenance: `{progress_provenance['kind']}`",
@@ -9738,6 +10883,28 @@ def _render_work_package_note(
                 f"{item.get('contributor_user_id', '')}] "
                 f"`{observed_stage}`"
             )
+    lines.extend(["", "## Dependency status", ""])
+    if not declared_dependency_ids:
+        lines.append("No declared Work Package dependency.")
+    else:
+        lines.append(
+            "- Declared dependencies: "
+            + ", ".join(
+                f"`{dependency_id}`"
+                for dependency_id in declared_dependency_ids
+            )
+        )
+        lines.append(
+            "- Current blocking dependencies (formal status is not done): "
+            + (
+                ", ".join(
+                    f"`{dependency_id}`"
+                    for dependency_id in blocking_dependency_ids
+                )
+                if blocking_dependency_ids
+                else "none"
+            )
+        )
     sections = (
         ("Current understanding", "understanding_delta"),
         ("Technical approach summary", "approach_delta"),
@@ -10368,6 +11535,76 @@ def _derive_feature_progress(
 
 def _normalize_projection_exact_term(value: Any) -> str:
     return " ".join(str(value).split()).casefold()
+
+
+def _resolve_projection_query_target(
+    db: sqlite3.Connection,
+    *,
+    normalized_query: str,
+    where_sql: str,
+    where_parameters: Sequence[Any],
+) -> dict[str, str] | None:
+    """Resolve one title/alias/id embedded in a natural-language query.
+
+    A Progress question commonly wraps the exact task title in prose.  The
+    sparse lexical index must not turn that into several unrelated tasks just
+    because they share words such as ``receipt`` or ``query``.  Resolution is
+    accepted only when the longest contained exact term identifies one object;
+    independent exact terms for multiple objects keep the normal ranked result.
+    """
+
+    if not normalized_query:
+        return None
+    rows = db.execute(
+        f"""SELECT exact_term.document_id, exact_term.term
+             FROM exact_matches AS exact_term
+             JOIN documents AS document USING(document_id)
+             WHERE {where_sql}
+               AND (
+                 exact_term.term=?
+                 OR (
+                   length(exact_term.term)>=4
+                   AND instr(?, exact_term.term)>0
+                 )
+               )
+             ORDER BY length(exact_term.term) DESC,
+                      exact_term.term, exact_term.document_id""",
+        (*where_parameters, normalized_query, normalized_query),
+    ).fetchall()
+    if not rows:
+        return None
+    documents_by_term: dict[str, set[str]] = {}
+    for row in rows:
+        document_id = str(row["document_id"])
+        term = str(row["term"])
+        documents_by_term.setdefault(term, set()).add(document_id)
+    strongest_by_document: dict[str, str] = {}
+    for row in rows:
+        document_id = str(row["document_id"])
+        term = str(row["term"])
+        if len(documents_by_term[term]) != 1:
+            continue
+        current = strongest_by_document.get(document_id, "")
+        if len(term) > len(current):
+            strongest_by_document[document_id] = term
+    if not strongest_by_document:
+        return None
+    longest = max(len(term) for term in strongest_by_document.values())
+    leaders = [
+        document_id
+        for document_id, term in strongest_by_document.items()
+        if len(term) == longest
+    ]
+    if len(leaders) != 1:
+        return None
+    leader_id = leaders[0]
+    leader_term = strongest_by_document[leader_id]
+    for document_id, term in strongest_by_document.items():
+        if document_id == leader_id:
+            continue
+        if term not in leader_term and leader_term not in term:
+            return None
+    return {"document_id": leader_id, "matched_term": leader_term}
 
 
 def _projection_exact_terms(

@@ -1093,6 +1093,7 @@ def test_scope_revocation_changes_meta_and_invalidates_candidate_cache(
             "shared-scope-token",
             "workspace",
             20,
+            "off",
         )
         cache.write(cache_key, found)
 
@@ -1190,7 +1191,13 @@ def test_load_current_project_rules_runs_route1_sync_search_and_pack(
             limit=10,
         )
 
-        assert result["status"] == "ok"
+        assert result["status"] == "partial"
+        assert result["reason"] == "generated_convergence_unknown"
+        assert result["central_convergence_status"] == (
+            "generated_convergence_unknown"
+        )
+        assert result["capability_mode"] == "team_degraded"
+        assert result["retry_required"] is True
         assert result["trigger_intent"] == "load_project_context"
         assert result["event_name"] == "index_workspace"
         assert result["index"]["routes_executed"] == 1

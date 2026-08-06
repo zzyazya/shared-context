@@ -129,10 +129,15 @@ def test_design_search_folds_real_central_metadata_projections() -> None:
             "title": "Shared Context current spec",
             "source": {
                 "metadata": {
+                    "route_scope": "design_thinking",
                     "design_object_key": "shared-context-architecture",
                     "canonical_name": "Shared Context Architecture",
+                    "object_aliases": ["SC Architecture"],
                     "object_level": "Architecture",
                     "governed_scope_ref": "project:shared-context",
+                    "applicable_modules": ["assist-runtime"],
+                    "central_applicability": ["Assist runtime design"],
+                    "central_anti_applicability": ["Unrelated products"],
                 }
             },
             "exact_selector": {"scope_ref": "project:shared-context"},
@@ -143,10 +148,15 @@ def test_design_search_folds_real_central_metadata_projections() -> None:
             "title": "Shared Context evolution",
             "source": {
                 "metadata": {
+                    "route_scope": "design_thinking",
                     "design_object_key": "shared-context-architecture",
                     "canonical_name": "Shared Context Architecture",
+                    "object_aliases": ["SC Architecture"],
                     "object_level": "Architecture",
                     "governed_scope_ref": "project:shared-context",
+                    "applicable_modules": ["assist-runtime"],
+                    "central_applicability": ["Assist runtime design"],
+                    "central_anti_applicability": ["Unrelated products"],
                 }
             },
             "exact_selector": {"scope_ref": "project:shared-context"},
@@ -162,6 +172,16 @@ def test_design_search_folds_real_central_metadata_projections() -> None:
     assert merged[0]["related_design_resources"][0][
         "design_object_key"
     ] == "shared-context-architecture"
+    related = merged[0]["related_design_resources"][0]
+    assert related["route_scope"] == "design_thinking"
+    assert related["object_aliases"] == ["SC Architecture"]
+    assert related["applicable_modules"] == ["assist-runtime"]
+    assert related["central_applicability"] == [
+        "Assist runtime design"
+    ]
+    assert related["central_anti_applicability"] == [
+        "Unrelated products"
+    ]
 
 
 class BoundGeneratedRepository:

@@ -16,7 +16,7 @@ def test_central_search_cache_persists_fingerprint_but_not_raw_query(
     cache = CentralSearchResultCache(store)
     identity = Identity("gz1270", "endpoint-a", team_id="team-a")
     query = "这个项目开发时要遵守什么规则"
-    key = cache.key(identity, None, query, "all", 10)
+    key = cache.key(identity, None, query, "all", 10, "auto")
 
     cache.write(
         key,
@@ -44,7 +44,7 @@ def test_expired_central_search_cache_file_is_deleted(tmp_path: Path) -> None:
     store = JsonStore(ContextPaths(tmp_path / "local", tmp_path / "team"))
     cache = CentralSearchResultCache(store, ttl_seconds=1)
     identity = Identity("gz1270", "endpoint-a", team_id="team-a")
-    key = cache.key(identity, None, "规则", "all", 10)
+    key = cache.key(identity, None, "规则", "all", 10, "auto")
     cache.write(
         key,
         {
@@ -69,7 +69,7 @@ def test_partial_central_search_result_is_never_persisted(tmp_path: Path) -> Non
     store = JsonStore(ContextPaths(tmp_path / "local", tmp_path / "team"))
     cache = CentralSearchResultCache(store)
     identity = Identity("gz1270", "endpoint-a", team_id="team-a")
-    key = cache.key(identity, None, "规则", "all", 10)
+    key = cache.key(identity, None, "规则", "all", 10, "auto")
 
     result = cache.write(
         key,
@@ -88,3 +88,16 @@ def test_partial_central_search_result_is_never_persisted(tmp_path: Path) -> Non
         "cache_key": key,
     }
     assert not cache._path(key).exists()
+
+
+def test_central_search_cache_separates_fast_and_semantic_rerank(
+    tmp_path: Path,
+) -> None:
+    store = JsonStore(ContextPaths(tmp_path / "local", tmp_path / "team"))
+    cache = CentralSearchResultCache(store)
+    identity = Identity("gz1270", "endpoint-a", team_id="team-a")
+
+    fast = cache.key(identity, None, "规则", "all", 10, "off")
+    semantic = cache.key(identity, None, "规则", "all", 10, "auto")
+
+    assert fast != semantic

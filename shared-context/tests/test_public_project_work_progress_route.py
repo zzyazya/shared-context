@@ -1931,6 +1931,56 @@ def test_catalog_resultant_no_op_is_filtered_against_snapshot() -> None:
     )
 
 
+def test_work_package_role_no_op_uses_object_identity_not_parent_workstream() -> None:
+    candidate = CatalogObjectCandidate(
+        object_kind="work_package",
+        workstream_id="workstream-a",
+        feature_id="feature-a",
+        work_package_id="work-package-a",
+        title="Work package A",
+        participant_roles={
+            "primary_owner": ("gz1270",),
+            "contributor": ("gz1270",),
+            "tester": ("gz1270",),
+            "acceptance_owner": ("gz1270",),
+        },
+    )
+    snapshot = replace(
+        maintainer_snapshot(),
+        catalog_candidates=(candidate,),
+    )
+    proposal = {
+        "target": {
+            "target_kind": "work_package",
+            "workstream_id": "",
+            "feature_id": "feature-a",
+            "work_package_id": "work-package-a",
+        },
+        "patch": {
+            "change_kind": "patch",
+            "set_fields": {
+                "primary_owner_user_id": "gz1270",
+                "contributor_user_ids": ["gz1270"],
+                "tester_user_ids": ["gz1270"],
+                "acceptance_owner_user_ids": ["gz1270"],
+            },
+        },
+    }
+
+    assert catalog_proposal_is_resultant_no_op(proposal, snapshot) is True
+    changed = {
+        **proposal,
+        "patch": {
+            "change_kind": "patch",
+            "set_fields": {
+                **proposal["patch"]["set_fields"],
+                "tester_user_ids": ["gz2000"],
+            },
+        },
+    }
+    assert catalog_proposal_is_resultant_no_op(changed, snapshot) is False
+
+
 @pytest.mark.parametrize(
     "needle",
     ["work-package-target", "Critical integration rollout"],
@@ -5132,9 +5182,9 @@ def test_progress_llm_timeout_and_route_slice_are_final_bounded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("SHARED_CONTEXT_PROGRESS_LLM_TIMEOUT_SECONDS", "9999")
-    assert progress_llm_timeout_seconds() == 120.0
+    assert progress_llm_timeout_seconds() == 110.0
     assert PublicProjectWorkProgressRoute.durable_time_slice_seconds == 240.0
-    assert PublicProjectWorkProgressRoute.durable_minimum_start_seconds == 125.0
+    assert PublicProjectWorkProgressRoute.durable_minimum_start_seconds == 115.0
     assert ProgressLLMRunBudget().limit == 4
 
 
@@ -6341,3 +6391,122 @@ def test_history_discovery_uses_durable_schedule_instead_of_spinning(
         "next_due_at_epoch": next_discovery_epoch,
     }
     assert result["runnable_backlog"] is expected_runnable
+
+
+def test_new_history_projection_is_processed_and_submitted_in_same_drain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class BackgroundPort:
+        def fetch_background_snapshot(self, **_kwargs):
+            return verify_snapshot()
+
+        def __getattr__(self, name: str):
+            raise AssertionError(f"unexpected_background_call:{name}")
+
+    class ConversationRuntime:
+        def adoption_reactivation_state(self, **_kwargs):
+            return {
+                "status": "first_adoption",
+                "boundary_at": "",
+                "ever_adopted": False,
+            }
+
+        def ensure_adoption(self, **_kwargs):
+            return {"status": "created"}
+
+        def due_projection_work(self, **_kwargs):
+            return {
+                "status": "idle",
+                "due_count": 0,
+                "pending_count": 0,
+                "next_due_at_epoch": 0,
+            }
+
+        def due_history_triage_work(self, **_kwargs):
+            return {
+                "status": "idle",
+                "due_count": 0,
+                "pending_count": 0,
+                "next_due_at_epoch": 0,
+            }
+
+        def is_route_backlog_caught_up(self, **_kwargs):
+            return False
+
+        def __getattr__(self, name: str):
+            raise AssertionError(f"unexpected_conversation_call:{name}")
+
+    state = LocalState(tmp_path / "local", tmp_path / "team")
+    identity = state.register_identity("gz1001", team_id="team-a")
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    workspace = state.enable_workspace(
+        workspace_root,
+        workspace_id="workspace-a",
+    )
+    route = PublicProjectWorkProgressRoute(
+        state,
+        conversation_runtime=ConversationRuntime(),  # type: ignore[arg-type]
+        background_port=BackgroundPort(),  # type: ignore[arg-type]
+    )
+    projection_calls: list[str] = []
+    outbox_calls: list[str] = []
+
+    def drain_projections(*_args, **_kwargs):
+        projection_calls.append("projection")
+        if len(projection_calls) == 1:
+            return {
+                "status": "idle",
+                "processed": [],
+                "deferred": [],
+                "continued": [],
+                "due": {"status": "idle", "due_count": 0},
+            }
+        return {
+            "status": "ok",
+            "processed": [{"processing_unit_id": "history-projection-a"}],
+            "deferred": [],
+            "continued": [],
+            "due": {"status": "due", "due_count": 1},
+        }
+
+    monkeypatch.setattr(route, "_drain_projections", drain_projections)
+    monkeypatch.setattr(
+        route,
+        "_drain_history_triage",
+        lambda *_args, **_kwargs: {
+            "status": "ok",
+            "processed": [{"binding_id": "history-binding-a"}],
+            "continued": [],
+            "deferred": [],
+            "due": {"status": "due", "due_count": 1},
+        },
+    )
+
+    def drain_outbox(*_args, **_kwargs):
+        assert len(projection_calls) == 2
+        outbox_calls.append("outbox")
+        return {
+            "claimed": 1,
+            "terminal": [{"outbox_id": "outbox-a"}],
+            "awaiting_receipt": [],
+            "suspended": [],
+            "retryable": [],
+        }
+
+    monkeypatch.setattr(route, "_drain_outbox", drain_outbox)
+
+    result = route.drain_due_work(
+        identity,
+        workspace,
+        state.get_policies(),
+    )
+
+    assert projection_calls == ["projection", "projection"]
+    assert outbox_calls == ["outbox"]
+    assert result["projections"]["status"] == "ok"
+    assert result["projections"]["processed"] == [
+        {"processing_unit_id": "history-projection-a"}
+    ]
+    assert result["outbox"]["claimed"] == 1

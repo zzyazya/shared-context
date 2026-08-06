@@ -13,6 +13,7 @@ from ..domain.consumption_envelope import EvidenceClaim
 from ..domain.evidence_binding import (
     BindingSourceApplicability,
     EvidenceBinding,
+    EvidenceSubjectCoverage,
 )
 from ..domain.notification_decision import NotificationOpportunity
 from ..domain.verification_outcome import VerificationOutcome
@@ -318,9 +319,7 @@ def binding_source_applicability(
 
     return BindingSourceApplicability(
         modules=_normalized_source_values(
-            candidate_string_values(
-                candidate, "applicable_modules", "module_terms"
-            )
+            candidate_string_values(candidate, "applicable_modules")
         ),
         file_patterns=_normalized_source_values(
             candidate_string_values(
@@ -329,9 +328,7 @@ def binding_source_applicability(
             file_pattern=True,
         ),
         features=_normalized_source_values(
-            candidate_string_values(
-                candidate, "applicable_features", "feature_terms"
-            )
+            candidate_string_values(candidate, "applicable_features")
         ),
         phases=_normalized_source_values(
             candidate_string_values(
@@ -339,7 +336,7 @@ def binding_source_applicability(
             )
         ),
         tools=_normalized_source_values(
-            candidate_string_values(candidate, "applicable_tools", "tools")
+            candidate_string_values(candidate, "applicable_tools")
         ),
         anti_statements=_normalized_source_values(
             candidate_string_values(
@@ -349,7 +346,11 @@ def binding_source_applicability(
             )
         ),
         advisory_statements=_normalized_source_values(
-            candidate_string_values(candidate, "applicability")
+            candidate_string_values(
+                candidate,
+                "applicability",
+                "central_applicability",
+            )
         ),
     )
 
@@ -643,6 +644,7 @@ def make_binding(
     fragment_locator: str,
     usage_role: str,
     invalidation_keys: tuple[str, ...],
+    subject_coverage: tuple[EvidenceSubjectCoverage, ...] = (),
     existing_binding: EvidenceBinding | None = None,
 ) -> EvidenceBinding:
     selector = dict(exact_selector)
@@ -671,6 +673,7 @@ def make_binding(
         and existing_binding.permission_fence == permission
         and existing_binding.lifecycle_fence == lifecycle
         and existing_binding.invalidation_keys == normalized_invalidation_keys
+        and existing_binding.subject_coverage == subject_coverage
     ):
         # Re-reading the same immutable selector refreshes the existing
         # evidence identity. Recomputing coverage from the declaration's
@@ -697,6 +700,7 @@ def make_binding(
             "permission_fence": permission,
             "lifecycle_fence": lifecycle,
             "invalidation_keys": normalized_invalidation_keys,
+            "subject_coverage": [item.to_dict() for item in subject_coverage],
         }
     )
     return EvidenceBinding(
@@ -715,6 +719,7 @@ def make_binding(
         permission_fence=permission,
         lifecycle_fence=lifecycle,
         invalidation_keys=normalized_invalidation_keys,
+        subject_coverage=subject_coverage,
         state="valid",
     )
 

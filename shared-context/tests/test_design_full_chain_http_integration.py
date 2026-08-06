@@ -569,6 +569,37 @@ def test_design_route_full_http_mcp_round_trip_is_exact_and_fail_closed(
                     "canonical_generated_revision"
                 )
                 assert RAW_DESIGN_TRANSCRIPT_SENTINEL not in exact["content"]
+                identity_material = {
+                    "canonical_object_key": "battle-event-system",
+                    "canonical_name": "战斗系统",
+                    "governed_aliases": ["战斗事件系统"],
+                    "governed_scope_ref": selector["scope_ref"],
+                }
+                assert exact["design_identity_projection"] == {
+                    "schema": "design_identity_projection.v1",
+                    "authority_basis": (
+                        "exact_selected_governed_manifest"
+                    ),
+                    "resource_id": canonical_id,
+                    "resource_kind": "design_evolution",
+                    **identity_material,
+                    "identity_digest": sha256_text(
+                        json.dumps(
+                            identity_material,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        )
+                    ),
+                    "exact_selector_digest": sha256_text(
+                        json.dumps(
+                            selector,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        )
+                    ),
+                }
             assert CURRENT_SUMMARY in summary["content"]
             assert (
                 CURRENT_SUMMARY in searched_slice["content"]
@@ -594,6 +625,7 @@ def test_design_route_full_http_mcp_round_trip_is_exact_and_fail_closed(
         )
         assert stale["status"] == "stale", stale
         assert not stale.get("content")
+        assert "design_identity_projection" not in stale
 
         repository = broker.governance_control_plane.generated_repository
         central_manifest = repository.get_manifest(canonical_id)
@@ -649,6 +681,7 @@ def test_design_route_full_http_mcp_round_trip_is_exact_and_fail_closed(
         )
         assert revoked_read["status"] != "readable_now", revoked_read
         assert not revoked_read.get("content")
+        assert "design_identity_projection" not in revoked_read
 
         assert tree_text_hits(
             central_team,

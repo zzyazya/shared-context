@@ -5,7 +5,7 @@ description = "Team shared context and capability recommendation service for AI 
 requires-python = ">=3.11"
 dependencies = [
     "jsonschema>=4.0.0",
-    "mcp>=1.0.0",
+    "mcp>=1.28.1",
     "orjson>=3.10.0",
 ]
 

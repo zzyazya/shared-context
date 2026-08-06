@@ -81,18 +81,7 @@ class LocalUserHandbookIndex:
                 source = self._source_state(owner_user_id)
             except (OSError, sqlite3.DatabaseError, TypeError, ValueError):
                 source = {}
-            if (
-                source
-                and int(dict(source.get("cards", {})).get("generation", 0) or 0)
-                == 0
-                and int(
-                    dict(source.get("generated", {})).get(
-                        "generation", 0
-                    )
-                    or 0
-                )
-                == 0
-            ):
+            if _local_handbook_source_is_empty(source):
                 return {
                     **self._unknown(
                         owner_user_id,
@@ -363,7 +352,14 @@ class LocalUserHandbookIndex:
                 "document_count": int(state.get("document_count", 0) or 0),
             }
         except (OSError, sqlite3.DatabaseError, TypeError, ValueError):
-            return self.rebuild(owner_user_id)
+            source = self._source_state(owner_user_id)
+            if _local_handbook_source_is_empty(source):
+                return {
+                    "status": "current",
+                    "catalog_version": "local-user-handbook:0:empty",
+                    "document_count": 0,
+                }
+            return self.rebuild(owner_user_id, source_state=source)
 
     def exact_revision_manifest(
         self,
@@ -597,6 +593,13 @@ class LocalUserHandbookIndex:
             self.index_path.resolve().as_uri() + "?mode=ro&immutable=1",
             uri=True,
         )
+
+
+def _local_handbook_source_is_empty(source: Mapping[str, Any]) -> bool:
+    return bool(source) and all(
+        int(dict(source.get(kind, {})).get("generation", 0) or 0) == 0
+        for kind in ("cards", "generated")
+    )
 
 
 def _index_bytes(owner_user_id: str, documents: list[dict[str, Any]]) -> bytes:

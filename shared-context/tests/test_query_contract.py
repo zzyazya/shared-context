@@ -112,6 +112,28 @@ def test_sidecar_rejects_query_before_local_or_central_search(
         )
 
 
+def test_assist_recall_uses_fast_rerank_without_changing_public_recommendation(
+    tmp_path: Path,
+) -> None:
+    sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
+    sidecar.state.register_identity("gz1270")
+    observed: list[str] = []
+
+    def central(*_args, **kwargs):
+        observed.append(str(kwargs["rerank"]))
+        return (
+            {"status": "ok", "resources": []},
+            {"status": "refreshed"},
+        )
+
+    sidecar._central_search_resources = central  # type: ignore[method-assign]
+
+    sidecar.recommend_context_resources_for_assist(query="项目设计边界")
+    sidecar.recommend_context_resources(query="项目设计边界")
+
+    assert observed == ["off", "auto"]
+
+
 def test_http_search_rejects_query_before_any_search_plane(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

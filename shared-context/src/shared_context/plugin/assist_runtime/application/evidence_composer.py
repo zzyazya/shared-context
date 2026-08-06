@@ -20,12 +20,6 @@ from ..domain.evidence_binding import EvidenceBinding
 from ..route_adapters.base import RouteConsumptionAdapter
 
 
-PROFILE_PRECEDENCE = {
-    "project_context.v1": 10,
-    "design_decision.v1": 20,
-    "public_work.v1": 30,
-    "user_professional_lens.v1": 40,
-}
 OFFICIAL_PROFILES = frozenset(
     {"project_context.v1", "design_decision.v1", "public_work.v1"}
 )
@@ -88,15 +82,54 @@ def _binding_for_claim(
     return None
 
 
-def _rank(envelope: ConsumptionEnvelope) -> tuple[int, str]:
+def _profile_order(
+    precedence_policy: Mapping[str, Any],
+    *,
+    required_profiles: set[str],
+) -> dict[str, int]:
+    """Validate and return the caller's closed profile precedence policy.
+
+    Precedence is a product/governance decision, not an implementation
+    constant.  Missing or malformed policy must stop composition rather than
+    silently falling back to a stale order.  Every profile participating in
+    this composition must be explicitly ranked; this keeps adding a Route a
+    deliberate contract change.
+    """
+
+    if not isinstance(precedence_policy, Mapping):
+        raise ValueError("route_composition_precedence_policy_invalid")
+    raw = precedence_policy.get("profile_order")
+    if not isinstance(raw, Mapping) or not raw:
+        raise ValueError("route_composition_profile_order_invalid")
+    order: dict[str, int] = {}
+    for profile_id, rank in raw.items():
+        if not isinstance(profile_id, str) or not profile_id.strip():
+            raise ValueError("route_composition_profile_order_key_invalid")
+        if isinstance(rank, bool) or not isinstance(rank, int):
+            raise ValueError("route_composition_profile_order_value_invalid")
+        order[profile_id] = rank
+    missing = sorted(required_profiles.difference(order))
+    if missing:
+        raise ValueError(
+            "route_composition_profile_order_missing:" + ",".join(missing)
+        )
+    return order
+
+
+def _rank(
+    envelope: ConsumptionEnvelope,
+    profile_order: Mapping[str, int],
+) -> tuple[int, int, str]:
     if envelope.payload_type == "conflict_view":
-        return 0, envelope.envelope_id
+        return 0, 0, envelope.envelope_id
     claims = _claims(envelope)
     if envelope.freshness == "historical" or (
         claims and all(item.role in {"historical", "reference"} for item in claims)
     ):
-        return 50, envelope.envelope_id
-    return PROFILE_PRECEDENCE.get(envelope.profile_id, 45), envelope.envelope_id
+        # Historical/reference material is always below current material,
+        # regardless of the relative policy numbers chosen by the caller.
+        return 2, profile_order[envelope.profile_id], envelope.envelope_id
+    return 1, profile_order[envelope.profile_id], envelope.envelope_id
 
 
 class EvidenceComposer:
@@ -122,10 +155,26 @@ class EvidenceComposer:
             for item in adapter_values
         }
         source_by_id = {item.envelope_id: item for item in envelopes}
+        profile_order = _profile_order(
+            precedence_policy,
+            required_profiles={
+                *route_scope_by_profile_id,
+                *{
+                    item.profile_id
+                    for item in source_by_id.values()
+                    if item.payload_type != "conflict_view"
+                },
+            },
+        )
         selected: dict[str, ConsumptionEnvelope] = {}
         for adapter in adapter_values:
             for item in adapter.compose(
-                tuple(sorted(source_by_id.values(), key=_rank)),
+                tuple(
+                    sorted(
+                        source_by_id.values(),
+                        key=lambda value: _rank(value, profile_order),
+                    )
+                ),
                 precedence_policy,
             ):
                 if item.profile_id == adapter.profile.profile_id:
@@ -188,7 +237,10 @@ class EvidenceComposer:
                 and _normalized(item.claim.semantic_value) not in official_values
             ]
             if lens_conflicts:
-                authority = sorted(official, key=lambda item: _rank(item.envelope))[0]
+                authority = sorted(
+                    official,
+                    key=lambda item: _rank(item.envelope, profile_order),
+                )[0]
                 lower = sorted(lens_conflicts, key=lambda item: item.envelope.envelope_id)[0]
                 suppressed_envelope_ids.update(
                     item.envelope.envelope_id for item in lens_conflicts
@@ -226,7 +278,10 @@ class EvidenceComposer:
                 )
 
             if len(official_values) > 1:
-                ordered = sorted(official, key=lambda item: _rank(item.envelope))
+                ordered = sorted(
+                    official,
+                    key=lambda item: _rank(item.envelope, profile_order),
+                )
                 authority = ordered[0]
                 lower = next(
                     item
@@ -275,7 +330,12 @@ class EvidenceComposer:
         result.extend(generated)
         unique = {item.envelope_id: item for item in result}
         return CrossRouteComposition(
-            envelopes=tuple(sorted(unique.values(), key=_rank)),
+            envelopes=tuple(
+                sorted(
+                    unique.values(),
+                    key=lambda value: _rank(value, profile_order),
+                )
+            ),
             conflicts=tuple(conflicts),
             skipped=tuple(skipped),
         )
@@ -371,5 +431,4 @@ __all__ = [
     "CrossRouteComposition",
     "EvidenceComposer",
     "OFFICIAL_PROFILES",
-    "PROFILE_PRECEDENCE",
 ]

@@ -3,6 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
+from shared_context.contracts.identity import (
+    USER_ID_PATTERN,
+    normalize_user_id,
+)
 from shared_context.contracts.utils import stable_id
 
 from ..application.contracts import CheckpointDeclaration, ModeCommand
@@ -20,6 +24,8 @@ from ..domain.mode_instance import (
     ModeTargets,
     ProfessionalLensModePayload,
     PROFESSIONAL_LENS_FORBIDDEN_USES,
+    normalize_professional_lens_focus_identity as _focus_key,
+    professional_lens_focus_identity_is_valid,
 )
 from ..domain.verification_outcome import (
     VerificationOutcome,
@@ -49,10 +55,11 @@ from .shared import (
     selector_digest,
 )
 
-
 @dataclass(frozen=True)
 class _LensConsumptionTarget:
     subject_user_id: str
+    focus_mode: str
+    focus_identity: str
     allowed_uses: tuple[str, ...]
     activation_ref: str
     capability: str
@@ -88,25 +95,63 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
             (
                 item
                 for item in declaration.consumption_request.capabilities
-                if item in {"explain", "generate_from"}
+                if item in {
+                    "explain",
+                    "apply",
+                    "review_against",
+                    "generate_from",
+                }
             ),
             "",
         )
 
+    @staticmethod
+    def _one_shot_subjects(
+        declaration: CheckpointDeclaration,
+    ) -> tuple[str, ...]:
+        return tuple(
+            dict.fromkeys(
+                normalized
+                for raw in declaration.task_understanding.users
+                if (normalized := normalize_user_id(raw))
+                and USER_ID_PATTERN.fullmatch(normalized)
+            )
+        )
+
+    @classmethod
+    def _subjects_requiring_one_shot(
+        cls,
+        declaration: CheckpointDeclaration,
+        aggregate: Any,
+    ) -> tuple[str, ...]:
+        del aggregate
+        # Declaring ``team_methods`` means this Checkpoint requests a fresh,
+        # typed Route 3 lookup. Reusing a persistent Lens is represented by a
+        # dependency-free Checkpoint with focus_mode=none instead.
+        return cls._one_shot_subjects(declaration)
+
     def match(self, declaration: CheckpointDeclaration, aggregate: Any) -> MatchResult:
         commands = self._commands(declaration)
+        dependency_reasons = self.semantic_dependency_reasons(declaration)
+        one_shot_capability = self._one_shot_capability(declaration)
         one_shot = bool(
-            self._one_shot_capability(declaration)
-            and declaration.task_understanding.users
+            one_shot_capability
+            and dependency_reasons
+            and self._subjects_requiring_one_shot(
+                declaration, aggregate
+            )
         )
         resumable = declaration.checkpoint_type == "replan" and any(
             item.mode_kind == "professional_lens"
-            and item.state in {"paused", "dirty"}
+            and item.state in {"pending_delivery", "dirty"}
+            and isinstance(item.payload, ProfessionalLensModePayload)
+            and declaration.consumption_request.output_use
+            in item.payload.allowed_uses
             for item in getattr(aggregate, "mode_instances", ())
         )
         verify = declaration.checkpoint_type == "verify" and any(
             item.mode_kind == "professional_lens"
-            and item.state in {"active", "paused", "dirty"}
+            and item.state in {"active", "dirty"}
             for item in getattr(aggregate, "mode_instances", ())
         )
         verify_sweep_pending = (
@@ -127,7 +172,7 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
             ),
             ("explicit_mode_command",)
             if commands
-            else ("professional_lens_one_shot",)
+            else dependency_reasons + ("professional_lens_one_shot",)
             if one_shot
             else ("professional_lens_resume_revalidation",)
             if resumable
@@ -137,31 +182,88 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
         )
 
     @staticmethod
-    def _existing_modes(aggregate: Any, subject_user_id: str) -> tuple[ModeInstance, ...]:
+    def _existing_modes(
+        aggregate: Any,
+        subject_user_id: str,
+        focus_identity: str,
+    ) -> tuple[ModeInstance, ...]:
+        focus_key = _focus_key(focus_identity)
         return tuple(
             item
             for item in getattr(aggregate, "mode_instances", ())
             if item.mode_kind == "professional_lens"
             and isinstance(item.payload, ProfessionalLensModePayload)
             and item.payload.subject_user_id == subject_user_id
+            and _focus_key(item.payload.focus_identity) == focus_key
         )
 
     @staticmethod
-    def _question_type(declaration: CheckpointDeclaration) -> str:
+    def _question_types(
+        declaration: CheckpointDeclaration,
+    ) -> tuple[str, ...]:
         capabilities = set(declaration.consumption_request.capabilities)
-        target = declaration.consumption_request.output_target
-        if "review_against" in capabilities or "review" in target:
-            return "understand_judgment"
-        if "collabor" in target or "message" in target or "communication" in target:
-            return "collaborate_with"
-        return "apply_method"
+        target = declaration.consumption_request.output_target.casefold()
+        if (
+            declaration.consumption_request.mode_commands
+            or "activate_lens" in capabilities
+        ):
+            return (
+                "apply_method",
+                "understand_judgment",
+                "collaborate_with",
+                "interpret_expression",
+            )
+        if (
+            "collabor" in target
+            or "message" in target
+            or "communication" in target
+        ):
+            return (
+                "collaborate_with",
+                "understand_judgment",
+                "apply_method",
+                "interpret_expression",
+            )
+        if capabilities.intersection(
+            {"generate_from", "apply", "review_against"}
+        ):
+            return (
+                "apply_method",
+                "understand_judgment",
+                "collaborate_with",
+                "interpret_expression",
+            )
+        return (
+            "understand_judgment",
+            "interpret_expression",
+            "apply_method",
+            "collaborate_with",
+        )
 
     @staticmethod
     def _answer_claims(answer: Mapping[str, Any]) -> tuple[str, ...]:
         preferred = (
+            "core_meaning",
+            "decision_question",
+            "applicable_situation",
+            "situation",
+            "applicability",
+            "non_applicability",
+            "signal_priority",
+            "tradeoffs",
+            "exceptions",
             "steps",
+            "decision_points",
             "recommended_actions",
             "quality_gates",
+            "failure_modes",
+            "stopping_conditions",
+            "trigger_signals",
+            "collaboration_intent",
+            "recommended_responses",
+            "prohibited_responses",
+            "invalidation_conditions",
+            "boundaries",
             "question_ordering",
             "questions_to_ask",
             "interpretation",
@@ -185,14 +287,22 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
         return tuple(claims[:8])
 
     def _transition_only(
-        self, command: ModeCommand, aggregate: Any
+        self,
+        command: ModeCommand,
+        aggregate: Any,
+        *,
+        focus_identity: str,
     ) -> AdapterResult | None:
         if command.operation == "activate":
             return None
         target_state = "paused" if command.operation == "pause" else "closed"
         modes = tuple(
             item.transition(target_state)
-            for item in self._existing_modes(aggregate, command.subject_user_id)
+            for item in self._existing_modes(
+                aggregate,
+                command.subject_user_id,
+                focus_identity,
+            )
             if item.state != "closed"
         )
         return AdapterResult(
@@ -200,8 +310,13 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
             skipped=(
                 {
                     "route_scope": self.profile.route_scope,
-                    "reason": f"professional_lens_{target_state}",
+                    "reason": (
+                        f"professional_lens_{target_state}"
+                        if modes
+                        else "professional_lens_named_mode_not_found"
+                    ),
                     "subject_user_id": command.subject_user_id,
+                    "focus_identity": focus_identity,
                 },
             ),
             query_status="not_needed",
@@ -217,52 +332,72 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
         outcomes: list[VerificationOutcome] = []
         policy_signals = []
         advancements: list[VerificationSweepAdvance] = []
+        local_transition_count = 0
+        has_non_transition_command = False
         commands = self._commands(declaration)
-        explicitly_addressed = {item.subject_user_id for item in commands}
+        declared_focus = declaration.consumption_request.team_method_focus
         activations: list[_LensConsumptionTarget] = []
         for command in commands:
-            transitioned = self._transition_only(command, value.aggregate)
+            transitioned = self._transition_only(
+                command,
+                value.aggregate,
+                focus_identity=declared_focus.identity_value,
+            )
             if transitioned is not None:
+                local_transition_count += 1
                 all_modes.extend(transitioned.modes)
                 skipped.extend(transitioned.skipped)
                 continue
+            has_non_transition_command = True
             if not command.subject_user_id:
                 skipped.append({"route_scope": self.profile.route_scope, "reason": "professional_lens_subject_required"})
                 continue
             activations.append(
                 _LensConsumptionTarget(
                     subject_user_id=command.subject_user_id,
-                    allowed_uses=command.allowed_uses
-                    or ("plan", "review", "explanation"),
+                    focus_mode=declared_focus.focus_mode,
+                    focus_identity=declared_focus.identity_value,
+                    allowed_uses=command.allowed_uses,
                     activation_ref=command.activation_evidence_ref,
                     capability="activate_lens",
                     persistent=True,
                 )
             )
         one_shot_capability = self._one_shot_capability(declaration)
-        if one_shot_capability:
-            for subject_user_id in declaration.task_understanding.users:
+        if (
+            one_shot_capability
+            and declared_focus.focus_mode in {"broad", "named"}
+        ):
+            for subject_user_id in self._subjects_requiring_one_shot(
+                declaration, value.aggregate
+            ):
                 activations.append(
                     _LensConsumptionTarget(
                         subject_user_id=subject_user_id,
+                        focus_mode=declared_focus.focus_mode,
+                        focus_identity=declared_focus.identity_value,
                         allowed_uses=(one_shot_capability,),
                         activation_ref=declaration.request_id,
                         capability=one_shot_capability,
                         persistent=False,
                     )
                 )
-        if declaration.checkpoint_type in {"replan", "verify"}:
+        if not commands and declaration.checkpoint_type in {"replan", "verify"}:
             eligible_states = (
-                {"paused", "dirty"}
+                {"pending_delivery", "dirty"}
                 if declaration.checkpoint_type == "replan"
-                else {"active", "paused", "dirty"}
+                else {"active", "dirty"}
             )
             for mode in getattr(value.aggregate, "mode_instances", ()):
                 if (
                     mode.mode_kind != "professional_lens"
                     or mode.state not in eligible_states
                     or not isinstance(mode.payload, ProfessionalLensModePayload)
-                    or mode.payload.subject_user_id in explicitly_addressed
+                    or (
+                        declaration.checkpoint_type == "replan"
+                        and declaration.consumption_request.output_use
+                        not in mode.payload.allowed_uses
+                    )
                 ):
                     continue
                 bindings_by_id = {
@@ -285,6 +420,8 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
                 activations.append(
                     _LensConsumptionTarget(
                         subject_user_id=mode.payload.subject_user_id,
+                        focus_mode="named",
+                        focus_identity=mode.payload.focus_identity,
                         allowed_uses=mode.payload.allowed_uses,
                         activation_ref=activation_ref,
                         capability="activate_lens",
@@ -294,10 +431,11 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
                 )
 
         deduplicated_activations: list[_LensConsumptionTarget] = []
-        seen_activation_keys: set[tuple[str, str, bool]] = set()
+        seen_activation_keys: set[tuple[str, str, str, bool]] = set()
         for target in activations:
             key = (
                 target.subject_user_id,
+                _focus_key(target.focus_identity),
                 target.capability,
                 target.persistent,
             )
@@ -307,6 +445,7 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
                         "route_scope": self.profile.route_scope,
                         "reason": "professional_lens_activation_duplicate",
                         "subject_user_id": target.subject_user_id,
+                        "focus_identity": target.focus_identity,
                     }
                 )
                 continue
@@ -321,11 +460,11 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
             # batch.  Filter modes to that exact batch before applying the
             # Adapter read cap; otherwise unrelated earlier modes can consume
             # all slots and starve a dispatched selector indefinitely.
-            dispatched_subjects: set[str] = set()
+            dispatched_identities: set[tuple[str, str]] = set()
             for mode in value.aggregate.mode_instances:
                 if (
                     mode.mode_kind != "professional_lens"
-                    or mode.state == "closed"
+                    or mode.state not in {"active", "dirty"}
                     or not isinstance(
                         mode.payload, ProfessionalLensModePayload
                     )
@@ -341,11 +480,20 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
                     in value.verification_pending_target_keys
                     for binding_id in mode.evidence_binding_ids
                 ):
-                    dispatched_subjects.add(mode.payload.subject_user_id)
+                    dispatched_identities.add(
+                        (
+                            mode.payload.subject_user_id,
+                            _focus_key(mode.payload.focus_identity),
+                        )
+                    )
             deduplicated_activations = [
                 target
                 for target in deduplicated_activations
-                if target.subject_user_id in dispatched_subjects
+                if (
+                    target.subject_user_id,
+                    _focus_key(target.focus_identity),
+                )
+                in dispatched_identities
             ]
         read_limit = (
             self.profile.max_verification_exact_reads
@@ -360,6 +508,7 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
                     "route_scope": self.profile.route_scope,
                     "reason": "exact_read_budget_exceeded",
                     "subject_user_id": target.subject_user_id,
+                    "focus_identity": target.focus_identity,
                 }
             )
         if declaration.checkpoint_type == "verify" and overflow:
@@ -375,13 +524,19 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
             allowed_uses = target.allowed_uses
             activation_ref = target.activation_ref
             existing_mode = target.existing_mode
-            prior_modes = (
+            # A one-shot use has its own immutable evidence lifecycle.  It
+            # must never treat a persistent Lens Binding as its prior version,
+            # otherwise a different applicability scope could retire evidence
+            # still required by the active Mode.
+            prior_modes = () if not target.persistent else (
                 (existing_mode,)
                 if existing_mode is not None
                 else tuple(
                     item
                     for item in self._existing_modes(
-                        value.aggregate, subject_user_id
+                        value.aggregate,
+                        subject_user_id,
+                        target.focus_identity,
                     )
                     if item.state != "closed"
                 )
@@ -432,17 +587,43 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
                     continue
             result = self._handbook.consume(
                 subject_user_id=subject_user_id,
-                question_type=self._question_type(declaration),
+                question_types=self._question_types(declaration),
                 text=declaration.task_understanding.goal,
-                terms=tuple(
-                    dict.fromkeys(
-                        (*declaration.task_understanding.modules, *declaration.task_understanding.features)
-                    )
+                retrieval_query=(
+                    declared_focus.retrieval_query
+                    if target.focus_mode == "broad"
+                    else ""
                 ),
+                focus_mode=target.focus_mode,
+                focus_identity=target.focus_identity,
                 workspace_path=declaration.workspace_ref.workspace_path,
             )
             selected = result.get("selected_card", {})
             selected = dict(selected) if isinstance(selected, Mapping) else {}
+            selected_title = str(selected.get("title", "")).strip()
+            named_identity_matches = (
+                target.focus_mode != "named"
+                or (
+                    bool(selected_title)
+                    and _focus_key(selected_title)
+                    == _focus_key(target.focus_identity)
+                )
+            )
+            named_identity_conflicts = (
+                target.focus_mode == "named"
+                and bool(selected_title)
+                and not named_identity_matches
+            )
+            resolved_focus_identity = (
+                target.focus_identity
+                if target.focus_mode == "named"
+                else selected_title
+            )
+            resolved_focus_is_valid = bool(resolved_focus_identity) and (
+                professional_lens_focus_identity_is_valid(
+                    resolved_focus_identity
+                )
+            )
             selector_value = selected.get("handbook_read_selector", {})
             selector = dict(selector_value) if isinstance(selector_value, Mapping) else {}
             answer_value = result.get("answer", {})
@@ -464,6 +645,16 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
             if declaration.checkpoint_type == "verify" and selector_changed:
                 outcome = VerificationOutcome(
                     "unavailable", ("professional_lens.selector_changed",)
+                )
+            if named_identity_conflicts:
+                outcome = VerificationOutcome(
+                    "unavailable",
+                    ("professional_lens.named_identity_mismatch",),
+                )
+            if selected_title and not resolved_focus_is_valid:
+                outcome = VerificationOutcome(
+                    "unavailable",
+                    ("professional_lens.focus_identity_invalid",),
                 )
             exact_outcomes: list[VerificationOutcome] = []
             exact_failure: Mapping[str, Any] | None = None
@@ -513,6 +704,8 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
                 str(result.get("status", "")).casefold()
                 in AUTHORITATIVE_READ_STATUSES
                 and bool(selector and claim_texts)
+                and named_identity_matches
+                and resolved_focus_is_valid
                 and outcome.status != "blocked"
                 and exact_failure is None
             )
@@ -520,6 +713,15 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
                 reason = str(
                     (exact_failure or {}).get("reason")
                     or (exact_failure or {}).get("status")
+                    or (
+                        "professional_lens_named_identity_mismatch"
+                        if named_identity_conflicts
+                        else (
+                            "professional_lens_focus_identity_invalid"
+                            if selected_title and not resolved_focus_is_valid
+                            else ""
+                        )
+                    )
                     or result.get("reason")
                     or result.get("status")
                     or "handbook_exact_evidence_missing"
@@ -529,6 +731,7 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
                         "route_scope": self.profile.route_scope,
                         "reason": reason,
                         "subject_user_id": subject_user_id,
+                        "focus_identity": target.focus_identity,
                     }
                 )
                 permission_signal = authority_permission_signal(
@@ -548,9 +751,20 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
                         all_bindings.append(
                             binding.transition("invalid" if terminal else "dirty")
                         )
-                if existing_mode is not None:
+                for prior_mode in prior_modes:
+                    if prior_mode.state == "closed":
+                        continue
+                    next_state = (
+                        "closed"
+                        if terminal
+                        else "paused"
+                        if prior_mode.state == "paused"
+                        else "dirty"
+                    )
                     all_modes.append(
-                        existing_mode.transition("closed" if terminal else "dirty")
+                        prior_mode
+                        if prior_mode.state == next_state
+                        else prior_mode.transition(next_state)
                     )
                 if outcome.status == "blocked":
                     conflicts.append(
@@ -558,6 +772,7 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
                             "route_scope": self.profile.route_scope,
                             "reason": outcome.reasons[0],
                             "subject_user_id": subject_user_id,
+                            "focus_identity": target.focus_identity,
                         }
                     )
                 continue
@@ -603,7 +818,10 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
                     claim=claim,
                     role="reference",
                     boundaries=(
-                        f"这是 {subject_user_id} 已分享的方法投影，不是项目正式事实",
+                        (
+                            f"这是 {subject_user_id} 已分享的"
+                            f"“{resolved_focus_identity}”方法投影，不是项目正式事实"
+                        ),
                         "只可用于用户明确允许的输出用途",
                     ),
                     must_not_claim=(
@@ -643,6 +861,7 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
                         {
                             "task_id": declaration.task_id or declaration.request_id,
                             "subject": subject_user_id,
+                            "focus": _focus_key(resolved_focus_identity),
                             "selector": selector_digest(selector),
                             "activation": activation_ref,
                         }
@@ -660,9 +879,19 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
                     activation_source="explicit_user_request",
                     allowed_outputs=allowed_uses,
                     expires_on=("task_changed", "user_disabled", "permission_changed", "selector_stale"),
-                    state="active",
+                    # A future-only activation has established its selector
+                    # and authorization but has not delivered method claims
+                    # into the Agent window.  Keep that distinct from dirty
+                    # evidence so it cannot block formal completion.
+                    state=(
+                        "active"
+                        if declaration.consumption_request.output_use
+                        in allowed_uses
+                        else "pending_delivery"
+                    ),
                     payload=ProfessionalLensModePayload(
                         subject_user_id=subject_user_id,
+                        focus_identity=resolved_focus_identity,
                         allowed_uses=allowed_uses,
                     ),
                 )
@@ -670,6 +899,12 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
                 mode_id = ""
             payload = ProfessionalLensViewPayload(
                 subject_user_id=subject_user_id,
+                focus_identity=resolved_focus_identity,
+                use_contract_kind=(
+                    "persistent_output"
+                    if target.persistent
+                    else "one_shot_capability"
+                ),
                 allowed_uses=allowed_uses,
                 forbidden_uses=tuple(sorted(PROFESSIONAL_LENS_FORBIDDEN_USES)),
                 method_claims=claims,
@@ -697,11 +932,15 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
                 confidence="high",
                 applies_to=applies_to(declaration),
                 action_delta=(
-                    f"后续仅在 {', '.join(allowed_uses)} 中应用 {subject_user_id} 已分享的方法。"
+                    (
+                        f"后续仅在 {', '.join(allowed_uses)} 中应用 "
+                        f"{subject_user_id} 已分享的“{resolved_focus_identity}”。"
+                    )
                     if target.persistent
                     else (
                         f"仅在本次 {declaration.consumption_request.output_target} "
-                        f"的 {target.capability} 动作中使用 {subject_user_id} 已分享的方法。"
+                        f"的 {target.capability} 动作中使用 {subject_user_id} "
+                        f"已分享的“{resolved_focus_identity}”。"
                     )
                 ),
                 must_not_claim=tuple(
@@ -741,6 +980,13 @@ class UserProfessionalLensAdapter(BaseRouteAdapter):
                 and outcomes
                 and merge_verification_outcomes(outcomes).status == "passed"
                 else "consumed" if all_envelopes else "no_op"
+            ),
+            dependency_requirement=(
+                "not_required"
+                if local_transition_count
+                and not has_non_transition_command
+                and not activations
+                else "required"
             ),
             verification_outcome=(
                 merge_verification_outcomes(

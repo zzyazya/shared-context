@@ -7,7 +7,7 @@ from ..domain.receipts import ResumeReceipt
 from ..domain.task_aggregate import AssistTaskAggregate
 
 
-RESUME_CONTEXT_SCHEMA = "assist_resume_context.v2"
+RESUME_CONTEXT_SCHEMA = "assist_resume_context.v3"
 
 
 def build_resume_context(
@@ -18,10 +18,11 @@ def build_resume_context(
 ) -> dict[str, Any]:
     """Project a persisted Receipt into a bounded Agent-consumable view.
 
-    The view deliberately contains selectors and state references, never
-    source bodies, chat messages, hidden reasoning, or model-generated
-    transcript summaries.  Paused/dirty state is explicit so a resumed Agent
-    cannot silently reactivate a prior Mode or Cursor without revalidation.
+    The view deliberately contains bounded task state references, never exact
+    selectors, source bodies, chat messages, hidden reasoning, or
+    model-generated transcript summaries. Exact selectors stay inside the
+    local Receipt/Aggregate so a resumed Agent cannot mistake them for Assist
+    focus. Paused/dirty state is explicit and requires revalidation.
     """
 
     if context_kind not in {"resume", "handoff"}:
@@ -102,7 +103,6 @@ def build_resume_context(
         "remaining_items": list(receipt.remaining_items),
         "verification_summary": receipt.verification_summary,
         "verification_sweep": sweep,
-        "exact_selectors": [dict(item) for item in receipt.exact_selectors],
         "modes": modes,
         "application_cursors": cursors,
         "blockers": list(receipt.blockers),

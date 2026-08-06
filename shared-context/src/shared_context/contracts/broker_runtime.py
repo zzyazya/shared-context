@@ -10,6 +10,9 @@ from .assist_public_work import (
     WORK_VIEW_TOKEN_SCHEMA,
 )
 from .design_member import DESIGN_MEMBER_READ_CONTRACT_VERSION
+from .design_subject_resolution import (
+    DESIGN_SUBJECT_RESOLUTION_CONTRACT_VERSION,
+)
 from .generated_read import (
     CANONICAL_GENERATED_EXACT_READ_RESPONSE_VERSION,
 )
@@ -25,7 +28,7 @@ from .service_control import (
 
 BROKER_SERVICE_NAME = "shared-context-broker"
 BROKER_SERVICE_CONTRACT = "shared_context_broker_http.v1"
-BROKER_BUILD_CONTRACT = "shared_context_clean_cutover.v4"
+BROKER_BUILD_CONTRACT = "shared_context_clean_cutover.v5"
 BROKER_LLM_DOCTOR_CONTRACT = "central_llm_doctor.v1"
 
 # These are the contracts a Sidecar from this build can safely speak.  The
@@ -46,6 +49,9 @@ BROKER_SCHEMA_VERSIONS: dict[str, str] = {
         CANONICAL_GENERATED_EXACT_READ_RESPONSE_VERSION
     ),
     "design_artifact_members": "design_artifact_members.v2",
+    "design_subject_resolution": (
+        DESIGN_SUBJECT_RESOLUTION_CONTRACT_VERSION
+    ),
     "owner_read_capability": "owner_read_capability.v3",
     "authenticated_endpoints": "authenticated_endpoints.v3",
     "user_owner_sync": "user_owner_sync.v1",

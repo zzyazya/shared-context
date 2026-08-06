@@ -9,8 +9,12 @@ from ..contracts.broker_runtime import (
     BROKER_LLM_DOCTOR_LIVE_HTTP_TIMEOUT_SECONDS,
     BROKER_LLM_DOCTOR_STATIC_HTTP_TIMEOUT_SECONDS,
 )
+from ..contracts.design_subject_resolution import (
+    DESIGN_SUBJECT_RESOLUTION_REQUEST_SCHEMA,
+    validate_design_subject_resolution_response,
+)
 from ..contracts.governance import AuthenticatedPrincipal
-from ..contracts.http_client import get_json, post_json
+from ..contracts.http_client import current_request_budget, get_json, post_json
 from ..contracts.models import Identity, ProjectRecord, ReadResult, ResourceManifest
 from ..contracts.serde import manifest_from_dict, project_from_dict, read_result_from_dict
 from ..contracts.utils import make_id, to_plain
@@ -268,6 +272,37 @@ class HttpTeamBrokerClient:
             )
         except Exception as exc:
             return {"status": "broker_unavailable", "reason": f"{type(exc).__name__}:{exc}", "resources": []}
+
+    def resolve_design_subjects(
+        self,
+        identity: Identity,
+        workspace=None,
+        *,
+        subjects: tuple[str, ...],
+    ) -> dict[str, Any]:
+        try:
+            result = self._authenticated_post(
+                self.base_url + "/resources/design-subjects/resolve",
+                {
+                    "identity": to_plain(identity),
+                    "workspace": to_plain(workspace) if workspace else None,
+                    "request": {
+                        "schema": DESIGN_SUBJECT_RESOLUTION_REQUEST_SCHEMA,
+                        "subjects": list(subjects),
+                    },
+                },
+                token=self.token,
+            )
+            return validate_design_subject_resolution_response(
+                result,
+                expected_subjects=subjects,
+            )
+        except Exception as exc:
+            return {
+                "status": "broker_unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "retryable": True,
+            }
 
     def get_resource(
         self,
@@ -1009,9 +1044,21 @@ class HttpTeamBrokerClient:
         *,
         limit: int = 8,
     ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "query": query,
+            "limit": int(limit),
+        }
+        budget = current_request_budget()
+        if budget is not None:
+            remaining_ms = int(budget.remaining_seconds() * 1000)
+            if remaining_ms > 0:
+                # This is deliberately a relative budget.  Monotonic clocks
+                # are process-local and cannot be sent as an absolute broker
+                # deadline.
+                payload["remaining_budget_ms"] = min(remaining_ms, 120_000)
         return self._authenticated_post(
             self.base_url + "/user-handbook/search",
-            {"query": query, "limit": int(limit)},
+            payload,
         )
 
     def read_user_handbook_card(self, request_payload: dict[str, Any]) -> dict[str, Any]:
@@ -1080,6 +1127,17 @@ class DisabledTeamClient:
 
     def search_resources(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {"status": "central_not_configured", "reason": "central_broker_url_required", "resources": []}
+
+    def resolve_design_subjects(
+        self,
+        *_args: Any,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        return {
+            "status": "central_not_configured",
+            "reason": "central_broker_url_required",
+            "retryable": False,
+        }
 
     def get_resource(self, *_args: Any, **_kwargs: Any) -> ResourceManifest | None:
         return None

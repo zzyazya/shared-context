@@ -19,7 +19,7 @@ EVIDENCE_GRAPH_SCHEMA = "assist_source_evidence_graph.v1"
 CATALOG_SNAPSHOT_SCHEMA = "assist_catalog_snapshot.v1"
 CATALOG_PROPOSAL_SCHEMA = "assist_catalog_proposal.v1"
 COMPOSITION_REQUEST_SCHEMA = "assist_work_catalog_composition.v1"
-COMPOSITION_RESULT_SCHEMA = "assist_work_catalog_composition_result.v1"
+COMPOSITION_RESULT_SCHEMA = "assist_work_catalog_composition_result.v2"
 
 HANDLE_KINDS = frozenset(
     {

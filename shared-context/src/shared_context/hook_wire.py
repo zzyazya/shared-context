@@ -6,8 +6,6 @@ from .agent_identity import canonical_agent_name
 NATIVE_HOOK_WIRE_SCHEMA = "assist_native_hook_wire.v1"
 NATIVE_HOOK_WIRE_RESULT_SCHEMA = "assist_native_hook_wire_result.v1"
 MAX_HOOK_NATIVE_PAYLOAD_BYTES = 1024 * 1024
-MAX_HOOK_RESPONSE_BYTES = 128 * 1024
-DEFAULT_HOOK_IPC_TIMEOUT_SECONDS = 0.35
 
 HOST_TURN_START_EVENT_KEYS = {
     "cursor": frozenset({"beforesubmitprompt"}),
@@ -55,11 +53,6 @@ OBSERVABLE_EVENT_KEYS = {
     "elicitationresult",
     "filechanged",
 }.union(SESSION_END_EVENT_KEYS)
-HOOK_LIFECYCLE_PATHS = {
-    "turn_start": "/assist/turn-start",
-    "observable_event": "/assist/event",
-    "stop": "/assist/stop",
-}
 NATIVE_HOOK_WIRE_FIELDS = {
     "schema",
     "agent_name",

@@ -46,7 +46,7 @@ from ...ports.task_store import (
 )
 
 
-ASSIST_RUNTIME_SCHEMA_VERSION = "assist_runtime_local.v9"
+ASSIST_RUNTIME_SCHEMA_VERSION = "assist_runtime_local.v13"
 ASSIST_RUNTIME_TABLES = frozenset(
     {
         "schema_meta",

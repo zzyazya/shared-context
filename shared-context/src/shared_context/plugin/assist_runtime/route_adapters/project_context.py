@@ -190,12 +190,13 @@ class ProjectContextAdapter(BaseRouteAdapter):
         return f"按「{title}」的 {len(guidance.steps)} 个步骤约束当前实现。"
 
     def match(self, declaration: CheckpointDeclaration, aggregate: Any) -> MatchResult:
-        needs = PROJECT_CONTEXT_NEEDS.intersection(declaration.context_needs)
-        entity_signal = bool(
-            declaration.task_understanding.files
-            or declaration.task_understanding.modules
-            or declaration.task_understanding.features
+        closed_need_match = self.allows_closed_need_match(declaration)
+        needs = (
+            PROJECT_CONTEXT_NEEDS.intersection(declaration.context_needs)
+            if closed_need_match
+            else frozenset()
         )
+        dependency_reasons = self.semantic_dependency_reasons(declaration)
         verify_bindings = declaration.checkpoint_type == "verify" and any(
             item.route_scope == self.profile.route_scope
             and item.state in {"valid", "dirty"}
@@ -218,16 +219,23 @@ class ProjectContextAdapter(BaseRouteAdapter):
             item.route_scope == self.profile.route_scope and item.state == "dirty"
             for item in aggregate.context_lease.bindings
         )
-        matched = verify_bindings or verify_sweep_pending or resumable_guard or dirty_bindings or (
-            declaration.checkpoint_type != "verify" and (bool(needs) or entity_signal)
+        matched = (
+            verify_bindings
+            or verify_sweep_pending
+            or resumable_guard
+            or dirty_bindings
+            or (
+                declaration.checkpoint_type != "verify"
+                and (bool(needs) or bool(dependency_reasons))
+            )
         )
         return MatchResult(
             matched,
             tuple(sorted(needs))
-            or (("completion_revalidation",) if verify_bindings else ())
-            or (("guard_resume_revalidation",) if resumable_guard else ())
-            or (("dirty_binding_revalidation",) if dirty_bindings else ())
-            or (("task_entities_present",) if entity_signal else ()),
+            + dependency_reasons
+            + (("completion_revalidation",) if verify_bindings else ())
+            + (("guard_resume_revalidation",) if resumable_guard else ())
+            + (("dirty_binding_revalidation",) if dirty_bindings else ()),
         )
 
     def consume(self, value: AdapterInput) -> AdapterResult:

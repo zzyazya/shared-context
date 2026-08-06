@@ -338,7 +338,42 @@ Handbook 消费的默认产品不是“把卡片原文展示出来”，而是�
 | `apply_method` | 可执行步骤、分支、质量门、失败处理、停止条件，以及依赖组件的 exact selector/缺失状态。 |
 | `collaborate_with` | 当前话术或行为信号代表的协作意图、推荐响应、不应采取的动作和失效条件。 |
 
-使用端通过 `consume_user_handbook_tool` 一次完成权限过滤搜索、exact selector 读取和 intent-specific 投影。结果只返回对应的含义、信号、动作、步骤、边界与澄清问题，不返回整张 Markdown，也不读取原始聊天 evidence。`search_user_handbook_tool + read_user_handbook_card_tool` 仍保留给候选浏览、诊断和渐进式精确读取。
+这四项是 Handbook 数据面的 query intent。使用端顶层 Consumption capability 与其不是一一同名映射，而是由 Adapter 根据当前交付目标选择一个有界的 intent 组合：
+
+| Consumption capability | 生命周期与结果 |
+|---|---|
+| `explain` | 一次性解释术语、判断、方法或协作约定。 |
+| `apply` | 一次性把成员方法落实到当前计划或实现。 |
+| `review_against` | 一次性依据成员方法检查当前方案、代码或沟通材料。 |
+| `generate_from` | 一次性生成 Checklist、模板或其它派生产物。 |
+| `activate_lens` | 仅在用户明确要求跨后续回合持续使用时建立任务级 Professional Lens。 |
+
+前四项形成一次性 Evidence Binding 和 Consumption Envelope，不创建 Mode；`activate_lens` 必须与唯一合法的 Professional Lens `activate` command 同时出现。Route 3 使用端把完整任务解释与 Handbook 检索输入分开，并在每个 Checkpoint 提交一个闭合对象。以下是一次合法的 `broad` 查询：
+
+```json
+{
+  "schema": "assist_team_method_focus.v3",
+  "focus_mode": "broad",
+  "identity_value": "",
+  "retrieval_query": "Review 清单：目标覆盖、证据与结论对应、安全回退"
+}
+```
+
+每个涉及 Route 3 的 Checkpoint 只处理一个具体成员和一个 focus：
+
+| focus mode | 使用语义 |
+|---|---|
+| `none` | 本轮不发起新的 Route 3 查询，或只复用 Aggregate 中已经绑定且对当前用途有效的 Lens；`identity_value / retrieval_query` 都必须为空。 |
+| `broad` | 用户需要某位具体成员已分享的方法、判断、术语或协作建议，但没有点名具体 Handbook 项；只允许一次性消费，`identity_value` 必须为空，`retrieval_query` 必须是非空、紧凑的实际 Artifact、Decision 或 Checklist 主题。 |
+| `named` | 用户明确点名一个正式方法卡标题；`identity_value` 只保留该逐字标题并存在于当前 goal，`retrieval_query` 必须为空。 |
+
+`broad.retrieval_query` 只描述用户真正要处理的产物、决策或清单主题，不携带成员 ID、“已分享的方法”、一次性/不扮演/不改代码等元约束。中央召回只能使用该字段；完整 goal 继续保存任务目标与安全边界，并在 Exact Card 闭合后用于解释卡片怎样服务当前交付，禁止在 query 缺失或无候选时回退为检索词。无法形成非空紧凑主题时必须 fail closed，不能用完整 goal 猜测。
+
+`named` 只以 `identity_value` 定位候选，且该值必须来自用户明确给出的正式卡片标题；完整 goal 同样只用于解释 Exact Card 如何服务当前问题。候选正式 title 经 NFKC、空白归一化和 casefold 后必须与 identity 精确相等；没有精确 title 就返回 unresolved，不能读取或应用相似卡。普通引号、任务标题、Work Package、Design、模块、Feature 和输出名称都不能自动生成方法身份；不存在引号扫描或其它补词 fallback。
+
+`broad` 永远不能创建持久状态。Professional Lens 的 `activate / pause / close` 都必须使用 `named` 精确定位；其中 activate 声明新的 `team_methods` 依赖，pause / close 只做本地精确状态转换，不发起新查询。同一成员可以同时拥有多个 Lens，唯一身份为 `(member, normalized focus)`，因此关闭方法 A 不会关闭方法 B。内部持久 payload / Consumption view 只有 `professional_lens_mode_payload.v2 / professional_lens_view.v3`；Agent 交付只使用 `assist_professional_lens.v3 / assist_active_mode.v3 / assist_mode_update.v2`，并始终保留 focus。
+
+使用端通过 Handbook 专用消费入口一次完成权限过滤搜索、精确 title 闭合、exact selector 读取和 intent-specific 投影。结果只返回对应的含义、信号、动作、步骤、边界与澄清问题，不返回整张 Markdown，也不读取原始聊天 evidence。候选搜索与 exact read 工具仍只服务显式浏览、诊断和渐进读取，不能成为 typed focus 未闭合时的绕行路径。
 
 每张正式卡在建索引前必须生成至少一个自然的 `future_use_question`。问题必须像同事真实会问的话，而不是为了让卡片通过而拼出的“某人如何看待某个项目细节”。搜索 rerank 优先考虑问题匹配、人物差异和行动增量，项目来源词只能作为弱证据。
 
@@ -359,7 +394,7 @@ Handbook 消费的默认产品不是“把卡片原文展示出来”，而是�
 - “Route 1 为什么监听长时静默事件？”
 - “当前跨 Agent 任务提取链路如何实现？”
 
-它们应交给 Route 2 的设计对象、当前摘要和演进正文。Route 3 只有在用户明确询问 owner 的稳定判断方式时，才返回已经跨项目抽象的人物 Lens/Method。
+它们应交给 Route 2 的设计对象、当前摘要和演进正文。只有当前解释或动作明确依赖某个具体 owner 已分享、可迁移的方法、术语、判断或协作约定时，Route 3 才参与。
 
 如果没有足够 owner-specific 证据，必须返回 unknown 和缺失信息，不能用通用知识、项目设计稿或别人的画像补答案。
 
@@ -382,7 +417,7 @@ Handbook 消费的默认产品不是“把卡片原文展示出来”，而是�
 - 中央 Design / User canonical 长内容请求默认允许 180 秒；Proposal 审计记录每次 attempt duration、最近错误和完成/失败时间，避免只看到 `TimeoutError` 而不知道实际等待多久；
 - 本机卡片正文、Generated revision / Manifest、中央 Proposal 和中央 Decision 共用文本质量门；不可逆乱码、非法控制字符和 surrogate 不得进入 Handbook 正文或索引；
 - 中央 Provider 不可用、超时、非法模型响应和模型生成正文质量错误始终保持 durable retryable，并使用有上限指数退避；确定性的 Proposal schema、权限、身份或状态错误才 terminal。Schema 冲突、无效 JSON 或中央拒绝不能静默当作“没有画像”；HTTP 状态、URL 错误类型、strict length / content filter / refusal 等只记录无正文的稳定 detail code，不再全部压成 `provider unavailable`；
-- 中央最终卡片正文 hash 等于当前 write head 时绑定现有 exact revision，只刷新 evidence / binding metadata、Manifest、catalog / feed 与 Handbook 投影，不制造同正文 revision；
+- 中央最终卡片正文 hash 等于当前 write head 时，默认绑定现有 exact revision，只刷新 evidence / binding metadata、Manifest、catalog / feed 与 Handbook 投影，不制造同正文 revision；但如果策略明确判定不可变的结构化语义材料发生变化（例如 Method Component 的 exact target、版本或替代契约升级），即使正文 hash 不变，也必须创建 metadata-only exact revision，不能被正文哈希短路吞掉；
 - Route 3 的中央同步只有在所有 Generated Proposal 已取得终态且没有 terminal failure 时才 `converged`；pending、failed 或缺失 Generated 收敛事实都必须显式返回；
 - `distill_enabled=false`、没有新材料和整批安全过滤为空属于正常 no-op，不重试 LLM。
 
@@ -419,7 +454,8 @@ Handbook 消费的默认产品不是“把卡片原文展示出来”，而是�
 - [x] 中央合并从“近重复文本归并”升级为 Route 归属复核、跨项目人物抽象和人物增量复核。
 - [x] 近义候选匹配除 label / semantic terms 外，加入未来问题语义重叠；重复证据更新既有候选，不按新标题分叉。
 - [ ] 清理或重新治理当前 canonical 卡：项目方案卡移回 Route 2，人物卡按新结构重新生成；Demo 数据直接 reset 后重建，不做迁移兼容。
-- [x] 使用端支持 `interpret_expression / understand_judgment / apply_method / collaborate_with` 的解释型返回，而不只是搜索并展开卡片正文。
+- [x] 使用端以 `interpret_expression / understand_judgment / apply_method / collaborate_with` 提供有界 Handbook 投影；`assist_team_method_focus.v3` 已 clean cutover 为单成员、单 focus：`none` 的 identity/query 都为空，`broad` 以非空紧凑 `retrieval_query` 做一次性消费，`named` 只保留用户明确给出的正式标题且 query 为空；完整 goal 不作为检索 fallback，持久 `activate / pause / close` 只接受 `named`。
+- [x] Professional Lens 身份已收敛为 `(member, normalized focus)`，同成员多 Lens 可并存；内部只使用 `professional_lens_mode_payload.v2 / professional_lens_view.v3`，Agent 只接收 `assist_professional_lens.v3 / assist_active_mode.v3 / assist_mode_update.v2`，不存在焦点列表、引号扫描或旧 schema 读取路径。对应 Assist Store / Runtime contract 为 v13 / v14。
 
 下一次 `reset_all -> install_or_update -> 重新启用项目` 后，以中央 canonical 卡和真实查询共同验收：
 

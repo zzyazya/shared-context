@@ -14,6 +14,9 @@ from shared_context.central.public_project_work import (
     PublicProjectWorkService,
     PublicProjectWorkStaleError,
 )
+from shared_context.contracts.assist_public_work import (
+    ASSIST_PUBLIC_PROJECT_WORK_DELTA_RESPONSE_SCHEMA,
+)
 from shared_context.contracts.governance import (
     AuthenticatedPrincipal,
     GovernedScopeDirectory,
@@ -25,6 +28,8 @@ from shared_context.contracts.public_project_work import (
     PublicProjectWorkContractError,
 )
 from shared_context.contracts.utils import sha256_text
+from shared_context.mcp.server import validate_mcp_tool_arguments
+from shared_context.mcp.surface import CONSUMER_MCP_TOOL_NAMES
 from shared_context.plugin.public_project_work_progress.models import (
     coerce_background_snapshot,
 )
@@ -350,13 +355,15 @@ def test_assist_conditional_query_returns_bounded_focus_closure(
         principal(MAINTAINER_ID),
         PROJECT_ID,
         query="this text is ignored for an explicit focus closure",
-        limit=3,
+        max_total_items=3,
+        result_extent="bounded",
         focus={
             "workstream_ids": [],
             "feature_ids": [],
             "work_package_ids": [work_package_id],
         },
         known_work_view_token=None,
+        baseline_mode="establish",
     )
 
     assert first["status"] == "changed"
@@ -369,13 +376,15 @@ def test_assist_conditional_query_returns_bounded_focus_closure(
         principal(MAINTAINER_ID),
         PROJECT_ID,
         query="query changes do not alter explicit focus mode",
-        limit=3,
+        max_total_items=3,
+        result_extent="bounded",
         focus={
             "workstream_ids": [],
             "feature_ids": [],
             "work_package_ids": [work_package_id],
         },
         known_work_view_token=first["work_view_token"],
+        baseline_mode="recheck",
     )
     assert second["status"] == "not_modified"
     assert second["relevant_work_items"] == []
@@ -465,17 +474,20 @@ def test_assist_focus_v2_expands_workstream_feature_and_dependency_closures(
         principal(MAINTAINER_ID),
         PROJECT_ID,
         query="ignored explicit focus text",
-        limit=8,
+        max_total_items=8,
+        result_extent="bounded",
         focus={
             "workstream_ids": [workstream_id],
             "feature_ids": [],
             "work_package_ids": [],
         },
         known_work_view_token=None,
+        baseline_mode="establish",
     )
     assert stream_view["schema_version"] == (
-        "assist_public_project_work_delta_response.v3"
+        ASSIST_PUBLIC_PROJECT_WORK_DELTA_RESPONSE_SCHEMA
     )
+    assert stream_view["query_closure"] == {}
     assert stream_view["focus_closure"]["workstream_ids"] == [workstream_id]
     assert feature_id in stream_view["focus_closure"]["feature_ids"]
     assert main_package_id in stream_view["focus_closure"]["work_package_ids"]
@@ -563,13 +575,15 @@ def test_assist_focus_v2_expands_workstream_feature_and_dependency_closures(
         principal(MAINTAINER_ID),
         PROJECT_ID,
         query="also ignored",
-        limit=8,
+        max_total_items=8,
+        result_extent="bounded",
         focus={
             "workstream_ids": [],
             "feature_ids": [feature_id],
             "work_package_ids": [],
         },
         known_work_view_token=None,
+        baseline_mode="establish",
     )
     assert feature_view["focus_closure"]["feature_ids"] == [feature_id]
     assert main_package_id in feature_view["focus_closure"]["work_package_ids"]
@@ -581,13 +595,15 @@ def test_assist_focus_v2_expands_workstream_feature_and_dependency_closures(
         principal(MAINTAINER_ID),
         PROJECT_ID,
         query="query text still ignored",
-        limit=8,
+        max_total_items=8,
+        result_extent="bounded",
         focus={
             "workstream_ids": [],
             "feature_ids": [feature_id],
             "work_package_ids": [],
         },
         known_work_view_token=feature_view["work_view_token"],
+        baseline_mode="recheck",
     )
     assert same["status"] == "not_modified"
     assert same["relevant_work_items"] == []
@@ -722,6 +738,104 @@ def test_business_permissions_and_participation_preview_are_closed(
     )
     assert replaying_old_preview["status"] == "conflict"
     assert replaying_old_preview["reason"] == "participation_preview_stale"
+
+
+def test_default_consumer_surface_closes_existing_work_package_write_handoff(
+    application_system: dict[str, Any],
+) -> None:
+    enabled = set(CONSUMER_MCP_TOOL_NAMES)
+    assert {
+        "get_public_project_work_context_tool",
+        "read_public_project_work_item_tool",
+        "submit_public_project_work_contribution_tool",
+        "submit_public_project_work_verification_tool",
+    }.issubset(enabled)
+
+    maintainer: LocalSidecar = application_system["maintainer_sidecar"]
+    tester: LocalSidecar = application_system["tester_sidecar"]
+    workspace_path = str(application_system["workspace_root"])
+    catalog_receipt = maintainer.apply_public_project_work_catalog(
+        workspace_path=workspace_path,
+        expected_catalog_revision=0,
+        confirmed_by_user=True,
+        **full_demo_business_catalog(),
+    )
+    assert catalog_receipt["status"] == "committed"
+
+    context = maintainer.get_public_project_work_context(
+        workspace_path=workspace_path,
+        query="工作包 1.1",
+        limit=20,
+    )
+    queried_item = next(
+        item
+        for item in context["relevant_work_items"]
+        if item["object_kind"] == "work_package"
+        and item["compact"]["title"] == "工作包 1.1"
+    )
+    queried_target = dict(queried_item["submission_target_selector"])
+    exact = maintainer.read_public_project_work_item(
+        selector=queried_item["exact_selector"],
+        workspace_path=workspace_path,
+        operation="summary",
+        query="",
+    )
+    assert exact["status"] == "readable_now"
+    assert exact["submission_target_selector"] == queried_target
+    assert exact["verification_revision"] == 0
+
+    contribution_arguments = {
+        "workspace_path": workspace_path,
+        "submission_target_selector": queried_target,
+        "progress_delta": "实现已完成，等待独立验证。",
+        "next_actions": ["执行正式验证。"],
+        "completion_claim": True,
+    }
+    validate_mcp_tool_arguments(
+        "submit_public_project_work_contribution_tool",
+        contribution_arguments,
+    )
+    contribution = maintainer.submit_public_project_work_contribution(
+        **contribution_arguments
+    )
+    assert contribution["status"] == "committed"
+
+    check_results = [
+        {
+            "check_id": check_id,
+            "result": "passed",
+            "summary": "已通过。",
+        }
+        for check_id in (
+            "implementation-complete",
+            "tests-pass",
+            "acceptance-confirmed",
+        )
+    ]
+    verification_arguments = {
+        "workspace_path": workspace_path,
+        "action": "attest",
+        "submission_target_selector": exact[
+            "submission_target_selector"
+        ],
+        "expected_verification_revision": exact["verification_revision"],
+        "delivery_subject_selector": {
+            "subject_kind": "commit",
+            "subject_id": "consumer-surface-handoff",
+            "subject_revision": "1",
+            "subject_digest": sha256_text("consumer-surface-handoff"),
+            "source_system": "git",
+        },
+        "check_results": check_results,
+    }
+    validate_mcp_tool_arguments(
+        "submit_public_project_work_verification_tool",
+        verification_arguments,
+    )
+    verification = tester.submit_public_project_work_verification(
+        **verification_arguments
+    )
+    assert verification["status"] == "committed"
 
 
 def test_listened_conversation_progress_reaches_owner_query_and_exact_note(
@@ -1019,6 +1133,10 @@ def test_listened_conversation_progress_reaches_owner_query_and_exact_note(
         "observed_stage_ids": ["verification"],
         "blocked_reason_types": ["reported_blocker"],
         "blocking_dependency_ids": [],
+        "has_progress_observation": True,
+        "has_reported_blocker": True,
+        "declared_dependencies": [],
+        "blocking_dependencies": [],
     }
     assert "字段校验和非法缓存重抽已经实现" in owner_item["compact"][
         "latest_progress"
@@ -1027,12 +1145,31 @@ def test_listened_conversation_progress_reaches_owner_query_and_exact_note(
     assert "由负责人查询中央任务进度" in owner_item["compact"][
         "next_action"
     ]
-    assert owner_context["query_summary"]["work_package_delivery_counts"][
+    assert owner_context["query_summary"]["work_package_progress_counts"][
         "implementation_reported_complete"
     ] == 1
-    assert owner_context["query_summary"]["work_package_delivery_counts"][
+    assert owner_context["query_summary"]["work_package_progress_counts"][
         "verification_pending_after_completion_claim"
     ] == 1
+    feature_summary = owner_context["query_summary"]["feature_summaries"][0]
+    completed_items = feature_summary["notable_work_packages"][
+        "implementation_reported_complete"
+    ]
+    assert [item["work_package_id"] for item in completed_items] == [
+        target["work_package_id"]
+    ]
+    assert "字段校验和非法缓存重抽已经实现" in completed_items[0][
+        "latest_progress"
+    ]
+    assert feature_summary["notable_work_packages"]["reported_blocker"][0][
+        "current_blocker"
+    ] == "MCP 服务尚未重启，真实运行态验收未完成。"
+    assert owner_context["query_summary"]["observation_coverage"]["covers"] == (
+        "central_accepted_route4_facts"
+    )
+    assert owner_context["query_summary"]["observation_coverage"][
+        "current_active_windows_fully_observed"
+    ] == "unknown"
     assert owner_context["status_semantics"][
         "missing_verification_does_not_mean_not_implemented"
     ] is True

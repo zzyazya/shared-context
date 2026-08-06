@@ -5,8 +5,8 @@ from typing import Any, Callable, Mapping, Protocol
 
 from ....contracts.utils import make_id, now_iso, sha256_text
 from .alignment import CatalogAligner, CatalogProposal
+from .delivery import project_composition_result
 from .contracts import (
-    COMPOSITION_RESULT_SCHEMA,
     AuthorizedSourceHandle,
     CatalogSnapshot,
     ComposerContractError,
@@ -355,6 +355,7 @@ class WorkCatalogComposerService:
             decision_queue=queue,
             validation_summary=validation_summary,
             application_business_args=application_business_args,
+            snapshot=snapshot,
         )
         session = {
             "session_schema": COMPOSITION_SESSION_SCHEMA,
@@ -423,6 +424,22 @@ class WorkCatalogComposerService:
             )
         revision = request.expected_composition_revision + 1
         updated_at = self._clock()
+        discard_validation_summary = {
+            "valid": False,
+            "status": "discarded",
+            "reason": "composition_discarded_by_request",
+            "compiled_change_count": 0,
+            "dry_run_receipt_digest": "",
+            "source_count": 0,
+            "resolved_source_count": 0,
+            "source_failure_count": 0,
+            "evidence_fact_count": 0,
+            "excluded_fact_count": 0,
+            "blocking_decision_count": 0,
+            "decision_count": 0,
+            "business_change_count": 0,
+            "answered_decision_ids": [],
+        }
         result = _result(
             session_id=request.composition_session_id,
             revision=revision,
@@ -431,23 +448,9 @@ class WorkCatalogComposerService:
             source_failures=[],
             proposal={},
             decision_queue=(),
-            validation_summary={
-                "valid": False,
-                "status": "discarded",
-                "reason": "composition_discarded_by_request",
-                "compiled_change_count": 0,
-                "dry_run_receipt_digest": "",
-                "source_count": 0,
-                "resolved_source_count": 0,
-                "source_failure_count": 0,
-                "evidence_fact_count": 0,
-                "excluded_fact_count": 0,
-                "blocking_decision_count": 0,
-                "decision_count": 0,
-                "business_change_count": 0,
-                "answered_decision_ids": [],
-            },
+            validation_summary=discard_validation_summary,
             application_business_args=None,
+            snapshot=None,
         )
         session = {
             "session_schema": COMPOSITION_SESSION_SCHEMA,
@@ -464,7 +467,7 @@ class WorkCatalogComposerService:
             "catalog_pointer": {},
             "proposal": {},
             "decision_queue": [],
-            "validation_summary": result["validation_summary"],
+            "validation_summary": discard_validation_summary,
             "application_business_args": None,
             "created_at": str(previous["created_at"]),
             "updated_at": updated_at,
@@ -594,24 +597,25 @@ def _result(
     decision_queue: tuple[DecisionItem, ...] | list[DecisionItem],
     validation_summary: dict[str, Any],
     application_business_args: dict[str, Any] | None,
+    snapshot: CatalogSnapshot | None,
 ) -> dict[str, Any]:
-    return {
-        "schema": COMPOSITION_RESULT_SCHEMA,
-        "composition_session_id": session_id,
-        "composition_revision": revision,
-        "status": status,
-        "source_receipts": source_receipts,
-        "source_failures": source_failures,
-        "proposal": proposal,
-        "decision_queue": [item.to_dict() for item in decision_queue],
-        "validation_summary": validation_summary,
-        "application_business_args": application_business_args,
-        "boundaries": [
-            "proposal_is_local_and_non_authoritative",
-            "catalog_not_modified",
-            "user_confirmation_required_before_existing_catalog_apply",
-        ],
-    }
+    return project_composition_result(
+        status=status,
+        session_id=session_id,
+        revision=revision,
+        proposal=proposal,
+        decisions=tuple(decision_queue),
+        validation_summary=validation_summary,
+        application_business_args=application_business_args,
+        source_count=int(validation_summary.get("source_count", len(source_receipts))),
+        resolved_source_count=int(
+            validation_summary.get("resolved_source_count", len(source_receipts))
+        ),
+        source_failure_count=int(
+            validation_summary.get("source_failure_count", len(source_failures))
+        ),
+        snapshot=snapshot,
+    )
 
 
 def _merge_handles(

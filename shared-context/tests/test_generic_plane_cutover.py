@@ -195,6 +195,7 @@ def test_legacy_generic_file_projection_has_no_publish_revoke_or_read_path(
     assert revoked == expected
     assert read["status"] == "needs_permission"
     assert read["reason"] == "artifact_registry_command_required"
+    assert "design_identity_projection" not in read
 
 
 @pytest.mark.parametrize(

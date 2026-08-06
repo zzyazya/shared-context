@@ -105,9 +105,9 @@ def test_required_signal_bypasses_user_silence_but_exact_repeat_is_deduped() -> 
 
 def test_optional_visibility_is_suppressed_without_removing_agent_context() -> None:
     envelope = SimpleNamespace(
-        profile_id="design_decision.v1",
-        envelope_id="envelope_design_1",
-        action_delta="应用当前设计约束",
+        profile_id="project_context.v1",
+        envelope_id="envelope_rule_1",
+        action_delta="应用当前项目规则",
     )
     decision = _decision(
         intervention="suggest",
@@ -121,9 +121,34 @@ def test_optional_visibility_is_suppressed_without_removing_agent_context() -> N
     )
     assert result.delivery == "suppressed"
     assert result.required is False
-    assert result.notice_items[0].notice_kind == "design_delta"
+    assert result.notice_items[0].notice_kind == "project_context_delta"
     assert decision.envelopes == (envelope,)
     assert policy.delivery_mode == "critical_only"
+
+
+@pytest.mark.parametrize("capability", ("explain", "apply", "compare"))
+def test_initial_design_consumption_is_not_mislabeled_as_design_delta(
+    capability: str,
+) -> None:
+    envelope = SimpleNamespace(
+        profile_id="design_decision.v1",
+        envelope_id=f"envelope_design_{capability}",
+        capability=capability,
+        action_delta="使用已治理的设计事实完成当前动作",
+    )
+
+    result, policy = NotificationPolicy().decide(
+        _decision(
+            intervention="suggest",
+            user_message="已取得与当前动作有关的设计上下文。",
+            envelopes=(envelope,),
+        ),
+        TaskAttentionPolicy.default(),
+        observed_at=NOW,
+    )
+
+    assert result == NotificationDecision.none()
+    assert policy == TaskAttentionPolicy.default()
 
 
 def test_silent_load_has_no_user_notification_opportunity() -> None:

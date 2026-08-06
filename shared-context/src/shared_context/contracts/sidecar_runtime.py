@@ -54,20 +54,24 @@ SIDECAR_SCHEMA_VERSIONS: dict[str, str] = {
     "authenticated_endpoints": "authenticated_endpoints.v3",
     "user_owner_sync": "user_owner_sync.v1",
     "public_project_work_progress": "public_project_work_progress_local.v1",
-    "assist_runtime": "assist_runtime_local.v9",
-    "assist_task_aggregate": "assist_task_aggregate.v6",
-    "assist_evidence_binding": "assist_evidence_binding.v4",
-    "assist_binding_applicability_scope": "assist_binding_applicability_scope.v1",
+    "assist_runtime": "assist_runtime_local.v14",
+    "assist_task_aggregate": "assist_task_aggregate.v8",
+    "assist_evidence_binding": "assist_evidence_binding.v6",
+    "assist_evidence_subject_coverage": "assist_evidence_subject_coverage.v2",
+    "assist_binding_applicability_scope": "assist_binding_applicability_scope.v2",
     "assist_binding_source_applicability": "assist_binding_source_applicability.v1",
-    "assist_context_lease": "assist_context_lease.v3",
+    "assist_context_lease": "assist_context_lease.v5",
     "hook_governance_ingress": "hook_governance_ingress.v5",
     "assist_composer_source_authority": "assist_composer_source_authority.v3",
     "assist_catalog_composition_store": "assist_catalog_composition_store.v3",
     "assist_native_hook_wire": "assist_native_hook_wire.v1",
     "assist_native_hook_wire_result": "assist_native_hook_wire_result.v1",
     "assist_host_capability": "assist_host_capability.v2",
-    "assist_checkpoint": "assist_checkpoint.v2",
-    "assist_checkpoint_result": "assist_checkpoint_result.v3",
+    "assist_checkpoint": "assist_checkpoint.v6",
+    "assist_team_method_focus": "assist_team_method_focus.v3",
+    "assist_required_subject": "assist_required_subject.v1",
+    "assist_checkpoint_result": "assist_checkpoint_result.v5",
+    "assist_interaction_guidance": "assist_interaction_guidance.v1",
     "assist_task_attention_command": "assist_task_attention_command.v1",
     "assist_task_attention_result": "assist_task_attention_result.v1",
     "assist_work_catalog_source_collection": (
@@ -78,7 +82,7 @@ SIDECAR_SCHEMA_VERSIONS: dict[str, str] = {
     ),
     "assist_work_catalog_composition": "assist_work_catalog_composition.v1",
     "assist_work_catalog_composition_result": (
-        "assist_work_catalog_composition_result.v1"
+        "assist_work_catalog_composition_result.v2"
     ),
     "assist_public_project_work_delta_request": (
         ASSIST_PUBLIC_PROJECT_WORK_DELTA_REQUEST_SCHEMA

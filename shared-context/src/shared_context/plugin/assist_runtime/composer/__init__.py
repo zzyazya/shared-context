@@ -54,6 +54,7 @@ from .service import (
     ExistingProgressCatalogCompiler,
     WorkCatalogComposerService,
 )
+from .delivery import CATALOG_DELIVERY_SCHEMA, project_composition_result
 from .store import (
     CompositionSessionStore,
     CompositionStoreConflict,
@@ -63,6 +64,7 @@ from .store import (
 __all__ = [
     "AUTHORIZED_SOURCE_HANDLE_SCHEMA",
     "CATALOG_SNAPSHOT_SCHEMA",
+    "CATALOG_DELIVERY_SCHEMA",
     "COMPOSITION_REQUEST_SCHEMA",
     "COMPOSITION_RESULT_SCHEMA",
     "COMPOSITION_SESSION_SCHEMA",
@@ -104,6 +106,7 @@ __all__ = [
     "SourceResolverRegistry",
     "StructuredEvidenceFactExtractor",
     "WorkCatalogComposerService",
+    "project_composition_result",
     "WorkFact",
     "WorkFactExtractorPort",
     "canonical_json",

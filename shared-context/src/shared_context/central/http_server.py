@@ -21,6 +21,9 @@ from ..contracts.broker_runtime import (
 from ..contracts.assist_public_work import (
     ASSIST_PUBLIC_PROJECT_WORK_DELTA_REQUEST_SCHEMA,
 )
+from ..contracts.design_subject_resolution import (
+    validate_design_subject_resolution_request,
+)
 from ..contracts.governance import (
     AuthenticatedPrincipal,
     EndpointCredentialError,
@@ -54,6 +57,7 @@ from ..contracts.service_control import (
 from ..contracts.utils import now_iso, sha256_text, to_plain
 from .broker import TeamBroker, is_artifact_registry_resource_id
 from .control_plane import CentralGovernanceControlPlane
+from .design_subject_resolution import resolve_design_subjects
 from .generated_assets import (
     GeneratedAssetAuthorizationError,
     GeneratedAssetConflictError,
@@ -478,7 +482,8 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 principal,
                 str(payload["project_id"]),
                 query=str(payload["query"]),
-                limit=int(payload["limit"]),
+                max_total_items=int(payload["max_total_items"]),
+                result_extent=str(payload["result_extent"]),
                 page_size=int(payload["page_size"]),
                 focus=dict(payload["focus"]),
                 known_work_view_token=(
@@ -491,6 +496,8 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                     if isinstance(payload["continuation"], Mapping)
                     else None
                 ),
+                analysis_kind=str(payload["analysis_kind"]),
+                baseline_mode=str(payload["baseline_mode"]),
             )
         if path == "/public-project-work/catalog/apply":
             require_closed_public_project_work_http_payload(
@@ -769,7 +776,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
         if path == "/user-handbook/search":
             require_closed_handbook_http_payload(
                 payload,
-                allowed_fields={"query", "limit"},
+                allowed_fields={"query", "limit", "remaining_budget_ms"},
                 operation="search",
             )
             handbook_query = handbook_query_from_payload(payload.get("query"))
@@ -778,6 +785,9 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 principal,
                 handbook_query,
                 limit=handbook_positive_int_from_payload(payload, "limit", 8),
+                remaining_budget_ms=handbook_remaining_budget_ms_from_payload(
+                    payload
+                ),
             )
         if path == "/user-handbook/read-exact":
             require_closed_handbook_http_payload(
@@ -1097,6 +1107,26 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             return broker.revoke_resource(
                 payload["resource_id"],
                 identity_for_principal(principal),
+            )
+        if path == "/resources/design-subjects/resolve":
+            subjects = validate_design_subject_resolution_request(
+                payload.get("request", {})
+            )
+            _workspace, required_project_scope_refs = governed_search_context(
+                principal,
+                payload.get("workspace"),
+                "workspace",
+            )
+            return resolve_design_subjects(
+                artifact_registry=governance.artifact_registry,
+                generated_repository=governance.generated_repository,
+                artifact_principal=governance.artifact_principal(
+                    principal,
+                    "search",
+                ),
+                generated_principal=principal,
+                subjects=subjects,
+                required_governed_scope_refs=required_project_scope_refs,
             )
         if path == "/resources/search":
             query_value = payload.get("query", "")
@@ -2817,14 +2847,14 @@ def require_closed_public_project_work_http_payload(
     """Reject transport drift before any Progress service can write state."""
 
     contracts: dict[str, tuple[set[str], set[str]]] = {
-        "context": (
-            {
-                "project_id",
-                "query",
-                "limit",
-                "filters",
-                "cursor",
-                "selector",
+            "context": (
+                {
+                    "project_id",
+                    "query",
+                    "limit",
+                    "filters",
+                    "cursor",
+                    "selector",
                 "operation",
                 "start_line",
                 "line_count",
@@ -2836,21 +2866,27 @@ def require_closed_public_project_work_http_payload(
                 "schema_version",
                 "project_id",
                 "query",
-                "limit",
+                "max_total_items",
+                "result_extent",
                 "page_size",
                 "focus",
                 "known_work_view_token",
                 "continuation",
+                "analysis_kind",
+                "baseline_mode",
             },
             {
                 "schema_version",
                 "project_id",
                 "query",
-                "limit",
+                "max_total_items",
+                "result_extent",
                 "page_size",
                 "focus",
                 "known_work_view_token",
                 "continuation",
+                "analysis_kind",
+                "baseline_mode",
             },
         ),
         "catalog_apply": ({"transaction"}, {"transaction"}),
@@ -2930,14 +2966,19 @@ def require_closed_public_project_work_http_payload(
             raise ValueError(
                 "assist_public_project_work_delta_query_string_required"
             )
-        limit = payload.get("limit")
-        if isinstance(limit, bool) or not isinstance(limit, int):
+        max_total_items = payload.get("max_total_items")
+        if isinstance(max_total_items, bool) or not isinstance(max_total_items, int):
             raise ValueError(
-                "assist_public_project_work_delta_limit_integer_required"
+                "assist_public_project_work_delta_max_total_items_integer_required"
             )
-        if not 1 <= int(limit) <= 16:
+        result_extent = payload.get("result_extent")
+        if (
+            result_extent not in {"bounded", "exhaustive"}
+            or not 1 <= int(max_total_items) <= 256
+            or (result_extent == "bounded" and int(max_total_items) > 16)
+        ):
             raise ValueError(
-                "assist_public_project_work_delta_limit_range_invalid"
+                "assist_public_project_work_delta_extent_invalid"
             )
         page_size = payload.get("page_size")
         if isinstance(page_size, bool) or not isinstance(page_size, int):
@@ -2974,6 +3015,25 @@ def require_closed_public_project_work_http_payload(
         if continuation is not None and not isinstance(continuation, Mapping):
             raise ValueError(
                 "assist_public_project_work_delta_continuation_object_required"
+            )
+        if payload.get("analysis_kind") not in {"none", "priority_entry"}:
+            raise ValueError(
+                "assist_public_project_work_delta_analysis_kind_invalid"
+            )
+        baseline_mode = payload.get("baseline_mode")
+        if baseline_mode not in {"establish", "recheck"}:
+            raise ValueError(
+                "assist_public_project_work_delta_baseline_mode_invalid"
+            )
+        if baseline_mode == "establish" and (
+            known_token is not None or continuation is not None
+        ):
+            raise ValueError(
+                "assist_public_project_work_delta_establish_state_invalid"
+            )
+        if baseline_mode == "recheck" and known_token is None:
+            raise ValueError(
+                "assist_public_project_work_delta_recheck_token_required"
             )
         return
 
@@ -3349,6 +3409,23 @@ def handbook_positive_int_from_payload(
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"handbook_{field}_positive_integer_required")
     return value
+
+
+def handbook_remaining_budget_ms_from_payload(
+    payload: Mapping[str, Any],
+) -> int | None:
+    """Validate optional caller budget metadata for bounded Handbook rerank."""
+
+    if "remaining_budget_ms" not in payload:
+        return None
+    value = payload.get("remaining_budget_ms")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 1 <= int(value) <= 120_000
+    ):
+        raise ValueError("handbook_remaining_budget_ms_invalid")
+    return int(value)
 
 
 def central_fast_maintenance_poll_seconds() -> int:

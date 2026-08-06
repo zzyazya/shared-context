@@ -13,7 +13,10 @@ from typing import Any, Callable, Iterable, Mapping
 from shared_context.contracts.utils import make_id, now_iso, sha256_text, stable_id
 
 from ..domain._validation import AssistDomainError
-from ..domain.application_cursor import VerificationSweepCursorPayload
+from ..domain.application_cursor import (
+    PublicWorkPulseCursorPayload,
+    VerificationSweepCursorPayload,
+)
 from ..domain.consumption_envelope import (
     ConflictViewPayload,
     ConsumptionEnvelope,
@@ -23,6 +26,12 @@ from ..domain.consumption_envelope import (
 )
 from ..domain.evidence_binding import EvidenceBinding
 from ..domain.ledger import LedgerEntry
+from ..domain.interaction_guidance import InteractionGuidance
+from ..domain.mode_instance import (
+    ModeInstance,
+    ProfessionalLensModePayload,
+    normalize_professional_lens_focus_identity as _focus_key,
+)
 from ..domain.notification_decision import NotificationDecision
 from ..domain.receipts import MutationSummary, ResumeReceipt, UsageReceipt
 from ..domain.task_aggregate import AssistTaskAggregate
@@ -35,32 +44,56 @@ from ..ports.task_store import (
     MutationRequest,
     TaskAggregateStore,
 )
+from ..profiles.consumption_profiles import DESIGN_DECISION_PROFILE
 from .attention_contracts import TaskAttentionCommand
+from .agent_delivery import (
+    project_active_mode,
+    project_agent_diagnostics,
+    project_consumption_envelope,
+    project_mode_update,
+)
 from .consumption_kernel import ConsumptionKernel, KernelDecision
 from .contracts import CheckpointDeclaration
+from .delivery_policy import envelope_is_agent_deliverable
+from .interaction_guidance import (
+    CHECKPOINT_RESULT_SCHEMA,
+    InteractionGuidanceComposer,
+    checkpoint_terminal_result,
+)
 from .notification_policy import NotificationPolicy
 from .resume_context import build_resume_context
 from .task_scope import declaration_entity_fingerprint
 
 
-CHECKPOINT_RESULT_SCHEMA = "assist_checkpoint_result.v3"
 ATTENTION_CONTROL_RESULT_SCHEMA = "assist_task_attention_result.v1"
-CHECKPOINT_DIRECTIVE_SCHEMA = "assist_checkpoint_directive.v1"
+CHECKPOINT_DIRECTIVE_SCHEMA = "assist_checkpoint_directive.v2"
 HOOK_EVENT_SCHEMA = "assist_hook_event.v1"
 ASSIST_MAINTENANCE_RESULT_SCHEMA = "assist_maintenance_result.v1"
 DEFAULT_CHECKPOINT_GUARD_TIMEOUT_SECONDS = 6.0
+_DESIGN_PROFILE_ID = "design_decision.v1"
+_DESIGN_ROUTE_SCOPE = "design_thinking"
+_DESIGN_CONFLICT_MAX_BINDINGS = DESIGN_DECISION_PROFILE.max_exact_reads
 CHECKPOINT_INSTRUCTIONS = {
     "plan": (
         "在形成计划或第一次实质动作前调用 assist_checkpoint_tool，"
         "提交基于完整窗口的结构化 Context Declaration；不要提交思维链。"
+        "没有 Hook Ticket 但当前动作可能依赖项目特有、跨窗口或权威治理"
+        "上下文时，使用空任务身份主动建立 plan。"
+        "取得结果后结合完整窗口遵守 interaction_guidance：服务用户目标、"
+        "不要原样转发 payload，表现形式由 Agent 自主决定。"
     ),
     "replan": (
         "检测到可能影响当前任务的变化；继续实质动作前调用 "
         "assist_checkpoint_tool 重新声明受影响部分；不要提交思维链。"
+        "取得结果后结合完整窗口遵守 interaction_guidance，不要原样转发"
+        " payload，表现形式由 Agent 自主决定。"
     ),
     "verify": (
-        "在给出任务完成结论前调用 assist_checkpoint_tool，"
+        "仅在准备声称实现、修改、评审执行或其它交付动作已经完成时"
+        "调用 assist_checkpoint_tool；只读回答结束不属于完成声明。"
         "提交可验证的完成声明和验证依据；不要提交思维链。"
+        "取得结果后结合完整窗口遵守 interaction_guidance，不要原样转发"
+        " payload，表现形式由 Agent 自主决定。"
     ),
 }
 
@@ -72,7 +105,6 @@ def _canonical_json(value: Any) -> str:
         sort_keys=True,
         separators=(",", ":"),
     )
-
 
 def _opaque(value: Any, prefix: str, seed: str) -> str:
     selected = str(value or "").strip()
@@ -257,6 +289,28 @@ class AssistOrchestrator:
             raise AssistIdempotencyConflict(request_id)
         return dict(receipt.summary.result_payload)
 
+    def _checkpoint_replay(
+        self,
+        request_id: str,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        result = self._replay(request_id, payload)
+        if result is None:
+            return None
+        if result.get("schema") != CHECKPOINT_RESULT_SCHEMA:
+            raise AssistDomainError("assist_checkpoint_result_schema_invalid")
+        guidance = result.get("interaction_guidance")
+        if not isinstance(guidance, Mapping):
+            raise AssistDomainError(
+                "assist_checkpoint_interaction_guidance_required"
+            )
+        InteractionGuidance.from_dict(guidance)
+        if "agent_instruction" in result:
+            raise AssistDomainError(
+                "assist_checkpoint_legacy_agent_instruction_forbidden"
+            )
+        return result
+
     def _replay_hook(
         self,
         request_id: str,
@@ -342,43 +396,33 @@ class AssistOrchestrator:
         )
 
     @staticmethod
-    def _completion_check_required(
-        declaration: CheckpointDeclaration,
-        decision: KernelDecision,
-    ) -> bool:
-        if declaration.checkpoint_type == "verify":
-            return False
-        return bool(
-            any(item.usable for item in decision.lease.bindings)
-            or any(
-                item.state in {"active", "dirty", "paused"}
-                for item in decision.modes
-            )
-            or any(
-                item.state in {"active", "dirty", "paused"}
-                for item in decision.cursors
-            )
-        )
-
-    @staticmethod
     def _next_pending_checkpoint(
         declaration: CheckpointDeclaration,
         decision: KernelDecision,
     ) -> str:
-        if any(
+        no_progress = not decision.envelopes and any(
+            str(item.get("reason", ""))
+            in {
+                "no_work_delta",
+                "no_work_action_delta",
+                "public_work_traversal_did_not_advance",
+            }
+            for item in decision.skipped
+        )
+        if not no_progress and any(
             item.state == "dirty"
-            and getattr(item.payload, "continuation", None) is not None
+            and isinstance(item.payload, PublicWorkPulseCursorPayload)
+            and item.payload.traversal is not None
+            and item.payload.traversal.state == "reading"
             for item in decision.cursors
         ):
             return "replan"
         if declaration.checkpoint_type != "verify":
-            return (
-                "verify"
-                if AssistOrchestrator._completion_check_required(
-                    declaration, decision
-                )
-                else ""
-            )
+            # The Agent owns completion intent because only it has the full
+            # window.  A successful plan/replan must not turn the end of a
+            # read-only answer into a Completion Gate.  The clean Ticket stays
+            # valid for a later Agent-initiated verify with non-empty claims.
+            return ""
         status = decision.verification_outcome.status
         if status == "passed":
             return ""
@@ -442,6 +486,14 @@ class AssistOrchestrator:
             item.binding_id: item for item in decision.lease.bindings
         }
         for envelope in decision.envelopes:
+            if not envelope_is_agent_deliverable(
+                envelope, declaration
+            ):
+                # This persistent Lens read establishes or revalidates Mode
+                # state, but the current deliverable is outside its explicit
+                # output-use authorization.  It is not an Agent delivery and
+                # therefore must not become a consumption Ledger entry.
+                continue
             for binding_id in envelope.evidence_binding_ids:
                 binding = binding_by_id[binding_id]
                 refs = AssistOrchestrator._claim_refs(envelope, binding)
@@ -477,6 +529,9 @@ class AssistOrchestrator:
                             evidence_claim_ref=claim_ref,
                             consumption_capability=envelope.capability,
                             output_target=envelope.output_target,
+                            output_use=(
+                                declaration.consumption_request.output_use
+                            ),
                             action_delta=envelope.action_delta,
                             usage_boundary=boundaries,
                             delivered_at=delivered_at,
@@ -485,54 +540,156 @@ class AssistOrchestrator:
         return tuple(entries)
 
     @staticmethod
-    def _agent_instruction(decision: KernelDecision, checkpoint_type: str) -> str:
-        if any(
-            str(item.get("conflict_type", ""))
-            == "conflict_context_budget_exceeded"
-            for item in decision.conflicts
+    def _design_claim_binding_refs(
+        envelope: ConsumptionEnvelope,
+        bindings: tuple[EvidenceBinding, ...],
+        ledger: tuple[LedgerEntry, ...],
+    ) -> dict[str, tuple[str, ...]]:
+        """Return only exact, current Design claim-to-Binding deliveries."""
+
+        if (
+            envelope.profile_id != _DESIGN_PROFILE_ID
+            or envelope.freshness != "current"
+            or not isinstance(envelope.payload, EvidenceClaimsPayload)
         ):
-            return (
-                "当前上下文预算不足以完整披露正式冲突事实；"
-                "不要继续当前动作或要求用户盲选，请提高 max_context_tokens 后重试。"
+            return {}
+        claims = {
+            item.evidence_claim_ref: item
+            for item in envelope.payload.claims
+            if item.role == "must_follow"
+        }
+        if not claims:
+            return {}
+        binding_by_id = {item.binding_id: item for item in bindings}
+        refs_by_claim: dict[str, list[str]] = {}
+        for entry in ledger:
+            if (
+                entry.evidence_claim_ref not in claims
+                or entry.evidence_binding_id not in envelope.evidence_binding_ids
+            ):
+                continue
+            binding = binding_by_id.get(entry.evidence_binding_id)
+            if (
+                binding is None
+                or binding.route_scope != _DESIGN_ROUTE_SCOPE
+                or binding.usage_role != "must_follow"
+                or binding.state != "valid"
+            ):
+                continue
+            refs_by_claim.setdefault(entry.evidence_claim_ref, []).append(
+                entry.evidence_binding_id
             )
-        intervention = str(
-            getattr(getattr(decision, "intervention", None), "intervention", "")
-        )
-        requires_direction = intervention == "ask_user" or any(
-            str(item.get("resolution_required", "user_direction"))
-            == "user_direction"
-            for item in decision.conflicts
-        )
-        if requires_direction:
-            return "先向用户披露正式冲突和影响，再等待用户选择；不要静默覆盖任一事实。"
-        deltas = [item.action_delta for item in decision.envelopes]
+        result: dict[str, tuple[str, ...]] = {}
+        for claim_ref, values in refs_by_claim.items():
+            refs = tuple(dict.fromkeys(values))
+            if len(refs) != 1:
+                raise AssistDomainError(
+                    "assist_agent_design_claim_binding_ambiguous"
+                )
+            result[claim_ref] = refs
+        return result
+
+    def _validate_reported_conflict_provenance(
+        self,
+        declaration: CheckpointDeclaration,
+        aggregate: AssistTaskAggregate,
+    ) -> None:
+        """Require every Agent conflict handle to be a prior Design delivery."""
+
+        if not declaration.reported_conflicts:
+            return
+        requested = {
+            (
+                item.authoritative_binding_id,
+                item.authoritative_evidence_claim_ref,
+            )
+            for item in declaration.reported_conflicts
+        }
+        binding_by_id = {
+            item.binding_id: item for item in aggregate.context_lease.bindings
+        }
         if any(
-            str(item.get("resolution_required", ""))
-            == "automatic_precedence"
-            for item in decision.conflicts
+            (binding := binding_by_id.get(binding_id)) is None
+            or binding.route_scope != _DESIGN_ROUTE_SCOPE
+            or binding.usage_role != "must_follow"
+            or binding.state not in {"valid", "dirty"}
+            for binding_id, _claim_ref in requested
         ):
-            prefix = "已按正式事实优先规则停用本轮冲突 Lens；继续当前动作："
-            return prefix + "；".join(deltas)
-        if not deltas:
-            binding_states = {item.state for item in decision.lease.bindings}
-            if "dirty" in binding_states:
-                return (
-                    "现有 Evidence Binding 正等待复核；复核完成前不得将其视为已覆盖，"
-                    "也不得继续依赖对应证据。"
+            raise AssistDomainError(
+                "assist_reported_conflict_provenance_invalid"
+            )
+        if len({binding_id for binding_id, _claim_ref in requested}) > (
+            _DESIGN_CONFLICT_MAX_BINDINGS
+        ):
+            raise AssistDomainError(
+                "assist_reported_conflict_revalidation_budget_exceeded"
+            )
+
+        remaining = set(requested)
+        after_sequence = 0
+        while remaining and after_sequence < aggregate.ledger_watermark:
+            page = self.store.list_ledger(
+                aggregate.task_id,
+                aggregate.task_generation,
+                after_sequence=after_sequence,
+                limit=512,
+            )
+            if not page:
+                break
+            for entry in page:
+                remaining.discard(
+                    (
+                        entry.evidence_binding_id,
+                        entry.evidence_claim_ref,
+                    )
                 )
-            if "valid" in binding_states:
-                return (
-                    "现有有效 Evidence Binding 仅可在原权限与生命周期边界内复用；"
-                    "本轮没有需要重复注入的新上下文。"
-                )
-            if binding_states:
-                return (
-                    "原 Evidence Binding 已失效或关闭，不得继续依赖；"
-                    "本轮没有形成新的授权上下文。"
-                )
-            return "当前没有形成足以改变动作的授权上下文，继续当前任务即可。"
-        prefix = "完成声明前" if checkpoint_type == "verify" else "当前动作中"
-        return prefix + "；".join(deltas)
+            next_sequence = max(item.ledger_sequence for item in page)
+            if next_sequence <= after_sequence:
+                break
+            after_sequence = next_sequence
+        if remaining:
+            raise AssistDomainError(
+                "assist_reported_conflict_provenance_invalid"
+            )
+
+    @staticmethod
+    def _validate_reported_conflict_delivery(
+        declaration: CheckpointDeclaration,
+        decision: KernelDecision,
+    ) -> None:
+        """Fail closed unless every accepted report was freshly revalidated."""
+
+        if not declaration.reported_conflicts:
+            return
+        required = {
+            (
+                item.authoritative_binding_id,
+                item.authoritative_evidence_claim_ref,
+                item.conflict_type,
+                item.conflict_key,
+                item.current_fact.content_digest,
+            )
+            for item in declaration.reported_conflicts
+        }
+        delivered: set[tuple[str, str, str, str, str]] = set()
+        for envelope in decision.envelopes:
+            if not isinstance(envelope.payload, ConflictViewPayload):
+                continue
+            for binding_id in envelope.evidence_binding_ids:
+                for conflict in envelope.payload.conflicts:
+                    delivered.add(
+                        (
+                            binding_id,
+                            conflict.authoritative_fact.evidence_claim_ref,
+                            conflict.conflict_type,
+                            conflict.conflict_key,
+                            conflict.current_fact.content_digest,
+                        )
+                    )
+        if not required.issubset(delivered):
+            raise AssistDomainError(
+                "assist_reported_conflict_revalidation_incomplete"
+            )
 
     def _checkpoint_result(
         self,
@@ -542,13 +699,66 @@ class AssistOrchestrator:
         notification_decision: NotificationDecision,
         *,
         decision_id: str,
+        ledger: tuple[LedgerEntry, ...],
+        prior_mode_instances: tuple[ModeInstance, ...],
         resume_context: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        application_views = [
-            item.payload.to_dict()
+        # A persistent Lens may be established or revalidated while the
+        # current deliverable is outside its allowed output uses.  Keep that
+        # maintenance evidence inside the Kernel and out of both Agent
+        # delivery and interaction guidance.  Formal verification is always
+        # outside the Lens boundary by contract.
+        delivery_envelopes = tuple(
+            item
             for item in decision.envelopes
-            if item.payload_type == "work_application_view"
-        ]
+            if envelope_is_agent_deliverable(item, declaration)
+        )
+        active_delivery_modes = tuple(
+            item
+            for item in decision.modes
+            if item.state == "active"
+            and (
+                not isinstance(item.payload, ProfessionalLensModePayload)
+                or declaration.consumption_request.output_use
+                in item.payload.allowed_uses
+            )
+        )
+        prior_modes_by_id = {
+            item.mode_instance_id: item for item in prior_mode_instances
+        }
+        changed_modes = tuple(
+            item
+            for item in decision.modes
+            if prior_modes_by_id.get(item.mode_instance_id) != item
+        )
+        expected_states = {
+            "activate": frozenset({"pending_delivery", "active", "dirty"}),
+            "pause": frozenset({"paused"}),
+            "close": frozenset({"closed"}),
+        }
+        mode_updates: list[tuple[ModeInstance, str]] = []
+        for command in declaration.consumption_request.mode_commands:
+            command_focus_key = _focus_key(
+                declaration.consumption_request.team_method_focus.identity_value
+            )
+            candidates = tuple(
+                item
+                for item in changed_modes
+                if item.mode_kind == "professional_lens"
+                and isinstance(item.payload, ProfessionalLensModePayload)
+                and item.payload.subject_user_id == command.subject_user_id
+                and _focus_key(item.payload.focus_identity) == command_focus_key
+                and item.state in expected_states[command.operation]
+            )
+            if len(candidates) > 1:
+                raise AssistDomainError("assist_mode_update_ambiguous")
+            if candidates:
+                mode_updates.append((candidates[0], command.operation))
+        delivery_decision = replace(
+            decision,
+            envelopes=delivery_envelopes,
+            modes=active_delivery_modes,
+        )
         completion_required = bool(aggregate.pending_checkpoint)
         next_nonce = self._directive_nonce(
             aggregate.task_id,
@@ -557,8 +767,21 @@ class AssistOrchestrator:
         )
         has_public_work_continuation = any(
             item.state == "dirty"
-            and getattr(item.payload, "continuation", None) is not None
+            and isinstance(item.payload, PublicWorkPulseCursorPayload)
+            and item.payload.traversal is not None
+            and item.payload.traversal.state == "reading"
             for item in decision.cursors
+        )
+        public_work_traversal = next(
+            (
+                item.payload.traversal
+                for item in decision.cursors
+                if item.state == "dirty"
+                and isinstance(item.payload, PublicWorkPulseCursorPayload)
+                and item.payload.traversal is not None
+                and item.payload.traversal.state == "reading"
+            ),
+            None,
         )
         has_verification_continuation = bool(
             aggregate.pending_checkpoint == "verify"
@@ -571,30 +794,14 @@ class AssistOrchestrator:
                 for item in decision.cursors
             )
         )
-        agent_instruction = self._agent_instruction(
-            decision, declaration.checkpoint_type
+        interaction_guidance = InteractionGuidanceComposer.compose(
+            declaration,
+            delivery_decision,
+            notification_decision,
+            resume_context=resume_context,
+            has_public_work_continuation=has_public_work_continuation,
+            has_verification_continuation=has_verification_continuation,
         )
-        if resume_context is not None:
-            agent_instruction = (
-                "先按 resume_context 恢复已验证状态、剩余项与复核条件；"
-                "paused/dirty Mode 或 Cursor 必须复核后才能使用。"
-                + agent_instruction
-            )
-        if has_public_work_continuation:
-            agent_instruction = (
-                "Route 4 权威工作视图仍有后续页；不要等待偶然 Hook，"
-                "请立即使用 next_checkpoint_directive 和新 assist_ticket "
-                "提交 checkpoint_type=replan，完成有界续读后再继续。"
-                + agent_instruction
-            )
-        elif has_verification_continuation:
-            agent_instruction = (
-                "权威证据全集尚未完成有界复核；请立即携带响应中的新 "
-                "assist_ticket Ticket/nonce 与 next_checkpoint_directive，"
-                "继续提交 checkpoint_type=verify；在全集完成前不要给出"
-                "完成结论。"
-                + agent_instruction
-            )
         return {
             "schema": CHECKPOINT_RESULT_SCHEMA,
             "status": "ok",
@@ -606,42 +813,80 @@ class AssistOrchestrator:
             "lease_status": decision.lease_status,
             "intervention": decision.intervention.intervention,
             "notification_decision": notification_decision.to_dict(),
+            "interaction_guidance": interaction_guidance.to_dict(),
             "consumption_envelopes": [
-                item.to_dict() for item in decision.envelopes
+                project_consumption_envelope(
+                    item,
+                    claim_binding_refs=self._design_claim_binding_refs(
+                        item,
+                        decision.lease.bindings,
+                        ledger,
+                    ),
+                )
+                for item in delivery_envelopes
             ],
             "active_modes": [
-                item.to_dict()
-                for item in decision.modes
-                if item.state in {"active", "dirty", "paused"}
+                project_active_mode(item)
+                for item in active_delivery_modes
             ],
-            "application_views": application_views,
+            "mode_updates": [
+                project_mode_update(
+                    item,
+                    operation=operation,
+                    output_use=(
+                        declaration.consumption_request.output_use
+                    ),
+                )
+                for item, operation in mode_updates
+            ],
             "recheck_conditions": list(decision.recheck_conditions),
             "completion_check_required": completion_required,
             "verification_outcome": decision.verification_outcome.to_dict(),
-            "conflicts": list(decision.conflicts),
-            "skipped": list(decision.skipped),
+            "conflicts": project_agent_diagnostics(decision.conflicts),
+            "skipped": project_agent_diagnostics(decision.skipped),
             "query_statuses": list(decision.query_statuses),
             "resume_context": (
                 None if resume_context is None else dict(resume_context)
             ),
-            "agent_instruction": agent_instruction,
             "next_checkpoint_directive": (
                 {
                     "schema": CHECKPOINT_DIRECTIVE_SCHEMA,
                     "directive_nonce": next_nonce,
                     "checkpoint_required": True,
                     "checkpoint_type": aggregate.pending_checkpoint,
+                    "reason": (
+                        "public_work_match_traversal_pending"
+                        if has_public_work_continuation
+                        else "verification_continuation_pending"
+                        if has_verification_continuation
+                        else "semantic_checkpoint_required"
+                    ),
+                    "progress": (
+                        {
+                            "delivered_items": (
+                                public_work_traversal.delivered_item_count
+                            ),
+                            "total_items": public_work_traversal.total_items,
+                        }
+                        if public_work_traversal is not None
+                        else {}
+                    ),
                     "agent_instruction": (
                         (
-                            "Route 4 权威工作视图尚未读完；立即使用新 Ticket "
-                            "调用 assist_checkpoint_tool 并传 checkpoint_type=replan。"
+                            "Route 4 权威工作视图尚未读完；Sidecar 已保存原查询、"
+                            "快照与读取位置。立即使用新 Ticket 调用 "
+                            "assist_checkpoint_tool 并传 checkpoint_type=replan；"
+                            "不要重述、改写或重新推导查询。"
+                            "结果须结合完整窗口遵守 interaction_guidance，不得"
+                            "原样转发 payload。"
                         )
                         if has_public_work_continuation
                         else (
                             "权威证据全集尚未完成；立即携带新 "
                             "assist_ticket Ticket/nonce 再次调用 "
                             "assist_checkpoint_tool，并继续传入 "
-                            "checkpoint_type=verify。"
+                            "checkpoint_type=verify。结果须结合完整窗口遵守 "
+                            "interaction_guidance，不得原样转发 payload。"
                         )
                         if has_verification_continuation
                         else CHECKPOINT_INSTRUCTIONS[aggregate.pending_checkpoint]
@@ -764,7 +1009,8 @@ class AssistOrchestrator:
             mode_instance_ids=tuple(
                 item.mode_instance_id
                 for item in decision.modes
-                if item.state in {"active", "dirty", "paused"}
+                if item.state
+                in {"pending_delivery", "active", "dirty", "paused"}
             ),
             application_cursor_ids=tuple(
                 item.cursor_id
@@ -807,15 +1053,65 @@ class AssistOrchestrator:
             None,
         )
 
+    def _record_checkpoint_decision(
+        self,
+        declaration: CheckpointDeclaration,
+        result: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        receipt = self.store.record_decision(
+            DecisionRequest(
+                request_id=declaration.request_id,
+                operation=declaration.checkpoint_type,
+                idempotency_payload=declaration.to_dict(),
+            ),
+            summary=MutationSummary(
+                outcome=str(result.get("reason") or result.get("status")),
+                result_payload=dict(result),
+            ),
+            created_at=self.clock(),
+        )
+        return dict(receipt.summary.result_payload)
+
     def checkpoint(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Run authoritative checkpoint reads under a task-striped guard."""
 
         try:
             declaration = CheckpointDeclaration.from_dict(payload)
             raw_payload = declaration.to_dict()
-            replay = self._replay(declaration.request_id, raw_payload)
+            replay = self._checkpoint_replay(
+                declaration.request_id, raw_payload
+            )
             if replay is not None:
                 return replay
+            semantic_admission = declaration.semantic_admission
+            if semantic_admission.hard_veto:
+                result = checkpoint_terminal_result(
+                    "no_op",
+                    "assist_user_policy_veto",
+                    semantic_admission=semantic_admission.to_dict(),
+                    completion_check_required=False,
+                    next_checkpoint_directive={},
+                    consumption_envelopes=[],
+                )
+                return self._record_checkpoint_decision(
+                    declaration, result
+                )
+            if (
+                declaration.checkpoint_type == "plan"
+                and not declaration.task_id
+                and not semantic_admission.context_dependencies
+            ):
+                result = checkpoint_terminal_result(
+                    "no_op",
+                    "assist_semantic_context_not_needed",
+                    semantic_admission=semantic_admission.to_dict(),
+                    completion_check_required=False,
+                    next_checkpoint_directive={},
+                    consumption_envelopes=[],
+                )
+                return self._record_checkpoint_decision(
+                    declaration, result
+                )
             task_id = declaration.task_id or self._explicit_task_id(
                 declaration
             )
@@ -842,17 +1138,13 @@ class AssistOrchestrator:
                 # these guarded checks complete.
                 return self._checkpoint_guarded(payload)
         except AssistIdempotencyConflict:
-            return {
-                "schema": CHECKPOINT_RESULT_SCHEMA,
-                "status": "conflict",
-                "reason": "assist_request_id_payload_conflict",
-            }
+            return checkpoint_terminal_result(
+                "conflict", "assist_request_id_payload_conflict"
+            )
         except (AssistDomainError, ValueError, TypeError) as exc:
-            return {
-                "schema": CHECKPOINT_RESULT_SCHEMA,
-                "status": "invalid_request",
-                "reason": str(exc),
-            }
+            return checkpoint_terminal_result(
+                "invalid_request", str(exc)
+            )
 
     def _checkpoint_guarded(
         self, payload: Mapping[str, Any]
@@ -861,7 +1153,9 @@ class AssistOrchestrator:
             declaration = CheckpointDeclaration.from_dict(payload)
             supplied_task_identity = bool(declaration.task_id)
             raw_payload = declaration.to_dict()
-            replay = self._replay(declaration.request_id, raw_payload)
+            replay = self._checkpoint_replay(
+                declaration.request_id, raw_payload
+            )
             if replay is not None:
                 return replay
             now = self.clock()
@@ -873,13 +1167,12 @@ class AssistOrchestrator:
                     declaration.task_id, declaration.task_generation
                 )
                 if aggregate is None:
-                    return {
-                        "schema": CHECKPOINT_RESULT_SCHEMA,
-                        "status": "not_found",
-                        "reason": "assist_task_not_found",
-                        "task_id": declaration.task_id,
-                        "task_generation": declaration.task_generation,
-                    }
+                    return checkpoint_terminal_result(
+                        "not_found",
+                        "assist_task_not_found",
+                        task_id=declaration.task_id,
+                        task_generation=declaration.task_generation,
+                    )
                 if aggregate.status == "closed":
                     latest = self.store.load_latest(aggregate.task_id)
                     if (
@@ -888,14 +1181,13 @@ class AssistOrchestrator:
                         != aggregate.task_generation
                     ):
                         return self._stale_result(latest)
-                    return {
-                        "schema": CHECKPOINT_RESULT_SCHEMA,
-                        "status": "closed",
-                        "reason": "assist_task_closed",
-                        "task_id": aggregate.task_id,
-                        "task_generation": aggregate.task_generation,
-                        "task_revision": aggregate.task_revision,
-                        "assist_ticket": aggregate.ticket(
+                    return checkpoint_terminal_result(
+                        "closed",
+                        "assist_task_closed",
+                        task_id=aggregate.task_id,
+                        task_generation=aggregate.task_generation,
+                        task_revision=aggregate.task_revision,
+                        assist_ticket=aggregate.ticket(
                             directive_nonce=self._directive_nonce(
                                 aggregate.task_id,
                                 aggregate.task_generation,
@@ -903,7 +1195,7 @@ class AssistOrchestrator:
                             ),
                             checkpoint_required=False,
                         ).to_dict(),
-                    }
+                    )
             else:
                 creation_base = self._new_explicit_task(declaration, now)
                 aggregate = creation_base
@@ -971,17 +1263,16 @@ class AssistOrchestrator:
                 supplied_task_identity
                 and declaration.directive_nonce != expected_nonce
             ):
-                return {
-                    "schema": CHECKPOINT_RESULT_SCHEMA,
-                    "status": "invalid_request",
-                    "reason": "assist_directive_nonce_mismatch",
-                    "assist_ticket": aggregate.ticket(
+                return checkpoint_terminal_result(
+                    "invalid_request",
+                    "assist_directive_nonce_mismatch",
+                    assist_ticket=aggregate.ticket(
                         directive_nonce=expected_nonce,
                         checkpoint_required=bool(
                             aggregate.pending_checkpoint
                         ),
                     ).to_dict(),
-                }
+                )
             if (
                 aggregate.pending_checkpoint == "plan"
                 and declaration.checkpoint_type != "plan"
@@ -989,7 +1280,7 @@ class AssistOrchestrator:
                 raise AssistDomainError("assist_plan_checkpoint_required")
             if (
                 declaration.checkpoint_type == "verify"
-                and aggregate.pending_checkpoint != "verify"
+                and aggregate.pending_checkpoint not in {"", "verify"}
             ):
                 raise AssistDomainError("assist_verify_checkpoint_not_pending")
             if (
@@ -1034,7 +1325,15 @@ class AssistOrchestrator:
                 and declaration.checkpoint_type in {"plan", "replan"}
                 else None
             )
+            self._validate_reported_conflict_provenance(
+                declaration,
+                aggregate,
+            )
             decision = self.kernel.evaluate(declaration, aggregate)
+            self._validate_reported_conflict_delivery(
+                declaration,
+                decision,
+            )
             notification_decision, next_attention_policy = (
                 self.notification_policy.decide(
                     decision,
@@ -1080,6 +1379,8 @@ class AssistOrchestrator:
                 decision,
                 notification_decision,
                 decision_id=decision_id,
+                ledger=ledger,
+                prior_mode_instances=aggregate.mode_instances,
                 resume_context=resume_context,
             )
             resume = self._resume_receipt(
@@ -1109,6 +1410,9 @@ class AssistOrchestrator:
                         ),
                         output_targets=tuple(
                             dict.fromkeys(item.output_target for item in ledger)
+                        ),
+                        output_uses=tuple(
+                            dict.fromkeys(item.output_use for item in ledger)
                         ),
                         mode_instance_ids=resume.mode_instance_ids,
                         application_cursor_ids=resume.application_cursor_ids,
@@ -1193,24 +1497,18 @@ class AssistOrchestrator:
             return (
                 self._stale_result(current)
                 if current is not None
-                else {
-                    "schema": CHECKPOINT_RESULT_SCHEMA,
-                    "status": "stale",
-                    "reason": "assist_task_revision_conflict",
-                }
+                else checkpoint_terminal_result(
+                    "stale", "assist_task_revision_conflict"
+                )
             )
         except AssistIdempotencyConflict:
-            return {
-                "schema": CHECKPOINT_RESULT_SCHEMA,
-                "status": "conflict",
-                "reason": "assist_request_id_payload_conflict",
-            }
+            return checkpoint_terminal_result(
+                "conflict", "assist_request_id_payload_conflict"
+            )
         except (AssistDomainError, ValueError, TypeError) as exc:
-            return {
-                "schema": CHECKPOINT_RESULT_SCHEMA,
-                "status": "invalid_request",
-                "reason": str(exc),
-            }
+            return checkpoint_terminal_result(
+                "invalid_request", str(exc)
+            )
 
     def control_attention(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Apply one explicit task-local notification control with CAS.
@@ -1384,13 +1682,17 @@ class AssistOrchestrator:
     ) -> dict[str, Any]:
         """Reconcile durable state after a live guard owner outlasts budget."""
 
-        replay = self._replay(declaration.request_id, raw_payload)
+        replay = self._checkpoint_replay(
+            declaration.request_id, raw_payload
+        )
         if replay is not None:
             return replay
         latest = self.store.load_latest(task_id)
         # The owner may have committed between the first receipt lookup and
         # the aggregate read.  Prefer its exact receipt over a stale response.
-        replay = self._replay(declaration.request_id, raw_payload)
+        replay = self._checkpoint_replay(
+            declaration.request_id, raw_payload
+        )
         if replay is not None:
             return replay
         if latest is not None and (
@@ -1411,22 +1713,20 @@ class AssistOrchestrator:
             task_generation = latest.task_generation
             task_revision = latest.task_revision
         else:
-            return {
-                "schema": CHECKPOINT_RESULT_SCHEMA,
-                "status": "conflict",
-                "reason": "assist_checkpoint_evaluation_busy",
-                "retry_same_request": True,
-            }
-        return {
-            "schema": CHECKPOINT_RESULT_SCHEMA,
-            "status": "conflict",
-            "reason": "assist_checkpoint_evaluation_busy",
-            "task_id": task_id,
-            "task_generation": task_generation,
-            "task_revision": task_revision,
-            "assist_ticket": ticket.to_dict(),
-            "retry_same_request": True,
-        }
+            return checkpoint_terminal_result(
+                "conflict",
+                "assist_checkpoint_evaluation_busy",
+                retry_same_request=True,
+            )
+        return checkpoint_terminal_result(
+            "conflict",
+            "assist_checkpoint_evaluation_busy",
+            task_id=task_id,
+            task_generation=task_generation,
+            task_revision=task_revision,
+            assist_ticket=ticket.to_dict(),
+            retry_same_request=True,
+        )
 
     def _stale_result(
         self, aggregate: AssistTaskAggregate
@@ -1437,25 +1737,24 @@ class AssistOrchestrator:
             aggregate.task_generation,
             aggregate.task_revision,
         )
-        return {
-            "schema": CHECKPOINT_RESULT_SCHEMA,
-            "status": "stale",
-            "reason": "assist_task_revision_conflict",
-            "task_id": aggregate.task_id,
-            "task_generation": aggregate.task_generation,
-            "task_revision": aggregate.task_revision,
-            "assist_ticket": aggregate.ticket(
+        return checkpoint_terminal_result(
+            "stale",
+            "assist_task_revision_conflict",
+            task_id=aggregate.task_id,
+            task_generation=aggregate.task_generation,
+            task_revision=aggregate.task_revision,
+            assist_ticket=aggregate.ticket(
                 directive_nonce=nonce,
                 checkpoint_required=bool(aggregate.pending_checkpoint),
             ).to_dict(),
-            "fields_to_redeclare": [
+            fields_to_redeclare=[
                 "task_understanding",
                 "planned_actions",
                 "known_evidence",
                 "context_needs",
                 "consumption_request",
             ],
-        }
+        )
 
     def _resolve_hook_task(self, payload: Mapping[str, Any]) -> tuple[str, bool]:
         agent_name = str(payload.get("agent_name") or "unknown-agent")
@@ -2393,6 +2692,9 @@ class AssistOrchestrator:
             ),
             output_targets=tuple(
                 dict.fromkeys(item.output_target for item in ledger)
+            ),
+            output_uses=tuple(
+                dict.fromkeys(item.output_use for item in ledger)
             ),
             mode_instance_ids=tuple(
                 item.mode_instance_id for item in aggregate.mode_instances

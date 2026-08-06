@@ -18,7 +18,9 @@ from shared_context.contracts.http_client import (
     RequestBudgetExceeded,
     request_budget_scope,
 )
-from shared_context.contracts.query import compose_bounded_search_query
+from shared_context.contracts.design_subject_resolution import (
+    normalize_design_subject_identity,
+)
 from shared_context.contracts.utils import sha256_text
 
 from ..application.contracts import CheckpointDeclaration
@@ -30,14 +32,22 @@ from ..domain.application_cursor import (
 )
 from ..domain.consumption_envelope import ConsumptionEnvelope
 from ..domain.evidence_binding import ContextLease, EvidenceBinding
-from ..domain.mode_instance import ModeInstance, ProfessionalLensModePayload
+from ..domain.mode_instance import (
+    ModeInstance,
+    ProfessionalLensModePayload,
+    normalize_professional_lens_focus_identity as _focus_key,
+)
 from ..domain.notification_decision import NotificationOpportunity
 from ..domain.task_aggregate import ADAPTER_FAILURE_INVALIDATION_PREFIX
 from ..domain.verification_outcome import (
     VerificationOutcome,
     merge_verification_outcomes,
 )
-from ..ports.consumption import RecallRequest, UsagePorts
+from ..ports.consumption import (
+    DesignSubjectResolutionRequest,
+    RecallRequest,
+    UsagePorts,
+)
 from ..profiles.consumption_profiles import ConsumptionProfileRegistry
 from ..route_adapters.base import (
     AdapterInput,
@@ -52,7 +62,9 @@ from ..route_adapters.project_context import ProjectContextAdapter
 from ..route_adapters.public_work import PublicWorkAdapter
 from ..route_adapters.shared import source_applicability_candidate_fields
 from .intervention_policy import InterventionDecision, InterventionPolicy
+from .recall_query import compose_declaration_search_query
 from .completion_verification import evaluate_completion_verification
+from .delivery_policy import envelope_is_agent_deliverable
 from .evidence_composer import CrossRouteComposition, EvidenceComposer
 from .task_scope import declaration_applicability_scope
 from .verification_sweep import (
@@ -69,7 +81,6 @@ from .verification_sweep import (
     verification_policy_proof,
     verification_target_key,
 )
-
 
 class ExecutorCapacityExceeded(RuntimeError):
     """The bounded authority-read executor has no running/queue capacity."""
@@ -156,6 +167,55 @@ class BoundedExecutor:
 # build an unbounded queue or permanently starve later agent turns.
 _READ_EXECUTOR = BoundedExecutor(max_workers=12, max_pending=12)
 
+_ACTION_LIKE_DESIGN_CAPABILITIES = frozenset(
+    {"apply", "review_against", "watch_delta", "verify_against"}
+)
+
+
+def _route_dependency_coverage(
+    adapter: RouteConsumptionAdapter,
+    plan: QueryPlan,
+    result: AdapterResult,
+    *,
+    bindings: tuple[EvidenceBinding, ...],
+    envelopes: tuple[ConsumptionEnvelope, ...],
+    declaration: CheckpointDeclaration,
+) -> str:
+    if not plan.required or result.dependency_requirement == "not_required":
+        return "not_required"
+    if result.query_status in {"partial", "pending"}:
+        return "unresolved"
+    if adapter.profile.authority_domain == "design_decision":
+        required_subject_refs = {
+            item.subject_ref
+            for item in declaration.consumption_request.required_subjects
+            if item.authority_domain == "design_decision"
+        }
+        if required_subject_refs:
+            covered_subject_refs = {
+                coverage.subject_ref
+                for binding in bindings
+                if binding.route_scope == adapter.profile.route_scope
+                and binding.state == "valid"
+                for coverage in binding.subject_coverage
+            }
+            if not required_subject_refs.issubset(covered_subject_refs):
+                return "unresolved"
+    if any(
+        envelope.profile_id == adapter.profile.profile_id
+        for envelope in envelopes
+    ):
+        return "satisfied_by_delivery"
+    if any(
+        binding.route_scope == adapter.profile.route_scope
+        and binding.state == "valid"
+        for binding in bindings
+    ):
+        return "satisfied_by_valid_binding"
+    if result.query_status in {"changed", "not_modified", "verified"}:
+        return "satisfied_by_query"
+    return "unresolved"
+
 
 @dataclass(frozen=True)
 class KernelDecision:
@@ -236,19 +296,38 @@ class ConsumptionKernel:
         self.read_executor = read_executor or _READ_EXECUTOR
 
     @staticmethod
-    def _recall_query(declaration: CheckpointDeclaration) -> str:
-        values = (
-            declaration.task_understanding.goal,
-            *declaration.task_understanding.features,
-            *declaration.task_understanding.modules,
-            *declaration.task_understanding.files,
-            *declaration.context_needs,
-            *declaration.uncertainties,
-        )
-        return compose_bounded_search_query(
-            values,
+    def _recall_query(
+        declaration: CheckpointDeclaration,
+        semantic_dependencies: Iterable[str] | None = None,
+    ) -> str:
+        return compose_declaration_search_query(
+            declaration,
             reason_prefix="assist_recall_query",
+            semantic_dependencies=semantic_dependencies,
         ).value
+
+    @staticmethod
+    def _matched_semantic_dependencies(
+        declaration: CheckpointDeclaration,
+        matched: Iterable[
+            tuple[RouteConsumptionAdapter, MatchResult, QueryPlan]
+        ],
+    ) -> tuple[str, ...]:
+        offered = {
+            dependency
+            for adapter, _match, _plan in matched
+            for dependency in adapter.profile.semantic_dependencies
+        }
+        return tuple(
+            item
+            for item in dict.fromkeys(
+                (
+                    *declaration.semantic_admission.context_dependencies,
+                    *declaration.context_needs,
+                )
+            )
+            if item in offered
+        )
 
     @staticmethod
     def _binding_candidates(aggregate: Any) -> tuple[dict[str, Any], ...]:
@@ -318,11 +397,171 @@ class ConsumptionKernel:
         """
 
         scope = declaration_applicability_scope(declaration)
+        # A Professional Lens is explicitly scoped to the current Assist task,
+        # not to one turn's goal wording, action list, or output label.  A real
+        # task boundary is represented by a new task generation; selector and
+        # permission invalidations independently dirty both its Mode and
+        # Binding.  Keep a clean active Lens across an ordinary replan so that
+        # persistent use does not become a Handbook search on every turn.
+        transition_focus = _focus_key(
+            declaration.consumption_request.team_method_focus.identity_value
+        )
+        transitioning_lenses = {
+            (command.subject_user_id, transition_focus)
+            for command in declaration.consumption_request.mode_commands
+            if command.operation in {"pause", "close"}
+        }
+        bindings_by_id = {
+            item.binding_id: item
+            for item in aggregate.context_lease.bindings
+        }
+        current_modules = {
+            item.casefold()
+            for item in declaration.task_understanding.modules
+        }
+        current_users = {
+            item.casefold()
+            for item in declaration.task_understanding.users
+        }
+        task_persistent_binding_ids: set[str] = set()
+        if declaration.checkpoint_type == "replan":
+            for mode in aggregate.mode_instances:
+                subject_user_id = str(
+                    getattr(mode.payload, "subject_user_id", "")
+                )
+                focus_identity = (
+                    _focus_key(mode.payload.focus_identity)
+                    if isinstance(mode.payload, ProfessionalLensModePayload)
+                    else ""
+                )
+                target_modules = {
+                    item.casefold() for item in mode.targets.modules
+                }
+                target_members = {
+                    item.casefold() for item in mode.targets.member_ids
+                }
+                if (
+                    mode.state in {
+                        "pending_delivery",
+                        "active",
+                        "paused",
+                    }
+                    and mode.mode_kind == "professional_lens"
+                    and set(mode.expires_on).issubset(
+                        {
+                            "task_changed",
+                            "user_disabled",
+                            "permission_changed",
+                            "selector_stale",
+                        }
+                    )
+                    and (subject_user_id, focus_identity)
+                    not in transitioning_lenses
+                    and not (
+                        target_modules
+                        and current_modules
+                        and target_modules.isdisjoint(current_modules)
+                    )
+                    and not (
+                        target_members
+                        and current_users
+                        and target_members.isdisjoint(current_users)
+                    )
+                ):
+                    for binding_id in mode.evidence_binding_ids:
+                        binding = bindings_by_id.get(binding_id)
+                        if binding is None:
+                            continue
+                        if (
+                            binding.applicability_scope.workspace_id
+                            != scope.workspace_id
+                            or binding.applicability_scope.project_id
+                            != scope.project_id
+                        ):
+                            continue
+                        task_persistent_binding_ids.add(binding_id)
+            public_work_cursor = next(
+                (
+                    item
+                    for item in aggregate.application_cursors
+                    if item.cursor_kind == "public_work_pulse"
+                    and item.state in {"active", "dirty", "paused"}
+                    and isinstance(
+                        item.payload, PublicWorkPulseCursorPayload
+                    )
+                    and item.payload.known_work_view_token is not None
+                ),
+                None,
+            )
+            public_work_recheck = bool(
+                public_work_cursor is not None
+                and (
+                    "watch_delta"
+                    in declaration.consumption_request.capabilities
+                    or public_work_cursor.state in {"dirty", "paused"}
+                )
+            )
+            if public_work_cursor is not None and public_work_recheck:
+                payload = public_work_cursor.payload
+                baseline = payload.query_baseline
+                declared_focus = {
+                    kind: tuple(
+                        dict.fromkeys(
+                            selector.object_id
+                            for selector in declaration.consumption_request.work_focus_selectors
+                            if selector.object_kind == kind
+                        )
+                    )
+                    for kind in (
+                        "workstream",
+                        "feature",
+                        "work_package",
+                    )
+                }
+                baseline_focus = (
+                    baseline.focus_workstream_ids,
+                    baseline.focus_feature_ids,
+                    baseline.focus_work_package_ids,
+                )
+                explicit_focus = bool(
+                    declaration.consumption_request.work_focus_selectors
+                )
+                explicit_watch = bool(
+                    "watch_delta"
+                    in declaration.consumption_request.capabilities
+                )
+                scope_assertion_matches = bool(
+                    declaration.consumption_request.result_extent
+                    == baseline.result_extent
+                    and (
+                        not explicit_focus
+                        or (
+                            declared_focus["workstream"],
+                            declared_focus["feature"],
+                            declared_focus["work_package"],
+                        )
+                        == baseline_focus
+                    )
+                )
+                if (
+                    payload.project_id == scope.project_id
+                    and (explicit_watch or scope_assertion_matches)
+                ):
+                    task_persistent_binding_ids.update(
+                        binding_id
+                        for binding_id in payload.work_item_binding_ids
+                        if (
+                            binding_id in bindings_by_id
+                            and bindings_by_id[binding_id].route_scope
+                            == "public_project_work_progress"
+                        )
+                    )
         mismatched_ids = tuple(
             item.binding_id
             for item in aggregate.context_lease.bindings
             if item.state in {"valid", "dirty"}
             and item.applicability_scope != scope
+            and item.binding_id not in task_persistent_binding_ids
         )
         if not mismatched_ids:
             return aggregate, ()
@@ -335,7 +574,7 @@ class ConsumptionKernel:
         )
         modes = tuple(
             item.transition("dirty")
-            if item.state in {"active", "paused"}
+            if item.state == "active"
             and mismatched.intersection(item.evidence_binding_ids)
             else item
             for item in aggregate.mode_instances
@@ -376,7 +615,7 @@ class ConsumptionKernel:
                         updated.payload,
                         known_work_view_token=None,
                         work_item_binding_ids=(),
-                        continuation=None,
+                        traversal=None,
                     ),
                 )
             cursors.append(updated)
@@ -497,13 +736,18 @@ class ConsumptionKernel:
         return tuple(values)
 
     @staticmethod
-    def _mode_key(item: ModeInstance) -> tuple[str, str]:
+    def _mode_key(item: ModeInstance) -> tuple[str, str, str]:
         subject = (
             item.payload.subject_user_id
             if isinstance(item.payload, ProfessionalLensModePayload)
             else ""
         )
-        return item.mode_kind, subject
+        focus_identity = (
+            _focus_key(item.payload.focus_identity)
+            if isinstance(item.payload, ProfessionalLensModePayload)
+            else ""
+        )
+        return item.mode_kind, subject, focus_identity
 
     @classmethod
     def _merge_modes(
@@ -984,6 +1228,178 @@ class ConsumptionKernel:
         )
 
     @staticmethod
+    def _validate_design_envelope_subjects(
+        values: tuple[ConsumptionEnvelope, ...],
+        bindings: Mapping[str, EvidenceBinding],
+    ) -> tuple[
+        tuple[ConsumptionEnvelope, ...],
+        tuple[dict[str, Any], ...],
+        frozenset[str],
+    ]:
+        accepted: list[ConsumptionEnvelope] = []
+        rejected: list[dict[str, Any]] = []
+        rejected_binding_ids: set[str] = set()
+        for envelope in values:
+            if envelope.authority_domain != "design_decision":
+                accepted.append(envelope)
+                continue
+            referenced = tuple(
+                bindings.get(binding_id)
+                for binding_id in envelope.evidence_binding_ids
+            )
+            allowed_refs = {
+                coverage.semantic_ref
+                for binding in referenced
+                if binding is not None
+                and binding.state == "valid"
+                and binding.route_scope == "design_thinking"
+                for coverage in binding.subject_coverage
+            }
+            valid_references = bool(referenced) and all(
+                binding is not None
+                and binding.state == "valid"
+                and binding.route_scope == "design_thinking"
+                for binding in referenced
+            )
+            if (
+                valid_references
+                and allowed_refs
+                and bool(envelope.applies_to)
+                and set(envelope.applies_to).issubset(allowed_refs)
+            ):
+                accepted.append(envelope)
+                continue
+            rejected_binding_ids.update(envelope.evidence_binding_ids)
+            rejected.append(
+                {
+                    "route_scope": "consumption_kernel",
+                    "reason": "design_envelope_subject_coverage_mismatch",
+                    "envelope_id": envelope.envelope_id,
+                }
+            )
+        return (
+            tuple(accepted),
+            tuple(rejected),
+            frozenset(rejected_binding_ids),
+        )
+
+    @staticmethod
+    def _design_action_subject_batch_coverage(
+        declaration: CheckpointDeclaration,
+        *,
+        resolution_status: str,
+        frontiers: tuple[dict[str, Any], ...],
+        bindings: tuple[EvidenceBinding, ...],
+    ) -> tuple[bool, frozenset[str]]:
+        """Verify an action batch against this turn's named identity frontier.
+
+        The Route adapter normally enforces this contract first.  The Kernel
+        repeats the check because a malformed, stale, or replacement adapter
+        must not be able to turn a partial named-object lookup into an action.
+        Only valid Design Bindings returned by this evaluation count; an older
+        Lease Binding is not proof that the current frontier is still closed.
+        """
+
+        required = tuple(
+            item
+            for item in declaration.consumption_request.required_subjects
+            if item.authority_domain == "design_decision"
+        )
+        if not required or not _ACTION_LIKE_DESIGN_CAPABILITIES.intersection(
+            declaration.consumption_request.capabilities
+        ):
+            return True, frozenset()
+        required_refs = frozenset(item.subject_ref for item in required)
+        if resolution_status != "ok" or len(frontiers) != len(required):
+            return False, required_refs
+
+        valid_bindings = tuple(
+            binding
+            for binding in bindings
+            if binding.route_scope == "design_thinking"
+            and binding.state == "valid"
+        )
+        covered: set[str] = set()
+        for requirement, frontier in zip(required, frontiers):
+            try:
+                identity_matches = (
+                    normalize_design_subject_identity(
+                        frontier.get("identity_value", "")
+                    )
+                    == normalize_design_subject_identity(
+                        requirement.identity_value
+                    )
+                )
+            except (TypeError, ValueError):
+                identity_matches = False
+            canonical = frontier.get("canonical_object")
+            candidates = frontier.get("candidates")
+            if (
+                not identity_matches
+                or frontier.get("status") != "unique"
+                or frontier.get("coverage_complete") is not True
+                or not isinstance(canonical, Mapping)
+                or not isinstance(candidates, (list, tuple))
+                or not candidates
+            ):
+                continue
+            snapshot_fence = str(
+                frontier.get("snapshot_fence_digest", "")
+            )
+            frontier_fence = str(frontier.get("frontier_digest", ""))
+            candidate_proofs = {
+                (
+                    str(candidate.get("resource_id", "")),
+                    str(
+                        candidate.get("identity_projection", {}).get(
+                            "exact_selector_digest", ""
+                        )
+                    ),
+                    str(
+                        candidate.get("identity_projection", {}).get(
+                            "identity_digest", ""
+                        )
+                    ),
+                    str(
+                        candidate.get("identity_projection", {}).get(
+                            "canonical_object_key", ""
+                        )
+                    ),
+                    str(
+                        candidate.get("identity_projection", {}).get(
+                            "canonical_name", ""
+                        )
+                    ),
+                )
+                for candidate in candidates
+                if isinstance(candidate, Mapping)
+                and isinstance(
+                    candidate.get("identity_projection"), Mapping
+                )
+            }
+            for binding in valid_bindings:
+                if any(
+                    coverage.subject_ref == requirement.subject_ref
+                    and coverage.identity_snapshot_fence_digest
+                    == snapshot_fence
+                    and coverage.identity_frontier_digest == frontier_fence
+                    and (
+                        coverage.resource_id,
+                        coverage.exact_selector_digest,
+                        coverage.identity_digest,
+                        coverage.canonical_object_key,
+                        coverage.canonical_name,
+                    )
+                    in candidate_proofs
+                    for coverage in binding.subject_coverage
+                ):
+                    covered.add(requirement.subject_ref)
+                    break
+        return required_refs.issubset(covered), frozenset(
+            required_refs.difference(covered)
+        )
+
+    @staticmethod
     def _estimated_tokens(item: ConsumptionEnvelope) -> int:
         encoded = json.dumps(
             item.to_dict(),
@@ -1228,11 +1644,46 @@ class ConsumptionKernel:
                     )
                 )
 
+        required_design_subjects = tuple(
+            item
+            for item in declaration.consumption_request.required_subjects
+            if item.authority_domain == "design_decision"
+        )
+        if required_design_subjects:
+            design_plans = tuple(
+                plan
+                for adapter, _match, plan in matched
+                if adapter.profile.authority_domain == "design_decision"
+            )
+            if len(design_plans) != 1 or not design_plans[0].required:
+                raise RuntimeError("required_design_subject_query_plan_missing")
+
+        declared_dependencies = frozenset(
+            declaration.semantic_admission.context_dependencies
+        )
+        direct_dependencies = frozenset(
+            dependency
+            for profile in self.profiles.all()
+            for dependency in profile.semantic_dependencies
+        )
+        semantic_domain_unspecified = bool(declared_dependencies) and not bool(
+            declared_dependencies.intersection(direct_dependencies)
+        ) and not matched
+
         candidates: tuple[dict[str, Any], ...] = ()
         recall_status = "not_needed"
         recall_reason = ""
+        design_subject_frontiers: tuple[dict[str, Any], ...] = ()
+        design_subject_snapshot: dict[str, str] | None = None
+        design_subject_resolution_status = "not_needed"
+        design_subject_resolution_reason = ""
         needs_recall = any(
-            plan.query_kind == "resource_recall" for _, _, plan in matched
+            plan.query_kind == "resource_recall"
+            and not (
+                required_design_subjects
+                and adapter.profile.authority_domain == "design_decision"
+            )
+            for adapter, _, plan in matched
         )
         immediate_results: dict[str, AdapterResult] = {}
         pending_results: dict[
@@ -1270,7 +1721,14 @@ class ConsumptionKernel:
                     monotonic=self.monotonic,
                 )
                 adapter_candidates = (
-                    candidates if plan.query_kind == "resource_recall" else ()
+                    candidates
+                    if plan.query_kind == "resource_recall"
+                    and not (
+                        required_design_subjects
+                        and adapter.profile.authority_domain
+                        == "design_decision"
+                    )
+                    else ()
                 )
                 future = self.read_executor.submit(
                     self._run_with_budget,
@@ -1280,6 +1738,24 @@ class ConsumptionKernel:
                         declaration=declaration,
                         aggregate=aggregate,
                         candidates=adapter_candidates,
+                        design_subject_frontiers=(
+                            design_subject_frontiers
+                            if adapter.profile.authority_domain
+                            == "design_decision"
+                            else ()
+                        ),
+                        design_subject_snapshot=(
+                            design_subject_snapshot
+                            if adapter.profile.authority_domain
+                            == "design_decision"
+                            else None
+                        ),
+                        design_subject_resolution_status=(
+                            design_subject_resolution_status
+                            if adapter.profile.authority_domain
+                            == "design_decision"
+                            else "not_needed"
+                        ),
                         verification_pending_target_keys=frozenset(
                             dispatched_by_route.get(
                                 adapter.profile.route_scope,
@@ -1327,6 +1803,57 @@ class ConsumptionKernel:
         ):
             submit_adapter(entry)
 
+        if required_design_subjects:
+            resolution_budget = RequestBudget(
+                min(soft_deadline, outer_deadline),
+                monotonic=self.monotonic,
+            )
+            resolution_future: Future[Any] | None = None
+            try:
+                resolution_future = self.read_executor.submit(
+                    self._run_with_budget,
+                    resolution_budget,
+                    self.ports.design_subjects.resolve,
+                    DesignSubjectResolutionRequest(
+                        subjects=tuple(
+                            item.identity_value
+                            for item in required_design_subjects
+                        ),
+                        workspace_path=(
+                            declaration.workspace_ref.workspace_path
+                        ),
+                    ),
+                )
+                resolution = self._await(
+                    resolution_future,
+                    budget=resolution_budget,
+                )
+                design_subject_frontiers = resolution.frontiers
+                design_subject_snapshot = resolution.snapshot
+                design_subject_resolution_status = resolution.status
+                design_subject_resolution_reason = resolution.reason
+            except (FutureTimeout, RequestBudgetExceeded, CancelledError):
+                design_subject_resolution_status = "partial"
+                design_subject_resolution_reason = (
+                    "design_subject_resolution_timeout"
+                )
+                resolution_budget.cancel(
+                    design_subject_resolution_reason
+                )
+                if resolution_future is not None:
+                    resolution_future.cancel()
+            except ExecutorCapacityExceeded:
+                design_subject_resolution_status = "partial"
+                design_subject_resolution_reason = (
+                    "authority_read_capacity_exhausted"
+                )
+            except Exception as exc:
+                design_subject_resolution_status = "partial"
+                design_subject_resolution_reason = (
+                    "design_subject_resolution_unavailable:"
+                    + type(exc).__name__
+                )
+
         if needs_recall and declaration.checkpoint_type != "verify":
             recall_budget = RequestBudget(
                 min(soft_deadline, outer_deadline),
@@ -1339,7 +1866,13 @@ class ConsumptionKernel:
                     recall_budget,
                     self.ports.recall.recall,
                     RecallRequest(
-                        query=self._recall_query(declaration),
+                        query=self._recall_query(
+                            declaration,
+                            self._matched_semantic_dependencies(
+                                declaration,
+                                matched,
+                            ),
+                        ),
                         workspace_path=declaration.workspace_ref.workspace_path,
                         scope="workspace",
                         limit=declaration.limits.max_candidates,
@@ -1444,6 +1977,80 @@ class ConsumptionKernel:
                 )
             results.append((adapter, result))
 
+        design_action_batch_closed, missing_design_action_subject_refs = (
+            self._design_action_subject_batch_coverage(
+                declaration,
+                resolution_status=design_subject_resolution_status,
+                frontiers=design_subject_frontiers,
+                bindings=tuple(
+                    binding
+                    for adapter, result in results
+                    if adapter.profile.authority_domain == "design_decision"
+                    for binding in result.bindings
+                ),
+            )
+        )
+        design_action_guard_failed = not design_action_batch_closed
+        if design_action_guard_failed:
+            guarded_results: list[
+                tuple[RouteConsumptionAdapter, AdapterResult]
+            ] = []
+            for adapter, result in results:
+                if adapter.profile.authority_domain != "design_decision":
+                    guarded_results.append((adapter, result))
+                    continue
+                verification_outcome = result.verification_outcome
+                if declaration.checkpoint_type == "verify":
+                    verification_outcome = merge_verification_outcomes(
+                        (
+                            verification_outcome,
+                            VerificationOutcome(
+                                "incomplete",
+                                (
+                                    "design_decision."
+                                    "required_subject_batch_incomplete",
+                                ),
+                            ),
+                        ),
+                        default=VerificationOutcome(
+                            "incomplete",
+                            (
+                                "design_decision."
+                                "required_subject_batch_incomplete",
+                            ),
+                        ),
+                    )
+                guarded_results.append(
+                    (
+                        adapter,
+                        replace(
+                            result,
+                            bindings=tuple(
+                                binding
+                                for binding in result.bindings
+                                if binding.state != "valid"
+                            ),
+                            envelopes=(),
+                            skipped=(
+                                *result.skipped,
+                                {
+                                    "route_scope": "design_thinking",
+                                    "reason": (
+                                        "design_action_subject_batch_incomplete"
+                                    ),
+                                    "missing_subject_count": len(
+                                        missing_design_action_subject_refs
+                                    ),
+                                },
+                            ),
+                            query_status="partial",
+                            verification_outcome=verification_outcome,
+                            verification_advancements=(),
+                        ),
+                    )
+                )
+            results = guarded_results
+
         raw_envelopes = tuple(
             item for _, result in results for item in result.envelopes
         )
@@ -1454,9 +2061,27 @@ class ConsumptionKernel:
                 *(item for _, result in results for item in result.bindings),
             )
         }
+        (
+            raw_envelopes,
+            subject_envelope_rejections,
+            subject_rejected_binding_ids,
+        ) = self._validate_design_envelope_subjects(
+            raw_envelopes,
+            composition_bindings,
+        )
+        deliverable_raw_envelopes = tuple(
+            item
+            for item in raw_envelopes
+            if envelope_is_agent_deliverable(item, declaration)
+        )
+        maintenance_envelopes = tuple(
+            item
+            for item in raw_envelopes
+            if not envelope_is_agent_deliverable(item, declaration)
+        )
         composition = self._compose_envelopes(
             (adapter for adapter, _ in results),
-            raw_envelopes,
+            deliverable_raw_envelopes,
             composition_bindings,
         )
         envelopes, budget_rejections, context_tokens_used = self._fit_context_budget(
@@ -1508,7 +2133,7 @@ class ConsumptionKernel:
             )
         generated_binding_ids = {
             binding_id
-            for envelope in raw_envelopes
+            for envelope in deliverable_raw_envelopes
             for binding_id in envelope.evidence_binding_ids
         }
         composed_binding_ids = {
@@ -1524,7 +2149,9 @@ class ConsumptionKernel:
             for envelope in envelopes
             for binding_id in envelope.evidence_binding_ids
         }
-        rejected_binding_ids = generated_binding_ids - delivered_binding_ids
+        rejected_binding_ids = (
+            generated_binding_ids - delivered_binding_ids
+        ) | set(subject_rejected_binding_ids)
         # State that would suppress a later delivery cannot advance when its
         # envelope was rejected by the Context budget.  Revalidation/no-op and
         # invalidation bindings have no generated envelope and remain valid
@@ -1545,8 +2172,8 @@ class ConsumptionKernel:
         existing_modes_by_id = {
             item.mode_instance_id: item for item in aggregate.mode_instances
         }
-        paused_suppressed_lenses = tuple(
-            existing_modes_by_id[item.mode_instance_id].transition("paused")
+        dirty_suppressed_lenses = tuple(
+            existing_modes_by_id[item.mode_instance_id].transition("dirty")
             for _, result in results
             for item in result.modes
             if item.mode_kind == "professional_lens"
@@ -1561,7 +2188,7 @@ class ConsumptionKernel:
                 item.mode_instance_id: item
                 for item in (
                     *accepted_modes,
-                    *paused_suppressed_lenses,
+                    *dirty_suppressed_lenses,
                 )
             }.values()
         )
@@ -1581,7 +2208,7 @@ class ConsumptionKernel:
                 sweep_cursor,
                 declaration,
                 tuple(results),
-                envelopes,
+                (*envelopes, *maintenance_envelopes),
                 frozenset(verification_rejected_envelope_ids),
                 dispatched_by_route,
                 tuple(dispatched_targets),
@@ -1667,6 +2294,13 @@ class ConsumptionKernel:
         skipped_values = [
             item for _, result in results for item in result.skipped
         ]
+        if semantic_domain_unspecified:
+            skipped_values.append(
+                {
+                    "route_scope": "semantic_admission",
+                    "reason": "semantic_domain_unspecified",
+                }
+            )
         skipped_values.extend(
             {
                 "route_scope": "consumption_kernel",
@@ -1676,6 +2310,7 @@ class ConsumptionKernel:
             for binding_id in applicability_reset_binding_ids
         )
         skipped_values.extend(budget_rejections)
+        skipped_values.extend(subject_envelope_rejections)
         skipped_values.extend(composition.skipped)
         skipped_values.extend(sweep_skipped)
         if needs_recall and recall_status not in {
@@ -1688,6 +2323,19 @@ class ConsumptionKernel:
                 {
                     "route_scope": "resource_recall",
                     "reason": recall_reason or recall_status,
+                }
+            )
+        if (
+            required_design_subjects
+            and design_subject_resolution_status != "ok"
+        ):
+            skipped_values.append(
+                {
+                    "route_scope": "design_thinking",
+                    "reason": (
+                        design_subject_resolution_reason
+                        or design_subject_resolution_status
+                    ),
                 }
             )
         skipped = self._dedupe_dicts(skipped_values)
@@ -1763,10 +2411,26 @@ class ConsumptionKernel:
             for item in new_bindings
             if item.state in {"valid", "dirty"}
         )
-        if usable_new_bindings and not aggregate.context_lease.bindings:
+        previous_usable_coverages = {
+            (item.route_scope, item.coverage_key)
+            for item in aggregate.context_lease.bindings
+            if item.state in {"valid", "dirty"}
+        }
+        new_usable_coverages = {
+            (item.route_scope, item.coverage_key)
+            for item in usable_new_bindings
+        }
+        added_coverages = new_usable_coverages - previous_usable_coverages
+        if usable_new_bindings and not previous_usable_coverages:
             lease_status = "established"
-        elif usable_new_bindings:
+        elif added_coverages:
             lease_status = "extended"
+        elif usable_new_bindings:
+            # A fresh immutable Binding may replace an older selector or
+            # applicability fence for the same logical coverage.  That is a
+            # revalidation of the existing Lease, not an expansion of what
+            # the task is allowed to consume.
+            lease_status = "reused"
         elif new_bindings:
             lease_status = "invalidated"
         elif lease.state == "dirty":
@@ -1777,15 +2441,52 @@ class ConsumptionKernel:
             lease_status = "reused"
         else:
             lease_status = "empty"
-        partial = recall_status not in {
+        route_query_statuses = tuple(
+            {
+                "channel": plan.query_kind,
+                "route_scope": adapter.profile.route_scope,
+                "required": "true" if plan.required else "false",
+                "dependency_coverage": _route_dependency_coverage(
+                    adapter,
+                    plan,
+                    result,
+                    bindings=merged_bindings,
+                    envelopes=envelopes,
+                    declaration=declaration,
+                ),
+                "status": result.query_status,
+            }
+            for (adapter, _match, plan), (_result_adapter, result) in zip(
+                matched,
+                results,
+            )
+        )
+        checkpoint_budget_status = (
+            "hard_timeout"
+            if timed_out or recall_reason == "checkpoint_hard_timeout"
+            else "soft_exceeded"
+            if float(self.monotonic()) > soft_deadline
+            else "ok"
+        )
+        context_budget_status = (
+            f"trimmed:{context_tokens_used}:"
+            f"{declaration.limits.max_context_tokens}"
+            if budget_rejections
+            else f"ok:{context_tokens_used}:"
+            f"{declaration.limits.max_context_tokens}"
+        )
+        partial = (
+            required_design_subjects
+            and design_subject_resolution_status != "ok"
+        ) or recall_status not in {
             "not_needed",
             "ok",
             "revalidate_existing",
             "revalidate_sweep",
         } or any(
-            result.query_status in {"partial", "pending"}
-            for _, result in results
-        )
+            item["dependency_coverage"] == "unresolved"
+            for item in route_query_statuses
+        ) or checkpoint_budget_status != "ok" or bool(budget_rejections)
         intervention = self.intervention_policy.decide(
             envelopes,
             conflicts=conflicts,
@@ -1795,38 +2496,77 @@ class ConsumptionKernel:
             [
                 {
                     "channel": "resource_recall",
+                    "route_scope": "",
+                    "required": "true" if needs_recall else "false",
+                    "dependency_coverage": (
+                        "unresolved"
+                        if recall_status
+                        not in {
+                            "not_needed",
+                            "ok",
+                            "revalidate_existing",
+                            "revalidate_sweep",
+                        }
+                        else "satisfied_by_query"
+                        if needs_recall
+                        else "not_required"
+                    ),
                     "status": recall_status,
                 }
             ]
-            + [
-                {
-                    "channel": plan.query_kind,
-                    "status": result.query_status,
-                }
-                for (adapter, match, plan), (_, result) in zip(matched, results)
-                if plan.query_kind != "resource_recall"
-                or result.query_status in {"partial", "pending"}
-            ]
+            + (
+                [
+                    {
+                        "channel": "design_subject_resolution",
+                        "route_scope": "design_thinking",
+                        "required": "true",
+                        "dependency_coverage": (
+                            "satisfied_by_query"
+                            if design_subject_resolution_status == "ok"
+                            else "unresolved"
+                        ),
+                        "status": design_subject_resolution_status,
+                    }
+                ]
+                if required_design_subjects
+                else []
+            )
+            + (
+                [
+                    {
+                        "channel": "semantic_admission",
+                        "route_scope": "",
+                        "required": "true",
+                        "dependency_coverage": "unresolved",
+                        "status": "semantic_domain_unspecified",
+                    }
+                ]
+                if semantic_domain_unspecified
+                else []
+            )
+            + list(route_query_statuses)
             + [
                 {
                     "channel": "checkpoint_budget",
-                    "status": (
-                        "hard_timeout"
-                        if timed_out or recall_reason == "checkpoint_hard_timeout"
-                        else "soft_exceeded"
-                        if float(self.monotonic()) > soft_deadline
-                        else "ok"
+                    "route_scope": "",
+                    "required": "true",
+                    "dependency_coverage": (
+                        "unresolved"
+                        if checkpoint_budget_status != "ok"
+                        else "satisfied_by_query"
                     ),
+                    "status": checkpoint_budget_status,
                 },
                 {
                     "channel": "context_budget",
-                    "status": (
-                        f"trimmed:{context_tokens_used}:"
-                        f"{declaration.limits.max_context_tokens}"
+                    "route_scope": "",
+                    "required": "true",
+                    "dependency_coverage": (
+                        "unresolved"
                         if budget_rejections
-                        else f"ok:{context_tokens_used}:"
-                        f"{declaration.limits.max_context_tokens}"
+                        else "satisfied_by_query"
                     ),
+                    "status": context_budget_status,
                 },
             ]
         )

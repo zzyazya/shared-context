@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import tomllib
 from contextlib import closing
 from pathlib import Path
 
@@ -28,6 +29,11 @@ from shared_context.installer import (
     uninstall_all_agent_mcp,
     uninstall_codex_mcp_config,
 )
+from shared_context.mcp.surface import (
+    CONSUMER_MCP_TOOL_NAMES,
+    MCP_SURFACE_CONSUMER,
+    MCP_SURFACE_ENV,
+)
 
 
 def test_install_cursor_mcp_writes_shared_context_server(tmp_path: Path) -> None:
@@ -41,6 +47,7 @@ def test_install_cursor_mcp_writes_shared_context_server(tmp_path: Path) -> None
     assert data["mcpServers"]["shared-context"]["args"] == ["-m", SHARED_CONTEXT_MCP_MODULE]
     assert data["mcpServers"]["shared-context"]["env"]["SHARED_CONTEXT_TEAM_ENV_FILE"] == str(shared_context_team_env_file())
     assert data["mcpServers"]["shared-context"]["env"]["SHARED_CONTEXT_ENV_FILE"] == str(shared_context_env_file())
+    assert data["mcpServers"]["shared-context"]["env"][MCP_SURFACE_ENV] == MCP_SURFACE_CONSUMER
 
 
 def test_install_cursor_mcp_preserves_existing_servers(tmp_path: Path) -> None:
@@ -87,6 +94,42 @@ def test_install_codex_mcp_config_is_idempotent(tmp_path: Path) -> None:
     assert SHARED_CONTEXT_MCP_MODULE in content
     assert "SHARED_CONTEXT_TEAM_ENV_FILE" in content
     assert "SHARED_CONTEXT_ENV_FILE" in content
+    parsed = tomllib.loads(content)
+    shared_server = parsed["mcp_servers"]["shared-context"]
+    assert "enabled_tools" not in shared_server
+    assert shared_server["env"][MCP_SURFACE_ENV] == MCP_SURFACE_CONSUMER
+
+
+def test_consumer_mcp_surface_covers_product_flows_not_operator_diagnostics() -> None:
+    enabled = set(CONSUMER_MCP_TOOL_NAMES)
+
+    assert len(CONSUMER_MCP_TOOL_NAMES) == len(enabled) == 26
+    assert {
+        "route_shared_context_command_tool",
+        "assist_checkpoint_tool",
+        "assist_control_task_attention_tool",
+        "recommend_context_resources_tool",
+        "read_context_resource_tool",
+        "resolve_design_artifact_member_tool",
+        "manage_user_knowledge_tool",
+        "assist_collect_work_catalog_sources_tool",
+        "assist_compose_work_catalog_tool",
+        "get_public_project_work_context_tool",
+        "read_public_project_work_item_tool",
+        "apply_public_project_work_catalog_tool",
+        "submit_public_project_work_contribution_tool",
+        "submit_public_project_work_verification_tool",
+        "set_public_project_work_participation_tool",
+    } <= enabled
+    assert {
+        "search_user_handbook_tool",
+        "consume_user_handbook_tool",
+        "run_context_trigger_tool",
+        "confirm_background_recovery_tool",
+        "set_project_maintainers_tool",
+        "set_project_members_tool",
+        "set_project_access_tool",
+    }.isdisjoint(enabled)
 
 
 def test_install_codex_mcp_config_preserves_other_sections(tmp_path: Path) -> None:
@@ -108,6 +151,41 @@ def test_install_codex_mcp_config_preserves_other_sections(tmp_path: Path) -> No
     assert result["backup_path"]
 
 
+def test_install_codex_mcp_config_preserves_host_model_and_other_mcp_values(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / ".codex" / "config.toml"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        'model_provider = "crs"\n'
+        'model = "gpt-5.6-sol"\n'
+        'model_reasoning_effort = "xhigh"\n'
+        '\n[mcp_servers.unityMCP]\n'
+        'command = "unity"\n'
+        'args = ["serve", "--stdio"]\n'
+        'enabled_tools = ["inspect_scene"]\n'
+        '\n[mcp_servers.unityMCP.env]\n'
+        'UNITY_MODE = "editor"\n',
+        encoding="utf-8",
+    )
+
+    install_codex_mcp_config(path)
+
+    parsed = tomllib.loads(path.read_text(encoding="utf-8"))
+    assert parsed["model_provider"] == "crs"
+    assert parsed["model"] == "gpt-5.6-sol"
+    assert parsed["model_reasoning_effort"] == "xhigh"
+    assert parsed["mcp_servers"]["unityMCP"] == {
+        "command": "unity",
+        "args": ["serve", "--stdio"],
+        "enabled_tools": ["inspect_scene"],
+        "env": {"UNITY_MODE": "editor"},
+    }
+    shared_server = parsed["mcp_servers"]["shared-context"]
+    assert "enabled_tools" not in shared_server
+    assert shared_server["env"][MCP_SURFACE_ENV] == MCP_SURFACE_CONSUMER
+
+
 def test_install_all_agent_mcp_registers_cursor_codex_and_claude_code(tmp_path: Path, monkeypatch) -> None:
     home = tmp_path / "home"
     workspace = tmp_path / "workspace"
@@ -125,17 +203,22 @@ def test_install_all_agent_mcp_registers_cursor_codex_and_claude_code(tmp_path: 
     cursor_config = json.loads((home / ".cursor" / "mcp.json").read_text(encoding="utf-8"))
     claude_config = json.loads((workspace / ".mcp.json").read_text(encoding="utf-8"))
     codex_config = (home / ".codex" / "config.toml").read_text(encoding="utf-8")
+    codex_parsed = tomllib.loads(codex_config)
     assert cursor_config["mcpServers"]["shared-context"]["command"] == mcp_python_command()
     assert cursor_config["mcpServers"]["shared-context"]["args"] == ["-m", SHARED_CONTEXT_MCP_MODULE]
     assert cursor_config["mcpServers"]["shared-context"]["env"]["SHARED_CONTEXT_HOME"] == str(home / ".shared-context")
     assert cursor_config["mcpServers"]["shared-context"]["env"]["SHARED_CONTEXT_TEAM_HOME"] == str(home / ".shared-context" / "team-broker")
     assert cursor_config["mcpServers"]["shared-context"]["env"]["SHARED_CONTEXT_TEAM_ENV_FILE"] == str(shared_context_team_env_file())
     assert cursor_config["mcpServers"]["shared-context"]["env"]["SHARED_CONTEXT_ENV_FILE"] == str(shared_context_env_file())
+    assert cursor_config["mcpServers"]["shared-context"]["env"][MCP_SURFACE_ENV] == MCP_SURFACE_CONSUMER
     assert claude_config["mcpServers"]["shared-context"]["command"] == mcp_python_command()
     assert claude_config["mcpServers"]["shared-context"]["args"] == ["-m", SHARED_CONTEXT_MCP_MODULE]
     assert claude_config["mcpServers"]["shared-context"]["env"]["SHARED_CONTEXT_ENV_FILE"] == str(shared_context_env_file())
+    assert claude_config["mcpServers"]["shared-context"]["env"][MCP_SURFACE_ENV] == MCP_SURFACE_CONSUMER
     assert "[mcp_servers.shared-context]" in codex_config
     assert SHARED_CONTEXT_MCP_MODULE in codex_config
+    assert codex_parsed["mcp_servers"]["shared-context"]["env"][MCP_SURFACE_ENV] == MCP_SURFACE_CONSUMER
+    assert "enabled_tools" not in codex_parsed["mcp_servers"]["shared-context"]
     assert (home / ".shared-context" / "config.json").exists()
     cursor_hooks = json.loads((home / ".cursor" / "hooks.json").read_text(encoding="utf-8"))
     codex_hooks = json.loads((home / ".codex" / "hooks.json").read_text(encoding="utf-8"))
@@ -156,17 +239,11 @@ def test_install_all_agent_mcp_registers_cursor_codex_and_claude_code(tmp_path: 
     assert str(home / ".shared-context") in codex_hooks["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
     assert codex_hooks["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"] == SHARED_CONTEXT_HOOK_TIMEOUT_SECONDS
     assert str(workspace) not in codex_hooks["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
-    assert SHARED_CONTEXT_HOOK_MODULE in codex_hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"]
-    assert SHARED_CONTEXT_HOOK_MODULE in codex_hooks["hooks"]["Stop"][0]["hooks"][0]["command"]
-    assert SHARED_CONTEXT_HOOK_MODULE in codex_hooks["hooks"]["SessionEnd"][0]["hooks"][0]["command"]
-    assert SHARED_CONTEXT_HOOK_MODULE in codex_hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-    assert SHARED_CONTEXT_HOOK_MODULE in codex_hooks["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
     assert sorted(codex_hooks["hooks"]) == sorted(CODEX_HOOK_EVENTS)
-    for event in ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse"):
-        assert (
-            codex_hooks["hooks"][event][-1]["hooks"][0]["additionalContextLimit"]
-            == CODEX_ADDITIONAL_CONTEXT_LIMIT
-        )
+    assert (
+        codex_hooks["hooks"]["UserPromptSubmit"][-1]["hooks"][0]["additionalContextLimit"]
+        == CODEX_ADDITIONAL_CONTEXT_LIMIT
+    )
     assert "PermissionRequest" not in codex_hooks["hooks"]
     codex_install = next(
         item for item in result["results"] if item["target"] == "codex-hooks"
@@ -376,19 +453,10 @@ def test_install_codex_hooks_upserts_final_tool_events_and_preserves_others(tmp_
 
     assert data["description"] == CODEX_HOOK_DESCRIPTION
     assert "version" not in data
-    assert sum(
-        SHARED_CONTEXT_HOOK_MODULE in item["hooks"][0]["command"]
-        for item in hooks["PreToolUse"]
-    ) == 1
-    assert sum(
-        SHARED_CONTEXT_HOOK_MODULE in item["hooks"][0]["command"]
-        for item in hooks["PostToolUse"]
-    ) == 1
+    assert "PreToolUse" not in hooks
     assert {"hooks": [{"type": "command", "command": "python keep-me.py"}]} in hooks["PostToolUse"]
     assert SHARED_CONTEXT_HOOK_MODULE in hooks["UserPromptSubmit"][0]["hooks"][0]["command"]
-    assert SHARED_CONTEXT_HOOK_MODULE in hooks["SessionStart"][0]["hooks"][0]["command"]
-    assert SHARED_CONTEXT_HOOK_MODULE in hooks["SessionEnd"][0]["hooks"][0]["command"]
-    assert SHARED_CONTEXT_HOOK_MODULE in hooks["Stop"][0]["hooks"][0]["command"]
+    assert "Stop" not in hooks
 
 
 def test_install_codex_hooks_preserves_third_party_siblings_in_same_group(
@@ -408,6 +476,9 @@ def test_install_codex_hooks_preserves_third_party_siblings_in_same_group(
                     "PreToolUse": [
                         {"matcher": ".*", "hooks": [shared, third_party]}
                     ],
+                    "Stop": [
+                        {"hooks": [shared, third_party]}
+                    ],
                     "LegacyEvent": [
                         {"hooks": [shared, third_party]}
                     ],
@@ -425,7 +496,8 @@ def test_install_codex_hooks_preserves_third_party_siblings_in_same_group(
         SHARED_CONTEXT_HOOK_MODULE in nested.get("command", "")
         for group in hooks["PreToolUse"]
         for nested in group["hooks"]
-    ) == 1
+    ) == 0
+    assert hooks["Stop"] == [{"hooks": [third_party]}]
     assert hooks["LegacyEvent"] == [{"hooks": [third_party]}]
 
 
@@ -526,7 +598,7 @@ def test_uninstall_all_agent_mcp_removes_only_shared_context_entries(tmp_path: P
     cursor_hooks_path.write_text(json.dumps(cursor_hooks), encoding="utf-8")
     codex_hooks_path = home / ".codex" / "hooks.json"
     codex_hooks = json.loads(codex_hooks_path.read_text(encoding="utf-8"))
-    codex_hooks["hooks"]["SessionStart"][0]["hooks"].append(
+    codex_hooks["hooks"]["UserPromptSubmit"][0]["hooks"].append(
         {"type": "command", "command": "python keep-grouped.py"}
     )
     codex_hooks["hooks"]["UserPromptSubmit"].append({"hooks": [{"type": "command", "command": "python keep-me.py"}]})
@@ -549,9 +621,9 @@ def test_uninstall_all_agent_mcp_removes_only_shared_context_entries(tmp_path: P
     assert "[mcp_servers.unityMCP]" in codex_after
     assert 'command = "unity"' in codex_after
     assert cursor_hooks_after["hooks"]["beforeSubmitPrompt"] == [{"command": "python keep-me.py"}]
-    assert codex_hooks_after["hooks"]["UserPromptSubmit"] == [{"hooks": [{"type": "command", "command": "python keep-me.py"}]}]
-    assert codex_hooks_after["hooks"]["SessionStart"] == [
-        {"hooks": [{"type": "command", "command": "python keep-grouped.py"}]}
+    assert codex_hooks_after["hooks"]["UserPromptSubmit"] == [
+        {"hooks": [{"type": "command", "command": "python keep-grouped.py"}]},
+        {"hooks": [{"type": "command", "command": "python keep-me.py"}]},
     ]
 
 

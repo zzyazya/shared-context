@@ -32,6 +32,10 @@ from shared_context.central.public_project_work import (
     PublicProjectWorkStaleError,
     PublicProjectWorkStore,
 )
+from shared_context.contracts.assist_public_work import (
+    ASSIST_PUBLIC_PROJECT_WORK_DELTA_RESPONSE_SCHEMA,
+    PUBLIC_WORK_QUERY_CLOSURE_SCHEMA,
+)
 from shared_context.contracts.governance import (
     AuthenticatedPrincipal,
     GovernedScopeDirectory,
@@ -755,6 +759,591 @@ def test_catalog_transaction_creates_full_demo_in_one_revision_and_replays(
     assert [int(row["catalog_revision"]) for row in revisions] == [0, 1]
 
 
+def test_priority_entry_query_closure_proves_global_dependency_answer(
+    central_system: dict[str, Any],
+) -> None:
+    service: PublicProjectWorkService = central_system["service"]
+    feature_id = "feature-priority-entry"
+    entry_id = "wp-priority-entry"
+    ready_successor_id = "wp-ready-after-entry"
+    intermediate_id = "wp-intermediate-blocker"
+    waiting_successor_id = "wp-waiting-after-entry"
+    command = catalog_transaction(
+        central_system,
+        command_id="catalog-priority-entry-proof",
+        expected_revision=0,
+        changes=[
+            transaction_feature_change(feature_id),
+            transaction_work_package_change(feature_id, entry_id),
+            transaction_work_package_change(
+                feature_id,
+                ready_successor_id,
+                dependency_ids=[entry_id],
+            ),
+            transaction_work_package_change(
+                feature_id,
+                intermediate_id,
+                dependency_ids=[ready_successor_id],
+            ),
+            transaction_work_package_change(
+                feature_id,
+                waiting_successor_id,
+                dependency_ids=[entry_id, intermediate_id],
+            ),
+        ],
+    )
+    receipt = service.apply_catalog_transaction(
+        principal(MAINTAINER_ID), command
+    )
+    assert receipt["status"] == "committed"
+    drain_progress(service)
+
+    result = service.query_assist_delta(
+        principal(MAINTAINER_ID),
+        PROJECT_ID,
+        query="",
+        max_total_items=3,
+        result_extent="bounded",
+        focus={
+            "workstream_ids": [],
+            "feature_ids": [],
+            "work_package_ids": [],
+        },
+        known_work_view_token=None,
+        baseline_mode="establish",
+        page_size=3,
+        analysis_kind="priority_entry",
+    )
+
+    assert result["status"] == "changed"
+    assert len(result["relevant_work_items"]) == 1
+    assert result["relevant_work_items"][0]["work_package_id"] == entry_id
+    closure = result["query_closure"]
+    assert closure["coverage_complete"] is True
+    assert closure["answer_ready"] is True
+    assert closure["total_work_packages"] == 4
+    assert closure["unfinished_work_packages"] == 4
+    assert PUBLIC_WORK_QUERY_CLOSURE_SCHEMA == "public_work_query_closure.v2"
+    assert closure["schema"] == PUBLIC_WORK_QUERY_CLOSURE_SCHEMA
+    assert closure["dependency_root_count"] == 1
+    assert closure["dependency_root_ids"] == [entry_id]
+    assert closure["unique_entry"]["work_package_id"] == entry_id
+    successors = {
+        item["work_package_id"]: item
+        for item in closure["direct_successors"]
+    }
+    assert set(successors) == {ready_successor_id, waiting_successor_id}
+    assert successors[ready_successor_id][
+        "remaining_blocking_dependency_ids_after_entry"
+    ] == []
+    assert successors[ready_successor_id][
+        "dependency_gate_cleared_after_entry"
+    ] is True
+    assert successors[waiting_successor_id][
+        "remaining_blocking_dependency_ids_after_entry"
+    ] == [intermediate_id]
+    assert successors[waiting_successor_id][
+        "dependency_gate_cleared_after_entry"
+    ] is False
+    assert closure["proof_digest"].startswith("sha256:")
+    assert len(closure["proof_digest"]) == 71
+
+    legacy_focus_digest = sha256_text(
+        json.dumps(
+            {
+                "mode": "role_query",
+                "query": "",
+                "limit": 3,
+                "response_schema": (
+                    ASSIST_PUBLIC_PROJECT_WORK_DELTA_RESPONSE_SCHEMA
+                ),
+                "coverage_complete": True,
+                "analysis_kind": "priority_entry",
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    )
+    legacy_token = {
+        **result["work_view_token"],
+        "focus_digest": legacy_focus_digest,
+    }
+    with pytest.raises(
+        PublicProjectWorkContractError,
+        match="assist_public_project_work_delta_recheck_scope_mismatch",
+    ):
+        service.query_assist_delta(
+            principal(MAINTAINER_ID),
+            PROJECT_ID,
+            query="",
+            max_total_items=3,
+            result_extent="bounded",
+            focus={
+                "workstream_ids": [],
+                "feature_ids": [],
+                "work_package_ids": [],
+            },
+            known_work_view_token=legacy_token,
+            baseline_mode="recheck",
+            page_size=3,
+            analysis_kind="priority_entry",
+        )
+
+
+def test_priority_entry_successor_actionability_respects_business_lifecycle(
+    central_system: dict[str, Any],
+) -> None:
+    service: PublicProjectWorkService = central_system["service"]
+    feature_id = "feature-successor-actionability"
+    entry_id = "wp-successor-entry"
+    lifecycle_cases = {
+        "wp-successor-paused": ("paused", "paused"),
+        "wp-successor-cancelled": ("cancelled", "terminal_lifecycle"),
+        "wp-successor-archived": ("archived", "terminal_lifecycle"),
+    }
+    successor_changes: list[dict[str, Any]] = []
+    for work_package_id, (lifecycle, _expected) in lifecycle_cases.items():
+        change = transaction_work_package_change(
+            feature_id,
+            work_package_id,
+            dependency_ids=[entry_id],
+        )
+        change["patch"]["set_fields"]["business_lifecycle"] = lifecycle
+        successor_changes.append(change)
+    receipt = service.apply_catalog_transaction(
+        principal(MAINTAINER_ID),
+        catalog_transaction(
+            central_system,
+            command_id="catalog-successor-actionability",
+            expected_revision=0,
+            changes=[
+                transaction_feature_change(feature_id),
+                transaction_work_package_change(feature_id, entry_id),
+                *successor_changes,
+            ],
+        ),
+    )
+    assert receipt["status"] == "committed"
+    drain_progress(service)
+
+    result = service.query_assist_delta(
+        principal(MAINTAINER_ID),
+        PROJECT_ID,
+        query="",
+        max_total_items=3,
+        result_extent="bounded",
+        focus={
+            "workstream_ids": [],
+            "feature_ids": [],
+            "work_package_ids": [],
+        },
+        known_work_view_token=None,
+        baseline_mode="establish",
+        page_size=3,
+        analysis_kind="priority_entry",
+    )
+
+    closure = result["query_closure"]
+    assert closure["dependency_root_ids"] == [entry_id]
+    successors = {
+        item["work_package_id"]: item
+        for item in closure["direct_successors"]
+    }
+    assert set(successors) == set(lifecycle_cases)
+    for work_package_id, (lifecycle, expected_reason) in lifecycle_cases.items():
+        successor = successors[work_package_id]
+        assert successor["business_lifecycle"] == lifecycle
+        assert successor["has_reported_blocker"] is False
+        assert successor["dependency_gate_cleared_after_entry"] is True
+        assert successor["becomes_actionable_after_entry"] is False
+        assert successor["actionability_after_entry"] == expected_reason
+
+
+def test_priority_entry_successor_actionability_respects_reported_blocker(
+    central_system: dict[str, Any],
+) -> None:
+    service: PublicProjectWorkService = central_system["service"]
+    feature_id = "feature-successor-reported-blocker"
+    entry_id = "wp-successor-reported-blocker-entry"
+    successor_id = "wp-successor-reported-blocker"
+    receipt = service.apply_catalog_transaction(
+        principal(MAINTAINER_ID),
+        catalog_transaction(
+            central_system,
+            command_id="catalog-successor-reported-blocker",
+            expected_revision=0,
+            changes=[
+                transaction_feature_change(feature_id),
+                transaction_work_package_change(feature_id, entry_id),
+                transaction_work_package_change(
+                    feature_id,
+                    successor_id,
+                    dependency_ids=[entry_id],
+                ),
+            ],
+        ),
+    )
+    assert receipt["status"] == "committed"
+    drain_progress(service)
+
+    blocked = service.submit_observation(
+        principal(OWNER_ID),
+        contribution(
+            central_system,
+            observation_id="successor-reported-blocker-progress",
+            contributor_role="primary_owner",
+            source_id="successor-reported-blocker-source",
+            source_revision="revision-1",
+            blocker_delta="A maintainer decision is still required.",
+            catalog_revision=1,
+            feature_id=feature_id,
+            work_package_id=successor_id,
+        ),
+    )
+    assert blocked["work_package_status"] == "blocked"
+    drain_progress(service)
+
+    result = service.query_assist_delta(
+        principal(MAINTAINER_ID),
+        PROJECT_ID,
+        query="",
+        max_total_items=3,
+        result_extent="bounded",
+        focus={
+            "workstream_ids": [],
+            "feature_ids": [],
+            "work_package_ids": [],
+        },
+        known_work_view_token=None,
+        baseline_mode="establish",
+        page_size=3,
+        analysis_kind="priority_entry",
+    )
+
+    closure = result["query_closure"]
+    assert closure["dependency_root_ids"] == [entry_id]
+    assert len(closure["direct_successors"]) == 1
+    successor = closure["direct_successors"][0]
+    assert successor["work_package_id"] == successor_id
+    assert successor["has_reported_blocker"] is True
+    assert successor["dependency_gate_cleared_after_entry"] is True
+    assert successor["becomes_actionable_after_entry"] is False
+    assert successor["actionability_after_entry"] == "reported_blocker"
+
+
+def test_priority_entry_keeps_reported_blocked_dependency_root(
+    central_system: dict[str, Any],
+) -> None:
+    service: PublicProjectWorkService = central_system["service"]
+    feature_id = "feature-reported-blocked-root"
+    root_id = "wp-reported-blocked-root"
+    successor_id = "wp-after-reported-blocked-root"
+    receipt = service.apply_catalog_transaction(
+        principal(MAINTAINER_ID),
+        catalog_transaction(
+            central_system,
+            command_id="catalog-reported-blocked-root",
+            expected_revision=0,
+            changes=[
+                transaction_feature_change(feature_id),
+                transaction_work_package_change(feature_id, root_id),
+                transaction_work_package_change(
+                    feature_id,
+                    successor_id,
+                    dependency_ids=[root_id],
+                ),
+            ],
+        ),
+    )
+    assert receipt["status"] == "committed"
+    drain_progress(service)
+
+    blocked = service.submit_observation(
+        principal(OWNER_ID),
+        contribution(
+            central_system,
+            observation_id="reported-blocked-root-progress",
+            contributor_role="primary_owner",
+            source_id="reported-blocked-root-source",
+            source_revision="revision-1",
+            blocker_delta="A maintainer decision is still required.",
+            catalog_revision=1,
+            feature_id=feature_id,
+            work_package_id=root_id,
+        ),
+    )
+    assert blocked["work_package_status"] == "blocked"
+    drain_progress(service)
+
+    result = service.query_assist_delta(
+        principal(MAINTAINER_ID),
+        PROJECT_ID,
+        query="",
+        max_total_items=3,
+        result_extent="bounded",
+        focus={
+            "workstream_ids": [],
+            "feature_ids": [],
+            "work_package_ids": [],
+        },
+        known_work_view_token=None,
+        baseline_mode="establish",
+        page_size=3,
+        analysis_kind="priority_entry",
+    )
+
+    assert result["status"] == "changed"
+    assert len(result["relevant_work_items"]) == 1
+    root_item = result["relevant_work_items"][0]
+    assert root_item["work_package_id"] == root_id
+    assert root_item["status"] == "blocked"
+    assert root_item["compact"]["delivery_state"][
+        "has_reported_blocker"
+    ] is True
+    selector = validate_public_project_work_selector(
+        root_item["exact_selector"], expected_project_id=PROJECT_ID
+    )
+    assert selector["object_kind"] == "work_package"
+    assert selector["work_package_id"] == root_id
+
+    closure = result["query_closure"]
+    assert closure["schema"] == PUBLIC_WORK_QUERY_CLOSURE_SCHEMA
+    assert closure["answer_ready"] is True
+    assert closure["dependency_root_count"] == 1
+    assert closure["dependency_root_ids"] == [root_id]
+    assert closure["unique_entry"]["status"] == "blocked"
+    assert closure["unique_entry"]["current_blocking_dependency_ids"] == []
+    assert closure["unique_entry"]["verification_status"] == "missing"
+    assert [
+        item["work_package_id"] for item in closure["direct_successors"]
+    ] == [successor_id]
+
+
+def test_priority_entry_zero_dependency_root_has_no_fallback_item(
+    central_system: dict[str, Any],
+) -> None:
+    service: PublicProjectWorkService = central_system["service"]
+    feature_id = "feature-zero-dependency-root"
+    terminal_dependency_id = "wp-terminal-unfinished-dependency"
+    waiting_id = "wp-waiting-on-terminal-dependency"
+    terminal_dependency = transaction_work_package_change(
+        feature_id,
+        terminal_dependency_id,
+    )
+    terminal_dependency["patch"]["set_fields"][
+        "business_lifecycle"
+    ] = "archived"
+    receipt = service.apply_catalog_transaction(
+        principal(MAINTAINER_ID),
+        catalog_transaction(
+            central_system,
+            command_id="catalog-zero-dependency-root",
+            expected_revision=0,
+            changes=[
+                transaction_feature_change(feature_id),
+                terminal_dependency,
+                transaction_work_package_change(
+                    feature_id,
+                    waiting_id,
+                    dependency_ids=[terminal_dependency_id],
+                ),
+            ],
+        ),
+    )
+    assert receipt["status"] == "committed"
+    drain_progress(service)
+
+    result = service.query_assist_delta(
+        principal(MAINTAINER_ID),
+        PROJECT_ID,
+        query="",
+        max_total_items=3,
+        result_extent="bounded",
+        focus={
+            "workstream_ids": [],
+            "feature_ids": [],
+            "work_package_ids": [],
+        },
+        known_work_view_token=None,
+        baseline_mode="establish",
+        page_size=3,
+        analysis_kind="priority_entry",
+    )
+
+    assert result["status"] == "changed"
+    assert result["relevant_work_items"] == []
+    closure = result["query_closure"]
+    assert closure["schema"] == PUBLIC_WORK_QUERY_CLOSURE_SCHEMA
+    assert closure["coverage_complete"] is True
+    assert closure["answer_ready"] is False
+    assert closure["unfinished_work_packages"] == 1
+    assert closure["dependency_root_count"] == 0
+    assert closure["dependency_root_ids"] == []
+    assert closure["unique_entry"] == {}
+    assert closure["direct_successors"] == []
+    assert closure["reasons"] == ["dependency_root_not_unique"]
+
+
+def test_priority_entry_multiple_dependency_roots_has_no_body_items(
+    central_system: dict[str, Any],
+) -> None:
+    service: PublicProjectWorkService = central_system["service"]
+    feature_id = "feature-multiple-dependency-roots"
+    first_root_id = "wp-first-dependency-root"
+    second_root_id = "wp-second-dependency-root"
+    receipt = service.apply_catalog_transaction(
+        principal(MAINTAINER_ID),
+        catalog_transaction(
+            central_system,
+            command_id="catalog-multiple-dependency-roots",
+            expected_revision=0,
+            changes=[
+                transaction_feature_change(feature_id),
+                transaction_work_package_change(feature_id, first_root_id),
+                transaction_work_package_change(feature_id, second_root_id),
+            ],
+        ),
+    )
+    assert receipt["status"] == "committed"
+    drain_progress(service)
+
+    result = service.query_assist_delta(
+        principal(MAINTAINER_ID),
+        PROJECT_ID,
+        query="",
+        max_total_items=3,
+        result_extent="bounded",
+        focus={
+            "workstream_ids": [],
+            "feature_ids": [],
+            "work_package_ids": [],
+        },
+        known_work_view_token=None,
+        baseline_mode="establish",
+        page_size=3,
+        analysis_kind="priority_entry",
+    )
+
+    assert result["status"] == "changed"
+    assert result["relevant_work_items"] == []
+    closure = result["query_closure"]
+    assert closure["schema"] == PUBLIC_WORK_QUERY_CLOSURE_SCHEMA
+    assert closure["coverage_complete"] is True
+    assert closure["answer_ready"] is False
+    assert closure["unfinished_work_packages"] == 2
+    assert closure["dependency_root_count"] == 2
+    assert closure["dependency_root_ids"] == sorted(
+        [first_root_id, second_root_id]
+    )
+    assert closure["unique_entry"] == {}
+    assert closure["direct_successors"] == []
+    assert closure["reasons"] == ["dependency_root_not_unique"]
+
+
+def test_natural_language_query_resolves_one_exact_work_title_and_feature_summary(
+    central_system: dict[str, Any],
+) -> None:
+    service: PublicProjectWorkService = central_system["service"]
+    feature_id = "feature-readable-progress"
+    target_id = "wp-outbox-receipt-pending-merge"
+    lexical_neighbor_id = "wp-receipt-query-adapter"
+    feature_change = transaction_feature_change(feature_id)
+    feature_change["patch"]["set_fields"].update(
+        {
+            "title": "任务进度可靠提交",
+            "goal_and_boundary": "保证任务进度可靠提交并可恢复。",
+        }
+    )
+    target_change = transaction_work_package_change(feature_id, target_id)
+    target_change["patch"]["set_fields"].update(
+        {
+            "title": "Outbox、Receipt 与 Pending Merge",
+            "goal_and_boundary": "实现可靠提交、中断恢复和回执收敛。",
+        }
+    )
+    lexical_neighbor = transaction_work_package_change(
+        feature_id, lexical_neighbor_id
+    )
+    lexical_neighbor["patch"]["set_fields"].update(
+        {
+            "title": "Receipt 查询适配",
+            "goal_and_boundary": "为查询端提供 receipt 状态。",
+        }
+    )
+    receipt = service.apply_catalog_transaction(
+        principal(MAINTAINER_ID),
+        catalog_transaction(
+            central_system,
+            command_id="catalog-readable-progress-query",
+            expected_revision=0,
+            changes=[feature_change, target_change, lexical_neighbor],
+        ),
+    )
+    assert receipt["status"] == "committed"
+    drain_progress(service)
+
+    result = service.context(
+        principal(MAINTAINER_ID),
+        PROJECT_ID,
+        query="Outbox、Receipt 与 Pending Merge 这个任务做得怎么样了",
+        limit=20,
+    )
+
+    assert result["query_summary"]["matched_total"] == 1
+    assert result["query_summary"]["target_resolution"] == {
+        "mode": "unique_title_or_alias",
+        "is_unique": True,
+        "resolved_object": {
+            "object_kind": "work_package",
+            "title": "Outbox、Receipt 与 Pending Merge",
+            "feature_id": feature_id,
+            "work_package_id": target_id,
+        },
+    }
+    assert [
+        item["work_package_id"] for item in result["relevant_work_items"]
+    ] == [target_id]
+    assert result["query_summary"]["feature_count"] == 1
+    feature_summary = result["query_summary"]["feature_summaries"][0]
+    assert feature_summary["title"] == "任务进度可靠提交"
+    assert feature_summary["work_package_count"] == 2
+    assert feature_summary["work_package_progress_counts"][
+        "no_progress_observed"
+    ] == 2
+    assert result["query_summary"]["work_package_progress_counts"] == {
+        "matched": 1,
+        "no_progress_observed": 1,
+        "implementation_in_progress": 0,
+        "implementation_reported_complete": 0,
+        "verification_pending_after_completion_claim": 0,
+        "reported_blocker": 0,
+        "waiting_on_dependency": 0,
+        "formal_done": 0,
+        "verification_failed": 0,
+    }
+
+    feature_result = service.context(
+        principal(MAINTAINER_ID),
+        PROJECT_ID,
+        query="任务进度可靠提交这个功能做得怎么样了",
+        limit=20,
+    )
+    assert feature_result["query_summary"]["matched_total"] == 1
+    assert feature_result["query_summary"]["target_resolution"]["resolved_object"] == {
+        "object_kind": "feature",
+        "title": "任务进度可靠提交",
+        "feature_id": feature_id,
+        "work_package_id": "",
+    }
+    assert [
+        item["object_kind"] for item in feature_result["relevant_work_items"]
+    ] == ["feature"]
+    assert feature_result["query_summary"]["feature_summaries"][0][
+        "work_package_count"
+    ] == 2
+
+
 @pytest.mark.parametrize("invalid_index", [0, 1, 2])
 def test_catalog_transaction_any_invalid_change_rolls_back_all_business_state(
     central_system: dict[str, Any],
@@ -895,6 +1484,124 @@ def drain_progress(service: PublicProjectWorkService) -> None:
         ):
             return
     raise AssertionError("public project work processing did not quiesce")
+
+
+def test_feature_summary_aggregates_mixed_delivery_states_from_central_facts(
+    central_system: dict[str, Any],
+) -> None:
+    """R404 fixture: one Feature carries progress, completion and a real blocker."""
+
+    service: PublicProjectWorkService = central_system["service"]
+    feature_id = "feature-mixed-delivery"
+    in_progress_id = "wp-mixed-in-progress"
+    completed_id = "wp-mixed-completed"
+    blocked_id = "wp-mixed-blocked"
+    receipt = service.apply_catalog_transaction(
+        principal(MAINTAINER_ID),
+        catalog_transaction(
+            central_system,
+            command_id="catalog-feature-mixed-delivery",
+            expected_revision=0,
+            changes=[
+                transaction_feature_change(feature_id),
+                transaction_work_package_change(feature_id, in_progress_id),
+                transaction_work_package_change(feature_id, completed_id),
+                transaction_work_package_change(feature_id, blocked_id),
+            ],
+        ),
+    )
+    catalog_revision = int(receipt["committed_revision"])
+
+    service.submit_observation(
+        principal(OWNER_ID),
+        contribution(
+            central_system,
+            observation_id="mixed-delivery-in-progress",
+            contributor_role="primary_owner",
+            source_id="mixed-in-progress-window",
+            source_revision="revision-1",
+            progress_delta="Implementation is actively progressing.",
+            catalog_revision=catalog_revision,
+            feature_id=feature_id,
+            work_package_id=in_progress_id,
+        ),
+    )
+    service.submit_observation(
+        principal(OWNER_ID),
+        contribution(
+            central_system,
+            observation_id="mixed-delivery-completed",
+            contributor_role="primary_owner",
+            source_id="mixed-completed-window",
+            source_revision="revision-1",
+            completion_claim=True,
+            progress_delta="Implementation and tests are reported complete.",
+            catalog_revision=catalog_revision,
+            feature_id=feature_id,
+            work_package_id=completed_id,
+        ),
+    )
+    service.submit_observation(
+        principal(OWNER_ID),
+        contribution(
+            central_system,
+            observation_id="mixed-delivery-blocked",
+            contributor_role="primary_owner",
+            source_id="mixed-blocked-window",
+            source_revision="revision-1",
+            progress_delta="Implementation reached the ownership boundary.",
+            blocker_delta="A maintainer ownership decision is required.",
+            catalog_revision=catalog_revision,
+            feature_id=feature_id,
+            work_package_id=blocked_id,
+        ),
+    )
+    drain_progress(service)
+
+    context = service.context(
+        principal(OWNER_ID),
+        PROJECT_ID,
+        query=f"Feature {feature_id}",
+        limit=20,
+    )
+    feature = next(
+        item
+        for item in context["query_summary"]["feature_summaries"]
+        if item["feature_id"] == feature_id
+    )
+    counts = feature["work_package_progress_counts"]
+    assert counts["implementation_in_progress"] == 1
+    assert counts["implementation_reported_complete"] == 1
+    assert counts["verification_pending_after_completion_claim"] == 1
+    assert counts["reported_blocker"] == 1
+    assert counts["formal_done"] == 0
+    assert counts["verification_failed"] == 0
+
+    notables = feature["notable_work_packages"]
+    assert [
+        item["work_package_id"]
+        for item in notables["implementation_in_progress"]
+    ] == [in_progress_id]
+    assert [
+        item["work_package_id"]
+        for item in notables["implementation_reported_complete"]
+    ] == [completed_id]
+    assert [
+        item["work_package_id"]
+        for item in notables["reported_blocker"]
+    ] == [blocked_id]
+    assert all(
+        truncated is False
+        for truncated in feature["notable_work_packages_truncated"].values()
+    )
+    # These are orthogonal facts: the same completed package is also pending
+    # Verification, so callers must never sum categories into a completion rate.
+    assert (
+        counts["implementation_reported_complete"]
+        + counts["verification_pending_after_completion_claim"]
+        + counts["reported_blocker"]
+    ) == 3
+    assert feature["work_package_count"] == 3
 
 
 @pytest.mark.parametrize(
@@ -2130,21 +2837,42 @@ def test_partial_query_freezes_material_roles_commands_and_freshness_filters(
     assert fresh_filtered["relevant_work_items"] == []
     assert fresh_filtered["query_summary"] == {
         "matched_total": 0,
+        "target_resolution": {
+            "mode": "no_match",
+            "is_unique": False,
+            "resolved_object": {},
+        },
         "object_kind_counts": {},
         "formal_status_counts": {},
         "work_package_formal_status_counts": {},
-        "work_package_delivery_counts": {
+        "work_package_progress_counts": {
             "matched": 0,
+            "no_progress_observed": 0,
+            "implementation_in_progress": 0,
             "implementation_reported_complete": 0,
             "verification_pending_after_completion_claim": 0,
             "reported_blocker": 0,
-            "dependency_blocker": 0,
+            "waiting_on_dependency": 0,
+            "formal_done": 0,
+            "verification_failed": 0,
         },
+        "latest_matched_work_update_at": "",
+        "feature_count": 0,
+        "feature_summaries": [],
+        "feature_summaries_truncated": False,
         "workstream_count": 0,
         "workstream_summaries": [],
         "workstream_summaries_truncated": False,
         "complete_for_query_view_generation": True,
         "source_projection_pending": True,
+        "observation_coverage": {
+            "covers": "central_accepted_route4_facts",
+            "observed_through": "",
+            "current_active_windows_fully_observed": "unknown",
+            "limitations": [
+                "current_or_active_window_facts_not_yet_submitted_are_not_visible"
+            ],
+        },
     }
     assert fresh_filtered["page"] == {
         "offset": 0,
@@ -6453,6 +7181,161 @@ def test_pre_note_selector_is_submittable_and_invalidates_on_each_new_fact(
     )
     assert published_item["exact_selector"]["note_revision"] >= 1
     assert published_item["verification_revision"] == 0
+
+
+def test_note_explains_catalog_stage_and_current_dependency_blockers(
+    central_system: dict[str, Any],
+) -> None:
+    service: PublicProjectWorkService = central_system["service"]
+    establish_catalog(central_system)
+    dependency_id = "work-package-note-dependency"
+    dependency_change = transaction_work_package_change(
+        FEATURE_ID,
+        dependency_id,
+    )
+    service.submit_observation(
+        principal(MAINTAINER_ID),
+        catalog_change(
+            central_system,
+            observation_id="catalog-note-dependency",
+            expected_revision=2,
+            target=dict(dependency_change["target"]),
+            set_fields=dict(dependency_change["patch"]["set_fields"]),
+        ),
+    )
+    service.submit_observation(
+        principal(MAINTAINER_ID),
+        catalog_change(
+            central_system,
+            observation_id="catalog-note-target-dependency",
+            expected_revision=3,
+            target={
+                "target_kind": "work_package",
+                "workstream_id": "",
+                "feature_id": FEATURE_ID,
+                "work_package_id": WORK_PACKAGE_ID,
+            },
+            set_fields={"dependency_work_package_ids": [dependency_id]},
+            change_kind="patch",
+        ),
+    )
+    service.submit_observation(
+        principal(OWNER_ID),
+        contribution(
+            central_system,
+            observation_id="note-target-progress",
+            contributor_role="primary_owner",
+            source_id="note-target-window",
+            source_revision="revision-1",
+            catalog_revision=4,
+        ),
+    )
+    drain_progress(service)
+
+    blocked_context = service.context(
+        principal(OWNER_ID), PROJECT_ID, query="", limit=20
+    )
+    blocked_item = next(
+        item
+        for item in blocked_context["relevant_work_items"]
+        if item["object_kind"] == "work_package"
+        and item["work_package_id"] == WORK_PACKAGE_ID
+    )
+    blocked_note = service.context(
+        principal(OWNER_ID),
+        PROJECT_ID,
+        selector=blocked_item["exact_selector"],
+        operation="full_text",
+    )["content"]
+    assert blocked_item["status"] == "blocked"
+    feature_summary = next(
+        item
+        for item in blocked_context["query_summary"]["feature_summaries"]
+        if item["feature_id"] == FEATURE_ID
+    )
+    assert feature_summary["work_package_progress_counts"][
+        "waiting_on_dependency"
+    ] == 1
+    assert [
+        item["work_package_id"]
+        for item in feature_summary["notable_work_packages"][
+            "waiting_on_dependency"
+        ]
+    ] == [WORK_PACKAGE_ID]
+    assert feature_summary["notable_work_packages"]["reported_blocker"] == []
+    assert (
+        "- Catalog planned stage (maintainer-authored): `implementation`"
+        in blocked_note
+    )
+    assert "- Catalog stage is an observed execution fact: `false`" in blocked_note
+    assert "- Current stage:" not in blocked_note
+    assert "## Observed stage facts" in blocked_note
+    assert "## Dependency status" in blocked_note
+    assert f"- Declared dependencies: `{dependency_id}`" in blocked_note
+    assert (
+        "- Current blocking dependencies (formal status is not done): "
+        f"`{dependency_id}`"
+    ) in blocked_note
+    blocked_revision = int(blocked_item["exact_selector"]["note_revision"])
+
+    service.submit_observation(
+        principal(OWNER_ID),
+        contribution(
+            central_system,
+            observation_id="note-dependency-complete",
+            contributor_role="primary_owner",
+            source_id="note-dependency-window",
+            source_revision="revision-1",
+            completion_claim=True,
+            catalog_revision=4,
+            work_package_id=dependency_id,
+        ),
+    )
+    service.submit_observation(
+        principal(TESTER_ID),
+        verification(
+            central_system,
+            observation_id="note-dependency-verified",
+            expected_revision=0,
+            catalog_revision=4,
+            work_package_id=dependency_id,
+        ),
+    )
+    drain_progress(service)
+
+    unblocked_context = service.context(
+        principal(OWNER_ID), PROJECT_ID, query="", limit=20
+    )
+    unblocked_item = next(
+        item
+        for item in unblocked_context["relevant_work_items"]
+        if item["object_kind"] == "work_package"
+        and item["work_package_id"] == WORK_PACKAGE_ID
+    )
+    unblocked_note = service.context(
+        principal(OWNER_ID),
+        PROJECT_ID,
+        selector=unblocked_item["exact_selector"],
+        operation="full_text",
+    )["content"]
+    assert unblocked_item["status"] == "in_progress"
+    unblocked_feature_summary = next(
+        item
+        for item in unblocked_context["query_summary"]["feature_summaries"]
+        if item["feature_id"] == FEATURE_ID
+    )
+    assert unblocked_feature_summary["work_package_progress_counts"][
+        "waiting_on_dependency"
+    ] == 0
+    assert unblocked_feature_summary["notable_work_packages"][
+        "waiting_on_dependency"
+    ] == []
+    assert int(unblocked_item["exact_selector"]["note_revision"]) > blocked_revision
+    assert f"- Declared dependencies: `{dependency_id}`" in unblocked_note
+    assert (
+        "- Current blocking dependencies (formal status is not done): none"
+        in unblocked_note
+    )
 
 
 def test_review_facts_do_not_drive_development_or_formal_verification(

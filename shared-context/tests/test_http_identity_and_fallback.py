@@ -72,6 +72,10 @@ from shared_context.plugin.assist_runtime.application.attention_contracts import
 )
 from shared_context.plugin.assist_runtime.application.contracts import (
     CHECKPOINT_SCHEMA,
+    TEAM_METHOD_FOCUS_SCHEMA,
+)
+from shared_context.plugin.assist_runtime.domain.interaction_guidance import (
+    INTERACTION_GUIDANCE_SCHEMA,
 )
 from shared_context.plugin.assist_runtime.composer.contracts import (
     COMPOSITION_REQUEST_SCHEMA,
@@ -133,6 +137,9 @@ def test_http_sidecar_requires_token(
             field: ok[field]
             for field in expected
         } == expected
+        assert ASSIST_RUNTIME_SCHEMA_VERSION == "assist_runtime_local.v13"
+        assert CHECKPOINT_RESULT_SCHEMA == "assist_checkpoint_result.v5"
+        assert INTERACTION_GUIDANCE_SCHEMA == "assist_interaction_guidance.v1"
         assert SIDECAR_SCHEMA_VERSIONS == {
             "local_artifact_registry": "local_artifact_registry.v11",
             "conversation_governance": "conversation_governance.v8",
@@ -161,12 +168,16 @@ def test_http_sidecar_requires_token(
             "authenticated_endpoints": EndpointCredentialRegistry.SCHEMA,
             "user_owner_sync": USER_OWNER_SYNC_CONTRACT,
             "public_project_work_progress": LOCAL_PROGRESS_SCHEMA_VERSION,
-            "assist_runtime": ASSIST_RUNTIME_SCHEMA_VERSION,
-            "assist_task_aggregate": "assist_task_aggregate.v6",
-            "assist_evidence_binding": "assist_evidence_binding.v4",
-            "assist_binding_applicability_scope": "assist_binding_applicability_scope.v1",
+            # The durable SQLite authority is v13.  The Sidecar runtime
+            # contract is v14 because it also covers the public process wire;
+            # the two layers remain independently versioned.
+            "assist_runtime": "assist_runtime_local.v14",
+            "assist_task_aggregate": "assist_task_aggregate.v8",
+            "assist_evidence_binding": "assist_evidence_binding.v6",
+            "assist_evidence_subject_coverage": "assist_evidence_subject_coverage.v2",
+            "assist_binding_applicability_scope": "assist_binding_applicability_scope.v2",
             "assist_binding_source_applicability": "assist_binding_source_applicability.v1",
-            "assist_context_lease": "assist_context_lease.v3",
+            "assist_context_lease": "assist_context_lease.v5",
             "hook_governance_ingress": HOOK_GOVERNANCE_INGRESS_SCHEMA,
             "assist_composer_source_authority": (
                 COMPOSER_SOURCE_AUTHORITY_SCHEMA
@@ -176,7 +187,10 @@ def test_http_sidecar_requires_token(
             "assist_native_hook_wire_result": NATIVE_HOOK_WIRE_RESULT_SCHEMA,
             "assist_host_capability": HOST_CAPABILITY_SCHEMA,
             "assist_checkpoint": CHECKPOINT_SCHEMA,
+            "assist_team_method_focus": TEAM_METHOD_FOCUS_SCHEMA,
+            "assist_required_subject": "assist_required_subject.v1",
             "assist_checkpoint_result": CHECKPOINT_RESULT_SCHEMA,
+            "assist_interaction_guidance": INTERACTION_GUIDANCE_SCHEMA,
             "assist_task_attention_command": ATTENTION_COMMAND_SCHEMA,
             "assist_task_attention_result": ATTENTION_CONTROL_RESULT_SCHEMA,
             "assist_work_catalog_source_collection": (

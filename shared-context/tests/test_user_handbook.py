@@ -583,7 +583,63 @@ class SpyReranker:
 
     def __call__(self, _query: Mapping[str, Any], candidates: list[dict[str, Any]]):
         self.calls.append(candidates)
-        return [item["candidate_ref_id"] for item in reversed(candidates)]
+        return {
+            "resource_ids": [
+                item["candidate_ref_id"] for item in reversed(candidates)
+            ],
+            "ranking_resolution": "semantic_applied",
+            "semantic_applied": True,
+            "deterministic_fallback": False,
+            "deadline_exhausted": False,
+            "reason": "test_semantic_rerank",
+        }
+
+
+def test_ambiguous_search_without_reranker_is_explicit_deterministic_fallback(
+    tmp_path: Path,
+) -> None:
+    _, directory, _, engine, handbook = setup_handbook(tmp_path)
+    owner = principal("gz1001", "owner-a")
+    teammate = principal("gz1002", "member-a")
+    for index, title in enumerate(("方案评审法", "交付评审法"), start=1):
+        process(
+            engine,
+            owner,
+            user_proposal(
+                directory,
+                proposal_id=f"fallback-method-{index}",
+                owner=owner,
+                local_id=f"local-fallback-method-{index}",
+                resource_type="user_method_playbook",
+                title=title,
+                summary="用证据、影响和回退条件评审当前方案。",
+                content=f"# {title}\n\n先核对证据，再判断影响和回退。",
+                anchor=f"fallback review method {index}",
+                work_domain="technology",
+                problem_types=["delivery_review"],
+                question_types=["apply_method"],
+                transferable_application_contexts=["AMBIGUOUS_REVIEW_METHOD"],
+            ),
+        )
+    handbook.maintenance_rebuild_if_needed()
+
+    result = handbook.search(
+        teammate,
+        HandbookQuery(
+            owner_user_id=owner.user_id,
+            text="AMBIGUOUS_REVIEW_METHOD 怎么用于当前任务",
+        ),
+    )
+
+    assert result["status"] == "partial"
+    assert result["rerank_status"] == "not_configured"
+    assert result["reranker_invoked"] is False
+    assert result["ranking_resolution"] == "deterministic_fallback"
+    assert result["semantic_applied"] is False
+    assert result["deterministic_fallback"] is True
+    assert result["deadline_exhausted"] is False
+    assert result["retryable"] is False
+    assert result["clarification_questions"]
 
 
 def test_transferable_context_recalls_generalized_card_by_future_work_scene(

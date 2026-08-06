@@ -9,9 +9,12 @@ from shared_context.contracts.utils import sha256_text, stable_id
 
 from ._validation import (
     AssistDomainError,
+    MAX_OUTPUT_TARGET_LENGTH,
+    boolean,
     bounded_text,
     bounded_token,
     json_mapping,
+    nonnegative_int,
     opaque_id,
     public_project_id,
     require_exact_fields,
@@ -19,7 +22,11 @@ from ._validation import (
     sha256_digest,
     string_tuple,
 )
-from .mode_instance import PROFESSIONAL_LENS_FORBIDDEN_USES
+from .mode_instance import (
+    PROFESSIONAL_LENS_FORBIDDEN_USES,
+    professional_lens_focus_identity_is_valid,
+)
+from .output_use import PROFESSIONAL_LENS_ALLOWED_USES
 from .work_view_token import WorkViewToken
 
 
@@ -27,9 +34,9 @@ CONSUMPTION_ENVELOPE_SCHEMA = "consumption_envelope.v2"
 EVIDENCE_CLAIM_SCHEMA = "evidence_claim.v2"
 ACTION_GUIDANCE_SCHEMA = "action_guidance.v1"
 EVIDENCE_CLAIMS_PAYLOAD_SCHEMA = "evidence_claims_payload.v2"
-PROFESSIONAL_LENS_VIEW_SCHEMA = "professional_lens_view.v1"
-WORK_APPLICATION_ITEM_SCHEMA = "work_application_item.v1"
-WORK_APPLICATION_VIEW_SCHEMA = "work_application_view.v1"
+PROFESSIONAL_LENS_VIEW_SCHEMA = "professional_lens_view.v3"
+WORK_APPLICATION_ITEM_SCHEMA = "work_application_item.v2"
+WORK_APPLICATION_VIEW_SCHEMA = "work_application_view.v2"
 CONFLICT_FACT_SCHEMA = "conflict_fact.v1"
 CONFLICT_ITEM_SCHEMA = "conflict_item.v2"
 CONFLICT_VIEW_SCHEMA = "conflict_view.v2"
@@ -54,6 +61,12 @@ CONSUMPTION_CAPABILITIES = frozenset(
         "compose",
     }
 )
+PROFESSIONAL_LENS_VIEW_ALLOWED_USES = frozenset(
+    {"explain", "apply", "review_against", "generate_from"}
+)
+PROFESSIONAL_LENS_VIEW_USE_CONTRACT_KINDS = frozenset(
+    {"one_shot_capability", "persistent_output"}
+)
 FRESHNESS_VALUES = frozenset({"current", "historical", "pending", "unverified"})
 CONFIDENCE_VALUES = frozenset({"high", "medium", "low"})
 WORK_APPLICATION_KINDS = frozenset(
@@ -65,6 +78,40 @@ WORK_APPLICATION_KINDS = frozenset(
         "verification_queue",
         "completion_gate",
     }
+)
+WORK_APPLICATION_FACT_SCHEMAS = frozenset(
+    {
+        "work_object_facts.v1",
+        "work_package_delivery_facts.v1",
+        "feature_delivery_facts.v1",
+        "matched_work_summary_facts.v2",
+        "work_action_facts.v1",
+        "priority_entry_conclusion_facts.v1",
+    }
+)
+_FEATURE_DELIVERY_CATEGORIES = (
+    "implementation_reported_complete",
+    "verification_pending_after_completion_claim",
+    "reported_blocker",
+    "waiting_on_dependency",
+)
+_QUERY_PROGRESS_COUNT_FIELDS = (
+    "matched",
+    "no_progress_observed",
+    "implementation_in_progress",
+    "implementation_reported_complete",
+    "verification_pending_after_completion_claim",
+    "reported_blocker",
+    "waiting_on_dependency",
+    "formal_done",
+    "verification_failed",
+)
+_QUERY_NOTABLE_CATEGORIES = (
+    "implementation_reported_complete",
+    "implementation_in_progress",
+    "reported_blocker",
+    "waiting_on_dependency",
+    "verification_failed",
 )
 
 
@@ -401,6 +448,8 @@ class EvidenceClaimsPayload:
 @dataclass(frozen=True)
 class ProfessionalLensViewPayload:
     subject_user_id: str
+    focus_identity: str
+    use_contract_kind: str
     allowed_uses: tuple[str, ...]
     forbidden_uses: tuple[str, ...]
     method_claims: tuple[EvidenceClaim, ...]
@@ -408,13 +457,41 @@ class ProfessionalLensViewPayload:
 
     def __post_init__(self) -> None:
         opaque_id(self.subject_user_id, "subject_user_id")
-        string_tuple(
+        if not professional_lens_focus_identity_is_valid(
+            self.focus_identity
+        ):
+            raise AssistDomainError("professional_lens_focus_identity_invalid")
+        allowed_uses = string_tuple(
             self.allowed_uses,
             "professional_lens_allowed_uses",
             maximum_items=16,
             item_maximum=64,
             allow_empty=False,
         )
+        use_contract_kind = bounded_token(
+            self.use_contract_kind,
+            "professional_lens_view_use_contract_kind",
+        )
+        if use_contract_kind not in PROFESSIONAL_LENS_VIEW_USE_CONTRACT_KINDS:
+            raise AssistDomainError(
+                "professional_lens_view_use_contract_kind_invalid"
+            )
+        allowed_set = (
+            PROFESSIONAL_LENS_VIEW_ALLOWED_USES
+            if use_contract_kind == "one_shot_capability"
+            else PROFESSIONAL_LENS_ALLOWED_USES
+        )
+        if not set(allowed_uses).issubset(allowed_set):
+            raise AssistDomainError(
+                "professional_lens_view_allowed_use_invalid"
+            )
+        if (
+            use_contract_kind == "one_shot_capability"
+            and len(allowed_uses) != 1
+        ):
+            raise AssistDomainError(
+                "professional_lens_view_one_shot_use_count_invalid"
+            )
         forbidden = string_tuple(
             self.forbidden_uses,
             "professional_lens_forbidden_uses",
@@ -435,6 +512,8 @@ class ProfessionalLensViewPayload:
         return {
             "schema": PROFESSIONAL_LENS_VIEW_SCHEMA,
             "subject_user_id": self.subject_user_id,
+            "focus_identity": self.focus_identity,
+            "use_contract_kind": self.use_contract_kind,
             "allowed_uses": list(self.allowed_uses),
             "forbidden_uses": list(self.forbidden_uses),
             "method_claims": [item.to_dict() for item in self.method_claims],
@@ -451,6 +530,8 @@ class ProfessionalLensViewPayload:
             {
                 "schema",
                 "subject_user_id",
+                "focus_identity",
+                "use_contract_kind",
                 "allowed_uses",
                 "forbidden_uses",
                 "method_claims",
@@ -465,6 +546,15 @@ class ProfessionalLensViewPayload:
             raise AssistDomainError("professional_lens_method_claims_array_required")
         return cls(
             subject_user_id=opaque_id(data["subject_user_id"], "subject_user_id"),
+            focus_identity=(
+                str(data["focus_identity"])
+                if isinstance(data["focus_identity"], str)
+                else ""
+            ),
+            use_contract_kind=bounded_token(
+                data["use_contract_kind"],
+                "professional_lens_view_use_contract_kind",
+            ),
             allowed_uses=string_tuple(
                 data["allowed_uses"],
                 "professional_lens_allowed_uses",
@@ -487,12 +577,591 @@ class ProfessionalLensViewPayload:
         )
 
 
+def _fact_string_list(
+    value: Any,
+    label: str,
+    *,
+    maximum_items: int,
+    item_maximum: int = 512,
+) -> list[str]:
+    return list(
+        string_tuple(
+            value,
+            label,
+            maximum_items=maximum_items,
+            item_maximum=item_maximum,
+        )
+    )
+
+
+def _fact_count_map(
+    value: Any,
+    label: str,
+    *,
+    maximum_items: int = 32,
+    exact_keys: tuple[str, ...] | None = None,
+) -> dict[str, int]:
+    selected = require_mapping(value, label)
+    if len(selected) > maximum_items:
+        raise AssistDomainError(f"{label}_too_many_items")
+    if exact_keys is not None:
+        require_exact_fields(selected, set(exact_keys), label)
+    result: dict[str, int] = {}
+    for raw_key, raw_count in selected.items():
+        key = bounded_token(raw_key, f"{label}_key")
+        result[key] = nonnegative_int(raw_count, f"{label}_{key}")
+    return result
+
+
+def _fact_references(
+    value: Any,
+    label: str,
+    *,
+    maximum_items: int = 8,
+) -> list[dict[str, str]]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise AssistDomainError(f"{label}_array_required")
+    if len(value) > maximum_items:
+        raise AssistDomainError(f"{label}_too_many_items")
+    result: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for raw in value:
+        selected = require_mapping(raw, f"{label}_item")
+        require_exact_fields(
+            selected,
+            {"work_package_id", "title"},
+            f"{label}_item",
+        )
+        work_package_id = bounded_text(
+            selected["work_package_id"],
+            f"{label}_work_package_id",
+            maximum=192,
+            required=True,
+        )
+        if work_package_id in seen:
+            raise AssistDomainError(f"{label}_duplicates_forbidden")
+        seen.add(work_package_id)
+        result.append(
+            {
+                "work_package_id": work_package_id,
+                "title": bounded_text(
+                    selected["title"],
+                    f"{label}_title",
+                    maximum=1000,
+                ),
+            }
+        )
+    return result
+
+
+def _fact_notable_references(
+    value: Any,
+    label: str,
+    *,
+    maximum_items: int = 4,
+) -> list[dict[str, str]]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise AssistDomainError(f"{label}_array_required")
+    if len(value) > maximum_items:
+        raise AssistDomainError(f"{label}_too_many_items")
+    result: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for raw in value:
+        selected = require_mapping(raw, f"{label}_item")
+        require_exact_fields(
+            selected,
+            {
+                "work_package_id",
+                "title",
+                "latest_progress",
+                "current_blocker",
+                "next_action",
+            },
+            f"{label}_item",
+        )
+        work_package_id = bounded_text(
+            selected["work_package_id"],
+            f"{label}_work_package_id",
+            maximum=192,
+            required=True,
+        )
+        if work_package_id in seen:
+            raise AssistDomainError(f"{label}_duplicates_forbidden")
+        seen.add(work_package_id)
+        result.append(
+            {
+                "work_package_id": work_package_id,
+                "title": bounded_text(
+                    selected["title"], f"{label}_title", maximum=1000
+                ),
+                "latest_progress": bounded_text(
+                    selected["latest_progress"],
+                    f"{label}_latest_progress",
+                    maximum=1200,
+                ),
+                "current_blocker": bounded_text(
+                    selected["current_blocker"],
+                    f"{label}_current_blocker",
+                    maximum=1200,
+                ),
+                "next_action": bounded_text(
+                    selected["next_action"],
+                    f"{label}_next_action",
+                    maximum=1200,
+                ),
+            }
+        )
+    return result
+
+
+def _validate_work_application_facts(
+    value: Any,
+    *,
+    item_kind: str,
+) -> dict[str, Any]:
+    facts = json_mapping(
+        value,
+        "work_application_facts",
+        max_bytes=32_000,
+        allow_empty=False,
+    )
+    schema = bounded_token(facts.get("schema"), "work_application_facts_schema")
+    if schema not in WORK_APPLICATION_FACT_SCHEMAS:
+        raise AssistDomainError("work_application_facts_schema_invalid")
+
+    if schema == "work_object_facts.v1":
+        require_exact_fields(
+            facts,
+            {"schema", "object_kind", "formal_status", "verification_status"},
+            "work_object_facts",
+        )
+        bounded_token(facts["object_kind"], "work_object_kind")
+        bounded_token(facts["formal_status"], "work_object_formal_status")
+        bounded_token(
+            facts["verification_status"], "work_object_verification_status"
+        )
+    elif schema == "work_package_delivery_facts.v1":
+        require_exact_fields(
+            facts,
+            {
+                "schema",
+                "object_kind",
+                "work_package_id",
+                "formal_status",
+                "implementation_status",
+                "implementation_reported_complete",
+                "completion_claim_provenance",
+                "verification_status",
+                "latest_progress",
+                "current_blocker",
+                "next_action",
+                "catalog_planned_stage_id",
+                "observed_stage_ids",
+                "blocked_reason_types",
+                "declared_dependencies",
+                "blocking_dependencies",
+            },
+            "work_package_delivery_facts",
+        )
+        if facts["object_kind"] != "work_package":
+            raise AssistDomainError("work_package_delivery_object_kind_invalid")
+        bounded_text(
+            facts["work_package_id"],
+            "work_package_delivery_id",
+            maximum=192,
+            required=True,
+        )
+        for field in (
+            "formal_status",
+            "implementation_status",
+            "completion_claim_provenance",
+            "verification_status",
+        ):
+            bounded_token(facts[field], f"work_package_delivery_{field}")
+        boolean(
+            facts["implementation_reported_complete"],
+            "work_package_delivery_implementation_reported_complete",
+        )
+        for field in (
+            "latest_progress",
+            "current_blocker",
+            "next_action",
+            "catalog_planned_stage_id",
+        ):
+            bounded_text(
+                facts[field], f"work_package_delivery_{field}", maximum=1200
+            )
+        _fact_string_list(
+            facts["observed_stage_ids"],
+            "work_package_delivery_observed_stage_ids",
+            maximum_items=16,
+            item_maximum=192,
+        )
+        _fact_string_list(
+            facts["blocked_reason_types"],
+            "work_package_delivery_blocked_reason_types",
+            maximum_items=16,
+            item_maximum=192,
+        )
+        _fact_references(
+            facts["declared_dependencies"],
+            "work_package_delivery_declared_dependencies",
+            maximum_items=32,
+        )
+        _fact_references(
+            facts["blocking_dependencies"],
+            "work_package_delivery_blocking_dependencies",
+            maximum_items=32,
+        )
+    elif schema == "feature_delivery_facts.v1":
+        require_exact_fields(
+            facts,
+            {
+                "schema",
+                "object_kind",
+                "feature_id",
+                "formal_status",
+                "verification_status",
+                "work_package_status_counts",
+                "progress_counts",
+                "representative_items",
+            },
+            "feature_delivery_facts",
+        )
+        if facts["object_kind"] != "feature":
+            raise AssistDomainError("feature_delivery_object_kind_invalid")
+        bounded_text(
+            facts["feature_id"],
+            "feature_delivery_id",
+            maximum=192,
+            required=True,
+        )
+        bounded_token(facts["formal_status"], "feature_delivery_formal_status")
+        bounded_token(
+            facts["verification_status"], "feature_delivery_verification_status"
+        )
+        _fact_count_map(
+            facts["work_package_status_counts"],
+            "feature_delivery_work_package_status_counts",
+        )
+        _fact_count_map(
+            facts["progress_counts"],
+            "feature_delivery_progress_counts",
+            exact_keys=_FEATURE_DELIVERY_CATEGORIES,
+        )
+        representatives = require_mapping(
+            facts["representative_items"],
+            "feature_delivery_representative_items",
+        )
+        require_exact_fields(
+            representatives,
+            set(_FEATURE_DELIVERY_CATEGORIES),
+            "feature_delivery_representative_items",
+        )
+        for category in _FEATURE_DELIVERY_CATEGORIES:
+            _fact_references(
+                representatives[category],
+                f"feature_delivery_{category}_items",
+            )
+    elif schema == "matched_work_summary_facts.v2":
+        require_exact_fields(
+            facts,
+            {
+                "schema",
+                "project_id",
+                "scope_lifecycle_epoch",
+                "acl_version",
+                "catalog_revision",
+                "source_generation",
+                "query_view_generation",
+                "focus_digest",
+                "query_summary_digest",
+                "matched_total",
+                "target_resolution",
+                "object_kind_counts",
+                "formal_status_counts",
+                "work_package_formal_status_counts",
+                "work_package_progress_counts",
+                "latest_matched_work_update_at",
+                "feature_count",
+                "feature_summaries",
+                "feature_summaries_truncated",
+                "workstream_count",
+                "workstream_summaries",
+                "workstream_summaries_truncated",
+                "observation_coverage",
+            },
+            "matched_work_summary_facts",
+        )
+        public_project_id(facts["project_id"])
+        for field in (
+            "scope_lifecycle_epoch",
+            "acl_version",
+            "catalog_revision",
+            "source_generation",
+            "query_view_generation",
+            "matched_total",
+            "feature_count",
+            "workstream_count",
+        ):
+            nonnegative_int(facts[field], f"matched_work_summary_{field}")
+        sha256_digest(facts["focus_digest"], "matched_work_summary_focus_digest")
+        sha256_digest(
+            facts["query_summary_digest"],
+            "matched_work_summary_query_summary_digest",
+        )
+        target = require_mapping(
+            facts["target_resolution"], "matched_work_summary_target_resolution"
+        )
+        require_exact_fields(
+            target,
+            {"mode", "is_unique", "resolved_object"},
+            "matched_work_summary_target_resolution",
+        )
+        bounded_token(target["mode"], "matched_work_summary_target_mode")
+        boolean(target["is_unique"], "matched_work_summary_target_is_unique")
+        resolved = require_mapping(
+            target["resolved_object"], "matched_work_summary_resolved_object"
+        )
+        if resolved:
+            require_exact_fields(
+                resolved,
+                {"object_kind", "title", "feature_id", "work_package_id"},
+                "matched_work_summary_resolved_object",
+            )
+            bounded_token(
+                resolved["object_kind"], "matched_work_summary_resolved_kind"
+            )
+            for field in ("title", "feature_id", "work_package_id"):
+                bounded_text(
+                    resolved[field],
+                    f"matched_work_summary_resolved_{field}",
+                    maximum=1000 if field == "title" else 192,
+                )
+        for field in (
+            "object_kind_counts",
+            "formal_status_counts",
+            "work_package_formal_status_counts",
+        ):
+            _fact_count_map(facts[field], f"matched_work_summary_{field}")
+        _fact_count_map(
+            facts["work_package_progress_counts"],
+            "matched_work_summary_progress_counts",
+            exact_keys=_QUERY_PROGRESS_COUNT_FIELDS,
+        )
+        bounded_text(
+            facts["latest_matched_work_update_at"],
+            "matched_work_summary_latest_update",
+            maximum=128,
+        )
+        boolean(
+            facts["feature_summaries_truncated"],
+            "matched_work_summary_feature_summaries_truncated",
+        )
+        raw_features = facts["feature_summaries"]
+        if isinstance(raw_features, (str, bytes)) or not isinstance(
+            raw_features, (list, tuple)
+        ):
+            raise AssistDomainError("matched_work_summary_features_array_required")
+        if len(raw_features) > 4:
+            raise AssistDomainError("matched_work_summary_features_too_many_items")
+        for raw_feature in raw_features:
+            feature = require_mapping(raw_feature, "matched_work_summary_feature")
+            require_exact_fields(
+                feature,
+                {
+                    "feature_id",
+                    "title",
+                    "formal_status",
+                    "work_package_count",
+                    "work_package_progress_counts",
+                    "notable_work_packages",
+                    "notable_work_packages_truncated",
+                },
+                "matched_work_summary_feature",
+            )
+            bounded_text(
+                feature["feature_id"],
+                "matched_work_summary_feature_id",
+                maximum=192,
+                required=True,
+            )
+            bounded_text(
+                feature["title"], "matched_work_summary_feature_title", maximum=1000
+            )
+            bounded_token(
+                feature["formal_status"],
+                "matched_work_summary_feature_formal_status",
+            )
+            nonnegative_int(
+                feature["work_package_count"],
+                "matched_work_summary_feature_work_package_count",
+            )
+            _fact_count_map(
+                feature["work_package_progress_counts"],
+                "matched_work_summary_feature_progress_counts",
+                exact_keys=tuple(
+                    field for field in _QUERY_PROGRESS_COUNT_FIELDS if field != "matched"
+                ),
+            )
+            notable = require_mapping(
+                feature["notable_work_packages"],
+                "matched_work_summary_feature_notable",
+            )
+            require_exact_fields(
+                notable,
+                set(_QUERY_NOTABLE_CATEGORIES),
+                "matched_work_summary_feature_notable",
+            )
+            for category in _QUERY_NOTABLE_CATEGORIES:
+                _fact_notable_references(
+                    notable[category],
+                    f"matched_work_summary_feature_{category}",
+                    maximum_items=2,
+                )
+            notable_truncated = require_mapping(
+                feature["notable_work_packages_truncated"],
+                "matched_work_summary_feature_notable_truncated",
+            )
+            require_exact_fields(
+                notable_truncated,
+                set(_QUERY_NOTABLE_CATEGORIES),
+                "matched_work_summary_feature_notable_truncated",
+            )
+            for category in _QUERY_NOTABLE_CATEGORIES:
+                boolean(
+                    notable_truncated[category],
+                    f"matched_work_summary_feature_{category}_truncated",
+                )
+        boolean(
+            facts["workstream_summaries_truncated"],
+            "matched_work_summary_workstream_summaries_truncated",
+        )
+        raw_workstreams = facts["workstream_summaries"]
+        if isinstance(raw_workstreams, (str, bytes)) or not isinstance(
+            raw_workstreams, (list, tuple)
+        ):
+            raise AssistDomainError("matched_work_summary_workstreams_array_required")
+        if len(raw_workstreams) > 4:
+            raise AssistDomainError("matched_work_summary_workstreams_too_many_items")
+        for raw_workstream in raw_workstreams:
+            workstream = require_mapping(
+                raw_workstream, "matched_work_summary_workstream"
+            )
+            require_exact_fields(
+                workstream,
+                {
+                    "workstream_id",
+                    "title",
+                    "feature_count",
+                    "work_package_count",
+                    "formal_done_work_package_count",
+                    "implementation_reported_complete_count",
+                    "verification_pending_after_completion_claim_count",
+                },
+                "matched_work_summary_workstream",
+            )
+            bounded_text(
+                workstream["workstream_id"],
+                "matched_work_summary_workstream_id",
+                maximum=192,
+                required=True,
+            )
+            bounded_text(
+                workstream["title"],
+                "matched_work_summary_workstream_title",
+                maximum=1000,
+            )
+            for field in (
+                "feature_count",
+                "work_package_count",
+                "formal_done_work_package_count",
+                "implementation_reported_complete_count",
+                "verification_pending_after_completion_claim_count",
+            ):
+                nonnegative_int(
+                    workstream[field], f"matched_work_summary_workstream_{field}"
+                )
+        observation = require_mapping(
+            facts["observation_coverage"],
+            "matched_work_summary_observation_coverage",
+        )
+        require_exact_fields(
+            observation,
+            {
+                "covers",
+                "observed_through",
+                "current_active_windows_fully_observed",
+                "limitations",
+            },
+            "matched_work_summary_observation_coverage",
+        )
+        bounded_token(
+            observation["covers"], "matched_work_summary_observation_covers"
+        )
+        bounded_text(
+            observation["observed_through"],
+            "matched_work_summary_observed_through",
+            maximum=128,
+        )
+        bounded_token(
+            observation["current_active_windows_fully_observed"],
+            "matched_work_summary_active_window_coverage",
+        )
+        _fact_string_list(
+            observation["limitations"],
+            "matched_work_summary_observation_limitations",
+            maximum_items=8,
+            item_maximum=512,
+        )
+    elif schema == "work_action_facts.v1":
+        require_exact_fields(
+            facts,
+            {"schema", "action_kind", "entries"},
+            "work_action_facts",
+        )
+        action_kind = bounded_token(facts["action_kind"], "work_action_kind")
+        expected_kind = {
+            "next_action": "next_best_action",
+            "decision_queue": "decision_queue",
+            "verification_queue": "verification_queue",
+        }.get(action_kind)
+        if expected_kind is None or item_kind != expected_kind:
+            raise AssistDomainError("work_action_item_kind_mismatch")
+        _fact_string_list(
+            facts["entries"],
+            "work_action_entries",
+            maximum_items=8,
+            item_maximum=1200,
+        )
+    else:
+        require_exact_fields(
+            facts,
+            {"schema", "dependency_root_count", "dependency_root_ids"},
+            "priority_entry_conclusion_facts",
+        )
+        count = nonnegative_int(
+            facts["dependency_root_count"],
+            "priority_entry_dependency_root_count",
+        )
+        root_ids = _fact_string_list(
+            facts["dependency_root_ids"],
+            "priority_entry_dependency_root_ids",
+            maximum_items=128,
+            item_maximum=192,
+        )
+        if count != len(root_ids):
+            raise AssistDomainError("priority_entry_dependency_root_count_mismatch")
+    return facts
+
+
 @dataclass(frozen=True)
 class WorkApplicationItem:
     item_id: str
     item_kind: str
     title: str
     summary: str
+    facts: dict[str, Any]
     exact_selector: dict[str, Any] | None
     allowed_actions: tuple[str, ...]
     boundaries: tuple[str, ...]
@@ -507,6 +1176,11 @@ class WorkApplicationItem:
             "work_application_item_summary",
             maximum=4000,
             required=True,
+        )
+        object.__setattr__(
+            self,
+            "facts",
+            _validate_work_application_facts(self.facts, item_kind=self.item_kind),
         )
         if self.exact_selector is not None:
             object.__setattr__(
@@ -540,6 +1214,12 @@ class WorkApplicationItem:
             "item_kind": self.item_kind,
             "title": self.title,
             "summary": self.summary,
+            "facts": json_mapping(
+                self.facts,
+                "work_application_facts",
+                max_bytes=32_000,
+                allow_empty=False,
+            ),
             "exact_selector": (
                 None
                 if self.exact_selector is None
@@ -565,6 +1245,7 @@ class WorkApplicationItem:
                 "item_kind",
                 "title",
                 "summary",
+                "facts",
                 "exact_selector",
                 "allowed_actions",
                 "boundaries",
@@ -585,6 +1266,9 @@ class WorkApplicationItem:
                 "work_application_item_summary",
                 maximum=4000,
                 required=True,
+            ),
+            facts=_validate_work_application_facts(
+                data["facts"], item_kind=bounded_token(data["item_kind"], "item_kind")
             ),
             exact_selector=(
                 None
@@ -618,6 +1302,7 @@ class WorkApplicationViewPayload:
     work_view_token: WorkViewToken
     items: tuple[WorkApplicationItem, ...]
     last_delivered_fingerprint: str
+    query_closure: dict[str, Any]
 
     def __post_init__(self) -> None:
         public_project_id(self.project_id)
@@ -636,6 +1321,15 @@ class WorkApplicationViewPayload:
             self.last_delivered_fingerprint,
             "last_delivered_fingerprint",
         )
+        object.__setattr__(
+            self,
+            "query_closure",
+            json_mapping(
+                self.query_closure,
+                "work_application_query_closure",
+                max_bytes=64_000,
+            ),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -644,6 +1338,11 @@ class WorkApplicationViewPayload:
             "work_view_token": self.work_view_token.to_dict(),
             "items": [item.to_dict() for item in self.items],
             "last_delivered_fingerprint": self.last_delivered_fingerprint,
+            "query_closure": json_mapping(
+                self.query_closure,
+                "work_application_query_closure",
+                max_bytes=64_000,
+            ),
         }
 
     @classmethod
@@ -657,6 +1356,7 @@ class WorkApplicationViewPayload:
                 "work_view_token",
                 "items",
                 "last_delivered_fingerprint",
+                "query_closure",
             },
             "work_application_view",
         )
@@ -679,6 +1379,11 @@ class WorkApplicationViewPayload:
             last_delivered_fingerprint=sha256_digest(
                 data["last_delivered_fingerprint"],
                 "last_delivered_fingerprint",
+            ),
+            query_closure=json_mapping(
+                data["query_closure"],
+                "work_application_query_closure",
+                max_bytes=64_000,
             ),
         )
 
@@ -990,7 +1695,16 @@ class ConsumptionEnvelope:
         )
         if self.capability not in CONSUMPTION_CAPABILITIES:
             raise AssistDomainError("consumption_capability_invalid")
-        bounded_token(self.output_target, "output_target")
+        # output_target is supplied by the Agent as a short natural-language
+        # description of the intended result.  It is not a machine token:
+        # preserving spaces and Unicode here keeps the request, envelope and
+        # ledger contracts aligned.
+        bounded_text(
+            self.output_target,
+            "output_target",
+            maximum=MAX_OUTPUT_TARGET_LENGTH,
+            required=True,
+        )
         bounded_token(self.authority_domain, "authority_domain")
         if self.freshness not in FRESHNESS_VALUES:
             raise AssistDomainError("consumption_freshness_invalid")
@@ -1094,7 +1808,12 @@ class ConsumptionEnvelope:
                 allow_empty=False,
             ),
             capability=bounded_token(data["capability"], "capability"),
-            output_target=bounded_token(data["output_target"], "output_target"),
+            output_target=bounded_text(
+                data["output_target"],
+                "output_target",
+                maximum=MAX_OUTPUT_TARGET_LENGTH,
+                required=True,
+            ),
             authority_domain=bounded_token(
                 data["authority_domain"], "authority_domain"
             ),
@@ -1141,6 +1860,8 @@ __all__ = [
     "CONSUMPTION_CAPABILITIES",
     "CONSUMPTION_ENVELOPE_SCHEMA",
     "PAYLOAD_TYPES",
+    "PROFESSIONAL_LENS_VIEW_ALLOWED_USES",
+    "PROFESSIONAL_LENS_VIEW_USE_CONTRACT_KINDS",
     "ConflictFact",
     "ConflictItem",
     "ConflictViewPayload",

@@ -15,6 +15,7 @@ from ..domain.mode_instance import ModeInstance
 from ..domain.notification_decision import NotificationOpportunity
 from ..domain.verification_outcome import VerificationOutcome
 from ..profiles.consumption_profiles import ConsumptionProfile
+from ..profiles.consumption_profiles import DIRECT_SEMANTIC_DEPENDENCIES
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,9 @@ class AdapterInput:
     declaration: CheckpointDeclaration
     aggregate: Any
     candidates: tuple[dict[str, Any], ...] = ()
+    design_subject_frontiers: tuple[dict[str, Any], ...] = ()
+    design_subject_snapshot: dict[str, str] | None = None
+    design_subject_resolution_status: str = "not_needed"
     verification_pending_target_keys: frozenset[str] = frozenset()
 
 
@@ -56,10 +60,13 @@ class AdapterResult:
     recheck_conditions: tuple[dict[str, Any], ...] = ()
     policy_signals: tuple[NotificationOpportunity, ...] = ()
     query_status: str = "not_needed"
+    dependency_requirement: str = "required"
     verification_outcome: VerificationOutcome = VerificationOutcome.not_applicable()
     verification_advancements: tuple[VerificationSweepAdvance, ...] = ()
 
     def __post_init__(self) -> None:
+        if self.dependency_requirement not in {"required", "not_required"}:
+            raise ValueError("adapter_dependency_requirement_invalid")
         if not isinstance(self.verification_outcome, VerificationOutcome):
             raise ValueError("adapter_verification_outcome_invalid")
         if not isinstance(self.policy_signals, (list, tuple)) or any(
@@ -110,6 +117,53 @@ class RouteConsumptionAdapter(Protocol):
 class BaseRouteAdapter:
     profile: ConsumptionProfile
     query_kind = "none"
+
+    def semantic_dependency_reasons(
+        self, declaration: CheckpointDeclaration
+    ) -> tuple[str, ...]:
+        """Return this Route's direct, closed semantic-admission signals."""
+
+        return tuple(
+            f"semantic_dependency:{item}"
+            for item in declaration.semantic_admission.context_dependencies
+            if item in self.profile.semantic_dependencies
+        )
+
+    @staticmethod
+    def _declared_direct_domains(
+        declaration: CheckpointDeclaration,
+    ) -> frozenset[str]:
+        return frozenset(
+            declaration.semantic_admission.context_dependencies
+        ).intersection(DIRECT_SEMANTIC_DEPENDENCIES)
+
+    def allows_closed_need_match(
+        self, declaration: CheckpointDeclaration
+    ) -> bool:
+        """Fence typed context needs behind any explicit direct choice."""
+
+        selected = self._declared_direct_domains(declaration)
+        return not selected or bool(
+            selected.intersection(self.profile.semantic_dependencies)
+        )
+
+    def allows_text_domain_inference(
+        self, declaration: CheckpointDeclaration
+    ) -> bool:
+        """Fence broad text inference behind the Agent's closed domain choice.
+
+        Natural-language inference is useful when no direct authority domain
+        was declared.  Once the Agent has selected one or more direct domains
+        from the complete window, however, generic words such as "current",
+        "project", "rule", "progress", or "design" must not expand the
+        request into adjacent Routes.  Explicit multi-Route consumption still
+        works by declaring each independently required direct domain.
+        """
+
+        selected = self._declared_direct_domains(declaration)
+        return not selected or bool(
+            selected.intersection(self.profile.semantic_dependencies)
+        )
 
     def plan_query(self, match: MatchResult) -> QueryPlan:
         return QueryPlan(

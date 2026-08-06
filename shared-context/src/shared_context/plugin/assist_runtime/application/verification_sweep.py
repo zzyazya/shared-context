@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import json
 import re
-from typing import Any
+from typing import Any, Iterable
 
 from shared_context.contracts.utils import sha256_text, stable_id
 
@@ -25,6 +25,7 @@ from ..domain.evidence_binding import EvidenceBinding
 from ..domain.mode_instance import (
     ModeInstance,
     ProfessionalLensModePayload,
+    normalize_professional_lens_focus_identity,
 )
 from .contracts import CheckpointDeclaration
 from .task_scope import (
@@ -87,12 +88,31 @@ def _canonical_json(value: Any) -> str:
     )
 
 
+def canonical_completion_claims(
+    completion_claims: Iterable[str],
+) -> tuple[str, ...]:
+    """Return the set identity used by every completion-verification fence."""
+
+    return tuple(
+        sorted(
+            {
+                item.casefold()
+                for item in completion_claims
+                if item.strip()
+            }
+        )
+    )
+
+
 def professional_lens_semantic_key(mode: ModeInstance) -> str:
     if not isinstance(mode.payload, ProfessionalLensModePayload):
         return ""
     return _canonical_json(
         {
             "subject_user_id": mode.payload.subject_user_id,
+            "focus_identity": normalize_professional_lens_focus_identity(
+                mode.payload.focus_identity
+            ),
             "allowed_uses": sorted(mode.payload.allowed_uses),
         }
     )
@@ -204,7 +224,7 @@ def _all_binding_targets(aggregate: Any) -> tuple[VerificationSweepTarget, ...]:
     for mode in aggregate.mode_instances:
         if (
             mode.mode_kind != "professional_lens"
-            or mode.state == "closed"
+            or mode.state not in {"active", "dirty"}
             or not isinstance(mode.payload, ProfessionalLensModePayload)
         ):
             continue
@@ -331,11 +351,17 @@ def prepare_verification_sweep(
                         for item in declaration.consumption_request.capabilities
                     }
                 ),
+                "subject_mode": (
+                    declaration.consumption_request.subject_mode
+                ),
                 "mode_commands": normalized_objects(
                     declaration.consumption_request.mode_commands
                 ),
                 "work_focus_selectors": normalized_objects(
                     declaration.consumption_request.work_focus_selectors
+                ),
+                "team_method_focus": (
+                    declaration.consumption_request.team_method_focus.to_dict()
                 ),
                 "uncertainties": sorted(
                     {item.casefold() for item in declaration.uncertainties}
@@ -346,26 +372,41 @@ def prepare_verification_sweep(
                 "reported_conflicts": normalized_objects(
                     declaration.reported_conflicts
                 ),
-                "completion_claims": sorted(
-                    {
-                        item.casefold()
-                        for item in declaration.completion_claims
-                        if item.strip()
-                    }
+                "completion_claims": canonical_completion_claims(
+                    declaration.completion_claims
                 ),
             }
         )
     )
     snapshot_digest = verification_sweep_snapshot_digest(refs)
-    reusable = bool(
-        existing is not None
+    existing_payload = (
+        existing.payload
+        if existing is not None
         and existing.state == "active"
         and isinstance(existing.payload, VerificationSweepCursorPayload)
-        and existing.payload.task_generation == aggregate.task_generation
-        and existing.payload.scope_digest == scope_digest
-        and existing.payload.snapshot_digest == snapshot_digest
-        and existing.payload.targets == refs
+        else None
     )
+    same_requirement = bool(
+        existing_payload is not None
+        and existing_payload.task_generation == aggregate.task_generation
+        and existing_payload.scope_digest == scope_digest
+    )
+    same_snapshot = bool(
+        same_requirement
+        and existing_payload is not None
+        and existing_payload.snapshot_digest == snapshot_digest
+        and existing_payload.targets == refs
+    )
+    # Closing or pausing one independently identified target must not erase
+    # proofs for targets that remain unchanged. Additions and replacements are
+    # deliberately excluded because they require a new complete snapshot.
+    targets_removed_only = bool(
+        same_requirement
+        and existing_payload is not None
+        and {item.target_key for item in refs}
+        < set(existing_payload.target_keys)
+    )
+    reusable = same_snapshot or targets_removed_only
     target_by_key = {item.target_key: item for item in targets}
     verified_proofs = (
         tuple(
@@ -712,6 +753,7 @@ __all__ = [
     "VerificationPolicyProofBindingError",
     "VerificationSweepTarget",
     "advance_verification_sweep",
+    "canonical_completion_claims",
     "collect_verification_targets",
     "ordered_pending_sweep_targets",
     "pending_sweep_targets_for_route",

@@ -285,24 +285,33 @@ def test_runtime_contract_rejects_missing_final_demo_schema(
     ]
 
 
-def test_runtime_contract_requires_exact_schema_map_and_v4_build() -> None:
-    for mode in ("broker", "sidecar"):
-        current = expected_service_contract(mode)
-        assert current["build_contract"] == "shared_context_clean_cutover.v4"
+@pytest.mark.parametrize(
+    ("mode", "build_contract"),
+    [
+        ("broker", "shared_context_clean_cutover.v5"),
+        ("sidecar", "shared_context_clean_cutover.v4"),
+    ],
+)
+def test_runtime_contract_requires_exact_schema_map_and_service_build(
+    mode: str,
+    build_contract: str,
+) -> None:
+    current = expected_service_contract(mode)
+    assert current["build_contract"] == build_contract
 
-        old_build = dict(current)
-        old_build["build_contract"] = "shared_context_clean_cutover.v2"
-        assert service_contract_mismatches(mode, old_build) == [
-            "build_contract"
-        ]
+    old_build = dict(current)
+    old_build["build_contract"] = "shared_context_clean_cutover.v2"
+    assert service_contract_mismatches(mode, old_build) == [
+        "build_contract"
+    ]
 
-        extra_schema = expected_service_contract(mode)
-        extra_schema["schema_versions"]["legacy_schema_alias"] = (
-            "legacy_schema_alias.v1"
-        )
-        assert service_contract_mismatches(mode, extra_schema) == [
-            "schema_versions.legacy_schema_alias"
-        ]
+    extra_schema = expected_service_contract(mode)
+    extra_schema["schema_versions"]["legacy_schema_alias"] = (
+        "legacy_schema_alias.v1"
+    )
+    assert service_contract_mismatches(mode, extra_schema) == [
+        "schema_versions.legacy_schema_alias"
+    ]
 
 
 def test_alive_service_with_old_runtime_contract_is_not_already_running(
@@ -972,6 +981,69 @@ def test_stop_posts_exact_control_request_and_waits_for_exit(
                 "timeout": 5.0,
         }
     ]
+    assert not record_path.exists()
+
+
+def test_stop_allows_authenticated_shutdown_of_upgrade_required_service(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared_context import service_manager
+
+    paths = ContextPaths(tmp_path / "home", tmp_path / "team")
+    record_path = service_record_path(paths, "broker")
+    old_contract = expected_service_contract("broker")
+    old_contract["build_contract"] = "shared_context_clean_cutover.v3"
+    old_contract["package_version"] = "0.9.0"
+    old_contract["schema_versions"] = {
+        **old_contract["schema_versions"],
+        "assist_public_project_work_delta_request": (
+            "assist_public_project_work_delta_request.v3"
+        ),
+        "assist_public_project_work_delta_response": (
+            "assist_public_project_work_delta_response.v3"
+        ),
+    }
+    JsonStore(paths).write_json(
+        record_path,
+        {
+            "mode": "broker",
+            "pid": 4242,
+            "host": "127.0.0.1",
+            "port": 8766,
+            "service_instance_id": TEST_SERVICE_INSTANCE_ID,
+            "launch_contract": old_contract,
+        },
+    )
+    alive = {"value": True}
+    monkeypatch.setattr(
+        service_manager,
+        "process_alive",
+        lambda _pid: alive["value"],
+    )
+
+    def post(*_args, **_kwargs):
+        alive["value"] = False
+        return shutdown_response_payload(
+            service="shared-context-broker",
+            service_instance_id=TEST_SERVICE_INSTANCE_ID,
+            service_pid=4242,
+        )
+
+    monkeypatch.setattr(service_manager, "post_json", post)
+    monkeypatch.setattr(
+        service_manager,
+        "service_probe_token",
+        lambda *_args, **_kwargs: "valid-bearer",
+    )
+
+    result = stop_service(
+        "broker",
+        home=paths.root,
+        team_home=paths.team_root,
+    )
+
+    assert result == {"status": "stopped", "mode": "broker", "pid": 4242}
     assert not record_path.exists()
 
 

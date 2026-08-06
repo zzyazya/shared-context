@@ -116,7 +116,10 @@ class MethodComponentResolver(Protocol):
     ) -> Mapping[str, Any]: ...
 
 
-HandbookReranker = Callable[[Mapping[str, Any], list[dict[str, Any]]], Sequence[str]]
+HandbookRerankOutcome = Mapping[str, Any]
+HandbookReranker = Callable[
+    [Mapping[str, Any], list[dict[str, Any]]], HandbookRerankOutcome
+]
 
 
 @dataclass(frozen=True)
@@ -566,9 +569,16 @@ class UserCollaborationHandbook:
         query: HandbookQuery,
         *,
         limit: int = 8,
+        remaining_budget_ms: int | None = None,
     ) -> dict[str, Any]:
         self._require_principal(principal)
         query.validate()
+        if remaining_budget_ms is not None and (
+            isinstance(remaining_budget_ms, bool)
+            or not isinstance(remaining_budget_ms, int)
+            or not 1 <= int(remaining_budget_ms) <= 120_000
+        ):
+            raise ValueError("handbook_remaining_budget_ms_invalid")
         if not query.owner_user_id and not any(
             (
                 query.text.strip(),
@@ -707,13 +717,68 @@ class UserCollaborationHandbook:
         ranked = ranked[:page_limit]
         compact = [self._compact_card(item) for item in ranked]
         rerank_status = "not_needed"
+        ranking_resolution = "not_needed"
+        ranking_reason = "semantic_rerank_not_needed"
+        semantic_applied = False
+        deterministic_fallback = False
+        deadline_exhausted = False
+        clarification_questions: list[str] = []
         rerank_needed = self._rerank_needed(query, ranked)
         if rerank_needed and self.reranker is None:
             rerank_status = "not_configured"
+            ranking_resolution = "deterministic_fallback"
+            ranking_reason = "handbook_reranker_not_configured"
+            deterministic_fallback = True
+            clarification_questions = self._rerank_clarification_questions(query)
         elif rerank_needed and self.reranker is not None:
             allowed = {item["candidate_ref_id"]: item for item in compact}
+            rerank_query = self._query_payload(query)
+            # This is an internal adapter hint.  It never enters the provider
+            # prompt and is not part of the public Handbook query contract.
+            if remaining_budget_ms is not None:
+                rerank_query["_remaining_budget_ms"] = remaining_budget_ms
             try:
-                requested_order = list(self.reranker(self._query_payload(query), compact))
+                raw_outcome = self.reranker(rerank_query, compact)
+                if isinstance(raw_outcome, Mapping):
+                    requested_order_raw = raw_outcome.get("resource_ids", [])
+                    if not isinstance(requested_order_raw, list):
+                        raise ValueError("handbook_rerank_resource_ids_invalid")
+                    requested_order = requested_order_raw
+                    requested_resolution = str(
+                        raw_outcome.get(
+                            "ranking_resolution", "deterministic_fallback"
+                        )
+                    )
+                    if requested_resolution not in {
+                        "semantic_applied",
+                        "deterministic_fallback",
+                        "deadline_exhausted",
+                    }:
+                        raise ValueError("handbook_ranking_resolution_invalid")
+                    ranking_resolution = requested_resolution
+                    ranking_reason = str(raw_outcome.get("reason", ""))
+                    semantic_applied = bool(
+                        raw_outcome.get("semantic_applied", False)
+                    )
+                    deterministic_fallback = bool(
+                        raw_outcome.get("deterministic_fallback", False)
+                    )
+                    deadline_exhausted = bool(
+                        raw_outcome.get("deadline_exhausted", False)
+                    )
+                    expected_flags = (
+                        requested_resolution == "semantic_applied",
+                        requested_resolution == "deterministic_fallback",
+                        requested_resolution == "deadline_exhausted",
+                    )
+                    if (
+                        semantic_applied,
+                        deterministic_fallback,
+                        deadline_exhausted,
+                    ) != expected_flags:
+                        raise ValueError("handbook_rerank_resolution_flags_conflict")
+                else:
+                    raise ValueError("handbook_rerank_outcome_object_required")
                 ordered: list[dict[str, Any]] = []
                 used: set[str] = set()
                 for candidate_ref_id in requested_order:
@@ -721,20 +786,54 @@ class UserCollaborationHandbook:
                     if key in allowed and key not in used:
                         ordered.append(allowed[key])
                         used.add(key)
-                ordered.extend(item for item in compact if item["candidate_ref_id"] not in used)
+                ordered.extend(
+                    item
+                    for item in compact
+                    if item["candidate_ref_id"] not in used
+                )
                 compact = ordered
-                rerank_status = "applied"
-            except Exception:
+                rerank_status = (
+                    "applied"
+                    if semantic_applied
+                    else "deadline_exhausted"
+                    if deadline_exhausted
+                    else "unavailable"
+                )
+                if not semantic_applied:
+                    clarification_questions = self._rerank_clarification_questions(
+                        query
+                    )
+            except Exception as exc:
                 rerank_status = "unavailable"
+                ranking_resolution = "deterministic_fallback"
+                ranking_reason = f"{type(exc).__name__}:{exc}"
+                semantic_applied = False
+                deterministic_fallback = True
+                deadline_exhausted = False
+                clarification_questions = self._rerank_clarification_questions(
+                    query
+                )
+        ranking_partial = rerank_needed and not semantic_applied
+        result_status = "partial" if ranking_partial else "ok"
         return {
-            "status": "ok",
+            "status": result_status,
+            "reason": ranking_reason if ranking_partial else "",
+            "retryable": bool(
+                ranking_partial and rerank_status != "not_configured"
+            ),
             "owner_user_id": query.owner_user_id,
             "search_scope": "owner" if query.owner_user_id else "authorized_owners",
             "results": compact,
             "count": len(compact),
             "rerank_status": rerank_status,
             "reranker_invoked": rerank_needed and self.reranker is not None,
-            "semantic_judgment_completed": rerank_status == "applied",
+            "semantic_judgment_completed": semantic_applied,
+            "ranking_resolution": ranking_resolution,
+            "ranking_reason": ranking_reason,
+            "semantic_applied": semantic_applied,
+            "deterministic_fallback": deterministic_fallback,
+            "deadline_exhausted": deadline_exhausted,
+            "clarification_questions": clarification_questions,
             "acl_filtered_before_ranking": True,
             "exact_revision_results": True,
             "evidence_content_read": False,
@@ -2062,6 +2161,13 @@ class UserCollaborationHandbook:
             "results": [],
             "clarification_questions": self._clarification_questions(query),
             "reranker_invoked": False,
+            "rerank_status": "not_needed",
+            "semantic_judgment_completed": False,
+            "ranking_resolution": "not_needed",
+            "ranking_reason": "no_candidates",
+            "semantic_applied": False,
+            "deterministic_fallback": False,
+            "deadline_exhausted": False,
             "raw_evidence_read": False,
             **dict(search_metrics or self._empty_search_metrics()),
         }
@@ -2097,6 +2203,14 @@ class UserCollaborationHandbook:
                 "这个方法要应用在哪个技术、产品或美术场景？",
             ]
         return ["你想理解他的术语、判断标准、工作方法，还是协作约定？"]
+
+    def _rerank_clarification_questions(self, query: HandbookQuery) -> list[str]:
+        """Ask for one concrete discriminator when semantic ordering is absent."""
+
+        questions = self._clarification_questions(query)
+        if questions:
+            return questions[:2]
+        return ["你更希望优先看哪一种方法或工作场景？"]
 
     @staticmethod
     def _manifest_owner(manifest: Mapping[str, Any]) -> str:

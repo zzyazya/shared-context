@@ -24,6 +24,7 @@ from .task_scope import (
     declaration_applicability_scope,
     declaration_entity_fingerprint,
 )
+from .verification_sweep import canonical_completion_claims
 
 if TYPE_CHECKING:
     from ..domain.task_aggregate import AssistTaskAggregate
@@ -71,17 +72,6 @@ def _canonical_json(value: Any) -> str:
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
-    )
-
-
-def _intent_fingerprint(declaration: CheckpointDeclaration) -> str:
-    return sha256_text(
-        _canonical_json(
-            {
-                "goal": declaration.task_understanding.goal,
-                "output_target": declaration.consumption_request.output_target,
-            }
-        )
     )
 
 
@@ -233,14 +223,6 @@ def _scope_outcomes(
     decision: "KernelDecision",
 ) -> tuple[VerificationOutcome, ...]:
     outcomes: list[VerificationOutcome] = []
-    if aggregate.intent_fingerprint and (
-        aggregate.intent_fingerprint != _intent_fingerprint(declaration)
-    ):
-        outcomes.append(
-            VerificationOutcome(
-                "incomplete", ("checkpoint.intent_scope_changed",)
-            )
-        )
     if aggregate.entity_fingerprint and (
         aggregate.entity_fingerprint != _entity_fingerprint(declaration)
     ):
@@ -458,12 +440,6 @@ def evaluate_completion_verification(
         ),
     )
     if outcome.status != "passed":
-        blocking_reasons = tuple(
-            item
-            for item in outcome.reasons
-            if not item.endswith("_passed")
-            and not item.endswith(".verification_sweep_cached")
-        )
         policy_signals.append(
             NotificationOpportunity(
                 notice_key=sha256_text(
@@ -472,20 +448,14 @@ def evaluate_completion_verification(
                             "kind": "completion_gate",
                             "task_id": declaration.task_id,
                             "task_generation": declaration.task_generation,
-                            "completion_claims": declaration.completion_claims,
-                            "outcome": {
-                                "status": outcome.status,
-                                "blocking_reasons": blocking_reasons,
-                            },
-                            "evidence_state": {
-                                "lease": decision.lease.to_dict(),
-                                "modes": [
-                                    item.to_dict() for item in decision.modes
-                                ],
-                                "cursors": [
-                                    item.to_dict() for item in decision.cursors
-                                ],
-                            },
+                            "completion_claims": canonical_completion_claims(
+                                declaration.completion_claims
+                            ),
+                            # The notice communicates only the closed gate status.
+                            # Authority-read versus cached proof details can change
+                            # between identical verifies without changing what the
+                            # user must do, so they must not create a fresh notice.
+                            "outcome_status": outcome.status,
                         }
                     )
                 ),

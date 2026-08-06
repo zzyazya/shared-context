@@ -1,53 +1,30 @@
 from __future__ import annotations
 
 import json
-import threading
 from pathlib import Path
 
 from helpers import call_fastmcp_tool, make_project
-import shared_context.hook_adapter as native_hook_client
-from shared_context.plugin.http_server import make_sidecar_server
+import shared_context.hook_adapter as local_hook_adapter
 from shared_context.plugin.sidecar import LocalSidecar
 
 
-def _ticket_from_host_output(result: dict) -> dict:
-    output = result["host_output"]
-    context = output["hookSpecificOutput"]["additionalContext"]
-    line = next(
-        item
-        for item in context.splitlines()
-        if item.startswith("assist_ticket=")
-    )
-    return json.loads(line.removeprefix("assist_ticket="))
-
-
-def _post_hook(
+def _local_hook(
     *,
-    port: int,
-    lifecycle: str,
+    home: Path,
     event: str,
     workspace: Path,
-    observed_order: int,
     native_payload: dict,
 ) -> dict:
-    return native_hook_client.post_wire_request(
-        host="127.0.0.1",
-        port=port,
-        token="hook-token",
-        lifecycle=lifecycle,
-        payload={
-            "schema": "assist_native_hook_wire.v1",
-            "agent_name": "codex",
-            "native_hook_event": event,
-            "workspace_path": str(workspace.resolve()),
-            "observed_order": observed_order,
-            "native_payload": native_payload,
-        },
-        timeout_seconds=2.0,
+    return local_hook_adapter.dispatch_hook(
+        agent_name="codex",
+        native_hook_event=event,
+        workspace_path=str(workspace.resolve()),
+        native_payload=native_payload,
+        home=str(home),
     )
 
 
-def test_real_hook_http_mcp_checkpoint_replay_clean_turn_and_stop(
+def test_local_hook_contract_mcp_empty_ticket_plan_and_replay(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -63,134 +40,135 @@ def test_real_hook_http_mcp_checkpoint_replay_clean_turn_and_stop(
     monkeypatch.setenv("SHARED_CONTEXT_HOME", str(home))
     monkeypatch.setenv("SHARED_CONTEXT_TEAM_HOME", str(team))
 
-    server = make_sidecar_server(
-        "127.0.0.1",
-        0,
-        home,
-        team,
-        token="hook-token",
+    started = _local_hook(
+        home=home,
+        event="UserPromptSubmit",
+        workspace=project,
+        native_payload={
+            "session_id": "real-session",
+            "thread_id": "real-thread",
+            "prompt": "LOCAL_PROMPT_MUST_NOT_RETURN",
+        },
     )
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        started = _post_hook(
-            port=server.server_port,
-            lifecycle="turn_start",
-            event="UserPromptSubmit",
-            workspace=project,
-            observed_order=1,
-            native_payload={
-                "session_id": "real-session",
-                "thread_id": "real-thread",
-                "turn_id": "real-turn-1",
-                "prompt": "LOCAL_PROMPT_MUST_NOT_RETURN",
-            },
-        )
-        assert started["status"] == "ok"
-        assert started["host_delivery"] == "injected_same_turn"
-        assert "LOCAL_PROMPT_MUST_NOT_RETURN" not in json.dumps(
-            started, ensure_ascii=False
-        )
-        ticket = _ticket_from_host_output(started)
+    assert started["status"] == "local_contract_injected"
+    assert started["host_delivery"] == "injected_local_contract"
+    assert started["endpoint_source"] == "not_contacted"
+    context = started["host_output"]["hookSpecificOutput"]["additionalContext"]
+    assert "assist_checkpoint_tool" in context
+    assert "LOCAL_PROMPT_MUST_NOT_RETURN" not in json.dumps(
+        started, ensure_ascii=False
+    )
 
-        arguments = {
-            "schema": "assist_checkpoint.v2",
-            "request_id": "real_checkpoint_plan_1",
-            "checkpoint_type": "plan",
-            "task_id": ticket["task_id"],
-            "task_generation": ticket["task_generation"],
-            "expected_task_revision": ticket["expected_task_revision"],
-            "directive_nonce": ticket["directive_nonce"],
-            "workspace_ref": {
-                "workspace_id": "workspace_formal",
-                "project_id": "",
-                "workspace_path": str(project.resolve()),
+    arguments = {
+        "schema": "assist_checkpoint.v6",
+        "request_id": "real_checkpoint_plan_1",
+        "checkpoint_type": "plan",
+        "task_id": "",
+        "task_generation": 0,
+        "expected_task_revision": 0,
+        "directive_nonce": "",
+        "workspace_ref": {
+            "workspace_id": "",
+            "project_id": "",
+            "workspace_path": str(project.resolve()),
+        },
+        "task_understanding": {
+            "goal": "Implement the current bounded task",
+            "task_phase": "plan",
+            "files": [],
+            "modules": [],
+            "features": [],
+            "users": [],
+        },
+        "planned_actions": ["implement", "verify"],
+        "uncertainties": [],
+        "known_evidence": [],
+        "reported_conflicts": [],
+        "context_needs": [],
+        "semantic_admission": {
+            "trigger_source": "agent_window",
+            "context_dependencies": ["shared_resources"],
+            "explicit_context_vetoes": [],
+        },
+        "consumption_request": {
+            "capabilities": ["apply"],
+            "output_target": "implementation_plan",
+            "output_use": "implementation",
+            "result_extent": "bounded",
+            "mode_commands": [],
+            "work_focus_selectors": [],
+            "team_method_focus": {
+                "schema": "assist_team_method_focus.v3",
+                "focus_mode": "none",
+                "identity_value": "",
+                "retrieval_query": "",
             },
-            "task_understanding": {
-                "goal": "Implement the current bounded task",
-                "task_phase": "plan",
-                "files": [],
-                "modules": [],
-                "features": [],
-                "users": [],
-            },
-            "planned_actions": ["implement", "verify"],
-            "uncertainties": [],
-            "known_evidence": [],
-            "reported_conflicts": [],
-            "context_needs": [],
-            "consumption_request": {
-                "capabilities": ["apply", "verify_against"],
-                "output_target": "implementation_plan",
-                "mode_commands": [],
-                "work_focus_selectors": [],
-            },
-            "conversation_coverage": {
-                "window_ref": "",
-                "compaction_generation": 0,
-                "memory_status": "active",
-            },
-            "limits": {"max_candidates": 8, "max_context_tokens": 2500},
-            "completion_claims": [],
-        }
-        first = call_fastmcp_tool("assist_checkpoint_tool", arguments)
-        replay = call_fastmcp_tool("assist_checkpoint_tool", arguments)
-        assert first["status"] == "ok"
-        assert {
-            key: value
-            for key, value in replay.items()
-            if key not in {"call_id", "duration_ms"}
-        } == {
-            key: value
-            for key, value in first.items()
-            if key not in {"call_id", "duration_ms"}
-        }
+            "subject_mode": "none",
+            "required_subjects": [],
+        },
+        "conversation_coverage": {
+            "window_ref": "",
+            "compaction_generation": 0,
+            "memory_status": "active",
+        },
+        "completion_claims": [],
+    }
+    first = call_fastmcp_tool("assist_checkpoint_tool", arguments)
+    replay = call_fastmcp_tool("assist_checkpoint_tool", arguments)
 
-        clean = _post_hook(
-            port=server.server_port,
-            lifecycle="turn_start",
-            event="UserPromptSubmit",
-            workspace=project,
-            observed_order=2,
-            native_payload={
-                "session_id": "real-session",
-                "thread_id": "real-thread",
-                "turn_id": "real-turn-2",
-            },
-        )
-        assert clean["status"] == "ok"
-        assert clean["host_delivery"] == "no_directive"
+    assert first["status"] == "ok"
+    assert first["schema"] == "assist_checkpoint_result.v5"
+    assert first["assist_ticket"]["assist_ticket_schema"] == "assist_ticket.v1"
+    assert list(first).count("interaction_guidance") == 1
+    assert "agent_instruction" not in first
+    assert first["interaction_guidance"]["schema"] == (
+        "assist_interaction_guidance.v1"
+    )
+    assert {
+        key: value
+        for key, value in replay.items()
+        if key not in {"call_id", "duration_ms"}
+    } == {
+        key: value
+        for key, value in first.items()
+        if key not in {"call_id", "duration_ms"}
+    }
+    assert replay["interaction_guidance"] == first["interaction_guidance"]
+    assert "agent_instruction" not in replay
 
-        stopped = _post_hook(
-            port=server.server_port,
-            lifecycle="stop",
-            event="Stop",
-            workspace=project,
-            observed_order=3,
-            native_payload={
-                "session_id": "real-session",
-                "thread_id": "real-thread",
-                "stop_hook_active": False,
-            },
-        )
-        assert stopped["status"] == "ok"
-        assert stopped["assist_status"] == "resumable"
-        assert stopped["host_delivery"] == "stop_no_verification_required"
-        assert server.hook_ingress is not None
-        assert server.hook_ingress.wait_until_idle()
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=3)
+    follow_up = _local_hook(
+        home=home,
+        event="UserPromptSubmit",
+        workspace=project,
+        native_payload={
+            "session_id": "real-session",
+            "thread_id": "real-thread",
+            "prompt": "继续同一项工作",
+        },
+    )
+    assert (
+        follow_up["host_output"]["hookSpecificOutput"]["additionalContext"]
+        == context
+    )
+    assert follow_up["endpoint_source"] == "not_contacted"
 
+    stopped = _local_hook(
+        home=home,
+        event="Stop",
+        workspace=project,
+        native_payload={
+            "session_id": "real-session",
+            "thread_id": "real-thread",
+        },
+    )
+    assert stopped["status"] == "local_no_op"
+    assert stopped["host_output"] == {}
+    assert stopped["endpoint_source"] == "not_contacted"
+
+    ticket = first["assist_ticket"]
     reopened = LocalSidecar(home, team)
-    aggregate = reopened.assist_task_store.load(ticket["task_id"], 1)
+    aggregate = reopened.assist_task_store.load(
+        ticket["task_id"], ticket["task_generation"]
+    )
     assert aggregate is not None
-    assert aggregate.status == "resumable"
     assert aggregate.workspace_id == "workspace_formal"
-    assert reopened.assist_task_store.list_task_receipts(
-        ticket["task_id"], 1, receipt_kind="resume"
-    )
-    assert reopened.assist_task_store.list_task_receipts(
-        ticket["task_id"], 1, receipt_kind="usage"
-    )

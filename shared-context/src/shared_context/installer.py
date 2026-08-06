@@ -10,6 +10,7 @@ from typing import Any
 
 from .contracts.config import ensure_local_config, public_config
 from .contracts.paths import ContextPaths
+from .mcp.surface import MCP_SURFACE_CONSUMER, MCP_SURFACE_ENV
 
 SHARED_CONTEXT_MCP_NAME = "shared-context"
 SHARED_CONTEXT_MCP_BEGIN = "# BEGIN shared-context MCP"
@@ -28,17 +29,13 @@ CURSOR_HOOK_EVENTS = [
     "stop",
 ]
 CODEX_HOOK_EVENTS = [
-    "SessionStart",
-    "SessionEnd",
     "UserPromptSubmit",
-    "PreToolUse",
-    "PostToolUse",
-    "Stop",
 ]
-CODEX_HOOK_DESCRIPTION = "shared-context assist and governance hooks"
+CODEX_HOOK_DESCRIPTION = "shared-context locally admitted assist hooks"
 CODEX_OWNED_HOOK_DESCRIPTIONS = frozenset(
     {
         "shared-context lifecycle hooks",
+        "shared-context assist and governance hooks",
         CODEX_HOOK_DESCRIPTION,
     }
 )
@@ -127,6 +124,7 @@ def shared_context_mcp_env(
         "SHARED_CONTEXT_TEAM_HOME": str(runtime_paths.team_root),
         "SHARED_CONTEXT_TEAM_ENV_FILE": str(shared_context_team_env_file()),
         "SHARED_CONTEXT_ENV_FILE": str(shared_context_env_file()),
+        MCP_SURFACE_ENV: MCP_SURFACE_CONSUMER,
     }
 
 
@@ -287,8 +285,7 @@ def claude_hook_matcher(event: str) -> str:
 
 
 def codex_hook_matcher(event: str) -> str:
-    if event in {"PreToolUse", "PostToolUse"}:
-        return ".*"
+    del event
     return ""
 
 
@@ -331,6 +328,7 @@ def codex_config_block(
     team_home_value = toml_string(runtime_env["SHARED_CONTEXT_TEAM_HOME"])
     team_env_file_value = toml_string(str(shared_context_team_env_file()))
     env_file_value = toml_string(str(shared_context_env_file()))
+    surface_value = toml_string(runtime_env[MCP_SURFACE_ENV])
     command = toml_string(mcp_python_command())
     module = toml_string(SHARED_CONTEXT_MCP_MODULE)
     return f"""{SHARED_CONTEXT_MCP_BEGIN}
@@ -343,6 +341,7 @@ SHARED_CONTEXT_HOME = {home_value}
 SHARED_CONTEXT_TEAM_HOME = {team_home_value}
 SHARED_CONTEXT_TEAM_ENV_FILE = {team_env_file_value}
 SHARED_CONTEXT_ENV_FILE = {env_file_value}
+{MCP_SURFACE_ENV} = {surface_value}
 {SHARED_CONTEXT_MCP_END}
 """
 
@@ -478,12 +477,7 @@ def install_codex_hooks(
             additional_context_limit=(
                 CODEX_ADDITIONAL_CONTEXT_LIMIT
                 if event
-                in {
-                    "SessionStart",
-                    "UserPromptSubmit",
-                    "PreToolUse",
-                    "PostToolUse",
-                }
+                == "UserPromptSubmit"
                 else None
             ),
         )
