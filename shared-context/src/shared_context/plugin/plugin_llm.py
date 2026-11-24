@@ -14,11 +14,14 @@ from urllib.error import HTTPError, URLError
 from ..contracts.http_client import read_json_response
 from ..contracts.structured_outputs import (
     StructuredOutputError,
+    prepare_structured_chat_body,
     strict_object,
     strict_response_format,
     string_array_schema,
     string_schema,
     structured_output_from_chat_completion,
+    structured_chat_completions_url,
+    structured_output_mode,
 )
 from ..contracts.utils import text_summary
 from .llm_budget import (
@@ -153,7 +156,7 @@ def plugin_llm_doctor(check_connection: bool = False) -> dict[str, Any]:
         "direct_key_env": "SHARED_CONTEXT_PLUGIN_LLM_API_KEY",
         "enabled": config.enabled,
         "role": "client_side_extraction_and_design_governance",
-        "structured_outputs": "json_schema_strict_required",
+        "structured_outputs": structured_output_mode(config.endpoint),
         "capabilities": [
             "local_summary",
             "tags_intents",
@@ -327,6 +330,7 @@ def plugin_extraction_json(task: str, payload: dict[str, Any], timeout: float | 
             local_extraction_response_schema(),
         ),
     }
+    body = prepare_structured_chat_body(config.endpoint, body)
     req = request.Request(
         chat_completions_url(config.endpoint),
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -347,7 +351,7 @@ def plugin_extraction_json(task: str, payload: dict[str, Any], timeout: float | 
                     timeout_seconds=request_timeout,
                     started_monotonic=started,
                 )
-            return structured_output_from_chat_completion(data)
+            return structured_output_from_chat_completion(data, request_body=body)
     except (
         LLMQuotaExceeded,
         LLMDeadlineExceeded,
@@ -490,8 +494,7 @@ def valid_project_context_roles() -> set[str]:
 
 
 def chat_completions_url(endpoint: str) -> str:
-    normalized = endpoint.rstrip("/")
-    return normalized if normalized.endswith("/chat/completions") else f"{normalized}/chat/completions"
+    return structured_chat_completions_url(endpoint)
 
 
 def load_env_file() -> None:

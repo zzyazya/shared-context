@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from helpers import call_fastmcp_tool, make_project
+from helpers import call_mcp_tool, make_project
 import shared_context.hook_adapter as local_hook_adapter
 from shared_context.plugin.sidecar import LocalSidecar
 
@@ -113,8 +113,8 @@ def test_local_hook_contract_mcp_empty_ticket_plan_and_replay(
         },
         "completion_claims": [],
     }
-    first = call_fastmcp_tool("assist_checkpoint_tool", arguments)
-    replay = call_fastmcp_tool("assist_checkpoint_tool", arguments)
+    first = call_mcp_tool("assist_checkpoint_tool", arguments)
+    replay = call_mcp_tool("assist_checkpoint_tool", arguments)
 
     assert first["status"] == "ok"
     assert first["schema"] == "assist_checkpoint_result.v5"

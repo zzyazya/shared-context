@@ -2,6 +2,8 @@
 
 正式共享上下文与能力推荐插件工程。工程根目录名、Python 包名、MCP 服务名、用户显式触发命令统一使用 `shared-context`。
 
+在新 Windows 电脑上运行单机开发环境，请先看[本机启动说明](docs/local_start.md)，使用 `scripts/windows/local_dev.bat`。该入口使用项目虚拟环境、SDK 2.x 和独立本机配置。
+
 ## 1. 定位
 
 | 项 | 当前口径 |
@@ -494,7 +496,7 @@ python -m pytest --collect-only -q
 - Route 1 和 `read_context_resource` 会写 source fingerprint cache，仅保存 hash / mtime / size / access_status / 操作边界，不缓存正文、命中片段或 query。Route 1 另用 source identity + full digest + schema/prompt/model contract 缓存完整本机抽取 hints；内容或 contract 改变才重新调用插件 LLM。
 - Design Route 的 30 天历史边界、Codex 原生 summary / turn final 投影、双记录去重、执行噪声排除、窗口外历史过滤和当前增量优先级。
 - Design / User / Progress 自动 reconcile 与长时静默只发现、排队和维护，Conversation LLM 统一由持久公平 durable dispatcher 消费；三者使用 240 秒 Route 时间片，Design / Progress 要求 125 秒、User 要求 185 秒启动窗口，余量不足时保留任务而不旁路启动，explicit refresh 保留直接有界处理能力。
-- MCP JSON-RPC tools/list 返回显式 inputSchema，initialize 版本读取包版本；FastMCP / Cursor 路径保留真实函数签名，全部正式工具都有字段级 schema，避免参数退化为 `kwargs`；个人权限与 Owner Knowledge 控制均通过 Agent 对话式入口执行；`@shared-context 启用当前项目` 会被路由为 workspace setup，不会被解释成启动业务服务器。
+- MCP JSON-RPC tools/list 返回显式 inputSchema，服务版本使用包版本；SDK 2.x 的 MCPServer / Cursor 路径保留真实函数签名，全部正式工具都有字段级 schema，避免参数退化为 `kwargs`；个人权限与 Owner Knowledge 控制均通过 Agent 对话式入口执行；`@shared-context 启用当前项目` 会被路由为 workspace setup，不会被解释成启动业务服务器。
 - 服务生命周期和全量重测清理：`ctx service start/stop/status`、`ctx mcp uninstall`、`ctx dev reset --all --allow-central-reset --remove-mcp`；Windows bat 默认按中央服地址自动降级，避免成员机器误清中央服资源。
 - Generic 与 Artifact 发布都先确定性提交，再由 Broker 内部 durable worker 异步调用 Central Steward；不存在外部 maintenance HTTP/MCP/CLI 执行入口，也不存在同步发布治理模式。Generic job/action 落在 Generic timeline，Artifact job/projection/action 只落在 Artifact SQLite。
 - Design / User Proposal 由同一中央控制面领取 durable job；中央 LLM 缺失、失败、超时或返回越界结果时保留 retryable，不生成伪 canonical revision。Design 精确问题走工程快速路径，只有已授权 top-K 仍歧义时才调用中央语义判断。

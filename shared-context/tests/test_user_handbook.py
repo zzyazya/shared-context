@@ -47,7 +47,7 @@ from shared_context.contracts.paths import ContextPaths
 from shared_context.contracts.http_client import post_json
 from shared_context.contracts.storage import JsonStore
 from shared_context.contracts.utils import sha256_text
-from helpers import call_fastmcp_tool
+from helpers import call_mcp_tool
 from shared_context.plugin.central_client import HttpTeamBrokerClient
 from shared_context.plugin.generated_assets.proposals import proposal_payload_hash
 from shared_context.plugin.sidecar import LocalSidecar
@@ -3018,7 +3018,7 @@ def test_sidecar_and_mcp_query_real_handbook_questions_and_one_method_step(
         )
         assert setup["status"] == "ready"
         def call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-            return call_fastmcp_tool(name, arguments)
+            return call_mcp_tool(name, arguments)
 
         heart = call(
             "search_user_handbook_tool",

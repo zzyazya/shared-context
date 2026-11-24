@@ -12,11 +12,11 @@ import pytest
 
 import shared_context.mcp.server as mcp_server
 
-from helpers import call_fastmcp_tool, list_fastmcp_tools, make_project
+from helpers import call_mcp_tool, list_mcp_tools, make_project
 from shared_context.mcp.server import (
     MCP_SERVER_INSTRUCTIONS,
-    build_fastmcp_server,
-    make_fastmcp_tool,
+    build_mcp_server,
+    make_mcp_tool,
     tool_annotation_hints,
     tool_descriptions,
     tool_discovery_descriptions,
@@ -1329,19 +1329,19 @@ def test_checkpoint_schema_error_reports_remaining_error_count() -> None:
     assert "remaining_error_count=4" in str(captured.value)
 
 
-def test_mcp_main_has_one_fastmcp_runtime(
+def test_mcp_main_has_one_mcp_runtime(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runs: list[str] = []
 
-    class RecordingFastMCP:
+    class RecordingMCPServer:
         def run(self) -> None:
             runs.append("stdio")
 
     monkeypatch.setattr(
         mcp_server,
-        "build_fastmcp_server",
-        lambda: RecordingFastMCP(),
+        "build_mcp_server",
+        lambda: RecordingMCPServer(),
     )
 
     mcp_server.main()
@@ -1351,10 +1351,10 @@ def test_mcp_main_has_one_fastmcp_runtime(
     assert not hasattr(mcp_server, "serve_json_rpc")
 
 
-def test_fastmcp_exposes_cross_tool_semantic_admission_instructions() -> None:
-    server = build_fastmcp_server()
+def test_mcp_exposes_cross_tool_semantic_admission_instructions() -> None:
+    server = build_mcp_server()
 
-    assert server._mcp_server.instructions == MCP_SERVER_INSTRUCTIONS
+    assert server.instructions == MCP_SERVER_INSTRUCTIONS
     first_screen = MCP_SERVER_INSTRUCTIONS[:512]
     assert "sole normal Route 1-4 consumption entry" in first_screen
     assert "at most once per real semantic milestone" in first_screen
@@ -1393,10 +1393,10 @@ def test_fastmcp_exposes_cross_tool_semantic_admission_instructions() -> None:
     assert "One-shot use creates no Mode" in MCP_SERVER_INSTRUCTIONS
 
 
-def test_fastmcp_lists_and_calls_tools(tmp_path: Path) -> None:
+def test_mcp_lists_and_calls_tools(tmp_path: Path) -> None:
     project = make_project(tmp_path)
-    listed = list_fastmcp_tools()
-    called = call_fastmcp_tool(
+    listed = list_mcp_tools()
+    called = call_mcp_tool(
         "ensure_workspace_ready_tool",
         {"workspace_path": str(project)},
     )
@@ -1420,6 +1420,7 @@ def test_fastmcp_lists_and_calls_tools(tmp_path: Path) -> None:
 def test_assist_checkpoint_wire_has_one_compact_text_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from mcp.server.mcpserver import Context
     from mcp.types import CallToolResult, TextContent
 
     expected = {
@@ -1442,8 +1443,8 @@ def test_assist_checkpoint_wire_has_one_compact_text_result(
         "logged_tool_call",
         fixed_logged_tool_call,
     )
-    server = build_fastmcp_server()
-    listed = {item.name: item for item in list_fastmcp_tools(server=server)}
+    server = build_mcp_server()
+    listed = {item.name: item for item in list_mcp_tools(server=server)}
     arguments = _checkpoint_call_shape()
     arguments["request_id"] = "assist-wire-result"
 
@@ -1451,20 +1452,20 @@ def test_assist_checkpoint_wire_has_one_compact_text_result(
         server._tool_manager.call_tool(  # noqa: SLF001
             "assist_checkpoint_tool",
             arguments,
+            Context(mcp_server=server),
             convert_result=False,
         )
     )
     wire = asyncio.run(
-        server._tool_manager.call_tool(  # noqa: SLF001
+        server.call_tool(
             "assist_checkpoint_tool",
             arguments,
-            convert_result=True,
         )
     )
 
-    assert listed["assist_checkpoint_tool"].outputSchema is None
+    assert listed["assist_checkpoint_tool"].output_schema is None
     assert isinstance(wire, CallToolResult)
-    assert wire.structuredContent is None
+    assert wire.structured_content is None
     assert len(wire.content) == 1
     assert isinstance(wire.content[0], TextContent)
     assert json.loads(wire.content[0].text) == raw
@@ -1475,28 +1476,25 @@ def test_assist_checkpoint_wire_has_one_compact_text_result(
     )
 
     other_wire = asyncio.run(
-        server._tool_manager.call_tool(  # noqa: SLF001
+        server.call_tool(
             "ensure_workspace_ready_tool",
             {"workspace_path": "C:/wire-test/project"},
-            convert_result=True,
         )
     )
-    assert listed["ensure_workspace_ready_tool"].outputSchema is not None
-    assert isinstance(other_wire, tuple)
-    assert len(other_wire) == 2
-    assert json.loads(other_wire[0][0].text) == other_wire[1]
+    assert listed["ensure_workspace_ready_tool"].output_schema is not None
+    assert isinstance(other_wire, CallToolResult)
+    assert json.loads(other_wire.content[0].text) == other_wire.structured_content
 
 
-def test_fastmcp_uses_package_version_and_explicit_tool_schemas() -> None:
+def test_mcp_uses_package_version_and_explicit_tool_schemas() -> None:
     registry = tool_registry()
-    server = build_fastmcp_server()
-    initialized = server._mcp_server.create_initialization_options()  # noqa: SLF001
+    server = build_mcp_server()
     schemas = {
-        item.name: item.inputSchema
-        for item in list_fastmcp_tools(server=server)
+        item.name: item.input_schema
+        for item in list_mcp_tools(server=server)
     }
 
-    assert initialized.server_version == __version__
+    assert server.version == __version__
     assert schemas["setup_workspace_tool"]["additionalProperties"] is False
     assert schemas["setup_identity_tool"]["additionalProperties"] is False
     assert schemas["setup_identity_tool"]["required"] == ["user_id"]
@@ -1803,11 +1801,11 @@ def test_fastmcp_uses_package_version_and_explicit_tool_schemas() -> None:
             assert "team_home" not in object_schema["properties"], name
 
 
-def test_fastmcp_uses_the_authoritative_closed_input_schemas_and_validates_raw_arguments() -> None:
+def test_mcp_uses_the_authoritative_closed_input_schemas_and_validates_raw_arguments() -> None:
     async def inspect_runtime() -> None:
-        server = build_fastmcp_server()
+        server = build_mcp_server()
         runtime_schemas = {
-            tool.name: tool.inputSchema for tool in await server.list_tools()
+            tool.name: tool.input_schema for tool in await server.list_tools()
         }
         assert runtime_schemas == tool_discovery_schemas()
         assert "allOf" not in runtime_schemas["assist_checkpoint_tool"]
@@ -1990,7 +1988,7 @@ def test_fastmcp_uses_the_authoritative_closed_input_schemas_and_validates_raw_a
     asyncio.run(inspect_runtime())
 
 
-def test_fastmcp_long_context_trigger_does_not_block_other_tools(
+def test_mcp_long_context_trigger_does_not_block_other_tools(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     started = threading.Event()
@@ -2019,7 +2017,7 @@ def test_fastmcp_long_context_trigger_does_not_block_other_tools(
     monkeypatch.setattr(mcp_server, "doctor_context", quick_doctor)
 
     async def exercise() -> None:
-        server = build_fastmcp_server()
+        server = build_mcp_server()
         trigger = server._tool_manager.get_tool(  # noqa: SLF001
             "run_context_trigger_tool"
         )
@@ -2064,7 +2062,7 @@ def test_all_mcp_tools_have_actionable_descriptions_and_parameter_guidance() -> 
     registry = tool_registry()
     descriptions = tool_discovery_descriptions()
     schemas = {
-        item.name: item.inputSchema for item in list_fastmcp_tools()
+        item.name: item.input_schema for item in list_mcp_tools()
     }
 
     assert len(registry) == 43
@@ -2311,28 +2309,28 @@ def test_server_surface_defaults_to_consumer_and_requires_explicit_all_opt_in(
     monkeypatch.delenv(MCP_SURFACE_ENV, raising=False)
 
     assert resolve_mcp_surface() == MCP_SURFACE_CONSUMER
-    consumer_tools = list_fastmcp_tools(server=build_fastmcp_server())
+    consumer_tools = list_mcp_tools(server=build_mcp_server())
     assert [tool.name for tool in consumer_tools] == list(CONSUMER_MCP_TOOL_NAMES)
     descriptions = tool_discovery_descriptions()
     schemas = tool_discovery_schemas()
     annotations = tool_annotation_hints()
     for tool in consumer_tools:
         assert tool.description == descriptions[tool.name]
-        assert tool.inputSchema == schemas[tool.name]
+        assert tool.input_schema == schemas[tool.name]
         if annotations[tool.name]:
             assert tool.annotations is not None
         else:
             assert tool.annotations is None
 
-    all_tools = list_fastmcp_tools(
-        server=build_fastmcp_server(surface=MCP_SURFACE_ALL)
+    all_tools = list_mcp_tools(
+        server=build_mcp_server(surface=MCP_SURFACE_ALL)
     )
     assert len(all_tools) == len(tool_registry()) == 43
     assert "set_project_maintainers_tool" in {tool.name for tool in all_tools}
 
     monkeypatch.setenv(MCP_SURFACE_ENV, "legacy-default")
     with pytest.raises(ValueError, match="invalid_mcp_surface:legacy-default"):
-        build_fastmcp_server()
+        build_mcp_server()
 
 
 def test_discovery_metadata_keeps_admission_delivery_verify_and_lens_rules() -> None:
@@ -2367,15 +2365,15 @@ def test_discovery_metadata_keeps_admission_delivery_verify_and_lens_rules() -> 
 def test_tool_annotations_are_conservative_complete_and_advertised() -> None:
     registry = tool_registry()
     hints = tool_annotation_hints()
-    listed = {item.name: item for item in list_fastmcp_tools()}
+    listed = {item.name: item for item in list_mcp_tools()}
 
     assert set(hints) == set(registry) == set(listed)
     assert hints["ensure_workspace_ready_tool"] == {
         "readOnlyHint": True,
         "destructiveHint": False,
     }
-    assert listed["ensure_workspace_ready_tool"].annotations.readOnlyHint is True
-    assert listed["read_context_resource_tool"].annotations.readOnlyHint is True
+    assert listed["ensure_workspace_ready_tool"].annotations.read_only_hint is True
+    assert listed["read_context_resource_tool"].annotations.read_only_hint is True
     assert hints["assist_checkpoint_tool"] == {}
     assert listed["assist_checkpoint_tool"].annotations is None
     assert hints["assist_compose_work_catalog_tool"] == {}
@@ -2386,7 +2384,7 @@ def test_tool_annotations_are_conservative_complete_and_advertised() -> None:
         "readOnlyHint": False,
         "destructiveHint": True,
     }
-    assert listed["revoke_context_resource_tool"].annotations.destructiveHint is True
+    assert listed["revoke_context_resource_tool"].annotations.destructive_hint is True
 
 
 def test_artifact_command_control_rejects_unknown_or_ambiguous_actions(
@@ -2580,7 +2578,7 @@ def test_explicit_checkpoint_uses_enabled_workspace_record_as_authority(
             ValueError,
             match="mcp_tool_arguments_schema_invalid",
         ):
-            call_fastmcp_tool(
+            call_mcp_tool(
                 "assist_checkpoint_tool",
                 {**arguments, field: invalid_value},
             )
@@ -2593,7 +2591,7 @@ def test_explicit_checkpoint_uses_enabled_workspace_record_as_authority(
             ValueError,
             match="mcp_tool_arguments_schema_invalid",
         ):
-            call_fastmcp_tool(
+            call_mcp_tool(
                 "assist_checkpoint_tool",
                 {
                     **arguments,
@@ -2609,7 +2607,7 @@ def test_explicit_checkpoint_uses_enabled_workspace_record_as_authority(
         ValueError,
         match=r"mcp_tool_arguments_schema_invalid:assist_checkpoint_tool:root:additionalProperties",
     ):
-        call_fastmcp_tool(
+        call_mcp_tool(
             "assist_checkpoint_tool",
             {
                 **arguments,
@@ -2618,7 +2616,7 @@ def test_explicit_checkpoint_uses_enabled_workspace_record_as_authority(
             },
         )
 
-    accepted = call_fastmcp_tool("assist_checkpoint_tool", arguments)
+    accepted = call_mcp_tool("assist_checkpoint_tool", arguments)
     assert accepted["status"] == "ok"
     assert recorded[0]["workspace_ref"] == {
         "workspace_id": "workspace-authoritative",
@@ -2630,7 +2628,7 @@ def test_explicit_checkpoint_uses_enabled_workspace_record_as_authority(
         "max_context_tokens": 6000,
     }
 
-    mismatch = call_fastmcp_tool(
+    mismatch = call_mcp_tool(
         "assist_checkpoint_tool",
         {
             **arguments,
@@ -2644,7 +2642,7 @@ def test_explicit_checkpoint_uses_enabled_workspace_record_as_authority(
     assert mismatch["status"] == "invalid_request"
     assert mismatch["reason"] == "assist_workspace_id_mismatch"
 
-    project_mismatch = call_fastmcp_tool(
+    project_mismatch = call_mcp_tool(
         "assist_checkpoint_tool",
         {
             **arguments,
@@ -2658,7 +2656,7 @@ def test_explicit_checkpoint_uses_enabled_workspace_record_as_authority(
     assert project_mismatch["status"] == "invalid_request"
     assert project_mismatch["reason"] == "assist_project_id_mismatch"
 
-    not_enabled = call_fastmcp_tool(
+    not_enabled = call_mcp_tool(
         "assist_checkpoint_tool",
         {
             **arguments,
@@ -2801,7 +2799,7 @@ def test_assist_attention_control_delegates_through_sidecar_and_mcp(
 
     recording_sidecar = RecordingSidecar()
     monkeypatch.setattr(mcp_server, "sidecar", lambda: recording_sidecar)
-    called = call_fastmcp_tool(
+    called = call_mcp_tool(
         "assist_control_task_attention_tool",
         payload,
     )
@@ -2810,22 +2808,22 @@ def test_assist_attention_control_delegates_through_sidecar_and_mcp(
     assert recording_sidecar.payloads == [payload]
 
     with pytest.raises(ValueError, match="additionalProperties"):
-        call_fastmcp_tool(
+        call_mcp_tool(
             "assist_control_task_attention_tool",
             {**payload, "legacy_mute": True},
         )
     assert recording_sidecar.payloads == [payload]
 
 
-def test_fastmcp_wrapper_preserves_explicit_function_signatures_for_cursor() -> None:
-    tool_base = pytest.importorskip("mcp.server.fastmcp.tools.base")
+def test_mcp_wrapper_preserves_explicit_function_signatures_for_cursor() -> None:
+    from mcp.server.mcpserver.tools import Tool
     registry = tool_registry()
     descriptions = tool_descriptions()
 
     tools = {}
     for name, callback in registry.items():
-        wrapped = make_fastmcp_tool(name, callback, descriptions[name])
-        tools[name] = tool_base.Tool.from_function(wrapped, name=name, description=descriptions[name])
+        wrapped = make_mcp_tool(name, callback, descriptions[name])
+        tools[name] = Tool.from_function(wrapped, name=name, description=descriptions[name])
 
     for name, tool in tools.items():
         assert "kwargs" not in tool.parameters["properties"], name
@@ -2849,7 +2847,7 @@ def test_run_context_trigger_tool_refreshes_enabled_workspace(tmp_path: Path) ->
     team = tmp_path / "team"
     LocalSidecar(home, team).setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
 
-    result = call_fastmcp_tool(
+    result = call_mcp_tool(
         "run_context_trigger_tool",
         {
             "event": "explicit_refresh",
@@ -2873,13 +2871,13 @@ def test_personal_permissions_tool_previews_and_updates_only_local_policy(tmp_pa
     home = tmp_path / "home"
     team = tmp_path / "team"
 
-    preview = call_fastmcp_tool(
+    preview = call_mcp_tool(
         "set_personal_permissions_tool",
         {"preset": "local_only"},
     )
     unchanged = LocalSidecar(home, team).state.get_policies()
 
-    updated = call_fastmcp_tool(
+    updated = call_mcp_tool(
         "set_personal_permissions_tool",
         {
             "preset": "local_only",
@@ -2908,7 +2906,7 @@ def test_personal_permissions_tool_dry_run_does_not_write(tmp_path: Path) -> Non
     home = tmp_path / "home"
     team = tmp_path / "team"
 
-    result = call_fastmcp_tool(
+    result = call_mcp_tool(
         "set_personal_permissions_tool",
         {"route_enabled": False, "dry_run": True},
     )
@@ -2946,7 +2944,7 @@ def test_shared_context_router_can_read_personal_permissions_without_confirmatio
 
 def test_agent_chat_setup_flow_can_complete_workspace_setup(tmp_path: Path) -> None:
     project = make_project(tmp_path)
-    ready = call_fastmcp_tool(
+    ready = call_mcp_tool(
         "route_shared_context_command_tool",
         {
             "command_text": "@shared-context 当前项目规则",
@@ -2956,7 +2954,7 @@ def test_agent_chat_setup_flow_can_complete_workspace_setup(tmp_path: Path) -> N
     setup_args = dict(ready["agent_setup_flow"]["next_mcp_call"]["arguments"])
     setup_args.update({"user_id": "gz1270"})
 
-    setup = call_fastmcp_tool("setup_workspace_tool", setup_args)
+    setup = call_mcp_tool("setup_workspace_tool", setup_args)
 
     assert ready["status"] == "identity_required"
     assert ready["agent_setup_flow"]["mode"] == "agent_chat"

@@ -24,7 +24,7 @@ from shared_context.central.design_member_resolver import CentralDesignMemberRes
 from shared_context.contracts.design_member import safe_design_member_binding_display
 from shared_context.contracts.models import Identity
 from shared_context.contracts.utils import sha256_text
-from helpers import call_fastmcp_tool
+from helpers import call_mcp_tool
 from shared_context.plugin.central_client import HttpTeamBrokerClient
 from shared_context.plugin.sidecar import LocalSidecar
 from shared_context.plugin.generated_assets import proposal_payload_hash
@@ -548,7 +548,7 @@ def test_design_member_sidecar_and_mcp_strict_echo(
 
     sidecar.team = _EchoTeam(response)
     monkeypatch.setattr("shared_context.mcp.server.sidecar", lambda: sidecar)
-    result = call_fastmcp_tool(
+    result = call_mcp_tool(
         "resolve_design_artifact_member_tool",
         {
             "parent_exact_selector": parent,

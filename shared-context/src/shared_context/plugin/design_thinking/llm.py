@@ -11,6 +11,7 @@ from urllib.error import HTTPError, URLError
 from ...contracts.http_client import read_json_response
 from ...contracts.structured_outputs import (
     StructuredOutputError,
+    prepare_structured_chat_body,
     array_schema,
     strict_object,
     strict_response_format,
@@ -581,6 +582,7 @@ def request_design_json(
         "temperature": 0.1,
         "response_format": strict_response_format(task, schema),
     }
+    body = prepare_structured_chat_body(config.endpoint, body)
     req = request.Request(
         chat_completions_url(config.endpoint),
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -601,7 +603,7 @@ def request_design_json(
                     timeout_seconds=request_timeout,
                     started_monotonic=started,
                 )
-            return structured_output_from_chat_completion(data)
+            return structured_output_from_chat_completion(data, request_body=body)
     except HTTPError as exc:
         raise DesignThinkingLLMError(f"design_llm_request_failed:HTTPError:{exc.code}") from exc
     except URLError as exc:

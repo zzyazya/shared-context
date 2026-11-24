@@ -15,6 +15,7 @@ from ...contracts.public_project_work import (
 )
 from ...contracts.structured_outputs import (
     StructuredOutputError,
+    prepare_structured_chat_body,
     array_schema,
     strict_object,
     strict_response_format,
@@ -933,7 +934,7 @@ def _progress_request_body_bytes(
         "max_completion_tokens": completion_limit,
     }
     return json.dumps(
-        body,
+        prepare_structured_chat_body(load_plugin_llm_config().endpoint, body),
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -990,7 +991,10 @@ def request_progress_json(
                     timeout_seconds=request_timeout,
                     started_monotonic=started,
                 )
-            return structured_output_from_chat_completion(data)
+            return structured_output_from_chat_completion(
+                data,
+                request_body=json.loads(request_bytes),
+            )
     except HTTPError as exc:
         raise PublicProjectWorkProgressLLMError(
             f"progress_llm_request_failed:HTTPError:{exc.code}"

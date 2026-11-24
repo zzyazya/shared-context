@@ -200,6 +200,10 @@ def process_file_lock(
         lock.release()
 
 
+def atomic_temporary_path(path: Path) -> Path:
+    return path.with_name(f".{uuid.uuid4().hex}.tmp")
+
+
 class JsonStore:
     def __init__(self, paths: ContextPaths):
         self.paths = paths
@@ -219,7 +223,7 @@ class JsonStore:
 
     def write_json(self, path: Path, value: Any) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        tmp = atomic_temporary_path(path)
         with tmp.open("w", encoding="utf-8") as handle:
             json.dump(to_plain(value), handle, ensure_ascii=False, indent=2)
             handle.write("\n")
@@ -232,7 +236,7 @@ class JsonStore:
 
     def write_text(self, path: Path, value: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        tmp = atomic_temporary_path(path)
         tmp.write_text(value, encoding="utf-8")
         atomic_replace(tmp, path)
 

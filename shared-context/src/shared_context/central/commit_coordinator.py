@@ -15,7 +15,6 @@ import re
 import shutil
 import sqlite3
 import time
-import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -27,7 +26,7 @@ from shared_context.contracts.sqlite_runtime import (
     open_runtime_sqlite,
     sqlite_schema_statements,
 )
-from shared_context.contracts.storage import process_file_lock
+from shared_context.contracts.storage import atomic_temporary_path, process_file_lock
 from shared_context.contracts.utils import now_iso
 
 
@@ -1868,7 +1867,7 @@ class CentralCommitCoordinator:
             if path.stat().st_size == len(content) and sha256_file(path) == sha256_bytes(content):
                 return
             raise CommitConflictError(f"staged immutable file already differs: {path}")
-        temporary = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        temporary = atomic_temporary_path(path)
         try:
             with temporary.open("xb") as handle:
                 handle.write(content)
@@ -1890,9 +1889,7 @@ class CentralCommitCoordinator:
             if target.stat().st_size == source.stat().st_size and sha256_file(target) == sha256_file(source):
                 return
             raise CommitConflictError(f"staged immutable file already differs: {target}")
-        temporary = target.with_name(
-            f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-        )
+        temporary = atomic_temporary_path(target)
         try:
             with source.open("rb") as input_handle, temporary.open("xb") as output_handle:
                 shutil.copyfileobj(input_handle, output_handle, length=1024 * 1024)

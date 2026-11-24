@@ -9,7 +9,7 @@ from typing import Any, Mapping
 import pytest
 
 import shared_context.mcp.server as mcp_server
-from helpers import call_fastmcp_tool
+from helpers import call_mcp_tool
 from shared_context.contracts.models import Identity, WorkspaceRecord
 from shared_context.contracts.utils import sha256_text
 from shared_context.mcp.server import (
@@ -565,12 +565,12 @@ def test_mcp_surface_is_closed_and_forwards_only_collection_contract(
     assert "chat_summary" not in str(tool_schema)
 
     arguments = _payload()
-    response = call_fastmcp_tool(tool_name, arguments)
+    response = call_mcp_tool(tool_name, arguments)
     assert response["status"] == "ok"
     assert calls == [arguments]
 
     forbidden = deepcopy(arguments)
     forbidden["workspace_ref"]["workspace_path"] = "D:/private/project"
     with pytest.raises(ValueError, match="additionalProperties"):
-        call_fastmcp_tool(tool_name, forbidden)
+        call_mcp_tool(tool_name, forbidden)
     assert len(calls) == 1

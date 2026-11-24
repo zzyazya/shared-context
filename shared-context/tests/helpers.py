@@ -10,7 +10,7 @@ from shared_context.central.http_server import make_broker_server
 from shared_context.contracts.governance import (
     AuthenticatedPrincipal,
 )
-from shared_context.mcp.server import build_fastmcp_server
+from shared_context.mcp.server import build_mcp_server
 
 
 class NoArtifactOwnerControl:
@@ -26,28 +26,25 @@ class NoArtifactOwnerControl:
         raise AssertionError("artifact owner control must not be invoked")
 
 
-def call_fastmcp_tool(
+def call_mcp_tool(
     name: str,
     arguments: dict[str, Any],
     *,
     server: Any | None = None,
 ) -> dict[str, Any]:
-    """Call the real FastMCP ToolManager and return the structured result."""
+    """Call the MCPServer public API and decode its protocol result."""
 
-    actual = server or build_fastmcp_server()
-    return asyncio.run(
-        actual._tool_manager.call_tool(  # noqa: SLF001
-            name,
-            arguments,
-            convert_result=False,
-        )
-    )
+    actual = server or build_mcp_server()
+    result = asyncio.run(actual.call_tool(name, arguments))
+    if result.structured_content is not None:
+        return result.structured_content
+    return json.loads(result.content[0].text)
 
 
-def list_fastmcp_tools(*, server: Any | None = None) -> list[Any]:
-    """List tools through the real FastMCP server discovery path."""
+def list_mcp_tools(*, server: Any | None = None) -> list[Any]:
+    """List tools through the MCPServer discovery API."""
 
-    actual = server or build_fastmcp_server()
+    actual = server or build_mcp_server()
     return asyncio.run(actual.list_tools())
 
 

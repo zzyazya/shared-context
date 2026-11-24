@@ -3,6 +3,10 @@ from __future__ import annotations
 import json
 import re
 from typing import Any, Mapping
+from urllib.parse import urlsplit, urlunsplit
+
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import ValidationError
 
 
 class StructuredOutputError(ValueError):
@@ -110,7 +114,59 @@ def validate_strict_schema(schema: Mapping[str, Any], path: str = "$") -> None:
         raise ValueError(f"strict_schema_type_invalid:{path}")
 
 
-def structured_output_from_chat_completion(data: Mapping[str, Any]) -> dict[str, Any]:
+def structured_output_mode(endpoint: str) -> str:
+    if urlsplit(endpoint).hostname == "api.deepseek.com":
+        return "strict_function_call_required"
+    return "json_schema_strict_required"
+
+
+def structured_chat_completions_url(endpoint: str) -> str:
+    parsed = urlsplit(endpoint)
+    if parsed.hostname == "api.deepseek.com":
+        if parsed.scheme != "https":
+            raise ValueError("deepseek_https_endpoint_required")
+        return urlunsplit(
+            parsed._replace(path="/beta/chat/completions", query="", fragment="")
+        )
+    normalized = endpoint.rstrip("/")
+    return normalized if normalized.endswith("/chat/completions") else f"{normalized}/chat/completions"
+
+
+def prepare_structured_chat_body(
+    endpoint: str,
+    body: Mapping[str, Any],
+) -> dict[str, Any]:
+    prepared = dict(body)
+    if structured_output_mode(endpoint) != "strict_function_call_required":
+        return prepared
+    definition = prepared.pop("response_format")["json_schema"]
+    validate_strict_schema(definition["schema"])
+    prepared["tools"] = [
+        {
+            "type": "function",
+            "function": {
+                "name": definition["name"],
+                "description": "Return the requested structured result.",
+                "strict": True,
+                "parameters": definition["schema"],
+            },
+        }
+    ]
+    prepared["tool_choice"] = {
+        "type": "function",
+        "function": {"name": definition["name"]},
+    }
+    prepared["thinking"] = {"type": "disabled"}
+    if "max_completion_tokens" in prepared:
+        prepared["max_tokens"] = prepared.pop("max_completion_tokens")
+    return prepared
+
+
+def structured_output_from_chat_completion(
+    data: Mapping[str, Any],
+    *,
+    request_body: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Extract one strict JSON object and surface refusal/truncation explicitly."""
 
     choices = data.get("choices")
@@ -128,7 +184,29 @@ def structured_output_from_chat_completion(data: Mapping[str, Any]) -> dict[str,
         raise StructuredOutputIncomplete(
             f"structured_output_incomplete:{finish_reason}"
         )
-    content = message.get("content")
+    function_schema = None
+    if request_body is not None and "tools" in request_body:
+        tool_calls = message.get("tool_calls")
+        if (
+            finish_reason != "tool_calls"
+            or not isinstance(tool_calls, list)
+            or len(tool_calls) != 1
+        ):
+            raise StructuredOutputError("structured_output_single_tool_call_required")
+        tool_call = tool_calls[0]
+        expected_function = request_body["tools"][0]["function"]
+        if not isinstance(tool_call, Mapping) or tool_call.get("type") != "function":
+            raise StructuredOutputError("structured_output_function_call_required")
+        function = tool_call.get("function")
+        if (
+            not isinstance(function, Mapping)
+            or function.get("name") != expected_function["name"]
+        ):
+            raise StructuredOutputError("structured_output_function_name_mismatch")
+        content = function.get("arguments")
+        function_schema = expected_function["parameters"]
+    else:
+        content = message.get("content")
     if not isinstance(content, str) or not content.strip():
         raise StructuredOutputError("structured_output_content_required")
     try:
@@ -137,4 +215,9 @@ def structured_output_from_chat_completion(data: Mapping[str, Any]) -> dict[str,
         raise StructuredOutputError("structured_output_json_invalid") from exc
     if not isinstance(parsed, dict):
         raise StructuredOutputError("structured_output_object_required")
+    if function_schema is not None:
+        try:
+            Draft202012Validator(function_schema).validate(parsed)
+        except ValidationError as exc:
+            raise StructuredOutputError("structured_output_schema_invalid") from exc
     return parsed

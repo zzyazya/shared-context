@@ -13,12 +13,15 @@ from ..contracts.http_client import read_json_response
 from ..contracts.query import validate_search_query
 from ..contracts.structured_outputs import (
     StructuredOutputError,
+    prepare_structured_chat_body,
     array_schema,
     strict_object,
     strict_response_format,
     string_array_schema,
     string_schema,
     structured_output_from_chat_completion,
+    structured_chat_completions_url,
+    structured_output_mode,
 )
 
 CENTRAL_STEWARD_SCHEMA_VERSION = "central_steward.v2"
@@ -356,8 +359,7 @@ def load_llm_config() -> LLMConfig:
 
 
 def chat_completions_url(endpoint: str) -> str:
-    normalized = endpoint.rstrip("/")
-    return normalized if normalized.endswith("/chat/completions") else f"{normalized}/chat/completions"
+    return structured_chat_completions_url(endpoint)
 
 
 def load_env_file() -> None:
@@ -449,7 +451,7 @@ def llm_doctor(check_connection: bool = False, timeout: float | None = None) -> 
         "api_key_present": config.has_api_key,
         "direct_key_env": "SHARED_CONTEXT_CENTRAL_LLM_API_KEY",
         "role": "central_steward_governance",
-        "structured_outputs": "json_schema_strict_required",
+        "structured_outputs": structured_output_mode(config.endpoint),
         "capabilities": [
             "summary",
             "tags_intents",
@@ -556,6 +558,7 @@ def central_steward_json(
     }
     if not config.has_api_key:
         raise CentralStewardLLMUnavailable(f"api_key_missing:{config.api_key_env}")
+    body = prepare_structured_chat_body(config.endpoint, body)
     req = request.Request(
         url,
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -573,7 +576,7 @@ def central_steward_json(
                 timeout_seconds=request_timeout,
                 started_monotonic=started,
             )
-        return structured_output_from_chat_completion(data)
+        return structured_output_from_chat_completion(data, request_body=body)
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
     except Exception as exc:
@@ -601,6 +604,10 @@ def central_steward_input_upper_bound(
             central_steward_response_schema(task, payload),
         ),
     }
+    request_contract = prepare_structured_chat_body(
+        load_llm_config().endpoint,
+        request_contract,
+    )
     return max(
         1,
         len(
@@ -657,6 +664,7 @@ def central_search_rerank_json(
             central_rank_response_schema(candidates),
         ),
     }
+    body = prepare_structured_chat_body(config.endpoint, body)
     req = request.Request(
         url,
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -678,7 +686,7 @@ def central_search_rerank_json(
                 timeout_seconds=timeout,
                 started_monotonic=started,
             )
-        return structured_output_from_chat_completion(data)
+        return structured_output_from_chat_completion(data, request_body=body)
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
     except TimeoutError as exc:
@@ -869,6 +877,7 @@ def central_design_search_json(
             central_rank_response_schema(candidates),
         ),
     }
+    body = prepare_structured_chat_body(config.endpoint, body)
     req = request.Request(
         chat_completions_url(config.endpoint.rstrip("/")),
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -883,7 +892,7 @@ def central_design_search_json(
                 timeout_seconds=timeout,
                 started_monotonic=started,
             )
-        return structured_output_from_chat_completion(data)
+        return structured_output_from_chat_completion(data, request_body=body)
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
     except Exception as exc:
@@ -963,6 +972,7 @@ def central_design_canonical_json(
         ),
         "max_completion_tokens": completion_limit,
     }
+    body = prepare_structured_chat_body(config.endpoint, body)
     req = request.Request(
         chat_completions_url(config.endpoint.rstrip("/")),
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -980,7 +990,7 @@ def central_design_canonical_json(
                 timeout_seconds=request_timeout,
                 started_monotonic=started,
             )
-        return structured_output_from_chat_completion(data)
+        return structured_output_from_chat_completion(data, request_body=body)
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
     except Exception as exc:
@@ -1072,6 +1082,7 @@ def central_user_knowledge_json(
         ),
         "max_completion_tokens": completion_limit,
     }
+    body = prepare_structured_chat_body(config.endpoint, body)
     req = request.Request(
         chat_completions_url(config.endpoint.rstrip("/")),
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -1089,7 +1100,7 @@ def central_user_knowledge_json(
                 timeout_seconds=request_timeout,
                 started_monotonic=started,
             )
-        return structured_output_from_chat_completion(data)
+        return structured_output_from_chat_completion(data, request_body=body)
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
     except Exception as exc:
@@ -1108,13 +1119,16 @@ def central_user_knowledge_input_upper_bound(
         1,
         len(
             json.dumps(
-                {
-                    "messages": central_user_knowledge_messages(payload),
-                    "response_format": strict_response_format(
-                        USER_KNOWLEDGE_CANONICAL_CONTRACT,
-                        central_user_knowledge_response_schema(payload),
-                    ),
-                },
+                prepare_structured_chat_body(
+                    load_llm_config().endpoint,
+                    {
+                        "messages": central_user_knowledge_messages(payload),
+                        "response_format": strict_response_format(
+                            USER_KNOWLEDGE_CANONICAL_CONTRACT,
+                            central_user_knowledge_response_schema(payload),
+                        ),
+                    },
+                ),
                 ensure_ascii=False,
                 sort_keys=True,
                 separators=(",", ":"),

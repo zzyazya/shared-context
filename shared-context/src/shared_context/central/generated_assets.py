@@ -34,7 +34,7 @@ from ..contracts.selectors import (
     EXACT_RESOURCE_SELECTOR_VERSION,
     validate_exact_resource_selector,
 )
-from ..contracts.storage import JsonStore, atomic_replace
+from ..contracts.storage import JsonStore, atomic_replace, atomic_temporary_path
 from ..contracts.text_quality import require_clean_canonical_text
 from ..contracts.utils import now_iso, sha256_text
 from .commit_coordinator import (
@@ -6931,7 +6931,7 @@ class CentralGeneratedAssetRepository:
             except FileNotFoundError:
                 continue
         content = json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8") + b"\n"
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        tmp = atomic_temporary_path(path)
         tmp.write_bytes(content)
         atomic_replace(tmp, path)
 
@@ -8386,7 +8386,7 @@ def _canonical_json(value: Any) -> str:
 def _atomic_write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     content = json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8") + b"\n"
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    tmp = atomic_temporary_path(path)
     tmp.write_bytes(content)
     atomic_replace(tmp, path)
 

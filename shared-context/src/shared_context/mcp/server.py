@@ -5352,7 +5352,7 @@ def validate_mcp_tool_arguments(
     )
 
 
-def make_fastmcp_tool(name: str, callback: Callable[..., dict[str, Any]], description: str) -> Callable[..., Any]:
+def make_mcp_tool(name: str, callback: Callable[..., dict[str, Any]], description: str) -> Callable[..., Any]:
     signature = inspect.signature(callback, eval_str=True)
 
     if name == "run_context_trigger_tool":
@@ -5390,17 +5390,17 @@ def logged_tool_call(name: str, callback: Callable[..., dict[str, Any]], kwargs:
     return result
 
 
-def build_fastmcp_server(surface: str | None = None) -> Any:
+def build_mcp_server(surface: str | None = None) -> Any:
     """Build the sole MCP runtime from the authoritative tool schemas.
 
-    FastMCP normally derives a second, weaker schema from Python annotations.
+    MCPServer normally derives a second, weaker schema from Python annotations.
     These Tool instances advertise ``tool_discovery_schemas()`` and validate
     against the full ``tool_schemas()`` contract so compact metadata cannot
     weaken bounds, closed objects, or cross-field fail-closed rules.
     """
 
-    from mcp.server.fastmcp import FastMCP
-    from mcp.server.fastmcp.tools import Tool
+    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.tools import Tool
     from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
     class AuthoritativeSchemaTool(Tool):
@@ -5413,7 +5413,7 @@ def build_fastmcp_server(surface: str | None = None) -> Any:
             validate_mcp_tool_arguments(self.name, arguments)
             if self.name == "assist_checkpoint_tool" and convert_result:
                 # Current Assist wire contract: one compact text projection,
-                # never FastMCP's duplicated text + structured-output pair.
+                # never MCPServer's duplicated text + structured-output pair.
                 raw_result = await super().run(
                     arguments,
                     context=context,
@@ -5461,7 +5461,7 @@ def build_fastmcp_server(surface: str | None = None) -> Any:
     tools: list[Tool] = []
     for tool_name, callback in registry.items():
         tool = AuthoritativeSchemaTool.from_function(
-            make_fastmcp_tool(
+            make_mcp_tool(
                 tool_name,
                 callback,
                 descriptions[tool_name],
@@ -5477,20 +5477,17 @@ def build_fastmcp_server(surface: str | None = None) -> Any:
         )
         tool.parameters = schemas[tool_name]
         tools.append(tool)
-    server = FastMCP(
+    server = MCPServer(
         "shared-context",
+        version=__version__,
         instructions=MCP_SERVER_INSTRUCTIONS,
         tools=tools,
     )
-    # FastMCP currently exposes no constructor argument for the application
-    # version even though its low-level Server does.  Keep the installed
-    # shared-context version authoritative in the real initialize response.
-    server._mcp_server.version = __version__  # noqa: SLF001
     return server
 
 
 def main() -> None:
-    build_fastmcp_server().run()
+    build_mcp_server().run()
 
 
 if __name__ == "__main__":  # pragma: no cover

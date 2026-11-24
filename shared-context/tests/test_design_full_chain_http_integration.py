@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from helpers import (
-    call_fastmcp_tool,
+    call_mcp_tool,
     start_broker,
     stop_server,
     write_runtime_config,
@@ -206,7 +206,7 @@ def design_route_result(trigger_result: dict[str, Any]) -> dict[str, Any]:
 
 
 def mcp_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    return call_fastmcp_tool(name, arguments)
+    return call_mcp_tool(name, arguments)
 
 
 def tree_text_hits(root: Path, needles: list[str]) -> list[str]:

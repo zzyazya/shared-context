@@ -79,6 +79,18 @@ def test_json_store_atomic_writes_use_unique_temp_files_under_concurrency(tmp_pa
     assert not list(target.parent.glob("*.tmp"))
 
 
+def test_atomic_write_does_not_extend_a_long_destination_filename(tmp_path: Path) -> None:
+    store = JsonStore(ContextPaths(tmp_path / "home", tmp_path / "team"))
+    basename_length = 240 - len(str(tmp_path)) - 1
+    target = tmp_path / ("resource_" + "a" * (basename_length - 13) + ".json")
+
+    store.write_json(target, {"value": "complete"})
+    assert store.read_json(target, {}) == {"value": "complete"}
+    store.write_text(target, "updated")
+    assert target.read_text(encoding="utf-8") == "updated"
+    assert not list(target.parent.glob("*.tmp"))
+
+
 def test_project_rules_use_engineering_project_view_even_when_llm_prefers_capabilities(monkeypatch, tmp_path: Path) -> None:
     team = tmp_path / "team"
     owner_home = tmp_path / "owner_home"

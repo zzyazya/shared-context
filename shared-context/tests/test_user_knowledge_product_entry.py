@@ -11,8 +11,8 @@ import pytest
 
 from helpers import (
     NoArtifactOwnerControl,
-    call_fastmcp_tool,
-    list_fastmcp_tools,
+    call_mcp_tool,
+    list_mcp_tools,
     start_broker,
     stop_server,
 )
@@ -29,6 +29,8 @@ from shared_context.contracts.governance import (
 from shared_context.contracts.models import LocalPolicies
 from shared_context.contracts.paths import ContextPaths
 from shared_context.contracts.utils import sha256_text
+from shared_context.mcp.server import build_mcp_server
+from shared_context.mcp.surface import MCP_SURFACE_ALL
 from shared_context.plugin.central_client import DisabledTeamClient, HttpTeamBrokerClient
 from shared_context.plugin.event_definitions import EVENT_DEFINITIONS
 from shared_context.plugin.sidecar import (
@@ -93,7 +95,7 @@ def project_owner_handbook_scope(
 
 
 def rpc_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    return call_fastmcp_tool(name, arguments)
+    return call_mcp_tool(name, arguments)
 
 
 def test_mcp_consumes_exact_local_method_as_structured_answer(
@@ -132,7 +134,7 @@ def test_mcp_consumes_exact_local_method_as_structured_answer(
         identity.user_id
     )
 
-    consumed = rpc_call(
+    consumed = call_mcp_tool(
         "consume_user_handbook_tool",
         {
             "owner_user_id": identity.user_id,
@@ -140,6 +142,7 @@ def test_mcp_consumes_exact_local_method_as_structured_answer(
             "text": "他怎样设计 Unity 架构来减少 Bug？",
             "terms": ["Unity", "架构"],
         },
+        server=build_mcp_server(surface=MCP_SURFACE_ALL),
     )
 
     assert consumed["status"] == "partial"
@@ -290,7 +293,7 @@ def test_mcp_owner_entry_teach_correct_confirm_when_automatic_distillation_is_of
 
 
 def test_owner_mcp_contract_exposes_all_controls_but_no_identity_override() -> None:
-    schemas = {item.name: item.inputSchema for item in list_fastmcp_tools()}
+    schemas = {item.name: item.input_schema for item in list_mcp_tools()}
     schema = schemas["manage_user_knowledge_tool"]
     properties = schema["properties"]
     assert properties["operation"]["enum"] == [

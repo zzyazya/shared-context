@@ -469,8 +469,13 @@ def _start_service_owned(
     service_token = configure_service_token(paths, mode, token)
     service_instance_id = new_service_instance_id()
     log_path = service_log_path(paths, mode)
+    python_executable = sys.executable
+    env = os.environ.copy()
+    if os.name == "nt" and sys.prefix != sys.base_prefix:
+        python_executable = sys._base_executable
+        env["__PYVENV_LAUNCHER__"] = sys.executable
     command = [
-        sys.executable,
+        python_executable,
         "-m",
         "shared_context.cli",
         "--home",
@@ -484,7 +489,6 @@ def _start_service_owned(
         "--port",
         str(selected_port),
     ]
-    env = os.environ.copy()
     env["SHARED_CONTEXT_SERVICE_TOKEN"] = service_token
     env[SERVICE_INSTANCE_ID_ENV] = service_instance_id
     creationflags = service_creation_flags()
