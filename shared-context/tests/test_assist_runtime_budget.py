@@ -21,7 +21,7 @@ from shared_context.plugin.assist_runtime.application.contracts import (
     CheckpointDeclaration,
 )
 from shared_context.plugin.assist_runtime.domain import AssistTaskAggregate
-from shared_context.plugin.assist_runtime.ports.consumption import UsagePorts
+from shared_context.plugin.assist_runtime.ports.consumption import RecallResponse, UsagePorts
 from shared_context.plugin.assist_runtime.profiles.consumption_profiles import (
     ConsumptionProfileRegistry,
     DESIGN_DECISION_PROFILE,
@@ -469,3 +469,115 @@ def test_adapter_serial_http_reads_share_kernel_absolute_budget(
         assert observed_budgets[0] is observed_budgets[1]
     finally:
         executor.shutdown(wait=True, cancel_futures=True)
+
+
+class _RecallAdapter(_NoReadAdapter):
+    query_kind = "resource_recall"
+
+
+class _DelayedRecall:
+    def __init__(self, delay_seconds: float) -> None:
+        self.delay_seconds = delay_seconds
+
+    def recall(self, _request: Any) -> RecallResponse:
+        time.sleep(self.delay_seconds)
+        return RecallResponse("ok", (), "current")
+
+
+@pytest.mark.parametrize("watch_delta", [False, True])
+def test_explanation_and_recheck_have_separate_bounded_recall_budget(watch_delta: bool) -> None:
+    payload = _declaration().to_dict()
+    payload["semantic_admission"]["context_dependencies"] = ["project_rules"]
+    payload["consumption_request"]["output_use"] = "explanation"
+    payload["consumption_request"]["capabilities"] = (
+        ["explain", "watch_delta"] if watch_delta else ["explain"]
+    )
+    if watch_delta:
+        payload["checkpoint_type"] = "replan"
+    declaration = CheckpointDeclaration.from_dict(payload)
+    ports = replace(_ports(), recall=_DelayedRecall(0.06))
+    executor = BoundedExecutor(max_workers=1, max_pending=1)
+    try:
+        decision = ConsumptionKernel(
+            ports,
+            profiles=ConsumptionProfileRegistry((PROJECT_CONTEXT_PROFILE,)),
+            adapters=(_RecallAdapter(PROJECT_CONTEXT_PROFILE),),
+            read_executor=executor,
+            soft_timeout_seconds=0.01,
+            hard_timeout_seconds=0.04,
+            explanation_soft_timeout_seconds=0.2,
+            explanation_hard_timeout_seconds=0.3,
+        ).evaluate(declaration, _aggregate())
+        assert any(
+            item["channel"] == "resource_recall" and item["status"] == "ok"
+            for item in decision.query_statuses
+        )
+        assert not any("timeout" in item["reason"] for item in decision.skipped)
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+
+
+def test_implementation_keeps_short_budget_when_explanation_budget_is_configured() -> None:
+    executor = BoundedExecutor(max_workers=1, max_pending=1)
+    try:
+        decision = ConsumptionKernel(
+            replace(_ports(), recall=_DelayedRecall(0.06)),
+            profiles=ConsumptionProfileRegistry((PROJECT_CONTEXT_PROFILE,)),
+            adapters=(_RecallAdapter(PROJECT_CONTEXT_PROFILE),),
+            read_executor=executor,
+            soft_timeout_seconds=0.01,
+            hard_timeout_seconds=0.04,
+            explanation_soft_timeout_seconds=0.2,
+            explanation_hard_timeout_seconds=0.3,
+        ).evaluate(_declaration(), _aggregate())
+        assert any(item["reason"] == "resource_recall_timeout" for item in decision.skipped)
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.parametrize("hard_timeout", [False, True])
+def test_explanation_exact_consumption_uses_total_budget_after_recall(
+    hard_timeout: bool,
+) -> None:
+    payload = _declaration().to_dict()
+    payload["semantic_admission"]["context_dependencies"] = ["project_rules"]
+    payload["consumption_request"]["output_use"] = "explanation"
+    payload["consumption_request"]["capabilities"] = ["explain"]
+    declaration = CheckpointDeclaration.from_dict(payload)
+
+    class DelayedConsumption(_RecallAdapter):
+        def consume(self, value: Any) -> AdapterResult:
+            time.sleep(0.1)
+            return super().consume(value)
+
+    executor = BoundedExecutor(max_workers=1, max_pending=1)
+    try:
+        decision = ConsumptionKernel(
+            replace(_ports(), recall=_DelayedRecall(0)),
+            profiles=ConsumptionProfileRegistry((PROJECT_CONTEXT_PROFILE,)),
+            adapters=(DelayedConsumption(PROJECT_CONTEXT_PROFILE),),
+            read_executor=executor,
+            explanation_soft_timeout_seconds=0.03,
+            explanation_hard_timeout_seconds=0.06 if hard_timeout else 0.3,
+        ).evaluate(declaration, _aggregate())
+        assert any(
+            item["channel"] == "checkpoint_budget"
+            and item["status"] == ("hard_timeout" if hard_timeout else "ok")
+            for item in decision.query_statuses
+        )
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.parametrize(
+    ("soft", "hard"), [(0, 1), (2, 1), (float("nan"), 1), (1, float("inf"))]
+)
+def test_explanation_timeout_budget_must_be_positive_finite_and_ordered(
+    soft: float, hard: float
+) -> None:
+    with pytest.raises(ValueError, match="assist_explanation_timeout_budget_invalid"):
+        ConsumptionKernel(
+            _ports(),
+            explanation_soft_timeout_seconds=soft,
+            explanation_hard_timeout_seconds=hard,
+        )

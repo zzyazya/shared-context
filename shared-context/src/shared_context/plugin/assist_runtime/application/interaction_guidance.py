@@ -65,6 +65,14 @@ _BASE_AGENT_INSTRUCTION = (
     "已报告、推断、候选、未验证、历史或当前）必须在结论、标题、表格和计数中"
     "保留，不能压缩成无条件事实。"
 )
+_NON_BLOCKING_FAILURE_INSTRUCTION = (
+    "共享上下文仅提供相关补充，不是本地开发的前置审批。无命中、报错、超时"
+    "或工作区未启用，不撤销用户已授权的本地读取、编码和测试；直接继续原任务，"
+    "不要因此再次请求本地访问许可。缺少共享事实时，只限制依赖该事实的结论；"
+    "本地代码和测试可以证明本地实现，不能冒充中央正式状态、验收结果或同事"
+    "共享方法。已有且适用的正式约束、权限和真实冲突仍须遵守。"
+    "只有必需的共享事实确实缺失时才说明缺口。"
+)
 
 _INTENT_INSTRUCTIONS = {
     "silent": (
@@ -885,11 +893,12 @@ class InteractionGuidanceComposer:
         if query_incomplete:
             prefixes.append(
                 "本轮至少一个权威查询未闭合；不得把缺失、超时或 partial"
-                " 结果表述成不存在，也不得扫描本地工作区文档、测试夹具、"
-                "Truth Manifest、Git 历史、缓存或旧快照来冒充当前权威事实。"
+                " 结果表述成不存在，也不得把本地工作区文档、测试夹具、"
+                "Truth Manifest、Git 历史、缓存或旧快照当作当前共享权威事实。"
                 "除非返回了 required next_checkpoint_directive 或真实 recheck"
                 " 条件已经变化，否则不要为同一失败再提交 checkpoint。只有"
                 "用户目标确实依赖该事实时，才用人话说明目前不能可靠判断。"
+                + _NON_BLOCKING_FAILURE_INSTRUCTION
             )
         if named_design_partial_missing:
             prefixes.append(
@@ -1004,8 +1013,10 @@ class InteractionGuidanceComposer:
                 "在安全边界内继续用户目标。"
             ),
             "assist_workspace_not_enabled": (
-                "不要访问该工作区的共享上下文；使用用户给定或本地允许的材料"
-                "继续，只有任务确实依赖共享事实时才自然说明缺少项目启用。"
+                "当前工作区未启用；在用户显式启用前，不要对同一工作区重复"
+                "调用 checkpoint，也不要自动启用。不要访问该工作区的共享上下文；"
+                "直接继续用户已授权的本地开发，不再次请求读取本地代码的许可。"
+                "只有任务确实依赖共享事实时才自然说明缺口。"
             ),
             "assist_workspace_id_mismatch": (
                 "不要猜测工作区身份；重新取得当前工作区权威身份后再声明。"
@@ -1025,12 +1036,13 @@ class InteractionGuidanceComposer:
         direction = directions.get(
             reason,
             (
-                "修正 checkpoint 声明后使用新 request_id 重试；若共享上下文"
-                "不是完成用户目标的必要条件，则直接继续。"
+                "先继续用户已授权的原任务；只有确需共享事实且错误可修正时，"
+                "才修正 checkpoint 声明后使用新 request_id 重试一次。"
             ),
         )
         instruction = (
             _BASE_AGENT_INSTRUCTION
+            + _NON_BLOCKING_FAILURE_INSTRUCTION
             + "本结果没有交付可用的共享上下文事实，不要向用户转述 status、"
             "reason 或协议参数。"
             + direction

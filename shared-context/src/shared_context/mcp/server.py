@@ -42,6 +42,7 @@ from ..plugin.assist_runtime.domain.mode_instance import (
 from ..plugin.assist_runtime.domain.task_aggregate import TASK_PHASES
 from ..plugin.assist_runtime.profiles.consumption_profiles import (
     DEFAULT_PROFILES,
+    DIRECT_SEMANTIC_DEPENDENCIES,
 )
 from ..contracts.design_member import DESIGN_MEMBER_QUERY_MAX_CHARS
 from ..contracts.public_project_work import (
@@ -84,15 +85,16 @@ _ASSIST_TEAM_METHODS_MEMBER_HINT = (
     "do_not_use_collective_labels_empty_users_or_multiple_members"
 )
 _ASSIST_SEMANTIC_ADMISSION_FIRST_GUIDANCE = (
-    "Primary semantic admission MUST come first. If the answer may depend on "
-    "any governed project fact—especially status, progress, dependency, blocker, "
-    "verification, or completion—call this tool before any shell command, local "
-    "workspace read, or Git action and before claiming governed context unavailable. "
+    "Primary semantic admission MUST come first for the shared-context portion. "
+    "Judge relevance from the complete conversation: call only when shared facts "
+    "may help, including governed status, progress, dependency, blocker, "
+    "verification, or completion. Skip unrelated local development. "
+    "Call before drawing governed conclusions and before claiming governed context unavailable. "
     "Read-only/no-business-change allows this; local receipts are operational; "
     "shared-context/tool veto only. "
 )
 _ASSIST_CONTEXT_DEPENDENCY_TOKENS = tuple(
-    sorted(SEMANTIC_CONTEXT_DEPENDENCIES)
+    sorted(DIRECT_SEMANTIC_DEPENDENCIES)
 )
 _ASSIST_CONTEXT_DEPENDENCY_AGENT_GUIDANCE = (
     "CLOSED context_dependencies TOKENS:"
@@ -322,7 +324,10 @@ _ASSIST_AUTHORITY_FAILURE_GUIDANCE = (
     "documents, test fixtures, Truth Manifests, Git history, caches, or older "
     "snapshots as current authority, and do not submit another checkpoint for "
     "the same failure unless a required directive was returned or a real "
-    "recheck condition changed. State the bounded inability naturally."
+    "recheck condition changed. Shared context is not a development approval gate. "
+    "After no match, error, timeout or workspace-not-enabled, continue already-authorized "
+    "local reading, coding and testing without asking again. Disclose only a required "
+    "shared-fact gap; never invent missing shared facts or formal completion."
 )
 _ASSIST_PUBLIC_WORK_FOCUS_GUIDANCE = (
     "For Route 4, keep three operations separate. To recheck the same bound "
@@ -370,36 +375,33 @@ _ASSIST_MODE_AGENT_GUIDANCE = (
     "Mode, do not claim a transition succeeded."
 )
 _ASSIST_CHECKPOINT_TOOL_CORE_GUIDANCE = (
-    " Use this entry even when the user did not mention shared-context and no "
-    "Hook Ticket was injected. When the user asks you to check, rely on, or "
-    "distinguish governed/official/team project facts, historical rationale, "
-    "abandoned choices, or authoritative work state, do not first conclude that "
+    " Use this entry even when the user did not mention shared-context; no Hook "
+    "Ticket is required. For governed/official/team facts, historical rationale, "
+    "abandoned choices or authoritative work state, do not first conclude that "
     "no evidence exists or ask the user to supply documents: call this tool once "
     "unless the request is self-contained from the complete window or an explicit "
     "constraint requires provided-material-only, local-only, no tools, or no "
-    "shared context. After the call, if no usable result is returned, explicitly "
-    "say that no accessible governed evidence was obtained. A Hook event, tool "
+    "shared context. If the answer requires missing shared facts, say that no "
+    "accessible governed evidence was obtained. A Hook event, tool "
     "availability, or explicit @shared-context mention is only a trigger signal, "
     "never proof that governed context has value. Do not manufacture a context "
     "need merely to validate an otherwise self-contained answer. Do not call for "
-    "self-contained/general questions or mechanical local-only work. Include "
-    "local_only in semantic_admission.explicit_context_vetoes only when the user "
-    "explicitly requires using local materials and also forbids shared or "
-    "external context. A request to avoid inspecting local code or documents while "
-    "requiring governed shared-context evidence has the opposite meaning: keep "
-    "explicit_context_vetoes empty unless another explicit veto applies. Likewise, do "
-    "not call when the user says not to use shared context/plugins/tools, to "
-    "inspect only local code, or to use only provided material. When semantic "
+    "self-contained/general questions or ordinary local work. Include local_only "
+    "in semantic_admission.explicit_context_vetoes only when the user explicitly "
+    "requires using local materials and also forbids shared or external context. "
+    "When asked to avoid inspecting local code or documents while requiring governed "
+    "shared-context evidence, keep explicit_context_vetoes empty unless another "
+    "explicit veto applies. When semantic "
     "admission is needed without a Ticket, use checkpoint_type=plan with "
     "task_id='', task_generation=0, expected_task_revision=0, and "
     "directive_nonce=''; the Orchestrator atomically creates the task and returns the "
-    "only Ticket to reuse. When a Ticket exists, copy its identity, revision, and "
-    "directive_nonce exactly. "
+    "only Ticket. Reuse its exact identity, revision and directive_nonce. "
 )
 _ASSIST_CHECKPOINT_TOOL_MILESTONE_GUIDANCE = (
     "Call again only for a real semantic replan, a returned required "
-    "next_checkpoint_directive, or before claiming that an implementation, "
-    "modification, executed review, or other deliverable is complete. Ending a "
+    "next_checkpoint_directive, or before a shared-context-dependent completion "
+    "claim. Ordinary local implementation and test reporting need no Assist "
+    "verification merely because MCP is installed. Ending a "
     "read-only answer, reporting project status, explaining dependencies, or "
     "proposing an unexecuted plan is not a completion claim and must not trigger "
     "verify. Submit a closed structured declaration based on the complete current "
@@ -407,8 +409,7 @@ _ASSIST_CHECKPOINT_TOOL_MILESTONE_GUIDANCE = (
     "alternatives or objects; use watch_delta when the same Assist task rechecks "
     "an earlier bound object or baseline—even for one follow-up rather than "
     "persistent monitoring—and verify_against only for a real completion check. "
-    "Candidate and context budgets are product policy and are "
-    "applied internally; do not invent tuning fields. "
+    "Budgets are applied internally; do not invent tuning fields. "
 )
 _ASSIST_CHECKPOINT_TOOL_DELIVERY_GUIDANCE = (
     "This tool performs a second value gate: it may return no_op or reuse a "
@@ -459,11 +460,17 @@ MCP_SERVER_INSTRUCTIONS = (
     "Hook/tool/@shared-context is a signal, never proof. Explicit no-shared-context/"
     "no-tool/provided-material-only, or local-only plus no shared/external context, "
     "vetoes Assist.\n\n"
+    "Shared context is not a development approval gate. Unrelated tasks continue "
+    "normally without MCP. After no match, error, timeout or workspace-not-enabled, "
+    "continue already-authorized local reading, coding and testing without asking "
+    "again. Never invent missing shared facts or formal completion; disclose only "
+    "a required shared-fact gap.\n\n"
     "Read-only/no-business-change constraints allow Assist; local Task/Lease receipts "
     "are operational, not governed or external mutation.\n\n"
     "For an identified teammate's already-shared method, Assist is the first "
-    "tool/action; never substitute local evidence or direct Handbook tools before it "
-    "or after an Assist failure. team_methods uses exactly one gz#### member. Use "
+    "tool/action for that question. Never present local findings as that member's "
+    "shared method or bypass Assist with direct Handbook tools. team_methods uses "
+    "exactly one gz#### member. Use "
     "broad focus for a topic and named only for an exact user-supplied card title. "
     "Generating or restructuring with that method uses generate_from + generation; "
     "explain + explanation is only for non-transforming description or facts.\n\n"
@@ -479,15 +486,18 @@ MCP_SERVER_INSTRUCTIONS = (
     "Use the exact Ticket and closed request shape in assist_checkpoint_tool. A "
     "lossless same-window reformat needs no call. Replan only for new governed facts, "
     "scope, freshness, conflict, strategy, acceptance, risk, or a returned directive. "
-    "alternatives. Before claiming an implementation, modification, executed review, "
-    "or other deliverable complete, copy the Ticket and use verify with non-empty "
+    "Before a shared-context-dependent completion claim, copy the Ticket and use "
+    "verify with non-empty "
     "completion_claims. If a fresh formal completion check has no Ticket, first use "
     "plan with completion_claims=[], then immediately verify with the returned Ticket; "
     "this documented bootstrap is not a retry loop. A read-only answer or unexecuted "
-    "plan is not verification.\n\n"
-    "Fail closed on partial, invalid, unavailable, stale, or inconsistent authority: "
-    "do not replace it with local files, Git, caches, old snapshots, Catalog paging, "
-    "or direct Route tools, and do not repeat an unchanged failed call. Apply only "
+    "plan is not verification. Ordinary local development does not require an "
+    "Assist completion check.\n\n"
+    "Reject partial, invalid, unavailable, stale, or inconsistent shared authority. "
+    "Local files, Git and tests may establish local implementation facts, but "
+    "cannot establish missing Central status, formal acceptance or a teammate's "
+    "shared method. Never bypass that boundary with Catalog paging or direct Route "
+    "tools, and do not repeat an unchanged failed call. Apply only "
     "consumption_envelopes within their authority, freshness, permission, action_delta, "
     "and must_not_claim boundaries. interaction_guidance is the delivery contract: "
     "answer the user's goal with a human conclusion, supporting facts, impact, and "
@@ -1255,7 +1265,7 @@ def check_context_access(
 
 
 def read_context_resource(
-    resource_id: str,
+    resource_id: str = "",
     operation: ReadOperation = "summary",
     query: str = "",
     start_line: int = 1,
@@ -1263,6 +1273,7 @@ def read_context_resource(
     max_results: int = 20,
     workspace_path: str = ".",
     exact_selector: dict[str, Any] | None = None,
+    assist_source: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return sidecar().read_context_resource(
         resource_id=resource_id,
@@ -1273,6 +1284,7 @@ def read_context_resource(
         max_results=max_results,
         workspace_path=workspace_path,
         exact_selector=exact_selector,
+        assist_source=assist_source,
     )
 
 
@@ -1374,10 +1386,12 @@ def sidecar() -> LocalSidecar:
     """Return the composition root for this MCP process and runtime roots."""
 
     with _SIDECAR_COMPOSITION_ROOT_LOCK:
-        return _sidecar_for_runtime_roots(
+        runtime = _sidecar_for_runtime_roots(
             os.environ.get("SHARED_CONTEXT_HOME", ""),
             os.environ.get("SHARED_CONTEXT_TEAM_HOME", ""),
         )
+        runtime.refresh_identity_binding()
+        return runtime
 
 
 def tool_registry() -> dict[str, Callable[..., dict[str, Any]]]:
@@ -1519,7 +1533,13 @@ def _assist_checkpoint_discovery_description() -> str:
         "@shared-context are signals only. Explicit no-shared-context, no-tools, "
         "provided-material-only, or local-only plus no shared/external context is a "
         "veto; read-only/no-business-change is not. Never fall back to direct Route "
-        "tools after an Assist failure.\n\n"
+        "tools after an Assist failure. Reading a web page or planning local code "
+        "alone does not establish a governed-context dependency.\n\n"
+        "Shared context is not a development approval gate. Unrelated tasks continue "
+        "normally without MCP. After no match, error, timeout or workspace-not-enabled, "
+        "continue already-authorized local reading, coding and testing without asking "
+        "again. Never invent missing shared facts or formal completion; disclose only "
+        "a required shared-fact gap.\n\n"
         "Use the closed assist_checkpoint.v6 shape below; every shown key is required, "
         "there are no legacy aliases, and values move only within their shown object:\n"
         + _assist_checkpoint_discovery_example()
@@ -1527,14 +1547,25 @@ def _assist_checkpoint_discovery_description() -> str:
         "Without a Ticket use plan with empty task_id/directive_nonce and zero "
         "generation/revision. Copy the returned Ticket exactly for later milestones. "
         "Use replan only for a real semantic change or returned directive. Use verify "
-        "only immediately before a non-empty deliverable completion claim. A fresh "
+        "only before a non-empty shared-context-dependent completion claim; ordinary "
+        "local development needs no Assist completion check. A fresh "
         "formal completion check without a Ticket first establishes one with plan and "
         "completion_claims=[], then immediately verifies with that Ticket; do not loop. "
         "Read-only answers and unexecuted plans never verify.\n\n"
-        "Declare only independent direct domains: project_rules, design_history, "
-        "work_state, or team_methods. Route 4 status/root/dependency/blocker/verification "
-        "uses work_state. Preserve named Design objects verbatim and use named subjects; "
-        "use broad only for discovery. team_methods has exactly one gz#### member: broad "
+        "Keep known_evidence=[] unless you already hold complete typed evidence "
+        "objects. Strings, user instructions, and prose summaries are invalid here; "
+        "put bounded task constraints in task_understanding.goal. On a schema error, "
+        "correct the reported fields once; never repeat the unchanged invalid call. "
+        "On assist_workspace_not_enabled, stop repeating this checkpoint for that "
+        "workspace until it is explicitly enabled; never auto-enable it.\n\n"
+        "Declare only direct domains: project_rules (rules, Skills, workflows, usage "
+        "guides), design_history, work_state, or team_methods. shared_resources alone "
+        "is invalid; correct once without asking the user to choose protocol fields. "
+        "Route 4 status/root/dependency/blocker/verification "
+        "uses work_state. subject_mode is none for project rules, work state, and "
+        "non-Design queries. Preserve named Design objects verbatim and use named "
+        "subjects; broad is only for Design discovery with design_history. "
+        "team_methods has exactly one gz#### member: broad "
         "for a topic, named only for an exact user-supplied card title. One-shot use has "
         "no mode command. A Professional Lens transition requires an explicit user "
         "request, current Ticket, named focus, and one activate/pause/close command; "
@@ -1641,12 +1672,20 @@ def tool_discovery_descriptions() -> dict[str, str]:
                 "Never call before Assist or after an Assist failure."
             ),
             "read_context_resource_tool": (
-                "Progressively read one selected resource using its exact selector. Never "
+                "Expand a delivered Assist claim with its source_read.arguments, passing "
+                "assist_source unchanged instead of resource_id/exact_selector. This "
+                "continues a successful Assist result; do not repeat summary recall or "
+                "search local directories to guess its source. Otherwise progressively "
+                "read one selected resource using its exact selector. Never "
                 "advance a stale revision silently. Artifact full_text is paged: preserve "
                 "selector/hash and continue next_start_line; claim completeness only after "
-                "contiguous pages from line 1 reach at_source_end=true. For same-endpoint "
+                "contiguous pages from line 1 reach at_source_end=true; with assist_source "
+                "keep that same reference for every page. For same-endpoint "
                 "local files, use the returned native path and Agent file tools. Hide "
-                "internal resource ids unless diagnostics were requested."
+                "internal resource ids unless diagnostics were requested. Historical "
+                "records remain readable with their historical boundary. Follow each "
+                "linked_documents item's source_read to read its attached document; "
+                "none_recorded is a valid empty association, not a read failure."
             ),
             "get_context_pack_tool": (
                 "Build a bounded Context Pack only from selected resource ids plus their "
@@ -1674,6 +1713,18 @@ def _schema_without_descriptions(value: Any) -> Any:
         }
     if isinstance(value, list):
         return [_schema_without_descriptions(item) for item in value]
+    return value
+
+
+def _schema_without_conditions(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _schema_without_conditions(item)
+            for key, item in value.items()
+            if key not in {"allOf", "anyOf", "oneOf", "if", "then", "else", "not", "contains"}
+        }
+    if isinstance(value, list):
+        return [_schema_without_conditions(item) for item in value]
     return value
 
 
@@ -1710,7 +1761,12 @@ _ASSIST_DISCOVERY_SCHEMA_GUIDANCE: dict[tuple[str, ...], str] = {
     ("properties", "task_understanding", "properties", "users"): (
         "Exactly one concrete gz#### for team_methods; otherwise no collective labels."
     ),
-    ("properties", "known_evidence"): "Closed evidence objects already held; never raw prompt text.",
+    ("properties", "known_evidence"): (
+        "Use [] unless complete typed evidence is already held. Every item is an "
+        "object with kind, ref, exact_selector, content_digest, origin_window_ref; "
+        "never strings, instructions, or prose summaries. Never invent selectors "
+        "or digests."
+    ),
     ("properties", "reported_conflicts"): (
         "Only bounded typed conflicts already observed; never code, diffs, chat, or hidden reasoning."
     ),
@@ -1816,9 +1872,8 @@ def tool_schemas(
 ) -> dict[str, dict[str, Any]]:
     """Return portable exposed schemas or the full local validation schemas.
 
-    The public MCP catalog intentionally omits the Assist checkpoint's large
-    top-level conditional block because some Hosts reject ``if``/``then``/``allOf``.
-    It retains one compact portable ``anyOf`` for the completion-claim gate.
+    The public MCP catalog exposes Assist as a plain object tree because some
+    Hosts lose its parameters when converting conditional/composed schemas.
     The local runtime validator asks for ``include_cross_field_conditions=True``
     and therefore keeps every remaining cross-field fail-closed rule.
     """
@@ -3730,9 +3785,6 @@ def tool_schemas(
             "completion_claims",
         ],
     )
-    # Keep the completion gate in the portable discovery schema.  This compact
-    # anyOf is Host-friendly and prevents verify-without-claims before Domain
-    # validation, while plan/replan still require an empty list.
     assist_checkpoint_tool_schema["anyOf"] = [
         {
             "properties": {
@@ -4177,6 +4229,13 @@ def tool_schemas(
         assist_checkpoint_tool_schema["allOf"] = (
             assist_checkpoint_cross_field_conditions
         )
+    else:
+        assist_checkpoint_tool_schema = _schema_without_conditions(
+            assist_checkpoint_tool_schema
+        )
+        assist_checkpoint_tool_schema["properties"]["semantic_admission"][
+            "properties"
+        ]["context_dependencies"]["items"]["enum"] = sorted(DIRECT_SEMANTIC_DEPENDENCIES)
 
     assist_control_task_attention_tool_schema = schema(
         {
@@ -5072,8 +5131,16 @@ def tool_schemas(
                 "max_results": integer_prop("Maximum matches when operation is search.", default=20, minimum=1, maximum=100),
                 "workspace_path": workspace_path,
                 "exact_selector": exact_selector,
+                "assist_source": schema(
+                    {
+                        "request_id": text("Copy from a delivered Assist claim's source_read.arguments.assist_source."),
+                        "detail_ref": text("Copy the exact delivered claim detail_ref; resolves its pinned source internally."),
+                        "member_canonical_view_id": text("Optional: copy only from a linked_documents item's source_read arguments to read that exact attached document."),
+                    },
+                    ["request_id", "detail_ref"],
+                ),
             },
-            ["resource_id"],
+            [],
         ),
         "get_context_pack_tool": schema(
             {
@@ -5222,6 +5289,22 @@ def validate_mcp_tool_arguments(
     )
     if not errors:
         if tool_name == "assist_checkpoint_tool":
+            semantic = arguments["semantic_admission"]
+            dependencies = set(semantic["context_dependencies"])
+            if (
+                dependencies
+                and not dependencies.intersection(DIRECT_SEMANTIC_DEPENDENCIES)
+                and not semantic["explicit_context_vetoes"]
+            ):
+                raise ValueError(
+                    "mcp_tool_arguments_schema_invalid:assist_checkpoint_tool:"
+                    "semantic_admission.context_dependencies:direct_domain_required;"
+                    "hint:choose_from_project_rules_design_history_work_state_team_methods;"
+                    "rules_skills_workflows_usage_guides_use_project_rules;"
+                    "shared_resources_is_a_modifier_not_a_query_domain;"
+                    "correct_once_with_new_request_id_keep_complete_shape;"
+                    "do_not_ask_user_to_choose_protocol_fields"
+                )
             consumption_request = arguments.get("consumption_request")
             team_method_focus = (
                 consumption_request.get("team_method_focus")
@@ -5310,6 +5393,18 @@ def validate_mcp_tool_arguments(
             "do_not_send_shorthand_or_tool_root_fields"
         )
     if tool_name == "assist_checkpoint_tool":
+        if any(
+            error.absolute_path
+            and error.absolute_path[0] == "known_evidence"
+            for error in errors
+        ):
+            selected.append(
+                "hint:known_evidence_requires_closed_objects_or_empty_array;"
+                "required_fields=kind,ref,exact_selector,content_digest,origin_window_ref;"
+                "without_typed_evidence_use_known_evidence=[];"
+                "do_not_invent_selectors_or_digests;"
+                "correct_once_do_not_repeat_unchanged_request"
+            )
         semantic_admission = arguments.get("semantic_admission")
         task_understanding = arguments.get("task_understanding")
         dependencies = (
@@ -5410,7 +5505,15 @@ def build_mcp_server(surface: str | None = None) -> Any:
             context: Any = None,
             convert_result: bool = False,
         ) -> Any:
-            validate_mcp_tool_arguments(self.name, arguments)
+            try:
+                validate_mcp_tool_arguments(self.name, arguments)
+            except ValueError as error:
+                if self.name != "assist_checkpoint_tool" or not convert_result:
+                    raise
+                return CallToolResult(
+                    content=[TextContent(type="text", text=str(error))],
+                    isError=True,
+                )
             if self.name == "assist_checkpoint_tool" and convert_result:
                 # Current Assist wire contract: one compact text projection,
                 # never MCPServer's duplicated text + structured-output pair.

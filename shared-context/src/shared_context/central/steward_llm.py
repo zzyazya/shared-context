@@ -349,8 +349,8 @@ class LLMConfig:
 
 def load_llm_config() -> LLMConfig:
     load_env_file()
-    endpoint = os.environ.get("SHARED_CONTEXT_CENTRAL_LLM_ENDPOINT") or "https://aicode-api.gz4399.com/api"
-    model = os.environ.get("SHARED_CONTEXT_CENTRAL_LLM_MODEL") or "gpt-5.5"
+    endpoint = os.environ.get("SHARED_CONTEXT_CENTRAL_LLM_ENDPOINT", "").strip()
+    model = os.environ.get("SHARED_CONTEXT_CENTRAL_LLM_MODEL", "").strip()
     api_key_env = os.environ.get(
         "SHARED_CONTEXT_CENTRAL_LLM_API_KEY_ENV",
         "SHARED_CONTEXT_CENTRAL_LLM_API_KEY",
@@ -360,6 +360,13 @@ def load_llm_config() -> LLMConfig:
 
 def chat_completions_url(endpoint: str) -> str:
     return structured_chat_completions_url(endpoint)
+
+
+def require_llm_configuration(config: LLMConfig) -> None:
+    if not config.has_api_key:
+        raise CentralStewardLLMUnavailable(f"api_key_missing:{config.api_key_env}")
+    if not config.endpoint or not config.model:
+        raise CentralStewardLLMUnavailable("central_llm_endpoint_or_model_missing")
 
 
 def load_env_file() -> None:
@@ -470,9 +477,13 @@ def llm_doctor(check_connection: bool = False, timeout: float | None = None) -> 
         ],
         "note": "Central Steward LLM 是中央服必需能力。工程层只校验 schema、权限边界、落盘和审计；缺 key 或调用失败时资源挂起等待重试，不走关键词规则分类。",
     }
+    if config.has_api_key and (not config.endpoint or not config.model):
+        payload["status"] = "missing_configuration"
     if check_connection:
         if not config.has_api_key:
             payload["connection"] = {"status": "skipped", "reason": f"api_key_missing:{config.api_key_env}"}
+        elif not config.endpoint or not config.model:
+            payload["connection"] = {"status": "skipped", "reason": "central_llm_endpoint_or_model_missing"}
         else:
             try:
                 payload["connection"] = central_steward_ping(timeout=timeout)
@@ -556,8 +567,7 @@ def central_steward_json(
         ),
         "max_completion_tokens": completion_limit,
     }
-    if not config.has_api_key:
-        raise CentralStewardLLMUnavailable(f"api_key_missing:{config.api_key_env}")
+    require_llm_configuration(config)
     body = prepare_structured_chat_body(config.endpoint, body)
     req = request.Request(
         url,
@@ -629,8 +639,7 @@ def central_search_rerank_json(
 ) -> dict[str, Any]:
     validate_search_query(query)
     config = load_llm_config()
-    if not config.has_api_key:
-        raise CentralStewardLLMUnavailable(f"api_key_missing:{config.api_key_env}")
+    require_llm_configuration(config)
     url = chat_completions_url(config.endpoint.rstrip("/"))
     body = {
         "model": config.model,
@@ -837,8 +846,7 @@ def central_design_search_json(
     """Judge design queries using only prefiltered Artifact/Note candidates and bounded excerpts."""
     validate_search_query(query)
     config = load_llm_config()
-    if not config.has_api_key:
-        raise CentralStewardLLMUnavailable(f"api_key_missing:{config.api_key_env}")
+    require_llm_configuration(config)
     body = {
         "model": config.model,
         "messages": [
@@ -910,10 +918,7 @@ def central_design_canonical_json(
     """Make one Design canonical decision after engineering ACL isolation."""
 
     config = load_llm_config()
-    if not config.has_api_key:
-        raise CentralStewardLLMUnavailable(
-            f"api_key_missing:{config.api_key_env}"
-        )
+    require_llm_configuration(config)
     completion_limit = int(max_completion_tokens)
     if completion_limit <= 0:
         raise ValueError("design_canonical_completion_token_limit_required")
@@ -1060,10 +1065,7 @@ def central_user_knowledge_json(
     """Make one User canonical decision after engineering ACL isolation."""
 
     config = load_llm_config()
-    if not config.has_api_key:
-        raise CentralStewardLLMUnavailable(
-            f"api_key_missing:{config.api_key_env}"
-        )
+    require_llm_configuration(config)
     completion_limit = int(max_completion_tokens)
     if completion_limit <= 0:
         raise ValueError("user_knowledge_completion_token_limit_required")

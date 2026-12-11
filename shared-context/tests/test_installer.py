@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import tomllib
 from contextlib import closing
@@ -8,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from shared_context import installer
 from shared_context.cli import cli_runtime_error_result, main as cli_main
 from shared_context.central.public_project_work import PublicProjectWorkStore
 from shared_context.contracts.paths import ContextPaths
@@ -103,6 +105,133 @@ def test_install_codex_mcp_config_is_idempotent(tmp_path: Path) -> None:
     shared_server = parsed["mcp_servers"]["shared-context"]
     assert "enabled_tools" not in shared_server
     assert shared_server["env"][MCP_SURFACE_ENV] == MCP_SURFACE_CONSUMER
+
+
+@pytest.mark.parametrize(
+    ("install_function", "relative_path"),
+    [
+        (installer.install_cursor_mcp, ".cursor/mcp.json"),
+        (installer.install_codex_mcp_config, ".codex/config.toml"),
+        (installer.install_claude_code_mcp, "workspace/.mcp.json"),
+        (installer.install_cursor_hooks, ".cursor/hooks.json"),
+        (installer.install_codex_hooks, ".codex/hooks.json"),
+        (installer.install_claude_code_hooks, ".claude/settings.json"),
+    ],
+)
+def test_agent_registration_preserves_unchanged_files_and_backups(
+    tmp_path: Path, install_function, relative_path: str
+) -> None:
+    path = tmp_path / relative_path
+    path.parent.mkdir(parents=True)
+    original = (
+        'model = "user-selected"\n'
+        if path.suffix == ".toml"
+        else '{"third_party": {"enabled": true}}\n'
+    )
+    path.write_text(original, encoding="utf-8")
+    target = path.parent if path.name == ".mcp.json" else path
+    first = install_function(target, shared_home=tmp_path / "state")
+    assert first["changed"] is True
+    assert Path(first["backup_path"]).read_text(encoding="utf-8") == original
+    if path.suffix == ".json":
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert data["third_party"] == {"enabled": True}
+        path.write_text(
+            json.dumps(data, sort_keys=True, indent=4), encoding="utf-8-sig"
+        )
+    timestamp = 1_700_000_000_000_000_000
+    os.utime(path, ns=(timestamp, timestamp))
+    content = path.read_bytes()
+    files = set(path.parent.iterdir())
+
+    second = install_function(target, shared_home=tmp_path / "state")
+
+    assert second["changed"] is False
+    assert second["backup_path"] is None
+    assert path.read_bytes() == content
+    assert path.stat().st_mtime_ns == timestamp
+    assert set(path.parent.iterdir()) == files
+
+    third = install_function(target, shared_home=tmp_path / "other-state")
+    assert third["changed"] is True
+    assert Path(third["backup_path"]).read_bytes() == content
+    assert path.read_bytes() != content
+
+
+def test_agent_backups_retain_latest_five_and_ignore_unowned_paths(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "hooks.json"
+    path.write_text("previous", encoding="utf-8")
+    legacy_backups = []
+    for index in range(8):
+        backup = tmp_path / f"hooks.json.bak.20261201_{index:06d}"
+        backup.write_text(str(index), encoding="utf-8")
+        os.utime(backup, ns=(index + 1, index + 1))
+        legacy_backups.append(backup)
+    unowned = [
+        tmp_path / "hooks.json.bak.manual",
+        tmp_path / "hooks.json.bak.20261201_000000.notes",
+        tmp_path / "config.toml.bak.20261201_000000",
+    ]
+    for candidate in unowned:
+        candidate.write_text("keep", encoding="utf-8")
+    directory = tmp_path / "hooks.json.bak.20261201_999999"
+    directory.mkdir()
+
+    changed, backup = installer.write_agent_config(path, "updated")
+
+    assert changed
+    assert Path(backup).read_text(encoding="utf-8") == "previous"
+    retained = [candidate for candidate in legacy_backups if candidate.exists()]
+    assert retained == legacy_backups[-(installer.AGENT_CONFIG_BACKUP_LIMIT - 1):]
+    assert all(candidate.read_text(encoding="utf-8") == "keep" for candidate in unowned)
+    assert directory.is_dir()
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_failed_agent_config_write_preserves_config_and_old_backups(
+    tmp_path: Path, monkeypatch
+) -> None:
+    path = tmp_path / "hooks.json"
+    path.write_text("previous", encoding="utf-8")
+    legacy_backups = []
+    for index in range(8):
+        backup = tmp_path / f"hooks.json.bak.20261201_{index:06d}"
+        backup.write_text(str(index), encoding="utf-8")
+        legacy_backups.append(backup)
+
+    def reject_replace(*_args) -> None:
+        raise OSError("configuration is locked")
+
+    monkeypatch.setattr(installer.os, "replace", reject_replace)
+    with pytest.raises(OSError, match="configuration is locked"):
+        installer.write_agent_config(path, "updated")
+
+    assert path.read_text(encoding="utf-8") == "previous"
+    assert all(backup.exists() for backup in legacy_backups)
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_unchanged_registration_prunes_existing_backups_without_rewriting(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "hooks.json"
+    install_codex_hooks(path, shared_home=tmp_path / "state")
+    content = path.read_bytes()
+    timestamp = path.stat().st_mtime_ns
+    for index in range(8):
+        backup = tmp_path / f"hooks.json.bak.20261201_{index:06d}"
+        backup.write_text(str(index), encoding="utf-8")
+        os.utime(backup, ns=(index + 1, index + 1))
+
+    result = install_codex_hooks(path, shared_home=tmp_path / "state")
+
+    assert result["changed"] is False
+    assert result["backup_path"] is None
+    assert path.read_bytes() == content
+    assert path.stat().st_mtime_ns == timestamp
+    assert len(list(tmp_path.glob("hooks.json.bak.*"))) == installer.AGENT_CONFIG_BACKUP_LIMIT
 
 
 def test_consumer_mcp_surface_covers_product_flows_not_operator_diagnostics() -> None:

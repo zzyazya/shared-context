@@ -1,10 +1,15 @@
 param(
   [ValidateSet("auto", "all", "broker", "sidecar")]
-  [string] $Mode = "auto"
+  [string] $Mode = "auto",
+  [Alias("HomePath")]
+  [string] $StateHome = "",
+  [Alias("TeamHomePath")]
+  [string] $TeamHome = ""
 )
 
 $ErrorActionPreference = "Stop"
 . "$PSScriptRoot\common.ps1"
+Set-SharedContextStateOverrides -StateHome $StateHome -TeamHome $TeamHome
 
 $config = Get-SharedContextLocalConfig -FallbackToProjectDefault
 $centralUrl = Get-SharedContextCentralUrl -Config $config

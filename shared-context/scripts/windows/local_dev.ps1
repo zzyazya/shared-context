@@ -130,6 +130,14 @@ Invoke-SharedContextPython -Arguments @(
 
 Invoke-SharedContext service start broker --host 127.0.0.1 --broker-port ([string] $BrokerPort) |
   ConvertFrom-Json | Select-Object mode, status, pid, reason
+try {
+  Invoke-SharedContextModule -Module "shared_context.broker_host" -Arguments @(
+    "register", "--home", $StateHome, "--team-home", $env:SHARED_CONTEXT_TEAM_HOME,
+    "--bind-host", "127.0.0.1"
+  )
+} catch {
+  Write-Host "Unity host registration was not updated: $($_.Exception.Message)"
+}
 Invoke-SharedContext service start sidecar --host 127.0.0.1 --sidecar-port ([string] $SidecarPort) --no-auto-port |
   ConvertFrom-Json | Select-Object mode, status, pid, reason
 

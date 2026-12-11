@@ -2206,9 +2206,22 @@ def test_agent_semantic_admission_no_op_does_not_create_task(
     reason: str,
 ) -> None:
     store = SQLiteAssistTaskStore(tmp_path / "home")
+    recall = RecallStub()
+    design_subjects = DesignSubjectStub()
+    exact = ExactReadStub()
+    handbook = HandbookStub()
+    progress = ProgressStub()
     orchestrator = AssistOrchestrator(
         store,
-        ConsumptionKernel(_ports()),
+        ConsumptionKernel(
+            _ports(
+                recall=recall,
+                design_subjects=design_subjects,
+                exact=exact,
+                handbook=handbook,
+                progress=progress,
+            )
+        ),
         clock=lambda: NOW,
     )
     declaration = _declaration(
@@ -2242,6 +2255,10 @@ def test_agent_semantic_admission_no_op_does_not_create_task(
     assert conflict["interaction_guidance"]["delivery_intent"] == "silent"
     explicit_task_id = orchestrator._explicit_task_id(declaration)
     assert store.load_latest(explicit_task_id) is None
+    assert recall.calls == exact.calls == handbook.calls == 0
+    assert progress.query_requests == []
+    assert progress.read_calls == 0
+    assert design_subjects.requests == []
 
 
 @pytest.mark.parametrize(

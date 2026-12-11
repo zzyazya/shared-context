@@ -40,7 +40,16 @@ DISCOVERY_EXCLUDE_DIRS = {
     "tmp",
     "venv",
 }
-ALLOWED_HIDDEN_CONTEXT_DIRS = {".agents", ".claude", ".codex", ".cursor", ".github"}
+AGENT_CONTEXT_DIRS = {".agents", ".codemaker"}
+ALLOWED_HIDDEN_CONTEXT_DIRS = AGENT_CONTEXT_DIRS | {".claude", ".codex", ".cursor", ".github"}
+CONTEXT_DIRECTORY_TYPES = {
+    "rule": "project_rule",
+    "rules": "project_rule",
+    "skill": "project_skill",
+    "skills": "project_skill",
+    "workflow": "workflow",
+    "workflows": "workflow",
+}
 DEFAULT_CONTEXT_PATTERNS = [
     "AGENTS.md",
     "**/AGENTS.md",
@@ -58,6 +67,8 @@ DEFAULT_CONTEXT_PATTERNS = [
     "**/.codex/workflows/**/*",
     ".agents/**/*",
     "**/.agents/**/*",
+    ".codemaker/**/*",
+    "**/.codemaker/**/*",
     ".claude/commands/**/*.md",
     ".claude/agents/**/*.md",
     "**/.claude/commands/**/*.md",
@@ -506,7 +517,7 @@ def should_prune_dir(dirname: str) -> bool:
 
 def is_context_asset(rel: str, patterns: list[str]) -> bool:
     rel_path = PurePosixPath(rel)
-    rel_parts = [part.lower() for part in rel_path.parts]
+    rel_parts = [part.lower() for part in rel_path.parts[:-1]]
     name = rel_path.name.lower()
     if name in {"agents.md", "claude.md"}:
         return True
@@ -514,17 +525,32 @@ def is_context_asset(rel: str, patterns: list[str]) -> bool:
         return True
     if ".codex" in rel_parts and any(part in rel_parts for part in {"skills", "workflows"}):
         return True
-    if ".agents" in rel_parts:
+    if AGENT_CONTEXT_DIRS.intersection(rel_parts):
         return True
     if ".claude" in rel_parts and any(part in rel_parts for part in {"commands", "agents"}):
         return True
     if rel.lower().endswith(".github/copilot-instructions.md"):
         return True
+    if context_directory_resource_type(rel_parts):
+        return True
     return any(rel_path.match(pattern) for pattern in patterns)
 
 
+def context_directory_resource_type(directory_parts: list[str]) -> str:
+    for index, part in enumerate(directory_parts):
+        if part in AGENT_CONTEXT_DIRS:
+            candidates = directory_parts[index + 1 :]
+            break
+    else:
+        candidates = directory_parts[:2]
+    for part in candidates:
+        if part in CONTEXT_DIRECTORY_TYPES:
+            return CONTEXT_DIRECTORY_TYPES[part]
+    return ""
+
+
 def resource_type_for_path(path: Path, rel: str) -> str:
-    parts = [part.lower() for part in PurePosixPath(rel).parts]
+    parts = [part.lower() for part in PurePosixPath(rel).parts[:-1]]
     name = path.name.lower()
     if name == "agents.md" or name == "claude.md" or rel.lower().endswith(".github/copilot-instructions.md"):
         return "project_rule"
@@ -534,13 +560,16 @@ def resource_type_for_path(path: Path, rel: str) -> str:
         return "cursor_skill"
     if ".codex" in parts and "skills" in parts:
         return "codex_skill"
+    directory_type = context_directory_resource_type(parts)
+    if directory_type:
+        return directory_type
     if "workflows" in parts:
         return "workflow"
     if ".claude" in parts and "commands" in parts:
         return "claude_command"
     if ".claude" in parts and "agents" in parts:
         return "claude_agent"
-    if ".agents" in parts:
+    if AGENT_CONTEXT_DIRS.intersection(parts):
         return "agent_asset"
     return "context_asset"
 

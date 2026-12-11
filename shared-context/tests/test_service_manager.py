@@ -17,6 +17,7 @@ from shared_context.service_manager import (
     DEFAULT_SIDECAR_PORT,
     SIDECAR_FALLBACK_START,
     choose_sidecar_port,
+    configure_service_token,
     expected_service_contract,
     persist_sidecar_port,
     port_available,
@@ -24,9 +25,11 @@ from shared_context.service_manager import (
     preferred_sidecar_port,
     probe_service_contract,
     service_contract_mismatches,
+    service_auth_paths,
     service_creation_flags,
     service_launch_lock_path,
     service_owner_lock_path,
+    service_probe_token,
     service_record_path,
     service_status,
     start_all,
@@ -522,6 +525,7 @@ def test_sidecar_process_owner_and_explicit_token_are_single_authorities(
     home = tmp_path / "home"
     team = tmp_path / "team"
     paths = ContextPaths(home, team)
+    AuthManager(paths).configure_token("central-service-token")
     monkeypatch.setenv("SHARED_CONTEXT_HTTP_TOKEN", "conflicting-env-token")
 
     server = make_sidecar_server(
@@ -535,9 +539,10 @@ def test_sidecar_process_owner_and_explicit_token_are_single_authorities(
         assert server.auth_manager.get_or_create_token() == (
             "explicit-service-token"
         )
-        assert AuthManager(paths).get_or_create_token() == (
+        assert AuthManager(service_auth_paths(paths, "sidecar")).get_or_create_token() == (
             "explicit-service-token"
         )
+        assert AuthManager(paths).get_or_create_token() == "central-service-token"
         with pytest.raises(RuntimeError, match="sidecar_process_owner_active"):
             make_sidecar_server(
                 "127.0.0.1",
@@ -546,7 +551,7 @@ def test_sidecar_process_owner_and_explicit_token_are_single_authorities(
                 team,
                 token="different-token",
             )
-        assert AuthManager(paths).get_or_create_token() == (
+        assert AuthManager(service_auth_paths(paths, "sidecar")).get_or_create_token() == (
             "explicit-service-token"
         )
     finally:
@@ -565,6 +570,34 @@ def test_sidecar_process_owner_and_explicit_token_are_single_authorities(
         )
     finally:
         replacement.server_close()
+
+
+def test_owner_endpoint_credentials_do_not_replace_central_credentials(tmp_path: Path) -> None:
+    paths = ContextPaths(tmp_path / "home")
+    AuthManager(paths).configure_token("central-service-token")
+    store = JsonStore(paths)
+    config = ensure_local_config(paths, project_root=tmp_path)
+    config["owner_endpoint"]["token"] = "private-owner-token"
+    store.write_json(paths.config, config)
+
+    assert configure_service_token(paths, "sidecar") == "private-owner-token"
+    assert service_probe_token(paths, "sidecar") == "private-owner-token"
+    assert service_probe_token(paths, "broker") == "central-service-token"
+    assert load_local_config(paths)["owner_endpoint"]["token"] == "private-owner-token"
+
+
+def test_legacy_sidecar_record_uses_legacy_probe_until_replaced(tmp_path: Path) -> None:
+    paths = ContextPaths(tmp_path / "home")
+    AuthManager(paths).configure_token("legacy-transport-token")
+    configure_service_token(paths, "sidecar", "private-owner-token")
+    store = JsonStore(paths)
+    store.write_json(service_record_path(paths, "sidecar"), {"pid": 1234})
+    assert service_probe_token(paths, "sidecar") == "legacy-transport-token"
+    store.write_json(
+        service_record_path(paths, "sidecar"),
+        {"pid": 1234, "auth_scope": "sidecar"},
+    )
+    assert service_probe_token(paths, "sidecar") == "private-owner-token"
 
 
 def test_sidecar_owner_is_held_until_all_owned_workers_stop(

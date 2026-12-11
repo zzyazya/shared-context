@@ -822,14 +822,13 @@ def dispatch_sidecar_independent(
                 "applies_immediately": True,
             }
     if command == "serve":
-        from .central.http_server import make_broker_server
-        from .plugin.http_server import make_sidecar_server
-
         service_token = args.token or os.environ.get(
             "SHARED_CONTEXT_SERVICE_TOKEN",
             "",
         )
         if args.mode == "sidecar":
+            from .plugin.http_server import make_sidecar_server
+
             server = make_sidecar_server(
                 args.host,
                 args.port,
@@ -838,6 +837,8 @@ def dispatch_sidecar_independent(
                 service_token,
             )
         else:
+            from .central.http_server import make_broker_server
+
             server = make_broker_server(
                 args.host,
                 args.port,

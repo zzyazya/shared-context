@@ -1504,17 +1504,18 @@ def test_route1_three_real_questions_hit_exact_cviews_and_load_boundaries(
             assert local_state["remote_content_loaded"] is False
             assert len(local_pack["local_file_references"]) == 1
 
-            remote_pack = sidecar.get_context_pack(
+            canonical_pack = sidecar.get_context_pack(
                 [central_hit["resource_id"]],
                 task=question,
                 workspace_path=str(project),
                 exact_selectors=[central_hit["exact_selector"]],
             )
-            remote_state = context_pack_load_state(remote_pack)
-            assert remote_state["load_status"] == "loaded_remote"
-            assert remote_state["remote_content_loaded"] is True
-            assert remote_state["local_read_required"] is False
-            assert remote_markers[expected_path] in remote_pack["pack"]
+            canonical_state = context_pack_load_state(canonical_pack)
+            assert canonical_state["load_status"] == "local_read_required"
+            assert canonical_state["remote_content_loaded"] is False
+            assert canonical_state["local_read_required"] is True
+            assert canonical_pack["local_file_references"][0]["hash_status"] == "match"
+            assert remote_markers[expected_path] not in canonical_pack["pack"]
     finally:
         owner_http.shutdown()
         owner_http.server_close()

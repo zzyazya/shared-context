@@ -90,7 +90,10 @@ class OwnerLocalSidecar:
         self.state = LocalState(ctx_home, team_home)
         self.paths = self.state.paths
         self.artifacts = LocalArtifactRegistry(self.paths.root)
-        self.auth = AuthManager(self.paths)
+        from ..service_manager import configure_service_token, service_auth_paths
+
+        configure_service_token(self.paths, "sidecar")
+        self.auth = AuthManager(service_auth_paths(self.paths, "sidecar"))
         self.nonce_store_path = self.paths.runtime / "owner-read-capability-nonces.json"
 
     def read_resource_content(

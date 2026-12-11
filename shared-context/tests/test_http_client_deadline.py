@@ -1,10 +1,79 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+import socket
+import ssl
 
 import pytest
 
 from shared_context.contracts import http_client
+
+
+@pytest.mark.parametrize("ipv4_fails", [False, True])
+def test_service_connections_prefer_ipv4_and_keep_ipv6_fallback(monkeypatch, ipv4_fails):
+    addresses = [
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 8766, 0, 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 8766)),
+    ]
+    monkeypatch.setattr(http_client.socket, "getaddrinfo", lambda *_args: list(addresses))
+    attempts = []
+    closed = []
+
+    class Connection:
+        def __init__(self, family, *_args):
+            self.family = family
+
+        def settimeout(self, value):
+            assert 0 < value <= 3
+
+        def connect(self, _target):
+            attempts.append(self.family)
+            if self.family == socket.AF_INET and ipv4_fails:
+                raise ConnectionRefusedError()
+
+        def close(self):
+            closed.append(self.family)
+
+    monkeypatch.setattr(http_client.socket, "socket", Connection)
+    result = http_client._create_service_connection(("host.example.test", 8766), 3)
+    assert result.family == (socket.AF_INET6 if ipv4_fails else socket.AF_INET)
+    assert attempts == ([socket.AF_INET, socket.AF_INET6] if ipv4_fails else [socket.AF_INET])
+    assert closed == ([socket.AF_INET] if ipv4_fails else [])
+
+
+def test_service_connection_deadline_is_shared_across_addresses(monkeypatch):
+    monkeypatch.setattr(http_client.socket, "getaddrinfo", lambda *_args: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 8766)),
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 8766, 0, 0)),
+    ])
+    clock = iter([0.0, 0.1, 2.0])
+    monkeypatch.setattr(http_client.time, "monotonic", lambda: next(clock))
+    closed = []
+
+    class Connection:
+        def __init__(self, *_args):
+            pass
+
+        def settimeout(self, _value):
+            pass
+
+        def connect(self, _target):
+            raise TimeoutError("first address timed out")
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(http_client.socket, "socket", Connection)
+    with pytest.raises(TimeoutError, match="http_connect_deadline_exceeded"):
+        http_client._create_service_connection(("host.example.test", 8766), 1)
+    assert closed == [True]
+
+
+def test_service_https_preserves_host_and_certificate_verification():
+    connection = http_client._ServiceHTTPSConnection("service.example.test", timeout=1)
+    assert connection.host == "service.example.test"
+    assert connection._context.check_hostname is True
+    assert connection._context.verify_mode == ssl.CERT_REQUIRED
 
 
 class _FakeSocket:

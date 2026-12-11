@@ -2635,6 +2635,45 @@ class LocalArtifactRegistry:
                 return None
             return self._public_record(db, record)
 
+    def get_source_snapshots(
+        self,
+        local_artifact_ids: list[str],
+    ) -> dict[str, dict[str, Any]]:
+        normalized = list(dict.fromkeys(local_artifact_ids))
+        if not normalized:
+            return {}
+        snapshots: dict[str, dict[str, Any]] = {}
+        with closing(self._connect()) as db:
+            db.execute("BEGIN")
+            for offset in range(0, len(normalized), 400):
+                page = normalized[offset : offset + 400]
+                placeholders = ",".join("?" for _ in page)
+                rows = db.execute(
+                    """SELECT record.local_artifact_id, record.record_revision,
+                              record.lifecycle_status, record.full_content_digest,
+                              binding.binding_id, binding.locator
+                       FROM artifact_records AS record
+                       LEFT JOIN artifact_bindings AS binding
+                         ON binding.local_artifact_id=record.local_artifact_id
+                        AND binding.binding_status='active'
+                       WHERE record.local_artifact_id IN ("""
+                    + placeholders
+                    + ") ORDER BY record.local_artifact_id, binding.updated_at DESC",
+                    tuple(page),
+                ).fetchall()
+                for row in rows:
+                    local_id = str(row["local_artifact_id"])
+                    snapshot = snapshots.setdefault(local_id, {
+                        "record_revision": int(row["record_revision"]),
+                        "lifecycle_status": str(row["lifecycle_status"]),
+                        "full_content_digest": str(row["full_content_digest"]),
+                        "default_locator": str(row["locator"] or ""),
+                        "binding_locators": {},
+                    })
+                    if row["binding_id"] is not None:
+                        snapshot["binding_locators"][str(row["binding_id"])] = str(row["locator"])
+        return snapshots
+
     def get_route_view(self, artifact_view_id: str) -> dict[str, Any] | None:
         with closing(self._connect()) as db:
             row = db.execute(

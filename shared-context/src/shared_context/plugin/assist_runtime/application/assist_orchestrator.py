@@ -12,7 +12,12 @@ from typing import Any, Callable, Iterable, Mapping
 
 from shared_context.contracts.utils import make_id, now_iso, sha256_text, stable_id
 
-from ..domain._validation import AssistDomainError
+from ..domain._validation import (
+    AssistDomainError,
+    opaque_id,
+    require_exact_fields,
+    require_mapping,
+)
 from ..domain.application_cursor import (
     PublicWorkPulseCursorPayload,
     VerificationSweepCursorPayload,
@@ -470,6 +475,130 @@ class AssistOrchestrator:
                 refs.append(claim.evidence_claim_ref)
         return tuple(dict.fromkeys(refs))
 
+    @staticmethod
+    def _source_reads(
+        envelope: ConsumptionEnvelope,
+        bindings: tuple[EvidenceBinding, ...],
+        *,
+        request_id: str,
+        workspace_path: str,
+    ) -> dict[str, dict[str, Any]]:
+        if (
+            envelope.freshness not in {"current", "historical"}
+            or not isinstance(envelope.payload, EvidenceClaimsPayload)
+        ):
+            return {}
+        sources: dict[str, list[EvidenceBinding]] = {}
+        for binding in bindings:
+            if (
+                binding.binding_id not in envelope.evidence_binding_ids
+                or binding.state != "valid"
+                or binding.exact_selector.get("selector_version")
+                != "exact_resource_selector.v1"
+            ):
+                continue
+            for claim_ref in AssistOrchestrator._claim_refs(envelope, binding):
+                sources.setdefault(claim_ref, []).append(binding)
+        return {
+            claim_ref: {
+                "tool": "read_context_resource_tool",
+                "arguments": {
+                    "assist_source": {
+                        "request_id": request_id,
+                        "detail_ref": claim_ref,
+                    },
+                    "workspace_path": workspace_path,
+                    "operation": "full_text",
+                },
+                "instruction": (
+                    "需要正文或关联原文时，直接使用这些参数读取来源；"
+                    "历史记录仍可读取，但不能冒充现行要求。"
+                    "linked_documents 为本记录关联的文档；none_recorded 是正常的空关联。"
+                    "收到本机路径后用原生文件工具读取，远端正文按返回的分页继续。"
+                ),
+            }
+            for claim_ref, matched in sources.items()
+            if len(matched) == 1
+        }
+
+    def resolve_source_read(
+        self,
+        source: Mapping[str, Any],
+        *,
+        workspace_path: str,
+    ) -> dict[str, Any]:
+        data = require_mapping(source, "assist_source")
+        require_exact_fields(data, {"request_id", "detail_ref"}, "assist_source")
+        request_id = opaque_id(data["request_id"], "request_id")
+        detail_ref = opaque_id(data["detail_ref"], "detail_ref")
+        receipt = self.store.get_idempotency_receipt(request_id)
+        if receipt is None or receipt.aggregate_snapshot is None:
+            return {"status": "not_found", "reason": "assist_source_not_found"}
+        snapshot = receipt.aggregate_snapshot
+        if snapshot.workspace_path_fingerprint != _workspace_path_fingerprint(
+            workspace_path
+        ):
+            return {"status": "invalid_request", "reason": "assist_source_workspace_mismatch"}
+        delivered = receipt.summary.result_payload
+        if delivered.get("schema") != CHECKPOINT_RESULT_SCHEMA:
+            return {"status": "not_found", "reason": "assist_source_not_found"}
+        delivered_claims = [
+            (envelope, claim)
+            for envelope in delivered.get("consumption_envelopes", [])
+            if envelope.get("payload_type") == "evidence_claims"
+            and envelope.get("freshness") in {"current", "historical"}
+            for claim in envelope.get("payload", {}).get("claims", [])
+            if claim.get("detail_ref") == detail_ref
+        ]
+        claims = [claim for _envelope, claim in delivered_claims]
+        matches = {
+            binding.binding_id: binding
+            for claim in claims
+            for binding in snapshot.context_lease.bindings
+            if binding.state == "valid"
+            and binding.exact_selector.get("selector_version")
+            == "exact_resource_selector.v1"
+            and evidence_claim_ref(
+                binding.exact_selector,
+                binding.fragment_locator,
+                claim["claim"],
+                claim.get("comparison_key", ""),
+                claim.get("semantic_value", ""),
+            ) == detail_ref
+        }
+        if len(matches) != 1:
+            return {"status": "not_found", "reason": "assist_source_not_found"}
+        binding = next(iter(matches.values()))
+        current = self.store.load_latest(snapshot.task_id)
+        if (
+            current is None
+            or current.task_generation != snapshot.task_generation
+            or current.status == "closed"
+            or not any(
+                item.usable
+                and item.resource_id == binding.resource_id
+                and item.exact_selector == binding.exact_selector
+                for item in current.context_lease.bindings
+            )
+        ):
+            return {"status": "stale", "reason": "assist_source_binding_stale"}
+        return {
+            "status": "ok",
+            "resource_id": binding.resource_id,
+            "exact_selector": dict(binding.exact_selector),
+            "source_freshness": (
+                "historical" if any(
+                    envelope.get("freshness") == "historical"
+                    for envelope, _claim in delivered_claims
+                ) else "current"
+            ),
+            "must_not_claim": list(dict.fromkeys(
+                boundary
+                for envelope, _claim in delivered_claims
+                for boundary in envelope.get("must_not_claim", [])
+            )),
+        }
+
     def _ledger_entries(
         self,
         aggregate: AssistTaskAggregate,
@@ -821,6 +950,12 @@ class AssistOrchestrator:
                         item,
                         decision.lease.bindings,
                         ledger,
+                    ),
+                    source_reads=self._source_reads(
+                        item,
+                        decision.lease.bindings,
+                        request_id=declaration.request_id,
+                        workspace_path=declaration.workspace_ref.workspace_path,
                     ),
                 )
                 for item in delivery_envelopes

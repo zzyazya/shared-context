@@ -11,16 +11,17 @@ from urllib.error import HTTPError, URLError
 from ...contracts.http_client import read_json_response
 from ...contracts.structured_outputs import (
     StructuredOutputError,
-    prepare_structured_chat_body,
+    prepare_structured_body,
     array_schema,
     strict_object,
     strict_response_format,
     string_array_schema,
     string_schema,
-    structured_output_from_chat_completion,
+    structured_output_from_response,
+    structured_api_url,
 )
 from ...contracts.utils import sha256_text
-from ..plugin_llm import chat_completions_url, load_plugin_llm_config
+from ..plugin_llm import load_plugin_llm_config
 from ..llm_budget import (
     LLMDeadlineExceeded,
     LLMQuotaExceeded,
@@ -582,9 +583,9 @@ def request_design_json(
         "temperature": 0.1,
         "response_format": strict_response_format(task, schema),
     }
-    body = prepare_structured_chat_body(config.endpoint, body)
+    body = prepare_structured_body(config.endpoint, body, config.api_protocol)
     req = request.Request(
-        chat_completions_url(config.endpoint),
+        structured_api_url(config.endpoint, config.api_protocol),
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {config.api_key}"},
         method="POST",
@@ -603,7 +604,7 @@ def request_design_json(
                     timeout_seconds=request_timeout,
                     started_monotonic=started,
                 )
-            return structured_output_from_chat_completion(data, request_body=body)
+            return structured_output_from_response(data, request_body=body)
     except HTTPError as exc:
         raise DesignThinkingLLMError(f"design_llm_request_failed:HTTPError:{exc.code}") from exc
     except URLError as exc:

@@ -4,16 +4,82 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import json
 import math
+from http.client import HTTPConnection, HTTPSConnection
+import socket
 from threading import Event, Lock
 import time
 from typing import Any, Callable, Iterator
-from urllib.request import Request, urlopen
+from urllib.request import Request, HTTPHandler, HTTPSHandler, build_opener
 
 from .auth import bearer_header
 
 
 DEFAULT_MAX_JSON_RESPONSE_BYTES = 8 * 1024 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
+
+
+def _create_service_connection(
+    address: tuple[str, int],
+    timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,
+    source_address: Any = None,
+) -> socket.socket:
+    deadline = (
+        time.monotonic() + float(timeout)
+        if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT and timeout is not None
+        else None
+    )
+    addresses = socket.getaddrinfo(address[0], address[1], 0, socket.SOCK_STREAM)
+    addresses.sort(key=lambda item: item[0] != socket.AF_INET)
+    error: OSError | None = None
+    for family, kind, protocol, _canonical_name, target in addresses:
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            raise TimeoutError("http_connect_deadline_exceeded")
+        connection = socket.socket(family, kind, protocol)
+        try:
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                connection.settimeout(remaining if deadline is not None else timeout)
+            if source_address:
+                connection.bind(source_address)
+            connection.connect(target)
+            return connection
+        except OSError as failure:
+            error = failure
+            connection.close()
+    if error is not None:
+        raise error
+    raise OSError("http_address_resolution_empty")
+
+
+class _ServiceHTTPConnection(HTTPConnection):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._create_connection = _create_service_connection
+
+
+class _ServiceHTTPSConnection(HTTPSConnection):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._create_connection = _create_service_connection
+
+
+class _ServiceHTTPHandler(HTTPHandler):
+    def http_open(self, request: Request) -> Any:
+        return self.do_open(_ServiceHTTPConnection, request)
+
+
+class _ServiceHTTPSHandler(HTTPSHandler):
+    def https_open(self, request: Request) -> Any:
+        return self.do_open(
+            _ServiceHTTPSConnection, request,
+            context=self._context,
+        )
+
+
+def urlopen(request: Request, *, timeout: float) -> Any:
+    return build_opener(_ServiceHTTPHandler(), _ServiceHTTPSHandler()).open(
+        request, timeout=timeout
+    )
 
 
 class RequestBudgetExceeded(TimeoutError):

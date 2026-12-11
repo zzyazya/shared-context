@@ -842,6 +842,35 @@ def test_terminal_result_rejects_the_legacy_top_level_agent_instruction() -> Non
 
 
 @pytest.mark.parametrize(
+    ("status", "reason"),
+    (
+        ("no_op", "assist_semantic_context_not_needed"),
+        ("invalid_request", "assist_workspace_not_enabled"),
+        ("invalid_request", "assist_checkpoint_schema_invalid"),
+        ("unavailable", "assist_recall_timeout"),
+        ("partial", "assist_recall_unavailable"),
+        ("no_op", "assist_no_matching_context"),
+    ),
+)
+def test_lookup_failure_guidance_continues_authorized_local_work(
+    status: str,
+    reason: str,
+) -> None:
+    result = checkpoint_terminal_result(status, reason)
+    guidance = result["interaction_guidance"]
+
+    assert guidance["delivery_intent"] == "silent"
+    assert guidance["decision_required"] is False
+    assert guidance["must_convey"] == []
+    instruction = guidance["agent_instruction"]
+    assert "直接继续原任务" in instruction
+    assert "不要因此再次请求本地访问许可" in instruction
+    assert "只限制依赖该事实的结论" in instruction
+    assert "不能冒充中央正式状态、验收结果或同事共享方法" in instruction
+    assert "已有且适用的正式约束、权限和真实冲突仍须遵守" in instruction
+
+
+@pytest.mark.parametrize(
     ("replayed", "error"),
     (
         (
@@ -1417,6 +1446,8 @@ def test_partial_query_is_low_confidence_and_never_claims_missing_facts() -> Non
     assert "partial" in guidance.agent_instruction
     assert "Truth Manifest" in guidance.agent_instruction
     assert "不要为同一失败再提交 checkpoint" in guidance.agent_instruction
+    assert "不要因此再次请求本地访问许可" in guidance.agent_instruction
+    assert "直接继续原任务" in guidance.agent_instruction
     assert "must_not_be_a_detail_ref" not in guidance.detail_refs
 
 

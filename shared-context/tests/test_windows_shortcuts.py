@@ -582,6 +582,38 @@ def test_reset_all_local_exact_broker_record_allows_central_reset(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows reset safety contract")
+def test_reset_all_explicit_state_home_overrides_process_environment(
+    tmp_path: Path,
+) -> None:
+    home, team_home, workspace, env, log = _write_reset_fixture(
+        tmp_path,
+        central_url="http://127.0.0.1:18766",
+        record_port=18766,
+    )
+    env["SHARED_CONTEXT_HOME"] = str(tmp_path / "other-state-home")
+    env["SHARED_CONTEXT_TEAM_HOME"] = str(tmp_path / "other-team-home")
+
+    output, calls = _run_reset_all(
+        workspace,
+        env,
+        log,
+        "-StateHome",
+        str(home),
+        "-TeamHome",
+        str(team_home),
+        "-Yes",
+    )
+
+    assert "Reset mode: LOCAL-CENTRAL" in output
+    assert "local_broker_record_exact_match" in output
+    assert len(calls) == 1
+    assert f"--home {home}" in calls[0]
+    assert f"--team-home {team_home}" in calls[0]
+    assert "--all" in calls[0]
+    assert "--allow-central-reset" in calls[0]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows reset safety contract")
 def test_reset_all_preview_shows_exact_plan_without_invoking_cli_or_changing_files(
     tmp_path: Path,
 ) -> None:

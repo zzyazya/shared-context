@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+from pathlib import PurePosixPath
+import re
+from typing import Any
+
 from ..contracts.models import Identity, ResourceManifest, WorkspaceRecord
 from ..contracts.policy import can_discover
 from ..contracts.query import SEARCH_QUERY_MAX_TERMS, validate_search_query
@@ -48,7 +53,91 @@ QUERY_STOP_TERMS = {
     "那个",
     "需要",
     "有没有做",
+    "project_rules",
+    "project",
+    "shared",
+    "current",
+    "related",
+    "available",
+    "find",
+    "whether",
+    "the",
+    "and",
+    "or",
+    "for",
+    "with",
+    "只读",
+    "查询",
+    "相关",
+    "有关",
+    "概述",
+    "范围",
+    "适用",
 }
+
+
+def candidate_relevance_score(candidate: Mapping[str, Any], query: str) -> float:
+    """Rank positive source meaning ahead of format words and index mirrors."""
+
+    generic_terms = QUERY_STOP_TERMS | {
+        term
+        for alias in QUERY_INTENT_ALIASES.values()
+        for term in alias["terms"]
+    }
+    terms = [
+        term
+        for term in validate_search_query(query).terms
+        if term not in generic_terms and len(term) >= 2
+    ]
+    if not terms:
+        return 0.0
+    raw_source = candidate.get("source", {})
+    source = raw_source if isinstance(raw_source, Mapping) else {}
+    raw_metadata = source.get("metadata", {})
+    metadata = raw_metadata if isinstance(raw_metadata, Mapping) else {}
+    raw_index = candidate.get("content_index", {})
+    index = raw_index if isinstance(raw_index, Mapping) else {}
+
+    def text(value: Any) -> str:
+        if isinstance(value, (list, tuple)):
+            return " ".join(str(item) for item in value).casefold()
+        return str(value or "").casefold()
+
+    def matches(term: str, value: str) -> bool:
+        if term.isascii():
+            return re.search(
+                rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", value
+            ) is not None
+        return term in value
+
+    fields = (
+        (4.0, text(candidate.get("title"))),
+        (3.0, text(candidate.get("canonical_name") or metadata.get("canonical_name"))),
+        (3.0, text(candidate.get("object_aliases") or metadata.get("object_aliases"))),
+        (2.0, text(candidate.get("tags") or index.get("tags"))),
+        (1.0, text(candidate.get("summary") or index.get("summary") or candidate.get("description"))),
+        (1.0, text(candidate.get("intents") or index.get("intents"))),
+    )
+    score = sum(
+        weight * min(len(term), 8) / 2.0
+        for weight, value in fields
+        for term in terms
+        if matches(term, value)
+    )
+    path = PurePosixPath(
+        str(
+            candidate.get("relative_path_display")
+            or source.get("path_display")
+            or candidate.get("source_display")
+            or ""
+        ).replace("\\", "/").casefold()
+    )
+    if path.name == "skill.md":
+        if path.parent.name in terms:
+            score += 100.0
+        elif score > 0:
+            score += 8.0
+    return score
 
 
 class RecommendationEngine:
@@ -182,13 +271,15 @@ def resource_matches_query(
 def analyze_query(query: str) -> dict[str, set[str]]:
     contract = validate_search_query(query)
     normalized = contract.normalized.casefold()
-    ordered_terms: list[str] = []
+    intent_terms: list[str] = []
+    synonyms: list[str] = []
     resource_types: set[str] = set()
-    for alias in QUERY_INTENT_ALIASES.values():
+    for intent, alias in QUERY_INTENT_ALIASES.items():
         if any(phrase in normalized for phrase in alias["phrases"]):
-            ordered_terms.extend(sorted(alias["terms"]))
+            intent_terms.append(intent)
+            synonyms.extend(sorted(alias["terms"]))
             resource_types.update(alias["types"])
-    ordered_terms.extend(contract.terms)
+    ordered_terms = [*intent_terms, *contract.terms, *synonyms]
     terms = set(
         list(
             dict.fromkeys(

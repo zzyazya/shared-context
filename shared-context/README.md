@@ -62,7 +62,7 @@ shared-context
 python -m pip install -e .
 ```
 
-当前 Demo 的产品安装边界是“团队 git / SVN 工作副本 + editable 安装”。一键脚本会直接读取仓库中的 `shared-context.config.json`、团队环境文件和 Windows 脚本，因此不支持把普通 wheel / non-editable `pip install .` 当作独立分发物；需要脱离仓库分发时应另行设计正式安装包，而不是让运行时静默猜测缺失资源。
+源码开发安装使用“团队 git / SVN 工作副本 + editable 安装”。面向 Windows 成员的独立程序使用 [成员客户端与 Unity 分发](docs/member_distribution.md)：由开发侧构建，随 Unity 工具资源包交付，通过 `Tools/mcp服务` 统一登记 MCP/Hook 和更新 Sidecar，不需要成员拉取源码。普通 wheel / non-editable `pip install .` 仍不是独立分发物。
 
 一键安装并注册 Cursor / Codex / Claude Code MCP：
 
@@ -352,8 +352,8 @@ User Proposal 的 scope 唯一来自 manifest 的 `governed_scope_applications[]
 
 | 配置 | 环境变量 |
 |---|---|
-| Endpoint | `SHARED_CONTEXT_CENTRAL_LLM_ENDPOINT`；默认 `https://aicode-api.gz4399.com/api` |
-| Model | `SHARED_CONTEXT_CENTRAL_LLM_MODEL`；默认 `gpt-5.5` |
+| Endpoint | `SHARED_CONTEXT_CENTRAL_LLM_ENDPOINT`；由中央服管理员明确配置，无内置地址 |
+| Model | `SHARED_CONTEXT_CENTRAL_LLM_MODEL`；由中央服管理员明确配置，无内置模型 |
 | API Key | `SHARED_CONTEXT_CENTRAL_LLM_API_KEY`，或 `SHARED_CONTEXT_CENTRAL_LLM_API_KEY_ENV` 指向的专用变量 |
 | 批量治理大小 | `SHARED_CONTEXT_CENTRAL_STEWARD_BATCH_SIZE`，默认 `3`；只批量传 manifest 摘要、标签、意图和轻量相关候选，不上传正文 |
 | Fast Worker | `SHARED_CONTEXT_CENTRAL_FAST_POLL_SECONDS=1`、`SHARED_CONTEXT_CENTRAL_FAST_BATCH_SIZE=100`；只提交 Artifact command / receipt / 初始搜索文档并入队 Steward，绝不调用 LLM |
@@ -376,8 +376,9 @@ Generic Steward 的 durable job 唯一使用 `central_maintenance_job.v2`，保�
 | 配置 | 环境变量 |
 |---|---|
 | Enabled | `SHARED_CONTEXT_PLUGIN_LLM_ENABLED`，默认 `auto`：有 key 时尝试，失败安全降级。 |
-| Endpoint | `SHARED_CONTEXT_PLUGIN_LLM_ENDPOINT`；默认 `https://aicode-api.gz4399.com/api`。 |
-| Model | `SHARED_CONTEXT_PLUGIN_LLM_MODEL`；默认 `gpt-5.5`。 |
+| Endpoint | `SHARED_CONTEXT_PLUGIN_LLM_ENDPOINT`；面板按协议提供可编辑的默认地址，确认保存后使用；运行时无隐式地址回退。 |
+| Model | `SHARED_CONTEXT_PLUGIN_LLM_MODEL`；由成员在本机明确配置，无内置模型。 |
+| API protocol | `SHARED_CONTEXT_PLUGIN_LLM_API_PROTOCOL`；`chat_completions`（兼容旧配置）或 `responses`；Unity 面板可下拉选择通用接口或本机代理 / Responses。 |
 | API Key | `SHARED_CONTEXT_PLUGIN_LLM_API_KEY`，或 `SHARED_CONTEXT_PLUGIN_LLM_API_KEY_ENV` 指向的专用变量。 |
 | Design 后台超时 | `SHARED_CONTEXT_DESIGN_LLM_TIMEOUT_SECONDS`，默认 `120`；独立于交互式 `SHARED_CONTEXT_PLUGIN_LLM_TIMEOUT_SECONDS`。 |
 | User Distillation 后台超时 | `SHARED_CONTEXT_USER_DISTILLATION_LLM_TIMEOUT_SECONDS`，默认 `180`；Admission / Deep 不继承 8 秒交互超时，并仍受单次 Route 时间片与总维护时限约束。 |

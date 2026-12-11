@@ -94,10 +94,15 @@ def service_auth_paths(paths: ContextPaths, mode: str) -> ContextPaths:
         # bearer token is read only for local health/control requests and is
         # never copied into a service record or CLI result.
         return ContextPaths(paths.team_root.parent, paths.team_root)
-    return paths
+    return ContextPaths(paths.runtime / "services" / "sidecar-auth", paths.team_root)
 
 
 def service_probe_token(paths: ContextPaths, mode: str) -> str:
+    if normalize_mode(mode) == "sidecar":
+        record = JsonStore(paths).read_json(service_record_path(paths, mode), {})
+        legacy = AuthManager(paths)
+        if record and record.get("auth_scope") != "sidecar" and legacy.auth_file.exists():
+            return legacy.get_or_create_token()
     return AuthManager(service_auth_paths(paths, mode)).get_or_create_token()
 
 
@@ -107,6 +112,25 @@ def configure_service_token(
     explicit_token: str = "",
 ) -> str:
     manager = AuthManager(service_auth_paths(paths, mode))
+    if normalize_mode(mode) == "sidecar":
+        store = JsonStore(paths)
+        with store.lock():
+            config = load_local_config(paths)
+            configured = str(config["owner_endpoint"].get("token", "")).strip()
+            selected = str(explicit_token).strip() or configured
+            if not selected:
+                legacy = AuthManager(paths)
+                selected = (
+                    manager.get_or_create_token()
+                    if manager.auth_file.exists() or not legacy.auth_file.exists()
+                    else str(store.read_json(legacy.auth_file, {}).get("token", "")).strip()
+                )
+            selected = selected or manager.get_or_create_token()
+            manager.configure_token(selected)
+            if configured != selected:
+                config["owner_endpoint"]["token"] = selected
+                store.write_json(paths.config, config)
+        return selected
     if str(explicit_token).strip():
         return manager.configure_token(explicit_token)
     return manager.get_or_create_token()
@@ -333,6 +357,8 @@ def port_available(host: str, port: int) -> bool:
     family = socket.AF_INET6 if ":" in host and not host.startswith(":") else socket.AF_INET
     sock = socket.socket(family, socket.SOCK_STREAM)
     try:
+        if os.name == "nt":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         # Do not set SO_REUSEADDR: on Windows it can make an occupied port look free.
         sock.bind((host, int(port)))
         return True
@@ -469,15 +495,17 @@ def _start_service_owned(
     service_token = configure_service_token(paths, mode, token)
     service_instance_id = new_service_instance_id()
     log_path = service_log_path(paths, mode)
+    from .runtime_launch import module_command
+
+    launch = module_command("shared_context.cli")
     python_executable = sys.executable
     env = os.environ.copy()
-    if os.name == "nt" and sys.prefix != sys.base_prefix:
+    if not getattr(sys, "frozen", False) and os.name == "nt" and sys.prefix != sys.base_prefix:
         python_executable = sys._base_executable
         env["__PYVENV_LAUNCHER__"] = sys.executable
+        launch[0] = python_executable
     command = [
-        python_executable,
-        "-m",
-        "shared_context.cli",
+        *launch,
         "--home",
         str(paths.root),
         "--team-home",
@@ -491,6 +519,8 @@ def _start_service_owned(
     ]
     env["SHARED_CONTEXT_SERVICE_TOKEN"] = service_token
     env[SERVICE_INSTANCE_ID_ENV] = service_instance_id
+    if getattr(sys, "frozen", False):
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     creationflags = service_creation_flags()
     startupinfo = service_startupinfo()
     with log_path.open("ab") as log:
@@ -521,6 +551,7 @@ def _start_service_owned(
         "launch_contract": expected_service_contract(mode),
         "background": True,
         "detached": os.name == "nt",
+        **({"auth_scope": "sidecar"} if mode == "sidecar" else {}),
     }
     JsonStore(paths).write_json(service_record_path(paths, mode), record)
     if not wait_for_service_ready(

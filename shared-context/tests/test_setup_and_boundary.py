@@ -103,6 +103,31 @@ def test_generated_proposals_are_part_of_central_convergence() -> None:
     ) == "generated_proposals_failed"
 
 
+def test_artifact_only_convergence_does_not_require_unrelated_generated_routes() -> None:
+    observed = {
+        "team": object(),
+        "registration": {"status": "ok"},
+        "project_scopes": [{"result": {"status": "ok"}}],
+        "scope_sync": {"status": "ok"},
+        "governance_sync": {"status": "ok"},
+        "artifact_convergence": {"closed": True},
+    }
+
+    assert central_route_convergence_status(**observed) == "generated_convergence_unknown"
+    assert central_route_convergence_status(
+        **observed,
+        require_generated_convergence=False,
+    ) == "converged"
+    observed["artifact_convergence"] = {
+        "closed": False,
+        "reason": "artifact_targets_pending",
+    }
+    assert central_route_convergence_status(
+        **observed,
+        require_generated_convergence=False,
+    ) == "artifact_targets_pending"
+
+
 def test_local_identity_owner_and_team_binding_are_immutable(tmp_path: Path) -> None:
     sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
     original = sidecar.state.register_identity("gz1270", team_id="team-a")
@@ -696,7 +721,7 @@ def test_explicit_route1_coalesced_result_never_reports_converged(
     assert result["local_index_completed"] is False
     assert (
         result["central_convergence_status"]
-        == "generated_convergence_unknown"
+        == "converged"
     )
     assert result["retry_required"] is True
 

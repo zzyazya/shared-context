@@ -102,6 +102,19 @@ function Get-SharedContextStatePaths {
   }
 }
 
+function Set-SharedContextStateOverrides {
+  param(
+    [string] $StateHome = "",
+    [string] $TeamHome = ""
+  )
+  if (-not [string]::IsNullOrWhiteSpace($StateHome)) {
+    $env:SHARED_CONTEXT_HOME = Resolve-SharedContextAbsolutePath -Path $StateHome
+  }
+  if (-not [string]::IsNullOrWhiteSpace($TeamHome)) {
+    $env:SHARED_CONTEXT_TEAM_HOME = Resolve-SharedContextAbsolutePath -Path $TeamHome
+  }
+}
+
 function Get-SharedContextResetWorkspacePlan {
   param(
     [Parameter(Mandatory = $true)]
@@ -169,10 +182,11 @@ function Get-SharedContextResetWorkspacePlan {
   }
 }
 
-function Invoke-SharedContext {
+function Invoke-SharedContextModule {
   param(
-    [Parameter(ValueFromRemainingArguments = $true)]
-    [string[]] $Args
+    [Parameter(Mandatory = $true)]
+    [string] $Module,
+    [string[]] $Arguments
   )
   $previousPythonPath = $env:PYTHONPATH
   $srcPath = Join-Path $Script:ProjectRoot "src"
@@ -183,11 +197,19 @@ function Invoke-SharedContext {
     } else {
       $env:PYTHONPATH = $srcPath
     }
-    Invoke-SharedContextPython -Arguments (@("-m", "shared_context.cli") + $Args) -FailureMessage "shared-context command failed"
+    Invoke-SharedContextPython -Arguments (@("-m", $Module) + $Arguments) -FailureMessage "shared-context command failed"
   } finally {
     $env:PYTHONPATH = $previousPythonPath
     Pop-Location
   }
+}
+
+function Invoke-SharedContext {
+  param(
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]] $Args
+  )
+  Invoke-SharedContextModule -Module "shared_context.cli" -Arguments $Args
 }
 
 function Resolve-SharedContextWorkspacePath {

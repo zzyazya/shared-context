@@ -118,7 +118,9 @@ LLM_BUDGET_ENV_FIELDS: dict[str, tuple[str, int | bool]] = {
 
 
 def project_root_from_module() -> Path:
-    return Path(__file__).resolve().parents[3]
+    from ..runtime_launch import distribution_root
+
+    return distribution_root()
 
 
 def project_config_path(project_root: Path | None = None) -> Path:

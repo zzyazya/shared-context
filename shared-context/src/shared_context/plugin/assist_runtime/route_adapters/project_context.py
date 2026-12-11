@@ -4,8 +4,10 @@ from dataclasses import replace
 from typing import Any, Mapping
 
 from shared_context.contracts.utils import stable_id
+from shared_context.plugin.recommendation import candidate_relevance_score
 
 from ..application.contracts import CheckpointDeclaration
+from ..application.recall_query import compose_declaration_search_query
 from ..application.verification_sweep import (
     pending_sweep_targets_for_route,
 )
@@ -45,6 +47,7 @@ from .shared import (
     candidate_kind,
     candidate_route,
     candidate_selector,
+    candidate_string_values,
     candidate_title,
     capability_for,
     exact_selector_already_known,
@@ -262,6 +265,20 @@ class ProjectContextAdapter(BaseRouteAdapter):
                 )
             ):
                 continue
+            source_workspaces = candidate_string_values(item, "workspace_id")
+            foreign_reference = (
+                bool(source_workspaces)
+                and declaration.workspace_ref.workspace_id not in source_workspaces
+            ) or item.get("_assist_usage_role") == "reference"
+            if foreign_reference:
+                if not declaration.consumption_request.is_explanation_only:
+                    skipped.append({
+                        "route_scope": self.profile.route_scope,
+                        "reason": "cross_workspace_reference_not_current_rule",
+                        "resource_id": str(item.get("resource_id", "")),
+                    })
+                    continue
+                item = {**item, "_assist_cross_workspace_reference": True}
             applicable, reason, applicability = candidate_applicability(
                 item, declaration
             )
@@ -369,6 +386,14 @@ class ProjectContextAdapter(BaseRouteAdapter):
                 continue
             filtered_selected.append((item, applicability))
         selected = filtered_selected
+        if declaration.checkpoint_type != "verify" and selected:
+            query = compose_declaration_search_query(
+                declaration, reason_prefix="project_context_query"
+            ).value
+            selected.sort(
+                key=lambda item: candidate_relevance_score(item[0], query),
+                reverse=True,
+            )
         overflow = selected[self.profile.max_exact_reads :]
         for candidate, _ in overflow:
             skipped.append(
@@ -454,8 +479,11 @@ class ProjectContextAdapter(BaseRouteAdapter):
                     )
                 continue
             kind = candidate_kind(candidate)
+            reference_only = bool(candidate.get("_assist_cross_workspace_reference"))
             role = (
-                "must_follow"
+                "reference"
+                if reference_only
+                else "must_follow"
                 if kind in {"project_rule", "cursor_rule"}
                 else "should_follow"
             )
@@ -466,7 +494,7 @@ class ProjectContextAdapter(BaseRouteAdapter):
             )
             covered_context_types = (
                 _project_binding_context_types(candidate, read, kind)
-                if scope_complete
+                if scope_complete and not reference_only
                 else ()
             )
             if not scope_complete:
@@ -508,10 +536,20 @@ class ProjectContextAdapter(BaseRouteAdapter):
                 claim=claim_text,
                 role=role,
                 boundaries=(
-                    "仅适用于当前 workspace 与匹配模块",
+                    (
+                        "来自其他工作区的授权参考资料，不能作为当前项目的规则或验收依据"
+                        if reference_only
+                        else "仅适用于当前 workspace 与匹配模块"
+                    ),
                     "资源正文以 Exact Selector 固定的版本为准",
                 ),
-                must_not_claim=("不能据此声称实现或验证已经完成",),
+                must_not_claim=(
+                    ("不能将其他工作区的规则声称为当前项目的要求",)
+                    if reference_only else ()
+                ) + ("不能据此声称实现或验证已经完成",) + (
+                    ("本次仅展开排序靠前的候选，不能据此断言共享库中不存在其他匹配资料",)
+                    if overflow else ()
+                ),
                 comparison_key=comparison_key,
                 semantic_value=semantic_value,
             )
@@ -524,7 +562,7 @@ class ProjectContextAdapter(BaseRouteAdapter):
                     "apply",
                 )
             )
-            title = candidate_title(candidate)
+            title = str(read.get("title") or candidate_title(candidate))[:1000]
             guidance = self._compile_guidance(
                 binding_id=binding.binding_id,
                 kind=kind,
@@ -535,10 +573,10 @@ class ProjectContextAdapter(BaseRouteAdapter):
                 candidate=candidate,
                 declaration=declaration,
             )
-            action_delta = self._action_delta(
-                declaration,
-                title=title,
-                guidance=guidance,
+            action_delta = (
+                f"依据其他工作区的授权资料「{title}」回答当前问题，并说明来源边界。"
+                if reference_only
+                else self._action_delta(declaration, title=title, guidance=guidance)
             )
             envelope = ConsumptionEnvelope(
                 envelope_id=stable_id("envelope", f"{binding.binding_id}:{capability}:{selector_digest(selector)}"),
@@ -557,7 +595,7 @@ class ProjectContextAdapter(BaseRouteAdapter):
                 invalidation_keys=self.profile.invalidation,
                 payload=EvidenceClaimsPayload(
                     claims=(claim,),
-                    action_guidance=(guidance,),
+                    action_guidance=() if reference_only else (guidance,),
                 ),
             )
             bindings.append(binding)
@@ -707,7 +745,7 @@ class ProjectContextAdapter(BaseRouteAdapter):
                     )
                 transitioned.append(transitioned_mode)
             modes = tuple(transitioned)
-        elif bindings and declaration.checkpoint_type != "verify":
+        elif any(binding.usage_role != "reference" for binding in bindings) and declaration.checkpoint_type != "verify":
             workspace_id = (
                 declaration.workspace_ref.workspace_id
                 or stable_id("workspace", declaration.workspace_ref.workspace_path)

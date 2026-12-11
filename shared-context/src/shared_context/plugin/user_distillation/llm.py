@@ -11,16 +11,17 @@ from urllib.error import HTTPError, URLError
 from ...contracts.http_client import read_json_response
 from ...contracts.structured_outputs import (
     StructuredOutputError,
-    prepare_structured_chat_body,
+    prepare_structured_body,
     array_schema,
     strict_object,
     strict_response_format,
     string_array_schema,
     string_schema,
-    structured_output_from_chat_completion,
+    structured_output_from_response,
+    structured_api_url,
 )
 from ...contracts.utils import sha256_text
-from ..plugin_llm import PluginLLMError, chat_completions_url, load_plugin_llm_config
+from ..plugin_llm import PluginLLMError, load_plugin_llm_config
 from ..llm_budget import (
     LLMDeadlineExceeded,
     LLMQuotaExceeded,
@@ -269,12 +270,12 @@ def user_distillation_json(
         ),
         "max_completion_tokens": completion_limit,
     }
-    body = prepare_structured_chat_body(config.endpoint, body)
+    body = prepare_structured_body(config.endpoint, body, config.api_protocol)
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {config.api_key}"}
     if operation_id:
         headers["Idempotency-Key"] = operation_id
     req = request.Request(
-        chat_completions_url(config.endpoint),
+        structured_api_url(config.endpoint, config.api_protocol),
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
         headers=headers,
         method="POST",
@@ -290,7 +291,7 @@ def user_distillation_json(
                     timeout_seconds=request_timeout,
                     started_monotonic=started,
                 )
-            return structured_output_from_chat_completion(data, request_body=body)
+            return structured_output_from_response(data, request_body=body)
     except HTTPError as exc:
         raise PluginLLMError(
             f"user_distillation_llm_request_failed:HTTPError:{exc.code}"
@@ -498,9 +499,10 @@ def user_distillation_input_token_upper_bound(
     overhead that was omitted from material-only estimates.
     """
 
+    config = load_plugin_llm_config()
     serialized = json.dumps(
-        prepare_structured_chat_body(
-            load_plugin_llm_config().endpoint,
+        prepare_structured_body(
+            config.endpoint,
             {
                 "messages": user_distillation_messages(task, payload, schema),
                 "response_format": strict_response_format(
@@ -508,6 +510,7 @@ def user_distillation_input_token_upper_bound(
                     schema,
                 ),
             },
+            config.api_protocol,
         ),
         ensure_ascii=False,
         separators=(",", ":"),

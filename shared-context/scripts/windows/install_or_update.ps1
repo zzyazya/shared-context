@@ -1,11 +1,16 @@
 param(
   [string] $Target = "all",
   [string] $WorkspacePath = "",
-  [bool] $StartSidecar = $true
+  [bool] $StartSidecar = $true,
+  [Alias("HomePath")]
+  [string] $StateHome = "",
+  [Alias("TeamHomePath")]
+  [string] $TeamHome = ""
 )
 
 $ErrorActionPreference = "Stop"
 . "$PSScriptRoot\common.ps1"
+Set-SharedContextStateOverrides -StateHome $StateHome -TeamHome $TeamHome
 $WorkspacePath = Resolve-SharedContextWorkspacePath -WorkspacePath $WorkspacePath -DefaultPath $Script:ProjectRoot -Prompt "Paste project workspace path for MCP registration, or press Enter for shared-context itself"
 Push-Location $Script:ProjectRoot
 try {

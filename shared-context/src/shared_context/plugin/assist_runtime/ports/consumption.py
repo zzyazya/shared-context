@@ -323,6 +323,7 @@ class RecallPort(Protocol):
 class DesignSubjectResolutionRequest:
     subjects: tuple[str, ...]
     workspace_path: str
+    reference_selectors: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -470,6 +471,10 @@ class CallableDesignSubjectResolutionPort:
                 self._callback(
                     subjects=request.subjects,
                     workspace_path=request.workspace_path,
+                    **(
+                        {"reference_selectors": request.reference_selectors}
+                        if request.reference_selectors else {}
+                    ),
                 )
             )
             value = validate_design_subject_resolution_response(

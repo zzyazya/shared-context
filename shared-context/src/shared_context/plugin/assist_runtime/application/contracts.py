@@ -730,6 +730,14 @@ class ConsumptionRequest:
     subject_mode: str
     required_subjects: tuple[RequiredSubject, ...]
 
+    @property
+    def is_explanation_only(self) -> bool:
+        return (
+            self.output_use == "explanation"
+            and "explain" in self.capabilities
+            and set(self.capabilities).issubset({"explain", "watch_delta"})
+        )
+
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "ConsumptionRequest":
         data = _closed(

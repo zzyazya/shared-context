@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from shared_context.plugin.sidecar import (
     LocalSidecar,
     context_pack_load_state,
@@ -325,7 +327,43 @@ class ExactArtifactRegistry:
         return {"cview_exact": binding}
 
 
-def test_exact_route1_local_and_canonical_candidates_fuse_to_local_primary() -> None:
+def test_assist_does_not_double_count_a_local_mirror_as_independent_relevance():
+    central = [
+        {"resource_id": "cview_review", "title": "AI code review"},
+        {
+            "resource_id": "cview_exact",
+            "title": "Skill directory",
+            "exact_selector": {
+                "plane": "artifact",
+                "resource_id": "cview_exact",
+                "canonical_resource_id": "cart_exact",
+                "canonical_view_id": "cview_exact",
+                "canonical_record_revision": 7,
+                "canonical_view_revision": 9,
+                "content_digest": "sha256:exact",
+                "scope_ref": "project:workspace-a",
+            },
+        },
+    ]
+    merged = merge_candidate_payloads(
+        [{"resource_id": "aview_exact", "title": "Skill directory"}],
+        central,
+        10,
+        local_artifact_registry=ExactArtifactRegistry(),
+        prefer_canonical_artifacts=True,
+    )
+    assert merged[0]["resource_id"] == "cview_review"
+    assert merged[1]["rank_score"] == pytest.approx(round(1 / 61, 12))
+    assert merged[1]["rank_sources"] == [
+        {"source": "central", "rank": 2},
+        {"source": "local", "rank": 1},
+    ]
+
+
+@pytest.mark.parametrize("prefer_canonical", [False, True])
+def test_exact_route1_local_and_canonical_candidates_fuse_to_local_primary(
+    prefer_canonical: bool,
+) -> None:
     local = [
         {
             "resource_id": "aview_exact",
@@ -374,20 +412,26 @@ def test_exact_route1_local_and_canonical_candidates_fuse_to_local_primary() -> 
         central,
         10,
         local_artifact_registry=registry,  # type: ignore[arg-type]
+        prefer_canonical_artifacts=prefer_canonical,
     )
 
     assert len(merged) == 1
     candidate = merged[0]
-    assert candidate["resource_id"] == "aview_exact"
-    assert candidate["summary"] == "central governed summary"
-    assert candidate["candidate_identity"] == (
-        "exact_local_artifact_with_canonical_governance"
-    )
-    assert "central_read_fallback" not in candidate
-    assert candidate["canonical_governance"]["canonical_view_id"] == (
-        "cview_exact"
-    )
-    assert "exact_selector" not in candidate
+    if prefer_canonical:
+        assert candidate["resource_id"] == "cview_exact"
+        assert candidate["exact_selector"] == central[0]["exact_selector"]
+        assert candidate["content_index"]["summary"] == "central governed summary"
+    else:
+        assert candidate["resource_id"] == "aview_exact"
+        assert candidate["summary"] == "central governed summary"
+        assert candidate["candidate_identity"] == (
+            "exact_local_artifact_with_canonical_governance"
+        )
+        assert "central_read_fallback" not in candidate
+        assert candidate["canonical_governance"]["canonical_view_id"] == (
+            "cview_exact"
+        )
+        assert "exact_selector" not in candidate
     assert candidate["rank_sources"] == [
         {"source": "central", "rank": 1},
         {"source": "local", "rank": 1},
@@ -395,7 +439,10 @@ def test_exact_route1_local_and_canonical_candidates_fuse_to_local_primary() -> 
     assert registry.bulk_calls == 1
 
 
-def test_stale_route1_binding_does_not_fuse_candidates() -> None:
+@pytest.mark.parametrize("prefer_canonical", [False, True])
+def test_stale_route1_binding_does_not_fuse_candidates(
+    prefer_canonical: bool,
+) -> None:
     local = [
         {
             "resource_id": "aview_exact",
@@ -423,6 +470,7 @@ def test_stale_route1_binding_does_not_fuse_candidates() -> None:
         central,
         10,
         local_artifact_registry=ExactArtifactRegistry(),  # type: ignore[arg-type]
+        prefer_canonical_artifacts=prefer_canonical,
     )
 
     assert {item["resource_id"] for item in merged} == {

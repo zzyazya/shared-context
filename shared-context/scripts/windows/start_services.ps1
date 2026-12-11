@@ -8,11 +8,16 @@ param(
   [string] $SidecarToken = "",
   [ValidateSet("auto", "all", "broker", "sidecar")]
   [string] $Mode = "auto",
-  [switch] $NoAutoPort
+  [switch] $NoAutoPort,
+  [Alias("HomePath")]
+  [string] $StateHome = "",
+  [Alias("TeamHomePath")]
+  [string] $TeamHome = ""
 )
 
 $ErrorActionPreference = "Stop"
 . "$PSScriptRoot\common.ps1"
+Set-SharedContextStateOverrides -StateHome $StateHome -TeamHome $TeamHome
 
 if ($HostAddress) {
   $BrokerHostAddress = $HostAddress
@@ -56,6 +61,15 @@ if ($NoAutoPort) {
 
 if ($startBroker) {
   Invoke-SharedContext @brokerArgs
+  $statePaths = Get-SharedContextStatePaths
+  try {
+    Invoke-SharedContextModule -Module "shared_context.broker_host" -Arguments @(
+      "register", "--home", $statePaths.Home, "--team-home", $statePaths.TeamHome,
+      "--bind-host", $BrokerHostAddress
+    )
+  } catch {
+    Write-Host "Unity host registration was not updated: $($_.Exception.Message)"
+  }
 } else {
   Write-Host "Skip Broker startup: central.url is not this machine ($centralUrl)."
 }

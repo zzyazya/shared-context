@@ -26,7 +26,7 @@ from ..contracts.sidecar_runtime import (
 )
 from ..contracts.storage import ProcessFileLock
 from ..contracts.utils import to_plain
-from ..service_manager import service_owner_lock_path
+from ..service_manager import configure_service_token, service_auth_paths, service_owner_lock_path
 from .hook_runtime import PersistentHookIngress, host_adapter
 from .owner_endpoint import OwnerLocalSidecar
 from .sidecar import LocalSidecar
@@ -127,12 +127,9 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
         owner_lock.acquire(timeout=0.0)
     except TimeoutError as exc:
         raise RuntimeError("sidecar_process_owner_active") from exc
-    auth_manager = AuthManager(auth_paths)
+    auth_manager = AuthManager(service_auth_paths(auth_paths, "sidecar"))
     try:
-        if token:
-            auth_manager.configure_token(token)
-        else:
-            auth_manager.get_or_create_token()
+        configure_service_token(auth_paths, "sidecar", token)
         sidecar = LocalSidecar(home, team_home)
         hook_ingress = PersistentHookIngress(sidecar)
     except Exception:
@@ -541,6 +538,7 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
     server.hook_ingress = hook_ingress
     server.process_owner_lock = owner_lock
     server.auth_manager = auth_manager  # type: ignore[attr-defined]
+    server.local_only_paths = frozenset({CONTROL_SHUTDOWN_PATH})
     server.service_instance_id = service_instance_id  # type: ignore[attr-defined]
     server.route_get = route_get  # type: ignore[attr-defined]
     server.route_post = route_post  # type: ignore[attr-defined]

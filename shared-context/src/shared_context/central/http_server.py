@@ -1927,6 +1927,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
 
     server = BrokerHTTPServer((host, port), JsonHandler)
     server.auth_manager = auth_manager  # type: ignore[attr-defined]
+    server.local_only_paths = frozenset({CONTROL_SHUTDOWN_PATH})
     server.service_instance_id = service_instance_id  # type: ignore[attr-defined]
     server.route_get = route_get  # type: ignore[attr-defined]
     server.route_post = route_post  # type: ignore[attr-defined]

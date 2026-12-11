@@ -1,7 +1,11 @@
 param(
   [switch] $Yes,
   [string] $WorkspacePath = "",
-  [switch] $Preview
+  [switch] $Preview,
+  [Alias("HomePath")]
+  [string] $StateHome = "",
+  [Alias("TeamHomePath")]
+  [string] $TeamHome = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,6 +13,7 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [Console]::OutputEncoding = $utf8NoBom
 $OutputEncoding = $utf8NoBom
 . "$PSScriptRoot\common.ps1"
+Set-SharedContextStateOverrides -StateHome $StateHome -TeamHome $TeamHome
 $WorkspacePath = Resolve-SharedContextWorkspacePath -WorkspacePath $WorkspacePath -DefaultPath $Script:ProjectRoot -Prompt "Paste workspace folder path whose MCP entry should be cleaned, or press Enter for shared-context itself"
 $WorkspacePath = Resolve-SharedContextAbsolutePath -Path $WorkspacePath
 $statePaths = Get-SharedContextStatePaths

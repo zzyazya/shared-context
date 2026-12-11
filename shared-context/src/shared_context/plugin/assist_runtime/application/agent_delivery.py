@@ -72,6 +72,7 @@ def _evidence_claim(
     claim: EvidenceClaim,
     *,
     evidence_binding_refs: tuple[str, ...] = (),
+    source_read: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     if evidence_binding_refs and len(evidence_binding_refs) != 1:
         raise AssistDomainError(
@@ -88,6 +89,8 @@ def _evidence_claim(
     }
     if evidence_binding_refs:
         projected["evidence_binding_refs"] = list(evidence_binding_refs)
+    if source_read is not None:
+        projected["source_read"] = deepcopy(dict(source_read))
     return projected
 
 
@@ -105,6 +108,7 @@ def _evidence_payload(
     payload: EvidenceClaimsPayload,
     *,
     claim_binding_refs: Mapping[str, tuple[str, ...]],
+    source_reads: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, Any]:
     return {
         "schema": AGENT_EVIDENCE_CLAIMS_SCHEMA,
@@ -116,6 +120,7 @@ def _evidence_payload(
                     if item.role == "must_follow"
                     else ()
                 ),
+                source_read=source_reads.get(item.evidence_claim_ref),
             )
             for item in payload.claims
         ],
@@ -266,6 +271,7 @@ def project_consumption_envelope(
     envelope: ConsumptionEnvelope,
     *,
     claim_binding_refs: Mapping[str, tuple[str, ...]] | None = None,
+    source_reads: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Return the only payload shape intended for Agent consumption."""
 
@@ -280,6 +286,7 @@ def project_consumption_envelope(
         projected_payload = _evidence_payload(
             payload,
             claim_binding_refs=design_claim_binding_refs,
+            source_reads=source_reads or {},
         )
     elif isinstance(payload, ProfessionalLensViewPayload):
         projected_payload = _professional_lens_payload(payload)

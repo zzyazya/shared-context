@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from ipaddress import ip_address
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from typing import Any, Callable
@@ -9,6 +10,17 @@ from .auth import AuthManager
 from .utils import to_plain
 
 MAX_JSON_REQUEST_BYTES = 8 * 1024 * 1024
+
+
+def is_server_local_address(peer: str, local: str) -> bool:
+    try:
+        peer_address = ip_address(peer.split("%", 1)[0])
+        local_address = ip_address(local.split("%", 1)[0])
+    except ValueError:
+        return False
+    peer_address = getattr(peer_address, "ipv4_mapped", None) or peer_address
+    local_address = getattr(local_address, "ipv4_mapped", None) or local_address
+    return peer_address.is_loopback or peer_address == local_address
 
 
 class RequestEntityTooLarge(ValueError):
@@ -37,6 +49,14 @@ class JsonHandler(BaseHTTPRequestHandler):
         auth: AuthManager = getattr(self.server, "auth_manager")
         if not auth.verify_header(self.headers.get("Authorization", "")):
             self._send({"status": "unauthorized", "reason": "missing_or_invalid_bearer_token"}, HTTPStatus.UNAUTHORIZED)
+            return
+        if self.path in getattr(self.server, "local_only_paths", ()) and not is_server_local_address(
+            self.client_address[0], self.connection.getsockname()[0]
+        ):
+            self._send(
+                {"status": "forbidden", "reason": "server_local_control_required"},
+                HTTPStatus.FORBIDDEN,
+            )
             return
         try:
             payload = self._read_json()

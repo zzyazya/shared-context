@@ -36,6 +36,8 @@ def call_mcp_tool(
 
     actual = server or build_mcp_server()
     result = asyncio.run(actual.call_tool(name, arguments))
+    if result.is_error:
+        raise ValueError(result.content[0].text)
     if result.structured_content is not None:
         return result.structured_content
     return json.loads(result.content[0].text)

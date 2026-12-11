@@ -114,10 +114,12 @@ def test_sidecar_rejects_query_before_local_or_central_search(
 
 def test_assist_recall_uses_fast_rerank_without_changing_public_recommendation(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
     sidecar.state.register_identity("gz1270")
     observed: list[str] = []
+    preferences: list[bool] = []
 
     def central(*_args, **kwargs):
         observed.append(str(kwargs["rerank"]))
@@ -128,10 +130,16 @@ def test_assist_recall_uses_fast_rerank_without_changing_public_recommendation(
 
     sidecar._central_search_resources = central  # type: ignore[method-assign]
 
+    def merge(*_args, **kwargs):
+        preferences.append(kwargs["prefer_canonical_artifacts"])
+        return []
+
+    monkeypatch.setattr("shared_context.plugin.sidecar.merge_candidate_payloads", merge)
     sidecar.recommend_context_resources_for_assist(query="项目设计边界")
     sidecar.recommend_context_resources(query="项目设计边界")
 
     assert observed == ["off", "auto"]
+    assert preferences == [True, False]
 
 
 def test_http_search_rejects_query_before_any_search_plane(

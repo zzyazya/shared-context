@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -11,6 +13,7 @@ from typing import Any
 from .contracts.config import ensure_local_config, public_config
 from .contracts.paths import ContextPaths
 from .mcp.surface import MCP_SURFACE_CONSUMER, MCP_SURFACE_ENV
+from .runtime_launch import agent_command, distribution_root
 
 SHARED_CONTEXT_MCP_NAME = "shared-context"
 SHARED_CONTEXT_MCP_BEGIN = "# BEGIN shared-context MCP"
@@ -19,6 +22,7 @@ SHARED_CONTEXT_MCP_MODULE = "shared_context.mcp.server"
 SHARED_CONTEXT_HOOK_MODULE = "shared_context.hook_adapter"
 SHARED_CONTEXT_HOOK_TIMEOUT_SECONDS = 2
 CODEX_ADDITIONAL_CONTEXT_LIMIT = 1600
+AGENT_CONFIG_BACKUP_LIMIT = 5
 
 CURSOR_HOOK_EVENTS = [
     "workspaceOpen",
@@ -103,10 +107,13 @@ def mcp_python_command() -> str:
 
 
 def package_project_root() -> Path:
-    return Path(__file__).resolve().parents[2]
+    return distribution_root()
 
 
 def shared_context_env_file() -> Path:
+    managed = os.environ.get("SHARED_CONTEXT_MANAGED_ENV_FILE", "").strip()
+    if managed:
+        return Path(managed).expanduser().resolve()
     return package_project_root() / ".env"
 
 
@@ -132,10 +139,11 @@ def shared_context_mcp_server(
     shared_home: Path | None = None,
     team_home: Path | None = None,
 ) -> dict[str, Any]:
+    command = agent_command(SHARED_CONTEXT_MCP_MODULE)
     return {
         "type": "stdio",
-        "command": mcp_python_command(),
-        "args": ["-m", SHARED_CONTEXT_MCP_MODULE],
+        "command": command[0],
+        "args": command[1:],
         "env": shared_context_mcp_env(shared_home, team_home),
     }
 
@@ -148,9 +156,7 @@ def shared_context_hook_command(
     runtime_home = ContextPaths(shared_home).root
     return subprocess.list2cmdline(
         [
-            mcp_python_command(),
-            "-m",
-            SHARED_CONTEXT_HOOK_MODULE,
+            *agent_command(SHARED_CONTEXT_HOOK_MODULE),
             "--agent",
             agent_name,
             "--event",
@@ -168,14 +174,75 @@ def toml_string(value: str) -> str:
 def backup_agent_config(path: Path) -> str | None:
     if not path.exists():
         return None
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     backup = path.with_name(f"{path.name}.bak.{stamp}")
-    backup.write_bytes(path.read_bytes())
+    with backup.open("xb") as stream:
+        stream.write(path.read_bytes())
     return str(backup)
 
 
+def prune_agent_config_backups(path: Path) -> None:
+    pattern = re.compile(
+        rf"{re.escape(path.name)}\.bak\.\d{{8}}_\d{{6}}(?:_\d{{6}})?"
+    )
+    try:
+        backups = sorted(
+            (
+                candidate
+                for candidate in path.parent.iterdir()
+                if pattern.fullmatch(candidate.name)
+                and not candidate.is_symlink()
+                and candidate.is_file()
+            ),
+            key=lambda candidate: (candidate.stat().st_mtime_ns, candidate.name),
+            reverse=True,
+        )
+    except OSError:
+        return
+    for backup in backups[AGENT_CONFIG_BACKUP_LIMIT:]:
+        try:
+            backup.unlink()
+        except OSError:
+            pass
+
+
+def write_agent_config(path: Path, content: str) -> tuple[bool, str | None]:
+    if path.exists() and path.read_text(encoding="utf-8") == content:
+        prune_agent_config_backups(path)
+        return False, None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    backup = backup_agent_config(path)
+    handle, temporary = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    prune_agent_config_backups(path)
+    return True, backup
+
+
+def write_agent_json_config(
+    path: Path, value: dict[str, Any]
+) -> tuple[bool, str | None]:
+    if path.exists() and read_json(path, {}) == value:
+        prune_agent_config_backups(path)
+        return False, None
+    return write_agent_config(
+        path, json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+    )
+
+
 def is_shared_context_hook_command(command: Any) -> bool:
-    return isinstance(command, str) and SHARED_CONTEXT_HOOK_MODULE in command
+    return isinstance(command, str) and (
+        SHARED_CONTEXT_HOOK_MODULE in command
+        or ("shared-context-launcher.py" in command and " hook " in command)
+    )
 
 
 def upsert_command_hook(existing: Any, hook: dict[str, Any]) -> list[dict[str, Any]]:
@@ -307,13 +374,13 @@ def install_cursor_mcp(
         shared_home,
         team_home,
     )
-    backup = backup_agent_config(path)
-    write_json(path, data)
+    changed, backup = write_agent_json_config(path, data)
     return {
         "status": "ok",
         "target": "cursor",
         "config_path": str(path),
         "backup_path": backup,
+        "changed": changed,
         "upserted": SHARED_CONTEXT_MCP_NAME,
         "preserved_servers": sorted(name for name in servers if name != SHARED_CONTEXT_MCP_NAME),
     }
@@ -329,12 +396,13 @@ def codex_config_block(
     team_env_file_value = toml_string(str(shared_context_team_env_file()))
     env_file_value = toml_string(str(shared_context_env_file()))
     surface_value = toml_string(runtime_env[MCP_SURFACE_ENV])
-    command = toml_string(mcp_python_command())
-    module = toml_string(SHARED_CONTEXT_MCP_MODULE)
+    launch = agent_command(SHARED_CONTEXT_MCP_MODULE)
+    command = toml_string(launch[0])
+    arguments = json.dumps(launch[1:])
     return f"""{SHARED_CONTEXT_MCP_BEGIN}
 [mcp_servers.{SHARED_CONTEXT_MCP_NAME}]
 command = {command}
-args = ["-m", {module}]
+args = {arguments}
 
 [mcp_servers.{SHARED_CONTEXT_MCP_NAME}.env]
 SHARED_CONTEXT_HOME = {home_value}
@@ -371,9 +439,9 @@ def install_codex_mcp_config(
     updated, changed = upsert_codex_shared_context_block(existing, block)
     backup = None
     if changed:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        backup = backup_agent_config(path)
-        path.write_text(updated, encoding="utf-8")
+        changed, backup = write_agent_config(path, updated)
+    else:
+        prune_agent_config_backups(path)
     return {
         "status": "ok",
         "target": "codex",
@@ -400,13 +468,13 @@ def install_claude_code_mcp(
         shared_home,
         team_home,
     )
-    backup = backup_agent_config(path)
-    write_json(path, data)
+    changed, backup = write_agent_json_config(path, data)
     return {
         "status": "ok",
         "target": "claude-code",
         "config_path": str(path),
         "backup_path": backup,
+        "changed": changed,
         "upserted": SHARED_CONTEXT_MCP_NAME,
         "preserved_servers": sorted(name for name in servers if name != SHARED_CONTEXT_MCP_NAME),
     }
@@ -436,14 +504,14 @@ def install_cursor_hooks(
             },
         )
     prune_unlisted_shared_context_hooks(hooks, CURSOR_HOOK_EVENTS, nested=False)
-    backup = backup_agent_config(path)
-    write_json(path, data)
+    changed, backup = write_agent_json_config(path, data)
     return {
         "status": "ok",
         "target": "cursor-hooks",
         "scope": "user",
         "config_path": str(path),
         "backup_path": backup,
+        "changed": changed,
         "registered_events": CURSOR_HOOK_EVENTS,
     }
 
@@ -482,14 +550,14 @@ def install_codex_hooks(
             ),
         )
     prune_unlisted_shared_context_hooks(hooks, CODEX_HOOK_EVENTS, nested=True)
-    backup = backup_agent_config(path)
-    write_json(path, data)
+    changed, backup = write_agent_json_config(path, data)
     return {
         "status": "ok",
         "target": "codex-hooks",
         "scope": "user",
         "config_path": str(path),
         "backup_path": backup,
+        "changed": changed,
         "registered_events": CODEX_HOOK_EVENTS,
         "trust_review_required": True,
         "trust_review_entry": "/hooks",
@@ -520,14 +588,14 @@ def install_claude_code_hooks(
             matcher=claude_hook_matcher(event),
         )
     prune_unlisted_shared_context_hooks(hooks, CLAUDE_CODE_HOOK_EVENTS, nested=True)
-    backup = backup_agent_config(path)
-    write_json(path, data)
+    changed, backup = write_agent_json_config(path, data)
     return {
         "status": "ok",
         "target": "claude-code-hooks",
         "scope": "user",
         "config_path": str(path),
         "backup_path": backup,
+        "changed": changed,
         "registered_events": CLAUDE_CODE_HOOK_EVENTS,
     }
 
@@ -595,8 +663,7 @@ def uninstall_cursor_mcp(config_path: Path | None = None, agent_home: Path | Non
     removed = servers.pop(SHARED_CONTEXT_MCP_NAME, None) is not None
     backup = None
     if removed:
-        backup = backup_agent_config(path)
-        write_json(path, data)
+        _, backup = write_agent_json_config(path, data)
     return {
         "status": "ok",
         "target": "cursor",
@@ -615,8 +682,7 @@ def uninstall_codex_mcp_config(config_path: Path | None = None, agent_home: Path
     updated, removed = remove_codex_shared_context_blocks(existing)
     backup = None
     if removed:
-        backup = backup_agent_config(path)
-        path.write_text(updated, encoding="utf-8")
+        _, backup = write_agent_config(path, updated)
     return {
         "status": "ok",
         "target": "codex",
@@ -639,8 +705,7 @@ def uninstall_claude_code_mcp(workspace_path: Path) -> dict[str, Any]:
     removed = servers.pop(SHARED_CONTEXT_MCP_NAME, None) is not None
     backup = None
     if removed:
-        backup = backup_agent_config(path)
-        write_json(path, data)
+        _, backup = write_agent_json_config(path, data)
     return {
         "status": "ok",
         "target": "claude-code",
@@ -705,8 +770,7 @@ def uninstall_nested_hook_config(path: Path, target: str) -> dict[str, Any]:
             hooks.pop(event, None)
     backup = None
     if removed:
-        backup = backup_agent_config(path)
-        write_json(path, data)
+        _, backup = write_agent_json_config(path, data)
     return {"status": "ok", "target": target, "config_path": str(path), "removed": removed, "backup_path": backup}
 
 
@@ -732,8 +796,7 @@ def uninstall_flat_hook_config(path: Path, target: str) -> dict[str, Any]:
             hooks.pop(event, None)
     backup = None
     if removed:
-        backup = backup_agent_config(path)
-        write_json(path, data)
+        _, backup = write_agent_json_config(path, data)
     return {"status": "ok", "target": target, "config_path": str(path), "removed": removed, "backup_path": backup}
 
 
@@ -820,8 +883,3 @@ def read_json(path: Path, default: dict[str, Any]) -> dict[str, Any]:
     if not path.exists():
         return default
     return json.loads(path.read_text(encoding="utf-8-sig"))
-
-
-def write_json(path: Path, value: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

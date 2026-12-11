@@ -274,6 +274,8 @@ class ConsumptionKernel:
         evidence_composer: EvidenceComposer | None = None,
         soft_timeout_seconds: float = 1.5,
         hard_timeout_seconds: float = 4.0,
+        explanation_soft_timeout_seconds: float | None = None,
+        explanation_hard_timeout_seconds: float | None = None,
         monotonic: Any = time.monotonic,
         read_executor: BoundedExecutor | None = None,
     ) -> None:
@@ -292,6 +294,22 @@ class ConsumptionKernel:
         self.evidence_composer = evidence_composer or EvidenceComposer()
         self.soft_timeout_seconds = float(soft_timeout_seconds)
         self.hard_timeout_seconds = float(hard_timeout_seconds)
+        self.explanation_soft_timeout_seconds = float(
+            soft_timeout_seconds
+            if explanation_soft_timeout_seconds is None
+            else explanation_soft_timeout_seconds
+        )
+        self.explanation_hard_timeout_seconds = float(
+            hard_timeout_seconds
+            if explanation_hard_timeout_seconds is None
+            else explanation_hard_timeout_seconds
+        )
+        if not (
+            math.isfinite(self.explanation_soft_timeout_seconds)
+            and math.isfinite(self.explanation_hard_timeout_seconds)
+            and 0 < self.explanation_soft_timeout_seconds <= self.explanation_hard_timeout_seconds
+        ):
+            raise ValueError("assist_explanation_timeout_budget_invalid")
         self.monotonic = monotonic
         self.read_executor = read_executor or _READ_EXECUTOR
 
@@ -364,6 +382,38 @@ class ConsumptionKernel:
                 verification_target_key
             )
         return candidate
+
+    @staticmethod
+    def _design_reference_selectors(
+        declaration: CheckpointDeclaration, aggregate: Any
+    ) -> tuple[dict[str, Any], ...]:
+        """Carry prior source hints; the reader must recheck their authority."""
+
+        if (
+            declaration.checkpoint_type == "verify"
+            or not declaration.consumption_request.is_explanation_only
+        ):
+            return ()
+        subjects = {
+            normalize_design_subject_identity(item.identity_value)
+            for item in declaration.consumption_request.required_subjects
+            if item.authority_domain == "design_decision"
+        }
+        result: dict[str, dict[str, Any]] = {}
+        for binding in aggregate.context_lease.bindings:
+            if (
+                binding.route_scope != "design_thinking"
+                or binding.state not in {"valid", "dirty", "invalid"}
+                or not any(
+                    normalize_design_subject_identity(item.canonical_name) in subjects
+                    or normalize_design_subject_identity(item.identity_value) in subjects
+                    for item in binding.subject_coverage
+                )
+            ):
+                continue
+            selector = dict(binding.exact_selector)
+            result[json.dumps(selector, sort_keys=True)] = selector
+        return tuple(result.values())[:32]
 
     @staticmethod
     def _verification_candidates(
@@ -1579,8 +1629,17 @@ class ConsumptionKernel:
                 )
                 dispatched_targets.extend(selected)
         started = float(self.monotonic())
-        soft_deadline = started + self.soft_timeout_seconds
-        outer_deadline = started + self.hard_timeout_seconds
+        explanation_only = declaration.consumption_request.is_explanation_only
+        soft_deadline = started + (
+            self.explanation_soft_timeout_seconds
+            if explanation_only
+            else self.soft_timeout_seconds
+        )
+        outer_deadline = started + (
+            self.explanation_hard_timeout_seconds
+            if explanation_only
+            else self.hard_timeout_seconds
+        )
         matched: list[
             tuple[RouteConsumptionAdapter, MatchResult, QueryPlan]
         ] = []
@@ -1822,6 +1881,9 @@ class ConsumptionKernel:
                         workspace_path=(
                             declaration.workspace_ref.workspace_path
                         ),
+                        reference_selectors=self._design_reference_selectors(
+                            declaration, aggregate
+                        ),
                     ),
                 )
                 resolution = self._await(
@@ -1874,7 +1936,11 @@ class ConsumptionKernel:
                             ),
                         ),
                         workspace_path=declaration.workspace_ref.workspace_path,
-                        scope="workspace",
+                        scope=(
+                            "all"
+                            if explanation_only
+                            else "workspace"
+                        ),
                         limit=declaration.limits.max_candidates,
                     ),
                 )
@@ -2465,7 +2531,7 @@ class ConsumptionKernel:
             "hard_timeout"
             if timed_out or recall_reason == "checkpoint_hard_timeout"
             else "soft_exceeded"
-            if float(self.monotonic()) > soft_deadline
+            if not explanation_only and float(self.monotonic()) > soft_deadline
             else "ok"
         )
         context_budget_status = (

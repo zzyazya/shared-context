@@ -26,6 +26,7 @@ def isolate_runtime_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "SHARED_CONTEXT_PLUGIN_LLM_API_KEY_ENV",
         "SHARED_CONTEXT_PLUGIN_LLM_ENDPOINT",
         "SHARED_CONTEXT_PLUGIN_LLM_MODEL",
+        "SHARED_CONTEXT_PLUGIN_LLM_API_PROTOCOL",
         "SHARED_CONTEXT_PLUGIN_LLM_ENABLED",
         "SHARED_CONTEXT_PLUGIN_LLM_TIMEOUT_SECONDS",
         # Runtime budget overrides are machine-local policy, not test input.
@@ -51,3 +52,7 @@ def isolate_runtime_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "SHARED_CONTEXT_CENTRAL_USER_DAILY_OUTPUT_TOKENS",
     ]:
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("SHARED_CONTEXT_PLUGIN_LLM_ENDPOINT", "https://llm.example.test/api")
+    monkeypatch.setenv("SHARED_CONTEXT_PLUGIN_LLM_MODEL", "test-model")
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_ENDPOINT", "https://llm.example.test/api")
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_MODEL", "test-model")

@@ -21,6 +21,95 @@ class StructuredOutputIncomplete(StructuredOutputError):
     """The model stopped before a complete strict response was produced."""
 
 
+LLM_API_PROTOCOLS = frozenset({"chat_completions", "responses"})
+
+
+def structured_api_url(endpoint: str, protocol: str = "chat_completions") -> str:
+    if protocol not in LLM_API_PROTOCOLS:
+        raise ValueError("invalid_api_protocol")
+    normalized = endpoint.rstrip("/")
+    for suffix in ("/chat/completions", "/responses"):
+        if normalized.endswith(suffix):
+            normalized = normalized[:-len(suffix)]
+            break
+    if protocol == "responses":
+        return f"{normalized}/responses"
+    return structured_chat_completions_url(normalized)
+
+
+def prepare_structured_body(
+    endpoint: str,
+    body: Mapping[str, Any],
+    protocol: str = "chat_completions",
+) -> dict[str, Any]:
+    if protocol not in LLM_API_PROTOCOLS:
+        raise ValueError("invalid_api_protocol")
+    if protocol == "chat_completions":
+        return prepare_structured_chat_body(endpoint, body)
+    definition = body["response_format"]["json_schema"]
+    validate_strict_schema(definition["schema"])
+    prepared = {
+        key: value for key, value in body.items()
+        if key not in {"messages", "response_format", "temperature", "max_completion_tokens"}
+    }
+    prepared["input"] = body["messages"]
+    prepared["text"] = {"format": {"type": "json_schema", **definition}}
+    prepared["store"] = False
+    if "max_completion_tokens" in body:
+        prepared["max_output_tokens"] = body["max_completion_tokens"]
+    return prepared
+
+
+def structured_output_from_response(
+    data: Mapping[str, Any],
+    *,
+    request_body: Mapping[str, Any],
+) -> dict[str, Any]:
+    if "input" not in request_body:
+        return structured_output_from_chat_completion(data, request_body=request_body)
+    if data.get("status") == "incomplete":
+        raise StructuredOutputIncomplete("structured_response_incomplete")
+    if data.get("status") != "completed" or data.get("error"):
+        raise StructuredOutputError("structured_response_not_completed")
+    output = data.get("output")
+    if not isinstance(output, list):
+        raise StructuredOutputError("structured_response_output_required")
+    messages = []
+    for item in output:
+        if not isinstance(item, Mapping):
+            raise StructuredOutputError("structured_response_item_invalid")
+        if item.get("type") == "reasoning":
+            continue
+        if item.get("type") != "message" or item.get("role") != "assistant":
+            raise StructuredOutputError("structured_response_unexpected_item")
+        messages.append(item)
+    if len(messages) != 1 or messages[0].get("status", "completed") != "completed":
+        raise StructuredOutputError("structured_response_single_message_required")
+    content = messages[0].get("content")
+    if not isinstance(content, list) or not content:
+        raise StructuredOutputError("structured_output_content_required")
+    texts = []
+    for part in content:
+        if not isinstance(part, Mapping):
+            raise StructuredOutputError("structured_response_content_invalid")
+        if part.get("type") == "refusal":
+            raise StructuredOutputRefusal("structured_output_refused")
+        if part.get("type") != "output_text" or not isinstance(part.get("text"), str):
+            raise StructuredOutputError("structured_response_content_invalid")
+        texts.append(part["text"])
+    try:
+        parsed = json.loads("".join(texts))
+    except ValueError as exc:
+        raise StructuredOutputError("structured_output_json_invalid") from exc
+    if not isinstance(parsed, dict):
+        raise StructuredOutputError("structured_output_object_required")
+    try:
+        Draft202012Validator(request_body["text"]["format"]["schema"]).validate(parsed)
+    except ValidationError as exc:
+        raise StructuredOutputError("structured_output_schema_invalid") from exc
+    return parsed
+
+
 def strict_object(
     properties: Mapping[str, Mapping[str, Any]],
     *,

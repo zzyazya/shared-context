@@ -87,7 +87,7 @@ def test_local_hook_contract_mcp_empty_ticket_plan_and_replay(
         "context_needs": [],
         "semantic_admission": {
             "trigger_source": "agent_window",
-            "context_dependencies": ["shared_resources"],
+            "context_dependencies": ["project_rules"],
             "explicit_context_vetoes": [],
         },
         "consumption_request": {

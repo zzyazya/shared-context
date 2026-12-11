@@ -277,9 +277,14 @@ class LocalState:
             items.append(to_plain(workspace))
             self.store.write_json(self.paths.workspaces, {"workspaces": items})
 
-    def list_resources(self) -> list[ResourceManifest]:
+    def list_resources(self, *, include_artifacts: bool = True) -> list[ResourceManifest]:
         data = self.store.read_json(self.paths.resources, {"resources": []})
-        resources = [manifest_from_dict(item) for item in data.get("resources", [])]
+        resources = [
+            manifest_from_dict(item)
+            for item in data.get("resources", [])
+            if include_artifacts
+            or item.get("source", {}).get("metadata", {}).get("identity_kind") != "local_artifact"
+        ]
         artifact_resources = [
             resource
             for resource in resources
@@ -313,12 +318,17 @@ class LocalState:
         from .artifact_registry import LocalArtifactRegistry
 
         registry = LocalArtifactRegistry(self.paths.root)
+        views = registry.list_route_views(route_scope=route_scope, scope_ref=scope_ref)
+        snapshots = registry.get_source_snapshots([
+            str(item["local_artifact_id"]) for item in views
+        ])
         return [
-            self._materialize_artifact_view(registry, item)
-            for item in registry.list_route_views(
-                route_scope=route_scope,
-                scope_ref=scope_ref,
+            self._materialize_artifact_view(
+                registry,
+                item,
+                source_snapshot=snapshots.get(str(item["local_artifact_id"]), {}),
             )
+            for item in views
         ]
 
     def list_resources_for_access(
@@ -341,7 +351,7 @@ class LocalState:
 
         generic = [
             item
-            for item in self.list_resources()
+            for item in self.list_resources(include_artifacts=False)
             if item.source.metadata.get("identity_kind") != "local_artifact"
         ]
         views: list[ResourceManifest] = []
@@ -476,6 +486,8 @@ class LocalState:
     def _materialize_artifact_view(
         registry: Any,
         view: dict[str, Any],
+        *,
+        source_snapshot: dict[str, Any] | None = None,
     ) -> ResourceManifest:
         from .artifact_registry import (
             LOCAL_WORKSPACE_ARTIFACT_VIEW_REF_PREFIX,
@@ -484,19 +496,28 @@ class LocalState:
 
         resource = manifest_from_dict(dict(view["projection"]))
         local_artifact_id = str(view["local_artifact_id"])
-        record = registry.get_record(local_artifact_id)
-        if record is None:
+        if source_snapshot is None:
+            record = registry.get_record(local_artifact_id)
+            if record is not None:
+                binding_id = str(resource.source.metadata.get("binding_id", ""))
+                source_snapshot = {
+                    "record_revision": int(record["record_revision"]),
+                    "lifecycle_status": str(record["lifecycle_status"]),
+                    "full_content_digest": str(record["source_version"]["full_content_digest"]),
+                    "default_locator": registry.resolve_locator(local_artifact_id, binding_id),
+                    "binding_locators": {},
+                }
+        if not source_snapshot:
             raise RuntimeError(
                 f"artifact_view_without_registry_record:{local_artifact_id}"
             )
         binding_id = str(resource.source.metadata.get("binding_id", ""))
-        resource.source.locator = registry.resolve_locator(
-            local_artifact_id,
-            binding_id,
+        resource.source.locator = str(
+            source_snapshot["binding_locators"].get(binding_id, "")
+            if binding_id and source_snapshot["binding_locators"]
+            else source_snapshot["default_locator"]
         )
-        resource.source.last_known_hash = str(
-            record["source_version"]["full_content_digest"]
-        )
+        resource.source.last_known_hash = str(source_snapshot["full_content_digest"])
         metadata = resource.source.metadata
         scope_ref = str(view["scope_ref"])
         if scope_ref.startswith(
@@ -519,11 +540,9 @@ class LocalState:
                 "artifact_view_id": str(view["artifact_view_id"]),
                 "route_scope": str(view["route_scope"]),
                 "artifact_view_revision": int(view["view_revision"]),
-                "artifact_record_revision": int(record["record_revision"]),
-                "full_version_digest": str(
-                    record["source_version"]["full_content_digest"]
-                ),
-                "lifecycle_status": str(record["lifecycle_status"]),
+                "artifact_record_revision": int(source_snapshot["record_revision"]),
+                "full_version_digest": str(source_snapshot["full_content_digest"]),
+                "lifecycle_status": str(source_snapshot["lifecycle_status"]),
             }
         )
         return resource

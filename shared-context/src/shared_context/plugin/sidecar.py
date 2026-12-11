@@ -37,9 +37,11 @@ from ..contracts.http_client import (
     request_budget_scope,
 )
 from ..contracts.design_member import validate_design_member_response
+from ..contracts.design_member import safe_design_member_binding_display
 from ..contracts.design_subject_resolution import (
     DESIGN_SUBJECT_RESOLUTION_REQUEST_SCHEMA,
     design_subject_unavailable_response,
+    normalize_design_governed_aliases,
     validate_design_subject_resolution_request,
     validate_design_subject_resolution_response,
 )
@@ -76,6 +78,7 @@ from ..contracts.models import (
     ProjectRecord,
     ReadResult,
     ResourceManifest,
+    WorkspaceRecord,
 )
 from ..contracts.resource_planes import (
     ARTIFACT_REGISTRY_REQUIRED_REASON,
@@ -87,6 +90,7 @@ from ..contracts.resource_planes import (
     is_generated_asset_projection,
 )
 from ..contracts.selectors import (
+    exact_resource_selector,
     exact_selector_matches_manifest,
     validate_exact_resource_selector,
 )
@@ -340,15 +344,10 @@ class LocalSidecar:
         self.owner_endpoint_url = owner_endpoint_url(self.runtime_config, central_url)
         self.owner_endpoint_token = owner_endpoint_token(self.runtime_config)
         if central_url and not self.owner_endpoint_token:
-            self.owner_endpoint_token = AuthManager(self.paths).get_or_create_token()
-        identity = self.state.get_identity()
-        if central_url and identity is not None:
-            self.team.bind_endpoint_principal(
-                identity.local_device_id,
-                self.owner_endpoint_token,
-                identity.user_id,
-                identity.team_id,
-            )
+            from ..service_manager import configure_service_token
+
+            self.owner_endpoint_token = configure_service_token(self.paths, "sidecar")
+        self.refresh_identity_binding()
         self._fast_sync_registered = False
         self.recommender = RecommendationEngine()
         self.conversation_inbox = ConversationInbox(self.state)
@@ -497,7 +496,11 @@ class LocalSidecar:
         )
         self.assist_orchestrator = AssistOrchestrator(
             self.assist_task_store,
-            ConsumptionKernel(self.assist_usage_ports),
+            ConsumptionKernel(
+                self.assist_usage_ports,
+                explanation_soft_timeout_seconds=6.0,
+                explanation_hard_timeout_seconds=10.0,
+            ),
         )
         self.assist_catalog_source_authority = SQLiteComposerSourceAuthority(
             composer_source_authority_database_path(self)
@@ -520,6 +523,18 @@ class LocalSidecar:
             self._assist_catalog_composer_database_path
         )
         self._assist_catalog_composer = None
+
+    def refresh_identity_binding(self) -> None:
+        if not isinstance(self.team, HttpTeamBrokerClient):
+            return
+        identity = self.state.get_identity()
+        if identity is not None:
+            self.team.bind_endpoint_principal(
+                identity.local_device_id,
+                self.owner_endpoint_token,
+                identity.user_id,
+                identity.team_id,
+            )
 
     def assist_checkpoint(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         # MCP may omit ids, but it may never author workspace/project
@@ -1512,6 +1527,7 @@ class LocalSidecar:
         *,
         already_enabled: bool,
     ) -> dict[str, Any]:
+        self.refresh_identity_binding()
         central_configured = not isinstance(self.team, DisabledTeamClient)
         delivery = {
             key: publication[key]
@@ -1977,6 +1993,7 @@ class LocalSidecar:
             scope_sync=preparation["scope_sync"],
             governance_sync=governance_sync,
             artifact_convergence=artifact_convergence,
+            require_generated_convergence=False,
         )
         central_complete = central_convergence_status in {
             "converged",
@@ -3710,11 +3727,8 @@ class LocalSidecar:
             registration=preparation["central_registration"],
             project_scopes=preparation["project_scopes"],
             scope_sync=preparation["scope_sync"],
-            governance_sync=(
-                governance_sync
-                if route_work_ran
-                else {"status": "ok"}
-            ),
+            governance_sync=governance_sync,
+            route_work_ran=route_work_ran,
         )
         central_complete = central_convergence_status in {
             "converged",
@@ -4402,11 +4416,8 @@ class LocalSidecar:
             registration=preparation["central_registration"],
             project_scopes=preparation["project_scopes"],
             scope_sync=scope_sync,
-            governance_sync=(
-                governance_sync
-                if route_work_ran
-                else {"status": "ok"}
-            ),
+            governance_sync=governance_sync,
+            route_work_ran=route_work_ran,
         )
         central_complete = central_convergence_status in {
             "converged",
@@ -4965,6 +4976,7 @@ class LocalSidecar:
             workspace_path=workspace_path,
             limit=limit,
             rerank="off",
+            prefer_canonical_artifacts=True,
         )
 
     def resolve_design_subjects_for_assist(
@@ -4972,6 +4984,7 @@ class LocalSidecar:
         *,
         subjects: tuple[str, ...],
         workspace_path: str,
+        reference_selectors: tuple[dict[str, Any], ...] = (),
     ) -> dict[str, Any]:
         selected = validate_design_subject_resolution_request(
             {
@@ -5017,6 +5030,16 @@ class LocalSidecar:
                 reason=f"design_subject_policy_denied:{type(exc).__name__}",
                 retryable=False,
             )
+        if reference_selectors:
+            reference_scope, reference_error = self._design_reference_workspace(
+                selected, reference_selectors, identity, workspace
+            )
+            if reference_error:
+                return design_subject_unavailable_response(
+                    selected, reason=reference_error, retryable=False
+                )
+            if reference_scope is not None:
+                workspace = reference_scope
         result = self.team.resolve_design_subjects(
             identity,
             workspace,
@@ -5055,6 +5078,58 @@ class LocalSidecar:
         )
         return validated
 
+    def _design_reference_workspace(
+        self,
+        subjects: tuple[str, ...],
+        selectors: tuple[dict[str, Any], ...],
+        identity: Identity,
+        workspace: Any,
+    ) -> tuple[WorkspaceRecord | None, str]:
+        from ..contracts.design_subject_resolution import normalize_design_subject_identity
+
+        required = {normalize_design_subject_identity(item) for item in subjects}
+        scopes: dict[str, set[str]] = {item: set() for item in required}
+        for selector in selectors[:32]:
+            resource, error, selected = self._resolve_selected_resource(
+                str(selector.get("resource_id", "")),
+                identity=identity, workspace=workspace, exact_selector=selector,
+            )
+            if error is not None or resource is None or selected is None:
+                return None, "design_subject_reference_selector_unavailable"
+            if resource.resource_type not in {"design_artifact", "design_evolution"}:
+                continue
+            metadata = resource.source.metadata
+            names = {
+                normalize_design_subject_identity(item)
+                for item in (
+                    metadata.get("canonical_name", ""),
+                    metadata.get("design_object_key", ""),
+                    *metadata.get("object_aliases", []),
+                )
+                if isinstance(item, str) and item.strip()
+            }
+            for name in names.intersection(required):
+                scopes[name].add(str(selected.get("scope_ref", "")))
+        if not any(scopes.values()):
+            return None, ""
+        source_scopes = set().union(*scopes.values())
+        if len(source_scopes) != 1:
+            return None, "design_subject_reference_scope_ambiguous"
+        scope_ref = next(iter(source_scopes))
+        scope = self.scope_directory.get_governed_scope(scope_ref)
+        if scope is None or scope.scope_type != "project" or scope.lifecycle_status != "active":
+            return None, "design_subject_reference_scope_unavailable"
+        workspace_ids = sorted({
+            item.removeprefix("workspace:")
+            for item in scope.identity_fact_refs
+            if item.startswith("workspace:") and item.removeprefix("workspace:")
+        })
+        if not workspace_ids:
+            return None, "design_subject_reference_workspace_unavailable"
+        return WorkspaceRecord(
+            workspace_id=workspace_ids[0], root_path="", display_name=scope.subject_id
+        ), ""
+
     def _recommend_context_resources(
         self,
         *,
@@ -5063,6 +5138,7 @@ class LocalSidecar:
         workspace_path: str,
         limit: int,
         rerank: str,
+        prefer_canonical_artifacts: bool = False,
     ) -> dict[str, Any]:
         query_contract = validate_search_query(query)
         identity = self.state.get_identity()
@@ -5102,6 +5178,7 @@ class LocalSidecar:
             limit,
             local_artifact_registry=self.local_artifact_registry,
             local_generated_repository=self.local_generated_assets,
+            prefer_canonical_artifacts=prefer_canonical_artifacts,
         )
         central_search = {
             "status": central_result.get("status", ""),
@@ -8058,7 +8135,7 @@ class LocalSidecar:
 
     def read_context_resource(
         self,
-        resource_id: str,
+        resource_id: str = "",
         operation: str = "summary",
         query: str = "",
         start_line: int = 1,
@@ -8067,7 +8144,76 @@ class LocalSidecar:
         workspace_path: str = ".",
         exact_selector: Mapping[str, Any] | None = None,
         issue_composer_handle: bool = True,
+        assist_source: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if assist_source is not None:
+            if resource_id or exact_selector is not None:
+                return {"status": "invalid_request", "reason": "assist_source_excludes_resource_selector"}
+            parent_source = dict(assist_source)
+            member_id = parent_source.pop("member_canonical_view_id", None)
+            if member_id is not None and (
+                not isinstance(member_id, str)
+                or re.fullmatch(r"cview_[A-Za-z0-9_.-]{1,185}", member_id) is None
+            ):
+                return {"status": "invalid_request", "reason": "assist_source_member_invalid"}
+            resolved = self.assist_orchestrator.resolve_source_read(
+                parent_source,
+                workspace_path=workspace_path,
+            )
+            if resolved["status"] != "ok":
+                return resolved
+            if member_id is not None:
+                if resolved["exact_selector"].get("plane") != "generated":
+                    return {"status": "invalid_request", "reason": "assist_source_member_requires_design_note"}
+                membership = self.resolve_design_artifact_member(
+                    resolved["exact_selector"], member_id, operation="availability"
+                )
+                member_result = membership.get("result", {})
+                if (
+                    member_result.get("status") not in {"available", "owner_offline"}
+                    or not isinstance(membership.get("artifact_exact_selector"), Mapping)
+                ):
+                    return {
+                        "status": member_result.get("status", membership.get("status", "stale")),
+                        "reason": member_result.get("reason", membership.get("reason", "design_member_unavailable")),
+                        "assist_source": dict(assist_source),
+                    }
+                resolved = {
+                    **resolved,
+                    "resource_id": member_id,
+                    "exact_selector": dict(membership["artifact_exact_selector"]),
+                }
+            result = self.read_context_resource(
+                resource_id=resolved["resource_id"],
+                exact_selector=resolved["exact_selector"],
+                operation=operation,
+                query=query,
+                start_line=start_line,
+                line_count=line_count,
+                max_results=max_results,
+                workspace_path=workspace_path,
+                issue_composer_handle=False,
+            )
+            result.pop("exact_selector", None)
+            result.pop("resource_id", None)
+            result["assist_source"] = dict(assist_source)
+            result["source_freshness"] = resolved["source_freshness"]
+            result["must_not_claim"] = list(dict.fromkeys([
+                *result.get("must_not_claim", []), *resolved["must_not_claim"],
+            ]))
+            for document in result.get("linked_documents", {}).get("items", []):
+                member = document["source_read"]["arguments"]["member_canonical_view_id"]
+                document["source_read"] = {
+                    "tool": "read_context_resource_tool",
+                    "arguments": {
+                        "assist_source": {**parent_source, "member_canonical_view_id": member},
+                        "workspace_path": workspace_path,
+                        "operation": "full_text",
+                    },
+                }
+            return result
+        if not resource_id:
+            return {"status": "invalid_request", "reason": "resource_or_assist_source_required"}
         if operation == "search":
             validate_search_query(
                 query,
@@ -8125,6 +8271,7 @@ class LocalSidecar:
                 exact_selector=selected,
             )
         result.update(progressive_read_claim_guard(result, operation))
+        result["title"] = resource.title
         cache_update = self._upsert_resource_read_fingerprint(resource, identity, result, operation)
         result["usage_guidance"] = resource_usage_guidance(resource, identity, workspace, local_reference)
         result["source_fingerprint_cache"] = cache_update
@@ -8139,6 +8286,14 @@ class LocalSidecar:
             )
             if identity_projection is not None:
                 result["design_identity_projection"] = identity_projection
+            if (
+                resource.resource_type == "design_evolution"
+                and selected.get("plane") == "generated"
+                and result.get("status") in {"readable_now", "summary_only"}
+            ):
+                result["linked_documents"] = self._design_linked_documents(
+                    resource, selected
+                )
         if issue_composer_handle and selected is not None:
             result = self._attach_assist_central_source_handle(
                 result,
@@ -8158,6 +8313,47 @@ class LocalSidecar:
             {"operation": operation, "loaded_mode": result.get("loaded_mode", "")},
         )
         return result
+
+    @staticmethod
+    def _design_linked_documents(
+        resource: ResourceManifest, selector: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        metadata = resource.source.metadata
+        members = metadata.get("artifact_members", [])
+        items = [
+            {
+                "title": str(member.get("title", "")),
+                "relative_path": safe_design_member_binding_display(member.get("binding_display", "")),
+                "document_role": str(member.get("document_role", "unknown")),
+                "source_read": {
+                    "tool": "resolve_design_artifact_member_tool",
+                    "arguments": {
+                        "parent_exact_selector": dict(selector),
+                        "member_canonical_view_id": str(member["canonical_view_id"]),
+                        "operation": "full_text",
+                    },
+                },
+            }
+            for member in members[:20]
+            if isinstance(member, Mapping)
+            and str(member.get("canonical_view_id", "")).startswith("cview_")
+        ]
+        total = int(metadata.get("artifact_member_count", len(members)) or 0)
+        truncated = bool(metadata.get("artifact_members_truncated")) or total > len(items)
+        return {
+            "status": "partial" if truncated else "linked" if items else "none_recorded",
+            "items": items,
+            "total": total,
+            "truncated": truncated,
+            "relation": "documents_attached_to_this_note_revision",
+            "message": (
+                "关联清单尚未完整披露，不能据此断言没有关联文档；设计演进正文仍可读取。"
+                if truncated else
+                "关联文档按本记录的版本固定，读取时会重新检查文档权限和版本。"
+                if items else
+                "该设计记录未登记独立文档；仍可读取设计演进记录正文。"
+            ),
+        }
 
     def _attach_assist_central_source_handle(
         self,
@@ -9531,6 +9727,10 @@ class LocalSidecar:
     def _local_file_reference_for(self, resource: ResourceManifest, identity: Identity, workspace) -> dict[str, Any] | None:
         if not is_artifact_registry_projection(resource):
             return None
+        if resource.source.metadata.get("identity_kind") == "canonical_artifact":
+            return self._same_endpoint_canonical_artifact_reference(
+                resource, identity, workspace
+            )
         same_device = bool(
             resource.owner_user_id == identity.user_id
             and resource.source.owner_endpoint_id
@@ -9595,6 +9795,53 @@ class LocalSidecar:
         if public_match is not None:
             return public_match
         return None
+
+    def _same_endpoint_canonical_artifact_reference(
+        self,
+        resource: ResourceManifest,
+        identity: Identity,
+        workspace: Any,
+    ) -> dict[str, Any] | None:
+        binding = (
+            self.local_artifact_registry
+            .get_exact_local_bindings_by_canonical_view_ids([resource.resource_id])
+            .get(resource.resource_id)
+        )
+        if (
+            binding is None
+            or not exact_local_binding_is_current(binding)
+            or not exact_canonical_candidate_matches_binding(
+                {
+                    "resource_id": resource.resource_id,
+                    "exact_selector": exact_resource_selector(resource),
+                },
+                binding,
+            )
+        ):
+            return None
+        local = self.state.find_resource(str(binding["artifact_view_id"]))
+        if (
+            local is None
+            or local.owner_user_id != identity.user_id
+            or local.source.owner_endpoint_id != identity.local_device_id
+        ):
+            return None
+        source_workspace = self.state.find_workspace(workspace_id=local.workspace_id)
+        local_path = authorized_same_device_artifact_path(
+            local, source_workspace, self.state.get_policies()
+        )
+        if local_path is None:
+            return None
+        reference = local_file_reference(
+            resource,
+            local_path,
+            workspace,
+            "same_device_exact_canonical_binding",
+            source_workspace_id=local.workspace_id,
+        )
+        if reference["hash_status"] != "match":
+            return None
+        return reference
 
     def _public_project_local_reference(self, resource: ResourceManifest, workspace) -> dict[str, Any] | None:
         if not resource.source.relative_path:
@@ -10555,6 +10802,7 @@ def central_route_convergence_status(
     governance_sync: Mapping[str, Any],
     artifact_convergence: Mapping[str, Any] | None = None,
     route_work_ran: bool = True,
+    require_generated_convergence: bool = True,
 ) -> str:
     if isinstance(team, DisabledTeamClient):
         return "not_configured"
@@ -10579,7 +10827,7 @@ def central_route_convergence_status(
         )
     if route_work_ran and str(governance_sync.get("status", "")) != "ok":
         return "governance_sync_failed"
-    if route_work_ran:
+    if route_work_ran and require_generated_convergence:
         generated = governance_sync.get("generated")
         if not isinstance(generated, Mapping):
             return "generated_convergence_unknown"
@@ -10656,6 +10904,7 @@ def merge_candidate_payloads(
     *,
     local_artifact_registry: LocalArtifactRegistry | None = None,
     local_generated_repository: LocalGeneratedAssetRepository | None = None,
+    prefer_canonical_artifacts: bool = False,
 ) -> list[dict[str, Any]]:
     """Fuse ranked lists without interpreting plane-specific score fields.
 
@@ -10739,12 +10988,16 @@ def merge_candidate_payloads(
             ):
                 continue
             local_resource_id = str(local_candidate["resource_id"])
-            central_to_local[central_resource_id] = local_resource_id
-            fused_payloads[local_resource_id] = fuse_exact_artifact_candidate(
-                local_candidate,
-                central_candidate,
-                binding,
-            )
+            if prefer_canonical_artifacts:
+                local_to_canonical[local_resource_id] = central_resource_id
+                fused_payloads[central_resource_id] = dict(central_candidate)
+            else:
+                central_to_local[central_resource_id] = local_resource_id
+                fused_payloads[local_resource_id] = fuse_exact_artifact_candidate(
+                    local_candidate,
+                    central_candidate,
+                    binding,
+                )
     if local_generated_repository is not None:
         central_generated = {
             str(candidate.get("resource_id", "")): candidate
@@ -10810,6 +11063,7 @@ def merge_candidate_payloads(
 
     merged: dict[str, dict[str, Any]] = {}
     rank_state: dict[str, dict[str, Any]] = {}
+    canonical_mirrors = set(local_to_canonical.values())
     for source_name, candidates in (("central", central), ("local", local)):
         for index, candidate in enumerate(candidates, start=1):
             resource_id = str(candidate.get("resource_id", ""))
@@ -10830,7 +11084,11 @@ def merge_candidate_payloads(
                     "local_rank": 0,
                 },
             )
-            state["rank_score"] = float(state["rank_score"]) + contribution
+            state["rank_score"] = (
+                max(float(state["rank_score"]), contribution)
+                if merge_key in canonical_mirrors
+                else float(state["rank_score"]) + contribution
+            )
             state["rank_sources"].append(
                 {"source": source_name, "rank": index}
             )
@@ -11046,13 +11304,7 @@ def design_identity_projection_for_exact_read(
         or selector_scope_ref != governed_scope_ref
     ):
         return None
-    aliases = sorted(
-        {
-            str(item).strip()
-            for item in raw_aliases
-            if isinstance(item, str) and str(item).strip()
-        }
-    )
+    aliases = list(normalize_design_governed_aliases(raw_aliases))
     identity_material = {
         "canonical_object_key": object_key,
         "canonical_name": canonical_name,

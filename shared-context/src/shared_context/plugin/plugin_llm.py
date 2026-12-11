@@ -14,16 +14,19 @@ from urllib.error import HTTPError, URLError
 from ..contracts.http_client import read_json_response
 from ..contracts.structured_outputs import (
     StructuredOutputError,
-    prepare_structured_chat_body,
+    LLM_API_PROTOCOLS,
+    prepare_structured_body,
     strict_object,
     strict_response_format,
     string_array_schema,
     string_schema,
-    structured_output_from_chat_completion,
+    structured_output_from_response,
+    structured_api_url,
     structured_chat_completions_url,
     structured_output_mode,
 )
 from ..contracts.utils import text_summary
+from ..member_settings import managed_plugin_values
 from .llm_budget import (
     LLMDeadlineExceeded,
     LLMQuotaExceeded,
@@ -48,10 +51,14 @@ class PluginLLMConfig:
     api_key_env: str = "SHARED_CONTEXT_PLUGIN_LLM_API_KEY"
     enabled: str = "auto"
     timeout_seconds: float = 8.0
+    api_protocol: str = "chat_completions"
 
     @property
     def api_key(self) -> str:
-        return os.environ.get(self.api_key_env, "").strip()
+        values = managed_plugin_values()
+        return values.get(
+            self.api_key_env, os.environ.get(self.api_key_env, "")
+        ).strip()
 
     @property
     def has_api_key(self) -> bool:
@@ -59,6 +66,8 @@ class PluginLLMConfig:
 
     @property
     def should_try(self) -> bool:
+        if not self.endpoint or not self.model or self.api_protocol not in LLM_API_PROTOCOLS:
+            return False
         value = (self.enabled or "auto").strip().lower()
         if value in {"0", "false", "off", "no", "disabled"}:
             return False
@@ -126,37 +135,53 @@ class LocalExtractionHints:
 
 def load_plugin_llm_config() -> PluginLLMConfig:
     load_env_file()
-    timeout = parse_float(os.environ.get("SHARED_CONTEXT_PLUGIN_LLM_TIMEOUT_SECONDS"), 8.0)
+    values = {**os.environ, **managed_plugin_values()}
+    timeout = parse_float(values.get("SHARED_CONTEXT_PLUGIN_LLM_TIMEOUT_SECONDS"), 8.0)
     return PluginLLMConfig(
-        endpoint=os.environ.get("SHARED_CONTEXT_PLUGIN_LLM_ENDPOINT")
-        or "https://aicode-api.gz4399.com/api",
-        model=os.environ.get("SHARED_CONTEXT_PLUGIN_LLM_MODEL") or "gpt-5.5",
-        api_key_env=os.environ.get(
+        endpoint=values.get("SHARED_CONTEXT_PLUGIN_LLM_ENDPOINT", "").strip(),
+        model=values.get("SHARED_CONTEXT_PLUGIN_LLM_MODEL", "").strip(),
+        api_key_env=values.get(
             "SHARED_CONTEXT_PLUGIN_LLM_API_KEY_ENV",
             "SHARED_CONTEXT_PLUGIN_LLM_API_KEY",
         ),
-        enabled=os.environ.get("SHARED_CONTEXT_PLUGIN_LLM_ENABLED", "auto"),
+        enabled=values.get("SHARED_CONTEXT_PLUGIN_LLM_ENABLED", "auto"),
         timeout_seconds=timeout,
+        api_protocol=values.get("SHARED_CONTEXT_PLUGIN_LLM_API_PROTOCOL", "chat_completions").strip(),
     )
 
 
 def plugin_llm_doctor(check_connection: bool = False) -> dict[str, Any]:
     config = load_plugin_llm_config()
     status = "ready" if config.should_try else ("missing_api_key" if not config.has_api_key else "disabled")
+    if config.has_api_key and (not config.endpoint or not config.model):
+        status = "missing_configuration"
+    if config.api_protocol not in LLM_API_PROTOCOLS:
+        status = "invalid_configuration"
     payload: dict[str, Any] = {
         "required": False,
         "required_for": {"project_context_enrichment": False, "design_evolution_governance": True},
         "status": status,
         "endpoint_configured": bool(config.endpoint),
         "endpoint": config.endpoint,
-        "chat_completions_url": chat_completions_url(config.endpoint) if config.endpoint else "",
+        "chat_completions_url": (
+            structured_api_url(config.endpoint, config.api_protocol)
+            if config.endpoint and config.api_protocol == "chat_completions" else ""
+        ),
+        "api_protocol": config.api_protocol,
+        "request_url": (
+            structured_api_url(config.endpoint, config.api_protocol)
+            if config.endpoint and config.api_protocol in LLM_API_PROTOCOLS else ""
+        ),
         "model": config.model,
         "api_key_env": config.api_key_env,
         "api_key_present": config.has_api_key,
         "direct_key_env": "SHARED_CONTEXT_PLUGIN_LLM_API_KEY",
         "enabled": config.enabled,
         "role": "client_side_extraction_and_design_governance",
-        "structured_outputs": structured_output_mode(config.endpoint),
+        "structured_outputs": (
+            "responses_json_schema_strict_required" if config.api_protocol == "responses"
+            else structured_output_mode(config.endpoint)
+        ),
         "capabilities": [
             "local_summary",
             "tags_intents",
@@ -280,6 +305,8 @@ def plugin_extraction_json(task: str, payload: dict[str, Any], timeout: float | 
     config = load_plugin_llm_config()
     if not config.has_api_key:
         raise PluginLLMError(f"api_key_missing:{config.api_key_env}")
+    if not config.endpoint or not config.model:
+        raise PluginLLMError("plugin_llm_endpoint_or_model_missing")
     configured_timeout = timeout or config.timeout_seconds
     body = {
         "model": config.model,
@@ -330,9 +357,9 @@ def plugin_extraction_json(task: str, payload: dict[str, Any], timeout: float | 
             local_extraction_response_schema(),
         ),
     }
-    body = prepare_structured_chat_body(config.endpoint, body)
+    body = prepare_structured_body(config.endpoint, body, config.api_protocol)
     req = request.Request(
-        chat_completions_url(config.endpoint),
+        structured_api_url(config.endpoint, config.api_protocol),
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {config.api_key}"},
         method="POST",
@@ -351,7 +378,7 @@ def plugin_extraction_json(task: str, payload: dict[str, Any], timeout: float | 
                     timeout_seconds=request_timeout,
                     started_monotonic=started,
                 )
-            return structured_output_from_chat_completion(data, request_body=body)
+            return structured_output_from_response(data, request_body=body)
     except (
         LLMQuotaExceeded,
         LLMDeadlineExceeded,

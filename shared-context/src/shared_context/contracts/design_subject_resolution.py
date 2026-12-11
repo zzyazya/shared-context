@@ -46,6 +46,14 @@ def normalize_design_subject_identity(value: Any) -> str:
     return text.casefold()
 
 
+def normalize_design_governed_aliases(values: Sequence[str]) -> tuple[str, ...]:
+    return tuple(sorted({
+        " ".join(unicodedata.normalize("NFKC", str(item)).split()).strip()
+        for item in values
+        if str(item).strip()
+    }))
+
+
 def validate_design_subject_resolution_request(
     value: Mapping[str, Any],
 ) -> tuple[str, ...]:
@@ -143,15 +151,7 @@ def build_design_subject_frontier_candidate(
         exact_selector,
         expected_resource_id=resource_id,
     )
-    aliases = tuple(
-        sorted(
-            {
-                " ".join(unicodedata.normalize("NFKC", str(item)).split()).strip()
-                for item in governed_aliases
-                if str(item).strip()
-            }
-        )
-    )
+    aliases = normalize_design_governed_aliases(governed_aliases)
     identity_material = _design_identity_material(
         governed_scope_ref=governed_scope_ref,
         canonical_object_key=canonical_object_key,

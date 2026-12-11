@@ -15,13 +15,14 @@ from ...contracts.public_project_work import (
 )
 from ...contracts.structured_outputs import (
     StructuredOutputError,
-    prepare_structured_chat_body,
+    prepare_structured_body,
     array_schema,
     strict_object,
     strict_response_format,
     string_array_schema,
     string_schema,
-    structured_output_from_chat_completion,
+    structured_output_from_response,
+    structured_api_url,
 )
 from ...contracts.utils import sha256_text
 from ..llm_budget import (
@@ -33,7 +34,7 @@ from ..llm_budget import (
     charge_active_llm_call,
     llm_provider_slot,
 )
-from ..plugin_llm import chat_completions_url, load_plugin_llm_config
+from ..plugin_llm import load_plugin_llm_config
 
 
 Analyzer = Callable[[dict[str, Any]], dict[str, Any]]
@@ -933,8 +934,9 @@ def _progress_request_body_bytes(
         "response_format": strict_response_format(task, schema),
         "max_completion_tokens": completion_limit,
     }
+    config = load_plugin_llm_config()
     return json.dumps(
-        prepare_structured_chat_body(load_plugin_llm_config().endpoint, body),
+        prepare_structured_body(config.endpoint, body, config.api_protocol),
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -972,7 +974,7 @@ def request_progress_json(
     timeout = progress_llm_timeout_seconds(config.timeout_seconds)
     assert_llm_start_window(timeout + 5.0)
     req = request.Request(
-        chat_completions_url(config.endpoint),
+        structured_api_url(config.endpoint, config.api_protocol),
         data=request_bytes,
         headers={
             "Content-Type": "application/json",
@@ -991,7 +993,7 @@ def request_progress_json(
                     timeout_seconds=request_timeout,
                     started_monotonic=started,
                 )
-            return structured_output_from_chat_completion(
+            return structured_output_from_response(
                 data,
                 request_body=json.loads(request_bytes),
             )

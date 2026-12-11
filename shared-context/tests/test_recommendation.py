@@ -1,7 +1,13 @@
 from __future__ import annotations
 
+import pytest
+
 from shared_context.contracts.models import AccessPolicy, ContentIndex, ContentStrategy, Identity, ResourceManifest, ResourceQuality, ResourceSource, WorkspaceRecord
-from shared_context.plugin.recommendation import RecommendationEngine, analyze_query
+from shared_context.plugin.recommendation import (
+    RecommendationEngine,
+    analyze_query,
+    candidate_relevance_score,
+)
 
 
 def make_resource(resource_id: str, resource_type: str, title: str, summary: str, tags: list[str], intents: list[str]) -> ResourceManifest:
@@ -71,6 +77,64 @@ def test_query_analysis_maps_usage_intent_to_resource_type_and_synonyms() -> Non
     assert "演示" in features["terms"]
     assert "workflow" in features["terms"]
     assert "workflow" in features["resource_types"]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "代码审查 skill rules",
+        "有没有代码评审相关的技能或工作流",
+        "Find a code review skill or rules",
+        "project_rules；只读查询当前项目共享里可见的代码审查相关 Skill、Rules、规范或工作流，确认是否存在并概述适用范围；当前项目共享范围内与代码审查、代码评审、Code Review、CR、PR Review、审查清单或合并审查有关的 Skill、Rules 或工作流",
+    ],
+)
+def test_topic_relevance_precedes_format_and_negative_applicability(query):
+    review = {
+        "title": "AI 代码评审（多系统规则集）",
+        "content_index": {
+            "summary": "提供评审流程、路径到规则索引与输出规范，检查代码改动是否违反各系统禁区规则。",
+            "tags": ["ai-code-review", "代码评审", "代码审阅"],
+            "intents": ["评审代码改动"],
+        },
+    }
+    directory = {
+        "title": "CodeMaker Skills",
+        "summary": "项目共享的 Skill、Rules、规范和工作流索引。",
+        "tags": ["skill", "rules", "workflow"],
+    }
+    log = {
+        "title": "用日志排查定位问题",
+        "summary": "打印日志、复现和排查故障。",
+        "source": {
+            "metadata": {
+                "central_anti_applicability": ["代码审查", "代码评审", "code review"],
+            }
+        },
+    }
+    assert candidate_relevance_score(review, query) > candidate_relevance_score(directory, query)
+    assert candidate_relevance_score(review, query) > candidate_relevance_score(log, query)
+
+
+def test_named_skill_entry_precedes_its_supporting_references():
+    entry = {
+        "title": "AI 代码评审",
+        "source": {"path_display": ".codemaker/skills/ai-code-review/SKILL.md"},
+        "tags": ["ai-code-review"],
+    }
+    reference = {
+        "title": "ActSk 主动技能评审规则",
+        "source": {"path_display": ".codemaker/skills/ai-code-review/references/rules-actsk.md"},
+        "tags": ["ai-code-review"],
+    }
+    assert candidate_relevance_score(entry, "ai-code-review") > candidate_relevance_score(reference, "ai-code-review")
+
+
+def test_type_synonyms_do_not_crowd_out_query_subject():
+    features = analyze_query(
+        "project_rules；查询代码审查相关 Skill、Rules、规范或工作流；code review PR review checklist"
+    )
+    assert "review" in features["terms"]
+    assert "code" in features["terms"]
 
 
 def test_local_project_scope_is_current_workspace_exact_and_team_is_shared() -> None:

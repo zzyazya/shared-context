@@ -102,7 +102,7 @@ def test_mcp_tool_descriptions_use_single_formal_trigger() -> None:
     call_shape_start = checkpoint_description.index(
         "CALL SHAPE — assist_checkpoint.v6"
     )
-    assert "answer may depend on any governed project fact" in (
+    assert "call only when shared facts may help" in (
         checkpoint_description[:call_shape_start]
     )
     assert "status, progress, dependency, blocker" in (
@@ -111,9 +111,10 @@ def test_mcp_tool_descriptions_use_single_formal_trigger() -> None:
     assert "verification, or completion" in (
         checkpoint_description[:call_shape_start]
     )
-    assert "before any shell command, local workspace read, or Git action" in (
+    assert "Skip unrelated local development" in (
         checkpoint_description[:call_shape_start]
     )
+    assert "before drawing governed conclusions" in checkpoint_description[:call_shape_start]
     assert "before claiming governed context unavailable" in (
         checkpoint_description[:call_shape_start]
     )
@@ -403,7 +404,7 @@ def test_mcp_tool_descriptions_use_single_formal_trigger() -> None:
     assert "assist_checkpoint_tool is the sole normal Route 1-4 consumption entry" in (
         MCP_SERVER_INSTRUCTIONS
     )
-    assert "never substitute local evidence or direct Handbook tools" in (
+    assert "Never present local findings as that member's shared method" in (
         MCP_SERVER_INSTRUCTIONS
     )
     assert "broad focus for a topic and named only for an exact user-supplied card title" in (
@@ -642,6 +643,29 @@ def test_checkpoint_description_call_shape_is_a_valid_v6_request() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "dependency", ["shared_resources", "cross_window_history", "acceptance_boundary"]
+)
+def test_modifier_only_checkpoint_reports_actionable_error_before_sidecar(
+    monkeypatch: pytest.MonkeyPatch, dependency: str
+) -> None:
+    arguments = _checkpoint_call_shape()
+    arguments["semantic_admission"]["context_dependencies"] = [dependency]
+    arguments["task_understanding"]["goal"] = "PRIVATE_USER_QUERY_MUST_NOT_LEAK"
+    monkeypatch.setattr(
+        mcp_server, "sidecar",
+        lambda: pytest.fail("invalid semantic declaration must not reach Sidecar"),
+    )
+
+    with pytest.raises(ValueError, match="direct_domain_required") as captured:
+        call_mcp_tool("assist_checkpoint_tool", arguments)
+
+    assert "rules_skills_workflows_usage_guides_use_project_rules" in str(captured.value)
+    assert "correct_once_with_new_request_id" in str(captured.value)
+    assert "do_not_ask_user_to_choose_protocol_fields" in str(captured.value)
+    assert arguments["task_understanding"]["goal"] not in str(captured.value)
+
+
 @pytest.mark.parametrize("checkpoint_type", ("plan", "replan"))
 def test_checkpoint_schema_requires_verify_for_completion_claims(
     checkpoint_type: str,
@@ -694,7 +718,9 @@ def test_checkpoint_schema_rejects_verify_without_completion_claims() -> None:
             arguments,
         )
 
-    discovery_schema = tool_discovery_schemas()["assist_checkpoint_tool"]
+    discovery_schema = tool_schemas(
+        include_cross_field_conditions=True
+    )["assist_checkpoint_tool"]
     verify_branch = next(
         branch
         for branch in discovery_schema["anyOf"]
@@ -731,7 +757,9 @@ def test_checkpoint_schema_rejects_verify_capability_outside_verify(
 
     non_verify_branch = next(
         branch
-        for branch in tool_discovery_schemas()["assist_checkpoint_tool"]["anyOf"]
+        for branch in tool_schemas(include_cross_field_conditions=True)[
+            "assist_checkpoint_tool"
+        ]["anyOf"]
         if "enum" in branch["properties"]["checkpoint_type"]
     )
     capability_gate = non_verify_branch["properties"]["consumption_request"][
@@ -988,7 +1016,45 @@ def test_checkpoint_schema_error_reports_all_safe_corrections_at_once() -> None:
     )
     assert "no_shared_context" in message
     assert "provided_material_only" in message
+    assert "without_typed_evidence_use_known_evidence=[]" in message
+    assert "do_not_invent_selectors_or_digests" in message
+    assert "correct_once_do_not_repeat_unchanged_request" in message
     assert "private free-text" not in message
+
+
+def test_checkpoint_runtime_rejects_string_evidence_before_sidecar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    arguments = _checkpoint_call_shape()
+    arguments["known_evidence"] = [
+        "private free-text evidence one",
+        "private free-text evidence two",
+    ]
+    calls: list[dict[str, Any]] = []
+
+    class RecordingSidecar:
+        def assist_checkpoint(self, payload: dict[str, Any]) -> dict[str, Any]:
+            calls.append(payload)
+            return {"status": "ok"}
+
+    monkeypatch.setattr(mcp_server, "sidecar", RecordingSidecar)
+    server = build_mcp_server()
+
+    rejected = asyncio.run(server.call_tool("assist_checkpoint_tool", arguments))
+    assert rejected.is_error
+    message = rejected.content[0].text
+    assert "known_evidence.0:type:expected=object" in message
+    assert "known_evidence.1:type:expected=object" in message
+    assert "without_typed_evidence_use_known_evidence=[]" in message
+    assert "private free-text" not in message
+    assert calls == []
+    assert len(arguments["known_evidence"]) == 2
+
+    corrected = {**arguments, "known_evidence": []}
+    result = asyncio.run(server.call_tool("assist_checkpoint_tool", corrected))
+    assert json.loads(result.content[0].text)["status"] == "ok"
+    assert len(calls) == 1
+    assert calls[0]["known_evidence"] == []
 
 
 def test_checkpoint_schema_rejects_removed_user_constraints_field() -> None:
@@ -1577,11 +1643,12 @@ def test_mcp_uses_package_version_and_explicit_tool_schemas() -> None:
         "assist_checkpoint.v6"
     )
     assert "allOf" not in checkpoint_schema
-    assert len(checkpoint_schema["anyOf"]) == 2
+    assert "anyOf" not in checkpoint_schema
     full_checkpoint_schema = tool_schemas(
         include_cross_field_conditions=True
     )["assist_checkpoint_tool"]
     assert "allOf" in full_checkpoint_schema
+    assert len(full_checkpoint_schema["anyOf"]) == 2
     checkpoint_id_pattern = r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$"
     empty_or_checkpoint_id_pattern = (
         r"^(?:|[A-Za-z0-9][A-Za-z0-9._:-]{0,191})$"
@@ -1618,11 +1685,8 @@ def test_mcp_uses_package_version_and_explicit_tool_schemas() -> None:
     ]
     dependencies = semantic_admission["properties"]["context_dependencies"]
     assert dependencies["items"]["enum"] == [
-        "acceptance_boundary",
-        "cross_window_history",
         "design_history",
         "project_rules",
-        "shared_resources",
         "team_methods",
         "work_state",
     ]
@@ -1685,7 +1749,9 @@ def test_mcp_uses_package_version_and_explicit_tool_schemas() -> None:
     assert "teammate-shaped artifact/checklist generation uses generation" in (
         output_use["description"]
     )
-    mode_command = consumption_request["properties"]["mode_commands"]["items"]
+    mode_command = full_checkpoint_schema["properties"]["consumption_request"][
+        "properties"
+    ]["mode_commands"]["items"]
     assert mode_command["properties"]["mode_kind"]["enum"] == [
         "professional_lens"
     ]
@@ -2350,6 +2416,16 @@ def test_discovery_metadata_keeps_admission_delivery_verify_and_lens_rules() -> 
     assert "human conclusion, supporting facts, impact, and next step" in description
     assert "never dump raw payloads" in description
     assert "never the user's answer" in description
+    assert "Keep known_evidence=[]" in description
+    assert "correct the reported fields once" in description
+    assert "never repeat the unchanged invalid call" in description
+    assert "On assist_workspace_not_enabled, stop repeating" in description
+    assert "never auto-enable it" in description
+    evidence = schema["properties"]["known_evidence"]
+    assert evidence["items"]["type"] == "object"
+    assert "never strings" in evidence["description"]
+    for field in evidence["items"]["required"]:
+        assert field in evidence["description"]
     assert "Smallest independent enum set" in semantic[
         "context_dependencies"
     ]["description"]
@@ -2360,6 +2436,26 @@ def test_discovery_metadata_keeps_admission_delivery_verify_and_lens_rules() -> 
     assert "Fresh check without Ticket" in schema["properties"][
         "completion_claims"
     ]["description"]
+
+
+def test_assist_descriptions_preserve_normal_development_when_shared_context_fails() -> None:
+    descriptions = (
+        MCP_SERVER_INSTRUCTIONS,
+        tool_descriptions()["assist_checkpoint_tool"],
+        tool_discovery_descriptions()["assist_checkpoint_tool"],
+    )
+    for description in descriptions:
+        assert "Shared context is not a development approval gate" in description
+        assert "no match, error, timeout or workspace-not-enabled" in description
+        assert (
+            "continue already-authorized local reading, coding and testing without asking again"
+            in description
+        )
+        assert "never invent missing shared facts or formal completion" in description.lower()
+        assert "before any shell command, local workspace read, or Git action" not in description
+    assert "Ordinary local development does not require an Assist completion check" in (
+        MCP_SERVER_INSTRUCTIONS
+    )
 
 
 def test_tool_annotations_are_conservative_complete_and_advertised() -> None:
@@ -2428,7 +2524,8 @@ def test_mcp_process_reuses_one_sidecar_composition_root(
     created: list[object] = []
 
     class FakeSidecar:
-        pass
+        def refresh_identity_binding(self) -> None:
+            return None
 
     def build_sidecar(*_args: object) -> FakeSidecar:
         time.sleep(0.02)
@@ -2539,7 +2636,7 @@ def test_explicit_checkpoint_uses_enabled_workspace_record_as_authority(
         "context_needs": [],
         "semantic_admission": {
             "trigger_source": "agent_window",
-            "context_dependencies": ["shared_resources"],
+            "context_dependencies": ["project_rules"],
             "explicit_context_vetoes": [],
         },
         "consumption_request": {
@@ -2669,6 +2766,9 @@ def test_explicit_checkpoint_uses_enabled_workspace_record_as_authority(
     )
     assert not_enabled["status"] == "invalid_request"
     assert not_enabled["reason"] == "assist_workspace_not_enabled"
+    direction = not_enabled["interaction_guidance"]["recommended_direction"]
+    assert "不要对同一工作区重复" in direction
+    assert "不要自动启用" in direction
     for rejected in (mismatch, project_mismatch, not_enabled):
         assert rejected["schema"] == "assist_checkpoint_result.v5"
         assert rejected["interaction_guidance"]["schema"] == (

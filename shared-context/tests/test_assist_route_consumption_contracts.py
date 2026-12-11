@@ -4934,3 +4934,115 @@ def test_conflict_view_that_exceeds_context_budget_fails_closed_without_state_ad
     assert guidance.delivery_intent == "ask"
     assert "提高 max_context_tokens 后重试" in guidance.agent_instruction
     assert "盲选" in guidance.agent_instruction
+
+
+@pytest.mark.parametrize("watch_delta", [False, True])
+def test_explanation_discovers_authorized_other_workspace_document_as_reference(
+    watch_delta: bool,
+) -> None:
+    recall = RecallRecorder((_project_candidate(workspace_id="workspace_source"),))
+    exact = ExactRecorder()
+    decision = ConsumptionKernel(_ports(recall, exact)).evaluate(
+        _declaration(
+            "cross_workspace_explanation",
+            context_needs=("project_rules",),
+            capabilities=("explain", "watch_delta") if watch_delta else ("explain",),
+            checkpoint_type="replan" if watch_delta else "plan",
+            goal="Explain the shared plugin introduction and usage guide",
+        ),
+        _aggregate(),
+    )
+    assert [request.scope for request in recall.requests] == ["all"]
+    assert len(exact.calls) == 1
+    assert len(decision.envelopes) == 1
+    assert decision.new_bindings[0].usage_role == "reference"
+    assert decision.new_bindings[0].covered_context_types == ()
+    payload = decision.envelopes[0].payload
+    assert payload.claims[0].role == "reference"
+    assert "其他工作区" in payload.claims[0].boundaries[0]
+    assert payload.action_guidance == ()
+    assert not any(mode.mode_kind == "project_context_guard" for mode in decision.modes)
+
+
+@pytest.mark.parametrize("restored_reference", [False, True])
+def test_other_workspace_reference_never_becomes_current_project_rule(
+    restored_reference: bool,
+) -> None:
+    recall = RecallRecorder(
+        () if restored_reference else (_project_candidate(workspace_id="workspace_source"),)
+    )
+    exact = ExactRecorder()
+    aggregate = _aggregate()
+    if restored_reference:
+        binding = _project_binding("cross_workspace_reference")
+        aggregate = _with_binding(EvidenceBinding(**{
+            **binding.__dict__, "usage_role": "reference", "covered_context_types": (),
+        }))
+    decision = ConsumptionKernel(_ports(recall, exact)).evaluate(
+        _declaration(
+            "cross_workspace_implementation",
+            context_needs=("project_rules",),
+            checkpoint_type="replan" if restored_reference else "plan",
+        ),
+        aggregate,
+    )
+    assert [request.scope for request in recall.requests] == ["workspace"]
+    assert exact.calls == []
+    assert decision.envelopes == ()
+    assert any(
+        item["reason"] == "cross_workspace_reference_not_current_rule"
+        for item in decision.skipped
+    )
+
+
+def test_cross_workspace_explanation_still_requires_authorized_exact_read() -> None:
+    exact = ExactRecorder(
+        lambda _call: {"status": "forbidden", "reason": "scope_permission_denied"}
+    )
+    decision = ConsumptionKernel(
+        _ports(RecallRecorder((_project_candidate(workspace_id="workspace_source"),)), exact)
+    ).evaluate(
+        _declaration(
+            "cross_workspace_denied",
+            context_needs=("project_rules",),
+            capabilities=("explain",),
+        ),
+        _aggregate(),
+    )
+    assert decision.envelopes == ()
+    assert decision.new_bindings == ()
+
+
+def test_project_context_reads_subject_match_before_generic_skill_index():
+    candidates = tuple(
+        _project_candidate(
+            resource_id=resource_id,
+            title=title,
+            summary=summary,
+            exact_selector={"resource_id": resource_id, "revision": 1},
+        )
+        for resource_id, title, summary in (
+            ("directory", "CodeMaker Skills", "项目共享的 Skill、Rules 和工作流索引。"),
+            ("tgd", "TGD Rule 规范", "生成 TGD Rule 的规则。"),
+            ("review", "AI 代码评审", "评审代码改动，按系统规则检查代码。"),
+        )
+    )
+    exact = ExactRecorder()
+    decision = ConsumptionKernel(
+        _ports(RecallRecorder(candidates), exact)
+    ).evaluate(
+        _declaration(
+            "natural_review_query",
+            goal="查询项目共享里面有没有代码审查的skill或者rules",
+            context_needs=("project_rules", "代码审查相关技能、代码评审规则和工作流"),
+            capabilities=("explain",),
+        ),
+        _aggregate(),
+    )
+    assert exact.calls[0]["resource_id"] == "review"
+    assert len(exact.calls) == 2
+    assert any(
+        "不能据此断言共享库中不存在其他匹配资料" in boundary
+        for envelope in decision.envelopes
+        for boundary in envelope.must_not_claim
+    )

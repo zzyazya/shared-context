@@ -75,7 +75,7 @@ def test_codex_user_prompt_injects_one_fixed_local_contract_without_sidecar(
     assert "not a business mutation" in ordinary_contract
     assert "self-contained, general, mechanical, local-only" in ordinary_contract
     assert "Do not call once per tool step" in ordinary_contract
-    assert "reuse the task ticket and use watch_delta" in ordinary_contract
+    assert "Reuse the task ticket and use watch_delta" in ordinary_contract
     assert "compare only distinct alternatives/objects" in ordinary_contract
     assert "quote this contract or narrate the process" in ordinary_contract
     for result in (ordinary, explicit):
@@ -104,7 +104,7 @@ def test_business_read_only_constraint_is_not_a_shared_context_veto(
     assert result["admission_state"] == "cold"
     assert result["admission_reason"] == "no_shared_context_signal"
     assert "status read" in contract
-    assert "Only an explicit veto of shared context" in contract
+    assert "Explicit context/tool vetoes win" in contract
 
 
 def test_high_confidence_work_state_uses_compact_must_call_contract(
@@ -124,8 +124,11 @@ def test_high_confidence_work_state_uses_compact_must_call_contract(
     contract = _additional_context(result)
     assert result["semantic_hint"] == "work_state"
     assert "PRIORITY: MUST_CALL_ASSIST_FIRST" in contract
-    assert "The first tool call MUST be assist_checkpoint_tool" in contract
-    assert "do not use shell, file, Git" in contract
+    assert "For the governed question, the first tool call" in contract
+    assert "MUST be assist_checkpoint_tool" in contract
+    assert "only for a confirmed governed question" in contract
+    assert "This local hint does not establish relevance" in contract
+    assert "do not use local evidence as shared authority" in contract
     assert "READ-ONLY STATUS" in contract
     assert "use plan without a Ticket, or replan+watch_delta" in contract
     assert "completion_claims=[]" in contract
@@ -173,9 +176,39 @@ def test_named_teammate_shared_knowledge_requires_checkpoint_before_local_eviden
     contract = _additional_context(result)
     assert "names a concrete teammate" in contract
     assert "first tool/action MUST be assist_checkpoint_tool" in contract
-    assert "workspace, or use local notes, fixtures, caches" in contract
-    assert "never fall back to local evidence" in contract
+    assert "for that shared question" in contract
+    assert "Never present local findings as missing shared authority" in contract
     assert result["endpoint_source"] == "not_contacted"
+
+
+@pytest.mark.parametrize("high_confidence", (False, True))
+def test_hook_contract_keeps_authorized_development_independent_of_shared_lookup(
+    tmp_path: Path,
+    high_confidence: bool,
+) -> None:
+    prompt = (
+        "Current Head 当前工作包的正式状态、依赖和验收缺口是什么？"
+        if high_confidence
+        else "读取本地接口和配置，排查并修复报错，然后运行测试"
+    )
+    result = _dispatch(
+        tmp_path,
+        agent="codex",
+        event="UserPromptSubmit",
+        prompt=prompt,
+    )
+    contract = _additional_context(result)
+
+    assert "complete conversation" in contract
+    assert "unrelated" in contract.lower()
+    assert "development approval gate" in contract
+    assert "no match, error, timeout or workspace-not-enabled" in contract
+    assert "already-authorized local reading, coding and testing without asking again" in contract
+    assert "required shared-fact gap" in contract
+    assert "never fall back to local evidence" not in contract
+    assert "stop with the bounded gap" not in contract
+    assert result["endpoint_source"] == "not_contacted"
+    assert not (tmp_path / "home" / "workspaces.json").exists()
 
 
 def test_hard_veto_and_paused_window_are_pure_no_ops_until_explicit_resume(
