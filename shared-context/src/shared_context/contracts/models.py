@@ -31,6 +31,7 @@ class Identity:
     team_id: str = "default-team"
     created_at: str = field(default_factory=now_iso)
     updated_at: str = field(default_factory=now_iso)
+    job_title: str = ""
 
 
 @dataclass

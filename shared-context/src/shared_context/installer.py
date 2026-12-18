@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import tempfile
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
+from .codemaker_plugin import codemaker_plugin_source
 from .contracts.config import ensure_local_config, public_config
 from .contracts.paths import ContextPaths
 from .mcp.surface import MCP_SURFACE_CONSUMER, MCP_SURFACE_ENV
@@ -21,6 +24,11 @@ SHARED_CONTEXT_MCP_END = "# END shared-context MCP"
 SHARED_CONTEXT_MCP_MODULE = "shared_context.mcp.server"
 SHARED_CONTEXT_HOOK_MODULE = "shared_context.hook_adapter"
 SHARED_CONTEXT_HOOK_TIMEOUT_SECONDS = 2
+ANTIGRAVITY_HOOK_EVENTS = ("PreInvocation", "Stop")
+CODEMAKER_HOOK_FILENAME = "shared-context-hook.mjs"
+CODEMAKER_HOOK_MARKER = "sharedContextCodemaker"
+MANAGED_AGENT_LAUNCHER = "shared-context-launcher.py"
+FROZEN_AGENT_NAMES = {"shared-context-client", "shared-context-client.exe"}
 CODEX_ADDITIONAL_CONTEXT_LIMIT = 1600
 AGENT_CONFIG_BACKUP_LIMIT = 5
 
@@ -83,6 +91,14 @@ def cursor_mcp_config_path(home: Path | None = None) -> Path:
 def codex_mcp_config_path(home: Path | None = None) -> Path:
     root = home or Path.home()
     return root / ".codex" / "config.toml"
+
+
+def antigravity_mcp_config_path(home: Path | None = None) -> Path:
+    return (home or Path.home()) / ".gemini" / "config" / "mcp_config.json"
+
+
+def codemaker_mcp_config_path(home: Path | None = None) -> Path:
+    return (home or Path.home()) / ".config" / "codemaker" / "codemaker.jsonc"
 
 
 def cursor_hooks_config_path(home: Path | None = None) -> Path:
@@ -480,6 +496,271 @@ def install_claude_code_mcp(
     }
 
 
+def unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON object key")
+        result[key] = value
+    return result
+
+
+def editable_json_number(token: str) -> float:
+    number = float(token)
+    if not math.isfinite(number) or Decimal(token) != Decimal(str(number)):
+        raise ValueError("JSON number cannot be rewritten without loss")
+    return number
+
+
+def read_editable_agent_json(path: Path) -> dict[str, Any]:
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return {}
+    data = json.loads(
+        text,
+        object_pairs_hook=unique_json_object,
+        parse_float=editable_json_number,
+        parse_constant=editable_json_number,
+    )
+    if not isinstance(data, dict):
+        raise ValueError("JSON root must be an object")
+    return data
+
+
+def plan_owned_json_entry(
+    path: Path,
+    target: str,
+    section: str | None,
+    replacement: dict[str, Any] | None,
+    owns: Callable[[Any], bool],
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    installing = replacement is not None
+    result = {
+        "status": "ok",
+        "target": target,
+        "config_path": str(path),
+        "backup_path": None,
+        ("changed" if installing else "removed"): False,
+    }
+    try:
+        data = read_editable_agent_json(path)
+        entries = data.get(section, {}) if section else data
+        if not isinstance(entries, dict):
+            raise ValueError(f"{section} must be an object")
+    except (OSError, ValueError, InvalidOperation, RecursionError) as exc:
+        result.update(
+            status="config_not_editable",
+            reason=f"Expected safely rewritable strict JSON: {exc}",
+        )
+        return result, None
+
+    name = SHARED_CONTEXT_MCP_NAME
+    if name in entries and not owns(entries[name]):
+        if installing:
+            result.update(status="entry_not_owned", reason=f"{name} is already registered")
+        else:
+            result["unowned_entry_preserved"] = True
+        return result, None
+    if section:
+        result["preserved_servers"] = sorted(key for key in entries if key != name)
+    if installing:
+        result["upserted"] = name
+        if entries.get(name) == replacement:
+            return result, None
+        entries[name] = replacement
+        if section:
+            data[section] = entries
+    elif name in entries:
+        del entries[name]
+    else:
+        return result, None
+    return result, data
+
+
+def apply_owned_json_edit(
+    edit: tuple[dict[str, Any], dict[str, Any] | None],
+) -> dict[str, Any]:
+    result, data = edit
+    if data is not None:
+        path = Path(result["config_path"])
+        try:
+            content = json.dumps(data, ensure_ascii=True, indent=2) + "\n"
+            changed, backup = write_agent_config(path, content)
+        except (OSError, ValueError, RecursionError) as exc:
+            return {**result, "status": "config_write_failed", "reason": str(exc)}
+        result["changed" if "changed" in result else "removed"] = changed
+        result["backup_path"] = backup
+    elif result["status"] == "ok" and "upserted" in result:
+        prune_agent_config_backups(Path(result["config_path"]))
+    return result
+
+
+def is_shared_context_mcp_launch(command: Any, environment: Any) -> bool:
+    if not isinstance(command, list) or not command or not all(isinstance(arg, str) for arg in command):
+        return False
+    if command[1:] == ["-m", SHARED_CONTEXT_MCP_MODULE]:
+        return True
+    return (
+        len(command) in {2, 3}
+        and command[-1] == "mcp"
+        and isinstance(environment, dict)
+        and environment.get(MCP_SURFACE_ENV) == MCP_SURFACE_CONSUMER
+        and all(
+            isinstance(environment.get(key), str)
+            for key in (
+                "SHARED_CONTEXT_HOME",
+                "SHARED_CONTEXT_TEAM_HOME",
+                "SHARED_CONTEXT_ENV_FILE",
+                "SHARED_CONTEXT_TEAM_ENV_FILE",
+            )
+        )
+    )
+
+
+def is_antigravity_mcp_entry(entry: Any) -> bool:
+    return (
+        isinstance(entry, dict)
+        and isinstance(entry.get("args"), list)
+        and is_shared_context_mcp_launch(
+            [entry.get("command"), *entry["args"]], entry.get("env")
+        )
+    )
+
+
+def is_codemaker_mcp_entry(entry: Any) -> bool:
+    return (
+        isinstance(entry, dict)
+        and entry.get("type") == "local"
+        and is_shared_context_mcp_launch(entry.get("command"), entry.get("environment"))
+    )
+
+
+def is_antigravity_hook_entry(entry: Any) -> bool:
+    if not isinstance(entry, dict) or "Stop" not in entry or set(entry) - set(ANTIGRAVITY_HOOK_EVENTS):
+        return False
+    return all(is_antigravity_hook_handler(event, handlers) for event, handlers in entry.items())
+
+
+def is_antigravity_hook_handler(event: str, handlers: Any) -> bool:
+    if not isinstance(handlers, list) or len(handlers) != 1:
+        return False
+    handler = handlers[0]
+    if not isinstance(handler, dict) or set(handler) != {"type", "command", "timeout"}:
+        return False
+    command = handler["command"]
+    if handler["type"] != "command" or not isinstance(command, str):
+        return False
+    argument = r'(?:"[^"]+"|[^\s"]+)'
+    suffix = rf" --agent antigravity --event {re.escape(event)} --home {argument}"
+    if re.fullmatch(rf"{argument} -m {re.escape(SHARED_CONTEXT_HOOK_MODULE)}{suffix}", command):
+        return True
+    binary = re.fullmatch(rf"({argument})(?: ({argument}))? hook{suffix}", command)
+    if not binary:
+        return False
+    executable, launcher = binary.groups()
+    if launcher:
+        launcher_name = Path(launcher.strip('"')).name
+        configured = os.environ.get("SHARED_CONTEXT_MANAGED_LAUNCHER", "").strip()
+        return launcher_name == MANAGED_AGENT_LAUNCHER or launcher.strip('"') == configured
+    return Path(executable.strip('"')).name in FROZEN_AGENT_NAMES
+
+
+def install_antigravity_mcp(
+    config_path: Path | None = None,
+    agent_home: Path | None = None,
+    shared_home: Path | None = None,
+    team_home: Path | None = None,
+) -> dict[str, Any]:
+    path = config_path or antigravity_mcp_config_path(agent_home)
+    hooks_path = path.with_name("hooks.json")
+    if path.resolve() == hooks_path.resolve():
+        return {
+            "status": "config_not_editable",
+            "target": "antigravity",
+            "config_path": str(path),
+            "reason": "MCP config and hooks.json must be separate files",
+        }
+    server = shared_context_mcp_server(shared_home, team_home)
+    server.pop("type")
+    mcp_edit = plan_owned_json_entry(
+        path, "antigravity", "mcpServers", server, is_antigravity_mcp_entry
+    )
+    if mcp_edit[0]["status"] != "ok":
+        return mcp_edit[0]
+    hook = {
+        event: [{
+            "type": "command",
+            "command": shared_context_hook_command("antigravity", event, shared_home),
+            "timeout": SHARED_CONTEXT_HOOK_TIMEOUT_SECONDS,
+        }]
+        for event in ANTIGRAVITY_HOOK_EVENTS
+    }
+    hooks_edit = plan_owned_json_entry(
+        hooks_path, "antigravity-hooks", None, hook, is_antigravity_hook_entry
+    )
+    if hooks_edit[0]["status"] != "ok":
+        return {**mcp_edit[0], "status": hooks_edit[0]["status"], "hooks": hooks_edit[0]}
+
+    result = apply_owned_json_edit(mcp_edit)
+    if result["status"] == "ok":
+        hooks = apply_owned_json_edit(hooks_edit)
+        result["hooks"] = {
+            **hooks,
+            "scope": "user",
+            "registered_events": list(ANTIGRAVITY_HOOK_EVENTS) if hooks["status"] == "ok" else [],
+        }
+        result["status"] = hooks["status"]
+    return result
+
+
+def install_codemaker_mcp(
+    config_path: Path | None = None,
+    agent_home: Path | None = None,
+    shared_home: Path | None = None,
+    team_home: Path | None = None,
+) -> dict[str, Any]:
+    path = config_path or codemaker_mcp_config_path(agent_home)
+    server = {
+        "type": "local",
+        "command": agent_command(SHARED_CONTEXT_MCP_MODULE),
+        "environment": shared_context_mcp_env(shared_home, team_home),
+    }
+    result, data = plan_owned_json_entry(path, "codemaker", "mcp", server, is_codemaker_mcp_entry)
+    if result["status"] != "ok":
+        return result
+    asset_path = path.with_name(CODEMAKER_HOOK_FILENAME)
+    try:
+        if path.resolve() == asset_path.resolve():
+            raise ValueError("CodeMaker config and plugin must be separate files")
+        if asset_path.is_symlink() or (
+            asset_path.exists()
+            and CODEMAKER_HOOK_MARKER not in asset_path.read_text(encoding="utf-8")
+        ):
+            raise ValueError("CodeMaker plugin path is already occupied")
+        current = read_editable_agent_json(path) if data is None else data
+        plugins = current.get("plugin", [])
+        if not isinstance(plugins, list):
+            raise ValueError("CodeMaker plugin list must be an array")
+        asset_uri = asset_path.resolve().as_uri()
+        if asset_uri not in plugins:
+            current["plugin"] = [*plugins, asset_uri]
+            data = current
+        plugin_changed, _ = write_agent_config(
+            asset_path,
+            codemaker_plugin_source(agent_command(SHARED_CONTEXT_HOOK_MODULE), ContextPaths(shared_home).root),
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        return {**result, "status": "hook_config_not_editable", "reason": str(exc)}
+    result = apply_owned_json_edit((result, data))
+    result["hooks"] = {
+        "plugin_path": str(asset_path),
+        "changed": plugin_changed,
+        "registered_events": ["chat.message", "session.idle"] if result["status"] == "ok" else [],
+    }
+    return result
+
+
 def install_cursor_hooks(
     config_path: Path | None = None,
     agent_home: Path | None = None,
@@ -731,6 +1012,86 @@ def uninstall_claude_code_hooks(config_path: Path | None = None, agent_home: Pat
     return uninstall_nested_hook_config(path, "claude-code-hooks")
 
 
+def uninstall_antigravity_mcp(
+    config_path: Path | None = None, agent_home: Path | None = None,
+    *, managed_launcher: Path | None = None,
+) -> dict[str, Any]:
+    path = config_path or antigravity_mcp_config_path(agent_home)
+
+    def owned(entry: Any) -> bool:
+        return is_antigravity_mcp_entry(entry) and (
+            managed_launcher is None or entry["args"] == [str(managed_launcher), "mcp"]
+        )
+
+    return apply_owned_json_edit(
+        plan_owned_json_entry(path, "antigravity", "mcpServers", None, owned)
+    )
+
+
+def uninstall_antigravity_hooks(
+    config_path: Path | None = None, agent_home: Path | None = None,
+    *, managed_launcher: Path | None = None,
+) -> dict[str, Any]:
+    path = (config_path or antigravity_mcp_config_path(agent_home)).with_name("hooks.json")
+
+    def owned(entry: Any) -> bool:
+        if not is_antigravity_hook_entry(entry):
+            return False
+        if managed_launcher is None:
+            return True
+        launch = subprocess.list2cmdline([str(managed_launcher), "hook", "--agent", "antigravity"])
+        return all(f" {launch} " in handlers[0]["command"] for handlers in entry.values())
+
+    return apply_owned_json_edit(
+        plan_owned_json_entry(path, "antigravity-hooks", None, None, owned)
+    )
+
+
+def uninstall_codemaker_mcp(
+    config_path: Path | None = None, agent_home: Path | None = None,
+    *, managed_launcher: Path | None = None,
+) -> dict[str, Any]:
+    path = config_path or codemaker_mcp_config_path(agent_home)
+
+    def owned(entry: Any) -> bool:
+        return is_codemaker_mcp_entry(entry) and (
+            managed_launcher is None or entry["command"][1:] == [str(managed_launcher), "mcp"]
+        )
+
+    result, data = plan_owned_json_entry(path, "codemaker", "mcp", None, owned)
+    if result["status"] != "ok" or not path.exists():
+        return result
+    asset_path = path.with_name(CODEMAKER_HOOK_FILENAME)
+    try:
+        asset_owned = False
+        if not asset_path.is_symlink() and asset_path.is_file():
+            source = asset_path.read_text(encoding="utf-8")
+            asset_owned = CODEMAKER_HOOK_MARKER in source
+            if asset_owned and managed_launcher is not None:
+                first_line = source.splitlines()[0]
+                launch = json.loads(first_line.removeprefix("const launchCommand = ").removesuffix(";"))
+                asset_owned = isinstance(launch, list) and launch[1:] == [str(managed_launcher), "hook"]
+        if not asset_owned:
+            return apply_owned_json_edit((result, data))
+        current = read_editable_agent_json(path) if data is None else data
+        plugins = current.get("plugin", [])
+        asset_uri = asset_path.resolve().as_uri()
+        if isinstance(plugins, list) and asset_uri in plugins:
+            kept = [plugin for plugin in plugins if plugin != asset_uri]
+            if kept:
+                current["plugin"] = kept
+            else:
+                del current["plugin"]
+            data = current
+        result = apply_owned_json_edit((result, data))
+        if result["status"] == "ok":
+            asset_path.unlink()
+            result["hooks"] = {"plugin_path": str(asset_path), "removed": True}
+        return result
+    except (OSError, ValueError, RuntimeError) as exc:
+        return {**result, "status": "hook_config_not_editable", "reason": str(exc)}
+
+
 def uninstall_nested_hook_config(path: Path, target: str) -> dict[str, Any]:
     if not path.exists():
         return {"status": "ok", "target": target, "config_path": str(path), "removed": False, "backup_path": None}
@@ -812,9 +1173,12 @@ def uninstall_agent_mcp_for_workspaces(
         uninstall_cursor_hooks(agent_home=agent_home),
         uninstall_codex_hooks(agent_home=agent_home),
         uninstall_claude_code_hooks(agent_home=agent_home),
+        uninstall_antigravity_mcp(agent_home=agent_home),
+        uninstall_antigravity_hooks(agent_home=agent_home),
+        uninstall_codemaker_mcp(agent_home=agent_home),
     ]
     return {
-        "status": "ok",
+        "status": "ok" if all(item["status"] == "ok" for item in results) else "mcp_cleanup_incomplete",
         "target": "all",
         "workspace_paths": [str(workspace) for workspace in workspaces],
         "results": results,

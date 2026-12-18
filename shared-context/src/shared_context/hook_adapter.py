@@ -5,9 +5,15 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 
 from .agent_identity import canonical_agent_name
-from .hook_admission import classify_hook
+from .conversation_hook_transport import (
+    conversation_hook_observation,
+    forward_conversation_hook,
+    valid_native_id,
+)
+from .hook_admission import claim_conversation_instruction, classify_hook
 from .hook_wire import (
     MAX_HOOK_NATIVE_PAYLOAD_BYTES,
     canonical_hook_event,
@@ -61,6 +67,12 @@ HIGH_CONFIDENCE_WORK_STATE_CONTRACT = (
     "completion; disclose only the required shared-fact gap. "
     "After it returns, answer in human language and hide internal fields, IDs, "
     "selectors, hashes, and plugin narration."
+)
+ANTIGRAVITY_INSTRUCTION_REVISION = "antigravity_semantic_admission.v1"
+ANTIGRAVITY_INSTRUCTION = (
+    LOCAL_SEMANTIC_ADMISSION_CONTRACT
+    + "\nApply this guidance to later turns in the same conversation. If the user "
+    "pauses shared-context, keep it paused until an explicit request to use it again."
 )
 
 
@@ -147,20 +159,44 @@ def dispatch_hook(
     started = time.monotonic()
     agent = canonical_agent_name(agent_name)
     lifecycle = hook_lifecycle(agent, native_hook_event)
-    admission = classify_hook(
-        agent_name=agent,
-        native_hook_event=native_hook_event,
-        native_payload=native_payload,
-        workspace_path=workspace_path,
-        home=shared_context_home(home),
+    runtime_home = shared_context_home(home)
+    if agent == "antigravity" and canonical_hook_event(native_hook_event) == "preinvocation":
+        host_output, admission_state, admission_reason = antigravity_pre_invocation(
+            native_payload, workspace_path, runtime_home,
+        )
+        semantic_hint = "none"
+    else:
+        admission = classify_hook(
+            agent_name=agent,
+            native_hook_event=native_hook_event,
+            native_payload=native_payload,
+            workspace_path=workspace_path,
+            home=runtime_home,
+        )
+        admission_state = admission.state
+        admission_reason = admission.reason
+        semantic_hint = admission.semantic_hint
+        host_output = local_gate_output(
+            agent,
+            native_hook_event,
+            admission_state=admission_state,
+            semantic_hint=semantic_hint,
+        )
+    observation_result = "not_applicable"
+    observation = conversation_hook_observation(
+        agent, native_hook_event, native_payload, workspace_path,
     )
-    host_output = local_gate_output(
-        agent,
-        native_hook_event,
-        admission_state=admission.state,
-        semantic_hint=admission.semantic_hint,
-    )
-    contract_injected = "hookSpecificOutput" in host_output
+    if observation is not None:
+        workspace, fields = observation
+        observation_result = forward_conversation_hook(
+            home=runtime_home,
+            agent=agent,
+            event=native_hook_event,
+            lifecycle=lifecycle,
+            workspace=workspace,
+            payload=fields,
+        )
+    contract_injected = "hookSpecificOutput" in host_output or "injectSteps" in host_output
     return {
         "schema": "assist_hook_client_result.v1",
         "status": (
@@ -173,16 +209,52 @@ def dispatch_hook(
             if contract_injected
             else "local_gate_no_op"
         ),
-        "endpoint_source": "not_contacted",
+        "endpoint_source": "local_sidecar" if observation is not None else "not_contacted",
+        **({"observation_delivery": observation_result} if observation is not None else {}),
         "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
         "error_type": "",
         "error": "",
         "payload_keys": sorted(str(key) for key in native_payload),
         "raw_text_included": False,
-        "admission_state": admission.state,
-        "admission_reason": admission.reason,
-        "semantic_hint": admission.semantic_hint,
+        "admission_state": admission_state,
+        "admission_reason": admission_reason,
+        "semantic_hint": semantic_hint,
     }
+
+
+def antigravity_pre_invocation(
+    payload: dict[str, object], workspace_path: str, home: str,
+) -> tuple[dict[str, object], str, str]:
+    invocation = payload.get("invocationNum")
+    conversation = payload.get("conversationId")
+    root = payload.get("rootConversationId")
+    workspace = workspace_path or payload.get("cwd")
+    prompt = payload.get("lastUserInput")
+    if (
+        type(invocation) is not int or invocation != 0
+        or not valid_native_id(conversation)
+        or (root and root != conversation)
+        or not isinstance(workspace, str) or not Path(workspace).is_absolute()
+        or not isinstance(prompt, str) or not prompt.strip()
+    ):
+        return {}, "cold", "antigravity_pre_invocation_not_admitted"
+
+    admission = classify_hook(
+        agent_name="antigravity",
+        native_hook_event="PreInvocation",
+        native_payload={"conversationId": conversation, "prompt": prompt},
+        workspace_path=workspace,
+        home=home,
+    )
+    if admission.state == "paused":
+        return {}, admission.state, admission.reason
+    if not claim_conversation_instruction(home, admission.window_key, ANTIGRAVITY_INSTRUCTION_REVISION):
+        return {}, admission.state, "antigravity_instruction_not_claimed"
+    return {
+        "injectSteps": [{
+            "systemMessage": {"systemMessage": ANTIGRAVITY_INSTRUCTION},
+        }],
+    }, admission.state, admission.reason
 
 
 def shared_context_home(explicit_home: str = "") -> str:
@@ -234,6 +306,8 @@ def fallback_hook_output(
     agent_name: str,
     native_hook_event: str,
 ) -> dict[str, object]:
+    if canonical_agent_name(agent_name) == "antigravity":
+        return {}
     try:
         lifecycle = hook_lifecycle(agent_name, native_hook_event)
     except ValueError:

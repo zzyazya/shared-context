@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import math
 import time
 import re
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.error import HTTPError, URLError
 
+from ..agent_identity import canonical_agent_name
 from ..contracts.audit import AuditLog
 from ..contracts.auth import AuthManager
 from ..contracts.broker_runtime import (
@@ -49,6 +51,9 @@ from ..contracts.generated_read import (
     validate_canonical_generated_exact_read_response,
 )
 from ..contracts.handbook import validate_user_handbook_read_selector
+from ..contracts.identity import USER_ID_BODY, USER_ID_FORMAT, USER_ID_PATTERN, normalize_user_id
+from ..contracts.work_intent import normalize_recipients, work_intent_id
+from ..contracts.work_media import MEDIA_MAX_BYTES, MEDIA_TOTAL_BYTES, MEDIA_TYPES, receive_media, validate_media_id
 from ..contracts.query import (
     bounded_search_query_terms,
     validate_search_query,
@@ -96,11 +101,12 @@ from ..contracts.selectors import (
 )
 from ..contracts.serde import manifest_from_dict
 from .pack import build_context_pack
-from ..contracts.policy import PolicyError, PolicyGate
+from ..contracts.policy import PolicyError, PolicyGate, is_blocked
 from ..contracts.risk import blocks_full_read_for_risks, blocks_snapshot_for_risks, central_risk_flags, requires_confirmation_for_risks, risk_reason
 from .recommendation import RecommendationEngine
 from .search_cache import CentralSearchResultCache
 from .source_reader import (
+    MAX_PROGRESSIVE_SOURCE_BYTES,
     SourceTextSnapshot,
     discover_context_inventory,
     progressive_line_page,
@@ -159,6 +165,7 @@ from .user_handbook import (
     build_handbook_interpretation,
     handbook_consumption_clarifications,
 )
+from .work_intent import WorkIntentService
 from .lease_heartbeat import LeaseLostError, lease_heartbeat
 from .llm_budget import (
     LLMDeadlineExceeded,
@@ -343,6 +350,7 @@ class LocalSidecar:
         self.team = HttpTeamBrokerClient(central_url, central_token) if central_url else DisabledTeamClient()
         self.owner_endpoint_url = owner_endpoint_url(self.runtime_config, central_url)
         self.owner_endpoint_token = owner_endpoint_token(self.runtime_config)
+        self._member_profile_synced: tuple[str, str] | None = None
         if central_url and not self.owner_endpoint_token:
             from ..service_manager import configure_service_token
 
@@ -380,6 +388,7 @@ class LocalSidecar:
             storage_plane="local_replica",
         )
         self.user_distillation_store = UserDistillationStore(self.paths)
+        self.work_intents = WorkIntentService(self.paths)
         self.local_user_handbook = LocalUserHandbookIndex(
             self.paths,
             cards=self.user_distillation_store,
@@ -1100,7 +1109,7 @@ class LocalSidecar:
                 "requires_user_confirmation": False,
                 "identity": identity_payload(identity),
                 "workspace": probe,
-                "ai_message": "用户此前选择不启用该工作区；除非再次明确输入 @shared-context setup，否则不要打扰。",
+                "ai_message": "用户此前选择暂不共享该项目。等用户再次明确请求「共享当前项目」后再继续。",
                 "allowed_next_actions": ["do_nothing", "setup_workspace_on_explicit_request"],
             }
         if identity is None and not user_id_hint:
@@ -1109,7 +1118,7 @@ class LocalSidecar:
                 "requires_user_confirmation": False,
                 "identity": {"exists": False, "user_id": None, "recommended_user_id": None},
                 "workspace": probe,
-                "ai_message": "shared-context 尚未初始化身份。请询问用户要使用的 user_id 后再调用 setup_workspace。user_id 必须为 gz 加 4 位数字，例如 gz1270。",
+                "ai_message": f"请收集成员编号（{USER_ID_FORMAT}）、姓名和岗位，再调用 setup_workspace。姓名和岗位可以稍后补充。",
                 "allowed_next_actions": ["ask_user_id"],
                 "agent_setup_flow": agent_setup_flow(probe, identity, user_id_hint=user_id_hint),
             }
@@ -1128,9 +1137,9 @@ class LocalSidecar:
             required_steps.append("register_identity")
         if workspace is None or not workspace.enabled:
             required_steps.append("enable_workspace")
-        message = "检测到当前目录可作为 shared-context 工作区，但尚未完成启用。"
+        message = "当前目录尚未接入 shared-context，可以使用「共享当前项目」完成接入。"
         if containing:
-            message = "当前目录位于已启用上层工作区内；请确认是否按当前 Agent 打开的目录单独启用。"
+            message = "当前目录位于已接入的上层工作区内。请确认是否单独共享当前 Agent 打开的目录。"
         return {
             "status": "setup_required",
             "requires_user_confirmation": False,
@@ -1160,21 +1169,26 @@ class LocalSidecar:
         user_id: str,
         display_name: str = "",
         team_id: str = "",
+        *,
+        job_title: str = "",
     ) -> dict[str, Any]:
         try:
-            identity = self.state.register_identity(user_id, display_name=display_name, team_id=team_id)
+            identity = self.state.register_identity(
+                user_id, display_name=display_name, team_id=team_id, job_title=job_title,
+            )
         except ValueError as exc:
             reason = str(exc)
             immutable_binding = reason.startswith("local_identity_")
+            invalid_profile = reason.startswith("identity_profile_")
             return {
                 "status": "conflict" if immutable_binding else "invalid_request",
                 "reason": reason,
                 "user_id": user_id,
-                "expected_format": "" if immutable_binding else "gz####",
+                "expected_format": "" if immutable_binding or invalid_profile else USER_ID_FORMAT,
                 "allowed_next_actions": (
                     ["use_separate_local_state"]
                     if immutable_binding
-                    else ["ask_user_id"]
+                    else ["setup_identity_tool"] if invalid_profile else ["ask_user_id"]
                 ),
             }
         registration = self._register_owner_endpoint(identity)
@@ -1252,6 +1266,9 @@ class LocalSidecar:
         opened_by_agent: str = "unknown",
         confirmed_by_user: bool = False,
         force: bool = False,
+        *,
+        user_display_name: str = "",
+        job_title: str = "",
     ) -> dict[str, Any]:
         probe = self.probe_workspace(workspace_path)
         if probe["status"] != "ok":
@@ -1272,7 +1289,7 @@ class LocalSidecar:
                 ],
             }
         if existing and existing.enabled and identity and not force:
-            if user_id and user_id != identity.user_id:
+            if user_id and normalize_user_id(user_id) != identity.user_id:
                 return {
                     "status": "conflict",
                     "reason": "local_identity_owner_is_immutable",
@@ -1286,6 +1303,13 @@ class LocalSidecar:
                     "workspace": probe,
                     "allowed_next_actions": ["use_separate_local_state"],
                 }
+            if user_display_name or job_title:
+                try:
+                    identity = self.state.register_identity(
+                        identity.user_id, display_name=user_display_name, job_title=job_title,
+                    )
+                except ValueError as exc:
+                    return {"status": "invalid_request", "reason": str(exc)}
             publication = self._publish_workspace_enabled_event(
                 identity,
                 existing,
@@ -1346,16 +1370,19 @@ class LocalSidecar:
                         "status": "identity_required",
                         "requires_user_confirmation": False,
                         "workspace": probe,
-                        "ai_message": "需要先提供 user_id。user_id 必须为 gz 加 4 位数字，例如 gz1270。",
+                        "ai_message": f"请提供成员编号（{USER_ID_FORMAT}）。姓名和岗位可以同时填写。",
                         "allowed_next_actions": ["ask_user_id"],
                         "agent_setup_flow": agent_setup_flow(probe, identity, user_id_hint=user_id),
                     }
-                identity = self.state.register_identity(user_id, display_name=display_name, team_id=team_id)
-            elif user_id or display_name or team_id:
+                identity = self.state.register_identity(
+                    user_id, display_name=user_display_name, team_id=team_id, job_title=job_title,
+                )
+            elif user_id or user_display_name or team_id or job_title:
                 identity = self.state.register_identity(
                     user_id or identity.user_id,
-                    display_name=display_name or identity.display_name,
+                    display_name=user_display_name,
                     team_id=team_id or identity.team_id,
+                    job_title=job_title,
                 )
         except ValueError as exc:
             reason = str(exc)
@@ -1368,7 +1395,7 @@ class LocalSidecar:
                 "allowed_next_actions": (
                     ["use_separate_local_state"]
                     if immutable_binding
-                    else ["ask_user_id"]
+                    else ["setup_workspace"] if reason.startswith("identity_profile_") else ["ask_user_id"]
                 ),
             }
         try:
@@ -2431,22 +2458,27 @@ class LocalSidecar:
                 default_provenance=f"{agent_name}_hook",
                 coverage="direct_hook",
             )
-        inbox_capture = self.conversation_inbox.capture(
-            agent_name=agent_name,
-            native_hook_event=native_hook_event,
-            raw_input=payload,
-            workspace=hook_workspace,
-            safe_refs=normalized_events[0].payload,
-            identity=identity,
-        )
-        transcript_capture = self.conversation_inbox.capture_transcript_delta(
-            agent_name=agent_name,
-            native_hook_event=native_hook_event,
-            raw_input=payload,
-            workspace=hook_workspace,
-            safe_refs=normalized_events[0].payload,
-            identity=identity,
-        )
+        if canonical_agent_name(agent_name) == "antigravity":
+            inbox_capture, transcript_capture = self.conversation_inbox.capture_antigravity_turn(
+                native_hook_event, payload, hook_workspace, normalized_events[0].payload, identity,
+            )
+        else:
+            inbox_capture = self.conversation_inbox.capture(
+                agent_name=agent_name,
+                native_hook_event=native_hook_event,
+                raw_input=payload,
+                workspace=hook_workspace,
+                safe_refs=normalized_events[0].payload,
+                identity=identity,
+            )
+            transcript_capture = self.conversation_inbox.capture_transcript_delta(
+                agent_name=agent_name,
+                native_hook_event=native_hook_event,
+                raw_input=payload,
+                workspace=hook_workspace,
+                safe_refs=normalized_events[0].payload,
+                identity=identity,
+            )
         transcript_artifact_capture: dict[str, Any] = {"status": "not_enabled", "captured_count": 0, "results": []}
         if policies.artifact_index_enabled:
             transcript_artifact_capture = self.artifact_inbox.capture_observations(
@@ -3010,6 +3042,7 @@ class LocalSidecar:
                 stage_failures.append(failure)
                 return failure
 
+        handoff_delivery: dict[str, Any] = {"status": "skipped"}
         if isinstance(self.team, DisabledTeamClient):
             sync = {"status": "central_not_configured"}
             owner_purge = {"status": "central_not_configured"}
@@ -3020,6 +3053,9 @@ class LocalSidecar:
                 lambda: self._register_owner_endpoint(identity),
             )
             if registration.get("status") == "ok":
+                handoff_delivery = run_stage(
+                    "work_intent_handoffs", lambda: self._sync_work_handoffs(identity)
+                )
                 owner_purge = run_stage(
                     "owner_purge",
                     lambda: self._process_owner_purge_directives(identity),
@@ -3176,6 +3212,7 @@ class LocalSidecar:
             "reconcile": reconcile,
             "owner_purge": owner_purge,
             "owner_controls": owner_controls,
+            "work_intent_handoffs": handoff_delivery,
             "governance_sync": sync,
             "conversation_retention": conversation_retention,
             "local_handbook_index": local_handbook_index,
@@ -4895,6 +4932,25 @@ class LocalSidecar:
         )
         if registration.get("status") != "ok":
             return registration
+        profile_sync = None
+        profile = (identity.display_name, identity.job_title)
+        if (
+            isinstance(self.team, HttpTeamBrokerClient)
+            and self.state.get_policies().team_broker_enabled
+            and any(profile)
+            and profile != self._member_profile_synced
+        ):
+            profile_fields = {
+                name: value for name, value in zip(("display_name", "job_title"), profile)
+                if value
+            }
+            try:
+                profile_result = self.team.register_member_profile(**profile_fields)
+            except (OSError, ValueError, RequestBudgetExceeded):
+                profile_result = {}
+            profile_sync = profile_result.get("status") == "ok"
+            if profile_sync:
+                self._member_profile_synced = profile
         try:
             permission = self.team.set_user_distillation_route_permission(
                 bool(self.state.get_policies().distill_enabled)
@@ -4907,6 +4963,8 @@ class LocalSidecar:
         return {
             **registration,
             "user_distillation_route_permission": permission,
+            **({"member_profile_sync": "synced" if profile_sync else "pending"}
+               if profile_sync is not None else {}),
         }
 
     def revoke_context_resource(self, resource_id: str) -> dict[str, Any]:
@@ -8594,6 +8652,369 @@ class LocalSidecar:
         self.audit.record("request_access", identity.user_id, "request_access", "allow", "request_written", resource_id, payload)
         return {"status": "ok", "request_id": request_id, "outbox": str(self.paths.requests_outbox)}
 
+    def create_work_intent(
+        self,
+        *,
+        command_id: str,
+        intent: dict[str, Any],
+        intent_id: str = "",
+        expected_revision: int = 0,
+        workspace_path: str = ".",
+        demo_paths: list[str] | None = None,
+        evidence_paths: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required"}
+        if not self.state.get_policies().route_enabled:
+            return {"status": "forbidden", "reason": "route_disabled"}
+        workspace = self.state.find_workspace(
+            workspace_path=Path(workspace_path),
+            exact=True,
+        )
+        if workspace is None or not workspace.enabled:
+            return {"status": "workspace_required", "reason": "work_intent_enabled_workspace_required"}
+        result = self.work_intents.create_or_update(
+            command_id=command_id,
+            owner_user_id=identity.user_id,
+            payload={**intent, "workspace_id": workspace.workspace_id},
+            intent_id=intent_id,
+            expected_revision=expected_revision,
+            demo_paths=demo_paths,
+            evidence_paths=evidence_paths,
+            resolve_attachments=lambda paths: self._resolve_work_intent_attachments(identity, workspace, paths),
+        )
+        self.audit.record(
+            "work_intent_create",
+            identity.user_id,
+            "work_intent",
+            "allow",
+            "work_intent_saved",
+            resource_id=str(result.get("intent_id", "")),
+            payload={
+                "intent_type": result.get("intent_type", ""),
+                "revision": result.get("revision", 0),
+            },
+        )
+        return result
+
+    def _resolve_work_intent_attachments(
+        self, identity: Identity, workspace: WorkspaceRecord, paths: list[dict[str, str]]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[int]]:
+        root = Path(workspace.root_path).resolve()
+        registered_artifacts = []
+        for resource in self.state.list_artifact_views():
+            if (
+                resource.workspace_id == workspace.workspace_id
+                and resource.owner_user_id == identity.user_id
+                and resource.source.locator
+                and resource.source.metadata.get("governed_view_scope_ref")
+            ):
+                registered_artifacts.append(resource)
+        selected = []
+        media = {}
+        media_bytes = 0
+        unresolved = []
+        for index, item in enumerate(paths):
+            try:
+                candidate = root / item["path"]
+                if not candidate.is_relative_to(root) or ".." in candidate.parts:
+                    raise ValueError("work_intent_attachment_outside_workspace")
+                target = candidate.resolve()
+                if not target.is_relative_to(root):
+                    raise ValueError("work_intent_attachment_outside_workspace")
+                media_type = MEDIA_TYPES.get(target.suffix.casefold(), "")
+                role = item["role"]
+                if media_type and (
+                    role == "demo"
+                    or role in {"image", "screenshot"} and media_type.startswith("image/")
+                    or role == "video" and media_type.startswith("video/")
+                ):
+                    attachment = self._stage_work_intent_media(
+                        identity, root, target, MEDIA_TOTAL_BYTES - media_bytes,
+                    )
+                    if attachment["media_id"] not in media:
+                        media[attachment["media_id"]] = attachment
+                        media_bytes += attachment["size_bytes"]
+                    continue
+                if role in {"image", "video"}:
+                    raise ValueError("work_intent_media_type_unsupported")
+                matches = [
+                    resource for resource in registered_artifacts
+                    if Path(resource.source.locator) == target
+                ]
+                if len(matches) != 1 or target.stat().st_size > MAX_PROGRESSIVE_SOURCE_BYTES:
+                    raise ValueError("work_intent_attachment_unresolved")
+                resource = matches[0]
+                metadata = resource.source.metadata
+                binding = self.local_artifact_registry.get_canonical_view_binding(
+                    metadata["artifact_view_id"]
+                )
+                if (
+                    not binding or binding["status"] != "bound"
+                    or binding["artifact_view_revision"] != metadata["artifact_view_revision"]
+                    or binding["accepted_local_record_revision"] != metadata["artifact_record_revision"]
+                ):
+                    raise ValueError("work_intent_attachment_unresolved")
+                version, _ = stable_full_file_snapshot(target, excerpt_bytes=0, attempts=1)
+                if version.full_content_digest != binding["canonical_content_digest"]:
+                    raise ValueError("work_intent_attachment_stale")
+                selector = validate_exact_resource_selector({
+                    "selector_version": "exact_resource_selector.v1",
+                    "plane": "artifact",
+                    "resource_id": binding["canonical_view_id"],
+                    "canonical_view_id": binding["canonical_view_id"],
+                    "canonical_resource_id": binding["canonical_resource_id"],
+                    "canonical_record_revision": binding["canonical_record_revision"],
+                    "canonical_view_revision": binding["canonical_view_revision"],
+                    "content_digest": binding["canonical_content_digest"],
+                    "scope_ref": binding["view_scope_ref"],
+                })
+            except (ArtifactStableReadError, OSError, RuntimeError, ValueError):
+                unresolved.append(index)
+                continue
+            attachment = {"exact_selector": selector, "role": item["role"]}
+            if item["role"] != "demo":
+                attachment["requirement_status"] = "illustrative"
+            if attachment not in selected:
+                selected.append(attachment)
+        return selected, list(media.values()), unresolved
+
+    def _stage_work_intent_media(
+        self, identity: Identity, workspace_root: Path, path: Path, remaining: int,
+    ) -> dict[str, Any]:
+        policies = self.state.get_policies()
+        if not path.is_file() or is_blocked(path, policies.blocked_patterns, [workspace_root]):
+            raise ValueError("work_intent_media_source_unavailable")
+        with path.open("rb") as source:
+            version = os.fstat(source.fileno())
+            if not 0 < version.st_size <= min(MEDIA_MAX_BYTES, remaining) or len(path.name) > 240:
+                raise ValueError("work_intent_media_size_limit")
+
+            def verify() -> None:
+                current = path.stat()
+                if (version.st_ino, version.st_size, version.st_mtime_ns) != (
+                    current.st_ino, current.st_size, current.st_mtime_ns,
+                ):
+                    raise ValueError("work_intent_media_source_changed")
+
+            media_id, _ = receive_media(
+                source, self.work_intents.media_root(identity.user_id), version.st_size, verify=verify,
+            )
+        return {"media_id": media_id, "file_name": path.name, "size_bytes": version.st_size}
+
+    def handoff_work_intent(
+        self,
+        *,
+        command_id: str,
+        intent_id: str,
+        recipients: list[dict[str, Any]],
+        expected_revision: int,
+        next_action: str = "",
+        confirmed_by_user: bool = False,
+    ) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required"}
+        if confirmed_by_user is not True:
+            return {"status": "confirmation_required", "reason": "work_handoff_user_instruction_required"}
+        if not self._work_handoff_upload_allowed():
+            return {"status": "forbidden", "reason": "work_handoff_sharing_disabled"}
+        recipient_list = normalize_recipients(recipients)
+        if not recipient_list:
+            return {"status": "needs_recipient", "reason": "work_handoff_recipient_required"}
+        draft = self.work_intents.get(owner_user_id=identity.user_id, intent_id=intent_id)
+        workspace = self.state.find_workspace(workspace_id=draft["workspace_id"])
+        if workspace is None or not workspace.enabled:
+            return {"status": "workspace_required", "reason": "work_intent_enabled_workspace_required"}
+        resolution = {}
+
+        def resolve(recipients: list[dict[str, str]]) -> list[dict[str, str]]:
+            result = self._resolve_work_handoff_recipients(workspace.workspace_id, recipients)
+            resolution.update(result)
+            return result.get("recipients", []) if result["status"] == "ok" else []
+
+        try:
+            result = self.work_intents.handoff(
+                command_id=command_id,
+                owner_user_id=identity.user_id,
+                intent_id=intent_id,
+                recipients=recipient_list,
+                expected_revision=expected_revision,
+                next_action=next_action,
+                resolve_recipients=resolve,
+            )
+        except ValueError:
+            if resolution and resolution["status"] != "ok":
+                return resolution
+            raise
+        self.audit.record(
+            "work_intent_handoff",
+            identity.user_id,
+            "work_intent",
+            "allow",
+            "work_intent_handoff_queued",
+            resource_id=intent_id,
+            payload={
+                "handoff_id": result.get("handoff_id", ""),
+                "recipient_count": len(recipient_list),
+            },
+        )
+        delivery = self._deliver_work_handoff(identity, result["handoff_id"])
+        return {**result, **delivery}
+
+    def _resolve_work_handoff_recipients(
+        self, workspace_id: str, recipients: list[dict[str, str]]
+    ) -> dict[str, Any]:
+        names = [item["ref"] for item in recipients if item["kind"] == "display_name"]
+        direct = [item for item in recipients if item["kind"] == "user"]
+        if not names:
+            return {"status": "ok", "recipients": direct}
+        if isinstance(self.team, HttpTeamBrokerClient):
+            try:
+                result = self.team.resolve_work_handoff_recipients(workspace_id, names)
+            except HTTPError as exc:
+                return {"status": "unavailable", "reason": http_error_reason(exc)}
+            except (OSError, RequestBudgetExceeded):
+                return {"status": "unavailable", "reason": "work_handoff_broker_unavailable"}
+            if result.get("status") == "ok":
+                return {"status": "ok", "recipients": [*direct, *result["recipients"]]}
+            if result.get("status") == "needs_recipient":
+                return result
+        return {"status": "unavailable", "reason": "work_handoff_recipient_lookup_unavailable"}
+
+    def _work_handoff_upload_allowed(self) -> bool:
+        policies = self.state.get_policies()
+        return all((
+            policies.route_enabled, policies.team_broker_enabled,
+            policies.share_enabled, policies.upload_enabled,
+        ))
+
+    def _sync_work_handoffs(self, identity: Identity) -> dict[str, Any]:
+        if not self._work_handoff_upload_allowed():
+            return {"status": "skipped", "reason": "work_handoff_sharing_disabled"}
+        deliveries = [
+            self._deliver_work_handoff(identity, handoff_id)
+            for handoff_id in self.work_intents.pending_handoffs(identity.user_id)
+        ]
+        return {
+            "status": "ok",
+            "delivered": sum(item["handoff_status"] == "delivered" for item in deliveries),
+            "pending": sum(item["handoff_status"] == "pending" for item in deliveries),
+            "rejected": sum(item["handoff_status"] == "rejected" for item in deliveries),
+        }
+
+    def _deliver_work_handoff(self, identity: Identity, handoff_id: str) -> dict[str, Any]:
+        record = self.work_intents.handoff_record(identity.user_id, handoff_id)
+        state, reason = record["handoff_status"], record["reason"]
+        if state == "pending":
+            snapshot = record["snapshot"]
+            workspace = self.state.find_workspace(workspace_id=snapshot["workspace_id"])
+            if not self._work_handoff_upload_allowed() or workspace is None or not workspace.enabled:
+                reason = "work_handoff_sharing_or_workspace_disabled"
+            elif isinstance(self.team, HttpTeamBrokerClient):
+                try:
+                    media = snapshot["intent"].get("media")
+                    if media:
+                        receipt = self.team.submit_work_handoff_media(
+                            snapshot, self.work_intents.media_root(identity.user_id),
+                        )
+                    else:
+                        receipt = self.team.submit_work_handoff(snapshot)
+                except HTTPError as exc:
+                    reason = http_error_reason(exc)
+                    if exc.code in {400, 403, 409, 413} or reason in {
+                        "governed_scope_access_required", "governed_scope_revoked",
+                        "work_handoff_artifact_unavailable", "work_handoff_id_unavailable",
+                        "work_handoff_recipient_access_required",
+                    }:
+                        state = "rejected"
+                except (OSError, RequestBudgetExceeded):
+                    reason = "work_handoff_broker_unavailable"
+                else:
+                    if (
+                        receipt.get("status") == "ok"
+                        and receipt.get("handoff_id") == handoff_id
+                        and receipt.get("handoff_status") == "delivered"
+                    ):
+                        state, reason = "delivered", ""
+                    elif receipt.get("status") == "conflict":
+                        state, reason = "rejected", "work_handoff_id_conflict"
+                    elif receipt.get("status") == "rejected":
+                        state, reason = "rejected", str(receipt.get("reason", "work_handoff_media_rejected"))
+                    else:
+                        reason = "work_handoff_receipt_invalid"
+            else:
+                reason = "work_handoff_broker_not_configured"
+            self.work_intents.record_delivery(identity.user_id, handoff_id, state, reason)
+            current = self.work_intents.handoff_record(identity.user_id, handoff_id)
+            state, reason = current["handoff_status"], current["reason"]
+        return {
+            "status": {"pending": "queued", "delivered": "ok", "rejected": "rejected"}[state],
+            "handoff_status": state,
+            "reason": reason,
+        }
+
+    def read_work_intent(self, intent_id: str = "", handoff_id: str = "", media_id: str = "") -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required"}
+        if bool(intent_id) == bool(handoff_id):
+            raise ValueError("work_intent_exactly_one_read_id_required")
+        if media_id and not handoff_id:
+            raise ValueError("work_intent_media_requires_handoff_id")
+        if intent_id:
+            return self.work_intents.get(owner_user_id=identity.user_id, intent_id=intent_id)
+        work_intent_id(handoff_id)
+        result = self._read_central_work_handoff(handoff_id=handoff_id)
+        if not media_id or result.get("status") != "ok":
+            return result
+        validate_media_id(media_id)
+        selected = next((item for item in result["intent"].get("media", []) if item["media_id"] == media_id), None)
+        if selected is None:
+            return {"status": "not_found", "reason": "work_handoff_media_not_found"}
+        root = self.paths.runtime / "work-intents" / "media-incoming" / stable_id("receiver", identity.user_id)
+        try:
+            return self.team.download_work_handoff_media(handoff_id, selected, root)
+        except (ValueError, OSError):
+            return {"status": "unavailable", "reason": "work_handoff_media_download_failed"}
+
+    def list_work_intents(
+        self,
+        statuses: list[str] | None = None,
+        limit: int = 20,
+        direction: str = "drafts",
+    ) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required"}
+        if direction == "incoming" and not statuses:
+            return self._read_central_work_handoff(limit=limit)
+        if direction != "drafts":
+            raise ValueError("work_intent_list_filter_invalid")
+        return self.work_intents.list(
+            owner_user_id=identity.user_id,
+            statuses=statuses,
+            limit=limit,
+        )
+
+    def _read_central_work_handoff(self, handoff_id: str = "", limit: int = 20) -> dict[str, Any]:
+        policies = self.state.get_policies()
+        if not policies.route_enabled or not policies.team_broker_enabled:
+            return {"status": "forbidden", "reason": "work_handoff_broker_disabled"}
+        if not isinstance(self.team, HttpTeamBrokerClient):
+            return {"status": "central_unavailable", "reason": "work_handoff_broker_not_configured"}
+        try:
+            if handoff_id:
+                return self.team.read_work_handoff(handoff_id)
+            return self.team.list_work_handoffs(limit)
+        except HTTPError as exc:
+            reason = http_error_reason(exc)
+            status = "forbidden" if exc.code in {401, 403} else "central_unavailable"
+            return {"status": status, "reason": reason}
+        except (OSError, RequestBudgetExceeded):
+            return {"status": "central_unavailable", "reason": "work_handoff_broker_unavailable"}
+
     def route_shared_context_command(self, command_text: str, workspace_path: str = ".", user_id_hint: str = "", limit: int = 10) -> dict[str, Any]:
         normalized = command_text.strip()
         if not normalized.startswith("@shared-context"):
@@ -8632,7 +9053,7 @@ class LocalSidecar:
                 **ready,
                 "trigger_intent": "enable_current_workspace",
                 "ai_message": enable_workspace_message(ready),
-                "anti_confusion": "这里的“启用当前项目”是 shared-context workspace setup，不是启动服务器、运行后端项目或执行 npm/java/python 服务命令。",
+                "anti_confusion": "「共享当前项目」将当前 Agent 打开的目录接入 shared-context，按现有权限处理项目上下文。业务服务启动和公共项目设置各有独立入口。",
             }
         target_user_id = user_context_query_target(query)
         if target_user_id:
@@ -10020,6 +10441,7 @@ def identity_payload(identity: Identity | None) -> dict[str, Any]:
         "exists": True,
         "user_id": identity.user_id,
         "display_name": identity.display_name,
+        "job_title": identity.job_title,
         "team_id": identity.team_id,
         "local_device_id": identity.local_device_id,
     }
@@ -10718,7 +11140,7 @@ def identity_required_for_central_usage(query: str = "", workspace_path: str = "
         "requires_user_confirmation": False,
         "identity": {"exists": False, "user_id": None},
         "workspace": {"workspace_path": workspace_path, "enabled": False, "required_for_central_usage": False},
-        "ai_message": "访问中央服资源只需要 shared-context user_id，不需要启用当前项目。请询问用户的 gz#### user_id 后调用 setup_identity_tool。",
+        "ai_message": f"请询问成员编号（{USER_ID_FORMAT}）、姓名和岗位后调用 setup_identity_tool。姓名和岗位可以稍后补充。",
         "allowed_next_actions": ["ask_user_id", "setup_identity_tool"],
         "next_mcp_call": {
             "tool_name": "setup_identity_tool",
@@ -10745,19 +11167,19 @@ def agent_setup_flow(
             {
                 "id": "user_id",
                 "label": "user_id",
-                "validation": r"^gz\d{4}$",
-                "example": "gz1270",
-                "ask": "请回复你的 shared-context user_id，格式是 gz 加 4 位数字，例如 gz1270。",
+                "validation": USER_ID_PATTERN.pattern,
+                "example": "gz10001",
+                "ask": f"请回复成员编号（{USER_ID_FORMAT}）、姓名和岗位，例如 gz10001 张三 程序。",
             }
         )
     prompt_parts = []
     if not suggested_user_id:
-        prompt_parts.append("我需要先完成 shared-context 初始化。请回复你的 user_id，格式是 gz 加 4 位数字，例如 gz1270。")
+        prompt_parts.append(f"请回复成员编号（{USER_ID_FORMAT}）、姓名和岗位。姓名和岗位可以稍后补充。")
     else:
         prompt_parts.append(f"我将使用 user_id `{suggested_user_id}` 初始化 shared-context。")
-    prompt_parts.append(f"当前目录将作为 shared-context 工作区启用：`{workspace_root}`。")
+    prompt_parts.append(f"将按现有权限共享此目录的项目上下文 `{workspace_root}`。")
     if containing_workspace:
-        prompt_parts.append(f"注意：当前目录位于已启用的上层工作区 `{containing_workspace.root_path}` 内，本次会按当前目录单独启用。")
+        prompt_parts.append(f"上层工作区 `{containing_workspace.root_path}` 已接入，本次将单独接入当前目录。")
     next_arguments: dict[str, Any] = {
         "workspace_path": workspace_root,
         "opened_by_agent": "mcp",
@@ -10768,7 +11190,7 @@ def agent_setup_flow(
         next_arguments["user_id"] = "$USER_ID_FROM_CHAT"
     return {
         "mode": "agent_chat",
-        "purpose": "在 Agent 对话中完成 user_id 填写并启用工作区，不要求用户打开命令行或弹窗。",
+        "purpose": "在 Agent 对话中填写成员编号，完成「共享当前项目」。",
         "agent_should_ask_user": not suggested_user_id,
         "agent_prompt": "\n".join(prompt_parts),
         "required_user_inputs": required_inputs,
@@ -11940,6 +12362,9 @@ def wants_workspace_enable(query: str) -> bool:
     normalized = query.strip().lower()
     if not normalized:
         return False
+    share_command = normalized.rstrip("。.!！").strip().removeprefix("请").strip()
+    if share_command in {"共享当前项目", "共享这个项目"}:
+        return True
     phrases = [
         "启用当前项目",
         "启用这个项目",
@@ -11965,7 +12390,7 @@ def user_context_query_target(query: str) -> str:
     normalized = query.strip().lower()
     if not normalized:
         return ""
-    match = re.search(r"\bgz\d{4}\b", normalized)
+    match = re.search(rf"\b{USER_ID_BODY}\b", normalized)
     if not match:
         return ""
     has_user_marker = any(marker in normalized for marker in ["用户", "同事", "成员", "user"])
@@ -11980,12 +12405,12 @@ def enable_workspace_message(ready: dict[str, Any]) -> str:
     if status == "ready":
         workspace = ready.get("workspace", {})
         root = workspace.get("root_path") or workspace.get("workspace_root") or workspace.get("workspace_path") or ""
-        return f"当前项目已作为 shared-context 工作区启用：`{root}`。这是上下文接入状态，不是启动业务服务。"
+        return f"当前项目 `{root}` 已接入 shared-context，可按现有权限共享项目上下文。"
     if status == "identity_required":
-        return "要启用当前项目为 shared-context 工作区，需要先在聊天里收集 user_id，然后继续调用 agent_setup_flow 指向的 MCP 工具；不要让用户去启动服务器或执行命令行。"
+        return "共享当前项目前，请先在对话中收集成员编号，再按 agent_setup_flow 继续。"
     if status == "setup_required":
-        return "当前目录可以启用为 shared-context 工作区。请按 agent_setup_flow 继续完成 MCP setup；这不是运行后端服务。"
-    return str(ready.get("ai_message") or "请按返回状态继续处理 shared-context 工作区启用流程。")
+        return "当前目录可以接入 shared-context。请按 agent_setup_flow 继续完成「共享当前项目」。"
+    return str(ready.get("ai_message") or "请按返回状态继续处理「共享当前项目」。")
 
 
 def wants_public_project_view(query: str) -> bool:

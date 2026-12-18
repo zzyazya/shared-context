@@ -168,6 +168,7 @@ def test_http_sidecar_requires_token(
             "authenticated_endpoints": EndpointCredentialRegistry.SCHEMA,
             "user_owner_sync": USER_OWNER_SYNC_CONTRACT,
             "public_project_work_progress": LOCAL_PROGRESS_SCHEMA_VERSION,
+            "work_intent": "work_intent.v1",
             # The durable SQLite authority is v13.  The Sidecar runtime
             # contract is v14 because it also covers the public process wire;
             # the two layers remain independently versioned.

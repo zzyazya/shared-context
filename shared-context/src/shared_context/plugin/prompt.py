@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sys
 
+from ..contracts.identity import USER_ID_FORMAT
 
 def prompt_user_id(default: str = "") -> str:
     if os.name == "nt" and not os.environ.get("SHARED_CONTEXT_DISABLE_GUI_PROMPT"):
@@ -29,7 +30,7 @@ def prompt_user_id_tk(default: str = "") -> str:
     try:
         value = simpledialog.askstring(
             "shared-context",
-            "请输入 shared-context 使用的 user_id（gz + 4 位数字，例如 gz1270）",
+            f"请输入 shared-context 使用的 user_id（{USER_ID_FORMAT}）",
             initialvalue=default,
             parent=root,
         )

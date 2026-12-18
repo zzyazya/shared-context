@@ -55,6 +55,7 @@ BROKER_SCHEMA_VERSIONS: dict[str, str] = {
     "owner_read_capability": "owner_read_capability.v3",
     "authenticated_endpoints": "authenticated_endpoints.v3",
     "user_owner_sync": "user_owner_sync.v1",
+    "work_intent_handoff": "work_intent_handoff.v1",
     "central_steward": "central_steward.v2",
     "public_project_work_control": "public_project_work_control.v1",
     "public_project_work_index": "public_project_work_index.v1",

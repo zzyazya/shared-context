@@ -17,16 +17,21 @@ from .contracts.config import (
 from .contracts.paths import ContextPaths
 from .installer import (
     install_all_agent_mcp,
+    install_antigravity_mcp,
     install_claude_code_mcp,
     install_claude_code_hooks,
     install_codex_hooks,
     install_codex_mcp_config,
     install_codex_mcp_snippet,
+    install_codemaker_mcp,
     install_cursor_hooks,
     install_cursor_mcp,
     install_shared_context_config,
     uninstall_agent_mcp_for_workspaces,
     uninstall_all_agent_mcp,
+    uninstall_antigravity_hooks,
+    uninstall_antigravity_mcp,
+    uninstall_codemaker_mcp,
 )
 from .plugin.prompt import prompt_user_id
 from .service_manager import all_status, service_status, start_all, start_service, stop_all, stop_service
@@ -389,6 +394,7 @@ def build_parser() -> argparse.ArgumentParser:
     register = sub.add_parser("register")
     register.add_argument("user_id")
     register.add_argument("--display-name", default="")
+    register.add_argument("--job-title", default="")
     register.add_argument("--team-id", default="")
 
     ready = sub.add_parser("ready")
@@ -399,6 +405,8 @@ def build_parser() -> argparse.ArgumentParser:
     setup.add_argument("--workspace-path", default=".")
     setup.add_argument("--user-id", default="")
     setup.add_argument("--display-name", default="")
+    setup.add_argument("--user-display-name", default="")
+    setup.add_argument("--job-title", default="")
     setup.add_argument("--team-id", default="")
     setup.add_argument("--workspace-id", default="")
     setup.add_argument("--opened-by-agent", default="cli")
@@ -611,11 +619,19 @@ def build_parser() -> argparse.ArgumentParser:
     mcp = sub.add_parser("mcp")
     mcp_sub = mcp.add_subparsers(dest="mcp_command", required=True)
     mcp_install = mcp_sub.add_parser("install")
-    mcp_install.add_argument("--target", choices=["cursor", "codex", "codex-snippet", "claude-code", "all"], default="all")
-    mcp_install.add_argument("--path", default="")
+    mcp_install.add_argument(
+        "--target",
+        choices=["cursor", "codex", "codex-snippet", "claude-code", "antigravity", "codemaker", "all"],
+        default="all",
+    )
+    mcp_install.add_argument(
+        "--path", default="", help="Override MCP config path (Antigravity hooks use sibling hooks.json)"
+    )
     mcp_install.add_argument("--workspace-path", default=".")
     mcp_uninstall = mcp_sub.add_parser("uninstall")
     mcp_uninstall.add_argument("--workspace-path", default=".")
+    mcp_uninstall.add_argument("--target", choices=["antigravity", "codemaker", "all"], default="all")
+    mcp_uninstall.add_argument("--path", default="", help="MCP config override for an explicit target")
     mcp_sub.add_parser("status")
 
     dev = sub.add_parser("dev")
@@ -653,7 +669,9 @@ def dispatch(
     if sidecar is None:
         raise RuntimeError("local_sidecar_required_for_command")
     if command == "register":
-        return sidecar.setup_identity(args.user_id, args.display_name, args.team_id)
+        return sidecar.setup_identity(
+            args.user_id, args.display_name, args.team_id, job_title=args.job_title,
+        )
     if command == "ready":
         return sidecar.ensure_workspace_ready(args.workspace_path, args.user_id_hint)
     if command in {"setup", "enable"}:
@@ -664,6 +682,8 @@ def dispatch(
             workspace_path=args.workspace_path,
             user_id=user_id,
             display_name=getattr(args, "display_name", ""),
+            user_display_name=getattr(args, "user_display_name", ""),
+            job_title=getattr(args, "job_title", ""),
             team_id=getattr(args, "team_id", ""),
             workspace_id=getattr(args, "workspace_id", ""),
             opened_by_agent=getattr(args, "opened_by_agent", "cli"),
@@ -943,7 +963,29 @@ def dispatch_sidecar_independent(
                 )
                 result["config"] = config_result
                 return result
+            if args.target in {"antigravity", "codemaker"}:
+                install_target = (
+                    install_antigravity_mcp if args.target == "antigravity" else install_codemaker_mcp
+                )
+                result = install_target(
+                    Path(args.path).expanduser() if args.path else None,
+                    shared_home=home,
+                    team_home=team_home,
+                )
+                result["config"] = config_result
+                return result
         if args.mcp_command == "uninstall":
+            config_path = Path(args.path).expanduser() if args.path else None
+            if args.target == "antigravity":
+                result = uninstall_antigravity_mcp(config_path)
+                result["hooks"] = uninstall_antigravity_hooks(config_path)
+                if result["hooks"]["status"] != "ok":
+                    result["status"] = "mcp_cleanup_incomplete"
+                return result
+            if args.target == "codemaker":
+                return uninstall_codemaker_mcp(config_path)
+            if config_path is not None:
+                return {"status": "invalid_target", "reason": "--path requires antigravity or codemaker"}
             return uninstall_all_agent_mcp(Path(args.workspace_path))
         return {
             "status": "ok",
@@ -1055,10 +1097,13 @@ def reset_dev_state(
         "cleared_workspaces": clear_workspaces,
     }
     if remove_mcp:
+        mcp_result = uninstall_agent_mcp_for_workspaces(mcp_workspace_paths)
         result["mcp"] = {
-            **uninstall_agent_mcp_for_workspaces(mcp_workspace_paths),
+            **mcp_result,
             "workspace_discovery": mcp_workspace_discovery,
         }
+        if mcp_result["status"] != "ok":
+            result["status"] = mcp_result["status"]
     return result
 
 

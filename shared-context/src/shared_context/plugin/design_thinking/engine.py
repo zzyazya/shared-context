@@ -1878,6 +1878,7 @@ class DesignThinkingRouteEngine:
             "unbound_candidate_ids": applied["unbound_candidate_ids"],
             "generated_proposal_ids": applied["generated_proposal_ids"],
             "effect_counts": applied["effect_counts"],
+            "unchanged_object_keys": sorted(detection.unchanged_object_keys),
         }
         guard()
         self.conversation_runtime.commit_processing_unit(
@@ -2496,6 +2497,8 @@ class DesignRouteRule:
         plans: list[DesignPlan] = []
         notes_by_object = {item.object_key: item for item in detection.notes}
         for admission in detection.admissions:
+            if admission.object_key in detection.unchanged_object_keys:
+                continue
             if admission.binding_status == "rejected":
                 plans.append(
                     DesignPlan(

@@ -12,6 +12,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 build = ["pyinstaller==6.19.0"]
+web-trial = ["PyNaCl>=1.6.2,<2"]
 
 [project.scripts]
 ctx = "shared_context.cli:main"

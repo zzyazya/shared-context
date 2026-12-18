@@ -96,6 +96,7 @@ class DesignDetection:
     notes: list[DesignNoteCandidate] = field(default_factory=list)
     reason: str = ""
     admissions: list[DesignObjectCandidate] = field(default_factory=list)
+    unchanged_object_keys: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass

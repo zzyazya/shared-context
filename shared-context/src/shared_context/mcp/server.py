@@ -45,6 +45,7 @@ from ..plugin.assist_runtime.profiles.consumption_profiles import (
     DIRECT_SEMANTIC_DEPENDENCIES,
 )
 from ..contracts.design_member import DESIGN_MEMBER_QUERY_MAX_CHARS
+from ..contracts.identity import DISPLAY_NAME_MAX_LENGTH, JOB_TITLE_MAX_LENGTH, USER_ID_BODY, USER_ID_PATTERN
 from ..contracts.public_project_work import (
     ATTENTION_MODES,
     CATALOG_BUSINESS_LIFECYCLES,
@@ -55,6 +56,15 @@ from ..contracts.public_project_work import (
     PUBLIC_PROJECT_WORK_TARGET_SELECTOR_VERSION,
 )
 from ..contracts.query import SEARCH_QUERY_MAX_CHARS, SEARCH_QUERY_MAX_TERMS
+from ..contracts.work_intent import (
+    WORK_INTENT_ATTACHMENT_ROLES,
+    WORK_INTENT_EVIDENCE_STATUSES,
+    WORK_INTENT_ID_PATTERN,
+    WORK_INTENT_LINK_KINDS,
+    WORK_INTENT_SECTION_KEYS,
+    WORK_INTENT_STATUSES,
+    WORK_INTENT_TYPES,
+)
 from ..version import __version__
 from .surface import (
     mcp_surface_tool_names,
@@ -77,8 +87,8 @@ _ASSIST_DEFAULT_LIMITS = {
     "max_candidates": 8,
     "max_context_tokens": 6000,
 }
-_ASSIST_MEMBER_ID_PATTERN = r"^gz[0-9]{4}$"
-_ASSIST_MEMBER_ID_RE = re.compile(_ASSIST_MEMBER_ID_PATTERN)
+_ASSIST_MEMBER_ID_PATTERN = USER_ID_PATTERN.pattern
+_ASSIST_MEMBER_ID_RE = USER_ID_PATTERN
 _ASSIST_TEAM_METHODS_MEMBER_HINT = (
     "hint:team_methods_requires_concrete_member_id;"
     "copy_exactly_one_verbatim_gz####_member_id_to_task_understanding.users;"
@@ -532,8 +542,11 @@ def setup_identity(
     user_id: str,
     display_name: str = "",
     team_id: str = "",
+    job_title: str = "",
 ) -> dict[str, Any]:
-    return sidecar().setup_identity(user_id=user_id, display_name=display_name, team_id=team_id)
+    return sidecar().setup_identity(
+        user_id=user_id, display_name=display_name, team_id=team_id, job_title=job_title,
+    )
 
 
 def setup_workspace(
@@ -545,6 +558,8 @@ def setup_workspace(
     opened_by_agent: str = "mcp",
     confirmed_by_user: bool = False,
     force: bool = False,
+    user_display_name: str = "",
+    job_title: str = "",
 ) -> dict[str, Any]:
     return sidecar().setup_workspace(
         workspace_path=workspace_path,
@@ -555,6 +570,8 @@ def setup_workspace(
         opened_by_agent=opened_by_agent,
         confirmed_by_user=confirmed_by_user,
         force=force,
+        user_display_name=user_display_name,
+        job_title=job_title,
     )
 
 
@@ -1041,6 +1058,56 @@ def search_user_handbook(
     )
 
 
+def create_work_intent(
+    command_id: str,
+    intent: dict[str, Any],
+    intent_id: str = "",
+    expected_revision: int = 0,
+    workspace_path: str = ".",
+    demo_paths: list[str] | None = None,
+    evidence_paths: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    return sidecar().create_work_intent(
+        command_id=command_id,
+        intent=intent,
+        intent_id=intent_id,
+        expected_revision=expected_revision,
+        workspace_path=workspace_path,
+        demo_paths=demo_paths,
+        evidence_paths=evidence_paths,
+    )
+
+
+def handoff_work_intent(
+    command_id: str,
+    intent_id: str,
+    recipients: list[dict[str, Any]],
+    expected_revision: int,
+    next_action: str = "",
+    confirmed_by_user: bool = False,
+) -> dict[str, Any]:
+    return sidecar().handoff_work_intent(
+        command_id=command_id,
+        intent_id=intent_id,
+        recipients=recipients,
+        expected_revision=expected_revision,
+        next_action=next_action,
+        confirmed_by_user=confirmed_by_user,
+    )
+
+
+def read_work_intent(intent_id: str = "", handoff_id: str = "", media_id: str = "") -> dict[str, Any]:
+    return sidecar().read_work_intent(intent_id=intent_id, handoff_id=handoff_id, media_id=media_id)
+
+
+def list_work_intents(
+    statuses: list[str] | None = None,
+    limit: int = 20,
+    direction: Literal["drafts", "incoming"] = "drafts",
+) -> dict[str, Any]:
+    return sidecar().list_work_intents(statuses=statuses, limit=limit, direction=direction)
+
+
 def consume_user_handbook(
     owner_user_id: str,
     question_type: HandbookConsumptionQuestionType,
@@ -1419,6 +1486,10 @@ def tool_registry() -> dict[str, Callable[..., dict[str, Any]]]:
         "list_context_resources_tool": list_context_resources,
         "inspect_user_context_tool": inspect_user_context,
         "search_user_handbook_tool": search_user_handbook,
+        "create_work_intent_tool": create_work_intent,
+        "handoff_work_intent_tool": handoff_work_intent,
+        "read_work_intent_tool": read_work_intent,
+        "list_work_intents_tool": list_work_intents,
         "consume_user_handbook_tool": consume_user_handbook,
         "read_user_handbook_card_tool": read_user_handbook_card,
         "resolve_user_handbook_step_components_tool": resolve_user_handbook_step_components,
@@ -1444,10 +1515,10 @@ def tool_registry() -> dict[str, Callable[..., dict[str, Any]]]:
 
 def tool_descriptions() -> dict[str, str]:
     descriptions = {
-        "route_shared_context_command_tool": "Use this Router only for explicit shared-context control and setup commands, such as “@shared-context 启用当前项目”“@shared-context 加载当前项目规则”“@shared-context 关闭团队分享”. A literal @shared-context prefix alone does not make this or any other tool call mandatory. For a self-contained, general, or mechanical request whose answer cannot be changed by governed context, answer normally without calling shared-context. For a content request that may depend on governed project facts, use assist_checkpoint_tool for semantic admission instead of treating the request as a control command. Do not interpret “启用当前项目” as starting/running a server, npm script, backend service, database, or business app; in shared-context it means enabling/registering the current Agent-opened workspace through MCP setup. Pass command_text as the full user message and workspace_path as the absolute path of the current business project, not the shared-context plugin repository unless that repository is the target. If the result includes agent_setup_flow or next_mcp_call, continue with that exact MCP call after collecting any missing user_id in chat; do not tell normal users to run CLI commands.",
+        "route_shared_context_command_tool": "Use this Router only for explicit shared-context control and setup commands, such as “@shared-context 共享当前项目”“@shared-context 加载当前项目规则”“@shared-context 关闭团队分享”. A literal @shared-context prefix alone does not make this or any other tool call mandatory. For a self-contained, general, or mechanical request whose answer cannot be changed by governed context, answer normally without calling shared-context. For a content request that may depend on governed project facts, use assist_checkpoint_tool for semantic admission instead of treating the request as a control command. “共享当前项目” registers the current Agent-opened workspace through MCP setup under existing sharing permissions. Pass command_text as the full user message and workspace_path as the absolute path of the current business project, not the shared-context plugin repository unless that repository is the target. If the result includes agent_setup_flow or next_mcp_call, continue with that exact MCP call after collecting any missing user_id in chat; do not tell normal users to run CLI commands.",
         "ensure_workspace_ready_tool": "Read-only readiness check for the current Agent-opened project. Use only for governance flows that explicitly enable, refresh, index, or publish the current project. Do not call this before normal central search/recommend/read usage; those only require identity. It never writes state. If status is identity_required for a usage-only flow, prefer setup_identity_tool; for an explicit project-enable flow, ask for gz#### user_id and then call setup_workspace_tool.",
-        "setup_identity_tool": "Use to create the immutable local owner/team identity, or later update only its display name, for usage-side central search and reads. A different owner or team requires a separate local state; this endpoint is never silently rebound. This writes identity/device state and owner endpoint registration only; it does not enable, index, publish, or govern the current project.",
-        "setup_workspace_tool": "Enable the current Agent-opened directory as a private local workspace after the user_id is known. This writes only the local workspace fact and a durable workspace_enabled event, then returns without waiting for any Route, project index, or central convergence. Independent background consumers handle subscriptions and retries. It does not promote to a Git/SVN root and does not create a public project. workspace_path must be the business project the user has open; confirmed_by_user should be true only after the user has accepted this workspace path.",
+        "setup_identity_tool": "Register the local member or update their name and job title using the same member ID. Ask for the member ID and any provided name and job title together on first setup. The member ID and team are immutable.",
+        "setup_workspace_tool": "Complete 「共享当前项目」 by registering the current Agent-opened directory as a private local workspace after the user_id is known. On first setup, pass the member's name as user_display_name and their job title as job_title when available. display_name labels the workspace. This records a durable workspace_enabled event. workspace_path must be the business project the user has open. Set confirmed_by_user after the user accepts this workspace path.",
         "set_personal_permissions_tool": "Use to view, preview, or update the current user's local shared-context permissions. Progress Participation is intentionally not part of this tool; use set_public_project_work_participation_tool for that project-specific grant. distill_enabled is the Route 3 master permission. This tool never changes team roles, project maintainers, Progress roles, or central resource ACL records. For any real mutation, explain changed_fields and call again with confirmed_by_user=true; use dry_run=true for a preview.",
         "get_public_project_work_context_tool": "Direct bounded public-work read for an explicit full-Catalog, item-detail, selector, or diagnostic request; it is not a mandatory preflight before discussing project work. Ordinary semantic questions about current work state, priority, dependency, blocker, assignment, verification, or completion use assist_checkpoint_tool so the result can be closed, leased, deduplicated, and delivered through Interaction Guidance. Returns a complete matched-set progress summary, Feature summaries, observation coverage, and a bounded page of role-aware compact work items plus stable pagination and control selectors. limit is a page size from 1 through 20, defaults to 20 when omitted, and values above 20 are invalid; never probe with 50 or 100. A natural-language query containing one unique complete title, alias, or id resolves only that target; ranked matches remain when several independent objects are named. Treat no progress observed, implementation in progress, implementation reported complete, formal completion, reported blockers, dependency waiting, and verification as separate facts: done=0, planning, dependency waiting, or verification=missing never proves that code is not implemented. If the same question already has an Assist Work Application View with a complete Query Closure, do not call this tool. If a priority/dependency Query Closure is incomplete, do not reconstruct it by paging the ordinary Catalog; say that the global conclusion is not reliably closed and use only bounded safe facts. Copy next_cursor unchanged while has_more=true only when the user explicitly needs item-level completeness, such as an explicit request for the full Catalog. Composer source handles are omitted unless explicitly requested. It is query-only and never performs exact content reads or writes.",
         "read_public_project_work_item_tool": "Use to exact-read one public-project Feature Progress, Work Package Note, pre-Note Work Package, or Catalog object. Copy the complete public_project_work_selector.v1 unchanged from get_public_project_work_context_tool, and copy it only into this exact-read tool. It is not an Assist focus selector and must never be converted into work_focus_selectors. The selector never silently advances when Catalog, scope, ACL, Note, or frozen read material changes. Do not re-read the same selector when the current Assist Work Application View already contains its exact Work Brief or the complete active window already contains that exact read, unless a returned recheck condition became true or the user explicitly needs additional content detail.",
@@ -1477,7 +1548,17 @@ def tool_descriptions() -> dict[str, str]:
         "recommend_context_resources_tool": "Recommend visible Context Resource Manifests for a specific task/query. Use when the user asks whether there is an available workflow, skill, rule, method, teammate resource, example, demo flow, reusable context, or current design方案, including Chinese requests like “有没有做 demo 的工作流” and “有没有 AIMC2 的设计方案”. Requires shared-context identity but does not require the current project to be enabled; workspace_path is optional relevance context only. Returns metadata, summaries, reasons, and resource_id values only; never returns raw source text. Design results are folded by governed scope + design_object_key: the query-ranked current spec or evolution stays primary and same-object current/local/canonical resources appear in related_design_resources with their own exact selectors; treat them as complementary views, not competing designs. A top-level design_artifact may include design_artifact_members: report it as one current design object plus its current/candidate subplans, not as “only one document”. Each Artifact member carries its own exact_selector. If a member also has preferred_read.read_path=local_agent_file_tools_preferred, inspect/read its local_artifact_view_id to obtain the authorized native path and use Agent file tools; otherwise load the member cview with read_context_resource_tool and its exact_selector. For “为什么/如何迭代/为何改动”, prefer a matching design_evolution result; canonical revision numbers describe Central registration, never source-design history. source_observed_at and central_indexed_at are distinct and must not be described as the source document's update time. Show candidates for the user/Agent to choose, then progressively load only what the task needs.",
         "list_context_resources_tool": "List visible Context Resource Manifests with optional query/scope filters. Use for browsing or debugging available resources, not for loading content. It does not reindex and never returns raw source text or private locators. Prefer recommend_context_resources_tool when the user has a concrete task intent.",
         "inspect_user_context_tool": "Inspect one gz#### user's visible shared-context footprint across Generic resources, Artifact contributions, Design canonicals, and compact User Handbook cards. Use when the user asks what projects/resources/capabilities or reusable working knowledge a teammate has, such as “gz1188 这个用户有什么项目”. Requires identity but does not require the current project to be enabled. Every plane uses bounded permission-partitioned recall and authoritative ACL rechecks; permission-hidden resources, projects, titles, and counts are not disclosed. Handbook cards return a dedicated handbook_read_selector for the specialized exact-read tool, never a generic resource selector.",
-        "search_user_handbook_tool": "Explicit Handbook catalog browsing/diagnostic entry only; it is never the entry for ordinary task reasoning, one-shot teammate-method use, or Professional Lens activation. Those flows must call assist_checkpoint_tool first, and a checkpoint schema, authority, permission, or availability failure must never fall back here. Search User Collaboration Handbooks only when the user explicitly asks to browse or diagnose cards/candidates. Set owner_user_id for one concrete gz#### member and leave it empty only for a real cross-member catalog question. This is not a general user profile or personality search. It returns only ACL-filtered exact card revisions and compact component contracts, never raw evidence.",
+        "search_user_handbook_tool": "List shared work methods and collaboration knowledge when the user asks to discover or browse them. Use the topic as query, and leave owner_user_id empty to search across authorized teammates. Results include authorized card references and component summaries. Catalog search is never the entry for ordinary task reasoning. Use assist_checkpoint_tool to apply a selected method or maintain a Professional Lens. Never use catalog search as a fallback after an Assist error.",
+        "create_work_intent_tool": (
+            "Extract from the current conversation. For bugs, separate observed reproduction from suggested retests "
+            "in next_action. Record checks run, fix file, symbol and revision. Give hypotheses a basis and test. "
+            "Use external_links for shared web documents. Pass local images and videos in evidence_paths or demo_paths. "
+            "Link exact Artifacts for other evidence. Check unresolved_evidence_indices and unresolved_demo_indices. "
+            "Note missing evidence before sending and ask for it only if it blocks the next action."
+        ),
+        "handoff_work_intent_tool": "Use after an explicit handoff instruction. Pass exact gz#### ids or team display names, and copy the saved intent id and revision. Ask only for an unresolved recipient, action, or blocking fact. Report delivered on a Broker receipt and queued while awaiting delivery.",
+        "read_work_intent_tool": "Read a local draft or inbox handoff. To load an original image or video, pass handoff_id and its media_id and open the returned local_path with the Agent's native file tools. Present external_links as clickable links. For a bug, lead with the requested retest, then observed reproduction, hypotheses and checks already run. Show the known fix revision and report unavailable evidence.",
+        "list_work_intents_tool": "Use direction=incoming when the user asks for work handed to them, for example ‘看看交给我的策划事项’. Read the matching handoff by handoff_id. Use direction=drafts for the current user's local drafts.",
         "consume_user_handbook_tool": "Use only as an explicitly requested low-level Handbook projection/diagnostic entry; this is not an Agent task-consumption entry. Ordinary interpretation, method application, collaboration assistance, and every Professional Lens flow must use assist_checkpoint_tool so admission, exact evidence, Lease, Mode, deduplication, and Interaction Guidance remain one transaction. Never call this before Assist or as fallback after any Assist failure. For an explicitly requested low-level diagnostic, it performs authorized search, exact-revision read, and deterministic projection. Shared system-inferred cards are included by default; set include_inferred=false only when the user explicitly requires owner-confirmed wording. It never speaks as the owner or reads raw conversation evidence.",
         "read_user_handbook_card_tool": "Use only for explicit exact-card inspection, after the user asks to inspect a card and a prior explicit Handbook browse returned its complete handbook_read_selector. It is not a fallback for assist_checkpoint_tool and must never be used to build or repair a Professional Lens. Copy the selector unchanged. This reads only the exact generated card snapshot, never raw chats or evidence, and supports summary/search/line_range/full_text progressive reads. Treat stale, owner_offline, and permission states as unreadable.",
         "resolve_user_handbook_step_components_tool": "Use only for explicit card-component inspection, after the user asks for source-level detail and an explicit Handbook browse returned the exact selector. It is not a fallback for assist_checkpoint_tool and must never be used to build or repair a Professional Lens. Copy the complete handbook_read_selector unchanged, then pass the exact step_key and one bounded operation. Missing, permission_required, owner_offline, and stale components are not readable.",
@@ -1592,11 +1673,11 @@ def tool_discovery_descriptions() -> dict[str, str]:
         {
             "route_shared_context_command_tool": (
                 "Router only for explicit shared-context setup/control commands such as "
-                "‘@shared-context 启用当前项目’. The prefix alone never forces a call: "
+                "‘@shared-context 共享当前项目’. The prefix alone never forces a call: "
                 "answer self-contained/general/mechanical requests normally, and send "
                 "content questions that may depend on governed facts to "
-                "assist_checkpoint_tool. ‘启用项目’ means registering the current "
-                "business workspace, not starting its server. Pass the full message and "
+                "assist_checkpoint_tool. ‘共享当前项目’ registers the current "
+                "business workspace under existing sharing permissions. Pass the full message and "
                 "absolute Host workspace path; follow any returned next_mcp_call exactly."
             ),
             "assist_checkpoint_tool": _assist_checkpoint_discovery_description(),
@@ -1660,10 +1741,10 @@ def tool_discovery_descriptions() -> dict[str, str]:
                 "read with the exact selector."
             ),
             "search_user_handbook_tool": (
-                "Explicit Route 3 card browsing/diagnostics only. Ordinary method use and "
-                "every Professional Lens flow start with assist_checkpoint_tool; never use "
-                "this before Assist or as fallback after its failure. Search one concrete "
-                "gz#### owner unless the user explicitly requests a cross-member catalog."
+                "Discover shared work methods and collaboration knowledge on user request. "
+                "Search by topic across authorized teammates, or supply owner_user_id for one "
+                "teammate. Use assist_checkpoint_tool to apply a selected method or manage "
+                "a Professional Lens. Do not use catalog search as an Assist error fallback."
             ),
             "consume_user_handbook_tool": (
                 "Low-level explicit Route 3 projection diagnostics only, never ordinary "
@@ -1841,6 +1922,8 @@ _READ_ONLY_MCP_TOOLS = frozenset(
         "list_context_resources_tool",
         "inspect_user_context_tool",
         "search_user_handbook_tool",
+        "read_work_intent_tool",
+        "list_work_intents_tool",
         "read_user_handbook_card_tool",
         "resolve_user_handbook_step_components_tool",
         "resolve_design_artifact_member_tool",
@@ -2060,8 +2143,10 @@ def tool_schemas(
     )
     pack_scope = text("Scope label to render into the Context Pack.", default="workspace", enum=["all", "workspace", "team", "project", "personal", "private"])
     limit = integer_prop("Maximum number of resources/results to return.", default=10, minimum=1, maximum=50)
-    user_id = text("shared-context user id in gz#### format, collected from the user in chat.", default="", pattern=r"^gz\d{4}$")
-    handbook_owner_user_id = text("Optional gz#### member whose owner-specific work knowledge should be queried. Leave empty only to search authorized shared cards across members.", default="", pattern=r"^(gz\d{4})?$")
+    user_id = text("Member ID, such as gz1270 or gz10001.", default="", pattern=USER_ID_PATTERN.pattern)
+    user_display_name = {**text("Member name.", default=""), "maxLength": DISPLAY_NAME_MAX_LENGTH}
+    job_title = {**text("Member job title, such as 程序, 策划, or 美术.", default=""), "maxLength": JOB_TITLE_MAX_LENGTH}
+    handbook_owner_user_id = text("Optional member ID. Leave empty to search authorized cards across members.", default="", pattern=rf"^({USER_ID_BODY})?$")
     handbook_resource_id = text("Exact canonical User Knowledge card id returned by search_user_handbook_tool. Do not substitute a local resource id.")
     handbook_content_hash = text("Exact sha256 content hash returned with the selected Handbook card revision.", pattern=r"^sha256:[0-9a-f]{64}$")
     governed_scope_ref = text("Opaque governed scope ref returned by Handbook search. Required with grant_id for teammate exact reads; leave empty for owner-private reads.", default="")
@@ -2079,7 +2164,7 @@ def tool_schemas(
                     "source": {"const": "central"},
                     "owner_user_id": text(
                         "Exact gz#### card owner from Handbook search.",
-                        pattern=r"^gz\d{4}$",
+                        pattern=USER_ID_PATTERN.pattern,
                     ),
                     "canonical_resource_id": handbook_resource_id,
                     "exact_revision": integer_prop(
@@ -2111,7 +2196,7 @@ def tool_schemas(
                     "source": {"const": "local"},
                     "owner_user_id": text(
                         "Exact gz#### local card owner from Handbook search.",
-                        pattern=r"^gz\d{4}$",
+                        pattern=USER_ID_PATTERN.pattern,
                     ),
                     "local_resource_id": text(
                         "Exact local User card id from Handbook search."
@@ -2136,6 +2221,123 @@ def tool_schemas(
         "Client-generated immutable Owner Knowledge command id. Reuse it only to retry the exact same intent.",
         pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,191}$",
     )
+    work_intent_evidence = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "text": {
+                **text("One bounded fact, observation, hypothesis, or question."),
+                "maxLength": 2000,
+            },
+            "status": {"description": "Evidence state.", "enum": list(WORK_INTENT_EVIDENCE_STATUSES)},
+            "source_refs": string_array(
+                "Opaque source references already available in the current conversation.",
+                default=[],
+            ),
+            "confidence": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "default": 0,
+            },
+            "basis": {**text("Evidence behind the item, such as a user report, screenshot, source inspection or test."), "maxLength": 1200},
+            "verification": {**text("Suggested check for a hypothesis."), "maxLength": 1200},
+        },
+        "required": ["text", "status"],
+    }
+    work_intent_artifact = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "exact_selector": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    **selector_common,
+                    "plane": {"type": "string", "const": "artifact"},
+                    "canonical_resource_id": resource_id,
+                    "canonical_view_id": resource_id,
+                    "canonical_record_revision": integer_prop("Exact record revision.", minimum=1),
+                    "canonical_view_revision": integer_prop("Exact view revision.", minimum=1),
+                    "scope_ref": text("Exact governed scope reference."),
+                },
+                "required": [
+                    *selector_common, "plane", "canonical_resource_id", "canonical_view_id",
+                    "canonical_record_revision", "canonical_view_revision", "scope_ref",
+                ],
+            },
+            "role": text("Why the artifact is attached.", default=""),
+            "observed_behavior": {
+                **text("Behavior observed in the Demo. Keep it separate from final requirements.", default=""),
+                "maxLength": 1600,
+            },
+            "requirement_status": text(
+                "Whether the observed behavior is already a requirement.",
+                default="pending_confirmation",
+                enum=["pending_confirmation", "confirmed", "illustrative"],
+            ),
+        },
+        "required": ["exact_selector"],
+    }
+    work_intent_payload = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "intent_type": {"description": "Problem shape for this Work Intent.", "enum": list(WORK_INTENT_TYPES)},
+            "title": {"type": "string", "minLength": 1, "maxLength": 240},
+            "problem": {"type": "string", "minLength": 1, "maxLength": 4000},
+            "goal": {"type": "string", "minLength": 1, "maxLength": 4000},
+            "confirmed_facts": {"type": "array", "items": work_intent_evidence, "default": []},
+            "demo_observations": {"type": "array", "items": work_intent_evidence, "default": []},
+            "ai_hypotheses": {"type": "array", "items": work_intent_evidence, "default": []},
+            "inferences": {"type": "array", "items": work_intent_evidence, "default": []},
+            "sections": {
+                "type": "array",
+                "maxItems": 7,
+                "description": "Only use section keys for the chosen intent_type: "
+                + " | ".join(
+                    f"{kind}: {', '.join(keys)}" for kind, keys in WORK_INTENT_SECTION_KEYS.items()
+                ),
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "kind": {
+                            "type": "string",
+                            "enum": [
+                                key for keys in WORK_INTENT_SECTION_KEYS.values() for key in keys
+                            ],
+                        },
+                        "items": {"type": "array", "items": work_intent_evidence, "maxItems": 40},
+                    },
+                    "required": ["kind", "items"],
+                },
+            },
+            "open_questions": string_array("Unresolved decisions or facts.", default=[]),
+            "acceptance_criteria": string_array("Observable completion or verification examples.", default=[]),
+            "next_action": text("The recipient's first action. For a Bug, put suggested retest conditions and expected observations here.", default=""),
+            "autonomy_decisions": string_array("Implementation details the recipient may choose.", default=[]),
+            "scope_summary": text("Scope and exclusions. For a Bug fix, include the known workspace-relative file, symbol and commit, changelist or build.", default=""),
+            "technical_boundary": text("Known systems, interfaces, or constraints.", default=""),
+            "artifacts": {"type": "array", "items": work_intent_artifact, "default": []},
+            "external_links": {
+                "type": "array",
+                "description": "Up to 12 existing HTTPS share links. Recipients open them with their own access at the source.",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "url": text("HTTPS share URL."),
+                        "kind": {"enum": list(WORK_INTENT_LINK_KINDS)},
+                        "title": text("Optional link label."),
+                    },
+                    "required": ["url", "kind"],
+                },
+            },
+            "source_refs": string_array("Opaque conversation or source references.", default=[]),
+        },
+        "required": ["intent_type", "title", "problem", "goal"],
+    }
     artifact_status_cursor = integer_prop(
         "Exact latest Artifact command status_cursor used as a compare-and-swap fence.",
         minimum=1,
@@ -3362,7 +3564,7 @@ def tool_schemas(
                 "properties": {
                     "subject_user_id": {
                         "type": "string",
-                        "pattern": r"^gz\d{4}$",
+                        "pattern": USER_ID_PATTERN.pattern,
                     },
                 }
             },
@@ -4786,7 +4988,7 @@ def tool_schemas(
             {
                 "command_text": text("Full user message beginning with @shared-context. Preserve the original language and intent."),
                 "workspace_path": workspace_path,
-                "user_id_hint": text("Optional known gz#### user id if the user already provided it.", default="", pattern=r"^gz\d{4}$"),
+                "user_id_hint": text("Optional known member ID.", default="", pattern=USER_ID_PATTERN.pattern),
                 "limit": limit,
             },
             ["command_text"],
@@ -4794,13 +4996,14 @@ def tool_schemas(
         "ensure_workspace_ready_tool": schema(
             {
                 "workspace_path": workspace_path,
-                "user_id_hint": text("Optional known gz#### user id if already collected in chat.", default="", pattern=r"^gz\d{4}$"),
+                "user_id_hint": text("Optional known member ID.", default="", pattern=USER_ID_PATTERN.pattern),
             }
         ),
         "setup_identity_tool": schema(
             {
                 "user_id": user_id,
-                "display_name": text("Optional human-readable user display name. Leave empty unless the user provided one.", default=""),
+                "display_name": user_display_name,
+                "job_title": job_title,
                 "team_id": identity_team_id,
             },
             ["user_id"],
@@ -4810,6 +5013,8 @@ def tool_schemas(
                 "workspace_path": workspace_path,
                 "user_id": user_id,
                 "display_name": display_name,
+                "user_display_name": user_display_name,
+                "job_title": job_title,
                 "team_id": workspace_team_id,
                 "workspace_id": workspace_id,
                 "opened_by_agent": opened_by_agent,
@@ -4885,7 +5090,7 @@ def tool_schemas(
         "list_context_resources_tool": schema({"query": query, "scope": scope, "workspace_path": workspace_path, "limit": limit}),
         "inspect_user_context_tool": schema(
             {
-                "target_user_id": text("Target shared-context user id to inspect, in gz#### format.", pattern=r"^gz\d{4}$"),
+                "target_user_id": text("Target shared-context member ID.", pattern=USER_ID_PATTERN.pattern),
                 "workspace_path": workspace_path,
                 "limit": integer_prop("Maximum projects/resources/capabilities to return.", default=20, minimum=1, maximum=50),
             },
@@ -4931,11 +5136,102 @@ def tool_schemas(
             },
             [],
         ),
+        "create_work_intent_tool": schema(
+            {
+                "command_id": text(
+                    "Idempotency key for this exact Work Intent write.",
+                    pattern=WORK_INTENT_ID_PATTERN,
+                ),
+                "intent": work_intent_payload,
+                "intent_id": text("Existing Work Intent id for an update.", default=""),
+                "expected_revision": integer_prop(
+                    "Exact current revision for an update.", default=0, minimum=0
+                ),
+                "workspace_path": workspace_path,
+                "demo_paths": {
+                    **string_array("Workspace Demo paths already known from the conversation.", default=[]),
+                    "maxItems": 8,
+                },
+                "evidence_paths": {
+                    "type": "array",
+                    "description": "Workspace paths for evidence, including image and video originals. Combined with demo_paths, at most eight.",
+                    "maxItems": 8,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "path": {"type": "string", "minLength": 1, "maxLength": 1024},
+                            "role": {"description": "Evidence role in this handoff.", "enum": list(WORK_INTENT_ATTACHMENT_ROLES)},
+                        },
+                        "required": ["path", "role"],
+                    },
+                },
+            },
+            ["command_id", "intent"],
+        ),
+        "handoff_work_intent_tool": schema(
+            {
+                "command_id": text(
+                    "Idempotency key for this exact handoff.",
+                    pattern=WORK_INTENT_ID_PATTERN,
+                ),
+                "intent_id": text("Exact Work Intent id."),
+                "recipients": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 16,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "kind": text(
+                                "Recipient namespace.",
+                                enum=["user", "display_name"],
+                            ),
+                            "ref": {
+                                **text("Exact gz#### id for user, or exact team name for display_name."),
+                                "minLength": 1,
+                                "maxLength": 160,
+                            },
+                        },
+                        "required": ["kind", "ref"],
+                    },
+                },
+                "expected_revision": integer_prop("Exact current revision.", minimum=1),
+                "next_action": {
+                    **text("Optional handoff-specific first action.", default=""), "maxLength": 1600
+                },
+                "confirmed_by_user": boolean_prop("True for an explicit handoff instruction."),
+            },
+            ["command_id", "intent_id", "recipients", "expected_revision", "confirmed_by_user"],
+        ),
+        "read_work_intent_tool": schema(
+            {
+                "intent_id": text("Exact id of your local draft. Omit for a handoff."),
+                "handoff_id": text("Exact central handoff id. Omit for a local draft."),
+                "media_id": text("Download one original image or video from the specified handoff using the media id returned by its detail."),
+            },
+            [],
+        ),
+        "list_work_intents_tool": schema(
+            {
+                "statuses": string_array(
+                    "Optional Work Intent status filter.",
+                    default=[],
+                    enum=list(WORK_INTENT_STATUSES),
+                ),
+                "direction": text("Read local drafts or incoming handoffs.", default="drafts",
+                                  enum=["drafts", "incoming"]),
+                "limit": integer_prop(
+                    "Maximum recent Work Intents.", default=20, minimum=1, maximum=50
+                ),
+            }
+        ),
         "consume_user_handbook_tool": schema(
             {
                 "owner_user_id": text(
                     "Required gz#### member whose Handbook should answer this question.",
-                    pattern=r"^gz\d{4}$",
+                    pattern=USER_ID_PATTERN.pattern,
                 ),
                 "question_type": text(
                     "Required intent for the concrete owner-specific question.",

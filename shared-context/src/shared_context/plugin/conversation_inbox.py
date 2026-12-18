@@ -10,6 +10,7 @@ from typing import Any
 from ..agent_identity import canonical_agent_name
 from ..contracts.models import Identity, WorkspaceRecord
 from ..contracts.utils import now_iso, sha256_text, stable_id, utf8_safe_text
+from .antigravity_transcript import antigravity_turn
 from .artifact_provenance import transcript_artifact_observations
 from .conversation_attribution import is_quoted_or_forwarded_text
 from .conversation_identity import native_transcript_ref_id
@@ -78,7 +79,8 @@ class ConversationInbox:
         inbox_ref_id = self.ref_id(workspace.workspace_id, agent_name, window_id_hash, session_id_hash)
         now_epoch = int(time.time())
         self.prune_expired(inbox_ref_id=inbox_ref_id, now_epoch=now_epoch)
-        role, text = hook_message(native_hook_event, raw_input)
+        agent = canonical_agent_name(agent_name)
+        role, text = hook_message(native_hook_event, raw_input, agent_name=agent)
         if not role or not text:
             return {
                 "status": "no_supported_text",
@@ -381,6 +383,37 @@ class ConversationInbox:
                 current["last_capture_epoch"] = 0
         return removed, current
 
+    def capture_antigravity_turn(
+        self,
+        native_hook_event: str,
+        raw_input: dict[str, Any],
+        workspace: WorkspaceRecord,
+        safe_refs: dict[str, Any],
+        identity: Identity,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if native_hook_event.casefold() != "stop" or raw_input.get("fullyIdle") is not True:
+            skipped = {"status": "not_applicable", "captured_count": 0}
+            return skipped, skipped
+        turn_ref, reply = antigravity_turn(
+            session_id=first_scalar(raw_input, ["session_id", "conversationId"]),
+            locator=first_scalar(raw_input, ["transcriptPath"]),
+            prompt=first_text(raw_input, ["lastUserInput"]),
+        )
+        turn_fields = {"turn_id": turn_ref, "timestamp": now_iso()}
+        prompt_capture = self.capture(
+            "antigravity", "Stop",
+            {"lastUserInput": raw_input.get("lastUserInput"), **turn_fields},
+            workspace, safe_refs, identity,
+        )
+        if not reply:
+            return prompt_capture, {"status": "assistant_transcript_unavailable", "captured_count": 0}
+        reply_capture = self.capture(
+            "antigravity", "afterAgentResponse",
+            {"last_agent_message": reply, **turn_fields},
+            workspace, safe_refs, identity,
+        )
+        return prompt_capture, reply_capture
+
     def capture_transcript_delta(
         self,
         agent_name: str,
@@ -561,10 +594,14 @@ class ConversationInbox:
             )
 
 
-def hook_message(native_hook_event: str, payload: dict[str, Any]) -> tuple[str, str]:
+def hook_message(
+    native_hook_event: str, payload: dict[str, Any], *, agent_name: str = "",
+) -> tuple[str, str]:
     key = "".join(ch for ch in str(native_hook_event).lower() if ch.isalnum())
     if key in {"userpromptsubmit", "beforesubmitprompt"}:
         return "user", first_text(payload, ["prompt", "input", "user_message", "text"])
+    if key == "stop" and agent_name == "antigravity":
+        return "user", first_text(payload, ["lastUserInput"])
     if key in {"afteragentresponse", "messagedisplay", "stop"}:
         return "assistant", first_text(
             payload,

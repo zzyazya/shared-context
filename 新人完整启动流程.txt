@@ -120,13 +120,13 @@ user_id 当前规则：
 一般新人直接双击 install_or_update.bat 即可。
 
 
-五、在 Agent 中启用你的第一个工作区
+五、在 Agent 中共享你的第一个项目
 
 工作区指你当前准备用 Agent 开发或分析的项目目录。
 
 推荐方式是在 Cursor / Codex / Claude Code 中打开你的项目目录，然后在聊天窗口输入：
 
-  @shared-context 启用当前项目
+  @shared-context 共享当前项目
 
 或：
 
@@ -135,11 +135,11 @@ user_id 当前规则：
 如果你还没有初始化 shared-context，Agent 会在聊天里完成低心智初始化：
 
   1. 询问你的 user_id，例如 gz1270。
-  2. 明确说明当前目录将作为 shared-context 工作区启用。
+  2. 告知将按现有权限共享当前目录的项目上下文。
 
 Agent 会自动调用 MCP 工具完成启用、索引和后续推荐。普通新人不需要手工执行底层初始化命令；公共项目建立仍需要负责人显式确认。
 
-这里的“启用当前项目”是 shared-context 的上下文接入动作，不是启动服务器项目。Agent 不应该因此去运行 npm、Java、Python、数据库或后端服务命令，而应该优先调用 shared-context MCP。
+「共享当前项目」通过 shared-context MCP 接入当前项目目录，并按现有权限处理项目上下文。
 
 示例工作区：
 

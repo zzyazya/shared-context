@@ -193,7 +193,7 @@ Admission 只决定“值得继续看什么”；Deep Extraction 负责生成卡
 
 禁止用“需要 owner 进一步解释”“暂无，等待更多证据”之类占位文本补齐正式卡。一个批次中单张卡不合格时只过滤该卡，保留同批其它有效卡；整批为空是正常治理结果，不为凑产物重复调用 LLM。
 
-Deep 对每个 Admission 都必须形成闭合处置：成功形成卡、模型明确给出语义拒绝，或保留为后续独立 Deep 子任务。模型只返回部分 Admission 时，工程层只记录真正被卡片或明确拒绝覆盖的 anchor；遗漏项保持 pending，不能用整批成功、空卡或虚构 rejection 消费掉。多个 Admission 合并成同一 card identity 时，它们都算已被有效处置。
+Deep 为每个 Admission 生成卡片或返回带 `admission_alias` 的明确拒绝原因。工程层只提交有卡片或被明确拒绝的 anchor，遗漏项进入后续独立 Deep 子任务。多个 Admission 合并为同一张卡时，每个有依据的 Admission 都算已处理。
 
 正文必须区分 `transferable_application_contexts` 与 `origin_examples`：
 

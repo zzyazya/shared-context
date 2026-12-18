@@ -53,6 +53,7 @@ SIDECAR_SCHEMA_VERSIONS: dict[str, str] = {
     "owner_read_capability": "owner_read_capability.v3",
     "authenticated_endpoints": "authenticated_endpoints.v3",
     "user_owner_sync": "user_owner_sync.v1",
+    "work_intent": "work_intent.v1",
     "public_project_work_progress": "public_project_work_progress_local.v1",
     "assist_runtime": "assist_runtime_local.v14",
     "assist_task_aggregate": "assist_task_aggregate.v8",

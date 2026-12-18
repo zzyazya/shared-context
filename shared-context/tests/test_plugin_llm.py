@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from shared_context.plugin import source_reader
 from shared_context.contracts.models import (
     AccessPolicy,
     ContentIndex,
@@ -259,6 +260,50 @@ def test_long_source_is_addressable_beyond_one_response_budget(
         "从第 1 行连续读取" in item
         for item in final_guard["must_not_claim"]
     )
+
+
+def test_large_text_pages_reuse_parsing_and_check_changed_content(monkeypatch, tmp_path: Path) -> None:
+    source = tmp_path / "large-source.lua"
+    line = b"-- evidence " + b"a" * 1000 + b"\n"
+    line_count = 18_000
+    source.write_bytes(line * line_count + b"return 'last line'\n")
+    manifest = ResourceManifest(
+        resource_id="large-source",
+        resource_type="design_artifact",
+        title="Large source",
+        owner_user_id="gz1270",
+        space="personal",
+        visibility="private",
+        source=ResourceSource(source_type="local_artifact", locator=str(source)),
+        content_strategy=ContentStrategy(),
+        access=AccessPolicy(),
+        content_index=ContentIndex(),
+    )
+    reader = LocalSourceReader(LocalPolicies(allowed_text_extensions=[".lua"]))
+    checks = []
+    original = source_reader.contains_secret
+
+    def record_scan(text: str) -> bool:
+        checks.append(len(text))
+        return original(text)
+
+    monkeypatch.setattr(source_reader, "contains_secret", record_scan)
+    first = reader.read_source_resource_slice(manifest, None, "full_text", line_count=20)
+    assert first["status"] == "readable_now"
+    assert first["source_total_bytes"] > 16 * 1024 * 1024
+    last = reader.read_source_resource_slice(
+        manifest, None, "line_range", start_line=line_count + 1, line_count=1,
+    )
+    assert last["at_source_end"]
+    assert last["lines"][0]["text"] == "return 'last line'"
+    assert last["content_hash"] == first["content_hash"]
+    assert len(checks) == 1
+
+    with source.open("ab") as stream:
+        stream.write(b"token = 'test-fixture-value-0123456789'\n")
+    changed = reader.read_source_resource_slice(manifest, None, "full_text", line_count=1)
+    assert changed["reason"] == "sensitive_content_detected"
+    assert len(checks) == 2
 
 
 def test_plugin_llm_loads_explicit_shared_context_env_file(monkeypatch, tmp_path: Path) -> None:

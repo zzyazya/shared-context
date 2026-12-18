@@ -1,0 +1,7 @@
+{
+  "name": "shared-context-web-trial",
+  "private": true,
+  "dependencies": {
+    "tweetnacl": "1.0.3"
+  }
+}

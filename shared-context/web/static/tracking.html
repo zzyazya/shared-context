@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>灯塔追踪交互说明 · 星屿计划</title>
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="icon" href="/mark.svg">
+  <style>
+    main { max-width: 880px }
+    img { width: 100%; border-radius: 12px; margin: 22px 0 8px }
+    label { display: block; padding: 10px 0; line-height: 1.8 }
+    input { accent-color: #6054e7; margin-right: 8px }
+    input:checked + span { color: #158366; text-decoration: line-through }
+  </style>
+</head>
+<body>
+  <main>
+    <article class="card">
+      <span class="knowledge-type project_rule">星屿计划 · 交互样例</span>
+      <h1>灯塔追踪交互说明</h1>
+      <p>玩家在地图上选择海岸灯塔后，虚线连接当前位置与目的地。激活观景台时短暂拉远镜头，结束后恢复追踪。</p>
+      <img src="/tracking.png" alt="追踪恢复后，观景台与海岸灯塔之间重新显示虚线。">
+      <h2>体验验收清单</h2>
+      <p>可勾选当前页面中的检查项，结果仅用于本次预览。</p>
+      <label><input type="checkbox"><span>已有目标时，解锁后恢复原有地图缩放和路线。</span></label>
+      <label><input type="checkbox"><span>未选择目标时，解锁后保持区域全貌。</span></label>
+      <label><input type="checkbox"><span>主动取消追踪后，重新打开地图不再出现旧路线。</span></label>
+    </article>
+  </main>
+</body>
+</html>

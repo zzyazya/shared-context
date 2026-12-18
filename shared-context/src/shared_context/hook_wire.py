@@ -11,6 +11,8 @@ HOST_TURN_START_EVENT_KEYS = {
     "cursor": frozenset({"beforesubmitprompt"}),
     "claude-code": frozenset({"userpromptsubmit"}),
     "codex": frozenset({"sessionstart", "userpromptsubmit"}),
+    "codemaker": frozenset({"userpromptsubmit"}),
+    "antigravity": frozenset({"preinvocation"}),
 }
 STOP_EVENT_KEYS = {"stop"}
 SESSION_END_EVENT_KEYS = frozenset({"sessionend"})

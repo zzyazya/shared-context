@@ -3,8 +3,12 @@ from __future__ import annotations
 import os
 import re
 import stat
+from collections import OrderedDict
 from dataclasses import dataclass
+from heapq import nsmallest
 from pathlib import Path, PurePosixPath
+from sys import getsizeof
+from threading import Lock
 from typing import Callable
 
 from ..contracts.models import (
@@ -15,7 +19,7 @@ from ..contracts.models import (
 )
 from ..contracts.policy import PolicyError, PolicyGate
 from ..contracts.query import validate_search_query
-from ..contracts.utils import sha256_file, text_summary
+from ..contracts.utils import sha256_bytes, text_summary
 
 DISCOVERY_EXCLUDE_DIRS = {
     ".git",
@@ -80,8 +84,10 @@ SECRET_PATTERNS = [
     re.compile(r"(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*['\"]?[A-Za-z0-9_\-]{16,}"),
     re.compile(r"sk-[A-Za-z0-9]{20,}"),
 ]
-MAX_PROGRESSIVE_SOURCE_BYTES = 16 * 1024 * 1024
+MAX_PROGRESSIVE_SOURCE_BYTES = 64 * 1024 * 1024
 MAX_PROGRESSIVE_PAGE_LINES = 500
+MAX_PROGRESSIVE_SOURCE_LINES = 1_000_000
+MAX_TEXT_SNAPSHOT_CACHE_BYTES = 96 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -97,6 +103,12 @@ class SourceTextSnapshot:
     text: str
     lines: tuple[str, ...]
     total_bytes: int
+    content_digest: str = ""
+
+
+_snapshot_cache: OrderedDict[str, tuple[SourceTextSnapshot, int]] = OrderedDict()
+_snapshot_cache_lock = Lock()
+_snapshot_cache_bytes = 0
 
 
 class SourceReadError(RuntimeError):
@@ -157,7 +169,7 @@ class LocalSourceReader:
             content=page["content"],
             content_hash=(
                 resource.source.last_known_hash
-                or sha256_file(Path(locator))
+                or snapshot.content_digest
             ),
             loaded_mode="full_text",
             source_boundary="local_sidecar_source_read",
@@ -249,7 +261,7 @@ class LocalSourceReader:
             }
         content_hash = (
             resource.source.last_known_hash
-            or sha256_file(Path(resource.source.locator))
+            or snapshot.content_digest
         )
         if operation == "full_text":
             page = progressive_line_page(
@@ -324,27 +336,23 @@ class LocalSourceReader:
             }
         assert query_contract is not None
         max_hits = min(50, max(1, int(max_results or 20)))
-        all_matches: list[dict[str, str | int]] = []
-        for index, line in enumerate(snapshot.lines, start=1):
-            folded = line.casefold()
-            score = sum(
-                1 for term in query_contract.terms if term in folded
-            )
-            if score:
-                all_matches.append(
-                    {"line_number": index, "text": line, "score": score}
-                )
-        all_matches.sort(
-            key=lambda item: (-int(item["score"]), int(item["line_number"]))
-        )
+        match_count = 0
+
+        def scored_lines():
+            nonlocal match_count
+            for index, line in enumerate(snapshot.lines, start=1):
+                folded = line.casefold()
+                score = sum(1 for term in query_contract.terms if term in folded)
+                if score:
+                    match_count += 1
+                    yield -score, index
+
+        best_matches = nsmallest(max_hits, scored_lines())
         matches: list[dict[str, str | int]] = []
         response_bytes = 0
         response_limit = self._response_limit(resource)
-        for raw in all_matches[:max_hits]:
-            item = {
-                "line_number": int(raw["line_number"]),
-                "text": str(raw["text"]),
-            }
+        for _, line_number in best_matches:
+            item = {"line_number": line_number, "text": snapshot.lines[line_number - 1]}
             rendered = f"{item['line_number']}: {item['text']}"
             item_bytes = len(rendered.encode("utf-8")) + (
                 1 if matches else 0
@@ -354,7 +362,7 @@ class LocalSourceReader:
             matches.append(item)
             response_bytes += item_bytes
         matches.sort(key=lambda item: int(item["line_number"]))
-        truncated = len(matches) < len(all_matches)
+        truncated = len(matches) < match_count
         return {
             "status": "readable_now",
             "resource_id": resource.resource_id,
@@ -363,7 +371,7 @@ class LocalSourceReader:
             "query": query_contract.normalized,
             "matches": matches,
             "match_count": len(matches),
-            "total_match_count": len(all_matches),
+            "total_match_count": match_count,
             "content": "\n".join(f"{item['line_number']}: {item['text']}" for item in matches),
             "content_hash": content_hash,
             "source_boundary": "local_sidecar_source_read",
@@ -403,19 +411,15 @@ class LocalSourceReader:
             roots=roots,
             workspace=workspace,
         )
-        total_bytes = path.stat().st_size
-        if total_bytes > MAX_PROGRESSIVE_SOURCE_BYTES:
-            raise SourceReadError(
-                "source_exceeds_progressive_read_limit"
-            )
-        text = path.read_text(encoding="utf-8", errors="replace")
-        if contains_secret(text):
-            raise SensitiveSourceError("sensitive_content_detected")
-        return SourceTextSnapshot(
-            text=text,
-            lines=tuple(text.splitlines()),
-            total_bytes=total_bytes,
-        )
+        with path.open("rb") as stream:
+            before = os.fstat(stream.fileno())
+            if before.st_size > MAX_PROGRESSIVE_SOURCE_BYTES:
+                raise SourceReadError("source_exceeds_progressive_read_limit")
+            raw = stream.read(before.st_size + 1)
+            after = os.fstat(stream.fileno())
+        if len(raw) != before.st_size or before.st_mtime_ns != after.st_mtime_ns:
+            raise SourceReadError("source_changed_during_read")
+        return _parsed_snapshot(raw)
 
     def _response_limit(self, resource: ResourceManifest) -> int:
         return max(
@@ -425,6 +429,37 @@ class LocalSourceReader:
                 int(self.policies.max_read_bytes or 1),
             ),
         )
+
+
+def _parsed_snapshot(raw: bytes) -> SourceTextSnapshot:
+    global _snapshot_cache_bytes
+    digest = sha256_bytes(raw)
+    with _snapshot_cache_lock:
+        existing = _snapshot_cache.get(digest)
+        if existing is not None:
+            _snapshot_cache.move_to_end(digest)
+            return existing[0]
+
+    original = raw.decode("utf-8", errors="replace")
+    text = original.replace("\r\n", "\n").replace("\r", "\n") if "\r" in original else original
+    if contains_secret(text):
+        raise SensitiveSourceError("sensitive_content_detected")
+    line_separators = "\n\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+    line_count = sum(text.count(separator) for separator in line_separators)
+    line_count += int(bool(text) and text[-1] not in line_separators)
+    if line_count > MAX_PROGRESSIVE_SOURCE_LINES:
+        raise SourceReadError("source_exceeds_progressive_line_limit")
+    snapshot = SourceTextSnapshot(text, tuple(text.splitlines()), len(raw), digest)
+    weight = getsizeof(text) + getsizeof(snapshot.lines) + sum(map(getsizeof, snapshot.lines))
+    if weight <= MAX_TEXT_SNAPSHOT_CACHE_BYTES:
+        with _snapshot_cache_lock:
+            if digest not in _snapshot_cache:
+                while _snapshot_cache and _snapshot_cache_bytes + weight > MAX_TEXT_SNAPSHOT_CACHE_BYTES:
+                    _, (_, removed_weight) = _snapshot_cache.popitem(last=False)
+                    _snapshot_cache_bytes -= removed_weight
+                _snapshot_cache[digest] = (snapshot, weight)
+                _snapshot_cache_bytes += weight
+    return snapshot
 
 
 def discover_context_inventory(

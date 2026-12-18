@@ -171,11 +171,16 @@ def test_repeated_identity_setup_inherits_existing_team_when_omitted(
     sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
     assert sidecar.setup_identity("gz1270", team_id="team-a")["status"] == "ready"
 
-    repeated = sidecar.setup_identity("gz1270", display_name="New name")
+    repeated = sidecar.setup_identity("gz1270", display_name="New name", job_title="程序")
 
     assert repeated["status"] == "ready"
     assert repeated["identity"]["team_id"] == "team-a"
     assert repeated["identity"]["display_name"] == "New name"
+    assert repeated["identity"]["job_title"] == "程序"
+    saved = sidecar.setup_identity("gz1270", job_title="策划")["identity"]
+    assert saved["display_name"] == "New name"
+    assert saved["job_title"] == "策划"
+    assert saved["local_device_id"] == repeated["identity"]["local_device_id"]
 
 
 def test_already_enabled_workspace_does_not_hide_identity_rebind_attempt(

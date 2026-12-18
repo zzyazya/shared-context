@@ -2561,6 +2561,49 @@ def test_partial_deep_admission_omission_is_retried_as_its_own_subunit(
     assert len(repository.list_assets("user_distillation")) == 2
 
 
+def test_explicit_deep_rejection_finishes_alongside_a_valid_card(
+    tmp_path: Path,
+) -> None:
+    class PartialRejectionLLM(PartialAdmissionOmissionLLM):
+        def deep_extract(self, payload, *, max_completion_tokens):
+            result = super().deep_extract(
+                payload, max_completion_tokens=max_completion_tokens
+            )
+            result["rejections"] = [
+                {
+                    "admission_alias": payload["admissions"][-1]["admission_alias"],
+                    "reason": "insufficient_evidence",
+                }
+            ]
+            return result
+
+    engine, repository, runtime, _llm, identity, workspace = make_engine(tmp_path)
+    llm = PartialRejectionLLM()
+    engine.llm = llm
+    value = projection(identity, workspace)
+    principal = AuthenticatedPrincipal.from_identity(identity)
+    prepared = engine._prepare_batch_admissions(
+        [value],
+        principal=principal,
+        workspace=workspace,
+        cycle_id="explicit-rejection",
+    )
+    result = engine.process_projection(
+        value,
+        principal=principal,
+        workspace=workspace,
+        policies=LocalPolicies(upload_enabled=False),
+        cycle_id="explicit-rejection",
+        prepared_decisions=prepared[value["projection_digest"]],
+    )
+
+    assert result["status"] == "formal_cards_created"
+    assert len(result["cards"]) == 1
+    assert len(repository.list_assets("user_distillation")) == 1
+    assert len(runtime.commits) == 1
+    assert llm.deep_calls == 1
+
+
 def test_invalid_optional_deep_relation_does_not_retry_valid_cards(
     tmp_path: Path,
 ) -> None:

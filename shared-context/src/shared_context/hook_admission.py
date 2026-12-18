@@ -230,6 +230,7 @@ def _persist(path: Path, key: str, state: str, now: float, reason: str) -> None:
             _write_state(
                 path,
                 {
+                    **current,
                     "schema": GATE_SCHEMA,
                     "window_key": key,
                     "state": state,
@@ -242,6 +243,30 @@ def _persist(path: Path, key: str, state: str, now: float, reason: str) -> None:
         # Admission state is a bounded optimization hint, not authority.  A
         # busy or unavailable local state file must never block the Host turn.
         return
+
+
+def claim_conversation_instruction(home: str, key: str, revision: str) -> bool:
+    from .contracts.storage import process_file_lock
+
+    path = _state_path(home, key)
+    try:
+        with process_file_lock(path.parent / "gate-state.lock", timeout=0.25):
+            timestamp = time.time()
+            current = _read_state(path, timestamp)
+            if current.get("state") == "paused" or current.get("instruction_revision") == revision:
+                return False
+            _write_state(path, {
+                **current,
+                "schema": GATE_SCHEMA,
+                "window_key": key,
+                "state": "cold",
+                "updated_at": timestamp,
+                "instruction_revision": revision,
+            })
+            _prune_gate_states(path.parent, timestamp)
+            return True
+    except (OSError, TimeoutError):
+        return False
 
 
 def high_confidence_work_state_hint(text: str) -> bool:
@@ -309,6 +334,7 @@ def classify_hook(
         "sessionstart",
         "beforesubmitprompt",
         "userpromptsubmit",
+        "preinvocation",
     }:
         if current == "paused" and explicit:
             _persist(path, key, "cold", timestamp, "explicit_resume")

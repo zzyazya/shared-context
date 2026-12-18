@@ -1081,6 +1081,38 @@ def test_service_reconcile_schedules_design_work_without_running_llm(
     assert result["processing_deferred_to_durable_dispatcher"] is True
 
 
+def test_design_discussion_without_a_decision_closes_without_a_note(
+    tmp_path: Path,
+) -> None:
+    def analyzer(payload):
+        if payload["task"] == "admit_persistent_design_objects":
+            return admission_output(payload, [admission_object(payload)])
+        return {
+            "notes": [],
+            "unchanged_object_keys": [payload["admitted_objects"][0]["object_key"]],
+        }
+
+    state, identity, workspace, route, codex_root, _ = route_fixture(tmp_path, analyzer)
+    write_codex_transcript(
+        codex_root / "discussion.jsonl",
+        Path(workspace.root_path),
+        [
+            ("user", "比较当前项目 AAA 系统的调度选项，暂不改变方案。"),
+            ("assistant", "可以考虑将 BBB 模块改为异步。"),
+        ],
+    )
+    policies = state.get_policies()
+    route.run_event(workspace_event(identity, workspace), identity, workspace, policies)
+    result = route.run_event(explicit_event(identity, workspace), identity, workspace, policies)
+
+    processed, = result["processed_projections"]
+    assert processed["receipt"]["unchanged_object_keys"] == ["aaa-system"]
+    assert not route.generated_proposals.list_pending()
+    assert not [item for item in state.list_resources() if item.resource_type == "design_evolution"]
+    replay = route.run_event(explicit_event(identity, workspace), identity, workspace, policies)
+    assert replay["processed_projections"] == []
+
+
 def test_explicit_refresh_consumes_first_backfill_in_same_pass(tmp_path: Path) -> None:
     calls = []
 

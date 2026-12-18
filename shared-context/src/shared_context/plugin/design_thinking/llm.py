@@ -94,7 +94,7 @@ class DesignThinkingLLM:
         return self.maintain(materials, self.admit(materials))
 
     def admit(self, materials: DesignMaterialBundle) -> DesignAdmission:
-        admission_payload = material_payload(materials, task="admit_persistent_design_objects", include_note_content=False)
+        admission_payload = material_payload(materials)
         raw_admission = (
             self._analyze(admission_payload)
             if self.analyzer is not None
@@ -128,13 +128,16 @@ class DesignThinkingLLM:
             if self.analyzer is not None
             else design_note_maintenance_json(note_payload)
         )
-        notes = validate_note_maintenance(raw_notes, materials, bound)
+        notes, unchanged_object_keys = validate_note_maintenance(
+            raw_notes, materials, bound
+        )
         return DesignDetection(
             is_design_activity=True,
             confidence=admission.confidence,
             notes=notes,
             reason=admission.reason,
             admissions=admission.objects,
+            unchanged_object_keys=unchanged_object_keys,
         )
 
     def triage_history_windows(
@@ -319,15 +322,16 @@ def design_note_maintenance_json(payload: dict[str, Any]) -> dict[str, Any]:
         system=(
             "你是 shared-context 本机 Design Route 的 Change Proposal Pass。Admission Pass 已经给出通过对象粒度、长期价值和归属闸门的 bound 上层对象。"
             "你不能新增对象、改变 design_domain/object_key/governed_scope、猜测新的项目归属或匹配未提供的资源。"
-            "只为 admitted_objects 生成有界的候选摘要与演进变化，作为中央 canonical Note 的 Proposal：当前摘要说明本次证据支持的现状、主要组成和边界；"
-            "演进过程说明本次证据支持的形成原因、旧方向替代和模块变化。保留明确模块名、变化动作和原因，"
-            "忽略普通实现流水和机械 diff。摘要必须先写该对象独有职责，再明确它不覆盖的父级/子级内容，避免产品、架构和子系统摘要"
+            "先找本次材料明确支持的设计结论或新出现的历史依据，再生成 Proposal。把待定提议、讨论中的选项、已经采纳的决定分清；"
+            "助手单独建议、实现流水、机械 diff 和对已知事实的复述都不足以改变当前方案。若没有可追溯的设计增量，"
+            "只将该 object_key 放入 unchanged_object_keys。现状未变但出现新的取舍依据时，保留当前设计并补充演进原因。"
+            "当前摘要先写该对象独有职责和边界，演进过程保留具体模块、改变之前和之后的行为以及有证据的原因。避免产品、架构和子系统摘要"
             "都重复整套全局组件清单。不要输出隐藏思维链，不要决定权限、发布或 revision。只能输出严格 JSON。"
         ),
         task="maintain_bound_design_notes",
         schema=design_note_response_schema(),
         rules={
-            "closed_world": "每个 admitted object 恰好输出一个 Note；不能输出其它 object_key。",
+            "closed_world": "每个 admitted object 恰好出现在 notes 或 unchanged_object_keys 之一，禁止遗漏、重复或添加其它 key。",
             "existing_note": "matched_resource_id 必须与 admitted object 完全一致。",
             "summary": "回答当前方案是什么，不写执行日志。",
             "object_boundary": "summary 只保留该对象自身能力、输入输出和稳定边界；上层产品闭环或下层模块只作为关系提及，不展开成重复摘要。",
@@ -471,6 +475,7 @@ def design_admission_response_schema() -> dict[str, Any]:
 def design_note_response_schema() -> dict[str, Any]:
     return strict_object(
         {
+            "unchanged_object_keys": string_array_schema(),
             "notes": array_schema(
                 strict_object(
                     {
@@ -654,10 +659,24 @@ def material_payload(
     materials: DesignMaterialBundle,
     *,
     task: str = "admit_persistent_design_objects",
-    include_note_content: bool = False,
+    matched_resource_ids: set[str] | None = None,
 ) -> dict[str, Any]:
+    maintaining = matched_resource_ids is not None
+    if matched_resource_ids is None:
+        note_sources = rank_existing_design_notes(materials, limit=12)
+        artifact_sources = rank_artifact_identity_candidates(materials, limit=12)
+        pending_candidates = [
+            compact_pending_candidate(item) for item in materials.pending_candidates[:20]
+        ]
+    else:
+        note_sources = [
+            note for note in materials.existing_notes
+            if note.get("resource_id") in matched_resource_ids
+        ]
+        artifact_sources = []
+        pending_candidates = []
     existing_notes: list[dict[str, Any]] = []
-    for note in rank_existing_design_notes(materials, limit=12):
+    for note in note_sources:
         item = {
             "resource_id": str(note.get("resource_id", "")),
             "subject": str(note.get("subject", ""))[:300],
@@ -684,7 +703,7 @@ def material_payload(
                 note.get("evidence_window_end", "")
             ),
         }
-        if include_note_content:
+        if maintaining:
             item["evolution_text"] = str(note.get("evolution_text", ""))[:6000]
         existing_notes.append(item)
     chunks: list[dict[str, Any]] = []
@@ -727,10 +746,7 @@ def material_payload(
             "lifecycle_state": str(item.get("lifecycle_state", "unknown")),
             "artifact_member": bool(item.get("artifact_member", False)),
         }
-        for item in rank_artifact_identity_candidates(
-            materials,
-            limit=12,
-        )
+        for item in artifact_sources
         if item.get("relative_path") and item.get("design_object_key")
     ]
     return {
@@ -740,7 +756,7 @@ def material_payload(
         "allowed_governed_scopes": materials.governed_scope_candidates[:20],
         "allowed_binding_evidence_refs": allowed_binding_evidence_refs(materials),
         "existing_notes": existing_notes,
-        "pending_candidates": [compact_pending_candidate(item) for item in materials.pending_candidates[:20]],
+        "pending_candidates": pending_candidates,
         "input_chunks": chunks,
         "allowed_artifact_refs": artifact_refs,
         "artifact_identity_candidates": artifact_identity_candidates,
@@ -904,23 +920,16 @@ def note_maintenance_payload(
     materials: DesignMaterialBundle,
     admitted_objects: list[DesignObjectCandidate],
 ) -> dict[str, Any]:
-    payload = material_payload(
-        materials,
-        task="maintain_bound_design_notes",
-        include_note_content=True,
-    )
     admitted_ids = {
         item.matched_resource_id
         for item in admitted_objects
         if item.matched_resource_id
     }
-    admitted_keys = {item.object_key for item in admitted_objects}
-    payload["existing_notes"] = [
-        item
-        for item in payload["existing_notes"]
-        if item.get("resource_id") in admitted_ids
-        or item.get("object_key") in admitted_keys
-    ]
+    payload = material_payload(
+        materials,
+        task="maintain_bound_design_notes",
+        matched_resource_ids=admitted_ids,
+    )
     payload["admitted_objects"] = [
         {
             "design_domain": item.design_domain,
@@ -1408,13 +1417,23 @@ def validate_note_maintenance(
     raw: dict[str, Any],
     materials: DesignMaterialBundle,
     admitted_objects: list[DesignObjectCandidate],
-) -> list[DesignNoteCandidate]:
+) -> tuple[list[DesignNoteCandidate], frozenset[str]]:
     raw_notes = raw.get("notes", [])
     if not isinstance(raw_notes, list):
         raise DesignThinkingLLMError("design_notes_array_required")
     admitted = {item.object_key: item for item in admitted_objects}
-    if len(raw_notes) != len(admitted):
-        raise DesignThinkingLLMError("design_note_required_for_each_admitted_object")
+    raw_unchanged = raw.get("unchanged_object_keys", [])
+    if not isinstance(raw_unchanged, list):
+        raise DesignThinkingLLMError("design_unchanged_objects_array_required")
+    unchanged: set[str] = set()
+    for object_key in raw_unchanged:
+        if (
+            not isinstance(object_key, str)
+            or object_key not in admitted
+            or object_key in unchanged
+        ):
+            raise DesignThinkingLLMError("design_unchanged_object_not_admitted")
+        unchanged.add(object_key)
     allowed_artifacts = {
         str(item.get("relative_path", ""))
         for item in materials.artifact_hints
@@ -1422,7 +1441,7 @@ def validate_note_maintenance(
     }
     ranges = {chunk.source.source_id: (chunk.cursor_from, chunk.cursor_to) for chunk in materials.chunks}
     notes: list[DesignNoteCandidate] = []
-    seen: set[str] = set()
+    seen = set(unchanged)
     for item in raw_notes:
         if not isinstance(item, dict):
             raise DesignThinkingLLMError("design_note_object_required")
@@ -1475,7 +1494,9 @@ def validate_note_maintenance(
                 parent_object_key=admission.parent_object_key,
             )
         )
-    return notes
+    if seen != set(admitted):
+        raise DesignThinkingLLMError("design_outcome_required_for_each_admitted_object")
+    return notes, frozenset(unchanged)
 
 
 def allowed_source_binding_refs(materials: DesignMaterialBundle) -> list[str]:

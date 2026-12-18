@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import json
+import time
+from http.client import HTTPConnection, HTTPSConnection
+from pathlib import Path
 from typing import Any, Mapping
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 
+from ..contracts.auth import bearer_header
 from ..contracts.broker_runtime import (
     BROKER_HEALTH_HTTP_TIMEOUT_SECONDS,
     BROKER_LLM_DOCTOR_LIVE_HTTP_TIMEOUT_SECONDS,
@@ -18,6 +23,7 @@ from ..contracts.http_client import current_request_budget, get_json, post_json
 from ..contracts.models import Identity, ProjectRecord, ReadResult, ResourceManifest
 from ..contracts.serde import manifest_from_dict, project_from_dict, read_result_from_dict
 from ..contracts.utils import make_id, to_plain
+from ..contracts.work_media import MEDIA_CHUNK_BYTES, MEDIA_DOWNLOAD_PATH, MEDIA_HANDOFF_PATH, receive_media
 
 class HttpTeamBrokerClient:
     def __init__(self, base_url: str, token: str = ""):
@@ -641,6 +647,104 @@ class HttpTeamBrokerClient:
             )
         except Exception as exc:
             return {"status": "owner_offline", "resource_id": resource_id, "reason": f"broker_http_unavailable:{type(exc).__name__}"}
+
+    def submit_work_handoff(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/work-intents/handoff", {"snapshot": snapshot}, timeout=3.0
+        )
+
+    def _work_media_http(self) -> tuple[HTTPConnection, str, dict[str, str]]:
+        endpoint = urlsplit(self.base_url)
+        if endpoint.scheme not in {"http", "https"} or not endpoint.hostname:
+            raise ValueError("work_handoff_media_endpoint_invalid")
+        connection_type = HTTPSConnection if endpoint.scheme == "https" else HTTPConnection
+        connection = connection_type(endpoint.hostname, endpoint.port, timeout=30)
+        return connection, endpoint.path.rstrip("/"), {
+            **bearer_header(self.token), **self._principal_headers(),
+        }
+
+    def submit_work_handoff_media(self, snapshot: dict[str, Any], media_root: Path) -> dict[str, Any]:
+        metadata = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        media = snapshot["intent"]["media"]
+        deadline = time.monotonic() + 120
+
+        def chunks():
+            yield len(metadata).to_bytes(4, "big") + metadata
+            for item in media:
+                remaining = item["size_bytes"]
+                with (media_root / item["media_id"]).open("rb") as source:
+                    while remaining:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("work_handoff_media_timeout")
+                        chunk = source.read(min(MEDIA_CHUNK_BYTES, remaining))
+                        if not chunk:
+                            raise OSError("work_handoff_media_source_incomplete")
+                        yield chunk
+                        remaining -= len(chunk)
+
+        connection, path_prefix, headers = self._work_media_http()
+        try:
+            connection.request("POST", path_prefix + MEDIA_HANDOFF_PATH, body=chunks(), headers={
+                **headers,
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(len(metadata) + 4 + sum(item["size_bytes"] for item in media)),
+            })
+            with connection.getresponse() as response:
+                result = json.loads(response.read(64 * 1024))
+                if response.status in {400, 401, 403, 409, 413}:
+                    return {"status": "rejected", "reason": result.get("error") or result.get("reason") or "work_handoff_media_rejected"}
+                return result
+        finally:
+            connection.close()
+
+    def download_work_handoff_media(self, handoff_id: str, item: dict[str, Any], root: Path) -> dict[str, Any]:
+        connection, path_prefix, headers = self._work_media_http()
+        try:
+            connection.request(
+                "POST", path_prefix + MEDIA_DOWNLOAD_PATH,
+                body=json.dumps({"handoff_id": handoff_id, "media_id": item["media_id"]}).encode(),
+                headers={**headers, "Content-Type": "application/json"},
+            )
+            with connection.getresponse() as response:
+                if response.headers.get_content_type() != "application/octet-stream":
+                    return json.loads(response.read(64 * 1024))
+                if response.status != 200 or int(response.headers.get("Content-Length", "0")) != item["size_bytes"]:
+                    raise ValueError("work_handoff_media_response_invalid")
+                _, path = receive_media(
+                    response, root, item["size_bytes"], item["media_id"],
+                    suffix=Path(item["file_name"]).suffix.casefold(),
+                    deadline=time.monotonic() + 120,
+                )
+                return {"status": "ok", "local_path": str(path), **item}
+        finally:
+            connection.close()
+
+    def register_work_handoff_name(self, display_name: str) -> dict[str, Any]:
+        return self.register_member_profile(display_name=display_name)
+
+    def register_member_profile(self, **profile: str) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/work-intents/profile", profile, timeout=1.0
+        )
+
+    def resolve_work_handoff_recipients(
+        self, workspace_id: str, names: list[str]
+    ) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/work-intents/recipients",
+            {"workspace_id": workspace_id, "names": names},
+            timeout=3.0,
+        )
+
+    def list_work_handoffs(self, limit: int) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/work-intents/inbox", {"limit": limit}, timeout=3.0
+        )
+
+    def read_work_handoff(self, handoff_id: str) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/work-intents/read", {"handoff_id": handoff_id}, timeout=3.0
+        )
 
     def submit_generated_proposal(self, proposal: dict[str, Any]) -> dict[str, Any]:
         return self._authenticated_post(

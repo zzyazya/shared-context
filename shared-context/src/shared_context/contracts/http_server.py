@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from ipaddress import ip_address
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from shutil import copyfileobj
 from typing import Any, Callable
 
 from .auth import AuthManager
@@ -31,6 +34,12 @@ class HttpConflictError(ValueError):
     response_status = "conflict"
 
 
+@dataclass(frozen=True)
+class BinaryFileResponse:
+    path: Path
+    size: int
+
+
 class JsonHandler(BaseHTTPRequestHandler):
     server_version = "shared-context-json/1.0"
 
@@ -39,13 +48,20 @@ class JsonHandler(BaseHTTPRequestHandler):
         self._handle(lambda payload: route_get(self.path, payload))
 
     def do_POST(self) -> None:  # noqa: N802
+        stream_routes = getattr(self.server, "stream_post_routes", {})
+        if self.path in stream_routes:
+            self._handle(lambda payload: stream_routes[self.path](self, payload), read_json=False)
+            return
         route_post = getattr(self.server, "route_post")
         self._handle(lambda payload: route_post(self.path, payload))
 
     def log_message(self, _format: str, *args: Any) -> None:
         return
 
-    def _handle(self, callback: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+    def _handle(
+        self, callback: Callable[[dict[str, Any]], dict[str, Any] | BinaryFileResponse],
+        *, read_json: bool = True,
+    ) -> None:
         auth: AuthManager = getattr(self.server, "auth_manager")
         if not auth.verify_header(self.headers.get("Authorization", "")):
             self._send({"status": "unauthorized", "reason": "missing_or_invalid_bearer_token"}, HTTPStatus.UNAUTHORIZED)
@@ -59,7 +75,7 @@ class JsonHandler(BaseHTTPRequestHandler):
             )
             return
         try:
-            payload = self._read_json()
+            payload = self._read_json() if read_json else {}
             principal_factory = getattr(self.server, "principal_factory", None)
             if principal_factory is not None:
                 principal = principal_factory(self.path, self.headers)
@@ -99,6 +115,18 @@ class JsonHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send({"status": "error", "error_type": type(exc).__name__, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         else:
+            if isinstance(result, BinaryFileResponse):
+                self.connection.settimeout(30)
+                try:
+                    with result.path.open("rb") as source:
+                        self.send_response(HTTPStatus.OK.value)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(result.size))
+                        self.end_headers()
+                        copyfileobj(source, self.wfile, length=1024 * 1024)
+                except (ConnectionError, TimeoutError):
+                    self.close_connection = True
+                return
             # A control-plane shutdown must not interrupt its own response.
             # Only a successfully serialized and flushed response can trigger
             # the optional server callback.

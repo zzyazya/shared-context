@@ -74,6 +74,22 @@ python -m pip install -e .
 
 Windows 一键安装要求 Python 3.11 或更高版本。脚本始终使用同一个 Python 解释器执行版本检查、`ensurepip`、项目与 `jsonschema / mcp / orjson` 依赖安装、依赖验证和后续 CLI；任一步失败都会立即停止，不会在缺依赖时继续注册 MCP 或启动服务。机器存在多套 Python 时可将 `SHARED_CONTEXT_PYTHON` 指向明确的 `python.exe`，无需手工逐个安装依赖。
 
+### 在 CodeMaker CLI 或 Antigravity 中使用
+
+已安装 shared-context 的成员可以任选一个目标登记到用户级配置。重开 Agent，在目标工作目录的聊天里输入 `@shared-context 共享当前项目`。在同一个会话里继续讨论，准备交接时可以说「把我们刚聊的加载问题整理成工作意图，交给 gz10001」。Agent 从当前窗口归纳问题、依据和验证方式，再通过 MCP 保存、交接。接收人可以在自己的 Agent 里说「查看交给我的工作意图」。
+
+```powershell
+ctx mcp install --target codemaker
+ctx mcp install --target antigravity
+```
+
+首次从源码安装时可以运行 `scripts/windows/install_or_update.bat -Target codemaker`，或将目标换为 `antigravity`。`ctx mcp uninstall --target codemaker` 和 `ctx mcp uninstall --target antigravity` 可移除对应登记。CodeMaker 使用 `~/.config/codemaker/codemaker.jsonc`，其中含注释或尾随逗号时安装器保留原文件并返回错误。Antigravity 使用 `~/.gemini/config/mcp_config.json` 和同目录的 `hooks.json`。两个目标均需要显式安装。
+
+- **CodeMaker CLI** 通过本地插件观察用户提交和会话进入空闲的事件，从当前会话读取用户文字和可见助手回复。Hub 自带的 Pi Agent 使用另一套接入协议。
+- **Antigravity** 在 `PreInvocation` 注入会话指引，由 Agent 判断当前问题是否需要通过 MCP 查阅团队资料。本机记录已注入的会话，避免在工具循环或后续回合重复追加。`Stop` 在回合结束后读取用户输入及本地记录中可确认的助手答复。[钩子文档](https://antigravity.google/docs/hooks/)
+
+自动抽取需要已启用的工作区、运行中的本地 Sidecar 和相应路由授权。新适配从安装后的回合收集增量，旧会话可以在原窗口发起显式交接。原始聊天文本进入现有本机队列，中央交接接收的是经确认的结构化工作意图。
+
 安装更新会在改动 Agent 配置或停止服务前，只读校验 Progress 本机中央控制库的最终 schema。schema 已是当前形态时继续安装；随后先认证停止 Broker / Sidecar，本机派生 schema 不兼容时才重建可派生状态。普通 `install_or_update` 没有中央删除能力：本机中央 schema 不兼容时会停止安装，中央、本机派生状态、运行中的服务以及 MCP / Hook 配置都保持原样。只有独立的显式中央重置流程才可能删除中央数据。成功安装仍按原有产品契约用团队默认配置刷新 shared-context 自己的运行配置，中央检查使用的正是刷新后将连接的地址；它不会修改 Agent 账号、模型参数或其它 MCP 配置。该流程不做 migration、双写或旧结构兼容，并保留 Identity、Device、Workspace 登记、LocalPolicies、凭据和业务工作区文件。
 
 或直接使用 CLI：
@@ -84,14 +100,14 @@ ctx mcp install --target all --workspace-path .
 
 注意：`ctx mcp install` 只写入本机运行配置并注册默认用户级 hook，不负责启动 HTTP 服务；需要一键启动时使用 Windows `install_or_update.ps1`，或手动运行 `ctx service start all`。Claude Code 的用户级 hook 不在 `--target all` 默认安装中写入，因为 Cursor 会读取 Claude user hooks 并显示为 `Claude User config`；需要时可显式使用 `ctx mcp install --target claude-code`。
 
-首次启用当前工作区的推荐路径是在 Agent 中输入：
+首次共享当前项目时，在 Agent 中输入：
 
 ```text
-@shared-context 启用当前项目
+@shared-context 共享当前项目
 @shared-context 帮我加载当前项目规则
 ```
 
-如果尚未初始化，MCP 会返回 `agent_setup_flow`，Agent 会在聊天里询问 user_id；拿到 `gz####` 后，Agent 调用 `setup_workspace_tool` 完成启用。
+首次使用时，Agent 会在聊天里询问成员编号，然后调用 `setup_workspace_tool` 完成接入。
 
 四个常用自然语言入口的动作边界不同：
 
@@ -102,7 +118,7 @@ ctx mcp install --target all --workspace-path .
 | `@shared-context 总结一下当前方案` | 显式治理当前 Design 材料，完成 sync 后搜索当前 workspace 的 Design 资源并生成 Context Pack。 |
 | `@shared-context 记录这次方案调整` | 显式治理并同步当前 Design 变化；不把“记录”偷换成普通项目文件重扫。 |
 
-注意：在 shared-context 语境里，“启用当前项目”表示把当前 Agent 打开的目录接入 shared-context 工作区，做身份 / workspace / 本机索引初始化；不是启动服务器项目、不是运行 npm / Java / Python 服务，也不是打开数据库。
+「共享当前项目」将当前 Agent 打开的目录接入 shared-context，完成身份登记、工作区初始化和本机索引。项目上下文按现有权限处理。
 
 个人权限优先在 Agent 里用自然语言设置，例如：
 
@@ -261,13 +277,13 @@ Design / User / Progress 的自动 `service_reconcile` 与窗口长时静默事�
 
 | 规则 | 说明 |
 |---|---|
-| 格式 | `gz` + 4 位数字 |
-| 示例 | `gz1270` |
-| 正则 | `^gz\d{4}$` |
+| 格式 | `gz` + 4 或 5 位数字 |
+| 示例 | `gz1270`、`gz10001` |
+| 正则 | `^gz[0-9]{4,5}$` |
 | 归一化 | 自动 trim 并转小写 |
 | 禁止 | 中文、空格、姓名拼音、工号外的任意前缀或后缀 |
 
-本机 Identity 第一次创建后，`user_id + team_id + local_device_id` 是不可重绑的 authority；后续 setup 只能更新 display name。需要更换 owner 或 team 时必须使用另一份 local state，不能复用旧 endpoint。首次注册的读取、校验与写入处于同一个跨进程锁内。
+首次设置时可一并填写姓名和岗位，之后也可在对话中更新。本机身份绑定由 `user_id + team_id + local_device_id` 确定。姓名和岗位由成员维护，用于个人资料和团队内识别。需要更换成员编号或团队时使用另一份本机状态。首次注册的读取、校验与写入处于同一个跨进程锁内。
 
 中央 endpoint 采用首次使用自动登记。Agent 只需在首次 setup 确定 `user_id`；Sidecar 创建本机 Identity / Device 后，使用团队安装配置中的 deployment bearer 自动提交精确的 `user_id + team_id + local_device_id + endpoint secret` 绑定。中央在一个锁事务中创建记录，同一 endpoint 的重复请求幂等，但换用户、换团队、换 secret 或复用已撤销 endpoint 都会 fail-closed。后续请求只使用 endpoint id + secret 认证，请求 body 不能覆盖 transport principal。
 
@@ -318,7 +334,7 @@ Design Artifact 先批量分类并做父对象分组：只有产品 / 主要能�
 
 父 Note 的搜索结果只披露最多 20 个 compact `artifact_members`。读取某个子文档必须调用专用 member resolver，并原样携带父 Note 的 Generated exact selector 与结果中的 `canonical_view_id`：中央先从父 exact immutable revision 取 member，再复核当前 Design Artifact cview、digest、scope、ACL 和在线 binding。`design_member_read.v2` 按 operation 闭合响应，并把分页完整性字段纳入强校验；denied 与 `availability` 不能夹带 content、matches 或 lines。`binding_display` 只允许无歧义相对显示，URI、绝对路径、UNC、traversal 和编码变体全部拒绝。summary/search/line_range/full_text 只回源被选中的子文档。
 
-Artifact 的 `max_read_bytes` 是单次工具响应预算，不是授权文件的永久可见边界。Owner Endpoint 对整份已授权文件建立同一版本快照：`search` 扫描整份文件，`line_range` 可直接寻址 32 KB 之后的行，`full_text` 按 `start_line + line_count` 返回一页。每页闭合返回 `content_complete / at_source_end / next_start_line / total_lines / returned_bytes / source_total_bytes`；调用端必须固定同一 exact selector 与 content hash，从第 1 行连续读取到 `at_source_end=true` 后才能声称完整读取。单页 `content_complete=false` 时不能把页尾解释成原文件结尾；搜索命中列表被响应预算截断时必须缩小 query，不能声称已列出全部命中。当前单文件渐进读取硬上限为 16 MiB，超限显式失败，不静默截断。
+Artifact 使用 `max_read_bytes` 控制单次工具响应大小。已授权源文件支持整份搜索、按行定位和分页读取，每份源文本上限为 64 MiB 和 100 万行。来源端按内容哈希复用已解析的文本，文件内容变化后会重新检查。每页返回 `content_complete / at_source_end / next_start_line / total_lines / returned_bytes / source_total_bytes`。调用端应固定同一 exact selector 与 content hash，从第 1 行连续读到 `at_source_end=true` 后再报告完整读取。搜索命中超出响应预算时应缩小查询词。
 
 中央 Design canonical 决策会记录它实际读取的 target revision/hash。提交前除了 Proposal base CAS，还必须复核 `observed_target_revision/hash`；另一请求若已推进 target，当前决策进入 durable retry，不能把基于旧正文生成的 merge 强行 rebase 到新 head。普通 Generated exact read 同样使用 `canonical_generated_exact_read_response.v1` 的闭合成功响应；字段多余、selector echo 不一致或 denied 响应夹带正文时全部丢弃。
 
@@ -435,7 +451,7 @@ Generic search v9 同时索引 producer 的 bounded summary/tags/intents 和 Cen
 
 ## 8.1 项目视图、公共项目与中央服目录口径
 
-启用项目的产品含义是把当前 Agent 打开的目录纳入 shared-context 的本机可读、可索引、可路由范围；它不等于默认上传项目内容，也不等于把当前目录变成公共项目。
+「共享当前项目」将当前目录纳入 shared-context 的本机读取、索引和路由范围。项目资料的同步和访问遵循现有授权。
 
 `projects/` 表示项目维度视图，不表示“只有公共项目”。项目负责人进入真实项目目录后，在 Agent 中声明“把当前项目作为公共项目管理”，系统沿用普通 workspace 识别流程，把已有项目视图提升为 public project，保存项目识别信息、repo fingerprint、负责人和 official resource id；独立 route config 结构待后续补齐，当前路由线索主要保存在 route hint / steward action / indexes 中。
 
@@ -497,7 +513,7 @@ python -m pytest --collect-only -q
 - Route 1 和 `read_context_resource` 会写 source fingerprint cache，仅保存 hash / mtime / size / access_status / 操作边界，不缓存正文、命中片段或 query。Route 1 另用 source identity + full digest + schema/prompt/model contract 缓存完整本机抽取 hints；内容或 contract 改变才重新调用插件 LLM。
 - Design Route 的 30 天历史边界、Codex 原生 summary / turn final 投影、双记录去重、执行噪声排除、窗口外历史过滤和当前增量优先级。
 - Design / User / Progress 自动 reconcile 与长时静默只发现、排队和维护，Conversation LLM 统一由持久公平 durable dispatcher 消费；三者使用 240 秒 Route 时间片，Design / Progress 要求 125 秒、User 要求 185 秒启动窗口，余量不足时保留任务而不旁路启动，explicit refresh 保留直接有界处理能力。
-- MCP JSON-RPC tools/list 返回显式 inputSchema，服务版本使用包版本；SDK 2.x 的 MCPServer / Cursor 路径保留真实函数签名，全部正式工具都有字段级 schema，避免参数退化为 `kwargs`；个人权限与 Owner Knowledge 控制均通过 Agent 对话式入口执行；`@shared-context 启用当前项目` 会被路由为 workspace setup，不会被解释成启动业务服务器。
+- MCP JSON-RPC tools/list 返回显式 inputSchema，服务版本使用包版本；SDK 2.x 的 MCPServer / Cursor 路径保留真实函数签名，全部正式工具都有字段级 schema，避免参数退化为 `kwargs`；个人权限与 Owner Knowledge 控制均通过 Agent 对话式入口执行；`@shared-context 共享当前项目` 进入工作区接入流程。
 - 服务生命周期和全量重测清理：`ctx service start/stop/status`、`ctx mcp uninstall`、`ctx dev reset --all --allow-central-reset --remove-mcp`；Windows bat 默认按中央服地址自动降级，避免成员机器误清中央服资源。
 - Generic 与 Artifact 发布都先确定性提交，再由 Broker 内部 durable worker 异步调用 Central Steward；不存在外部 maintenance HTTP/MCP/CLI 执行入口，也不存在同步发布治理模式。Generic job/action 落在 Generic timeline，Artifact job/projection/action 只落在 Artifact SQLite。
 - Design / User Proposal 由同一中央控制面领取 durable job；中央 LLM 缺失、失败、超时或返回越界结果时保留 retryable，不生成伪 canonical revision。Design 精确问题走工程快速路径，只有已授权 top-K 仍歧义时才调用中央语义判断。

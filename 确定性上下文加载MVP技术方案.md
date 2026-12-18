@@ -31,7 +31,7 @@
 | 主题 | 当前执行口径 |
 |---|---|
 | Team Broker | 内网 HTTP 服务；Generic、Artifact、Generated 三个权威数据面物理隔离。Artifact 使用 SQLite，Generated 使用 WAL 提交控制与不可变对象，Generic 使用 Manifest / 投影文件；业务目录按真实数据懒创建。 |
-| Identity | 选择手填 user_id，但通过 Agent 交互和 Windows prompt 降低心智负担；格式固定为 `gz` + 4 位数字，例如 `gz1270`。 |
+| Identity | 成员编号由用户填写，支持 `gz` 加 4 或 5 位数字。Agent 可同时收集姓名和岗位，资料可随时补充或修改。 |
 | Endpoint / Workspace | Sidecar 用 deployment bearer 自动登记当前 endpoint。普通 workspace 启用后在中央可用时自动建立默认团队可访问、治理状态为 private 的 project 与 governed scope；public 状态、成员角色与访问策略分别管理。 |
 | Read-through | 外部 Artifact 按 exact cview / revision / digest / scope / grant / operation 做 owner-side read-through；授权摘要快照只能作为明确标注的降级内容。 |
 | 安装分发 | 团队 git / svn 拉取工程后，运行 Windows 一键脚本完成安装、默认配置写入、MCP 注册，并后台启动本机 owner Sidecar；只有 central URL 指向本机时才启动中央 Broker。`ctx mcp install` 只负责写配置和注册 MCP。 |

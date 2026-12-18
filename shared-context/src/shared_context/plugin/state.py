@@ -5,7 +5,7 @@ from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
-from ..contracts.identity import validate_user_id
+from ..contracts.identity import normalize_identity_profile, validate_user_id
 from ..contracts.models import (
     AccessPolicy,
     ContentIndex,
@@ -43,8 +43,11 @@ class LocalState:
         data = self.store.read_json(self.paths.identity, None)
         return identity_from_dict(data) if data else None
 
-    def register_identity(self, user_id: str, display_name: str = "", team_id: str = "") -> Identity:
+    def register_identity(
+        self, user_id: str, display_name: str = "", team_id: str = "", *, job_title: str = ""
+    ) -> Identity:
         user_id = validate_user_id(user_id)
+        display_name, job_title = normalize_identity_profile(display_name, job_title)
         with self.store.lock():
             raw_existing = self.store.read_json(self.paths.identity, None)
             existing = identity_from_dict(raw_existing) if raw_existing else None
@@ -65,6 +68,7 @@ class LocalState:
                 user_id=user_id,
                 display_name=display_name
                 or (existing.display_name if existing else ""),
+                job_title=job_title or (existing.job_title if existing else ""),
                 team_id=resolved_team_id,
                 local_device_id=device_id,
                 created_at=existing.created_at if existing else now_iso(),

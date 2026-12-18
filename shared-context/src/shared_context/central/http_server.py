@@ -32,7 +32,9 @@ from ..contracts.governance import (
     GovernanceConflictError,
     USER_OWNER_SYNC_CONTRACT,
 )
-from ..contracts.http_server import JsonHandler
+from ..contracts.http_server import BinaryFileResponse, JsonHandler
+from ..contracts.work_intent import WORK_INTENT_MAX_BYTES
+from ..contracts.work_media import MEDIA_DOWNLOAD_PATH, MEDIA_HANDOFF_PATH, MEDIA_TOTAL_BYTES
 from ..contracts.paths import ContextPaths
 from ..contracts.models import Identity, WorkspaceRecord
 from ..contracts.policy import GovernedWorkspaceContext
@@ -73,6 +75,8 @@ from .user_handbook import (
     UserHandbookAuthorizationError,
     UserHandbookConflictError,
 )
+from .work_intent import CentralWorkHandoffs
+from .web_access import WebAccess
 
 
 class BrokerHTTPServer(ThreadingHTTPServer):
@@ -98,12 +102,56 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
         auth_manager.get_or_create_token()
     broker = TeamBroker(team_home)
     endpoint_credentials = EndpointCredentialRegistry(broker.paths)
+    web_access = WebAccess(endpoint_credentials, broker._endpoint)
     governance = CentralGovernanceControlPlane(
         broker.paths,
         endpoint_credentials=endpoint_credentials,
         project_records=broker.list_projects(),
         broker=broker,
     )
+    work_handoffs: CentralWorkHandoffs | None = None
+    work_handoffs_lock = threading.Lock()
+
+    def work_handoff_service() -> CentralWorkHandoffs:
+        nonlocal work_handoffs
+        with work_handoffs_lock:
+            if work_handoffs is None:
+                work_handoffs = CentralWorkHandoffs(
+                    broker.paths.team_root / "work-intents" / "handoffs.db",
+                    governance.scope_directory,
+                )
+            return work_handoffs
+
+    def can_access_handoff_artifact(
+        principal: AuthenticatedPrincipal, selector: dict[str, Any]
+    ) -> bool:
+        artifact = governance.artifact_registry.get_visible_resource(
+            selector["canonical_view_id"], governance.artifact_principal(principal)
+        )
+        return artifact is not None and exact_selector_matches_manifest(
+            selector, manifest_from_dict(artifact)
+        )
+
+    def publish_media_handoff(handler: JsonHandler, payload: dict[str, Any]) -> dict[str, Any]:
+        principal = authenticated_principal_payload(payload)
+        if handler.headers.get_content_type() != "application/octet-stream":
+            raise ValueError("work_handoff_media_content_type")
+        length = int(handler.headers.get("Content-Length", "0"))
+        if not 4 < length <= MEDIA_TOTAL_BYTES + WORK_INTENT_MAX_BYTES + 4:
+            raise ValueError("work_handoff_media_length_invalid")
+        handler.connection.settimeout(30)
+        prefix = handler.rfile.read(4)
+        metadata_size = int.from_bytes(prefix, "big")
+        if len(prefix) != 4 or not 0 < metadata_size <= min(WORK_INTENT_MAX_BYTES, length - 4):
+            raise ValueError("work_handoff_media_metadata_invalid")
+        snapshot = json.loads(handler.rfile.read(metadata_size))
+        try:
+            return work_handoff_service().publish(
+                principal, snapshot, lambda selector: can_access_handoff_artifact(principal, selector),
+                stream=handler.rfile, stream_size=length - 4 - metadata_size,
+            )
+        except GovernanceConflictError as exc:
+            return {"status": "conflict", "reason": str(exc)}
     maintenance_state_lock = threading.Lock()
     maintenance_state: dict[str, Any] = {
         "status": "pending",
@@ -307,7 +355,17 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             }
         return {"status": "not_found", "path": path}
 
-    def route_post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def route_post(path: str, payload: dict[str, Any]) -> dict[str, Any] | BinaryFileResponse:
+        if path == "/web/challenge":
+            return web_access.challenge(payload.get("endpoint_id"))
+        if path == "/web/password-login":
+            if set(payload) != {"user_id", "password"}:
+                raise ValueError("web_credentials_required")
+            return web_access.password_login(payload["user_id"], payload["password"])
+        if path == "/web/exchange":
+            if set(payload) != {"code"} or not isinstance(payload["code"], str):
+                raise ValueError("web_code_required")
+            return web_access.exchange(payload["code"])
         if path == "/owner-endpoints/register":
             require_closed_endpoint_registration_payload(payload)
             registered_principal = endpoint_credentials.register(
@@ -351,6 +409,16 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 service_pid=service_pid,
             )
         principal = authenticated_principal_payload(payload)
+        if path == "/web/register":
+            if set(payload) != {"_authenticated_principal", "user_id", "password"}:
+                raise ValueError("web_credentials_required")
+            return web_access.register(principal, payload["user_id"], payload["password"])
+        if path == "/web/issue-code":
+            return web_access.issue(principal)
+        if path == "/web/logout":
+            return {"status": "ok"}
+        if path == "/web/inbox":
+            return work_handoff_service().inbox(principal, 50, include_workspace=True)
         principal_identity = {
             "user_id": principal.user_id,
             "local_device_id": principal.endpoint_id,
@@ -362,6 +430,45 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             if identity_field in payload:
                 payload[identity_field] = principal_identity
         payload["actor_user_id"] = principal.user_id
+        if path == MEDIA_DOWNLOAD_PATH:
+            if set(payload) - {"_authenticated_principal", "actor_user_id"} != {"handoff_id", "media_id"}:
+                raise ValueError("work_handoff_request_invalid")
+            return work_handoff_service().download(principal, payload["handoff_id"], payload["media_id"])
+        if path in {"/work-intents/profile", "/work-intents/recipients"}:
+            fields = set(payload) - {"_authenticated_principal", "actor_user_id"}
+            if path == "/work-intents/profile" and fields and fields <= {"display_name", "job_title"}:
+                if any(not isinstance(payload[field], str) for field in fields):
+                    raise ValueError("work_handoff_profile_invalid")
+                return work_handoff_service().set_member_profile(
+                    principal, **{field: payload[field] for field in fields}
+                )
+            if path == "/work-intents/recipients" and fields == {"workspace_id", "names"}:
+                return work_handoff_service().resolve_recipients(
+                    principal, payload["workspace_id"], payload["names"]
+                )
+            raise ValueError("work_handoff_request_invalid")
+        if path in {"/work-intents/handoff", "/work-intents/inbox", "/work-intents/read"}:
+            required_field = {
+                "/work-intents/handoff": "snapshot",
+                "/work-intents/inbox": "limit",
+                "/work-intents/read": "handoff_id",
+            }[path]
+            allowed_fields = {"_authenticated_principal", "actor_user_id", required_field}
+            if set(payload) != allowed_fields:
+                raise ValueError("work_handoff_request_invalid")
+            service = work_handoff_service()
+
+            def can_access(selector: dict[str, Any]) -> bool:
+                return can_access_handoff_artifact(principal, selector)
+
+            if path == "/work-intents/inbox":
+                return service.inbox(principal, payload["limit"])
+            if path == "/work-intents/read":
+                return service.read(principal, payload["handoff_id"], can_access)
+            try:
+                return service.publish(principal, payload["snapshot"], can_access)
+            except GovernanceConflictError as exc:
+                return {"status": "conflict", "reason": str(exc)}
         if path == "/doctor/llm":
             require_closed_broker_llm_doctor_payload(payload)
             check_connection = payload["check_connection"]
@@ -1128,11 +1235,13 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 subjects=subjects,
                 required_governed_scope_refs=required_project_scope_refs,
             )
-        if path == "/resources/search":
+        if path in {"/resources/search", "/web/resources"}:
             query_value = payload.get("query", "")
             validate_search_query(query_value)
             identity = identity_for_principal(principal)
             requested_scope = str(payload.get("scope", "all"))
+            if path == "/web/resources" and requested_scope != "project":
+                raise PermissionError("web_project_scope_required")
             workspace, required_project_scope_refs = governed_search_context(
                 principal,
                 payload.get("workspace"),
@@ -1244,6 +1353,16 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 artifacts,
                 generated,
             )
+            if path == "/web/resources":
+                limit = max(1, min(page_limit, 100))
+                documents, designs = [], []
+                for resource in ranked_resources:
+                    metadata = resource.get("source", {}).get("metadata", {})
+                    selector = resource.get("exact_selector", {})
+                    is_design = selector.get("plane") == "generated" or metadata.get("route_scope") == "design_thinking"
+                    (designs if is_design else documents).append(resource)
+                truncated = truncated or len(documents) > limit or len(designs) > limit
+                resources = documents[:limit] + designs[:limit]
             partial_reasons = search_plane_partial_reasons(
                 source_statistics
             )
@@ -1733,6 +1852,9 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                         "exists": True,
                     }
                 )
+                profile_db = broker.paths.team_root / "work-intents" / "handoffs.db"
+                if profile_db.is_file():
+                    target.update(work_handoff_service().member_profile(principal.team_id, target_user_id.casefold()))
                 result["target_user"] = target
             partial_reasons = inspect_plane_partial_reasons(planes)
             if partial_reasons:
@@ -1927,16 +2049,20 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
 
     server = BrokerHTTPServer((host, port), JsonHandler)
     server.auth_manager = auth_manager  # type: ignore[attr-defined]
-    server.local_only_paths = frozenset({CONTROL_SHUTDOWN_PATH})
+    server.local_only_paths = frozenset({CONTROL_SHUTDOWN_PATH, "/web/register", "/web/password-login"})
     server.service_instance_id = service_instance_id  # type: ignore[attr-defined]
     server.route_get = route_get  # type: ignore[attr-defined]
     server.route_post = route_post  # type: ignore[attr-defined]
+    server.stream_post_routes = {MEDIA_HANDOFF_PATH: publish_media_handoff}  # type: ignore[attr-defined]
     server.governance_control_plane = governance  # type: ignore[attr-defined]
-    server.principal_factory = lambda path, headers: authenticate_endpoint_request(
-        path,
-        headers,
-        endpoint_credentials,
-    )  # type: ignore[attr-defined]
+    def request_principal(path, headers):
+        if "X-Shared-Context-Web" in headers:
+            return web_access.authenticate(path, headers["X-Shared-Context-Web"])
+        if path in {"/web/exchange", "/web/challenge", "/web/password-login"}:
+            return None
+        return authenticate_endpoint_request(path, headers, endpoint_credentials)
+
+    server.principal_factory = request_principal
     shutdown_schedule_lock = threading.Lock()
     shutdown_scheduled = threading.Event()
 

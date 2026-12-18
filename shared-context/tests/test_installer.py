@@ -113,6 +113,8 @@ def test_install_codex_mcp_config_is_idempotent(tmp_path: Path) -> None:
         (installer.install_cursor_mcp, ".cursor/mcp.json"),
         (installer.install_codex_mcp_config, ".codex/config.toml"),
         (installer.install_claude_code_mcp, "workspace/.mcp.json"),
+        (installer.install_antigravity_mcp, ".gemini/config/mcp_config.json"),
+        (installer.install_codemaker_mcp, ".config/codemaker/codemaker.jsonc"),
         (installer.install_cursor_hooks, ".cursor/hooks.json"),
         (installer.install_codex_hooks, ".codex/hooks.json"),
         (installer.install_claude_code_hooks, ".claude/settings.json"),
@@ -133,7 +135,7 @@ def test_agent_registration_preserves_unchanged_files_and_backups(
     first = install_function(target, shared_home=tmp_path / "state")
     assert first["changed"] is True
     assert Path(first["backup_path"]).read_text(encoding="utf-8") == original
-    if path.suffix == ".json":
+    if path.suffix in {".json", ".jsonc"}:
         data = json.loads(path.read_text(encoding="utf-8"))
         assert data["third_party"] == {"enabled": True}
         path.write_text(
@@ -156,6 +158,203 @@ def test_agent_registration_preserves_unchanged_files_and_backups(
     assert third["changed"] is True
     assert Path(third["backup_path"]).read_bytes() == content
     assert path.read_bytes() != content
+
+
+@pytest.mark.parametrize("use_override", [False, True])
+def test_cli_upgrades_and_uninstalls_antigravity_hooks(
+    tmp_path: Path, monkeypatch, capsys, use_override: bool
+) -> None:
+    agent_home = tmp_path / "agent-home"
+    shared_home = tmp_path / "state with spaces"
+    team_home = tmp_path / "team"
+    monkeypatch.setattr(Path, "home", lambda: agent_home)
+    default = agent_home / ".gemini" / "config" / "mcp_config.json"
+    mcp_path = tmp_path / "custom" / "mcp.json" if use_override else default
+    hooks_path = mcp_path.with_name("hooks.json")
+    mcp_path.parent.mkdir(parents=True)
+    existing_mcp = {
+        "mcpServers": {"remote": {"serverUrl": "https://example.test/mcp"}},
+        "settings": {"name": "第三方"},
+    }
+    existing_hooks = {
+        "other-hook": {
+            "enabled": False,
+            "Stop": [{"type": "command", "command": "keep-stop"}],
+            "SessionStart": [{"type": "command", "command": "keep-start"}],
+        }
+    }
+    owned_hooks = {
+        event: [{
+            "type": "command",
+            "command": installer.shared_context_hook_command("antigravity", event, shared_home),
+            "timeout": SHARED_CONTEXT_HOOK_TIMEOUT_SECONDS,
+        }]
+        for event in ("PreInvocation", "Stop")
+    }
+    previous_hooks = {**existing_hooks, "shared-context": {"Stop": owned_hooks["Stop"]}}
+    for path, initial in ((mcp_path, existing_mcp), (hooks_path, previous_hooks)):
+        path.write_text(json.dumps(initial), encoding="utf-8-sig")
+    original = {path: path.read_bytes() for path in (mcp_path, hooks_path)}
+    selection = ["--target", "antigravity"]
+    if use_override:
+        selection += ["--path", str(mcp_path)]
+    cli_flags = ["--home", str(shared_home), "--team-home", str(team_home)]
+
+    assert cli_main([*cli_flags, "mcp", "install", *selection]) == 0
+    result = json.loads(capsys.readouterr().out)
+    mcp = json.loads(mcp_path.read_text(encoding="utf-8"))
+    hooks = json.loads(hooks_path.read_text(encoding="utf-8"))
+    assert mcp["mcpServers"].pop("shared-context") == {
+        "command": mcp_python_command(),
+        "args": ["-m", SHARED_CONTEXT_MCP_MODULE],
+        "env": installer.shared_context_mcp_env(shared_home, team_home),
+    }
+    assert mcp == existing_mcp
+    assert hooks.pop("shared-context") == owned_hooks
+    assert hooks == existing_hooks
+    assert result["hooks"]["registered_events"] == ["PreInvocation", "Stop"]
+    assert Path(result["backup_path"]).read_bytes() == original[mcp_path]
+    assert Path(result["hooks"]["backup_path"]).read_bytes() == original[hooks_path]
+    if use_override:
+        assert not default.parent.exists()
+    installed = {path: path.read_bytes() for path in (mcp_path, hooks_path)}
+
+    assert cli_main([*cli_flags, "mcp", "install", *selection]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["changed"] is result["hooks"]["changed"] is False
+    assert result["backup_path"] is result["hooks"]["backup_path"] is None
+    assert {path: path.read_bytes() for path in installed} == installed
+
+    assert cli_main([*cli_flags, "mcp", "uninstall", *selection]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["removed"] is result["hooks"]["removed"] is True
+    assert Path(result["backup_path"]).read_bytes() == installed[mcp_path]
+    assert Path(result["hooks"]["backup_path"]).read_bytes() == installed[hooks_path]
+    assert json.loads(mcp_path.read_text(encoding="utf-8")) == existing_mcp
+    assert json.loads(hooks_path.read_text(encoding="utf-8")) == existing_hooks
+
+    assert cli_main([*cli_flags, "mcp", "uninstall", *selection]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["removed"] is result["hooks"]["removed"] is False
+    assert result["backup_path"] is result["hooks"]["backup_path"] is None
+
+
+@pytest.mark.parametrize("use_override", [False, True])
+def test_cli_installs_and_uninstalls_codemaker_mcp(
+    tmp_path: Path, monkeypatch, capsys, use_override: bool
+) -> None:
+    agent_home = tmp_path / "agent-home"
+    shared_home = tmp_path / "state"
+    team_home = tmp_path / "team"
+    monkeypatch.setattr(Path, "home", lambda: agent_home)
+    default = agent_home / ".config" / "codemaker" / "codemaker.jsonc"
+    path = tmp_path / "custom" / "config.jsonc" if use_override else default
+    path.parent.mkdir(parents=True)
+    existing = {
+        "$schema": "https://api-code-maker.nie.netease.com/main/config/config.json",
+        "model": "custom/model",
+        "mcp": {"other": {"type": "local", "command": ["node", "other.js"]}},
+        "plugin": ["unrelated-plugin"],
+    }
+    path.write_text(json.dumps(existing), encoding="utf-8")
+    selection = ["--target", "codemaker"]
+    if use_override:
+        selection += ["--path", str(path)]
+    cli_flags = ["--home", str(shared_home), "--team-home", str(team_home)]
+
+    assert cli_main([*cli_flags, "mcp", "install", *selection]) == 0
+    result = json.loads(capsys.readouterr().out)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["mcp"].pop("shared-context") == {
+        "type": "local",
+        "command": [mcp_python_command(), "-m", SHARED_CONTEXT_MCP_MODULE],
+        "environment": installer.shared_context_mcp_env(shared_home, team_home),
+    }
+    hook_path = Path(result["hooks"]["plugin_path"])
+    assert data["plugin"].pop() == hook_path.as_uri()
+    assert result["hooks"]["registered_events"] == ["chat.message", "session.idle"]
+    original_hook = hook_path.read_bytes()
+    assert b"sharedContextCodemaker" in original_hook
+    assert data == existing
+    assert json.loads(Path(result["backup_path"]).read_text(encoding="utf-8")) == existing
+    assert set(path.parent.glob("*.json*")) == {path, Path(result["backup_path"])}
+    if use_override:
+        assert not default.parent.exists()
+    installed = path.read_bytes()
+
+    assert cli_main([*cli_flags, "mcp", "install", *selection]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["changed"] is result["hooks"]["changed"] is False
+    assert hook_path.read_bytes() == original_hook
+
+    assert cli_main([*cli_flags, "mcp", "uninstall", *selection]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["removed"] is True
+    assert result["hooks"]["removed"] is True
+    assert not hook_path.exists()
+    assert Path(result["backup_path"]).read_bytes() == installed
+    assert json.loads(path.read_text(encoding="utf-8")) == existing
+
+
+@pytest.mark.parametrize(
+    "original",
+    [
+        b'{// Keep this comment\n"mcp":{}}',
+        b'{"mcp":{},}',
+        b'{"mcp":{},"preferences":{"duplicate":true,"duplicate":false}}',
+        b'{"mcp":{},"preferences":{"ratio":0.1234567890123456789}}',
+        b'{"mcp":{},"preferences":{"ratio":NaN}}',
+        b'{"mcp":[]}',
+        b'[]',
+    ],
+)
+def test_codemaker_refuses_unsafe_rewrites(
+    tmp_path: Path, monkeypatch, capsys, original: bytes
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    path = installer.codemaker_mcp_config_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(original)
+
+    for command in ("install", "uninstall"):
+        assert cli_main(["--home", str(tmp_path / "state"), "mcp", command, "--target", "codemaker"]) == 1
+        result = json.loads(capsys.readouterr().out)
+        assert result["status"] == "config_not_editable"
+        assert result["backup_path"] is None
+        assert path.read_bytes() == original
+        assert set(path.parent.iterdir()) == {path}
+
+
+@pytest.mark.parametrize("target", ["antigravity", "antigravity-hooks", "codemaker"])
+def test_new_targets_preserve_unowned_registrations_with_same_name(
+    tmp_path: Path, target: str
+) -> None:
+    antigravity = installer.antigravity_mcp_config_path(tmp_path)
+    if target == "antigravity":
+        path = antigravity
+        data = {"mcpServers": {"shared-context": {"command": "third-party", "args": []}}}
+    elif target == "antigravity-hooks":
+        path = antigravity.with_name("hooks.json")
+        data = {"shared-context": {"Stop": [{"type": "command", "command": "third-party"}]}}
+    else:
+        path = installer.codemaker_mcp_config_path(tmp_path)
+        data = {"mcp": {"shared-context": {"type": "remote", "url": "https://example.test"}}}
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    original = path.read_bytes()
+    install_target = (
+        installer.install_codemaker_mcp if target == "codemaker" else installer.install_antigravity_mcp
+    )
+
+    result = install_target(agent_home=tmp_path, shared_home=tmp_path / "state")
+    assert result["status"] == "entry_not_owned"
+    cleanup = uninstall_all_agent_mcp(tmp_path / "workspace", agent_home=tmp_path)
+    entry = next(item for item in cleanup["results"] if item["target"] == target)
+    assert entry["removed"] is False
+    assert entry["unowned_entry_preserved"] is True
+    assert entry["backup_path"] is None
+    assert path.read_bytes() == original
+    assert set(path.parent.iterdir()) == {path}
 
 
 def test_agent_backups_retain_latest_five_and_ignore_unowned_paths(
@@ -385,6 +584,8 @@ def test_install_all_agent_mcp_registers_cursor_codex_and_claude_code(tmp_path: 
     assert codex_install["trust_review_required"] is True
     assert codex_install["trust_review_entry"] == "/hooks"
     assert not (home / ".claude" / "settings.json").exists()
+    assert not (home / ".gemini").exists()
+    assert not (home / ".config" / "codemaker").exists()
 
 
 def test_install_all_keeps_agent_config_home_separate_from_state_roots(
@@ -913,6 +1114,14 @@ def test_dev_reset_remove_mcp_cleans_every_registered_workspace_and_globals_once
     monkeypatch.setattr(Path, "home", lambda: os_home)
     install_all_agent_mcp(explicit_workspace)
     install_all_agent_mcp(registered_workspace)
+    installer.install_antigravity_mcp(agent_home=os_home, shared_home=ctx_home)
+    installer.install_codemaker_mcp(agent_home=os_home, shared_home=ctx_home)
+    opt_in_paths = {
+        "antigravity": installer.antigravity_mcp_config_path(os_home),
+        "antigravity-hooks": installer.antigravity_mcp_config_path(os_home).with_name("hooks.json"),
+        "codemaker": installer.codemaker_mcp_config_path(os_home),
+    }
+    installed = {target: path.read_bytes() for target, path in opt_in_paths.items()}
     for workspace in (explicit_workspace, registered_workspace):
         config_path = workspace / ".mcp.json"
         config = json.loads(config_path.read_text(encoding="utf-8"))
@@ -963,6 +1172,12 @@ def test_dev_reset_remove_mcp_cleans_every_registered_workspace_and_globals_once
     ):
         assert targets.count(global_target) == 1
     assert targets.count("claude-code") == 2
+    for target, path in opt_in_paths.items():
+        entry = next(item for item in payload["mcp"]["results"] if item["target"] == target)
+        assert targets.count(target) == 1
+        assert entry["removed"] is True
+        assert Path(entry["backup_path"]).read_bytes() == installed[target]
+        assert "shared-context" not in path.read_text(encoding="utf-8")
     for workspace in (explicit_workspace, registered_workspace):
         config = json.loads((workspace / ".mcp.json").read_text(encoding="utf-8"))
         assert "shared-context" not in config["mcpServers"]

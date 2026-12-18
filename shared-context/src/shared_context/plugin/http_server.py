@@ -376,7 +376,7 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
                     ],
                     "host_capabilities": [
                         host_adapter(agent_name).capability_report()
-                        for agent_name in ("cursor", "codex", "claude-code")
+                        for agent_name in ("cursor", "codex", "claude-code", "antigravity", "codemaker")
                     ],
                     "governance": hook_governance,
                 },

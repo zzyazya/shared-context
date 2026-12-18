@@ -91,6 +91,7 @@ def build(output: Path, config: Path, broker_state_home: Path | None = None) -> 
         "build_number": time.time_ns(),
         "platform": "win-x64", "executable": "shared-context-client.exe",
         "runtime_contract": sidecar_build_contract_payload(),
+        "agent_registration_version": 1,
         "database_signatures": signatures, "files": files,
         "managed_connection": {
             "schema": "shared_context_managed_connection.v1",

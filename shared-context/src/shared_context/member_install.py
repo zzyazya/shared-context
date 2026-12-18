@@ -158,9 +158,10 @@ def prepare(
     launcher: Path,
     release_root: Path,
     check_only: bool = False,
+    agent_home: Path | None = None,
 ) -> dict[str, Any]:
     from .contracts.storage import process_file_lock
-    from .installer import install_codex_hooks, install_codex_mcp_config
+    from .installer import install_antigravity_mcp, install_codemaker_mcp, install_codex_hooks, install_codex_mcp_config
     from .service_manager import service_status, start_service, stop_service
 
     release = json.loads((release_root / "client-release.json").read_text(encoding="utf-8"))
@@ -218,14 +219,45 @@ def prepare(
                 config_path=codex_home / "hooks.json", shared_home=home,
             ),
         ]
+        agent_registrations = []
+        if agent_home is not None:
+            if any((agent_home / ".gemini" / name).is_dir() for name in (
+                "antigravity", "antigravity-cli", "antigravity-ide",
+            )):
+                agent_registrations.append(install_antigravity_mcp(
+                    agent_home=agent_home, shared_home=home, team_home=team_home,
+                ))
+            if (agent_home / ".codemaker" / "bin" / "codemaker.exe").is_file():
+                agent_registrations.append(install_codemaker_mcp(
+                    agent_home=agent_home, shared_home=home, team_home=team_home,
+                ))
         return {
             "status": "ok",
             "service": service, "registrations": registrations,
+            "agent_registrations": agent_registrations,
             "home": str(home), "team_home": str(team_home),
             "workspace_enabled_by_install": False,
             "identity_created_by_install": False,
             "connection": connection,
         }
+
+
+def unregister_agents(agent_home: Path, launcher: Path, targets: list[str]) -> dict[str, Any]:
+    from .installer import uninstall_antigravity_hooks, uninstall_antigravity_mcp, uninstall_codemaker_mcp
+
+    registrations = []
+    options = {"agent_home": agent_home, "managed_launcher": launcher}
+    if "antigravity" in targets:
+        registrations.extend((
+            uninstall_antigravity_mcp(**options), uninstall_antigravity_hooks(**options),
+        ))
+    if "codemaker" in targets:
+        registrations.append(uninstall_codemaker_mcp(**options))
+    return {
+        "status": "ok" if all(item["status"] == "ok" for item in registrations) else "agent_cleanup_incomplete",
+        "registrations": registrations,
+        "removed": any(item["removed"] or item.get("hooks", {}).get("removed") for item in registrations),
+    }
 
 
 def main(arguments: list[str] | None = None) -> int:
@@ -234,9 +266,17 @@ def main(arguments: list[str] | None = None) -> int:
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--release-root", type=Path, default=distribution_root())
     parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--agent-home", type=Path)
+    parser.add_argument("--remove-agent-target", action="append", choices=["antigravity", "codemaker"])
     args = parser.parse_args(arguments)
     try:
-        result = prepare(**vars(args))
+        targets = vars(args).pop("remove_agent_target")
+        if targets:
+            if args.agent_home is None or args.check_only:
+                raise ValueError("agent_cleanup_requires_agent_home")
+            result = unregister_agents(args.agent_home, args.launcher, targets)
+        else:
+            result = prepare(**vars(args))
     except Exception as error:
         result = {"status": "update_blocked", "reason": type(error).__name__, "detail": str(error)}
     print(json.dumps(result, ensure_ascii=False))

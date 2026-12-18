@@ -267,6 +267,23 @@ class CodexHostAdapter(AgentHostAdapter):
         }
 
 
+class ConversationObserverHostAdapter(AgentHostAdapter):
+    def __init__(self, agent_name: str, turn_start_events: tuple[str, ...]):
+        self.capability = HostCapability(
+            agent_name=agent_name,
+            contract_status="candidate_unverified",
+            probe_verified=False,
+            capability_level="E",
+            same_turn_injection=False,
+            directive_transport="explicit_mcp_only",
+            turn_start_events=turn_start_events,
+            observes_pre_tool_use=False,
+            injects_at_pre_tool_use=False,
+            completion_check_before_answer=False,
+            degradation="host_probe_required_explicit_mcp_and_resumable",
+        )
+
+
 class UnknownHostAdapter(AgentHostAdapter):
     def __init__(self, agent_name: str):
         self.capability = HostCapability(
@@ -292,6 +309,10 @@ def host_adapter(agent_name: str) -> AgentHostAdapter:
         return ClaudeCodeHostAdapter()
     if normalized == "codex":
         return CodexHostAdapter()
+    if normalized == "codemaker":
+        return ConversationObserverHostAdapter(normalized, ("UserPromptSubmit",))
+    if normalized == "antigravity":
+        return ConversationObserverHostAdapter(normalized, ())
     return UnknownHostAdapter(normalized)
 
 

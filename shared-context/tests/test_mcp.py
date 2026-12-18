@@ -59,8 +59,8 @@ def test_mcp_tool_descriptions_use_single_formal_trigger() -> None:
     joined = "\n".join(descriptions.values())
 
     assert "@shared-context" in descriptions["route_shared_context_command_tool"]
-    assert "启用当前项目" in descriptions["route_shared_context_command_tool"]
-    assert "starting/running a server" in descriptions["route_shared_context_command_tool"]
+    assert "@shared-context 共享当前项目" in descriptions["route_shared_context_command_tool"]
+    assert "@shared-context 共享当前项目" in tool_discovery_descriptions()["route_shared_context_command_tool"]
     assert "prefix alone does not" in descriptions["route_shared_context_command_tool"]
     assert "self-contained" in descriptions["route_shared_context_command_tool"]
     assert "@user-shared-context" not in joined
@@ -1571,7 +1571,7 @@ def test_mcp_uses_package_version_and_explicit_tool_schemas() -> None:
     assert schemas["read_context_resource_tool"]["additionalProperties"] is False
     assert "operation" in schemas["read_context_resource_tool"]["properties"]
     assert schemas["inspect_user_context_tool"]["required"] == ["target_user_id"]
-    assert schemas["inspect_user_context_tool"]["properties"]["target_user_id"]["pattern"] == r"^gz\d{4}$"
+    assert schemas["inspect_user_context_tool"]["properties"]["target_user_id"]["pattern"] == r"^gz[0-9]{4,5}$"
     assert "check_llm" in schemas["doctor_context_tool"]["properties"]
     assert "run_central_maintenance_tool" not in schemas
     assert "set_personal_permissions_tool" in schemas
@@ -1756,7 +1756,7 @@ def test_mcp_uses_package_version_and_explicit_tool_schemas() -> None:
         "professional_lens"
     ]
     lens_subject = mode_command["allOf"][0]["then"]["properties"]
-    assert lens_subject["subject_user_id"]["pattern"] == r"^gz\d{4}$"
+    assert lens_subject["subject_user_id"]["pattern"] == r"^gz[0-9]{4,5}$"
     lens_activate = mode_command["allOf"][1]["then"]["properties"]
     assert lens_activate["allowed_uses"]["items"]["enum"] == [
         "collaboration",
@@ -2131,7 +2131,7 @@ def test_all_mcp_tools_have_actionable_descriptions_and_parameter_guidance() -> 
         item.name: item.input_schema for item in list_mcp_tools()
     }
 
-    assert len(registry) == 43
+    assert len(registry) == 47
     assert set(descriptions) == set(registry)
     assert set(schemas) == set(registry)
     for name, description in descriptions.items():
@@ -2325,13 +2325,13 @@ def test_discovery_metadata_is_shape_equivalent_and_bounded_for_codex() -> None:
         full_schema_bytes + full_description_bytes
     )
 
-    assert len(full_schemas) == 43
-    assert len(enabled) == 26
+    assert len(full_schemas) == 47
+    assert len(enabled) == 31
     assert full_schema_bytes >= 165_000
     assert discovery_schema_bytes <= 105_000
     assert discovery_description_bytes < full_description_bytes
     assert len(MCP_SERVER_INSTRUCTIONS.encode("utf-8")) <= 4_500
-    assert consumer_surface_bytes <= 100_000
+    assert consumer_surface_bytes <= 108_000
     assert consumer_surface_bytes * 2 < full_reference_bytes
 
 
@@ -2339,7 +2339,7 @@ def test_consumer_tool_surface_is_complete_for_product_consumption() -> None:
     registry = set(tool_registry())
     enabled = set(CONSUMER_MCP_TOOL_NAMES)
 
-    assert len(enabled) == len(CONSUMER_MCP_TOOL_NAMES) == 26
+    assert len(enabled) == len(CONSUMER_MCP_TOOL_NAMES) == 31
     assert enabled <= registry
     assert {
         "route_shared_context_command_tool",
@@ -2348,6 +2348,11 @@ def test_consumer_tool_surface_is_complete_for_product_consumption() -> None:
         "recommend_context_resources_tool",
         "read_context_resource_tool",
         "resolve_design_artifact_member_tool",
+        "search_user_handbook_tool",
+        "create_work_intent_tool",
+        "handoff_work_intent_tool",
+        "read_work_intent_tool",
+        "list_work_intents_tool",
         "manage_user_knowledge_tool",
         "assist_collect_work_catalog_sources_tool",
         "assist_compose_work_catalog_tool",
@@ -2359,7 +2364,6 @@ def test_consumer_tool_surface_is_complete_for_product_consumption() -> None:
         "set_public_project_work_participation_tool",
     } <= enabled
     assert {
-        "search_user_handbook_tool",
         "consume_user_handbook_tool",
         "run_context_trigger_tool",
         "confirm_background_recovery_tool",
@@ -2391,7 +2395,7 @@ def test_server_surface_defaults_to_consumer_and_requires_explicit_all_opt_in(
     all_tools = list_mcp_tools(
         server=build_mcp_server(surface=MCP_SURFACE_ALL)
     )
-    assert len(all_tools) == len(tool_registry()) == 43
+    assert len(all_tools) == len(tool_registry()) == 47
     assert "set_project_maintainers_tool" in {tool.name for tool in all_tools}
 
     monkeypatch.setenv(MCP_SURFACE_ENV, "legacy-default")
@@ -3052,41 +3056,55 @@ def test_agent_chat_setup_flow_can_complete_workspace_setup(tmp_path: Path) -> N
         },
     )
     setup_args = dict(ready["agent_setup_flow"]["next_mcp_call"]["arguments"])
-    setup_args.update({"user_id": "gz1270"})
+    setup_args.update({
+        "user_id": "gz10001",
+        "display_name": "项目甲",
+        "user_display_name": "张三",
+        "job_title": "策划",
+    })
 
     setup = call_mcp_tool("setup_workspace_tool", setup_args)
 
     assert ready["status"] == "identity_required"
     assert ready["agent_setup_flow"]["mode"] == "agent_chat"
     assert setup["status"] == "ready"
-    assert setup["identity"]["user_id"] == "gz1270"
+    assert setup["identity"]["user_id"] == "gz10001"
+    assert setup["identity"]["display_name"] == "张三"
+    assert setup["identity"]["job_title"] == "策划"
+    assert setup["workspace"]["display_name"] == "项目甲"
     assert setup["workspace"]["root_path"] == str(project.resolve())
 
 
-def test_enable_current_project_phrase_routes_to_workspace_setup_not_server_start(tmp_path: Path) -> None:
+@pytest.mark.parametrize("phrase", ["共享当前项目", "请共享当前项目。", "启用当前项目"])
+def test_share_current_project_phrase_routes_to_workspace_setup(tmp_path: Path, phrase: str) -> None:
     project = make_project(tmp_path)
     sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
 
-    result = sidecar.route_shared_context_command("@shared-context 启用当前项目", str(project))
+    result = sidecar.route_shared_context_command(f"@shared-context {phrase}", str(project))
 
     assert result["status"] == "identity_required"
     assert result["trigger_intent"] == "enable_current_workspace"
     assert "agent_setup_flow" in result
     assert result["agent_setup_flow"]["next_mcp_call"]["tool_name"] == "setup_workspace_tool"
-    assert "不是启动服务器" in result["anti_confusion"]
+    assert "共享当前项目" in result["ai_message"]
+    assert "按现有权限" in result["agent_setup_flow"]["agent_prompt"]
 
 
-def test_enable_current_project_phrase_returns_ready_when_workspace_already_enabled(tmp_path: Path) -> None:
+def test_share_current_project_phrase_returns_ready_when_workspace_already_enabled(tmp_path: Path) -> None:
     project = make_project(tmp_path)
     sidecar = LocalSidecar(tmp_path / "home", tmp_path / "team")
     sidecar.setup_workspace(str(project), user_id="gz1270", confirmed_by_user=True)
 
-    result = sidecar.route_shared_context_command("@shared-context 启用当前项目", str(project))
+    result = sidecar.route_shared_context_command("@shared-context 共享当前项目", str(project))
 
     assert result["status"] == "ready"
     assert result["trigger_intent"] == "enable_current_workspace"
     assert result["workspace"]["workspace_root"] == str(project.resolve())
+    assert "已接入" in result["ai_message"]
     assert "resources" not in result
+
+    negative = sidecar.route_shared_context_command("@shared-context 暂不共享当前项目", str(project))
+    assert negative.get("trigger_intent") != "enable_current_workspace"
 
 
 def test_route_requires_exact_shared_context_trigger(tmp_path: Path) -> None:

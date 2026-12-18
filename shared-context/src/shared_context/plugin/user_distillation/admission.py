@@ -10,6 +10,7 @@ from .models import (
     ADMISSION_EVIDENCE_GAPS,
     CARD_TYPES,
     CLAIM_BASES,
+    DEEP_REJECTION_REASONS,
     AdmissionDecision,
     KnowledgeCardDraft,
     ScopeApplication,
@@ -42,6 +43,9 @@ def validate_user_llm_output_limits(raw: dict[str, Any], *, task: str) -> None:
         raise ValueError(f"user_llm_{root_name}_count_exceeded")
     _validate_llm_value_shape(raw)
     if task == "deep":
+        rejections = raw.get("rejections", [])
+        if not isinstance(rejections, list) or len(rejections) > MAX_DEEP_CARDS:
+            raise ValueError("deep_rejections_invalid")
         for card in values:
             if not isinstance(card, dict):
                 raise ValueError("deep_card_object_required")
@@ -979,6 +983,29 @@ def validate_deep_cards_batch(
     admissions_by_anchor = {item.anchor_id: item for item in admissions}
     if not admissions_by_anchor:
         raise ValueError("deep_admitted_anchors_required")
+    card_anchors = {
+        str(item.get("candidate_anchor_id", ""))
+        for item in cards_raw
+        if isinstance(item, dict)
+    }
+    rejected_anchors: set[str] = set()
+    for rejection in raw.get("rejections", []):
+        if not isinstance(rejection, dict):
+            raise ValueError("deep_rejection_object_required")
+        anchor_id = str(rejection.get("anchor_id", ""))
+        reason = str(rejection.get("reason", ""))
+        if (
+            anchor_id not in admissions_by_anchor
+            or anchor_id in card_anchors
+            or anchor_id in rejected_anchors
+            or reason not in DEEP_REJECTION_REASONS
+        ):
+            raise ValueError("deep_rejection_disposition_invalid")
+        rejected_anchors.add(anchor_id)
+        if semantic_rejections is not None:
+            semantic_rejections.append(
+                {"anchor_id": anchor_id, "resource_type": "", "reason": reason}
+            )
     results: list[KnowledgeCardDraft] = []
     seen: set[tuple[str, str]] = set()
     existing_by_ref = {
@@ -1188,6 +1215,14 @@ def restore_deep_output_aliases(
         card["candidate_anchor_id"] = admission.anchor_id
         card["admission_ref_id"] = admission.admission_id
         card.setdefault("existing_card_ref_id", "")
+    for rejection in restored.get("rejections", []):
+        if not isinstance(rejection, dict):
+            raise ValueError("deep_rejection_object_required")
+        alias = str(rejection.pop("admission_alias", ""))
+        admission = alias_map.get(alias)
+        if admission is None:
+            raise ValueError("deep_admission_alias_invalid")
+        rejection["anchor_id"] = admission.anchor_id
     return restored
 
 

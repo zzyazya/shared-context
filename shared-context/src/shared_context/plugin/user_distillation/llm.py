@@ -31,13 +31,14 @@ from ..llm_budget import (
     charge_active_llm_call,
     llm_provider_slot,
 )
+from .models import DEEP_REJECTION_REASONS
 
 
 UserLLMCallable = Callable[[str, dict[str, Any], int], dict[str, Any]]
 OWNER_DRAFT_MAX_COMPLETION_TOKENS = 4_000
 USER_DISTILLATION_LLM_TIMEOUT_DEFAULT_SECONDS = 180.0
 USER_DISTILLATION_LLM_TIMEOUT_MAX_SECONDS = 900.0
-USER_DISTILLATION_SYSTEM_PROMPT = (
+USER_ADMISSION_SYSTEM_PROMPT = (
     "你是 shared-context 的用户工作知识治理器。只处理当前设备已授权的工作材料。"
     "目标不是从 owner 聊天里收集技术观点，而是形成能解释和复用这个人的个人术语、判断框架、"
     "方法 Playbook 和协作约定。Lexicon/Judgment/Protocol 服务于理解 owner 的表达与行为，"
@@ -103,28 +104,33 @@ USER_DISTILLATION_SYSTEM_PROMPT = (
     "“先调研、横向/纵向对比、质量门”的稳定做法可做 method；"
     "“不用于绩效监控”的专业协作边界可做 protocol 或 unbound，但不要做人格评价。"
     "只能引用输入中的 scope_ref、evidence_ref、artifact_candidate_ref 和 card_ref；不能发明 ID、权限或路径。"
-    "Deep Extraction 的每张卡只复制 admissions 中单一的 admission_alias；不要输出或重建 anchor/admission 的真实 ID。"
-    "normalized_candidate 是正式知识身份，不是本批材料的宽泛主题：同一 admission 中若包含两个不同判断或方法，"
-    "必须输出两个不同 normalized_candidate。若卡片与 existing_card_candidates 中某张是同一人物知识，"
-    "必须原样复制其 candidate_anchor 并填写对应 existing_card_ref_id；否则 existing_card_ref_id 留空。"
-    "不能只因来自同一 admission、领域或证据就复用既有卡，不能用近似新表述覆盖另一条知识。"
-    "Deep Extraction 必须先做最终安全复核：卡片正文不得包含私人生活、人格/绩效推断、"
-    "一次性交付状态或未被 owner 认领的通用教程。某个 admission 无法生成安全、可迁移且"
-    "owner-specific 的卡片时直接省略它；全部都不满足时返回空 cards，不要为了填满结果而改写。"
-    "还必须做中央发布价值复核：如果 future_use_question 本质是在问当前项目方案、Route、模块或技术边界，"
-    "答案应该来自 current spec/Design Route，则不要生成 User Card；不能把项目规则改写成‘owner 倾向于’来绕过。"
-    "知道卡片后必须产生可描述的行动增量：改变对 owner 话语的解释、选项判断、执行顺序或反馈方式。"
-    "只在一个项目小细节中成立的格式偏好、局部技术规则和通用正确建议，即使能写成完整结构也应省略；"
-    "它们可以留在本机 Evidence/Candidate，不能为了中央 Handbook 数量强行卡片化。"
-    "Judgment 必须包含信号优先级、真实取舍和例外；Method 必须包含可执行步骤、分支或失败处理及质量门；"
-    "Protocol 必须改变协作者响应；Lexicon 必须解释词典释义不足的个人含义。"
-    "既有卡按未来问题与行动增量去重：同 owner、类型、领域且适用场景、问题和 person-specific delta"
-    "重叠时更新旧卡；只有会导致不同协作动作才新建，不能因标题或措辞不同重复创建。"
     "Admission Batch 采用稀疏正例输出：每个输入 projection 必须返回一个对应 window，但 anchors 只放"
     "person_knowledge 的 admitted 或 unbound 候选；明确应拒绝和没有把握达到人物知识门槛的 anchor 直接省略，"
     "不要为它们生成完整 rejection 对象。工程层会把省略项确定性记为 rejected。不能因为输出稀疏而降低"
     "Lexicon、隐性工作流、反复纠偏和低成本协作信号的召回标准。"
     "同一材料可以输出多个不同 card type，但不得输出重复的同类卡。只输出严格 JSON。"
+)
+USER_DEEP_SYSTEM_PROMPT = (
+    "从 admissions 对应的授权材料整理 owner 的工作知识。先定位原材料支持的场景、具体动作和适用边界，"
+    "再写成别人可以在未来任务中使用的卡片。OWNER_EVIDENCE 和 OWNER_AUTHORED_MATERIAL 可作证据，"
+    "assistant 与 summary 只提供上下文。保留输入的 claim_basis，不补写没有依据的步骤、例外或阈值。"
+    "用真实同事会问的问题检验卡片，person_specific_delta 说明知道后具体会怎么做。"
+    "Lexicon 给出语境义项、可观察信号、容易误解的含义、行动翻译和澄清问题。"
+    "Judgment 给出决策问题、信号优先级、取舍、例外和下一步。Method 给出动作顺序、分支或失败处理、"
+    "质量门和停止条件。Protocol 给出触发、意图、推荐响应、应避免的响应及失效或澄清条件。"
+    "不适用的结构化字段用空字符串或空数组。私人生活、画像、绩效推断、纯项目方案、一次性交付、"
+    "未被本人采用的建议和有通用性但缺乏人物差异的内容不能成卡。"
+    "每个 admission_alias 必须出现在 cards 或 rejections 其中之一。可以用同一 alias 生成知识身份不同的卡片。"
+    "无法成卡时输出该 alias 和最合适的 rejection reason。仅使用已提供的别名和引用。"
+    "按未来问题、动作和适用边界识别同一知识。同一张既有卡必须复制其 candidate_anchor 并填写对应 card_ref_id。"
+    "新身份仅在行动或适用边界有实质差异时建立。只能输出严格 JSON。"
+)
+USER_OWNER_DRAFT_SYSTEM_PROMPT = (
+    "按 owner 的显式请求整理一张能够直接使用的专业工作知识卡。owner_text 是主要依据。"
+    "教新方法时优先保留原有步骤、场景、质量门和边界。修正时根据 base_card 保留既有知识身份及未要求修改的内容。"
+    "使用 requested_resource_type。用未来会遇到的真实问题描述它能帮助完成什么，并用真实、有依据的动作回答。"
+    "不补造本人未陈述的做法、理由、经历、引用或权限。排除私人信息、人格推断与绩效评价。"
+    "不适用的结构化字段用空字符串或空数组。输出 draft_card，使用严格 JSON。"
 )
 USER_HISTORY_TRIAGE_SYSTEM_PROMPT = (
     "你是 shared-context User Distillation Route 的历史窗口预筛器。"
@@ -379,14 +385,16 @@ def user_distillation_messages(
             ],
             "unlisted_relation_targets_must_be_omitted": True,
         }
+    system_prompt = {
+        "triage_owner_work_knowledge_history.v1": USER_HISTORY_TRIAGE_SYSTEM_PROMPT,
+        "user_work_knowledge_admission_batch.v1": USER_ADMISSION_SYSTEM_PROMPT,
+        "user_knowledge_deep_extraction.v1": USER_DEEP_SYSTEM_PROMPT,
+        "explicit_owner_knowledge_draft.v1": USER_OWNER_DRAFT_SYSTEM_PROMPT,
+    }[task]
     return [
         {
             "role": "system",
-            "content": (
-                USER_HISTORY_TRIAGE_SYSTEM_PROMPT
-                if task == "triage_owner_work_knowledge_history.v1"
-                else USER_DISTILLATION_SYSTEM_PROMPT
-            ),
+            "content": system_prompt,
         },
         {
             "role": "user",
@@ -789,7 +797,19 @@ def deep_schema() -> dict[str, Any]:
             "confidence": {"type": "number"},
         }
     )
-    return strict_object({"cards": array_schema(card)})
+    return strict_object(
+        {
+            "cards": array_schema(card),
+            "rejections": array_schema(
+                strict_object(
+                    {
+                        "admission_alias": string_schema(),
+                        "reason": string_schema(enum=list(DEEP_REJECTION_REASONS)),
+                    }
+                )
+            ),
+        }
+    )
 
 
 def owner_draft_schema() -> dict[str, Any]:

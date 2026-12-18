@@ -28,6 +28,13 @@ ADMISSION_EVIDENCE_GAPS = frozenset(
         "governed_scope",
     }
 )
+DEEP_REJECTION_REASONS = (
+    "insufficient_evidence",
+    "not_owner_specific",
+    "no_action_delta",
+    "not_transferable",
+    "unsafe_to_retain",
+)
 ROUTE_CLASSIFICATIONS = frozenset(
     {
         "person_knowledge",
