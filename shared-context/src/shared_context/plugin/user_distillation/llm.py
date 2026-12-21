@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable
 from urllib import request
 from urllib.error import HTTPError, URLError
@@ -31,7 +31,7 @@ from ..llm_budget import (
     charge_active_llm_call,
     llm_provider_slot,
 )
-from .models import DEEP_REJECTION_REASONS
+from .models import DEEP_REJECTION_REASONS, REUSE_BASES
 
 
 UserLLMCallable = Callable[[str, dict[str, Any], int], dict[str, Any]]
@@ -63,6 +63,14 @@ USER_ADMISSION_SYSTEM_PROMPT = (
     "unbound=像人物知识但需要跨 episode 累计；rejected=生活私人、纯项目/Route 事实、"
     "一次性交付、基础模型常识或不可迁移。低成本协作信号如‘先停’‘先对齐’‘只问原因’"
     "单独出现时可以作为 protocol 的 unbound 候选；不要因为每条都是当前指令就让重复模式永远丢失。"
+    "每个 anchor_id 最多返回一次，多类合在 likely_card_types。claim_basis 只表示来源，"
+    "reuse_basis 独立表示证据能支持的范围，默认 single_case。直接下达指令、同意建议、"
+    "本次验收要求、项目格式约定、作者身份均不能推断长期做法。仅本人明确给出适用于未来同类"
+    "任务的取舍或协作约定才选 explicit_principle；本人界定个人词义选 personal_meaning；"
+    "本人展示可独立迁移且有分支、验收、停止条件的完整方法才选 complete_workflow。"
+    "没有迁移依据的片段最多留作 unbound 并标缺 cross_context_value。"
+    "semantic_match_terms 用脱离项目的触发条件、动作及取舍描述，避免功能名和原话。"
+    "只在触发条件与行动一致时选择已有候选。共享一个词不代表同一做法。"
     "一次性判断看语义适用范围，不看出现次数：owner 只说过一次但明确声明‘我一般’、"
     "‘对我来说’、‘以后都’、定义、判断标准或安全边界，仍可以是可复用 claim；"
     "反之，临时配置、当前任务动作即使重复也仍是 one-off。"
@@ -76,7 +84,8 @@ USER_ADMISSION_SYSTEM_PROMPT = (
     "每个 anchor 默认只选一个主 card type：定义词义、解释话术、解释带引号/隐喻/个人化短语时"
     "优先用 lexicon；评估选项用 judgment，"
     "有顺序、分支和质量门才用 method，规定别人如何提问、反馈、使用或确认时用 protocol。"
-    "只有同一证据真正回答两个不同未来问题时才返回多个 card type，不要把同一原则换名复制成多张卡。"
+    "likely_card_types 只给能独立成立的主类型，不要把可能相关但结构残缺的次要类型加入。"
+    "长期沟通约定优先 protocol，解释自己的表达优先 lexicon，完整流程优先 method。"
     "useful_structure 不要求 owner 把方法写成教程：出现两步以上动作顺序、一次有依据的比较/分支、"
     "或停止/验收/Review 条件中的任一种，就应视为方法证据；cross_context_value 看它是否已"
     "抽象为可复用问题类型，不用出现次数代替语义判断。method 没有动作结构和验收信号时不完整；"
@@ -108,16 +117,30 @@ USER_ADMISSION_SYSTEM_PROMPT = (
     "person_knowledge 的 admitted 或 unbound 候选；明确应拒绝和没有把握达到人物知识门槛的 anchor 直接省略，"
     "不要为它们生成完整 rejection 对象。工程层会把省略项确定性记为 rejected。不能因为输出稀疏而降低"
     "Lexicon、隐性工作流、反复纠偏和低成本协作信号的召回标准。"
-    "同一材料可以输出多个不同 card type，但不得输出重复的同类卡。只输出严格 JSON。"
+    "每个 anchor 只保留最有证据的主类型。所有 windows 合在唯一一次函数调用的一份 JSON 对象中，"
+    "每个 projection_ref_id、每个窗口内的 anchor_id 最多出现一次，禁止追加第二份对象。"
 )
 USER_DEEP_SYSTEM_PROMPT = (
+    "先独立审核每个候选。对比当前材料和 prior_observations 里不同会话的判断信号，"
+    "只提炼能由材料支持的共同触发条件、行动、取舍和适用边界。历史关键词和问题仅用于比较，"
+    "不能据其补造执行步骤。若只剩同一个任务细节、通用教程或临时认可，输出 rejection。"
+    "模型设想的适用场景不能用来证明发生过多次。给另一项任务的协作者写卡，标题和摘要写"
+    "何时怎么做，具体功能、代码标识、当次参数仅作为简短 origin_examples，禁止复制原话。"
+    "例如一次要求调整某处变量位置不能推出长期排版偏好；不同任务都先验证核心链路再扩展，"
+    "才可归纳如何划分首期范围。"
     "从 admissions 对应的授权材料整理 owner 的工作知识。先定位原材料支持的场景、具体动作和适用边界，"
     "再写成别人可以在未来任务中使用的卡片。OWNER_EVIDENCE 和 OWNER_AUTHORED_MATERIAL 可作证据，"
     "assistant 与 summary 只提供上下文。保留输入的 claim_basis，不补写没有依据的步骤、例外或阈值。"
     "用真实同事会问的问题检验卡片，person_specific_delta 说明知道后具体会怎么做。"
-    "Lexicon 给出语境义项、可观察信号、容易误解的含义、行动翻译和澄清问题。"
-    "Judgment 给出决策问题、信号优先级、取舍、例外和下一步。Method 给出动作顺序、分支或失败处理、"
-    "质量门和停止条件。Protocol 给出触发、意图、推荐响应、应避免的响应及失效或澄清条件。"
+    "单次完整展示或明确长期声明也可成立，优先保留可执行的独特选择及其边界。"
+    "不要省略结构化必填信息。方法的 ownership_basis 要说明谁展示了哪些决定，"
+    "quality_gates 填通过标准，stopping_conditions 包含失败时暂停或通过时结束的条件。"
+    "Lexicon 填 core_meaning、context_senses（含 action_translation）、signals、"
+    "misunderstandings、action_implications 和 clarifying_questions。"
+    "Judgment 填 decision_question、依优先级排列的 signals、tradeoffs、exceptions、action_implications。"
+    "Method 填至少两个有序 steps，以及 decision_points 或 failure_modes。"
+    "Protocol 必填 trigger_signals、intended_meaning、practices（给协作者的推荐做法）、"
+    "prohibited_responses（应避免的响应），并填写 invalidation_conditions 或 clarifying_questions。"
     "不适用的结构化字段用空字符串或空数组。私人生活、画像、绩效推断、纯项目方案、一次性交付、"
     "未被本人采用的建议和有通用性但缺乏人物差异的内容不能成卡。"
     "每个 admission_alias 必须出现在 cards 或 rejections 其中之一。可以用同一 alias 生成知识身份不同的卡片。"
@@ -258,6 +281,10 @@ def user_distillation_json(
     max_completion_tokens: int,
 ) -> dict[str, Any]:
     config = load_plugin_llm_config()
+    if task == "user_knowledge_deep_extraction.v1":
+        deep_model = os.environ.get("SHARED_CONTEXT_USER_DISTILLATION_DEEP_MODEL", "").strip()
+        if deep_model:
+            config = replace(config, model=deep_model)
     if not config.should_try:
         raise PluginLLMError("user_distillation_llm_unavailable")
     operation_id = str(payload.get("operation_id", "")).strip()
@@ -617,6 +644,7 @@ def admission_schema() -> dict[str, Any]:
                     "observed_pattern",
                 ]
             ),
+            "reuse_basis": string_schema(enum=list(REUSE_BASES)),
             "route_classification": string_schema(
                 enum=["person_knowledge"]
             ),

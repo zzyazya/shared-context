@@ -859,6 +859,7 @@ def dispatch_sidecar_independent(
         else:
             from .central.http_server import make_broker_server
 
+            os.environ["SHARED_CONTEXT_HOME"] = str(home)
             server = make_broker_server(
                 args.host,
                 args.port,

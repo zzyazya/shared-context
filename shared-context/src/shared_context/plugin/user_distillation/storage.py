@@ -43,7 +43,7 @@ from .models import (
 USER_DISTILLATION_SCHEMA_VERSION = 17
 ADMISSION_VERSION = "user_work_anchor_admission.v5"
 CARD_BINDING_STATUSES = frozenset(
-    {"local_only", "pending", "bound", "conflict", "rejected"}
+    {"local_only", "quality_hold", "pending", "bound", "conflict", "rejected"}
 )
 
 PROCESSING_STAGE_ORDER = {
@@ -550,7 +550,10 @@ class UserDistillationStore:
 
     def record_admission(self, decision: AdmissionDecision) -> dict[str, Any]:
         decision.validate()
-        payload = canonical_json(to_plain(decision))
+        data = to_plain(decision)
+        if data["reuse_basis"] == "single_case":
+            data.pop("reuse_basis")
+        payload = canonical_json(data)
         payload_hash = sha256_text(payload)
         with self.transaction() as connection:
             existing = connection.execute(
@@ -606,6 +609,57 @@ class UserDistillationStore:
                 (projection_digest, ADMISSION_VERSION),
             ).fetchall()
         return [json.loads(row["payload_json"]) for row in rows]
+
+    def prior_observations(
+        self,
+        owner_user_id: str,
+        evidence: list[EvidenceClaim],
+        current_digest: str,
+    ) -> list[dict[str, Any]]:
+        current_clusters = {
+            claim.cluster_id for claim in evidence
+            if claim.source_projection_digest == current_digest
+        }
+        if not current_clusters:
+            return []
+        by_cluster: dict[str, str] = {}
+        for claim in reversed(evidence):
+            if (
+                claim.owner_user_id == owner_user_id
+                and claim.cluster_id not in current_clusters
+                and claim.source_availability == "readable"
+                and claim.ledger_state in {"candidate", "attached"}
+                and claim.source_projection_digest
+            ):
+                by_cluster.setdefault(claim.cluster_id, claim.claim_id)
+            if len(by_cluster) == 3:
+                break
+        if not by_cluster:
+            return []
+        placeholders = ",".join("?" for _ in by_cluster)
+        with self._connection() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT evidence.claim_id, admissions.payload_json
+                FROM evidence JOIN admissions
+                ON admissions.projection_digest=json_extract(evidence.payload_json,'$.source_projection_digest')
+                AND admissions.candidate_anchor=evidence.candidate_anchor
+                WHERE evidence.owner_user_id=? AND evidence.claim_id IN ({placeholders})
+                  AND evidence.ledger_state IN ('candidate','attached')
+                  AND evidence.source_availability='readable' AND admissions.status!='rejected'
+                ORDER BY evidence.created_at DESC, evidence.claim_id LIMIT 3
+                """,
+                (owner_user_id, *by_cluster.values()),
+            ).fetchall()
+        observations = []
+        for row in rows:
+            data = json.loads(row["payload_json"])
+            observations.append({
+                "claim_ref": row["claim_id"],
+                "terms": [term[:80] for term in data.get("semantic_match_terms", [])[:5]],
+                "questions": [question[:160] for question in data.get("future_use_questions", [])[:2]],
+            })
+        return observations
 
     def prune_expired_unbound(
         self,
@@ -2601,6 +2655,20 @@ class UserDistillationStore:
             "generation": int(row["generation"] or 0) if row else 0,
             "updated_at": str(row["updated_at"] or "") if row else "",
         }
+
+    def hold_local_revision(self, control: Mapping[str, Any]) -> None:
+        with self.transaction() as connection:
+            connection.execute(
+                """
+                UPDATE card_controls SET binding_status='quality_hold',
+                    control_revision=control_revision+1, updated_at=?
+                WHERE owner_user_id=? AND local_resource_id=? AND local_revision=?
+                  AND local_content_hash=? AND control_revision=?
+                  AND binding_status='local_only' AND lifecycle_status='active'
+                """,
+                (now_iso(), control["owner_user_id"], control["local_resource_id"],
+                 control["local_revision"], control["local_content_hash"], control["control_revision"]),
+            )
 
     def list_active_card_controls_by_binding(
         self,
@@ -4831,6 +4899,7 @@ def redact_evidence_semantics(payload: dict[str, Any], claim_id: str, updated_at
             "candidate_anchor": stable_deleted_ref("anchor", claim_id),
             "safe_summary": "",
             "claim_basis": "",
+            "reuse_basis": "insufficient",
             "cluster_id": stable_deleted_ref("cluster", claim_id),
             "episode_id": stable_deleted_ref("episode", claim_id),
             "episode_boundary_ref": "",

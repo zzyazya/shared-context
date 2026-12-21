@@ -4,12 +4,14 @@ import json
 import os
 import time
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Mapping
 from urllib import request
 from urllib.error import HTTPError, URLError
 
 from ..contracts.http_client import read_json_response
+from ..contracts.paths import default_home
 from ..contracts.query import validate_search_query
 from ..contracts.structured_outputs import (
     StructuredOutputError,
@@ -19,10 +21,12 @@ from ..contracts.structured_outputs import (
     strict_response_format,
     string_array_schema,
     string_schema,
+    structured_api_url,
     structured_output_from_chat_completion,
     structured_chat_completions_url,
     structured_output_mode,
 )
+from ..member_settings import API_KEY_NAME, PLUGIN_PREFIX, read_member_env, validate_endpoint
 
 CENTRAL_STEWARD_SCHEMA_VERSION = "central_steward.v2"
 DEFAULT_CENTRAL_STEWARD_MAX_COMPLETION_TOKENS = 4_000
@@ -294,6 +298,11 @@ def central_user_knowledge_response_schema(
     )
     return strict_object(
         {
+            "reuse_review": strict_object({
+                "alternate_task": string_schema(),
+                "changed_action": string_schema(),
+                "boundary": string_schema(),
+            }),
             "decision": string_schema(
                 enum=[
                     "new",
@@ -337,25 +346,44 @@ class LLMConfig:
     endpoint: str
     model: str
     api_key_env: str = "SHARED_CONTEXT_CENTRAL_LLM_API_KEY"
+    key_source: str = "env"
 
     @property
     def has_api_key(self) -> bool:
         return bool(self.api_key)
 
-    @property
+    @cached_property
     def api_key(self) -> str:
-        return os.environ.get(self.api_key_env, "").strip()
+        if self.key_source == "env":
+            return os.environ.get(self.api_key_env, "").strip()
+        if self.key_source != "member":
+            return ""
+        try:
+            values = read_member_env(default_home() / "member.env")
+            if values.get(PLUGIN_PREFIX + "API_PROTOCOL", "chat_completions") != "chat_completions":
+                return ""
+            endpoint = validate_endpoint(values.get(PLUGIN_PREFIX + "ENDPOINT", ""))
+            if structured_api_url(endpoint) != chat_completions_url(self.endpoint):
+                return ""
+        except (OSError, ValueError):
+            return ""
+        reference = values.get(PLUGIN_PREFIX + "API_KEY_ENV", API_KEY_NAME)
+        key = values.get(reference, "").strip()
+        return key if usable_env_value(key) else ""
 
 
 def load_llm_config() -> LLMConfig:
     load_env_file()
     endpoint = os.environ.get("SHARED_CONTEXT_CENTRAL_LLM_ENDPOINT", "").strip()
     model = os.environ.get("SHARED_CONTEXT_CENTRAL_LLM_MODEL", "").strip()
-    api_key_env = os.environ.get(
+    source = os.environ.get("SHARED_CONTEXT_CENTRAL_LLM_KEY_SOURCE", "env").strip().lower()
+    if source not in {"env", "member"}:
+        source = "invalid"
+    api_key_env = API_KEY_NAME if source == "member" else os.environ.get(
         "SHARED_CONTEXT_CENTRAL_LLM_API_KEY_ENV",
         "SHARED_CONTEXT_CENTRAL_LLM_API_KEY",
     )
-    return LLMConfig(endpoint=endpoint, model=model, api_key_env=api_key_env)
+    return LLMConfig(endpoint=endpoint, model=model, api_key_env=api_key_env, key_source=source)
 
 
 def chat_completions_url(endpoint: str) -> str:
@@ -454,6 +482,7 @@ def llm_doctor(check_connection: bool = False, timeout: float | None = None) -> 
         "endpoint": config.endpoint,
         "chat_completions_url": chat_completions_url(config.endpoint) if config.endpoint else "",
         "model": config.model,
+        "key_source": config.key_source,
         "api_key_env": config.api_key_env,
         "api_key_present": config.has_api_key,
         "direct_key_env": "SHARED_CONTEXT_CENTRAL_LLM_API_KEY",
@@ -1014,19 +1043,28 @@ def central_user_knowledge_messages(
             "role": "system",
             "content": (
                 "你是 shared-context 的 User Knowledge Canonical Steward。工程层已经完成同 owner ACL "
-                "隔离、候选上限、exact revision 读取、工作知识准入和敏感信息收窄。你只负责维护专业工作"
+                "隔离、候选上限、exact revision 读取和敏感信息收窄。你负责独立审核复用价值并维护专业工作"
                 "知识卡的语义连续性：判断新义、演进、重复、冲突或 owner 明确修正，并在创建 revision 时"
                 "输出完整 canonical Markdown 和完整 canonical_projection。不能加入候选列表外的 ID，不能改变 owner、ACL、governed "
                 "scope、card type、confirmation state 或 canonical identity。不能生成性格、心理、能力排名、"
                 "生活画像、模仿口吻或替用户发言。只有 content_complete=true 的候选才能用于 "
                 "evolve/supersede；合并必须保留现有卡和提案中仍有效且不冲突的内容，不能安全合并就输出 "
                 "conflict。duplicate 只绑定既有候选，不创建正文。new_sense 表示与相似候选同名不同义。"
-                "你还必须复核它是否真是关于这个人的知识：替换人物后仍成立的项目方案/团队规范，或删除"
-                "用户名后只剩基础模型常识且没有个人阈值、顺序、例外和做法的内容，输出 reclassify，"
+                "复核个人归属。仅由项目强制规定的做法，或去掉用户后只剩通用教程，输出 reclassify，"
                 "route_classification 分别为 project_or_route_knowledge 或 generic_knowledge，不发布 Handbook。"
+                "可被其他人学会是方法的价值。即使问题很常见，本人明确采用的独特阈值、顺序、"
+                "取舍、授权边界或例外在另一任务里仍会改变行动时，应保留这些差异。"
                 "person_knowledge 必须有真实同事问题、人物差异和行动增量。标题、摘要、transferable contexts"
                 "表达跨项目人物知识；项目名、Route 名只放 origin_examples。Lexicon 不是技术名词纠错表，"
                 "应包含跨语境含义和行动翻译；Method 必须保留步骤、分支、质量门、失败和停止条件。"
+                "先独立填写 reuse_review。alternate_task 给出换掉原模块和交付物后的另一类任务，"
+                "changed_action 说明同事因此改变的具体行动，boundary 指出有依据的适用限制。"
+                "另一任务是假设测试，不能当作既往证据。evidence_count 仅表示材料数量。"
+                "临时指令、这次配置、单次同意或单个文件的排版要求无法证明长期偏好。"
+                "无依据时选择 reclassify，审核字段允许为空。对通过的卡片，先用触发条件和行动重写"
+                "标题、摘要和正文，不保留原话。与已有卡的判断、行动和边界相同时优先归并。"
+                "除 reclassify 外都须填写完整投影，包括重复卡。person_specific_delta 至少八个字，"
+                "future_use_questions 和 transferable_application_contexts 至少各有一个非空条目。"
                 "不要输出推理过程，严格输出 JSON。"
             ),
         },
@@ -1054,6 +1092,21 @@ def central_user_knowledge_messages(
             ),
         },
     ]
+
+
+def reviewed_user_decision(result: dict[str, Any]) -> dict[str, Any]:
+    decision = dict(result)
+    review = decision.pop("reuse_review", {})
+    if decision.get("decision") != "reclassify":
+        if not isinstance(review, dict) or not all(
+            isinstance(review.get(field), str) and review[field].strip()
+            for field in ("alternate_task", "changed_action", "boundary")
+        ):
+            raise CentralStewardLLMInvalidResponse("user_reuse_review_incomplete")
+        projection = decision.get("canonical_projection", {})
+        if not any(str(value).strip() for value in projection.get("transferable_application_contexts", [])):
+            raise CentralStewardLLMInvalidResponse("user_reuse_context_missing")
+    return decision
 
 
 def central_user_knowledge_json(
@@ -1102,7 +1155,7 @@ def central_user_knowledge_json(
                 timeout_seconds=request_timeout,
                 started_monotonic=started,
             )
-        return structured_output_from_chat_completion(data, request_body=body)
+        result = structured_output_from_chat_completion(data, request_body=body)
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
     except Exception as exc:
@@ -1110,6 +1163,7 @@ def central_user_knowledge_json(
             "user_knowledge_canonical_failed:"
             f"{_provider_failure_diagnostic(exc, started)}"
         ) from exc
+    return reviewed_user_decision(result)
 
 
 def central_user_knowledge_input_upper_bound(

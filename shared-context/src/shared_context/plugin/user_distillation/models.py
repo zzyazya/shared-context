@@ -51,6 +51,15 @@ CLAIM_BASES = frozenset(
         "observed_pattern",
     }
 )
+REUSE_BASES = (
+    "single_case",
+    "explicit_principle",
+    "personal_meaning",
+    "complete_workflow",
+)
+ACCUMULABLE_GAPS = frozenset(
+    {"person_difference", "cross_context_value", "useful_structure"}
+)
 CONFIRMATION_STATES = frozenset({"inferred", "owner_confirmed"})
 LIFECYCLE_STATES = frozenset({"active", "superseded", "revoked", "deleted_tombstone"})
 DELETE_EVIDENCE_LOCAL_CONTROL_FIELDS = frozenset(
@@ -137,6 +146,7 @@ class AdmissionDecision:
     route_classification: str = "person_knowledge"
     semantic_match_terms: list[str] = field(default_factory=list)
     claim_basis: str = "observed_pattern"
+    reuse_basis: str = "single_case"
     expires_at: str = ""
     created_at: str = field(default_factory=now_iso)
 
@@ -179,6 +189,8 @@ class AdmissionDecision:
             raise ValueError("duplicate_admission_evidence_gap")
         if self.claim_basis not in CLAIM_BASES:
             raise ValueError("invalid_claim_basis")
+        if self.reuse_basis not in REUSE_BASES:
+            raise ValueError("invalid_reuse_basis")
         if self.route_classification not in ROUTE_CLASSIFICATIONS:
             raise ValueError("invalid_route_classification")
         if (
@@ -246,6 +258,7 @@ class EvidenceClaim:
     source_cursor_to: int = 0
     source_projection_digest: str = ""
     structure_complete: bool = False
+    reuse_basis: str = "single_case"
     created_at: str = field(default_factory=now_iso)
     updated_at: str = field(default_factory=now_iso)
 
@@ -263,6 +276,8 @@ class EvidenceClaim:
             raise ValueError("invalid_source_availability")
         if not isinstance(self.structure_complete, bool):
             raise ValueError("evidence_structure_complete_boolean_required")
+        if self.reuse_basis not in (*REUSE_BASES, "insufficient"):
+            raise ValueError("invalid_evidence_reuse_basis")
         if (
             not self.safe_summary
             or not self.source_hmac_digest
@@ -671,13 +686,24 @@ def validate_card_shape(card: KnowledgeCardDraft) -> None:
         raise ValueError(f"card_shape_incomplete:{','.join(missing)}")
 
 
+def usable_evidence(card_type: str, evidence: list[EvidenceClaim]) -> list[EvidenceClaim]:
+    return [
+        item for item in evidence
+        if item.card_type == card_type
+        and item.ledger_state in {"candidate", "attached"}
+        and item.source_availability != "permission_lost"
+        and item.reuse_basis != "insufficient"
+    ]
+
+
 def evidence_threshold(card_type: str, evidence: list[EvidenceClaim]) -> bool:
-    matching = [item for item in evidence if item.card_type == card_type and item.ledger_state != "discarded"]
+    matching = usable_evidence(card_type, evidence)
     if any(item.evidence_mode == "owner_correction" for item in matching):
         return True
     if any(
         item.evidence_mode
         in {"explicit_owner_statement", "owner_authored_material"}
+        and item.claim_basis != "owner_confirmation"
         and item.structure_complete
         for item in matching
     ):

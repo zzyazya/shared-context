@@ -24,8 +24,10 @@ from shared_context.central.user_knowledge import (
     UserKnowledgeGeneratedStrategy,
 )
 from shared_context.central.steward_llm import (
+    CentralStewardLLMInvalidResponse,
     central_user_knowledge_messages,
     llm_doctor,
+    reviewed_user_decision,
 )
 from shared_context.contracts.governance import (
     AuthenticatedPrincipal,
@@ -274,8 +276,14 @@ def test_first_user_card_without_central_llm_stays_retryable_and_unpublished(
     )["items"] == []
 
 
-def test_mojibake_from_central_user_llm_is_retryable_and_never_committed(
+@pytest.mark.parametrize(("field", "invalid_field_value", "reason"), [
+    ("summary", "先调研�再验证。", "user_central_invalid_text_quality"),
+    ("person_specific_delta", "", "user_central_person_projection_incomplete"),
+    ("future_use_questions", ["  "], "user_central_person_projection_incomplete"),
+])
+def test_invalid_central_projection_is_retryable_and_never_committed(
     tmp_path: Path,
+    field, invalid_field_value, reason,
 ) -> None:
     paths = ContextPaths(tmp_path / "local", tmp_path / "team")
     credentials = EndpointCredentialRegistry(paths)
@@ -295,10 +303,7 @@ def test_mojibake_from_central_user_llm_is_retryable_and_never_committed(
         _max_completion_tokens: int,
     ) -> dict[str, Any]:
         result = new_analysis(payload)
-        result["canonical_content"] = "# 方法\n\n先调研�再验证。"
-        result["canonical_projection"]["summary"] = (
-            "先调研�再验证。"
-        )
+        result["canonical_projection"][field] = invalid_field_value
         return result
 
     control.user_knowledge_strategy.analyzer = corrupted_analyzer
@@ -321,9 +326,7 @@ def test_mojibake_from_central_user_llm_is_retryable_and_never_committed(
 
     assert result["generated"]["user_distillation"]["retryable"] == 1
     assert status is not None and status["phase"] == "retryable"
-    assert "user_central_invalid_text_quality" in str(
-        status["last_error"]
-    )
+    assert reason in str(status["last_error"])
     assert control.generated_repository.list_generated_route_assets(
         owner,
         route_scope="user_distillation",
@@ -1042,6 +1045,26 @@ def test_central_user_analysis_forwards_reserved_output_cap_to_steward(
         "task": "user_knowledge_canonical_maintenance",
         "max_completion_tokens": 2_000,
     }
+
+
+def test_central_requires_an_independent_reuse_review_before_publication():
+    response = {
+        "decision": "new",
+        "canonical_projection": {"transferable_application_contexts": ["跨端迁移"]},
+        "reuse_review": {
+            "alternate_task": "批量升级文件格式",
+            "changed_action": "选易丢字段的记录先往返比较",
+            "boundary": "能恢复旧格式且可核对字段",
+        },
+    }
+    assert "reuse_review" not in reviewed_user_decision(response)
+    for missing in response["reuse_review"]:
+        partial = {**response, "reuse_review": {**response["reuse_review"], missing: " "}}
+        with pytest.raises(CentralStewardLLMInvalidResponse, match="reuse_review_incomplete"):
+            reviewed_user_decision(partial)
+    with pytest.raises(CentralStewardLLMInvalidResponse, match="reuse_context_missing"):
+        reviewed_user_decision({**response, "canonical_projection": {}})
+    assert reviewed_user_decision({"decision": "reclassify"}) == {"decision": "reclassify"}
 
 
 def test_user_canonical_uses_dedicated_closed_llm_contract() -> None:

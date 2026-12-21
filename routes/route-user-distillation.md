@@ -217,7 +217,11 @@ Deep Extraction 采用召回优先：结构完整但证据仍偏窄的卡可以�
 
 共同硬门槛包括：真实自然查询、人物差异、可描述的行动增量、不能被 Route 2/current spec 完整替代、迁移安全、`clean + active` 和最低置信度。`person_difference / cross_context_value / useful_structure` 可以被后续重复证据补齐；`real_query / action_delta / route_non_duplication / transfer_safety` 不能被“低心智自动放行”绕过。
 
-发布门拒绝只代表 `local_only`：不删除卡片、不删除 Evidence、不要求 owner 确认。每张本机 revision 都记录 `central_publication_gate` 的版本、结果、原因、独立逻辑会话数和迁移场景数；以后出现新证据时重新抽取和评估，达到门槛后再提交中央。独立性按修复 alias 后的 logical conversation cluster 计算；同一聊天被切成多个 safe slice 不能伪装成跨场景重复。
+自动抽取分别记录材料来源 `claim_basis` 和复用依据 `reuse_basis`。后者默认为 `single_case`。单次发布必须有与卡片类型匹配的证据，分别为本人界定的 `personal_meaning`、明确的 `explicit_principle` 或可独立迁移的 `complete_workflow`。用户同意当次方案、持有材料或模型列出多个假设场景都不足以单独证明长期适用。独立会话按合并别名后的 logical conversation cluster 计算。同一聊天的多个片段只计一次。
+
+缺少个人差异、跨场景价值或结构的候选先积累证据。再次提炼时，最多比较三个其他独立会话中已授权的候选关键词和未来问题。历史信息只用于比对，不回读原始聊天。缺少真实问题、行动增量、知识归属或迁移安全的片段不能靠重复累加放行。
+
+每个自动版本记录 `central_publication_gate` 的版本、结果、原因、独立会话数和假设场景数。质量未达标的卡片进入 `quality_hold`，保留本机内容和证据，等待新材料形成下一版本。`local_only` 用于暂未启用上传的版本。后台补传自动卡时检查原版本、当前清单和有效证据，旧版审核未通过的记录也会转入 `quality_hold`。本人主动教授或更正的版本沿用显式操作流程。升级不会撤销或重写已经发布的历史版本。
 
 ## 8. 标准治理链
 
@@ -234,7 +238,7 @@ Deep Extraction 采用召回优先：结构完整但证据仍偏窄的卡可以�
   -> Deep Extraction
   -> 卡片结构、真实查询、行动增量与安全门槛
   -> 本机不可变 formal revision
-  -> 中央发布价值门（不通过则 local_only 继续累计）
+  -> 中央发布价值门（不通过则 quality_hold 继续累计）
   -> User Knowledge Change Proposal
   -> 中央同 owner canonical 归并与跨项目人物抽象
   -> 自动发布到 owner-team Handbook scope
@@ -247,7 +251,7 @@ Deep Extraction 采用召回优先：结构完整但证据仍偏窄的卡可以�
 
 中央只归并不同 endpoint 提交的同 owner 兼容候选，不替代上述本机聚合。不同 owner 永不自动合并。中央 LLM 负责 `new / evolve / duplicate / new_sense / conflict / supersede / reclassify` 语义判断，并在不丢失证据边界的前提下把多个项目案例收敛为人物的稳定含义、判断、方法或协议；工程层负责 owner、Scope、revision、hash、CAS、幂等和 ACL。
 
-中央不是只做文本去重。它必须再次执行三项治理：
+中央审核在一次模型请求中给出另一个可用任务、行动变化和适用边界。审核内容仅供本次判断，不作为实际发生过的证据。缺少审核字段或个人知识投影不完整时保留提案，按退避时间重试。中央还会执行三项检查。
 
 1. **Route 重复复核**：如果候选只是在复述项目设计或团队规范，拒绝人物发布，并保留 Route 1/2 exact ref；
 2. **跨项目升维**：把项目名、Route 名和局部实现降为来源案例，标题、摘要和搜索投影表达可迁移的人物知识；
@@ -306,7 +310,7 @@ Route 1 已登记该文件时复用同一个 `lart/cart` base 和 source binding
 confirmation: inferred | owner_confirmed
 maintenance: clean | conflict | needs_refresh
 lifecycle: active | superseded | revoked | deleted_tombstone
-central binding: local_only | pending | bound | conflict | rejected
+central binding: quality_hold | local_only | pending | bound | conflict | rejected
 ```
 
 普通产品流程不需要 owner 确认；`owner_confirmed` 即使存在也只是某个 exact revision 曾被审阅的审计事实，不参与正式化、上传、团队共享或消费门槛。

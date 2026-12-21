@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -204,3 +205,49 @@ def test_central_has_no_implicit_provider_and_skips_incomplete_configuration(
     assert status["connection"]["status"] == "skipped"
     with pytest.raises(CentralStewardLLMUnavailable, match="endpoint_or_model_missing"):
         require_llm_configuration(config)
+
+
+def test_central_can_follow_host_key_without_copying_or_changing_model(tmp_path, monkeypatch):
+    from shared_context.central.steward_llm import llm_doctor, load_llm_config
+
+    monkeypatch.setenv("SHARED_CONTEXT_HOME", str(tmp_path))
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_API_KEY", "old-central-key")
+    monkeypatch.setenv(member_settings.API_KEY_NAME, "stale-plugin-key")
+    member_settings.save_member_settings(tmp_path, {
+        "endpoint": "https://llm.example.test/api/chat/completions",
+        "model": "local-model", "api_key": "first-member-key",
+    })
+    assert load_llm_config().api_key == "old-central-key"
+
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_KEY_SOURCE", "member")
+    config = load_llm_config()
+    assert config.api_key == "first-member-key"
+    assert config.model == "test-model"
+    assert config.endpoint == "https://llm.example.test/api"
+    status = llm_doctor()
+    assert status["key_source"] == "member"
+    assert status["api_key_present"]
+    assert "first-member-key" not in repr(config) + json.dumps(status)
+    assert os.environ[member_settings.API_KEY_NAME] == "stale-plugin-key"
+    member_settings.save_member_settings(tmp_path, {"api_key": "second-member-key"})
+    assert load_llm_config().api_key == "second-member-key"
+    member_settings.save_member_settings(tmp_path, {"clear_api_key": True})
+    assert llm_doctor(check_connection=True)["connection"]["status"] == "skipped"
+
+
+@pytest.mark.parametrize("settings", [
+    None,
+    {"endpoint": "https://other.example.test/api"},
+    {"endpoint": "https://llm.example.test/other"},
+    {"endpoint": "https://llm.example.test/api", "api_protocol": "responses"},
+])
+def test_central_member_key_never_falls_back_or_crosses_endpoints(tmp_path, monkeypatch, settings):
+    from shared_context.central.steward_llm import load_llm_config
+
+    monkeypatch.setenv("SHARED_CONTEXT_HOME", str(tmp_path))
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_KEY_SOURCE", "member")
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_API_KEY", "old-central-key")
+    monkeypatch.setenv(member_settings.API_KEY_NAME, "stale-plugin-key")
+    if settings is not None:
+        member_settings.save_member_settings(tmp_path, {**settings, "api_key": "member-key"})
+    assert not load_llm_config().has_api_key

@@ -1721,6 +1721,31 @@ def test_reconcile_enqueues_exact_local_only_revision_after_upload_is_enabled(
     assert len(list(target.outbox.outbox_root.glob("*.json"))) == 1
 
 
+def test_reconcile_never_uploads_quality_blocked_legacy_revision(tmp_path, monkeypatch):
+    target = harness(tmp_path / "held", policies=LocalPolicies(upload_enabled=False))
+    authenticated = principal()
+    taught = teach(target, authenticated, "local-held", anchor="legacy narrow example")
+    local_id = taught["allocated_local_resource_id"]
+    original = target.repository.read_local_head
+
+    def blocked_revision(route, resource_id):
+        revision = original(route, resource_id)
+        revision.route_payload.pop("owner_action", None)
+        revision.route_payload["manifest"]["central_publication_gate"] = {
+            "version": "user_card_central_publication_gate.v1",
+            "eligible": False, "reason": "judgment_needs_independent_episode",
+        }
+        return revision
+
+    monkeypatch.setattr(target.repository, "read_local_head", blocked_revision)
+    target.policies.upload_enabled = True
+    target.policies.team_broker_enabled = True
+    assert target.service.reconcile_pending(authenticated)["local_only_upload_count"] == 0
+    assert target.store.get_card_control(local_id)["binding_status"] == "quality_hold"
+    assert target.service.reconcile_pending(authenticated)["local_only_upload_count"] == 0
+    assert not target.outbox.list_pending()
+
+
 def test_component_bind_generated_receipt_has_no_missing_field_defaults(
     tmp_path: Path,
 ) -> None:

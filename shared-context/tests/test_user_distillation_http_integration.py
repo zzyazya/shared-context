@@ -74,6 +74,7 @@ class DeterministicUserDistillation:
                     ],
                     "missing_admission_evidence": [],
                     "claim_basis": "explicit_owner_statement",
+                    "reuse_basis": "complete_workflow",
                     "disposition": "deep_extract",
                     "short_reason": "可复用的 owner 技术工作方法",
                     "risk_flags": [],

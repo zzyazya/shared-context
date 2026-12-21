@@ -266,6 +266,7 @@ class MultiAnchorLLM:
                             "心流" if is_lexicon else "调研比较质量门"
                         ],
                         "claim_basis": "explicit_owner_statement",
+                        "reuse_basis": "complete_workflow" if is_method else "personal_meaning",
                         "route_classification": "person_knowledge",
                         "future_use_questions": future_use_questions,
                         "likely_card_types": card_types,
@@ -527,6 +528,11 @@ class ExistingCandidateAggregationLLM(MultiAnchorLLM):
     def __init__(self) -> None:
         super().__init__()
         self.existing_candidate_inputs: list[list[dict[str, Any]]] = []
+        self.prior_observations: list[dict[str, Any]] = []
+
+    def deep_extract(self, payload, *, max_completion_tokens):
+        self.prior_observations = payload["materials"][0]["prior_observations"]
+        return super().deep_extract(payload, max_completion_tokens=max_completion_tokens)
 
     def admission_batch(
         self,
@@ -1710,8 +1716,10 @@ def test_different_wording_aggregates_through_controlled_candidate_ref(
     )
     candidates = engine.store.list_knowledge_candidates(identity.user_id)
 
-    assert first_result["status"] == "formal_cards_created"
-    assert candidates_after_first[0]["state"] == "formalized"
+    assert first_result["status"] == "candidates_accumulated"
+    assert candidates_after_first[0]["state"] == "unbound_work_candidate"
+    assert "cross_context_value" in candidates_after_first[0]["missing_evidence"]
+    assert not first_decisions[0].complete_card_types
     assert llm.existing_candidate_inputs[0] == []
     assert llm.existing_candidate_inputs[1][0]["candidate_ref"] == "c1"
     assert second_decisions[0].knowledge_candidate_ref == (
@@ -1725,6 +1733,9 @@ def test_different_wording_aggregates_through_controlled_candidate_ref(
     assert candidates[0]["state"] == "formalized"
     assert candidates[0]["missing_evidence"] == []
     assert len(candidates[0]["evidence_refs"]) == 2
+    assert len(llm.prior_observations) == 1
+    assert "调研" in llm.prior_observations[0]["terms"]
+    assert first["text"] not in str(llm.prior_observations)
 
     candidate_cache = (
         engine.store.cache_root
@@ -1743,6 +1754,55 @@ def test_different_wording_aggregates_through_controlled_candidate_ref(
     ]
     assert engine.store.list_knowledge_candidates(identity.user_id) == []
     assert not candidate_cache.exists()
+
+
+def test_same_chat_cannot_close_transfer_gaps_or_publish(tmp_path):
+    engine, repository, _, _, identity, workspace = make_engine(tmp_path)
+    engine.llm = ExistingCandidateAggregationLLM()
+    principal = AuthenticatedPrincipal.from_identity(identity)
+    for index in (903, 904):
+        item = numbered_projection(identity, workspace, index)
+        item["text"] = "遇到技术功能时我先收集证据并比较现有方案。"
+        item["cluster_id"] = "logical-conversation-cluster_00000000000000000001"
+        prepared = engine._prepare_batch_admissions(
+            [item], principal=principal, workspace=workspace, cycle_id=f"admit-{index}",
+        )
+        result = engine.process_projection(
+            item, principal=principal, workspace=workspace, policies=LocalPolicies(),
+            cycle_id=f"process-{index}", prepared_decisions=prepared[item["projection_digest"]],
+        )
+        assert result["status"] == "candidates_accumulated"
+    assert engine.llm.deep_calls == 0
+    assert not repository.list_assets("user_distillation")
+    assert not engine.generated_assets.outbox.list_pending()
+
+
+def test_auto_card_without_transfer_proof_stays_on_hold(tmp_path):
+    engine, repository, _, llm, identity, workspace = make_engine(tmp_path)
+    principal = AuthenticatedPrincipal.from_identity(identity)
+    item = numbered_projection(identity, workspace, 905)
+    original = llm.admission_batch
+
+    def single_case(payload, *, max_completion_tokens):
+        result = original(payload, max_completion_tokens=max_completion_tokens)
+        for window in result["windows"]:
+            for anchor in window["anchors"]:
+                anchor["reuse_basis"] = "single_case"
+        return result
+
+    llm.admission_batch = single_case
+    prepared = engine._prepare_batch_admissions(
+        [item], principal=principal, workspace=workspace, cycle_id="hold-admission",
+    )
+    result = engine.process_projection(
+        item, principal=principal, workspace=workspace, policies=LocalPolicies(),
+        cycle_id="hold-process", prepared_decisions=prepared[item["projection_digest"]],
+    )
+    assert result["status"] == "formal_cards_created"
+    for asset in repository.list_assets("user_distillation"):
+        assert asset.manifest["central_publication_gate"]["eligible"] is False
+        assert engine.store.get_card_control(asset.local_resource_id)["binding_status"] == "quality_hold"
+    assert not engine.generated_assets.outbox.list_pending()
 
 
 def test_retry_clears_active_deferred_payload_and_keeps_typed_history(

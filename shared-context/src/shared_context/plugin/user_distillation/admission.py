@@ -813,7 +813,13 @@ def validate_admission_batch(
                     "admission_missing_evidence_invalid"
                 )
             missing = list(dict.fromkeys([*missing, *failed_gates]))
-            if card_types and set(complete_card_types) != set(card_types):
+            if (
+                status == "admitted_work_candidate"
+                and complete_card_types
+                and not missing
+            ):
+                card_types = [kind for kind in card_types if kind in complete_card_types]
+            elif card_types and set(complete_card_types) != set(card_types):
                 missing = list(dict.fromkeys([*missing, "useful_structure"]))
             if (
                 status == "rejected"
@@ -908,6 +914,7 @@ def validate_admission_batch(
                 complete_card_types=complete_card_types,
                 route_classification=route_classification,
                 claim_basis=claim_basis,
+                reuse_basis=str(item.get("reuse_basis", "single_case")),
                 expires_at=unbound_expiry() if status == "unbound_work_candidate" else "",
             )
             if decision.status == "admitted_work_candidate" and not selected_scopes:

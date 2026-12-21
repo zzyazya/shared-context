@@ -16,6 +16,7 @@ from ..contracts.governance import (
 )
 from ..contracts.config import llm_budget_config, load_runtime_config
 from ..contracts.paths import ContextPaths
+from ..contracts.query import sparse_search_document_terms
 from ..contracts.sqlite_runtime import (
     initialize_runtime_sqlite_statements,
     open_runtime_sqlite,
@@ -978,6 +979,7 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
         anchor = normalize_anchor(str(desired_manifest.get("candidate_anchor", "")))
         domain = str(desired_manifest.get("work_domain", ""))
         requested_id = str(proposal.get("canonical_resource_id", ""))
+        desired_terms = reuse_terms(desired_manifest)
         scored: list[tuple[int, str]] = []
         for candidate in repository.candidate_manifests(principal, proposal):
             if candidate.get("owner_user_id") != principal.user_id:
@@ -991,6 +993,11 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
                 score += 20
             if candidate.get("work_domain") == domain:
                 score += 10
+            if desired_terms:
+                terms = reuse_terms(candidate)
+                common = len(terms & desired_terms)
+                if common >= 3:
+                    score += round(32 * common / len(terms | desired_terms))
             if set(candidate.get("problem_types", [])) & set(desired_manifest.get("problem_types", [])):
                 score += 5
             if set(candidate.get("transferable_application_contexts", [])) & set(
@@ -1351,6 +1358,7 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             "candidates": compact_candidates,
             "rules": {
                 "same_owner_only": principal.user_id,
+                "reuse_review_required": True,
                 "candidate_ids_must_come_from_input": True,
                 "cannot_confirm_or_share": True,
                 "cannot_expand_scope": True,
@@ -1474,9 +1482,9 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             not projection["title"].strip()
             or not projection["summary"].strip()
             or len(projection["person_specific_delta"].strip()) < 8
-            or not projection["future_use_questions"]
+            or not any(question.strip() for question in projection["future_use_questions"])
         ):
-            raise ValueError("user_central_person_projection_incomplete")
+            raise CentralStewardLLMInvalidResponse("user_central_person_projection_incomplete")
         projection = {
             "title": projection["title"].strip()[:160],
             "summary": projection["summary"].strip()[:600],
@@ -1876,6 +1884,7 @@ def safe_steward_proposal(proposal: Mapping[str, Any]) -> dict[str, Any]:
         "base_canonical_revision": int(proposal.get("base_canonical_revision", 0) or 0),
         "base_canonical_content_hash": proposal.get("base_canonical_content_hash", ""),
         "manifest": safe_user_manifest(route_payload.get("manifest", {})),
+        "evidence_count": int(route_payload.get("evidence_count", 0)),
         "candidate_match_keys": safe_candidate_match_keys(
             route_payload.get("candidate_match_keys", {})
         ),
@@ -1937,6 +1946,18 @@ def local_resource_revision_ref(
         "user-local-resource-revision.v1:"
         f"{local_resource_id}:{int(local_revision)}:{local_content_hash}"
     )
+
+
+def reuse_terms(manifest: Mapping[str, Any]) -> set[str]:
+    return set(sparse_search_document_terms(
+        [
+            manifest.get("person_specific_delta", ""),
+            *manifest.get("problem_types", [])[:4],
+            *manifest.get("future_use_questions", [])[:3],
+        ],
+        max_terms=64,
+        max_terms_per_field=24,
+    ))
 
 
 def compact_candidate(value: Mapping[str, Any] | None) -> dict[str, Any]:

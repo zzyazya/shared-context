@@ -57,6 +57,7 @@ from .engine import (
     build_proposal,
     canonical_safe_method_component_refs,
     safe_card_metadata,
+    user_card_central_publication_decision,
 )
 from .llm import (
     OWNER_DRAFT_MAX_COMPLETION_TOKENS,
@@ -447,12 +448,9 @@ class UserKnowledgeCommandService:
                 limit=remaining,
             )
             for control in local_only:
-                local_upload_items.append(
-                    self._enqueue_local_only_card(
-                        principal,
-                        control,
-                    )
-                )
+                upload = self._enqueue_local_only_card(principal, control)
+                if upload is not None:
+                    local_upload_items.append(upload)
         return {
             "status": "ok",
             "considered_count": len(rows) + len(local_upload_items),
@@ -466,7 +464,7 @@ class UserKnowledgeCommandService:
         self,
         principal: AuthenticatedPrincipal,
         control: Mapping[str, Any],
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
         local_id = str(control.get("local_resource_id", ""))
         asset = self.repository.get_asset(USER_ROUTE_SCOPE, local_id)
         current = self.repository.read_local_head(USER_ROUTE_SCOPE, local_id)
@@ -482,6 +480,15 @@ class UserKnowledgeCommandService:
             raise UserDistillationConflict(
                 "local_only_upload_exact_head_conflict"
             )
+        revision_manifest = current.route_payload.get("manifest", {})
+        owner_edit = current.route_payload.get("owner_action") in {"teach", "correct"}
+        for manifest in (revision_manifest, asset.manifest):
+            gate = manifest.get("central_publication_gate")
+            if gate is None and owner_edit:
+                continue
+            if not isinstance(gate, Mapping) or gate.get("eligible") is not True:
+                self.store.hold_local_revision(control)
+                return None
         card = self._card_from_local_asset(
             asset,
             current.content,
@@ -540,6 +547,9 @@ class UserKnowledgeCommandService:
             raise UserDistillationConflict(
                 "local_only_upload_live_evidence_missing"
             )
+        if not owner_edit and not user_card_central_publication_decision(card, evidence)["eligible"]:
+            self.store.hold_local_revision(control)
+            return None
         for scope in card.scope_applications:
             self.scope_directory.authorize_governed_scope(
                 principal,

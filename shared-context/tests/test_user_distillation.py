@@ -34,6 +34,7 @@ from shared_context.plugin.user_distillation.admission import (
 from shared_context.plugin.user_distillation.engine import (
     build_proposal,
     canonical_safe_method_component_refs,
+    evidence_mode_for_claim_basis,
     safe_evidence_summary,
     safe_projection_payload,
     user_card_central_publication_decision,
@@ -265,6 +266,46 @@ def test_central_publication_gate_keeps_narrow_judgment_local_but_allows_repeate
     )
     assert shared["eligible"] is True
     assert shared["reason"] == "judgment_tradeoff_reusable"
+
+
+@pytest.mark.parametrize(("card_type", "basis"), [
+    ("user_lexicon_entry", "personal_meaning"),
+    ("user_judgment_lens", "explicit_principle"),
+    ("user_method_playbook", "complete_workflow"),
+    ("user_collaboration_protocol", "explicit_principle"),
+])
+def test_single_case_requires_type_specific_transfer_evidence(tmp_path, card_type, basis):
+    store = UserDistillationStore(ContextPaths(tmp_path / "local", tmp_path / "team"))
+    card = replay_test_card(local_resource_id="card", claim_id="first", body_marker="试用")
+    card.resource_type = card_type
+    card.transferable_application_contexts = ["改配置", "复查同一配置", "交付当前配置"]
+    claim = replay_test_claim(store, claim_id="first", summary="单次任务要求")
+    claim.card_type = card_type
+    assert not user_card_central_publication_decision(card, [claim])["eligible"]
+    claim.reuse_basis = basis
+    assert user_card_central_publication_decision(card, [claim])["eligible"]
+    claim.claim_basis = "owner_confirmation"
+    assert not user_card_central_publication_decision(card, [claim])["eligible"]
+    assert evidence_mode_for_claim_basis(claim.claim_basis, card_type) == "repeated_usage"
+    claim.claim_basis = "owner_authored_material"
+    assert not user_card_central_publication_decision(card, [claim])["eligible"]
+
+
+def test_repetition_requires_independent_live_evidence(tmp_path):
+    store = UserDistillationStore(ContextPaths(tmp_path / "local", tmp_path / "team"))
+    card = replay_test_card(local_resource_id="card", claim_id="first", body_marker="试用")
+    card.transferable_application_contexts = ["协作时澄清用语"]
+    first = replay_test_claim(store, claim_id="first", summary="第一次观察")
+    second = replay_test_claim(store, claim_id="second", summary="另一个片段")
+    second.cluster_id = first.cluster_id
+    assert not user_card_central_publication_decision(card, [first, second])["eligible"]
+    second.cluster_id = "independent"
+    assert user_card_central_publication_decision(card, [first, second])["eligible"]
+    second.reuse_basis = "insufficient"
+    assert not user_card_central_publication_decision(card, [first, second])["eligible"]
+    second.reuse_basis = "single_case"
+    second.ledger_state = "contradicted"
+    assert not user_card_central_publication_decision(card, [first, second])["eligible"]
 
 
 def submit_delete_evidence_command(
@@ -779,6 +820,15 @@ def test_owner_confirmation_requires_bounded_assistant_context(
         scope_candidates={"projection-a": [scope]},
     )[0]
     assert decision.claim_basis == "owner_confirmation"
+
+    raw["windows"][0]["anchors"][0]["likely_card_types"].append("user_judgment_lens")
+    partial = validate_admission_batch(
+        raw,
+        projections=[projection],
+        scope_candidates={"projection-a": [scope]},
+    )[0]
+    assert partial.status == "admitted_work_candidate"
+    assert partial.card_types == ["user_method_playbook"]
 
     raw["windows"][0]["anchors"][0]["complete_card_types"] = []
     incomplete = validate_admission_batch(

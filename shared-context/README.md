@@ -24,7 +24,7 @@
 | Read-through | 同机原生文件能力 + 跨设备 owner-side read-through + 授权摘要快照 | 同一 endpoint 的已登记工作区返回经授权校验的绝对路径，由 Agent 原生文件工具处理；只有其它电脑的文件才由 Broker 通过 HTTP Owner Endpoint 读取，owner 不在线或不可达时走授权摘要快照 |
 | 安装分发 | 团队 git / svn 拉取后，一键安装、写入中央服默认配置、注册 Cursor / Codex / Claude Code MCP，并默认注册 Cursor / Codex 通用 hook adapter | 已支持 `install_or_update.ps1 -Target all` 和 `ctx mcp install --target all` |
 | 云文档 | 方案未定，当前未实现 | 仅保留文档冻结说明，无代码入口 |
-| LLM | 拆成插件侧 LLM 和中央服 LLM：插件侧服务本机抽取，中央服 Central Steward LLM 服务团队仓库治理 | 两侧只读取各自的 `SHARED_CONTEXT_PLUGIN_LLM_*` / `SHARED_CONTEXT_CENTRAL_LLM_*` 配置；插件侧负责本机准入与抽取，中央侧只治理已收窄的 Proposal 和 Manifest |
+| LLM | 插件侧 LLM 服务本机抽取，中央服 Central Steward LLM 服务团队仓库治理 | 两侧独立配置模型和地址。中央服可显式复用主机上保存的个人 Key。插件侧负责本机准入与抽取，中央侧只治理已收窄的 Proposal 和 Manifest |
 | 公共治理底座 | Conversation Governance Runtime、Generated Asset Repository / Proposal Engine、Artifact Registry、Governed Scope Directory 和 Commit Coordinator 使用统一契约 | Conversation 控制库使用 `conversation_governance.v8`；各 Route 只注册自己的 policy、`history_triage_kind` 与 processor |
 | 识别与抽取路由 | 必须使用 `ContextEvent -> SourceCollector -> MaterialBundle -> SignalDetector -> RouteRule -> Ability -> EffectApplier` 分层框架 | Route 1 按 `routes/route-1-project-context-assets.md` 治理项目上下文资产，不按触发时机定义 |
 | 设计演进 Route | 只治理具有长期价值且有明确 governed object binding 的产品、技术、美术设计对象 | 使用公共 Conversation / Generated / Artifact 能力 |
@@ -348,7 +348,9 @@ Design 治理只覆盖产品、技术、美术三类持久设计对象。后台�
 
 User Distillation 的 `state.db` 使用 schema 17，Admission 只接受 `user_work_anchor_admission.v5`。schema 17 将 owner 长消息和 owner-authored Artifact excerpt 都无损切成总长不超过 3,200 字符的独立子片，并以公共 Runtime 的 durable work episode boundary 记录 Evidence；Admission 至多携带 8 个相关候选，并把每项压缩为合并判断所需的有界字段。单个异常 Projection 不会牵连同批其它 Projection；连空候选请求都超过输入契约时记为 `internal:llm_input_contract_exceeded`，不再伪装成 quota；Deep 未完成分片继续使用立即 continuation。它不读取旧子片 effect。`card_controls` 以 terminal receipt cursor 做 CAS，保存最新 binding terminal identity，并只从 completed receipt 投影 exact accepted canonical base；公共 Generated canonical-link 仍是权威。LLM / deep-card 语义 payload 只为崩溃重放短暂保留：正式 effect 后立即压缩，未闭合副本最多保留 14 天；删除 evidence、卡片或 draft 时，durable relation index 会先取消关联的非终态任务并清理本机与中央预算 replay 副本，SQLite secure checkpoint 同时清理 WAL。
 
-Route 3 不要求 owner 明确自述或逐卡确认：完整展示的工作流在步骤、决策/失败点、质量门和停止条件齐全时可以从单个 durable work episode 形成 inferred Method；不完整观察和协作习惯通过低成本人物候选跨多个 episode 累计。在线 episode 以 activity generation + silence period 为可审计边界，历史 episode 以 cluster + source generation 为保守边界；当前不声称已经按语义切分真实工作阶段。Deep Extraction 的结构化 usefulness gate 会过滤“重视质量、持续优化”一类空壳卡，并把跨项目适用场景写入 `transferable_application_contexts`、把“共享上下文 / Route 3”等来源案例写入 `origin_examples`；两者不兼容读取旧 `application_contexts`。
+Route 3 自动抽取会区分当次要求和长期做法。单次发布需要本人界定的个人词义、明确的长期原则或有分支、验收和停止条件的完整方法。其他候选跨独立会话积累，提炼时比较历史信号，把来源案例放入 `origin_examples`。推测的适用场景不计入重复证据。质量不足的自动卡留在 `quality_hold`，后台恢复上传时也不会补发。中央审核要求给出另一个可用任务、具体行动变化和适用边界。详见 [个人蒸馏发布条件](../routes/route-user-distillation.md#71-本机正式卡与中央发布门)。
+
+可在本机私有配置中设置 `SHARED_CONTEXT_USER_DISTILLATION_DEEP_MODEL`，单独指定深度提炼模型。留空时沿用插件模型。预筛和准入使用插件模型，深度提炼复用相同服务地址、协议与 Key。切换服务时请确认指定模型仍然可用。中央审核使用中央服模型。
 
 Route 2/3 都先在本 endpoint 完成跨窗口收敛，再向中央提交。Route 2 使用不可变 Window Projection 和持久 Admission stage，再按 governed object identity / matched resource 领取 keyed lease，重新读取本机 Note head 并以 parent revision/hash CAS 写下一 revision，最后生成 Proposal；中央只治理跨 endpoint 的同对象 Proposal。Route 3 以 durable work episode boundary 而非工程 chunk 计 Evidence，candidate/card identity 领取 keyed lease 后重新读取并做 Evidence 集合并集、Deep 与 revision CAS；中央只归并跨 endpoint 的同 owner 兼容候选。窗口并行因此不会把单机竞争或 lost update 推给中央 LLM。
 
@@ -371,6 +373,7 @@ User Proposal 的 scope 唯一来自 manifest 的 `governed_scope_applications[]
 | Endpoint | `SHARED_CONTEXT_CENTRAL_LLM_ENDPOINT`；由中央服管理员明确配置，无内置地址 |
 | Model | `SHARED_CONTEXT_CENTRAL_LLM_MODEL`；由中央服管理员明确配置，无内置模型 |
 | API Key | `SHARED_CONTEXT_CENTRAL_LLM_API_KEY`，或 `SHARED_CONTEXT_CENTRAL_LLM_API_KEY_ENV` 指向的专用变量 |
+| Key 来源 | `SHARED_CONTEXT_CENTRAL_LLM_KEY_SOURCE` 默认 `env`。主机管理员可在私有 `.env` 中设为 `member`，让 Broker 从本机状态目录的 `member.env` 读取 Unity 面板保存的 Key |
 | 批量治理大小 | `SHARED_CONTEXT_CENTRAL_STEWARD_BATCH_SIZE`，默认 `3`；只批量传 manifest 摘要、标签、意图和轻量相关候选，不上传正文 |
 | Fast Worker | `SHARED_CONTEXT_CENTRAL_FAST_POLL_SECONDS=1`、`SHARED_CONTEXT_CENTRAL_FAST_BATCH_SIZE=100`；只提交 Artifact command / receipt / 初始搜索文档并入队 Steward，绝不调用 LLM |
 | LLM Worker | `SHARED_CONTEXT_CENTRAL_LLM_POLL_SECONDS=2`、`SHARED_CONTEXT_CENTRAL_LLM_BATCH_SIZE=32`、`SHARED_CONTEXT_CENTRAL_LLM_CONCURRENCY=8`；Generic、Generated、Artifact 共用一个全局有界并发池，最大并发可调至 32 |
@@ -394,7 +397,7 @@ Generic Steward 的 durable job 唯一使用 `central_maintenance_job.v2`，保�
 | Enabled | `SHARED_CONTEXT_PLUGIN_LLM_ENABLED`，默认 `auto`：有 key 时尝试，失败安全降级。 |
 | Endpoint | `SHARED_CONTEXT_PLUGIN_LLM_ENDPOINT`；面板按协议提供可编辑的默认地址，确认保存后使用；运行时无隐式地址回退。 |
 | Model | `SHARED_CONTEXT_PLUGIN_LLM_MODEL`；由成员在本机明确配置，无内置模型。 |
-| API protocol | `SHARED_CONTEXT_PLUGIN_LLM_API_PROTOCOL`；`chat_completions`（兼容旧配置）或 `responses`；Unity 面板可下拉选择通用接口或本机代理 / Responses。 |
+| API protocol | Unity 面板仅提供个人 API Key，使用 `chat_completions`。底层配置 `SHARED_CONTEXT_PLUGIN_LLM_API_PROTOCOL` 仍支持 `chat_completions` 和 `responses`。 |
 | API Key | `SHARED_CONTEXT_PLUGIN_LLM_API_KEY`，或 `SHARED_CONTEXT_PLUGIN_LLM_API_KEY_ENV` 指向的专用变量。 |
 | Design 后台超时 | `SHARED_CONTEXT_DESIGN_LLM_TIMEOUT_SECONDS`，默认 `120`；独立于交互式 `SHARED_CONTEXT_PLUGIN_LLM_TIMEOUT_SECONDS`。 |
 | User Distillation 后台超时 | `SHARED_CONTEXT_USER_DISTILLATION_LLM_TIMEOUT_SECONDS`，默认 `180`；Admission / Deep 不继承 8 秒交互超时，并仍受单次 Route 时间片与总维护时限约束。 |

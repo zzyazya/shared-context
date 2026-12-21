@@ -69,6 +69,7 @@ from .llm import (
     user_distillation_input_token_upper_bound,
 )
 from .models import (
+    ACCUMULABLE_GAPS,
     ADMISSION_EVIDENCE_GAPS,
     AdmissionDecision,
     EvidenceClaim,
@@ -76,6 +77,7 @@ from .models import (
     ScopeApplication,
     WORK_DOMAINS,
     evidence_threshold,
+    usable_evidence,
 )
 from .storage import (
     UserDistillationBudgetExceeded,
@@ -1932,15 +1934,14 @@ class UserDistillationRouteEngine:
                     evidence_subject,
                     card_type,
                 )
+                ledger = usable_evidence(card_type, ledger)
                 evidence_by_key[(decision.anchor_id, card_type)] = ledger
                 threshold_met = evidence_threshold(card_type, ledger)
                 gaps_closed_by_repetition = (
                     decision.status == "unbound_work_candidate"
                     and bool(decision.missing_evidence)
-                    and set(decision.missing_evidence).issubset(
-                        LOW_FRICTION_TEAM_HANDBOOK_GAPS
-                    )
-                    and threshold_met
+                    and set(decision.missing_evidence) <= ACCUMULABLE_GAPS
+                    and len({claim.cluster_id for claim in ledger}) >= 2
                 )
                 if threshold_met and (
                     decision.status == "admitted_work_candidate"
@@ -1990,9 +1991,7 @@ class UserDistillationRouteEngine:
                 }
             )
             effective_missing = list(decision.missing_evidence)
-            if eligible_types and set(effective_missing).issubset(
-                LOW_FRICTION_TEAM_HANDBOOK_GAPS
-            ):
+            if eligible_types and set(effective_missing) <= ACCUMULABLE_GAPS:
                 effective_missing = []
             self.store.upsert_knowledge_candidate(
                 {
@@ -2171,13 +2170,21 @@ class UserDistillationRouteEngine:
                         )
                     )
                     for card_type in admission.card_types:
-                        evidence_by_key[(admission.anchor_id, card_type)] = (
-                            self.store.list_evidence(
+                        evidence_by_key[(admission.anchor_id, card_type)] = usable_evidence(
+                            card_type, self.store.list_evidence(
                                 principal.user_id,
                                 evidence_subject,
                                 card_type,
                             )
                         )
+                    material_by_anchor[admission.anchor_id] = {
+                        **material_by_anchor[admission.anchor_id],
+                        "prior_observations": self.store.prior_observations(
+                            principal.user_id,
+                            self._deep_evidence_for_admissions([admission], evidence_by_key),
+                            admission.projection_digest,
+                        ),
+                    }
                 all_evidence = list(
                     {
                         item.claim_id: item
@@ -2794,6 +2801,7 @@ class UserDistillationRouteEngine:
             else max(0, artifact_candidate_limit)
         )
         evidence_values = evidence if evidence_limit is None else evidence[: max(0, evidence_limit)]
+        visible_claims = {claim.claim_id for claim in evidence_values}
         existing_values = (
             existing_candidates
             if existing_candidate_limit is None
@@ -2824,6 +2832,11 @@ class UserDistillationRouteEngine:
                         str(material_by_anchor[item.anchor_id]["text"]),
                         material_char_limit,
                     ),
+                    "prior_observations": [
+                        prior
+                        for prior in material_by_anchor[item.anchor_id].get("prior_observations", [])
+                        if prior["claim_ref"] in visible_claims
+                    ],
                 }
                 for item in admissions
             ],
@@ -3120,9 +3133,8 @@ class UserDistillationRouteEngine:
                     card.based_on_canonical_content_hash
                 ),
                 binding_status=(
-                    "pending"
-                    if publish_allowed
-                    else "local_only"
+                    "quality_hold" if not publication["eligible"]
+                    else "pending" if publish_allowed else "local_only"
                 ),
             )
             generated = dict(committed["generated"])
@@ -4331,6 +4343,11 @@ class UserDistillationRouteEngine:
                 structure_complete=(
                     card_type in decision.complete_card_types
                 ),
+                reuse_basis=(
+                    "insufficient" if set(decision.missing_evidence) - ACCUMULABLE_GAPS
+                    else decision.reuse_basis if decision.status == "admitted_work_candidate"
+                    else "single_case"
+                ),
             )
             guard()
             result = self.store.append_evidence(
@@ -4474,11 +4491,6 @@ class UserDistillationRouteEngine:
                 )
             if set(decision.missing_evidence) - ADMISSION_EVIDENCE_GAPS:
                 raise ValueError("admission_missing_evidence_invalid")
-            if _is_low_friction_team_handbook_candidate(decision):
-                decision.status = "admitted_work_candidate"
-                decision.missing_evidence = []
-                decision.complete_card_types = list(decision.card_types)
-                decision.expires_at = ""
             decision.validate()
         return decisions
     def _existing_knowledge_candidates(
@@ -4987,7 +4999,7 @@ def conservative_existing_candidate_match(
             if len(normalize_candidate_match_text(item)) >= 2
         }
         shared_terms = decision_terms.intersection(candidate_terms)
-        if shared_terms:
+        if len(shared_terms) >= 2:
             ratio = max(
                 ratio,
                 0.90 + min(0.08, 0.02 * len(shared_terms)),
@@ -5613,56 +5625,6 @@ def user_distillation_retry_delay_minutes(attempt_count: int) -> int:
     return schedule[index]
 
 
-LOW_FRICTION_TEAM_HANDBOOK_GAPS = frozenset(
-    {
-        "person_difference",
-        "cross_context_value",
-        "useful_structure",
-    }
-)
-
-
-LOW_FRICTION_TEAM_HANDBOOK_BASES = frozenset(
-    {
-        "explicit_owner_statement",
-        "owner_confirmation",
-        "owner_authored_material",
-        "demonstrated_workflow",
-    }
-)
-
-
-def _is_low_friction_team_handbook_candidate(decision: Any) -> bool:
-    """Promote safe, owner-grounded Route 3 candidates for the demo Handbook.
-
-    Route 3 is intentionally low-mindshare in the current demo: a teammate should
-    not need the owner to manually confirm/share every useful collaboration rule.
-    The hard lines stay hard (work scope, governed scope, route duplication), but
-    Person-specificity may be established by a repeated owner pattern;
-    cross-context accumulation and structure completion are also soft here.
-    A real future query, action delta, Route 2 non-duplication, and transfer
-    safety remain hard semantic gates even in the low-mindshare demo.
-    """
-
-    if decision.status != "unbound_work_candidate":
-        return False
-    if decision.route_classification != "person_knowledge":
-        return False
-    if decision.claim_basis not in LOW_FRICTION_TEAM_HANDBOOK_BASES:
-        return False
-    if not decision.card_types or not decision.future_use_questions:
-        return False
-    if not decision.candidate_label or not decision.semantic_match_terms:
-        return False
-    if not decision.scope_applications:
-        return False
-    if not set(decision.missing_evidence).issubset(LOW_FRICTION_TEAM_HANDBOOK_GAPS):
-        return False
-    if deterministic_rejection_reason(decision.candidate_label):
-        return False
-    return True
-
-
 def user_card_central_publication_decision(
     card: KnowledgeCardDraft,
     evidence: list[EvidenceClaim],
@@ -5675,35 +5637,31 @@ def user_card_central_publication_decision(
     Ledger; later independent episodes can make the next revision publishable.
     """
 
-    matching = [
-        item
-        for item in evidence
-        if item.card_type == card.resource_type
-        and item.ledger_state != "discarded"
-    ]
+    matching = usable_evidence(card.resource_type, evidence)
     # Central publication requires independent conversation/work contexts.
     # Multiple safe slices from one chat are useful local evidence but must
     # not masquerade as repeated cross-context behavior.
     episodes = {item.cluster_id for item in matching if item.cluster_id}
     complete_explicit = any(
         item.structure_complete
-        and item.evidence_mode
-        in {
-            "explicit_owner_statement",
-            "owner_authored_material",
-            "owner_correction",
-        }
+        and item.claim_basis == "explicit_owner_statement"
+        and item.evidence_mode == "explicit_owner_statement"
+        and item.reuse_basis == (
+            "personal_meaning" if card.resource_type == "user_lexicon_entry"
+            else "explicit_principle"
+        )
         for item in matching
     )
     complete_demonstration = any(
         item.structure_complete
-        and item.evidence_mode == "demonstrated_workflow"
+        and item.reuse_basis == "complete_workflow"
+        and item.claim_basis in {"demonstrated_workflow", "explicit_owner_statement"}
         for item in matching
     )
 
     def result(eligible: bool, reason: str) -> dict[str, Any]:
         return {
-            "version": "user_card_central_publication_gate.v1",
+            "version": "user_card_central_publication_gate.v2",
             "eligible": eligible,
             "reason": reason,
             "card_type": card.resource_type,
@@ -5738,17 +5696,16 @@ def user_card_central_publication_decision(
         exceptional_explicit = bool(
             complete_explicit
             and card.extraction_confidence >= 0.80
-            and len(card.transferable_application_contexts) >= 2
         )
         if repeated or exceptional_explicit:
             return result(True, "judgment_tradeoff_reusable")
         return result(False, "judgment_needs_independent_episode")
 
     if card.resource_type == "user_method_playbook":
-        if complete_demonstration or complete_explicit or (
+        if complete_demonstration or (
             len(episodes) >= 2
             and any(
-                item.evidence_mode == "demonstrated_workflow"
+                item.evidence_mode == "demonstrated_workflow" or item.structure_complete
                 for item in matching
             )
         ):
@@ -5764,7 +5721,7 @@ def user_card_central_publication_decision(
 
 
 def evidence_mode_for_claim_basis(claim_basis: str, card_type: str) -> str:
-    if claim_basis in {"explicit_owner_statement", "owner_confirmation"}:
+    if claim_basis == "explicit_owner_statement":
         return "explicit_owner_statement"
     if claim_basis == "owner_authored_material":
         return "owner_authored_material"
@@ -5787,6 +5744,7 @@ def safe_admission_payload(decision: Any) -> dict[str, Any]:
         "semantic_match_terms": decision.semantic_match_terms,
         "route_classification": decision.route_classification,
         "claim_basis": decision.claim_basis,
+        "reuse_basis": decision.reuse_basis,
         "knowledge_candidate_ref": decision.knowledge_candidate_ref,
         "candidate_label": decision.candidate_label,
         "scope_refs": [scope.scope_ref for scope in decision.scope_applications],
@@ -5800,6 +5758,7 @@ def safe_evidence_payload(claim: EvidenceClaim) -> dict[str, Any]:
         "candidate_anchor": claim.candidate_anchor,
         "safe_summary": claim.safe_summary,
         "evidence_mode": claim.evidence_mode,
+        "reuse_basis": claim.reuse_basis,
         "cluster_id": claim.cluster_id,
         "episode_id": claim.episode_id,
         "episode_boundary_ref": claim.episode_boundary_ref,
