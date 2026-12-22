@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -14,18 +15,34 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
 from .contracts.http_client import read_json_response
+from .contracts.llm_transport import (
+    codex_child_env,
+    codex_cli_status,
+    codex_executable,
+    codex_provider,
+    invoke_codex_cli_structured_json,
+)
 from .contracts.paths import ContextPaths
 from .contracts.storage import process_file_lock
-from .contracts.structured_outputs import LLM_API_PROTOCOLS
+from .contracts.structured_outputs import LLM_API_PROTOCOLS, StructuredOutputError, strict_object, string_schema
 
 PLUGIN_PREFIX = "SHARED_CONTEXT_PLUGIN_LLM_"
 API_KEY_NAME = PLUGIN_PREFIX + "API_KEY"
+CLI_MODEL = PLUGIN_PREFIX + "CLI_MODEL"
+HTTP_PROTOCOL = PLUGIN_PREFIX + "HTTP_PROTOCOL"
 ENDPOINT_DEFAULTS = {
     "chat_completions": "https://api.openai.com/v1",
     "responses": "http://127.0.0.1:15721/v1",
 }
 MODEL_LIST_TIMEOUT_SECONDS = 8.0
 MODEL_LIST_LIMIT = 2000
+
+
+def settings_protocol(settings: dict[str, Any], default: str) -> str:
+    protocol = single_line(settings.get("api_protocol", default), "api_protocol", 32)
+    if protocol not in LLM_API_PROTOCOLS:
+        raise ValueError("invalid_api_protocol")
+    return protocol
 
 
 def read_member_env(path: Path) -> dict[str, str]:
@@ -58,7 +75,7 @@ def managed_plugin_values() -> dict[str, str]:
     reference = values.get(PLUGIN_PREFIX + "API_KEY_ENV", API_KEY_NAME)
     return {
         name: value for name, value in values.items()
-        if name.startswith(PLUGIN_PREFIX) or name == reference
+        if name.startswith(PLUGIN_PREFIX) or name in {reference, "SHARED_CONTEXT_USER_DISTILLATION_DEEP_MODEL"}
     }
 
 
@@ -67,12 +84,18 @@ def member_settings_status(home: Path | None = None) -> dict[str, Any]:
     values = {**os.environ, **read_member_env(path)}
     reference = values.get(PLUGIN_PREFIX + "API_KEY_ENV", API_KEY_NAME)
     key = values.get(reference, "").strip()
+    protocol = values.get(PLUGIN_PREFIX + "API_PROTOCOL", "chat_completions")
     return {
         "status": "ok",
         "settings_path": str(path),
         "endpoint": values.get(PLUGIN_PREFIX + "ENDPOINT", ""),
         "model": values.get(PLUGIN_PREFIX + "MODEL", ""),
-        "api_protocol": values.get(PLUGIN_PREFIX + "API_PROTOCOL", "chat_completions"),
+        "api_protocol": protocol,
+        "http_protocol": values.get(HTTP_PROTOCOL, "") if protocol == "codex_cli" else protocol,
+        "cli_model": values.get(CLI_MODEL, ""),
+        "cli_supported": True,
+        "fast_model": values.get(PLUGIN_PREFIX + "FAST_MODEL", ""),
+        "deep_model": values.get("SHARED_CONTEXT_USER_DISTILLATION_DEEP_MODEL", ""),
         "endpoint_defaults": dict(ENDPOINT_DEFAULTS),
         "enabled": values.get(PLUGIN_PREFIX + "ENABLED", "auto"),
         "api_key_present": bool(key) and key.lower() not in {
@@ -110,6 +133,55 @@ class NoModelListRedirect(request.HTTPRedirectHandler):
         return None
 
 
+def list_codex_models() -> dict[str, Any]:
+    executable = codex_executable()
+    if not executable:
+        return {"status": "error", "reason": "codex_cli_missing"}
+    try:
+        result = subprocess.run(
+            [executable, "debug", "models"], cwd=tempfile.gettempdir(),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env=codex_child_env(), timeout=12, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired:
+        return {"status": "error", "reason": "model_list_timeout"}
+    except OSError:
+        return {"status": "error", "reason": "codex_cli_missing"}
+    if result.returncode:
+        return {"status": "error", "reason": "codex_catalog_unavailable"}
+    try:
+        catalog = json.loads(result.stdout)
+    except (ValueError, RecursionError):
+        return {"status": "error", "reason": "model_list_invalid_response"}
+    entries = catalog.get("models") if isinstance(catalog, dict) else catalog
+    if not isinstance(entries, list):
+        return {"status": "error", "reason": "model_list_invalid_response"}
+    choices = {}
+    for item in entries:
+        if not isinstance(item, dict) or item.get("visibility", "list") != "list" or item.get("hidden"):
+            continue
+        try:
+            identifier = cli_model_id(item.get("slug", ""))
+        except ValueError:
+            continue
+        if not identifier or identifier in choices:
+            continue
+        label = item.get("display_name")
+        if not isinstance(label, str) or not label.isprintable() or len(label) > 160:
+            label = identifier
+        priority = item.get("priority")
+        choices[identifier] = (priority if isinstance(priority, int) else 2**31, label.strip() or identifier)
+    models = sorted(choices, key=lambda identifier: choices[identifier][0])[:MODEL_LIST_LIMIT]
+    try:
+        default_model = codex_provider().model
+    except RuntimeError:
+        default_model = ""
+    return {
+        "status": "ok", "models": models, "display_names": [choices[model][1] for model in models],
+        "default_model": default_model, "count": len(models), "truncated": len(choices) > len(models),
+    }
+
+
 def list_member_models(
     home: Path | None, settings: dict[str, Any]
 ) -> dict[str, Any]:
@@ -117,24 +189,30 @@ def list_member_models(
         raise ValueError("invalid_settings_fields")
     path = ContextPaths(home).root / "member.env"
     values = {**os.environ, **read_member_env(path)}
-    protocol = single_line(
-        settings.get("api_protocol", values.get(PLUGIN_PREFIX + "API_PROTOCOL", "chat_completions")),
-        "api_protocol", 32,
+    protocol = settings_protocol(
+        settings, values.get(PLUGIN_PREFIX + "API_PROTOCOL", "chat_completions")
     )
-    if protocol not in LLM_API_PROTOCOLS:
-        raise ValueError("invalid_api_protocol")
+    if protocol == "codex_cli":
+        if settings.get("endpoint") or settings.get("api_key"):
+            raise ValueError("invalid_cli_settings")
+        return list_codex_models()
     endpoint_value = settings.get(
         "endpoint", values.get(PLUGIN_PREFIX + "ENDPOINT") or ENDPOINT_DEFAULTS[protocol]
     )
     if isinstance(endpoint_value, str) and not endpoint_value.strip():
         endpoint_value = ENDPOINT_DEFAULTS[protocol]
     endpoint = validate_endpoint(endpoint_value)
+    key = single_line(settings.get("api_key", ""), "api_key", 8192)
+    if not key:
+        saved_endpoint = values.get(PLUGIN_PREFIX + "ENDPOINT", "").rstrip("/")
+        if not saved_endpoint or endpoint != saved_endpoint:
+            return {"status": "error", "reason": "model_list_api_key_required"}
+        reference = values.get(PLUGIN_PREFIX + "API_KEY_ENV", API_KEY_NAME)
+        key = values.get(reference, "").strip()
     for suffix in ("/chat/completions", "/responses", "/models"):
         if endpoint.endswith(suffix):
             endpoint = endpoint[:-len(suffix)]
             break
-    reference = values.get(PLUGIN_PREFIX + "API_KEY_ENV", API_KEY_NAME)
-    key = single_line(settings.get("api_key", ""), "api_key", 8192) or values.get(reference, "").strip()
     if not key or key.lower() in {"replace-with-your-api-key", "your-api-key"}:
         return {"status": "error", "reason": "model_list_api_key_required"}
     req = request.Request(
@@ -185,21 +263,64 @@ def list_member_models(
     }
 
 
+def cli_model_id(value: Any) -> str:
+    model = single_line(value, "cli_model", 128)
+    if model and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]*", model):
+        raise ValueError("invalid_cli_model")
+    return model
+
+
+def probe_cli_inference(settings: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(settings, dict) or set(settings) - {"cli_model"}:
+        raise ValueError("invalid_settings_fields")
+    model = cli_model_id(settings.get("cli_model", ""))
+    readiness = codex_cli_status()
+    if readiness["status"] != "ok":
+        return readiness
+    started = time.monotonic()
+    try:
+        result = invoke_codex_cli_structured_json(
+            task="cli_connection_test",
+            messages=[{"role": "user", "content": "请计算 17 + 25，返回 JSON 对象，answer 字段使用十进制字符串。"}],
+            schema=strict_object({"answer": string_schema()}),
+            model=model,
+            timeout_seconds=60,
+        )
+    except TimeoutError:
+        return {"status": "error", "reason": "codex_cli_timeout"}
+    except StructuredOutputError:
+        return {"status": "error", "reason": "codex_cli_invalid_output"}
+    except RuntimeError as error:
+        reason = str(error)
+        return {"status": "error", "reason": reason if re.fullmatch(r"codex_cli_[a-z0-9_]+", reason) else "codex_cli_failed"}
+    if result.get("answer") != "42":
+        return {"status": "error", "reason": "codex_cli_invalid_output"}
+    return {
+        **readiness, "reason": "codex_cli_inference_ok", "model": model or readiness["default_model"],
+        "latency_ms": round((time.monotonic() - started) * 1000),
+    }
+
+
 def save_member_settings(
     home: Path | None, settings: dict[str, Any]
 ) -> dict[str, Any]:
-    allowed = {"endpoint", "model", "enabled", "api_key", "clear_api_key", "api_protocol"}
+    allowed = {"endpoint", "model", "enabled", "api_key", "clear_api_key", "api_protocol", "cli_model"}
     if not isinstance(settings, dict) or set(settings) - allowed:
         raise ValueError("invalid_settings_fields")
     updates: dict[str, str] = {}
+    protocol = settings_protocol(settings, "chat_completions")
+    cli = protocol == "codex_cli"
+    if "cli_model" in settings and not cli:
+        raise ValueError("invalid_cli_model")
+    if cli:
+        if {"endpoint", "api_key", "clear_api_key", "model"} & settings.keys():
+            raise ValueError("invalid_cli_settings")
+        updates[CLI_MODEL] = cli_model_id(settings.get("cli_model", ""))
     if "api_protocol" in settings:
-        protocol = single_line(settings["api_protocol"], "api_protocol", 32)
-        if protocol not in LLM_API_PROTOCOLS:
-            raise ValueError("invalid_api_protocol")
         updates[PLUGIN_PREFIX + "API_PROTOCOL"] = protocol
-    if "endpoint" in settings:
+    if "endpoint" in settings and not cli:
         updates[PLUGIN_PREFIX + "ENDPOINT"] = validate_endpoint(settings["endpoint"])
-    if "model" in settings:
+    if "model" in settings and not cli:
         model = single_line(settings["model"], "model", 256)
         if not model:
             raise ValueError("invalid_model")
@@ -218,11 +339,26 @@ def save_member_settings(
     if clear or key:
         updates[API_KEY_NAME] = "" if clear else key
         updates[PLUGIN_PREFIX + "API_KEY_ENV"] = API_KEY_NAME
+    if cli:
+        readiness = codex_cli_status()
+        if readiness["status"] != "ok":
+            return readiness
     path = ContextPaths(home).root / "member.env"
     path.parent.mkdir(parents=True, exist_ok=True)
     with process_file_lock(path.parent / "member-settings.lock", timeout=5):
         original = path.read_text(encoding="utf-8-sig") if path.exists() else ""
         values = read_member_env(path)
+        previous = values.get(PLUGIN_PREFIX + "API_PROTOCOL", "chat_completions")
+        if cli and previous != "codex_cli":
+            updates[HTTP_PROTOCOL] = previous
+        if "endpoint" in settings and not cli:
+            original_endpoint = values.get(PLUGIN_PREFIX + "ENDPOINT", "").rstrip("/")
+            if original_endpoint != updates[PLUGIN_PREFIX + "ENDPOINT"]:
+                if not key and not clear and values.get(values.get(PLUGIN_PREFIX + "API_KEY_ENV", API_KEY_NAME)):
+                    raise ValueError("invalid_endpoint_key_required")
+            if original_endpoint and original_endpoint != updates[PLUGIN_PREFIX + "ENDPOINT"]:
+                updates[PLUGIN_PREFIX + "FAST_MODEL"] = ""
+                updates["SHARED_CONTEXT_USER_DISTILLATION_DEEP_MODEL"] = ""
         if all(values.get(name) == value for name, value in updates.items()):
             return {**member_settings_status(home), "changed": False}
         replaced = set(updates)
@@ -256,24 +392,33 @@ def save_member_settings(
 
 def main(arguments: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["show", "set", "models"])
+    parser.add_argument("action", choices=["show", "set", "models", "check-cli", "test-cli"])
     parser.add_argument("--home", type=Path)
     args = parser.parse_args(arguments)
     try:
         if args.action == "show":
             result = member_settings_status(args.home)
+        elif args.action == "check-cli":
+            result = codex_cli_status()
         else:
             raw = sys.stdin.read(65537)
             if len(raw) > 65536:
                 raise ValueError("settings_request_too_large")
             try:
-                settings = json.loads(raw or "{}") if args.action == "models" else json.loads(raw)
+                settings = json.loads(raw or "{}") if args.action in {"models", "test-cli"} else json.loads(raw)
             except ValueError:
                 raise ValueError("invalid_settings_json") from None
-            result = (
-                list_member_models(args.home, settings) if args.action == "models"
-                else save_member_settings(args.home, settings)
-            )
+            if args.action == "models":
+                result = list_member_models(args.home, settings)
+            elif args.action == "test-cli":
+                from .contracts.llm_usage import configure_usage_home
+
+                if args.home:
+                    configure_usage_home(ContextPaths(args.home).root)
+                    os.environ["SHARED_CONTEXT_HOME"] = str(args.home)
+                result = probe_cli_inference(settings)
+            else:
+                result = save_member_settings(args.home, settings)
     except ValueError as error:
         result = {"status": "error", "reason": str(error) if str(error).startswith(
             ("invalid_", "conflicting_", "settings_request_")

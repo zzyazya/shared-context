@@ -1930,17 +1930,27 @@ class LocalArtifactRegistry:
             or source_binding_revision < 1
         ):
             return "artifact_exact_view_required"
-        if artifact_view_id != artifact_route_view_id(
-            local_artifact_id,
-            route_scope,
-            governed_scope_ref,
-        ):
-            return "artifact_view_identity_mismatch"
         route_view = db.execute(
             """SELECT * FROM artifact_route_views
                WHERE artifact_view_id=?""",
             (artifact_view_id,),
         ).fetchone()
+        rebound_view = False
+        if route_view is not None:
+            try:
+                rebound_view = bool(
+                    json.loads(str(route_view["view_json"] or "{}")).get(
+                        "rebound_from_orphan_grant"
+                    )
+                )
+            except (TypeError, ValueError):
+                rebound_view = False
+        if not rebound_view and artifact_view_id != artifact_route_view_id(
+            local_artifact_id,
+            route_scope,
+            governed_scope_ref,
+        ):
+            return "artifact_view_identity_mismatch"
         if route_view is None or str(route_view["lifecycle_status"]) != "active":
             return "artifact_view_not_active"
         if (
@@ -2634,6 +2644,179 @@ class LocalArtifactRegistry:
             if record is None:
                 return None
             return self._public_record(db, record)
+
+    def rebind_orphan_grant_record(
+        self,
+        *,
+        expected_full_content_digest: str,
+        canonical_resource_id: str,
+        canonical_view_id: str,
+        canonical_view_revision: int,
+        artifact_view_id: str,
+        artifact_view_revision: int,
+        route_scope: str,
+        governed_scope_ref: str,
+        source_binding_id: str,
+        source_binding_revision: int,
+        canonical_record_revision: int = 1,
+    ) -> tuple[dict[str, Any], str] | None:
+        """Self-heal an orphaned Central grant directive after local state reset.
+
+        Matches a unique active local artifact record strictly by exact
+        ``full_content_digest`` and re-establishes canonical view bindings
+        atomically so the grant can be installed and ACKed without manual reset.
+        """
+
+        digest = str(expected_full_content_digest or "").strip()
+        if not digest.startswith("sha256:") or not artifact_view_id or not canonical_resource_id:
+            return None
+        now = now_iso()
+        with self._transaction() as db:
+            candidates = db.execute(
+                """SELECT * FROM artifact_records
+                   WHERE lifecycle_status='active'
+                     AND full_content_digest=?
+                   ORDER BY created_at DESC, local_artifact_id ASC""",
+                (digest,),
+            ).fetchall()
+            if len(candidates) != 1:
+                return None
+            record_row = candidates[0]
+            local_id = str(record_row["local_artifact_id"])
+            rec_rev = int(record_row["record_revision"] or 1)
+            binding_rows = db.execute(
+                """SELECT binding_id FROM artifact_bindings
+                   WHERE local_artifact_id=? AND binding_status='active'
+                   ORDER BY created_at DESC, binding_id ASC""",
+                (local_id,),
+            ).fetchall()
+            if not binding_rows:
+                return None
+            active_binding_id = str(binding_rows[0]["binding_id"])
+
+            existing_by_id = db.execute(
+                "SELECT * FROM artifact_route_views WHERE artifact_view_id=?",
+                (artifact_view_id,),
+            ).fetchone()
+            existing_by_scope = db.execute(
+                """SELECT * FROM artifact_route_views
+                   WHERE local_artifact_id=? AND route_scope=? AND scope_ref=?""",
+                (local_id, route_scope, governed_scope_ref),
+            ).fetchone()
+            if existing_by_scope is not None and str(existing_by_scope["artifact_view_id"]) != artifact_view_id:
+                db.execute(
+                    "DELETE FROM artifact_route_views WHERE artifact_view_id=?",
+                    (str(existing_by_scope["artifact_view_id"]),),
+                )
+                existing_by_scope = None
+            if existing_by_id is None and existing_by_scope is None:
+                db.execute(
+                    """INSERT INTO artifact_route_views(
+                           artifact_view_id, local_artifact_id, route_scope, scope_ref,
+                           view_json, view_revision, source_record_revision,
+                           full_content_digest, lifecycle_status, created_at, updated_at
+                       ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        artifact_view_id,
+                        local_id,
+                        route_scope,
+                        governed_scope_ref,
+                        json.dumps({"rebound_from_orphan_grant": True}, separators=(",", ":")),
+                        max(1, int(artifact_view_revision)),
+                        rec_rev,
+                        digest,
+                        "active",
+                        now,
+                        now,
+                    ),
+                )
+            else:
+                db.execute(
+                    """UPDATE artifact_route_views
+                       SET local_artifact_id=?, route_scope=?, scope_ref=?,
+                           view_revision=?, source_record_revision=?,
+                           full_content_digest=?, lifecycle_status='active', updated_at=?
+                       WHERE artifact_view_id=?""",
+                    (
+                        local_id,
+                        route_scope,
+                        governed_scope_ref,
+                        max(1, int(artifact_view_revision)),
+                        rec_rev,
+                        digest,
+                        now,
+                        artifact_view_id,
+                    ),
+                )
+
+            db.execute(
+                """UPDATE artifact_records
+                   SET canonical_resource_id=?,
+                       canonical_record_revision=?,
+                       canonical_content_digest=?,
+                       canonical_local_record_revision=?,
+                       canonical_source_binding_id=?,
+                       canonical_source_binding_revision=?,
+                       canonical_binding_status='bound',
+                       updated_at=?
+                   WHERE local_artifact_id=?""",
+                (
+                    canonical_resource_id,
+                    max(1, int(canonical_record_revision or 1)),
+                    digest,
+                    rec_rev,
+                    source_binding_id,
+                    max(1, int(source_binding_revision or 1)),
+                    now,
+                    local_id,
+                ),
+            )
+            db.execute(
+                """INSERT INTO artifact_canonical_views(
+                       artifact_view_id, artifact_view_revision, local_artifact_id,
+                       route_scope, view_scope_ref, canonical_resource_id,
+                       canonical_view_id, canonical_record_revision, canonical_view_revision,
+                       canonical_content_digest, accepted_local_record_revision,
+                       source_binding_id, source_binding_revision, binding_status, updated_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(artifact_view_id) DO UPDATE SET
+                       artifact_view_revision=excluded.artifact_view_revision,
+                       local_artifact_id=excluded.local_artifact_id,
+                       route_scope=excluded.route_scope,
+                       view_scope_ref=excluded.view_scope_ref,
+                       canonical_resource_id=excluded.canonical_resource_id,
+                       canonical_view_id=excluded.canonical_view_id,
+                       canonical_record_revision=excluded.canonical_record_revision,
+                       canonical_view_revision=excluded.canonical_view_revision,
+                       canonical_content_digest=excluded.canonical_content_digest,
+                       accepted_local_record_revision=excluded.accepted_local_record_revision,
+                       source_binding_id=excluded.source_binding_id,
+                       source_binding_revision=excluded.source_binding_revision,
+                       binding_status='bound',
+                       updated_at=excluded.updated_at""",
+                (
+                    artifact_view_id,
+                    max(1, int(artifact_view_revision)),
+                    local_id,
+                    route_scope,
+                    governed_scope_ref,
+                    canonical_resource_id,
+                    canonical_view_id,
+                    max(1, int(canonical_record_revision or 1)),
+                    max(1, int(canonical_view_revision)),
+                    digest,
+                    rec_rev,
+                    source_binding_id,
+                    max(1, int(source_binding_revision or 1)),
+                    "bound",
+                    now,
+                ),
+            )
+            refreshed = db.execute(
+                "SELECT * FROM artifact_records WHERE local_artifact_id=?",
+                (local_id,),
+            ).fetchone()
+            return self._public_record(db, refreshed), active_binding_id
 
     def get_source_snapshots(
         self,

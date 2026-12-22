@@ -120,3 +120,41 @@ def test_structured_output_parser_returns_exact_json_object() -> None:
     )
 
     assert result == {"status": "ok"}
+
+
+def test_structured_output_recovers_deepseek_stray_closing_brace_only_when_schema_valid() -> None:
+    schema = strict_object({"status": string_schema(enum=["ok"])})
+    request_body = {
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "test_fn",
+                    "strict": True,
+                    "parameters": schema,
+                },
+            }
+        ]
+    }
+    recovered = structured_output_from_chat_completion(
+        {
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "tool_calls": [
+                            {
+                                "type": "function",
+                                "function": {
+                                    "name": "test_fn",
+                                    "arguments": '{"status":"ok"}}',
+                                },
+                            }
+                        ]
+                    },
+                }
+            ]
+        },
+        request_body=request_body,
+    )
+    assert recovered == {"status": "ok"}

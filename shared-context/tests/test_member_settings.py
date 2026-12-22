@@ -70,6 +70,72 @@ def test_legacy_member_settings_keep_chat_completions_protocol(tmp_path):
     assert member_settings.member_settings_status(tmp_path)["api_protocol"] == "chat_completions"
 
 
+@pytest.mark.parametrize("cli_model", ["", "gpt-5-codex"])
+def test_unity_cli_switch_preserves_http_settings_and_host_key(tmp_path, monkeypatch, cli_model):
+    from shared_context.central.steward_llm import load_llm_config
+
+    monkeypatch.setenv("SHARED_CONTEXT_HOME", str(tmp_path))
+    monkeypatch.setenv("SHARED_CONTEXT_ENV_FILE", str(tmp_path / "member.env"))
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_KEY_SOURCE", "member")
+    monkeypatch.setattr(member_settings, "codex_cli_status", lambda: {"status": "ok"})
+    api = {"api_protocol": "chat_completions", "endpoint": "https://llm.example.test/api", "model": "http-model"}
+    member_settings.save_member_settings(tmp_path, {**api, "api_key": "host-test-key"})
+    monkeypatch.setenv("SHARED_CONTEXT_PLUGIN_LLM_FAST_MODEL", "http-fast")
+    monkeypatch.setenv("SHARED_CONTEXT_USER_DISTILLATION_DEEP_MODEL", "http-deep")
+    result = member_settings.save_member_settings(tmp_path, {
+        "api_protocol": "codex_cli", "cli_model": cli_model, "enabled": "auto",
+    })
+    assert result["cli_supported"] and result["http_protocol"] == api["api_protocol"]
+    assert result["model"] == api["model"] and result["cli_model"] == cli_model
+    assert "host-test-key" not in json.dumps(result)
+    cli = load_plugin_llm_config()
+    assert cli.should_try and not cli.has_api_key and not cli.endpoint
+    assert all(cli.model_for(tier) == cli_model for tier in ("fast", "main", "deep"))
+    assert load_llm_config().api_key == "host-test-key"
+    member_settings.save_member_settings(tmp_path, {**api, "api_key": ""})
+    restored = load_plugin_llm_config()
+    assert restored.model == "http-model" and restored.api_key == "host-test-key"
+    assert restored.model_for("fast") == "http-fast" and restored.model_for("deep") == "http-deep"
+
+
+def test_cli_inference_probe_uses_draft_without_saving_or_returning_raw_errors(tmp_path, monkeypatch, capsys):
+    from shared_context.contracts import llm_transport
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    monkeypatch.setenv("SHARED_CONTEXT_CODEX_CLI_BIN", "codex")
+    monkeypatch.setenv("SHARED_CONTEXT_CLI_SANDBOX_DIR", str(tmp_path / "sandbox"))
+    monkeypatch.setattr(member_settings, "codex_cli_status", lambda: {
+        "status": "ok", "provider": "openai", "default_model": "default-model",
+    })
+
+    def run(command, **kwargs):
+        assert command[command.index("--model") + 1] == "draft-model"
+        assert "17 + 25" in kwargs["input"]
+        return llm_transport.subprocess.CompletedProcess(command, 1, "", "401 Unauthorized private-test-value")
+
+    monkeypatch.setattr(llm_transport.subprocess, "run", run)
+    monkeypatch.setattr("sys.stdin", io.StringIO('{"cli_model":"draft-model"}'))
+    assert member_settings.main(["test-cli"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"status": "error", "reason": "codex_cli_auth_failed"}
+    assert not (tmp_path / "member.env").exists()
+
+
+def test_unavailable_cli_or_invalid_selection_leaves_settings_unchanged(tmp_path, monkeypatch, capsys):
+    member_settings.save_member_settings(tmp_path, {"api_key": "existing-key"})
+    path = tmp_path / "member.env"
+    before = path.read_bytes()
+    failed = {"status": "error", "reason": "codex_cli_login_required"}
+    monkeypatch.setattr(member_settings, "codex_cli_status", lambda: failed)
+    for action in ("check-cli", "set"):
+        monkeypatch.setattr("sys.stdin", io.StringIO('{"api_protocol":" codex_cli "}'))
+        assert member_settings.main([action, "--home", str(tmp_path)]) == 1
+        assert json.loads(capsys.readouterr().out) == failed
+    for invalid in ({"cli_model": "--help"}, {"api_key": "extra-key"}, {"endpoint": "https://another.test"}):
+        with pytest.raises(ValueError):
+            member_settings.save_member_settings(tmp_path, {"api_protocol": "codex_cli", **invalid})
+    assert path.read_bytes() == before
+
+
 def test_live_plugin_configuration_rotates_and_clears_without_restart(tmp_path, monkeypatch):
     monkeypatch.setenv("SHARED_CONTEXT_AUTOLOAD_ENV_FILES", "0")
     monkeypatch.setenv("SHARED_CONTEXT_ENV_FILE", str(tmp_path / "member.env"))

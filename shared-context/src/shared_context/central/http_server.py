@@ -37,12 +37,14 @@ from ..contracts.work_intent import WORK_INTENT_MAX_BYTES
 from ..contracts.work_media import MEDIA_DOWNLOAD_PATH, MEDIA_HANDOFF_PATH, MEDIA_TOTAL_BYTES
 from ..contracts.paths import ContextPaths
 from ..contracts.models import Identity, WorkspaceRecord
-from ..contracts.policy import GovernedWorkspaceContext
+from ..contracts.policy import GovernedWorkspaceContext, can_discover, can_read
+from ..contracts.resource_planes import is_artifact_registry_projection, is_generated_asset_projection
 from ..contracts.public_project_work import (
     validate_public_project_work_filters,
     validate_public_project_work_query_cursor,
     validate_public_project_work_selector,
 )
+from ..contracts.hybrid_search import hybrid_rerank_candidates
 from ..contracts.query import validate_search_query
 from ..contracts.serde import identity_from_dict, manifest_from_dict, project_from_dict, workspace_from_dict
 from ..contracts.selectors import (
@@ -58,6 +60,14 @@ from ..contracts.service_control import (
 )
 from ..contracts.utils import now_iso, sha256_text, to_plain
 from .broker import TeamBroker, is_artifact_registry_resource_id
+from .feedback_store import CentralFeedbackStore
+from .web_mutations import (
+    handle_web_design_action,
+    handle_web_diagnostics,
+    handle_web_feedback,
+    handle_web_inbox_status,
+    handle_web_method_action,
+)
 from .control_plane import CentralGovernanceControlPlane
 from .design_subject_resolution import resolve_design_subjects
 from .generated_assets import (
@@ -67,6 +77,7 @@ from .generated_assets import (
 from .steward_llm import (
     CentralStewardLLMError,
     central_design_search_json,
+    central_search_rerank_mode,
     llm_doctor,
 )
 from .user_handbook import (
@@ -82,7 +93,36 @@ from .web_access import WebAccess
 class BrokerHTTPServer(ThreadingHTTPServer):
     def __init__(self, *args: Any, **kwargs: Any):
         self.maintenance_stop_event = threading.Event()
+        self.workspace_server: ThreadingHTTPServer | None = None
+        self.workspace_status = "disabled"
         super().__init__(*args, **kwargs)
+
+    def start_workspace(self, home: Path, token: str) -> None:
+        path = home / "web-workspace.json"
+        if not path.is_file():
+            return
+        try:
+            options = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(options, dict) or not {"host", "port"} <= options.keys():
+                raise ValueError("web_workspace_config_invalid")
+            if self.server_address[0] not in {"127.0.0.1", "0.0.0.0"}:
+                raise ValueError("web_workspace_requires_loopback_broker")
+            from ..runtime_launch import distribution_root
+
+            sys.path.insert(0, str(distribution_root()))
+            try:
+                from web.live import make_server
+
+                config = {"central": {"url": f"http://127.0.0.1:{self.server_port}", "token": token}}
+                workspace = make_server(config, **options)
+            finally:
+                sys.path.pop(0)
+            threading.Thread(target=workspace.serve_forever, name="team-web-workspace", daemon=True).start()
+            self.workspace_server = workspace
+            self.workspace_status = "running"
+        except (OSError, ValueError, TypeError, ImportError) as error:
+            self.workspace_status = f"failed:{type(error).__name__}"
+            print(f"Web workspace failed: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
 
     def shutdown(self) -> None:
         self.maintenance_stop_event.set()
@@ -90,6 +130,10 @@ class BrokerHTTPServer(ThreadingHTTPServer):
 
     def server_close(self) -> None:
         self.maintenance_stop_event.set()
+        if self.workspace_server is not None:
+            self.workspace_server.shutdown()
+            self.workspace_server.server_close()
+            self.workspace_server = None
         super().server_close()
 
 def make_broker_server(host: str, port: int, team_home: Path | None = None, token: str = "") -> ThreadingHTTPServer:
@@ -121,6 +165,18 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                     governance.scope_directory,
                 )
             return work_handoffs
+
+    feedback_store_instance: CentralFeedbackStore | None = None
+    feedback_store_lock = threading.Lock()
+
+    def feedback_store() -> CentralFeedbackStore:
+        nonlocal feedback_store_instance
+        with feedback_store_lock:
+            if feedback_store_instance is None:
+                feedback_store_instance = CentralFeedbackStore(
+                    broker.paths.team_root / "feedback" / "feedback.sqlite3"
+                )
+            return feedback_store_instance
 
     def can_access_handoff_artifact(
         principal: AuthenticatedPrincipal, selector: dict[str, Any]
@@ -343,6 +399,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 "service_instance_id": service_instance_id,
                 "service_pid": os.getpid(),
                 "team_home": str(broker.paths.team_root),
+                "web_workspace": server.workspace_status,
                 "background_maintenance": background,
                 "storage_planes": {
                     "artifact": governance.artifact_registry.storage_status(),
@@ -419,6 +476,118 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             return {"status": "ok"}
         if path == "/web/inbox":
             return work_handoff_service().inbox(principal, 50, include_workspace=True)
+        if path == "/web/inbox/status":
+            return handle_web_inbox_status(principal, payload, work_handoff_service())
+        if path == "/web/diagnostics":
+            return handle_web_diagnostics(
+                principal,
+                broker=broker,
+                feedback_store=feedback_store(),
+                maintenance_state=maintenance_state,
+            )
+        if path == "/web/methods/action":
+            return handle_web_method_action(
+                principal,
+                payload,
+                governance=governance,
+                invalidate_handbook_projection=invalidate_owner_handbook_projection,
+            )
+        if path in {"/web/feedback", "/web/design/action"}:
+            maintainer_project_ids = {
+                str(proj.project_id)
+                for proj in broker.list_projects()
+                if proj.status == "active" and any(
+                    str(getattr(m, "user_id", "")) == principal.user_id
+                    for m in (getattr(proj, "maintainers", None) or ())
+                )
+            }
+
+            def _is_scope_maintainer(scope_ref: str) -> bool:
+                if not scope_ref:
+                    return False
+                scope = governance.scope_directory.get_governed_scope(scope_ref)
+                if scope is None or scope.scope_type != "project":
+                    return False
+                return str(scope.subject_id) in maintainer_project_ids
+
+            def _readable_generic_resource(rid: str):
+                rec = broker.find_resource(rid)
+                if (
+                    rec is None or rec.status == "revoked"
+                    or is_artifact_registry_projection(rec) or is_generated_asset_projection(rec)
+                ):
+                    return None
+                ident = identity_for_principal(principal)
+                context = governed_generic_context(principal, None)
+                if not can_discover(ident, rec, context) or not can_read(ident, rec, context):
+                    return None
+                return rec
+
+            def _can_read_resource(rid: str) -> bool:
+                gen = governance.generated_repository.get_manifest(rid)
+                if gen is not None:
+                    if str(gen.get("owner_user_id") or "") == principal.user_id:
+                        return True
+                    scope_ref = str(dict(gen.get("acl_partition") or {}).get("scope_ref") or "")
+                    if scope_ref:
+                        scope = governance.scope_directory.get_governed_scope(scope_ref)
+                        if scope is not None:
+                            try:
+                                governance.scope_directory.authorize_governed_scope(
+                                    principal, scope.scope_ref, "read", scope.acl_version, scope.lifecycle_epoch
+                                )
+                                return True
+                            except (GovernanceAuthorizationError, GovernanceConflictError):
+                                return False
+                    return False
+                art = governance.artifact_registry.get_visible_resource(
+                    rid, governance.artifact_principal(principal)
+                )
+                if art is not None:
+                    return True
+                return _readable_generic_resource(rid) is not None
+
+            def _can_curate_resource(rid: str) -> bool:
+                gen = governance.generated_repository.get_manifest(rid)
+                if gen is not None:
+                    if str(gen.get("owner_user_id") or "") == principal.user_id:
+                        return True
+                    scope_ref = str(dict(gen.get("acl_partition") or {}).get("scope_ref") or "")
+                    return _is_scope_maintainer(scope_ref)
+                art = governance.artifact_registry.get_visible_resource(
+                    rid, governance.artifact_principal(principal)
+                )
+                if art is not None:
+                    if str(art.get("owner_user_id") or "") == principal.user_id:
+                        return True
+                    scope_ref = str(
+                        dict(art.get("exact_selector") or {}).get("scope_ref")
+                        or art.get("governed_scope_ref")
+                        or ""
+                    )
+                    return _is_scope_maintainer(scope_ref)
+                rec = _readable_generic_resource(rid)
+                if rec is not None:
+                    if str(rec.owner_user_id) == principal.user_id:
+                        return True
+                    project = broker.registry.find_project_for_resource(rec)
+                    return project is not None and project.project_id in maintainer_project_ids
+                return False
+
+            if path == "/web/feedback":
+                return handle_web_feedback(
+                    principal,
+                    payload,
+                    feedback_store(),
+                    can_read_resource=_can_read_resource,
+                    can_curate_resource=_can_curate_resource,
+                )
+            return handle_web_design_action(
+                principal,
+                payload,
+                feedback_store(),
+                can_curate_resource=_can_curate_resource,
+            )
         principal_identity = {
             "user_id": principal.user_id,
             "local_device_id": principal.endpoint_id,
@@ -469,6 +638,16 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 return service.publish(principal, payload["snapshot"], can_access)
             except GovernanceConflictError as exc:
                 return {"status": "conflict", "reason": str(exc)}
+        if path == "/work-intents/status":
+            fields = set(payload) - {"_authenticated_principal", "actor_user_id"}
+            if not {"handoff_id", "status"}.issubset(fields) or not fields <= {"handoff_id", "status", "note"}:
+                raise ValueError("work_handoff_status_request_invalid")
+            return work_handoff_service().update_recipient_status(
+                principal,
+                str(payload["handoff_id"]),
+                str(payload["status"]),
+                str(payload.get("note") or ""),
+            )
         if path == "/doctor/llm":
             require_closed_broker_llm_doctor_payload(payload)
             check_connection = payload["check_connection"]
@@ -1276,6 +1455,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                     required_governed_scope_refs=(
                         required_project_scope_refs
                     ),
+                    **({"separate_designs": True} if path == "/web/resources" else {}),
                 )
             except Exception as exc:
                 artifacts = search_plane_failure_payload("artifact", exc)
@@ -1321,14 +1501,65 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 ]
                 if item.get("resource_id")
             }
-            ranked_resources = sorted(
-                combined.values(),
-                key=lambda item: (
-                    -float(item.get("score", 0) or 0),
-                    str(item.get("title", "")),
-                    str(item.get("resource_id", "")),
-                ),
+            fb_store = feedback_store()
+            fb_signals = fb_store.get_signals(
+                principal.team_id,
+                list(combined.keys()),
+                viewer_user_id=principal.user_id,
             )
+            for rid, item in combined.items():
+                signal = fb_signals.get(rid)
+                if signal:
+                    item["feedback"] = signal
+                    override = str(signal.get("summary_override") or "").strip()
+                    if override:
+                        item.setdefault("original_summary", str(item.get("summary") or ""))
+                        item["summary"] = override
+
+            def _combined_text(entry: Mapping[str, Any]) -> str:
+                return " ".join(
+                    [
+                        str(entry.get("title") or ""),
+                        str(entry.get("summary") or ""),
+                        " ".join(str(t) for t in (entry.get("tags") or []) if isinstance(t, str)),
+                        str(entry.get("evolution_excerpt") or ""),
+                    ]
+                )
+
+            if combined:
+                hybrid_ranked = hybrid_rerank_candidates(
+                    query_value,
+                    list(combined.values()),
+                    text_fn=_combined_text,
+                    sparse_score_fn=lambda entry: float(entry.get("score", 0) or 0),
+                    feedback_multiplier_fn=lambda entry: fb_store.score_multiplier(
+                        entry.get("feedback") if isinstance(entry.get("feedback"), Mapping) else None
+                    ),
+                )
+                ranked_resources = []
+                for fused_score, sem_score, entry in hybrid_ranked:
+                    orig_score = float(entry.get("score", 0) or 0)
+                    mult = fb_store.score_multiplier(
+                        entry.get("feedback") if isinstance(entry.get("feedback"), Mapping) else None
+                    )
+                    entry["sparse_score"] = orig_score
+                    entry["semantic_score"] = sem_score
+                    entry["hybrid_score"] = fused_score
+                    entry["score"] = round(
+                        max(0.01, (orig_score + (1.5 * sem_score if query_value.strip() else 0.0)) * mult),
+                        4,
+                    )
+                    ranked_resources.append(entry)
+                ranked_resources.sort(
+                    key=lambda item: (
+                        -float(item.get("score", 0) or 0),
+                        -float(item.get("hybrid_score", 0) or 0),
+                        str(item.get("title", "")),
+                        str(item.get("resource_id", "")),
+                    ),
+                )
+            else:
+                ranked_resources = []
             ranked_resources, design_judgment = apply_design_search_judgment(
                 query=query_value,
                 query_plan=query_plan,
@@ -1353,6 +1584,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 artifacts,
                 generated,
             )
+            web_limits = {}
             if path == "/web/resources":
                 limit = max(1, min(page_limit, 100))
                 documents, designs = [], []
@@ -1361,7 +1593,14 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                     selector = resource.get("exact_selector", {})
                     is_design = selector.get("plane") == "generated" or metadata.get("route_scope") == "design_thinking"
                     (designs if is_design else documents).append(resource)
-                truncated = truncated or len(documents) > limit or len(designs) > limit
+                sections = artifacts.get("section_limits", {})
+                web_limits = {
+                    "documents_truncated": bool(manifest_catalog["truncated"] or sections.get("documents")
+                                                or len(documents) > limit),
+                    "designs_truncated": bool(generated["truncated"] or sections.get("designs")
+                                              or len(designs) > limit),
+                }
+                truncated = truncated or any(web_limits.values())
                 resources = documents[:limit] + designs[:limit]
             partial_reasons = search_plane_partial_reasons(
                 source_statistics
@@ -1397,6 +1636,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                 ),
                 "source_statistics": source_statistics,
                 "truncated": truncated,
+                **web_limits,
                 "design_evolution_judgment": design_judgment,
             }
         if path == "/resources/get":
@@ -2086,6 +2326,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             ).start()
 
     server.after_response = after_response  # type: ignore[attr-defined]
+    server.start_workspace(auth_paths.root, auth_manager.get_or_create_token())
     threading.Thread(
         target=run_fast_maintenance_worker,
         name="shared-context-central-fast-maintenance",
@@ -2474,6 +2715,34 @@ def apply_design_search_judgment(
             "semantic_judgment_completed": False,
             "candidate_count": len(design_resources),
         }
+    if normalized_rerank not in {"on", "true", "force"} and central_search_rerank_mode() in {
+        "off",
+        "agent_delegated",
+    }:
+        return resources, {
+            "status": "skipped",
+            "reason": "llm_rerank_disabled_by_policy",
+            "semantic_judgment_completed": False,
+            "candidate_count": len(design_resources),
+        }
+    if normalized_rerank not in {"on", "true", "force"} and len(engineering_order) >= 2:
+        top_item = engineering_order[0]
+        top_score = float(top_item.get("score", 0) or 0)
+        rival_score = max(
+            (float(item.get("score", 0) or 0) for item in engineering_order[1:]),
+            default=0.0,
+        )
+        if (
+            top_item.get("resource_type") == preferred_type
+            and top_score >= 4.0
+            and top_score >= rival_score * 1.6
+        ):
+            return resources, {
+                "status": "skipped",
+                "reason": "engineering_clear_design_margin",
+                "semantic_judgment_completed": False,
+                "candidate_count": len(design_resources),
+            }
     candidates: list[dict[str, Any]] = []
     for item in design_resources:
         metadata = dict(dict(item.get("source", {})).get("metadata", {}))
@@ -2481,16 +2750,16 @@ def apply_design_search_judgment(
             {
                 "resource_id": str(item.get("resource_id", "")),
                 "resource_type": str(item.get("resource_type", "")),
-                "subject": str(item.get("title", ""))[:500],
+                "subject": str(item.get("title", ""))[:300],
                 "summary": str(
                     dict(item.get("content_index", {})).get("summary", "")
-                )[:2000],
+                )[:480],
                 "evolution_excerpt": str(
                     metadata.get("evolution_excerpt", "")
-                )[:2000],
+                )[:600],
                 "module_terms": [
-                    str(value)[:200]
-                    for value in metadata.get("module_terms", [])[:30]
+                    str(value)[:120]
+                    for value in metadata.get("module_terms", [])[:16]
                 ],
                 "design_domain": str(
                     metadata.get("design_domain", "")
@@ -3612,12 +3881,17 @@ def central_llm_maintenance_concurrency() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from ..contracts.llm_usage import configure_usage_home
+    from .steward_llm import load_env_file
+
     parser = argparse.ArgumentParser(prog="shared-context-broker")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--team-home", default="")
     parser.add_argument("--token", default="")
     args = parser.parse_args(argv)
+    configure_usage_home(ContextPaths(team_root=Path(args.team_home) if args.team_home else None).team_root.parent)
+    load_env_file()
     server = make_broker_server(args.host, args.port, Path(args.team_home) if args.team_home else None, args.token)
     print(json.dumps({"status": "serving", "mode": "broker", "host": args.host, "port": args.port}, ensure_ascii=False), flush=True)
     try:

@@ -37,6 +37,7 @@ from .generated_assets import (
     GeneratedRouteStrategy,
 )
 from .user_route_permissions import UserDistillationRoutePermissionStore
+from ..contracts.llm_transport import is_truthy_env
 from .steward_llm import (
     CentralStewardLLMInvalidResponse,
     central_user_knowledge_input_upper_bound,
@@ -991,8 +992,7 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
                 score += 50
             elif anchor and candidate_anchor and (anchor in candidate_anchor or candidate_anchor in anchor):
                 score += 20
-            if candidate.get("work_domain") == domain:
-                score += 10
+            same_domain = bool(domain and candidate.get("work_domain") == domain)
             if desired_terms:
                 terms = reuse_terms(candidate)
                 common = len(terms & desired_terms)
@@ -1009,7 +1009,7 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             ):
                 score += 8
             if score:
-                scored.append((score, candidate_id))
+                scored.append((score + (10 if same_domain else 0), candidate_id))
         scored.sort(key=lambda item: (-item[0], item[1]))
         return [item[1] for item in scored[: self.top_k]]
 
@@ -1201,6 +1201,75 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
                 and candidate.get("work_domain") == manifest.get("work_domain")
             ):
                 current = candidate
+
+        if (
+            current is None
+            and not candidates
+            and self.analyzer is None
+            and is_truthy_env(
+                "SHARED_CONTEXT_CENTRAL_USER_ZERO_CANDIDATE_FAST_PATH",
+                default=False,
+            )
+        ):
+            proposed_body = str(proposal.get("proposed_content_body", "")).strip()
+            title = str(manifest.get("title", "")).strip()
+            summary = str(manifest.get("summary", "")).strip()
+            delta = str(manifest.get("person_specific_delta", "")).strip()
+            questions = [
+                str(item).strip()
+                for item in manifest.get("future_use_questions", [])
+                if str(item).strip()
+            ]
+            contexts = [
+                str(item).strip()
+                for item in manifest.get("transferable_application_contexts", [])
+                if str(item).strip()
+            ]
+            if (
+                proposed_body
+                and title
+                and summary
+                and len(delta) >= 8
+                and questions
+                and contexts
+            ):
+                fast_projection = {
+                    "title": title[:160],
+                    "summary": summary[:600],
+                    "person_specific_delta": delta[:600],
+                    "domain_tags": list(
+                        dict.fromkeys(
+                            str(item) for item in manifest.get("domain_tags", []) if str(item).strip()
+                        )
+                    )[:20],
+                    "transferable_application_contexts": list(
+                        dict.fromkeys(contexts)
+                    )[:12],
+                    "origin_examples": list(
+                        dict.fromkeys(
+                            str(item) for item in manifest.get("origin_examples", []) if str(item).strip()
+                        )
+                    )[:12],
+                    "problem_types": list(
+                        dict.fromkeys(
+                            str(item) for item in manifest.get("problem_types", []) if str(item).strip()
+                        )
+                    )[:20],
+                    "question_types": list(
+                        dict.fromkeys(
+                            str(item) for item in manifest.get("question_types", []) if str(item).strip()
+                        )
+                    )[:20],
+                    "future_use_questions": list(dict.fromkeys(questions))[:10],
+                }
+                return self._decision(
+                    "new",
+                    proposal,
+                    None,
+                    content=str(proposal.get("proposed_content_body", "")),
+                    reason="zero_candidate_fast_path_first_canonical_card",
+                    canonical_projection=fast_projection,
+                )
 
         hydrated_current, hydrated_candidates = self._hydrate_steward_candidates(
             current,
@@ -1432,8 +1501,7 @@ class UserKnowledgeGeneratedStrategy(GeneratedRouteStrategy):
             if item is not None and item.get("canonical_resource_id")
         }
         if code in {"new", "new_sense", "reclassify"}:
-            if selected_id:
-                raise ValueError("user_central_new_target_forbidden")
+            selected_id = ""
         elif not selected_id or selected_id not in available:
             raise ValueError("user_central_candidate_outside_top_k")
 

@@ -62,22 +62,10 @@ def test_codex_user_prompt_injects_one_fixed_local_contract_without_sidecar(
     explicit_contract = _additional_context(explicit)
     assert ordinary_contract == explicit_contract
     assert len(ordinary_contract.encode("utf-8")) < 1_500
-    assert "complete conversation" in ordinary_contract
-    assert "assist_checkpoint_tool" in ordinary_contract
-    assert "complete current assist_checkpoint.v6 object exactly" in (
-        ordinary_contract
-    )
-    assert "never send only checkpoint_type" in ordinary_contract
-    assert "each substantive semantic milestone" in ordinary_contract
-    assert "plan/replan always require completion_claims=[]" in ordinary_contract
-    assert "immediately verify with its Ticket" in ordinary_contract
-    assert "private local Task/Lease/cache/audit bookkeeping" in ordinary_contract
-    assert "not a business mutation" in ordinary_contract
-    assert "self-contained, general, mechanical, local-only" in ordinary_contract
-    assert "Do not call once per tool step" in ordinary_contract
-    assert "Reuse the task ticket and use watch_delta" in ordinary_contract
-    assert "compare only distinct alternatives/objects" in ordinary_contract
-    assert "quote this contract or narrate the process" in ordinary_contract
+    assert "consult_context" in ordinary_contract
+    assert "get_module_brief" in ordinary_contract
+    assert "assist_checkpoint_tool" not in ordinary_contract
+    assert "self-contained" in ordinary_contract
     for result in (ordinary, explicit):
         assert result["status"] == "local_contract_injected"
         assert result["host_delivery"] == "injected_local_contract"
@@ -103,7 +91,7 @@ def test_business_read_only_constraint_is_not_a_shared_context_veto(
     assert result["status"] == "local_contract_injected"
     assert result["admission_state"] == "cold"
     assert result["admission_reason"] == "no_shared_context_signal"
-    assert "status read" in contract
+    assert "work state" in contract
     assert "Explicit context/tool vetoes win" in contract
 
 
@@ -123,16 +111,8 @@ def test_high_confidence_work_state_uses_compact_must_call_contract(
 
     contract = _additional_context(result)
     assert result["semantic_hint"] == "work_state"
-    assert "PRIORITY: MUST_CALL_ASSIST_FIRST" in contract
-    assert "For the governed question, the first tool call" in contract
-    assert "MUST be assist_checkpoint_tool" in contract
-    assert "only for a confirmed governed question" in contract
-    assert "This local hint does not establish relevance" in contract
-    assert "do not use local evidence as shared authority" in contract
-    assert "READ-ONLY STATUS" in contract
-    assert "use plan without a Ticket, or replan+watch_delta" in contract
-    assert "completion_claims=[]" in contract
-    assert "never verify merely because a status answer mentions" in contract
+    assert "consult_context(domains=['work_state']) first" in contract
+    assert "mode='consult' for read-only status" in contract
     assert len(contract.encode("utf-8")) < 1_600
 
 
@@ -152,14 +132,11 @@ def test_high_confidence_completion_claim_requires_verify_not_replan(
 
     contract = _additional_context(result)
     assert result["semantic_hint"] == "work_state"
-    assert "REAL COMPLETION CLAIM" in contract
-    assert "use verify, verify_against/verification" in contract
-    assert "non-empty completion_claims with the existing Ticket" in contract
-    assert "Without a Ticket, first make one bounded plan with empty claims" in contract
-    assert "Never put claims on plan/replan" in contract
+    assert "mode='verify' with completion_claims" in contract
+    assert "only when work is actually done" in contract
 
 
-def test_named_teammate_shared_knowledge_requires_checkpoint_before_local_evidence(
+def test_named_teammate_shared_knowledge_uses_consult_context(
     tmp_path: Path,
 ) -> None:
     result = _dispatch(
@@ -174,10 +151,8 @@ def test_named_teammate_shared_knowledge_requires_checkpoint_before_local_eviden
     )
 
     contract = _additional_context(result)
-    assert "names a concrete teammate" in contract
-    assert "first tool/action MUST be assist_checkpoint_tool" in contract
-    assert "for that shared question" in contract
-    assert "Never present local findings as missing shared authority" in contract
+    assert "named teammate" in contract
+    assert "consult_context" in contract
     assert result["endpoint_source"] == "not_contacted"
 
 
@@ -199,12 +174,10 @@ def test_hook_contract_keeps_authorized_development_independent_of_shared_lookup
     )
     contract = _additional_context(result)
 
-    assert "complete conversation" in contract
-    assert "unrelated" in contract.lower()
-    assert "development approval gate" in contract
-    assert "no match, error, timeout or workspace-not-enabled" in contract
-    assert "already-authorized local reading, coding and testing without asking again" in contract
-    assert "required shared-fact gap" in contract
+    assert "full conversation" in contract
+    assert "workspace-not-enabled" in contract
+    assert "continue" in contract and "authorized local" in contract
+    assert "shared-fact gap" in contract
     assert "never fall back to local evidence" not in contract
     assert "stop with the bounded gap" not in contract
     assert result["endpoint_source"] == "not_contacted"

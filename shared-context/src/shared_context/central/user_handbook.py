@@ -22,6 +22,7 @@ from ..contracts.handbook import (
     USER_HANDBOOK_READ_SELECTOR_VERSION,
 )
 from ..contracts.paths import ContextPaths
+from ..contracts.hybrid_search import expand_query_terms, hybrid_text_score
 from ..contracts.query import (
     SEARCH_DOCUMENT_MAX_TERMS,
     SEARCH_QUERY_MAX_CHARS,
@@ -1397,6 +1398,12 @@ class UserCollaborationHandbook:
             " ".join((query.text, *query.terms)),
             limit=HANDBOOK_SEARCH_MAX_QUERY_TERMS,
         )
+        if query.text.strip():
+            expanded = _handbook_search_terms(
+                " ".join(expand_query_terms(query.text, max_extra_terms=6)),
+                limit=max(1, HANDBOOK_SEARCH_MAX_QUERY_TERMS - len(lexical)),
+            )
+            lexical = list(dict.fromkeys([*lexical, *expanded]))[:HANDBOOK_SEARCH_MAX_QUERY_TERMS]
         if lexical:
             groups.append(lexical)
         allowed_types = set(query.resource_types) or self._types_for_question(
@@ -1610,11 +1617,17 @@ class UserCollaborationHandbook:
             return None
         text_tokens = self._score_tokens(query.text)
         text_matches = sum(1 for token in text_tokens if self._term_matches(token, lexical))
-        if text_tokens and text_matches == 0 and not (
+        sem_bonus = 0
+        if text_tokens and text_matches == 0:
+            doc_blob = f"{revision.get('title', '')} {revision.get('summary', '')} {' '.join(sorted(lexical))}"
+            sem = hybrid_text_score(query.text, doc_blob)
+            if sem >= 0.30:
+                sem_bonus = max(1, int(round(sem * 6)))
+        if text_tokens and text_matches == 0 and sem_bonus == 0 and not (
             terms or requested_problems or requested_questions or requested_roles
         ):
             return None
-        score = 1
+        score = 1 + sem_bonus
         score += 8 * sum(1 for term in terms if term in lexical)
         score += 4 * sum(1 for term in terms if self._term_matches(term, lexical))
         score += 5 * len(requested_problems.intersection(problem_types))

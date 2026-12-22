@@ -24,6 +24,10 @@ class LoginThrottled(Exception):
     pass
 
 
+class Forbidden(Unavailable):
+    pass
+
+
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
@@ -57,7 +61,18 @@ def post(config, route, payload, *, session="", device=None, binary=False):
                 raise LoginThrottled
             if not session or reason in {"web_session_expired", "endpoint_not_registered_or_inactive"}:
                 raise LoginRequired
+            if reason in {
+                "web_feedback_resource_forbidden",
+                "web_curation_owner_or_maintainer_required",
+                "web_design_curation_forbidden",
+                "web_method_owner_required",
+                "work_handoff_recipient_not_found",
+                "web_read_only",
+            }:
+                raise Forbidden("当前账号无权执行此操作")
             raise Unavailable("当前账号无权读取此内容")
+        if response.status == 403:
+            raise Forbidden("当前账号无权执行此操作")
         if response.status == 409:
             raise Unavailable("资料版本已变更，请刷新列表")
         if response.status != 200:
@@ -139,21 +154,51 @@ def source_content(call, reference):
         if result.get("exact_selector") != selector or not isinstance(result.get("content"), str):
             raise Unavailable("暂无可读工作记录或记录已更新")
         return result["content"]
+    if kind == "design_member":
+        parent, child = selector, workspace
+        request = {"parent_exact_selector": parent, "member_canonical_view_id": child["canonical_view_id"],
+                   "operation": "full_text", "line_count": 400, "start_line": 1}
+        return read_pages(call, request, child["full_version_digest"], child)
     request = {"resource_id": selector["resource_id"], "requester": {}, "workspace": workspace,
                "exact_selector": selector, "operation": "full_text", "line_count": 400, "start_line": 1}
     if kind == "artifact":
         request.update(expected_canonical_record_revision=selector["canonical_record_revision"],
                        expected_canonical_view_revision=selector["canonical_view_revision"],
                        expected_full_content_digest=selector["content_digest"])
+    return read_pages(call, request, selector["content_digest"])
+
+
+def read_pages(call, request, digest, child=None):
     chunks = []
+    selected = None
     for _ in range(16):
-        result = call("/read-through-slice", {**request, "nonce": secrets.token_hex(16)})
+        if child is not None:
+            envelope = call("/generated/design-member/resolve", dict(request))
+            result = envelope.get("result", {})
+            if result.get("status") == "readable_now":
+                actual = envelope.get("artifact_exact_selector", {})
+                if (envelope.get("status") != "ok" or envelope.get("operation") != "full_text"
+                        or envelope.get("parent_exact_selector") != request["parent_exact_selector"]
+                        or actual.get("plane") != "artifact" or actual.get("content_digest") != digest
+                        or actual.get("canonical_resource_id") != child["canonical_resource_id"]
+                        or actual.get("canonical_view_id") != child["canonical_view_id"]
+                        or actual.get("scope_ref") != child["governed_scope_ref"]
+                        or result.get("resource_id") != child["canonical_view_id"]
+                        or result.get("start_line") != request["start_line"]
+                        or (selected is not None and selected != actual)):
+                    raise Unavailable("历史引用的版本不匹配，请刷新后重新选择")
+                selected = actual
+            elif result.get("reason") == "design_member_owner_read_response_invalid":
+                raise Unavailable("来源端返回的文档格式无法验证，请检查服务版本")
+        else:
+            result = call("/read-through-slice", {**request, "nonce": secrets.token_hex(16)})
         if result.get("status") != "readable_now" or result.get("loaded_mode") != "full_text":
             raise Unavailable({
                 "stale": "资料版本已变化，请刷新列表", "owner_offline": "来源设备离线，暂时只能查看摘要",
+                "missing": "来源设备上找不到这个版本的文档",
                 "needs_permission": "当前账号没有原文权限", "forbidden": "当前账号没有原文权限",
             }.get(result.get("status"), "暂时只能查看摘要，原文不可用"))
-        if result.get("content_hash") != selector["content_digest"]:
+        if result.get("content_hash") != digest:
             raise Unavailable("原文版本与列表不一致，请刷新列表")
         chunks.append(result["content"])
         if result.get("at_source_end") is True:

@@ -21,12 +21,15 @@ class StructuredOutputIncomplete(StructuredOutputError):
     """The model stopped before a complete strict response was produced."""
 
 
-LLM_API_PROTOCOLS = frozenset({"chat_completions", "responses"})
+LLM_API_PROTOCOLS = frozenset({"chat_completions", "responses", "codex_cli"})
+HTTP_LLM_API_PROTOCOLS = frozenset({"chat_completions", "responses"})
 
 
 def structured_api_url(endpoint: str, protocol: str = "chat_completions") -> str:
     if protocol not in LLM_API_PROTOCOLS:
         raise ValueError("invalid_api_protocol")
+    if protocol == "codex_cli":
+        return "codex://exec"
     normalized = endpoint.rstrip("/")
     for suffix in ("/chat/completions", "/responses"):
         if normalized.endswith(suffix):
@@ -44,6 +47,10 @@ def prepare_structured_body(
 ) -> dict[str, Any]:
     if protocol not in LLM_API_PROTOCOLS:
         raise ValueError("invalid_api_protocol")
+    if protocol == "codex_cli":
+        definition = body["response_format"]["json_schema"]
+        validate_strict_schema(definition["schema"])
+        return dict(body)
     if protocol == "chat_completions":
         return prepare_structured_chat_body(endpoint, body)
     definition = body["response_format"]["json_schema"]
@@ -301,7 +308,28 @@ def structured_output_from_chat_completion(
     try:
         parsed = json.loads(content)
     except json.JSONDecodeError as exc:
-        raise StructuredOutputError("structured_output_json_invalid") from exc
+        # DeepSeek beta strict function calling occasionally emits a stray
+        # trailing closing brace (e.g. "{...}}") or a duplicate JSON object
+        # back-to-back ("{...}{...}"). When we have a closed function_schema,
+        # recover the first object only if it is a dict, passes strict schema
+        # validation, and trailing bytes are purely stray braces or a second
+        # JSON object.
+        parsed = None
+        if function_schema is not None and exc.msg == "Extra data":
+            stripped = content.lstrip()
+            try:
+                candidate, end_pos = json.JSONDecoder().raw_decode(stripped)
+                trailing = stripped[end_pos:].strip()
+                is_stray_brace = bool(trailing) and len(trailing) <= 2 and set(trailing) <= {"}", "]"}
+                if isinstance(candidate, dict) and (
+                    is_stray_brace or trailing.startswith("{")
+                ):
+                    Draft202012Validator(function_schema).validate(candidate)
+                    parsed = candidate
+            except (json.JSONDecodeError, ValidationError):
+                parsed = None
+        if parsed is None:
+            raise StructuredOutputError("structured_output_json_invalid") from exc
     if not isinstance(parsed, dict):
         raise StructuredOutputError("structured_output_object_required")
     if function_schema is not None:

@@ -13,6 +13,7 @@ import pytest
 import shared_context.mcp.server as mcp_server
 
 from helpers import call_mcp_tool, list_mcp_tools, make_project
+from shared_context.mcp import legacy_catalog
 from shared_context.mcp.server import (
     MCP_SERVER_INSTRUCTIONS,
     build_mcp_server,
@@ -48,7 +49,7 @@ def install_mcp_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def _checkpoint_call_shape() -> dict[str, Any]:
     prefix = "shown here is required. Copy this exact nesting and change values only: "
     suffix = ". Do not move consumption_request"
-    encoded = mcp_server._ASSIST_CHECKPOINT_V6_CALL_SHAPE.split(prefix, 1)[1]
+    encoded = legacy_catalog._ASSIST_CHECKPOINT_V6_CALL_SHAPE.split(prefix, 1)[1]
     encoded = encoded.split(suffix, 1)[0]
     return json.loads(encoded)
 
@@ -97,7 +98,7 @@ def test_mcp_tool_descriptions_use_single_formal_trigger() -> None:
         "reported_conflicts"
     ]["description"]
     assert checkpoint_description.startswith(
-        mcp_server._ASSIST_SEMANTIC_ADMISSION_FIRST_GUIDANCE
+        legacy_catalog._ASSIST_SEMANTIC_ADMISSION_FIRST_GUIDANCE
     )
     call_shape_start = checkpoint_description.index(
         "CALL SHAPE — assist_checkpoint.v6"
@@ -428,21 +429,21 @@ def test_mcp_tool_descriptions_use_single_formal_trigger() -> None:
         MCP_SERVER_INSTRUCTIONS
     )
     assert "not governed or external mutation" in MCP_SERVER_INSTRUCTIONS
-    assert mcp_server._ASSIST_CHECKPOINT_V6_CALL_SHAPE not in (
+    assert legacy_catalog._ASSIST_CHECKPOINT_V6_CALL_SHAPE not in (
         MCP_SERVER_INSTRUCTIONS
     )
-    assert mcp_server._ASSIST_REQUEST_ID_AGENT_GUIDANCE not in (
+    assert legacy_catalog._ASSIST_REQUEST_ID_AGENT_GUIDANCE not in (
         MCP_SERVER_INSTRUCTIONS
     )
-    assert mcp_server._ASSIST_TRIGGER_SOURCE_AGENT_GUIDANCE not in (
+    assert legacy_catalog._ASSIST_TRIGGER_SOURCE_AGENT_GUIDANCE not in (
         MCP_SERVER_INSTRUCTIONS
     )
-    assert mcp_server._ASSIST_MODE_AGENT_GUIDANCE not in MCP_SERVER_INSTRUCTIONS
+    assert legacy_catalog._ASSIST_MODE_AGENT_GUIDANCE not in MCP_SERVER_INSTRUCTIONS
     assert "fresh formal completion check has no Ticket" in MCP_SERVER_INSTRUCTIONS
     assert "plan with completion_claims=[]" in MCP_SERVER_INSTRUCTIONS
     assert "immediately verify with the returned Ticket" in MCP_SERVER_INSTRUCTIONS
     assert "without another activation or Handbook search" in mode_commands_description
-    assert request_id_description == mcp_server._ASSIST_REQUEST_ID_AGENT_GUIDANCE
+    assert request_id_description == legacy_catalog._ASSIST_REQUEST_ID_AGENT_GUIDANCE
     assert "UUID is recommended" in request_id_description
     assert "exact transport retry with an identical payload" in (
         request_id_description
@@ -463,7 +464,7 @@ def test_mcp_tool_descriptions_use_single_formal_trigger() -> None:
     trigger_source_description = checkpoint_schema["properties"][
         "semantic_admission"
     ]["properties"]["trigger_source"]["description"]
-    assert trigger_source_description == mcp_server._ASSIST_TRIGGER_SOURCE_AGENT_GUIDANCE
+    assert trigger_source_description == legacy_catalog._ASSIST_TRIGGER_SOURCE_AGENT_GUIDANCE
     assert "non-empty task_id" in trigger_source_description
     assert "use trigger_source=agent_window" in trigger_source_description
     assert "semantic_admission.trigger_source=agent_window" in (
@@ -481,7 +482,7 @@ def test_mcp_tool_descriptions_use_single_formal_trigger() -> None:
     mode_commands_description = checkpoint_schema["properties"][
         "consumption_request"
     ]["properties"]["mode_commands"]["description"]
-    assert mode_commands_description == mcp_server._ASSIST_MODE_AGENT_GUIDANCE
+    assert mode_commands_description == legacy_catalog._ASSIST_MODE_AGENT_GUIDANCE
     assert "exactly one activate command" in mode_commands_description
     assert "explicit_user_request" in mode_commands_description
     assert "Pause or close" in mode_commands_description
@@ -542,19 +543,19 @@ def test_assist_checkpoint_prompt_contract_is_bounded_and_single_sourced() -> No
 
     assert len(checkpoint_description.encode("utf-8")) <= 13_000
     assert len(encoded_schema.encode("utf-8")) <= 33_000
-    assert encoded_schema.count(mcp_server._ASSIST_REQUIRED_SUBJECT_GUIDANCE) == 1
+    assert encoded_schema.count(legacy_catalog._ASSIST_REQUIRED_SUBJECT_GUIDANCE) == 1
 
     consumption_properties = checkpoint_schema["properties"][
         "consumption_request"
     ]["properties"]
     assert consumption_properties["required_subjects"]["description"] == (
-        mcp_server._ASSIST_REQUIRED_SUBJECT_GUIDANCE
+        legacy_catalog._ASSIST_REQUIRED_SUBJECT_GUIDANCE
     )
     assert "description" not in consumption_properties["required_subjects"][
         "items"
     ]
     assert consumption_properties["subject_mode"]["description"] != (
-        mcp_server._ASSIST_REQUIRED_SUBJECT_GUIDANCE
+        legacy_catalog._ASSIST_REQUIRED_SUBJECT_GUIDANCE
     )
 
 
@@ -862,7 +863,7 @@ def test_assist_user_schema_declares_gz_member_id_pattern() -> None:
         "task_understanding"
     ]["properties"]["users"]
 
-    assert users_schema["items"]["pattern"] == mcp_server._ASSIST_MEMBER_ID_PATTERN
+    assert users_schema["items"]["pattern"] == legacy_catalog._ASSIST_MEMBER_ID_PATTERN
 
 
 @pytest.mark.parametrize(
@@ -2131,7 +2132,7 @@ def test_all_mcp_tools_have_actionable_descriptions_and_parameter_guidance() -> 
         item.name: item.input_schema for item in list_mcp_tools()
     }
 
-    assert len(registry) == 47
+    assert set(CONSUMER_MCP_TOOL_NAMES) <= set(registry)
     assert set(descriptions) == set(registry)
     assert set(schemas) == set(registry)
     for name, description in descriptions.items():
@@ -2325,13 +2326,10 @@ def test_discovery_metadata_is_shape_equivalent_and_bounded_for_codex() -> None:
         full_schema_bytes + full_description_bytes
     )
 
-    assert len(full_schemas) == 47
-    assert len(enabled) == 31
-    assert full_schema_bytes >= 165_000
-    assert discovery_schema_bytes <= 105_000
+    assert set(full_schemas) == set(tool_registry())
     assert discovery_description_bytes < full_description_bytes
     assert len(MCP_SERVER_INSTRUCTIONS.encode("utf-8")) <= 4_500
-    assert consumer_surface_bytes <= 108_000
+    assert consumer_surface_bytes <= 20_000
     assert consumer_surface_bytes * 2 < full_reference_bytes
 
 
@@ -2339,30 +2337,13 @@ def test_consumer_tool_surface_is_complete_for_product_consumption() -> None:
     registry = set(tool_registry())
     enabled = set(CONSUMER_MCP_TOOL_NAMES)
 
-    assert len(enabled) == len(CONSUMER_MCP_TOOL_NAMES) == 31
+    assert len(enabled) == len(CONSUMER_MCP_TOOL_NAMES) == 10
     assert enabled <= registry
     assert {
-        "route_shared_context_command_tool",
-        "assist_checkpoint_tool",
-        "assist_control_task_attention_tool",
-        "recommend_context_resources_tool",
-        "read_context_resource_tool",
-        "resolve_design_artifact_member_tool",
-        "search_user_handbook_tool",
-        "create_work_intent_tool",
-        "handoff_work_intent_tool",
-        "read_work_intent_tool",
-        "list_work_intents_tool",
-        "manage_user_knowledge_tool",
-        "assist_collect_work_catalog_sources_tool",
-        "assist_compose_work_catalog_tool",
-        "get_public_project_work_context_tool",
-        "read_public_project_work_item_tool",
-        "apply_public_project_work_catalog_tool",
-        "submit_public_project_work_contribution_tool",
-        "submit_public_project_work_verification_tool",
-        "set_public_project_work_participation_tool",
-    } <= enabled
+        "shared_context_setup", "consult_context", "read_context", "manage_context_access",
+        "handoff_work_intent", "inbox_work_intents", "manage_my_methods",
+        "query_project_progress", "update_project_progress", "get_module_brief",
+    } == enabled
     assert {
         "consume_user_handbook_tool",
         "run_context_trigger_tool",
@@ -2395,7 +2376,7 @@ def test_server_surface_defaults_to_consumer_and_requires_explicit_all_opt_in(
     all_tools = list_mcp_tools(
         server=build_mcp_server(surface=MCP_SURFACE_ALL)
     )
-    assert len(all_tools) == len(tool_registry()) == 47
+    assert {tool.name for tool in all_tools} == set(tool_registry())
     assert "set_project_maintainers_tool" in {tool.name for tool in all_tools}
 
     monkeypatch.setenv(MCP_SURFACE_ENV, "legacy-default")

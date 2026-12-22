@@ -33,7 +33,7 @@ def test_antigravity_pre_invocation_injects_once_per_root_conversation(tmp_path:
     assert set(first["host_output"]) == {"injectSteps"}
     instructions = first["host_output"]["injectSteps"]
     assert len(instructions) == 1
-    assert "assist_checkpoint_tool" in instructions[0]["systemMessage"]["systemMessage"]
+    assert "consult_context" in instructions[0]["systemMessage"]["systemMessage"]
     assert prompt not in json.dumps(first)
     assert invoke()["host_output"] == {}
     assert invoke(lastUserInput="do not use shared-context")["host_output"] == {}

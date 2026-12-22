@@ -206,7 +206,14 @@ def design_route_result(trigger_result: dict[str, Any]) -> dict[str, Any]:
 
 
 def mcp_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    return call_mcp_tool(name, arguments)
+    from shared_context.mcp.server import build_mcp_server
+
+    if name == "read_context_resource_tool":
+        request = dict(arguments)
+        if "exact_selector" in request:
+            request["selector"] = request.pop("exact_selector")
+        return call_mcp_tool("read_context", request)
+    return call_mcp_tool(name, arguments, server=build_mcp_server(surface="all"))
 
 
 def tree_text_hits(root: Path, needles: list[str]) -> list[str]:

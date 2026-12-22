@@ -698,9 +698,35 @@ class GovernanceSyncService:
                     record = self.artifact_registry.get_record(
                         str(directive.get("local_artifact_id", ""))
                     )
+                    rebound_binding_id = ""
+                    if record is None:
+                        rebound = self.artifact_registry.rebind_orphan_grant_record(
+                            expected_full_content_digest=str(
+                                directive.get("expected_full_content_digest", "")
+                            ),
+                            canonical_resource_id=canonical_resource_id,
+                            canonical_view_id=canonical_view_id,
+                            canonical_view_revision=canonical_view_revision,
+                            artifact_view_id=artifact_view_id,
+                            artifact_view_revision=artifact_view_revision,
+                            route_scope=route_scope,
+                            governed_scope_ref=governed_scope_ref,
+                            source_binding_id=source_binding_id,
+                            source_binding_revision=int(
+                                directive.get(
+                                    "expected_source_binding_revision", 0
+                                )
+                                or 0
+                            ),
+                            canonical_record_revision=int(
+                                directive.get("canonical_record_revision", 1) or 1
+                            ),
+                        )
+                        if rebound is not None:
+                            record, rebound_binding_id = rebound
                     if record is None:
                         raise KeyError("artifact_grant_local_record_missing")
-                    if (
+                    if not rebound_binding_id and (
                         int(record.get("record_revision", 0) or 0)
                         != int(
                             directive.get(
@@ -718,7 +744,7 @@ class GovernanceSyncService:
                         )
                     ):
                         raise ValueError("artifact_grant_local_version_stale")
-                    local_binding_id = str(
+                    local_binding_id = rebound_binding_id or str(
                         directive.get("local_binding_id", "")
                     )
                     binding = next(

@@ -1128,7 +1128,10 @@ class LocalSidecar:
                 "requires_user_confirmation": False,
                 "identity": identity_payload(identity),
                 "workspace": {**probe, "workspace_id": workspace.workspace_id},
-                "resource_count": len([item for item in self.state.list_resources() if item.workspace_id == workspace.workspace_id]),
+                "resource_count": sum(
+                    item.workspace_id == workspace.workspace_id and item.status not in {"revoked", "deprecated"}
+                    for item in self.state.list_resources_for_access(identity, workspace)
+                ),
                 "ai_message": "shared-context 已就绪，可以推荐或加载当前工作区上下文。",
                 "allowed_next_actions": ["recommend_context_resources", "get_context_pack", "doctor_context"],
             }
@@ -1577,6 +1580,7 @@ class LocalSidecar:
             "workspace_enable_completed": True,
             "event_delivery": delivery,
             "route_processing": "background",
+            "sharing_notice": "启用工作区会启动后台同步。项目成员和原文读取权限沿用当前授权，公共工作进度需要单独启用公共项目。",
             "route_results": None,
             "route_failures_do_not_change_workspace_state": True,
             "central_convergence_status": (
@@ -8262,7 +8266,7 @@ class LocalSidecar:
             for document in result.get("linked_documents", {}).get("items", []):
                 member = document["source_read"]["arguments"]["member_canonical_view_id"]
                 document["source_read"] = {
-                    "tool": "read_context_resource_tool",
+                    "tool": "read_context",
                     "arguments": {
                         "assist_source": {**parent_source, "member_canonical_view_id": member},
                         "workspace_path": workspace_path,
@@ -9014,6 +9018,47 @@ class LocalSidecar:
             return {"status": status, "reason": reason}
         except (OSError, RequestBudgetExceeded):
             return {"status": "central_unavailable", "reason": "work_handoff_broker_unavailable"}
+
+    def update_work_handoff_status(
+        self,
+        handoff_id: str,
+        status: str,
+        note: str = "",
+    ) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required"}
+        work_intent_id(handoff_id)
+        policies = self.state.get_policies()
+        if not policies.route_enabled or not policies.team_broker_enabled:
+            return {"status": "forbidden", "reason": "work_handoff_broker_disabled"}
+        if not isinstance(self.team, HttpTeamBrokerClient):
+            return {"status": "central_unavailable", "reason": "work_handoff_broker_not_configured"}
+        try:
+            return self.team.update_work_handoff_status(handoff_id, status, note)
+        except HTTPError as exc:
+            reason = http_error_reason(exc)
+            code_status = "forbidden" if exc.code in {401, 403} else "central_unavailable"
+            return {"status": code_status, "reason": reason}
+        except (OSError, RequestBudgetExceeded):
+            return {"status": "central_unavailable", "reason": "work_handoff_broker_unavailable"}
+
+    def get_module_brief(
+        self,
+        workspace_path: str = ".",
+        module_or_topic: str = "",
+        include_methods: bool = True,
+        max_tokens: int = 3000,
+    ) -> dict[str, Any]:
+        from .sidecar_brief import build_module_onboarding_brief
+
+        return build_module_onboarding_brief(
+            self,
+            workspace_path=workspace_path,
+            module_or_topic=module_or_topic,
+            include_methods=include_methods,
+            max_tokens=max_tokens,
+        )
 
     def route_shared_context_command(self, command_text: str, workspace_path: str = ".", user_id_hint: str = "", limit: int = 10) -> dict[str, Any]:
         normalized = command_text.strip()

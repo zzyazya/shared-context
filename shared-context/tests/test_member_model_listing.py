@@ -14,6 +14,59 @@ import pytest
 from shared_context import member_settings
 
 
+def test_codex_catalog_uses_visible_names_and_priority_without_exposing_prompts(tmp_path, monkeypatch):
+    monkeypatch.setattr(member_settings, "codex_executable", lambda: "codex.exe")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("SHARED_CONTEXT_PLUGIN_LLM_API_KEY", "private-key")
+    (tmp_path / "config.toml").write_text('model = "demo"\n', encoding="utf-8")
+    catalog = {"models": [
+        {"slug": "demo", "display_name": "默认", "priority": 2, "base_instructions": "private-prompt"},
+        {"slug": "other", "display_name": "模型（第三方）", "priority": -1, "visibility": "list"},
+        {"slug": "third", "priority": -1},
+        {"slug": "demo", "display_name": "重复"},
+        {"slug": "hidden", "visibility": "hide"},
+        {"slug": "internal", "hidden": True},
+        {"slug": "--flag"}, {"slug": "bad\nid"}, {"slug": None}, None,
+    ]}
+
+    def run(command, **kwargs):
+        assert command == ["codex.exe", "debug", "models"]
+        assert "SHARED_CONTEXT_PLUGIN_LLM_API_KEY" not in kwargs["env"]
+        assert kwargs["stderr"] == subprocess.DEVNULL
+        return subprocess.CompletedProcess(command, 0, json.dumps(catalog, ensure_ascii=False).encode())
+
+    monkeypatch.setattr(subprocess, "run", run)
+    result = member_settings.list_member_models(tmp_path, {"api_protocol": "codex_cli"})
+    assert result == {
+        "status": "ok", "models": ["other", "third", "demo"],
+        "display_names": ["模型（第三方）", "third", "默认"], "default_model": "demo",
+        "count": 3, "truncated": False,
+    }
+    assert not (tmp_path / "member.env").exists()
+
+
+@pytest.mark.parametrize("failure,reason", [
+    (FileNotFoundError(), "codex_cli_missing"),
+    (subprocess.TimeoutExpired("codex", 12), "model_list_timeout"),
+    (subprocess.CompletedProcess([], 1, b"", b"private-error"), "codex_catalog_unavailable"),
+    (subprocess.CompletedProcess([], 0, b"invalid-json"), "model_list_invalid_response"),
+])
+def test_cli_catalog_failure_keeps_saved_model(tmp_path, monkeypatch, failure, reason):
+    path = tmp_path / "member.env"
+    path.write_text("SHARED_CONTEXT_PLUGIN_LLM_API_PROTOCOL=codex_cli\nSHARED_CONTEXT_PLUGIN_LLM_CLI_MODEL=demo\n")
+    before = path.read_bytes()
+    monkeypatch.setattr(member_settings, "codex_executable", lambda: "codex.exe")
+
+    def run(*args, **kwargs):
+        if isinstance(failure, Exception):
+            raise failure
+        return failure
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert member_settings.list_member_models(tmp_path, {}) == {"status": "error", "reason": reason}
+    assert path.read_bytes() == before
+
+
 @pytest.fixture
 def model_server():
     state = {
@@ -144,6 +197,15 @@ def test_missing_key_does_not_make_network_request(tmp_path, monkeypatch):
     result = member_settings.list_member_models(tmp_path, {"api_protocol": "responses"})
     assert result["reason"] == "model_list_api_key_required"
     assert not (tmp_path / "member.env").exists()
+
+
+def test_saved_key_never_follows_a_new_model_endpoint(tmp_path, monkeypatch):
+    monkeypatch.setattr(member_settings.request, "build_opener", lambda *_: pytest.fail("must not request"))
+    member_settings.save_member_settings(tmp_path, {"api_key": "original-key", "endpoint": "https://original.test"})
+    draft = {"endpoint": "https://another.test", "api_key": ""}
+    assert member_settings.list_member_models(tmp_path, draft)["reason"] == "model_list_api_key_required"
+    with pytest.raises(ValueError, match="invalid_endpoint_key_required"):
+        member_settings.save_member_settings(tmp_path, draft)
 
 
 @pytest.mark.parametrize("error", [TimeoutError(), URLError(TimeoutError()), URLError("unavailable")])

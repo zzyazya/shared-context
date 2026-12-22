@@ -2415,6 +2415,13 @@ def test_uncertain_project_context_goes_to_review_hint_not_manifest(monkeypatch,
         calls += 1
         return uncertain_llm(*args, **kwargs)
 
+    def uncertain_batch(items, **kwargs):
+        return {"results": [
+            {"item_id": item["item_id"], **counted_uncertain_llm(item, **kwargs)}
+            for item in items
+        ]}
+
+    monkeypatch.setattr("shared_context.plugin.plugin_llm.plugin_extraction_batch_json", uncertain_batch)
     monkeypatch.setattr(
         "shared_context.plugin.plugin_llm.plugin_extraction_json",
         counted_uncertain_llm,

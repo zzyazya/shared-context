@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import json
 import os
-import time
 from dataclasses import dataclass, replace
 from typing import Any, Callable
 from urllib import request
 from urllib.error import HTTPError, URLError
 
-from ...contracts.http_client import read_json_response
+from ...contracts.llm_transport import (
+    compact_json,
+    compose_cached_system_prompt,
+    invoke_codex_cli_structured_json,
+    maybe_attach_prompt_cache_key,
+    request_structured_json,
+)
 from ...contracts.structured_outputs import (
     StructuredOutputError,
     prepare_structured_body,
@@ -17,11 +22,11 @@ from ...contracts.structured_outputs import (
     strict_response_format,
     string_array_schema,
     string_schema,
-    structured_output_from_response,
     structured_api_url,
 )
 from ...contracts.utils import sha256_text
 from ..plugin_llm import PluginLLMError, load_plugin_llm_config
+from ..sidecar_maintenance import resolve_claimed_history_triage
 from ..llm_budget import (
     LLMDeadlineExceeded,
     LLMQuotaExceeded,
@@ -145,7 +150,8 @@ USER_DEEP_SYSTEM_PROMPT = (
     "未被本人采用的建议和有通用性但缺乏人物差异的内容不能成卡。"
     "每个 admission_alias 必须出现在 cards 或 rejections 其中之一。可以用同一 alias 生成知识身份不同的卡片。"
     "无法成卡时输出该 alias 和最合适的 rejection reason。仅使用已提供的别名和引用。"
-    "按未来问题、动作和适用边界识别同一知识。同一张既有卡必须复制其 candidate_anchor 并填写对应 card_ref_id。"
+    "按未来问题、动作和适用边界识别同一知识。引用既有卡时，normalized_candidate 必须逐字复制该卡的 candidate_anchor，"
+    "existing_card_ref_id 必须复制该卡的 card_ref_id。没有候选或需要改写锚点时 existing_card_ref_id 必须为空字符串。"
     "新身份仅在行动或适用边界有实质差异时建立。只能输出严格 JSON。"
 )
 USER_OWNER_DRAFT_SYSTEM_PROMPT = (
@@ -173,7 +179,7 @@ USER_HISTORY_TRIAGE_SYSTEM_PROMPT = (
     "不要要求出现‘原则、方法、我一般、我通常’等固定措辞；按语义和动作结构判断。"
     "只有能够确定是纯项目事实、纯一次性状态、普通确认，或 assistant/tool 单方面行为且 owner 未采用时才 rejected。"
     "预筛不能直接形成画像、证据或卡片，不得推断人格和能力，不要复述聊天原文。"
-    "每个输入窗口必须恰好返回一项严格 JSON。"
+    "将全部输入窗口的结果合在唯一一份 JSON 对象的 results 数组中，每个输入窗口恰好一项，禁止追加第二份 JSON 对象。"
 )
 
 
@@ -187,12 +193,25 @@ class UserDistillationLLM:
     ) -> list[dict[str, str]]:
         if not windows:
             return []
+        selected = windows[:32]
+        shortcuts: dict[str, dict[str, str]] = {}
+        remaining = selected
+        if self.callable is None:
+            shortcuts, remaining = resolve_claimed_history_triage(
+                "user_distillation",
+                selected,
+            )
+            if not remaining:
+                return [
+                    shortcuts[str(item.get("binding_id", ""))]
+                    for item in selected
+                ]
         payload = {
             "operation_id": sha256_text(
                 "\n".join(
                     sorted(
                         str(item.get("preview_digest", ""))
-                        for item in windows
+                        for item in remaining
                     )
                 )
             ),
@@ -204,16 +223,21 @@ class UserDistillationLLM:
                     ),
                     "preview": item.get("preview", {}),
                 }
-                for item in windows[:32]
+                for item in remaining
             ],
         }
         raw = self._call(
             "triage_owner_work_knowledge_history.v1",
             payload,
             history_triage_schema(),
-            max_completion_tokens=min(4_000, 240 + 180 * len(windows)),
+            max_completion_tokens=min(4_000, 240 + 180 * len(remaining)),
         )
-        return validate_history_triage(raw, windows)
+        validated = validate_history_triage(raw, remaining)
+        if not shortcuts:
+            return validated
+        by_id = {item["binding_id"]: item for item in validated}
+        by_id.update(shortcuts)
+        return [by_id[str(item.get("binding_id", ""))] for item in selected]
 
     def admission_batch(
         self,
@@ -281,10 +305,15 @@ def user_distillation_json(
     max_completion_tokens: int,
 ) -> dict[str, Any]:
     config = load_plugin_llm_config()
-    if task == "user_knowledge_deep_extraction.v1":
-        deep_model = os.environ.get("SHARED_CONTEXT_USER_DISTILLATION_DEEP_MODEL", "").strip()
-        if deep_model:
-            config = replace(config, model=deep_model)
+    if task == "triage_owner_work_knowledge_history.v1":
+        tier = "fast"
+    elif task == "user_knowledge_deep_extraction.v1":
+        tier = "deep"
+    else:
+        tier = "main"
+    resolved_model = config.model_for(tier)
+    if resolved_model != config.model:
+        config = replace(config, model=resolved_model)
     if not config.should_try:
         raise PluginLLMError("user_distillation_llm_unavailable")
     operation_id = str(payload.get("operation_id", "")).strip()
@@ -293,9 +322,40 @@ def user_distillation_json(
     )
     assert_llm_start_window(configured_timeout + 5.0)
     completion_limit = _completion_token_limit(max_completion_tokens)
-    body = {
+    messages = user_distillation_messages(task, payload, schema)
+
+    if config.api_protocol == "codex_cli":
+        try:
+            with llm_provider_slot(configured_timeout + 5.0):
+                charge_active_llm_call(task, operation_id)
+                request_timeout = active_llm_timeout(configured_timeout)
+                return invoke_codex_cli_structured_json(
+                    task=task,
+                    messages=messages,
+                    schema=schema,
+                    model=config.model,
+                    timeout_seconds=request_timeout,
+                    side="plugin",
+                    tier=tier,
+                )
+        except (
+            LLMQuotaExceeded,
+            LLMDeadlineExceeded,
+            LLMStartWindowInsufficient,
+        ):
+            raise
+        except StructuredOutputError as exc:
+            raise PluginLLMError(
+                f"user_distillation_structured_output_invalid:{exc}"
+            ) from exc
+        except Exception as exc:
+            raise PluginLLMError(
+                f"user_distillation_llm_request_failed:{type(exc).__name__}"
+            ) from exc
+
+    body: dict[str, Any] = {
         "model": config.model,
-        "messages": user_distillation_messages(task, payload, schema),
+        "messages": messages,
         "temperature": 0.0,
         "response_format": strict_response_format(
             task,
@@ -303,13 +363,18 @@ def user_distillation_json(
         ),
         "max_completion_tokens": completion_limit,
     }
+    body = maybe_attach_prompt_cache_key(
+        body,
+        endpoint=config.endpoint,
+        cache_key=f"user_distill:{task}",
+    )
     body = prepare_structured_body(config.endpoint, body, config.api_protocol)
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {config.api_key}"}
     if operation_id:
         headers["Idempotency-Key"] = operation_id
     req = request.Request(
         structured_api_url(config.endpoint, config.api_protocol),
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        data=compact_json(body).encode("utf-8"),
         headers=headers,
         method="POST",
     )
@@ -317,14 +382,9 @@ def user_distillation_json(
         with llm_provider_slot(configured_timeout + 5.0):
             charge_active_llm_call(task, operation_id)
             request_timeout = active_llm_timeout(configured_timeout)
-            started = time.monotonic()
-            with request.urlopen(req, timeout=request_timeout) as response:
-                data = read_json_response(
-                    response,
-                    timeout_seconds=request_timeout,
-                    started_monotonic=started,
-                )
-            return structured_output_from_response(data, request_body=body)
+            return request_structured_json(
+                req, body, request_timeout, task=task, tier=tier, model=config.model, transport=config.api_protocol,
+            )
     except HTTPError as exc:
         raise PluginLLMError(
             f"user_distillation_llm_request_failed:HTTPError:{exc.code}"
@@ -381,43 +441,89 @@ def user_distillation_llm_timeout_seconds(
     return max(20.0, min(USER_DISTILLATION_LLM_TIMEOUT_MAX_SECONDS, value))
 
 
+_USER_PRIVACY_RULES = {
+    "raw_chat_must_not_be_repeated": True,
+    "no_profile_or_performance_inference": True,
+    "scope_refs_must_come_from_candidates": True,
+    "artifact_refs_must_come_from_candidates": True,
+}
+_USER_ADMISSION_STATIC_CONTRACT = {
+    "one_window_per_input_projection": True,
+    "anchors_are_sparse_person_knowledge_candidates": True,
+    "allowed_anchor_statuses": [
+        "admitted_work_candidate",
+        "unbound_work_candidate",
+    ],
+    "omit_negative_anchors": True,
+    "omitted_anchor_engine_disposition": "rejected",
+}
+_USER_DEEP_STATIC_CONTRACT = {
+    "existing_card_identity": (
+        "同一知识必须复制候选 candidate_anchor 并填写其 card_ref_id；"
+        "不同知识 existing_card_ref_id 留空"
+    ),
+    "relation_refs_are_optional": True,
+    "unlisted_relation_targets_must_be_omitted": True,
+}
+_USER_STABLE_PAYLOAD_KEYS = (
+    "schema_version",
+    "owner_user_id",
+    "workspace_id",
+    "scope_candidates",
+    "allowed_scopes",
+    "existing_knowledge_candidates",
+    "existing_card_candidates",
+    "artifact_candidates",
+    "prior_observations",
+)
+
+
+def _cache_ordered_user_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Place stable owner/workspace catalogs before per-call dynamic slices."""
+
+    ordered: dict[str, Any] = {}
+    for key in _USER_STABLE_PAYLOAD_KEYS:
+        if key in payload:
+            ordered[key] = payload[key]
+    for key, value in payload.items():
+        if key not in ordered and key != "operation_id":
+            ordered[key] = value
+    if "operation_id" in payload:
+        ordered["operation_id"] = payload["operation_id"]
+    return ordered
+
+
 def user_distillation_messages(
     task: str,
     payload: dict[str, Any],
     schema: dict[str, Any],
 ) -> list[dict[str, str]]:
-    task_contract: dict[str, Any] = {}
+    del schema
+    static_contract: dict[str, Any] = {"privacy_rules": _USER_PRIVACY_RULES}
+    dynamic_contract: dict[str, Any] = {}
     if task == "user_work_knowledge_admission_batch.v1":
-        task_contract = {
-            "one_window_per_input_projection": True,
-            "anchors_are_sparse_person_knowledge_candidates": True,
-            "allowed_anchor_statuses": [
-                "admitted_work_candidate",
-                "unbound_work_candidate",
-            ],
-            "omit_negative_anchors": True,
-            "omitted_anchor_engine_disposition": "rejected",
-        }
+        static_contract["task_contract"] = _USER_ADMISSION_STATIC_CONTRACT
     elif task == "user_knowledge_deep_extraction.v1":
-        task_contract = {
-            "existing_card_identity": (
-                "同一知识必须复制候选 candidate_anchor 并填写其 card_ref_id；"
-                "不同知识 existing_card_ref_id 留空"
-            ),
-            "relation_refs_are_optional": True,
-            "allowed_relation_target_refs": [
-                str(item.get("card_ref_id", ""))
-                for item in payload.get("existing_card_candidates", [])
-                if isinstance(item, dict) and item.get("card_ref_id")
-            ],
-            "unlisted_relation_targets_must_be_omitted": True,
-        }
-    system_prompt = {
+        static_contract["task_contract"] = _USER_DEEP_STATIC_CONTRACT
+        dynamic_contract["allowed_relation_target_refs"] = [
+            str(item.get("card_ref_id", ""))
+            for item in payload.get("existing_card_candidates", [])
+            if isinstance(item, dict) and item.get("card_ref_id")
+        ]
+    base_system = {
         "triage_owner_work_knowledge_history.v1": USER_HISTORY_TRIAGE_SYSTEM_PROMPT,
         "user_work_knowledge_admission_batch.v1": USER_ADMISSION_SYSTEM_PROMPT,
         "user_knowledge_deep_extraction.v1": USER_DEEP_SYSTEM_PROMPT,
         "explicit_owner_knowledge_draft.v1": USER_OWNER_DRAFT_SYSTEM_PROMPT,
-    }[task]
+    }.get(task, USER_ADMISSION_SYSTEM_PROMPT)
+    system_prompt = compose_cached_system_prompt(base_system, static_contract)
+    user_envelope: dict[str, Any] = {
+        "task": task,
+        "output_schema_enforced_by_provider": True,
+        "payload": _cache_ordered_user_payload(payload),
+    }
+    if dynamic_contract:
+        user_envelope["task_contract"] = dynamic_contract
     return [
         {
             "role": "system",
@@ -425,22 +531,7 @@ def user_distillation_messages(
         },
         {
             "role": "user",
-            "content": json.dumps(
-                {
-                    "task": task,
-                    "output_schema_enforced_by_provider": True,
-                    "privacy_rules": {
-                        "raw_chat_must_not_be_repeated": True,
-                        "no_profile_or_performance_inference": True,
-                        "scope_refs_must_come_from_candidates": True,
-                        "artifact_refs_must_come_from_candidates": True,
-                    },
-                    "task_contract": task_contract,
-                    "payload": payload,
-                },
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ),
+            "content": compact_json(user_envelope),
         },
     ]
 

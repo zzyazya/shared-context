@@ -169,7 +169,9 @@ def test_host_cleanup_is_separate_from_local_reset_and_requires_exact_confirmati
     (home / "member.env").write_text("test-private-key")
     data = registration(root)
     preview = broker_host.control_host("cleanup-preview", data)
-    assert preview["scope"] == "central" and preview["targets"] == [str(team)]
+    assert preview["scope"] == "central"
+    assert {str(team), str(home / "workspaces.json")} <= set(preview["targets"])
+    assert str(home / "member.env") not in preview["targets"]
     unconfirmed = broker_host.control_host("cleanup", data, {})
     assert unconfirmed["status"] == "blocked"
     assert (team / "shared-resource.txt").exists()

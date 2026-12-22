@@ -8,6 +8,8 @@ const storageKey = live ? 'sc-live' : 'sc-demo'
 let viewer = ''
 let currentQuery = ''
 let liveProject
+let refreshing = false
+let lastUpdated = 0
 const escapeText = text => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
   .replaceAll('"', '&quot;').replaceAll("'", '&#39;')
 const parseView = text => JSON.parse(text, (key, value) => typeof value === 'string' ? escapeText(value) : value)
@@ -24,7 +26,7 @@ const intentTypes = {
 }
 const feedbackFilters = { all: '全部', unread: '未读', ...Object.fromEntries(Object.entries(intentTypes).map(([key, info]) => [key, info.label])) }
 const materialLabels = { image: '图片', video: '视频', document: '网页' }
-const counts = { work: '工作项', designs: '设计方案', docs: '项目知识', methods: '个人蒸馏' }
+const counts = { work: '工作项', designs: live ? '设计主题' : '设计方案', docs: '项目知识', methods: '个人蒸馏' }
 const knowledgeTypes = {
   project_skill: { label: 'Skill', icon: 'skill' },
   project_rule: { label: 'Rules', icon: 'rules' },
@@ -46,6 +48,19 @@ const kinds = Object.keys(counts)
 const colors = ['violet', 'blue', 'amber', 'teal', 'rose']
 const statuses = ['进行中', '已阻塞', '待验证', '待开始', '已完成']
 const byKind = kind => project.items.filter(item => item.kind === kind)
+function designGroups(items) {
+  const groups = new Map()
+  for (const item of items) {
+    const id = item.design_group || item.id
+    const group = groups.get(id) || []
+    group.push(item)
+    groups.set(id, group)
+  }
+  return [...groups.values()].map(rows => {
+    const main = rows.find(row => row.snapshot) || rows[0]
+    return {...main, editions: rows}
+  })
+}
 const member = id => project.members.find(person => person.id === id)
 const group = id => project.groups.find(module => module.id === id)
 const groupItems = id => project.items.filter(item => item.group === id)
@@ -61,6 +76,8 @@ let bookmarks = new Set()
 let toastTimer
 let lastView = ''
 let currentItem
+let currentDocument
+let showingChanges = false
 let originalRequest
 let mailbox = null
 let inboxLoading = false
@@ -172,9 +189,11 @@ function frame(content) {
         ${navSection('团队空间', ['methods', 'activity', 'saved'])}
       </nav>
       <div class="sidebar-footer">
+        <button data-action="brief" title="模块接手简报">${icon('docs')}<span>模块简报</span></button>
+        ${live ? '<button data-action="diagnostics" title="系统诊断与成本"><span>系统诊断</span></button>' : ''}
         ${live ? '<button data-action="logout">退出登录</button>' : ''}
         <button data-action="help" title="使用帮助">${icon('help')}<span>使用帮助</span></button>
-        <div class="demo-label"><i></i><span>${live ? '中央服 · 只读' : '演示环境 · 只读'}</span></div>
+        <div class="demo-label"><i></i><span>${live ? '中央服 · 闭环治理' : '演示环境 · 只读'}</span></div>
       </div>
     </aside>
     <div class="workspace">
@@ -182,6 +201,8 @@ function frame(content) {
         <button class="square" data-action="nav" aria-label="切换侧栏">${icon('panel', 19)}</button>
         <div class="breadcrumbs"><a href="${pageLink('home')}">${project.name}</a>${icon('right', 14)}<b>${labels[page]}</b></div>
         <button class="search" data-action="search" aria-label="搜索当前项目">${icon('search')}<span>搜索工作项、知识、成员…</span><kbd>Ctrl K</kbd></button>
+        ${live ? `<button class="square refresh" data-action="refresh-project" aria-label="刷新项目数据"
+          title="刷新项目数据 · 上次获取 ${new Date(lastUpdated).toLocaleTimeString()}" ${refreshing ? 'disabled' : ''}>${icon('refresh', 18)}</button>` : ''}
         <button class="square bell ${pending().length ? 'has-news' : ''}" data-action="news" aria-label="通知，${pending().length} 条未读事项">${icon('bell', 20)}</button>
         <a class="profile" href="${detailLink(project.members[0])}" title="当前成员">${avatar(project.members[0], 32)}<span>${project.members[0].title}</span></a>
       </header>
@@ -192,7 +213,10 @@ function frame(content) {
 function hero() {
   if (live) return `<section class="hero"><h1>${project.name}</h1><p class="milestone">
     ${project.governance === 'public' ? '公共项目' : '私有治理项目'} · 当前授权视图</p>
-    <a href="${pageLink('members')}" class="people">${icon('users')}查看相关成员 ${icon('right', 14)}</a></section>`
+    <div class="hero-actions">
+      <a href="${pageLink('members')}" class="people">${icon('users')}查看相关成员 ${icon('right', 14)}</a>
+      <button class="people brief-btn" data-action="brief">${icon('docs')}模块接手简报 ${icon('right', 14)}</button>
+    </div></section>`
   return `<section class="hero ${project.id}">
     <div class="hero-title"><h1>${project.name}</h1><span class="live"><i></i>进行中</span></div>
     <div class="milestone"><span>${icon('flag', 16)}${project.milestone}</span><em></em><span>${icon('calendar', 16)}${project.dates}</span></div>
@@ -220,7 +244,7 @@ function sparkline(items, kind) {
 
 function metrics() {
   return `<div class="metrics">${kinds.map((kind, index) => {
-    const items = byKind(kind)
+    const items = live && kind === 'designs' ? designGroups(byKind(kind)) : byKind(kind)
     const latest = items.filter(item => item.date >= '2026-12-12').length
     return `<a class="card metric ${colors[index]}" href="${pageLink(kind)}">
       <div class="metric-label"><span class="glyph">${icon(kind, 18)}</span>${counts[kind]}</div>
@@ -282,6 +306,8 @@ function badge(item) {
     return `<span class="knowledge-type ${item.intent_type}">${icon(type.icon, 15)}${type.label}</span>`
   }
   if (item.status) return `<span class="badge status-${statuses.indexOf(item.status)}">${item.status}</span>`
+  if (item.editions?.length > 1) return `<span class="badge blue">设计主题</span>`
+  if (live && item.kind === 'designs') return `<span class="badge blue">${item.resource_type === 'design_evolution' ? '演进记录' : '设计方案'}</span>`
   if (libraries[item.kind]) {
     const type = knowledgeType(item)
     const { label, icon: symbol } = typeInfo(item)
@@ -311,11 +337,18 @@ function groupSelect() {
   </select>`
 }
 
+const inboxStatuses = { pending: '待处理', acknowledged: '已确认', resolved: '已解决' }
+
+function inboxStatusBadge(item) {
+  const st = item.recipient_status || 'pending'
+  return `<span class="inbox-status status-${st}">${inboxStatuses[st] || '待处理'}</span>`
+}
+
 function itemCard(item) {
   if (item.kind === 'feedback') {
     const sender = senderOf(item)
     return `<a class="card knowledge-card feedback-card" href="${detailLink(item)}">
-      <div class="knowledge-top">${badge(item)}<span>${item.context || group(item.group).name}</span></div>
+      <div class="knowledge-top">${badge(item)}${live ? inboxStatusBadge(item) : `<span>${item.context || group(item.group).name}</span>`}</div>
       <h2>${unread(item) ? '<i class="unread-dot" aria-label="未读"></i>' : ''}${item.title}</h2>
       <p>${item.text}</p>
       ${item.material_kinds?.length ? `<div class="material-kinds">${item.material_kinds.map(kind =>
@@ -332,8 +365,12 @@ function itemCard(item) {
     : item.kind === 'docs' && item.extra ? `<span class="availability">${item.extra === '摘要' ? '仅摘要' : '来源离线'}</span>`
       : item.source_format ? `<span class="source-hint">${icon('docs', 14)}可读原文</span>` : ''
   const compact = item.kind === 'work' || page === 'activity'
-  return `<a class="card knowledge-card ${compact ? 'compact-card' : ''}" href="${detailLink(item)}">
-    <div class="knowledge-top">${badge(item)}<span>${item.context || icon(module.icon, 15) + module.name}</span></div>
+  const context = item.editions?.length > 1
+    ? [item.editions.filter(row => row.snapshot).length + ' 条演进', item.editions.filter(row => !row.snapshot).length + ' 份方案'].join(' · ')
+    : item.documents?.length ? `${item.documents.length} 份${item.snapshot ? '历史引用' : '关联文档'}`
+      : item.filename || item.context || icon(module.icon, 15) + module.name
+  return `<a class="card knowledge-card ${compact ? 'compact-card' : ''}" href="${detailLink(item)}${item.snapshot ? '&view=changes' : ''}">
+    <div class="knowledge-top">${badge(item)}<span>${context}</span></div>
     <h2>${item.title}</h2>${!compact || (item.status === '已阻塞' && page !== 'activity') ? `<p>${item.text}</p>` : ''}
     <div class="knowledge-footer">
       <span>${avatar(author, 24)}${author.title}${page === 'activity' ? ' ' + item.action : ''}</span>
@@ -447,6 +484,10 @@ function listing() {
     content = cardGrid(project.members)
   } else if (page === 'activity') {
     content = cardGrid(recent(), '暂无可见动态。')
+  } else if (live && page === 'designs') {
+    const rows = byKind('designs')
+    const groups = designGroups(rows)
+    content = `<div class="knowledge-filters"><b>${groups.length} 个设计主题 · ${rows.filter(row => row.snapshot).length} 条演进 · ${rows.filter(row => !row.snapshot).length} 份方案</b></div>${cardGrid(groups, '当前项目暂无可见的设计记录。')}`
   } else if (page === 'saved') {
     const items = records().filter(item => bookmarks.has(item.id))
     content = cardGrid(items, '在详情页点击收藏图标，即可在此浏览器中快速访问。')
@@ -474,10 +515,81 @@ function readerTabs(item, original) {
   if (!item.source_format) return ''
   const format = {article: '分节文档', table: '表格', text: '纯文本', handoff: '交接记录'}[item.source_format]
   return `<nav class="reader-tabs" aria-label="阅读内容">
-    <a href="${detailLink(item)}" ${original ? '' : 'aria-current="page"'}>摘要</a>
+    ${item.snapshot ? `<a href="${detailLink(item)}&view=changes" ${showingChanges ? 'aria-current="page"' : ''}>变更脉络</a>` : ''}
+    <a href="${detailLink(item)}" ${original || showingChanges ? '' : 'aria-current="page"'}>摘要</a>
     <a href="${detailLink(item, true)}" ${original ? 'aria-current="page"' : ''}>${icon('docs', 16)}查看原文${item.material_kinds?.length ? ` · ${item.material_kinds.length} 份材料` : ''}</a>
     <span>${format} · ${live ? '中央服' : '样例'}</span>
   </nav>`
+}
+
+function designDocuments(item) {
+  if (!item.snapshot || !item.design_group) return documentSection(item)
+  const current = byKind('designs').filter(row => !row.snapshot && row.design_group === item.design_group)
+  const sections = [documentSection(item), ...current.map(documentSection)].join('')
+  if (sections) return sections
+  const related = byKind('designs').find(row => row.id === item.related_plan_id)
+  if (related) {
+    return `<p>此版本没有历史引用。以下方案与该记录有相同别名，可供对照。</p>
+      <a class="handbook-link" href="${detailLink(related)}">${related.title} ${icon('right', 14)}</a>`
+  }
+  return current.length ? '<p>可从上方的方案页签查看当前文档。</p>' : '<p>此版本暂未关联可见文档。</p>'
+}
+
+function documentSection(item) {
+  if (!item.documents?.length) return ''
+  const heading = item.snapshot ? '演进记录中的历史引用' : '当前方案的关联文档'
+  return `<section class="design-documents"><h3>${heading} · ${item.documents.length}</h3>
+    ${item.documents.map(doc => `<details>
+      <summary>${doc.title}${doc.filename ? ` · ${doc.filename}` : ''}</summary>
+      ${doc.text ? `<p>${doc.text}</p>` : ''}
+      ${doc.id ? `<a class="handbook-link" href="${detailLink(item)}&document=${doc.id}">${item.snapshot ? '读取引用版本' : '查看原文'} ${icon('right', 14)}</a>`
+        : `<p>${item.snapshot ? '这份引用缺少版本信息，无法核对原文。' : '当前仅提供摘要。'}</p>`}
+    </details>`).join('')}
+    ${item.documents_truncated ? '<p>中央服仅返回了部分关联文档。</p>' : ''}</section>`
+}
+
+function designEditions(item) {
+  if (!item.design_group) return ''
+  const siblings = byKind('designs').filter(row => row.design_group === item.design_group)
+  if (siblings.length < 2) return ''
+  return `<nav class="design-editions" aria-label="同一主题的演进与方案">${siblings
+    .sort((left, right) => Number(right.snapshot) - Number(left.snapshot))
+    .map(row => `<a href="${detailLink(row)}${row.snapshot ? '&view=changes' : ''}" ${row.id === item.id ? 'aria-current="page"' : ''}>
+      ${icon(row.snapshot ? 'designs' : 'docs', 15)}${row.snapshot ? '演进记录' : row.filename || row.title}
+    </a>`).join('')}</nav>`
+}
+
+function curationBar(item) {
+  if (!live) return ''
+  if (item.kind === 'feedback') {
+    const st = item.recipient_status || 'pending'
+    return `<div class="curation-bar">
+      <span class="curation-label">跟进状态：${inboxStatusBadge(item)}</span>
+      <button class="pill-btn ${st === 'acknowledged' ? 'active' : ''}" data-action="inbox-ack">✓ 确认接收</button>
+      <button class="pill-btn ${st === 'resolved' ? 'active' : ''}" data-action="inbox-resolve">✔ 标记已解决</button>
+      <button class="pill-btn accent" data-action="copy-codex">复制 Codex 启动指令</button>
+    </div>`
+  }
+  if (item.kind === 'methods' && item.is_owner) {
+    return `<div class="curation-bar">
+      <span class="curation-label">本人卡片治理：</span>
+      ${item.inferred ? '<button class="pill-btn accent" data-action="method-confirm">✓ 确认正式卡片</button>' : '<span class="inbox-status status-resolved">已本人确认</span>'}
+      <button class="pill-btn danger" data-action="method-revoke">撤回团队共享</button>
+    </div>`
+  }
+  if ((item.kind === 'docs' || item.kind === 'designs') && item.resource_id) {
+    const fb = item.feedback || {}
+    const v = fb.viewer_vote || ''
+    return `<div class="curation-bar">
+      <button class="pill-btn ${v === 'helpful' ? 'active' : ''}" data-action="vote" data-vote="helpful">👍 有用 <b>${fb.helpful || 0}</b></button>
+      <button class="pill-btn ${v === 'outdated' ? 'active' : ''}" data-action="vote" data-vote="outdated">⚠️ 过时 <b>${fb.outdated || 0}</b></button>
+      <button class="pill-btn ${v === 'inaccurate' ? 'active' : ''}" data-action="vote" data-vote="inaccurate">👎 不准确 <b>${fb.inaccurate || 0}</b></button>
+      ${item.can_curate ? `<span class="curation-sep"></span>
+        <button class="pill-btn ${fb.archived ? 'active' : ''}" data-action="toggle-archive">${fb.archived ? '恢复展示' : '归档'}</button>
+        <button class="pill-btn" data-action="edit-summary">编辑摘要</button>` : ''}
+    </div>`
+  }
+  return ''
 }
 
 function detail(item, original) {
@@ -489,6 +601,7 @@ function detail(item, original) {
     const type = intentTypes[item.intent_type]
     body = `${badge(item)}<h1>${item.title}</h1>
       <div class="meta">${avatar(person, 25)}${person.title} 同步给我 · ${module?.name || project.name} · ${item.date}</div>
+      ${live ? curationBar(item) : '<div class="curation-bar"><button class="pill-btn accent" data-action="copy-codex">复制 Codex 启动指令</button></div>'}
       ${readerTabs(item, original)}
       <section class="next-action"><h3>需要我跟进</h3><p>${item.next_action}</p></section>`
     body += original ? '<div id="source" aria-live="polite">正在读取原文…</div>'
@@ -502,6 +615,7 @@ function detail(item, original) {
     const info = typeInfo(item)
     body = `${badge(item)}<h1>${item.title}</h1>
       <div class="meta"><a href="${detailLink(person)}">${avatar(person, 25)}${person.title}</a> · ${item.context} · ${item.date}</div>
+      ${curationBar(item)}
       <p class="provenance ${item.inferred ? 'inferred' : ''}">${item.inferred ? '系统推断，使用前建议向本人确认。' : '本人确认'}</p>
       <h3>${info.prompt}</h3><p>${item.text}</p>
       ${item.advice ? `<h3>${live ? '个人经验' : info.action}</h3><p>${item.advice}</p>` : ''}
@@ -509,13 +623,20 @@ function detail(item, original) {
       <a class="handbook-link" href="${pageLink('methods', 'owner=' + person.id)}">${icon('methods')}查看${person.title}的个人蒸馏 ${icon('right', 15)}</a>`
     related = byKind('methods').filter(record => record.owner === person.id && record.id !== item.id)
   } else {
-    body = `${badge(item)}<h1>${item.title}</h1>
-      <div class="meta"><a href="${detailLink(person)}">${avatar(person, 25)}${person.title}</a> · ${item.context || module.name} · ${item.date}</div>`
-    body += readerTabs(item, original)
-    if (original) {
+    body = `${badge(item)}${item.feedback?.archived ? '<span class="inbox-status status-archived">已归档</span>' : ''}<h1>${item.title}</h1>
+      <div class="meta"><a href="${detailLink(person)}">${avatar(person, 25)}${person.title}</a> · ${item.context || module.name} · ${item.date}</div>
+      ${curationBar(item)}`
+    body += designEditions(item)
+    if (currentDocument) {
+      body += `<a class="handbook-link" href="${detailLink(item)}">返回方案摘要</a>
+        <h3>${currentDocument.title}${currentDocument.filename ? ` · ${currentDocument.filename}` : ''}</h3>`
+    } else body += readerTabs(item, original)
+    if (original || currentDocument || showingChanges) {
       body += '<div id="source" aria-live="polite">正在读取原文…</div>'
+      if (showingChanges) body += designDocuments(item)
     } else if (live) {
       body += `<h3>${item.status || '内容摘要'}</h3><p>${item.text || '暂无摘要'}</p>`
+      body += designDocuments(item)
       if (item.blocker) body += `<h3>报告的阻塞</h3><p>${item.blocker}</p>`
     } else if (item.kind === 'work') {
       const summary = {
@@ -594,6 +715,44 @@ function materialCard(material) {
   return card
 }
 
+function renderChanges(output, source, append) {
+  const sections = source.outline || []
+  const history = source.content.split(/^##\s+演进过程[ \t]*\r?$/m)[1]?.trim()
+  if (!sections.length) {
+    append(output, 'p', '此版本尚未按主题整理，以下保留原文中的段落顺序。').className = 'notice'
+    append(output, 'pre', history || source.content)
+    return
+  }
+  const paragraphs = history?.split(/\n\s*\n/) || []
+  const nav = append(output, 'nav')
+  nav.className = 'change-topics'
+  nav.setAttribute('aria-label', '按职责查看变更')
+  const panel = append(output, 'section')
+  panel.className = 'change-list'
+  function select(section, button) {
+    for (const tab of nav.children) tab.setAttribute('aria-pressed', String(tab === button))
+    panel.replaceChildren()
+    const origin = section.changes.some(entry => entry.paragraphs.length) ? '按本版原文人工整理，可展开核对依据。' : ''
+    append(panel, 'p', `${origin}箭头表示方案变化，各项之间不表示时间先后。`).className = 'change-note'
+    for (const entry of section.changes) {
+      const block = append(panel, 'section')
+      append(block, 'h3', entry.title)
+      append(block, 'p', entry.change).className = 'change-decision'
+      append(block, 'p', entry.reason)
+      if (!entry.paragraphs.length) continue
+      const evidence = append(block, 'details')
+      append(evidence, 'summary', `查看依据 · 演进过程第 ${entry.paragraphs.join('、')} 段`)
+      for (const number of entry.paragraphs) append(evidence, 'p', paragraphs[number - 1])
+    }
+  }
+  for (const section of sections) {
+    const button = append(nav, 'button', section.title)
+    append(button, 'span', String(section.changes.length))
+    button.onclick = () => select(section, button)
+  }
+  select(sections[0], nav.firstElementChild)
+}
+
 async function readOriginal(item) {
   const target = shell.querySelector('#source')
   if (!target) return
@@ -603,7 +762,7 @@ async function readOriginal(item) {
   const timeout = setTimeout(() => request.abort(), 10000)
   try {
     const operation = live && item.kind === 'feedback' ? 'handoff' : 'source'
-    const response = await fetch(`${api}/${operation}/${project.id}/${item.id}`, { signal: request.signal })
+    const response = await fetch(`${api}/${operation}/${project.id}/${currentDocument?.id || item.id}`, { signal: request.signal })
     if (live && response.status === 401) return endSession()
     if (!response.ok) {
       if (live) {
@@ -622,7 +781,9 @@ async function readOriginal(item) {
       parent.append(node)
       return node
     }
-    if (source.format === 'article' || source.format === 'handoff') {
+    if (showingChanges) {
+      renderChanges(output, source, append)
+    } else if (source.format === 'article' || source.format === 'handoff') {
       if (source.materials?.length) {
         const gallery = append(output, 'div')
         gallery.className = 'materials'
@@ -715,8 +876,12 @@ function render() {
   if (!/^[1-9]\d{0,6}$/.test(params.get('p'))) params.delete('p')
   const item = records().find(entry => entry.id === params.get('item'))
   const original = item?.source_format && params.get('view') === 'source'
+  const documentId = params.get('document')
+  currentDocument = item?.documents?.find(doc => doc.id && doc.id === documentId)
+  showingChanges = Boolean(item?.snapshot && !currentDocument && params.get('view') === 'changes')
   params.delete('item')
   params.delete('view')
+  params.delete('document')
   currentItem = item
   if (item?.kind === 'feedback') markRead([item])
   try {
@@ -731,7 +896,9 @@ function render() {
     const warnings = project.warnings.filter(message =>
       page === 'home' || (page === 'methods' && message.includes('成员')) ||
       (page === 'work' && /任务|进度/.test(message)) ||
-      (['docs', 'designs'].includes(page) && /资料|工作区/.test(message)))
+      (['docs', 'designs'].includes(page) && /资料|工作区/.test(message)) ||
+      (page === 'docs' && message.includes('项目知识')) ||
+      (page === 'designs' && message.includes('设计演进')))
     if (warnings.length) content = `<div class="central-warning">${warnings.join(' · ')}</div>` + content
     if (currentQuery) content = `<div class="central-warning">中央搜索「${escapeText(currentQuery)}」 <a href="/${pageLink(page)}">清除搜索</a></div>` + content
   }
@@ -745,7 +912,7 @@ function render() {
   const view = pageLink(page, params.toString())
   window.scrollTo(0, item ? 0 : positions.get(view) || 0)
   lastView = view
-  if (original) readOriginal(item)
+  if (original || currentDocument || showingChanges) readOriginal(item)
 }
 
 function closeDialog() {
@@ -802,6 +969,249 @@ function notifications() {
     ${links}<h3>最近动态</h3>${activity(recent().slice(0, 3))}<a href="${pageLink('activity')}">查看全部动态</a></div>`)
 }
 
+async function copyText(text, successMessage = '已复制到剪贴板') {
+  try {
+    await navigator.clipboard.writeText(text)
+    notify(successMessage)
+  } catch {
+    const area = document.createElement('textarea')
+    area.value = text
+    area.className = 'copy-field'
+    shell.querySelector('.copy-field')?.remove()
+    ;(overlay.open ? overlay : shell.querySelector('article') || shell).prepend(area)
+    area.select()
+    if (document.execCommand('copy')) {
+      area.remove()
+      notify(successMessage)
+    } else notify('请按 Ctrl+C 复制已选内容')
+  }
+}
+
+async function copyCodexPrompt() {
+  if (!currentItem) return
+  const unescape = s => {
+    const el = document.createElement('textarea')
+    el.innerHTML = s || ''
+    return el.value
+  }
+  const title = unescape(currentItem.title)
+  const nextAction = unescape(currentItem.next_action || currentItem.text)
+  const prompt = [
+    `请帮我处理同事同步过来的工作交接（项目：${unescape(project.name)}）：`,
+    `- 交接标题：${title}`,
+    `- 交接 ID：${currentItem.id}`,
+    `- 需要跟进：${nextAction}`,
+    `请先调用 inbox_work_intents(action="read", handoff_id="${currentItem.id}") 读取完整上下文与证据材料，再结合项目规则和设计演进给出执行方案。`,
+  ].join('\n')
+  await copyText(prompt, '已复制 Codex 启动指令')
+}
+
+async function updateInboxStatus(status) {
+  if (!live || !currentItem) return
+  const res = await sessionRequest('inbox/ack', { handoff_id: currentItem.id, status })
+  if (res.status === 401) return endSession()
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok) return notify(body.error || '更新状态失败')
+  currentItem.recipient_status = status
+  render()
+  notify(status === 'resolved' ? '已标记为已解决' : '已确认接收')
+}
+
+async function submitVote(vote) {
+  if (!live || !currentItem) return
+  const current = currentItem.feedback?.viewer_vote || ''
+  const nextVote = current === vote ? '' : vote
+  const res = await sessionRequest('feedback', {
+    project_id: project.id,
+    item_id: currentItem.id,
+    resource_id: currentItem.resource_id || '',
+    vote: nextVote,
+  })
+  if (res.status === 401) return endSession()
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok) return notify(body.error || '反馈提交失败')
+  currentItem.feedback = body.signals || currentItem.feedback
+  render()
+  notify(nextVote ? '已记录质量反馈（将影响混合搜索排序）' : '已取消反馈')
+}
+
+async function toggleArchive() {
+  if (!live || !currentItem) return
+  const archived = Boolean(currentItem.feedback?.archived)
+  const res = await sessionRequest('design/action', {
+    project_id: project.id,
+    item_id: currentItem.id,
+    resource_id: currentItem.resource_id || '',
+    action: archived ? 'unarchive' : 'archive',
+  })
+  if (res.status === 401) return endSession()
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok) return notify(body.error || '操作无权限或失败')
+  currentItem.feedback = body.signals || currentItem.feedback
+  render()
+  notify(archived ? '已恢复展示' : '已归档（搜索将自动降权）')
+}
+
+async function editSummary() {
+  if (!live || !currentItem) return
+  const next = window.prompt('输入新的展示摘要（留空则恢复原始摘要）：', currentItem.text || '')
+  if (next === null) return
+  const res = await sessionRequest('design/action', {
+    project_id: project.id,
+    item_id: currentItem.id,
+    resource_id: currentItem.resource_id || '',
+    action: 'edit_summary',
+    summary: next,
+  })
+  if (res.status === 401) return endSession()
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok) return notify(body.error || '摘要更新失败')
+  currentItem.text = escapeText(next.trim() || currentItem.text)
+  currentItem.feedback = body.signals || currentItem.feedback
+  render()
+  notify('摘要已更新')
+}
+
+async function runMethodAction(action) {
+  if (!live || !currentItem) return
+  if (action === 'revoke' && !window.confirm('确认撤回此卡片的团队共享吗？撤回后同事将无法检索到它。')) return
+  const res = await sessionRequest('methods/action', {
+    project_id: project.id,
+    item_id: currentItem.id,
+    canonical_resource_id: currentItem.canonical_resource_id || '',
+    action,
+  })
+  if (res.status === 401) return endSession()
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok) return notify(body.error || '卡片治理操作失败')
+  if (action === 'confirm') {
+    currentItem.inferred = false
+    currentItem.confirmation_state = 'owner_confirmed'
+    render()
+    notify('已确认为本人正式方法卡片')
+  } else {
+    notify('已撤回团队共享，正在刷新项目数据…')
+    location.hash = pageLink('methods')
+    await refreshProject(true)
+  }
+}
+
+async function showBrief() {
+  showDialog(`模块接手简报 · ${project.name}`, `<div class="brief-panel">
+    <div class="search-input">${icon('docs')}<input id="brief-topic" type="search" placeholder="输入模块名或主题关键词（留空生成全项目简报）…">
+      <button class="central-query" id="brief-run">生成简报</button></div>
+    <div id="brief-body"><p class="notice">正在聚合规则、设计演进、阻塞项与同事共享方法…</p></div>
+  </div>`, 'search-dialog')
+  const input = overlay.querySelector('#brief-topic')
+  const body = overlay.querySelector('#brief-body')
+  const run = async () => {
+    const topic = input.value.trim()
+    body.innerHTML = '<p class="notice">正在生成…</p>'
+    try {
+      let markdown = ''
+      if (live) {
+        const res = await fetch(`${api}/brief?project=${encodeURIComponent(project.id)}&module=${encodeURIComponent(topic)}`, {cache: 'no-store'})
+        if (res.status === 401) return endSession()
+        if (!res.ok) throw Error('brief_failed')
+        const data = await res.json()
+        markdown = data.brief_markdown || ''
+      } else {
+        const kw = topic.toLowerCase()
+        const match = item => !kw || [item.title, item.text, item.context].join(' ').toLowerCase().includes(kw)
+        const lines = [`# 模块接手简报：${project.name}${topic ? ' · ' + topic : ''}`, '']
+        for (const [k, label] of [['docs', '核心规则'], ['designs', '设计演进'], ['work', '工作与阻塞'], ['methods', '同事方法']]) {
+          lines.push(`## ${label}`)
+          const hits = byKind(k).filter(match).slice(0, 5)
+          lines.push(...(hits.length ? hits.map(r => `- **${r.title}** — ${r.text || ''}`) : ['- （暂无匹配）']), '')
+        }
+        markdown = lines.join('\n')
+      }
+      body.replaceChildren()
+      const bar = document.createElement('div')
+      bar.className = 'curation-bar'
+      const copyBtn = document.createElement('button')
+      copyBtn.className = 'pill-btn accent'
+      copyBtn.textContent = '复制简报给 Agent'
+      copyBtn.onclick = () => copyText(markdown, '已复制模块接手简报')
+      bar.append(copyBtn)
+      const pre = document.createElement('pre')
+      pre.className = 'brief-pre'
+      pre.textContent = markdown
+      body.append(bar, pre)
+    } catch {
+      body.innerHTML = '<p class="notice">暂时无法生成简报，请稍后重试。</p>'
+    }
+  }
+  overlay.querySelector('#brief-run').onclick = run
+  input.addEventListener('keydown', e => { if (e.key === 'Enter') run() })
+  run()
+}
+
+async function showDiagnostics() {
+  if (!live) return
+  showDialog('系统诊断与成本面板', '<div class="diag-panel"><p class="notice">正在获取中央服诊断与遥测数据…</p></div>', 'search-dialog')
+  const panel = overlay.querySelector('.diag-panel')
+  try {
+    const res = await fetch(`${api}/diagnostics`, {cache: 'no-store'})
+    if (res.status === 401) return endSession()
+    if (!res.ok) throw Error('diag_failed')
+    const d = await res.json()
+    const llm = d.llm_usage || {}
+    const flags = d.optimization_flags || {}
+    const fb = d.feedback_stats || {}
+    const count = value => Number(value || 0).toLocaleString('zh-CN')
+    const hitRate = row => row.prompt_tokens ? `${(100 * row.prompt_cache_hit_tokens / row.prompt_tokens).toFixed(1)}%` : '—'
+    const usageTable = (title, entries) => !entries.length ? '' : `
+      <details class="diag-usage" open><summary>${title}</summary><div><table>
+        <thead><tr><th>来源</th><th>调用</th><th>失败</th><th>命中</th><th>未命中</th><th>输出</th><th>命中率</th></tr></thead>
+        <tbody>${entries.map(([name, row]) => `<tr><td>${escapeText(name)}</td><td>${count(row.calls)}</td>
+          <td>${count(row.error_calls)}</td><td>${count(row.prompt_cache_hit_tokens)}</td>
+          <td>${count(row.prompt_cache_miss_tokens)}</td><td>${count(row.completion_tokens)}</td><td>${hitRate(row)}</td></tr>`).join('')}</tbody>
+      </table></div></details>`
+    const taskNames = {
+      central_classify_resources_batch: '资料批量分类', central_classify_resource: '资料分类',
+      central_user_knowledge: '个人卡片审核', central_design_canonical: '设计合并',
+      central_design_canonical_patch: '设计增量合并', central_search_rerank: '搜索重排',
+      central_design_search: '设计搜索', admit_persistent_design_objects: '设计准入',
+      maintain_bound_design_notes: '设计笔记', batch_classify_and_group_agent_modified_design_artifacts: '设计文档分类',
+      triage_design_history_windows: '设计预筛', 'triage_multi_route_history_windows.v1': '联合预筛',
+      'triage_owner_work_knowledge_history.v1': '个人预筛', 'user_knowledge_deep_extraction.v1': '个人深度抽取',
+      'user_work_knowledge_admission_batch.v1': '个人准入',
+    }
+    const tasks = (llm.tasks || []).map(row => [
+      `${row.side === 'central' ? '中央' : '本机'} · ${taskNames[row.task] || row.task} · ${row.model}`, row,
+    ])
+    const hours = Object.entries(llm.hours || {}).map(([hour, row]) => [`${hour.slice(11, 13)} 时`, row])
+    panel.innerHTML = `
+      <div class="diag-grid">
+        <div class="diag-card"><span>活跃项目</span><strong>${d.broker?.active_projects ?? 0}</strong></div>
+        <div class="diag-card"><span>今日模型调用</span><strong>${count(llm.calls)}</strong></div>
+        <div class="diag-card"><span>已计量 Tokens</span><strong>${count(llm.total_tokens)}</strong></div>
+        <div class="diag-card"><span>输入缓存命中率</span><strong>${hitRate(llm)}</strong></div>
+      </div>
+      <p>${escapeText(llm.since || '')} · ${llm.include_plugin ? '中央服和本机插件' : '中央服'} · 按服务端时间统计，保留 30 天。其他电脑的插件用量不在此表内。</p>
+      ${llm.status === 'unavailable' ? '<p class="notice">用量账本暂不可读，请稍后重试。</p>' : ''}
+      ${llm.status === 'empty' ? '<p>今日尚无新记录。升级前的调用未计入。</p>' : ''}
+      ${llm.unknown_usage_calls ? `<p class="notice">${count(llm.unknown_usage_calls)} 次调用未返回 Token 用量，实际费用请核对服务商账单。</p>` : ''}
+      ${usageTable('按小时查看', hours)}
+      ${usageTable('按任务和模型查看', tasks)}
+      <h3>质量反馈闭环统计</h3>
+      <p>总反馈 ${fb.votes ?? 0} 条（有用 ${fb.helpful ?? 0} · 过时 ${fb.outdated ?? 0} · 不准确 ${fb.inaccurate ?? 0} · 已归档 ${fb.archived ?? 0}）</p>
+      <h3>当前降本与检索策略</h3>
+      <ul class="diag-flags">
+        <li>混合检索（稀疏+概念语义 RRF）：<b>${flags.hybrid_search_enabled ? '已启用' : '关闭'}</b></li>
+        <li>本地 Embedding 向量服务：<b>${flags.local_embedding_configured ? '已配置' : '零依赖内置语义模式'}</b></li>
+        <li>在线搜索 LLM 重排模式：<b>${escapeText(String(flags.search_rerank_mode || 'auto'))}</b></li>
+        <li>Artifact Steward 批处理：<b>${flags.artifact_steward_batching ? '已启用' : '关闭'}</b></li>
+        <li>资料快速分类 <b>${flags.artifact_fast_path ? '已启用' : '关闭'}</b></li>
+        <li>个人卡片独立审核 <b>${flags.user_zero_candidate_fast_path ? '部分跳过' : '已保留'}</b></li>
+        <li>Design 增量 Patch 合并：<b>${flags.design_incremental_merge ? '已启用' : '默认全量'}</b></li>
+      </ul>`
+  } catch {
+    panel.innerHTML = '<p class="notice">暂时无法获取诊断信息。</p>'
+  }
+}
+
 function connect() {
   const actions = {
     logout: async () => {
@@ -811,6 +1221,16 @@ function connect() {
     },
     close: closeDialog,
     search: showSearch,
+    brief: showBrief,
+    diagnostics: showDiagnostics,
+    'inbox-ack': () => updateInboxStatus('acknowledged'),
+    'inbox-resolve': () => updateInboxStatus('resolved'),
+    'copy-codex': copyCodexPrompt,
+    'toggle-archive': toggleArchive,
+    'edit-summary': editSummary,
+    'method-confirm': () => runMethodAction('confirm'),
+    'method-revoke': () => runMethodAction('revoke'),
+    'refresh-project': () => refreshProject(true),
     save: saveItem,
     retry: () => readOriginal(currentItem),
     copy: copyLink,
@@ -824,17 +1244,19 @@ function connect() {
       render()
       notify('当前项目的同步事项已全部标为已读')
     },
-    help: () => showDialog('使用帮助', live ? `<article><h2>中央服 · 只读访问</h2>
+    help: () => showDialog('使用帮助', live ? `<article><h2>中央服 · 闭环治理工作空间</h2>
       <p>点击左侧项目名称切换项目。按 Ctrl K 筛选当前结果，按回车重新查询中央服。</p>
-      <p>页面展示本次授权查询结果。成员和个人蒸馏按项目可见范围展示，收件箱最多查询最近 50 条。刷新页面获取最新数据。</p>
-      <p>离开共享设备前请退出登录。收藏和已读记录仅保存在当前浏览器。</p></article>` : `<article><h2>团队工作空间 · 只读演示</h2>
+      <p>支持收件箱确认接收/标记已解决与一键复制给 Codex、知识/设计质量反馈（直接影响混合检索权重）、本人方法卡确认/撤回、模块接手简报及系统成本诊断。</p>
+      <p>所有操作均由中央服按本人权限校验。离开共享设备前请退出登录。</p></article>` : `<article><h2>团队工作空间 · 只读演示</h2>
       <p>这里的项目、人员和记录均为虚构样例，数据截至 2026 年 12 月 18 日。点击左上角的项目名称可切换项目。</p>
       <p>进度按已验收的工作项占比计算。概览曲线展示 12 月 1 日至 18 日每天及前两天内更新的记录数，按每条记录最近一次更新计算。</p>
       <p>按 Ctrl K 搜索当前项目，按 Esc 关闭弹窗。在详情中可以复制链接，收藏保存在当前浏览器。</p></article>`),
   }
   document.addEventListener('click', event => {
-    const action = event.target.closest('[data-action]')?.dataset.action
-    if (action) actions[action]()
+    const btn = event.target.closest('[data-action]')
+    const action = btn?.dataset.action
+    if (action === 'vote') submitVote(btn.dataset.vote)
+    else if (action && actions[action]) actions[action]()
     if (event.target === overlay) {
       const bounds = overlay.getBoundingClientRect()
       if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) closeDialog()
@@ -873,7 +1295,12 @@ function connect() {
     else readReceipts.delete(event.key)
     refreshIndicators()
   })
-  const refreshInbox = () => { if (!document.hidden || live) loadInbox() }
+  const refreshInbox = () => {
+    if (document.hidden) return
+    loadInbox()
+    if (live && !currentQuery && !currentItem && !overlay.open && ['designs', 'methods'].includes(page)
+        && Date.now() - lastUpdated >= 55000) refreshProject()
+  }
   document.addEventListener('visibilitychange', refreshInbox)
   setInterval(refreshInbox, 60000)
 }
@@ -971,6 +1398,45 @@ function login(mode = 'login', verified = '') {
   }
 }
 
+function applyProject(data) {
+  projects = data.projects
+  liveProject = data.current
+  liveProject.groups = []
+  liveProject.members.sort((left, right) => Number(right.user === viewer) - Number(left.user === viewer))
+  lastUpdated = Date.now()
+}
+
+async function refreshProject(manual = false) {
+  if (refreshing) return
+  refreshing = true
+  const button = shell.querySelector('[data-action="refresh-project"]')
+  if (button) button.disabled = true
+  const args = new URLSearchParams({project: liveProject.id})
+  if (currentQuery) args.set('q', currentQuery)
+  try {
+    const response = await fetch(`${api}?${args}`, {cache: 'no-store', signal: AbortSignal.timeout(25000)})
+    if (response.status === 401) return endSession()
+    if (response.status === 404) return location.replace('/')
+    if (!response.ok) throw Error('Project unavailable')
+    const data = parseView(await response.text())
+    if (data.viewer !== viewer || data.current?.id !== liveProject.id) return location.replace('/')
+    if (!manual && (currentItem || overlay.open)) return
+    applyProject(data)
+    refreshing = false
+    render()
+    if (manual) {
+      notify('已重新获取中央服数据')
+      loadInbox()
+    }
+  } catch {
+    notify('刷新失败，当前仍显示上次获取的数据')
+  } finally {
+    refreshing = false
+    const current = shell.querySelector('[data-action="refresh-project"]')
+    if (current) current.disabled = false
+  }
+}
+
 async function start() {
   const args = new URLSearchParams()
   if (live) {
@@ -986,7 +1452,7 @@ async function start() {
     currentQuery = new URLSearchParams(location.search).get('q') || ''
     if (currentQuery) args.set('q', currentQuery)
   }
-  const response = await fetch(`${api}?${args}`)
+  const response = await fetch(`${api}?${args}`, {cache: 'no-store'})
   if (live && response.status === 401) return login()
   if (!response.ok) throw Error('Demo unavailable')
   const data = parseView(await response.text())
@@ -1000,9 +1466,7 @@ async function start() {
       shell.querySelector('button').onclick = async () => { await sessionRequest('logout', {}); endSession() }
       return
     }
-    liveProject = data.current
-    liveProject.groups = []
-    liveProject.members.sort((left, right) => Number(right.user === viewer) - Number(left.user === viewer))
+    applyProject(data)
     if (!location.hash) history.replaceState(null, '', `#${liveProject.id}/home`)
   }
   await loadInbox()

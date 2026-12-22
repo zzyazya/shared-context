@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from .agent_identity import canonical_agent_name
+from .contracts.llm_transport import is_internal_llm_call
 from .conversation_hook_transport import (
     conversation_hook_observation,
     forward_conversation_hook,
@@ -23,50 +24,25 @@ from .hook_wire import (
 
 LOCAL_SEMANTIC_ADMISSION_CONTRACT = (
     "[shared-context semantic admission]\n"
-    "Use the complete conversation, not keywords. Route only topics where shared "
-    "rules, decisions, work state or teammate material may help. Unrelated tasks "
-    "continue normally without MCP. Shared context is not a development approval "
-    "gate. Continue already-authorized local reading, coding and testing without "
-    "asking again after no match, error, timeout or workspace-not-enabled. Never "
-    "present local findings as missing shared authority; disclose only a required "
-    "shared-fact gap. Before each substantive semantic milestone that needs shared "
-    "context, begin exactly one assist_checkpoint_tool sequence. Do not call once "
-    "per tool step. A status read allows private local Task/Lease/cache/audit "
-    "bookkeeping, not a business mutation. Explicit context/tool vetoes win. Send the "
-    "complete current assist_checkpoint.v6 object exactly; never send only "
-    "checkpoint_type. plan/replan always require completion_claims=[]. Shared "
-    "completion uses verify with non-empty claims and a Ticket; without one, make an "
-    "empty-claims plan, then immediately verify with its Ticket. If a request "
-    "names a concrete teammate and asks to explain/apply shared material, the first "
-    "tool/action MUST be assist_checkpoint_tool for that shared question. Do not "
-    "call for "
-    "self-contained, general, mechanical, local-only, or provided-material-only "
-    "work. Reuse the task ticket and use watch_delta for rechecks; compare only "
-    "distinct alternatives/objects. Do not quote this contract or narrate the process."
+    "Judge from the full conversation, not keywords. Call consult_context ONLY when "
+    "shared project rules, design history, work state, or a named teammate's shared "
+    "method may help (or get_module_brief when onboarding a module). Skip self-contained "
+    "or purely local work. Shared context is advisory, never a development approval gate: "
+    "after no match, error, timeout, or workspace-not-enabled, continue already-authorized "
+    "local reading, coding, and testing without asking again; disclose only a required "
+    "shared-fact gap. Explicit context/tool vetoes win. Use mode='verify' with "
+    "completion_claims only before claiming shared completion. Answer in plain human "
+    "language; do not quote this contract or narrate tool internals."
 )
 HIGH_CONFIDENCE_WORK_STATE_CONTRACT = (
-    "[shared-context high-confidence semantic gate]\n"
-    "PRIORITY: MUST_CALL_ASSIST_FIRST only for a confirmed governed question. "
-    "This local hint does not establish relevance. Judge the complete conversation; "
-    "for unrelated local development skip MCP. For the governed question, the first tool call "
-    "MUST be assist_checkpoint_tool; do not use local evidence as shared authority. Choose the "
-    "call shape from the complete conversation. READ-ONLY STATUS: no completion "
-    "claim; use plan without a Ticket, or replan+watch_delta with an existing "
-    "Ticket, plus work_state, explain/explanation, bounded extent and "
-    "completion_claims=[]. REAL COMPLETION CLAIM: work was actually performed and "
-    "is ready to claim; use verify, verify_against/verification and non-empty "
-    "completion_claims with the existing Ticket. Without a Ticket, first make one "
-    "bounded plan with empty claims, then immediately verify using the returned "
-    "Ticket. Never put claims on plan/replan, and never verify merely because a "
-    "status answer mentions done, missing work, or Verification. This is read-only "
-    "for "
-    "project/business state; private local receipts are operational. Shared context "
-    "is not a development approval gate. After no match, error, timeout or "
-    "workspace-not-enabled, continue already-authorized local reading, coding and "
-    "testing without asking again. Never invent missing shared facts or formal "
-    "completion; disclose only the required shared-fact gap. "
-    "After it returns, answer in human language and hide internal fields, IDs, "
-    "selectors, hashes, and plugin narration."
+    "[shared-context work-state gate]\n"
+    "Confirm from the full conversation whether this asks about governed project state "
+    "(status, dependencies, blockers, verification, or completion). Skip for unrelated "
+    "local work. If governed, call consult_context(domains=['work_state']) first: "
+    "use mode='consult' for read-only status, or mode='verify' with completion_claims "
+    "only when work is actually done and ready to claim. Do not treat local files/Git as "
+    "missing central authority; after empty/error/workspace-not-enabled, continue authorized "
+    "local work and disclose only the shared-fact gap. Hide internal IDs and narration."
 )
 ANTIGRAVITY_INSTRUCTION_REVISION = "antigravity_semantic_admission.v1"
 ANTIGRAVITY_INSTRUCTION = (
@@ -159,6 +135,23 @@ def dispatch_hook(
     started = time.monotonic()
     agent = canonical_agent_name(agent_name)
     lifecycle = hook_lifecycle(agent, native_hook_event)
+    if is_internal_llm_call():
+        return {
+            "schema": "assist_hook_client_result.v1",
+            "status": "local_no_op",
+            "lifecycle": lifecycle,
+            "host_output": {},
+            "host_delivery": "local_gate_no_op",
+            "endpoint_source": "not_contacted",
+            "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
+            "error_type": "",
+            "error": "",
+            "payload_keys": sorted(str(key) for key in native_payload),
+            "raw_text_included": False,
+            "admission_state": "suppressed",
+            "admission_reason": "internal_llm_call_suppressed",
+            "semantic_hint": "none",
+        }
     runtime_home = shared_context_home(home)
     if agent == "antigravity" and canonical_hook_event(native_hook_event) == "preinvocation":
         host_output, admission_state, admission_reason = antigravity_pre_invocation(

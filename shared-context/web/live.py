@@ -16,8 +16,14 @@ import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
-from broker import LoginRequired, LoginThrottled, Unavailable, local_config, post, source_content
-from workspace import MEDIA_TYPES, authorized_projects, handoff, handoff_content, inbox, project_data
+if __package__:
+    from .broker import Forbidden, LoginRequired, LoginThrottled, Unavailable, local_config, post, source_content
+    from .workspace import MEDIA_TYPES, authorized_projects, build_web_module_brief, handoff, handoff_content, inbox, project_data
+    from .design_outline import design_outline
+else:
+    from broker import Forbidden, LoginRequired, LoginThrottled, Unavailable, local_config, post, source_content
+    from workspace import MEDIA_TYPES, authorized_projects, build_web_module_brief, handoff, handoff_content, inbox, project_data
+    from design_outline import design_outline
 
 
 STATIC = Path(__file__).with_name("static")
@@ -184,20 +190,30 @@ class LiveHandler(BaseHTTPRequestHandler):
         if not session:
             raise LoginRequired
         if self.command == "POST":
-            if path != "/api/live/logout":
-                return self.respond(404, {})
-            try:
-                session.call("/web/logout", {})
-            except (LoginRequired, Unavailable):
-                pass
-            return self.respond(200, {"status": "ok"}, cookie="")
+            if path == "/api/live/logout":
+                try:
+                    session.call("/web/logout", {})
+                except (LoginRequired, Unavailable):
+                    pass
+                return self.respond(200, {"status": "ok"}, cookie="")
+            return self.handle_live_mutation(path, session)
 
         if path == "/api/live" and not session.registered and parsed.query == "enroll=1":
             return self.respond(200, {"viewer": session.user, "registered": False,
                                       "expires_in": max(1, int(session.expires - time.monotonic()))})
+        if path == "/api/live/diagnostics":
+            return self.respond(200, session.call("/web/diagnostics", {}))
         projects = authorized_projects(session.call)
         if path == "/api/live/inbox":
             return self.respond(200, {"viewer": session.user, "projects": inbox(session.call, projects)})
+        if path == "/api/live/brief":
+            args = parse_qs(parsed.query, max_num_fields=4)
+            pid = args.get("project", [next(iter(projects), "")])[0]
+            module = args.get("module", [""])[0][:120]
+            if not projects or pid not in projects:
+                return self.respond(404, {"error": "项目已不可访问，请重新选择"})
+            data = session.records(projects[pid], module)
+            return self.respond(200, build_web_module_brief(data, topic=module))
         if path == "/api/live":
             args = parse_qs(parsed.query, max_num_fields=3)
             pid = args.get("project", [next(iter(projects), "")])[0]
@@ -220,7 +236,11 @@ class LiveHandler(BaseHTTPRequestHandler):
                 reference = session.references.get((pid, identifier))
             if not reference:
                 raise Unavailable("资料版本已变化，请返回列表重新选择")
-            return self.respond(200, {"format": "text", "content": source_content(session.call, reference)})
+            content = source_content(session.call, reference)
+            response = {"format": "text", "content": content}
+            if reference[0] == "generated":
+                response["outline"] = design_outline(content)
+            return self.respond(200, response)
         if operation in {"handoff", "media"}:
             intent = handoff(session.call, record, identifier)
             if operation == "handoff" and len(parts) == 6:
@@ -284,11 +304,100 @@ class LiveHandler(BaseHTTPRequestHandler):
             while chunk := output.read(min(last - output.tell() + 1, 1024 * 1024)):
                 self.wfile.write(chunk)
 
+    def read_json_body(self, max_bytes=16384):
+        length = int(self.headers.get("Content-Length", 0))
+        if not 1 <= length <= max_bytes:
+            raise ValueError("invalid_body_length")
+        body = json.loads(self.rfile.read(length))
+        if not isinstance(body, dict):
+            raise ValueError("invalid_body_object")
+        return body
+
+    def resolve_session_resource_id(self, session, project_id, item_id, explicit_resource_id=""):
+        if explicit_resource_id:
+            return str(explicit_resource_id).strip()
+        with session.lock:
+            ref = session.references.get((project_id, item_id))
+        if not ref:
+            return ""
+        kind, selector, _ = ref
+        if kind == "method":
+            return str(selector.get("canonical_resource_id") or "")
+        return str(
+            selector.get("resource_id")
+            or selector.get("canonical_view_id")
+            or selector.get("canonical_resource_id")
+            or ""
+        )
+
+    def handle_live_mutation(self, path, session):
+        body = self.read_json_body()
+        if path == "/api/live/inbox/ack":
+            handoff_id = str(body.get("handoff_id") or "").strip()
+            status = str(body.get("status") or "acknowledged").strip().lower()
+            note = str(body.get("note") or "").strip()
+            if not handoff_id or status not in {"pending", "acknowledged", "resolved"}:
+                return self.respond(400, {"error": "无效的收件箱状态请求"})
+            result = session.call(
+                "/web/inbox/status",
+                {"handoff_id": handoff_id, "status": status, "note": note},
+            )
+            return self.respond(200, result)
+        if path == "/api/live/feedback":
+            pid = str(body.get("project_id") or "").strip()
+            item_id = str(body.get("item_id") or "").strip()
+            resource_id = self.resolve_session_resource_id(
+                session, pid, item_id, str(body.get("resource_id") or "")
+            )
+            if not resource_id:
+                return self.respond(400, {"error": "资源标识缺失或已过期，请刷新后重试"})
+            payload = {"resource_id": resource_id}
+            for field in ("vote", "note", "archived", "pinned", "summary_override"):
+                if field in body and body[field] is not None:
+                    payload[field] = body[field]
+            return self.respond(200, session.call("/web/feedback", payload))
+        if path == "/api/live/design/action":
+            pid = str(body.get("project_id") or "").strip()
+            item_id = str(body.get("item_id") or "").strip()
+            resource_id = self.resolve_session_resource_id(
+                session, pid, item_id, str(body.get("resource_id") or "")
+            )
+            action = str(body.get("action") or "").strip().lower()
+            if not resource_id or action not in {"archive", "unarchive", "pin", "unpin", "edit_summary"}:
+                return self.respond(400, {"error": "无效的设计治理操作"})
+            payload = {"resource_id": resource_id, "action": action}
+            if "summary" in body and body["summary"] is not None:
+                payload["summary"] = str(body["summary"])
+            return self.respond(200, session.call("/web/design/action", payload))
+        if path == "/api/live/methods/action":
+            pid = str(body.get("project_id") or "").strip()
+            item_id = str(body.get("item_id") or "").strip()
+            with session.lock:
+                reference = session.references.get((pid, item_id))
+            if not reference or reference[0] != "method":
+                return self.respond(409, {"error": "方法卡片已过期，请刷新列表"})
+            selector = reference[1]
+            if body.get("canonical_resource_id") and body["canonical_resource_id"] != selector["canonical_resource_id"]:
+                return self.respond(409, {"error": "方法卡片已变更，请刷新列表"})
+            action = str(body.get("action") or "").strip().lower()
+            if action not in {"confirm", "revoke"}:
+                return self.respond(400, {"error": "无效的个人方法操作"})
+            return self.respond(
+                200,
+                session.call(
+                    "/web/methods/action",
+                    {**selector, "action": action},
+                ),
+            )
+        return self.respond(404, {})
+
     def do_GET(self):
         try:
             self.handle_api()
         except LoginRequired:
             self.respond(401, {"error": "登录码或会话已失效，请重新登录"}, cookie="")
+        except Forbidden as error:
+            self.respond(403, {"error": str(error)})
         except LoginThrottled:
             self.respond(429, {"error": "尝试次数过多，请稍后再试"})
         except Unavailable as error:
@@ -308,7 +417,10 @@ def make_server(config, host="127.0.0.1", port=18767, *, cert=None, private_key=
         raise ValueError("请为局域网访问配置 HTTPS 证书和私钥")
     trial_box = None
     if trial and not cert:
-        from trial_box import TrialBox
+        if __package__:
+            from .trial_box import TrialBox
+        else:
+            from trial_box import TrialBox
         trial_box = TrialBox()
     server = ThreadingHTTPServer((host, port), LiveHandler)
     server.trial_box = trial_box

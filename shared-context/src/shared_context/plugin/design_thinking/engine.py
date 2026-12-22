@@ -3738,6 +3738,9 @@ def design_note_identity_partition_matches(
         == item.governed_scope_type
         and str(note.get("governed_scope_id", ""))
         == item.governed_scope_id
+        and (not item.object_level or not note.get("object_level")
+             or item.object_level == note["object_level"])
+        and item.parent_object_key == str(note.get("parent_object_key") or "")
     )
 
 
@@ -3749,7 +3752,7 @@ def design_note_semantically_matches(
 
     incoming = {
         normalize_design_identity_text(value)
-        for value in [item.object_key, item.canonical_name, *item.aliases]
+        for value in [item.object_key, item.canonical_name]
         if normalize_design_identity_text(value)
     }
     existing = {
@@ -3758,12 +3761,16 @@ def design_note_semantically_matches(
             note.get("object_key", ""),
             note.get("canonical_name", ""),
             note.get("subject", ""),
-            *note.get("aliases", []),
         ]
         if normalize_design_identity_text(value)
     }
-    if incoming & existing:
+    if item.object_key and item.object_key == note.get("object_key"):
         return True
+    if incoming & existing:
+        return design_identity_values_may_conflict(
+            normalize_design_identity_text(item.object_key),
+            normalize_design_identity_text(note.get("object_key", "")),
+        )
     for left in incoming:
         for right in existing:
             shorter, longer = sorted((left, right), key=len)
@@ -3800,18 +3807,19 @@ def disjoint_design_projection_waves(
         object_keys = set(
             object_keys_by_processing_unit.get(processing_unit_id, set())
         )
-        placed = False
-        for index, wave in enumerate(waves):
-            if len(wave) >= maximum or design_projection_keys_conflict(
-                wave_keys[index],
-                object_keys,
-            ):
+        earliest = next(
+            (index + 1 for index in reversed(range(len(waves)))
+             if design_projection_keys_conflict(wave_keys[index], object_keys)),
+            0,
+        )
+        for index in range(earliest, len(waves)):
+            wave = waves[index]
+            if len(wave) >= maximum:
                 continue
             wave.append(projection)
             wave_keys[index].update(object_keys)
-            placed = True
             break
-        if not placed:
+        else:
             waves.append([projection])
             wave_keys.append(set(object_keys))
     return waves

@@ -26,15 +26,35 @@ from ..contracts.risk import (
     blocks_full_read_for_risks,
     risk_score_penalty,
 )
+from ..contracts.hybrid_search import (
+    expand_query_terms,
+    hybrid_text_score,
+)
 from ..contracts.query import (
     SEARCH_DOCUMENT_MAX_TERMS,
     SEARCH_QUERY_MAX_TERMS,
     bounded_search_query_terms,
     sparse_search_document_terms,
 )
+from ..contracts.llm_transport import is_truthy_env
 from ..contracts.utils import now_iso, sha256_text
-from .registry import filter_duplicate_hint, validate_steward_decision
-from .steward_llm import central_steward_json
+from .registry import (
+    batch_decisions_by_resource_id,
+    filter_duplicate_hint,
+    validate_steward_decision,
+)
+from .steward_llm import CentralStewardLLMInvalidResponse, central_steward_json
+
+_DEFAULT_ARTIFACT_STEWARD_LLM = central_steward_json
+
+
+def artifact_steward_batching_enabled() -> bool:
+    """Batch Artifact Steward calls in production; respect legacy single-job mocks."""
+
+    return is_truthy_env(
+        "SHARED_CONTEXT_CENTRAL_ARTIFACT_STEWARD_BATCHING",
+        default=(central_steward_json is _DEFAULT_ARTIFACT_STEWARD_LLM),
+    )
 
 
 SCHEMA_VERSION = "central_artifact_registry.v13"
@@ -1268,10 +1288,13 @@ class CentralArtifactRegistry:
         *,
         limit: int = 20,
         lease_seconds: int = 120,
+        fill_remote_batch: bool = False,
     ) -> list[dict[str, Any]]:
         if not worker_id:
             raise CentralArtifactConflict("artifact_steward_worker_required")
         page_limit = max(1, min(100, int(limit)))
+        preclassify = fill_remote_batch and is_truthy_env("SHARED_CONTEXT_CENTRAL_ARTIFACT_FAST_PATH")
+        scan_limit = min(100, page_limit * 3) if preclassify else page_limit
         lease_duration = max(10, min(600, int(lease_seconds)))
         now_epoch = time.time()
         now = now_iso()
@@ -1290,10 +1313,30 @@ class CentralArtifactRegistry:
                      AND retry_after_epoch<=?
                    ORDER BY created_at, job_id
                    LIMIT ?""",
-                (now_epoch, page_limit),
+                (now_epoch, scan_limit),
             ).fetchall()
             claimed: list[dict[str, Any]] = []
+            remote_count = 0
+            selected_partition = None
             for row in rows:
+                manifest = json.loads(str(row["input_manifest_json"]))
+                needs_remote = True
+                if fill_remote_batch:
+                    view = db.execute(
+                        "SELECT * FROM canonical_artifact_views WHERE canonical_view_id=?",
+                        (row["canonical_view_id"],),
+                    ).fetchone()
+                    if view is not None:
+                        partition = (
+                            view["visibility"], view["governed_scope_ref"], view["route_scope"],
+                            view["owner_user_id"] if view["visibility"] == "private" else "",
+                        )
+                        if selected_partition is not None and partition != selected_partition:
+                            continue
+                        selected_partition = partition
+                        if preclassify and self._deterministic_steward_fast_path(manifest, ()):
+                            needs_remote = bool(self._artifact_steward_candidates(db, view))
+                remote_count += int(needs_remote)
                 db.execute(
                     """UPDATE artifact_steward_jobs
                        SET state='leased', lease_owner=?, lease_expires_at=?,
@@ -1313,71 +1356,116 @@ class CentralArtifactRegistry:
                         "lease_owner": worker_id,
                         "lease_expires_at": now_epoch + lease_duration,
                         "attempts": int(row["attempts"]) + 1,
-                        "input_manifest": json.loads(
-                            str(row["input_manifest_json"])
-                        ),
+                        "input_manifest": manifest,
                     }
                 )
+                if remote_count >= page_limit:
+                    break
             return claimed
 
-    def process_steward_job(
+    def _deterministic_steward_fast_path(
+        self,
+        manifest: Mapping[str, Any],
+        candidates: Sequence[Mapping[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Skip Central Steward LLM when local classification is complete and unique."""
+
+        if not is_truthy_env(
+            "SHARED_CONTEXT_CENTRAL_ARTIFACT_FAST_PATH",
+            default=False,
+        ):
+            return None
+        if (
+            candidates or manifest.get("route_scope") != "project_context_assets"
+            or int(manifest.get("canonical_view_revision", 1)) != 1
+            or manifest.get("visibility", "project") != "project"
+        ):
+            return None
+        risk_flags = [
+            str(item).strip()
+            for item in manifest.get("risk_flags", [])
+            if str(item).strip()
+        ]
+        if risk_flags:
+            return None
+        projection = _artifact_search_projection(manifest)
+        content_index = dict(projection["content_index"])
+        summary = str(content_index.get("summary", "")).strip()
+        if not summary or not content_index.get("intents") or not manifest.get("title"):
+            return None
+        if len(summary) >= 300 or re.search(
+            r"(?i)secret|password|api[_ -]?key|token|credential|密钥|凭据|密码|机密|权限|废弃|过期|弃用",
+            " ".join(str(manifest.get(field, "")) for field in ("binding_display", "title", "description", "content_index")),
+        ):
+            return None
+        resource_type = str(manifest.get("resource_type", "")).strip()
+        project_role = str(manifest.get("project_context_role", "")).strip()
+        if (
+            resource_type
+            in {
+                "project_rule",
+                "cursor_rule",
+                "project_workflow",
+                "workflow",
+                "project_skill",
+                "codex_skill",
+                "cursor_skill",
+                "project_agent_asset",
+                "project_tooling",
+            }
+            or project_role
+            in {
+                "project_rule",
+                "project_skill",
+                "project_workflow",
+                "project_agent_asset",
+                "project_tooling",
+            }
+        ) and bool(content_index.get("tags")):
+            view_route = (
+                "capabilities"
+                if (
+                    resource_type
+                    in {
+                        "project_skill",
+                        "codex_skill",
+                        "cursor_skill",
+                        "workflow",
+                        "project_workflow",
+                    }
+                    or project_role in {"project_skill", "project_workflow"}
+                )
+                else "projects"
+            )
+        else:
+            return None
+        return {
+            "schema_version": "central_steward.v2",
+            "summary": summary[:600],
+            "tags": [str(item) for item in content_index.get("tags", [])][:12],
+            "intents": [str(item) for item in content_index.get("intents", [])][:8],
+            "examples": [str(item) for item in content_index.get("examples", [])][:3],
+            "view_route": view_route,
+            "reason": "deterministic_fast_path_from_structured_local_manifest",
+            "recommend_reason": summary[:240],
+            "applicability": [],
+            "anti_applicability": [],
+            "risk_flags": [],
+            "confidence": 0.85,
+            "duplicate_hint": {},
+            "maintenance_actions": [],
+        }
+
+    def _commit_steward_decision(
         self,
         job_id: str,
         worker_id: str,
+        raw_decision: Mapping[str, Any],
+        candidates: Sequence[Mapping[str, Any]],
+        *,
+        projection_source: str = "central_steward_llm",
     ) -> dict[str, Any]:
-        with closing(self._connect()) as db:
-            job = db.execute(
-                "SELECT * FROM artifact_steward_jobs WHERE job_id=?",
-                (job_id,),
-            ).fetchone()
-            if job is None:
-                raise KeyError(job_id)
-            if str(job["state"]) == "completed":
-                return self._steward_job_dict(job)
-            if (
-                str(job["state"]) != "leased"
-                or str(job["lease_owner"]) != worker_id
-            ):
-                raise CentralArtifactConflict(
-                    "artifact_steward_job_lease_required"
-                )
-            view = db.execute(
-                """SELECT * FROM canonical_artifact_views
-                   WHERE canonical_view_id=?""",
-                (str(job["canonical_view_id"]),),
-            ).fetchone()
-            if (
-                view is None
-                or str(view["lifecycle_status"]) != "active"
-                or int(view["view_revision"])
-                != int(job["source_view_revision"])
-            ):
-                return self._complete_superseded_steward_job(
-                    job_id,
-                    worker_id,
-                )
-            manifest = json.loads(str(job["input_manifest_json"]))
-            candidates = self._artifact_steward_candidates(db, view)
-
-        payload = self._artifact_steward_payload(
-            str(job["canonical_view_id"]),
-            str(job["canonical_resource_id"]),
-            int(job["source_view_revision"]),
-            manifest,
-            candidates,
-        )
-        try:
-            raw_decision = central_steward_json(
-                "classify_resource",
-                payload,
-            )
-        except Exception as exc:
-            return self._retry_steward_job(
-                job_id,
-                worker_id,
-                f"{type(exc).__name__}:{exc}",
-            )
-        decision, errors = validate_steward_decision(raw_decision)
+        decision, errors = validate_steward_decision(dict(raw_decision))
         if errors:
             return self._retry_steward_job(
                 job_id,
@@ -1403,7 +1491,7 @@ class CentralArtifactRegistry:
         )
         projection = {
             "schema_version": str(decision["schema_version"]),
-            "source": "central_steward_llm",
+            "source": projection_source,
             "directory_class": str(decision["view_route"]),
             "summary": str(decision["summary"]),
             "tags": list(decision["tags"]),
@@ -1510,6 +1598,260 @@ class CentralArtifactRegistry:
             result = self._steward_job_dict(completed)
             result["projection"] = projection
             return result
+
+    def process_steward_job(
+        self,
+        job_id: str,
+        worker_id: str,
+    ) -> dict[str, Any]:
+        with closing(self._connect()) as db:
+            job = db.execute(
+                "SELECT * FROM artifact_steward_jobs WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+            if job is None:
+                raise KeyError(job_id)
+            if str(job["state"]) == "completed":
+                return self._steward_job_dict(job)
+            if (
+                str(job["state"]) != "leased"
+                or str(job["lease_owner"]) != worker_id
+            ):
+                raise CentralArtifactConflict(
+                    "artifact_steward_job_lease_required"
+                )
+            view = db.execute(
+                """SELECT * FROM canonical_artifact_views
+                   WHERE canonical_view_id=?""",
+                (str(job["canonical_view_id"]),),
+            ).fetchone()
+            if (
+                view is None
+                or str(view["lifecycle_status"]) != "active"
+                or int(view["view_revision"])
+                != int(job["source_view_revision"])
+            ):
+                return self._complete_superseded_steward_job(
+                    job_id,
+                    worker_id,
+                )
+            manifest = json.loads(str(job["input_manifest_json"]))
+            candidates = self._artifact_steward_candidates(db, view)
+
+        fast_decision = self._deterministic_steward_fast_path(manifest, candidates)
+        if fast_decision is not None:
+            return self._commit_steward_decision(
+                job_id,
+                worker_id,
+                fast_decision,
+                candidates,
+                projection_source="deterministic_fast_path",
+            )
+        payload = self._artifact_steward_payload(
+            str(job["canonical_view_id"]),
+            str(job["canonical_resource_id"]),
+            int(job["source_view_revision"]),
+            manifest,
+            candidates,
+        )
+        try:
+            raw_decision = central_steward_json(
+                "classify_resource",
+                payload,
+            )
+        except Exception as exc:
+            return self._retry_steward_job(
+                job_id,
+                worker_id,
+                f"{type(exc).__name__}:{exc}",
+            )
+        return self._commit_steward_decision(
+            job_id,
+            worker_id,
+            raw_decision,
+            candidates,
+            projection_source="central_steward_llm",
+        )
+
+    def process_steward_job_batch(
+        self,
+        job_ids: Sequence[str],
+        worker_id: str,
+        *,
+        allow_split: bool = True,
+        batch_limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Process multiple leased Artifact Steward jobs in one batched LLM call."""
+
+        ids = [str(job_id) for job_id in job_ids if str(job_id)]
+        if not ids:
+            return []
+        if len(ids) == 1:
+            return [self.process_steward_job(ids[0], worker_id)]
+
+        results_by_id: dict[str, dict[str, Any]] = {}
+        pending_llm: list[dict[str, Any]] = []
+        with closing(self._connect()) as db:
+            for job_id in ids:
+                job = db.execute(
+                    "SELECT * FROM artifact_steward_jobs WHERE job_id=?",
+                    (job_id,),
+                ).fetchone()
+                if job is None:
+                    continue
+                if str(job["state"]) == "completed":
+                    results_by_id[job_id] = self._steward_job_dict(job)
+                    continue
+                if (
+                    str(job["state"]) != "leased"
+                    or str(job["lease_owner"]) != worker_id
+                ):
+                    continue
+                view = db.execute(
+                    """SELECT * FROM canonical_artifact_views
+                       WHERE canonical_view_id=?""",
+                    (str(job["canonical_view_id"]),),
+                ).fetchone()
+                if (
+                    view is None
+                    or str(view["lifecycle_status"]) != "active"
+                    or int(view["view_revision"])
+                    != int(job["source_view_revision"])
+                ):
+                    results_by_id[job_id] = (
+                        self._complete_superseded_steward_job(job_id, worker_id)
+                    )
+                    continue
+                manifest = json.loads(str(job["input_manifest_json"]))
+                candidates = self._artifact_steward_candidates(db, view)
+                fast_decision = self._deterministic_steward_fast_path(
+                    manifest,
+                    candidates,
+                )
+                if fast_decision is not None:
+                    results_by_id[job_id] = self._commit_steward_decision(
+                        job_id,
+                        worker_id,
+                        fast_decision,
+                        candidates,
+                        projection_source="deterministic_fast_path",
+                    )
+                    continue
+                pending_llm.append(
+                    {
+                        "job_id": job_id,
+                        "canonical_view_id": str(job["canonical_view_id"]),
+                        "canonical_resource_id": str(
+                            job["canonical_resource_id"]
+                        ),
+                        "source_view_revision": int(
+                            job["source_view_revision"]
+                        ),
+                        "manifest": manifest,
+                        "candidates": candidates,
+                    }
+                )
+
+        limit = max(1, min(20, int(batch_limit)))
+        if len(pending_llm) > limit:
+            for start in range(0, len(pending_llm), limit):
+                subset = pending_llm[start:start + limit]
+                for row in self.process_steward_job_batch(
+                    [item["job_id"] for item in subset], worker_id,
+                    allow_split=allow_split, batch_limit=limit,
+                ):
+                    results_by_id[row["job_id"]] = row
+        elif len(pending_llm) == 1:
+            only = pending_llm[0]
+            results_by_id[only["job_id"]] = self.process_steward_job(
+                only["job_id"],
+                worker_id,
+            )
+        elif len(pending_llm) >= 2:
+            batch_resources: list[dict[str, Any]] = []
+            related_by_id: dict[str, dict[str, Any]] = {}
+            for item in pending_llm:
+                single = self._artifact_steward_payload(
+                    item["canonical_view_id"],
+                    item["canonical_resource_id"],
+                    item["source_view_revision"],
+                    item["manifest"],
+                    item["candidates"],
+                )
+                batch_resources.append(single["resource"])
+                for cand in item["candidates"]:
+                    cid = str(cand.get("resource_id", ""))
+                    if cid and cid not in related_by_id:
+                        related_by_id[cid] = dict(cand)
+            batch_payload = {
+                "resources": batch_resources,
+                "related_resources": [related_by_id[key] for key in sorted(related_by_id)[:24]],
+                "engineering_boundaries": {
+                    "raw_source_text_is_not_available": True,
+                    "identity_and_acl_are_immutable": True,
+                    "directory_class_is_projection_only": True,
+                    "allowed_view_routes": ["projects", "users", "capabilities"],
+                    "duplicate_hints_must_reference_existing_resources": True,
+                },
+            }
+            try:
+                raw_batch = central_steward_json(
+                    "classify_resources_batch",
+                    batch_payload,
+                )
+                expected_ids = {
+                    item["canonical_view_id"] for item in pending_llm
+                }
+                decisions_by_id, _errors = batch_decisions_by_resource_id(
+                    raw_batch,
+                    expected_ids,
+                )
+                for item in pending_llm:
+                    decision = decisions_by_id.get(item["canonical_view_id"])
+                    if decision is None:
+                        results_by_id[item["job_id"]] = self._retry_steward_job(
+                            item["job_id"],
+                            worker_id,
+                            "batch_decision_missing",
+                        )
+                    else:
+                        results_by_id[item["job_id"]] = (
+                            self._commit_steward_decision(
+                                item["job_id"],
+                                worker_id,
+                                decision,
+                                item["candidates"],
+                                projection_source="central_steward_llm",
+                            )
+                        )
+            except Exception as exc:
+                if allow_split and len(pending_llm) > 2 and isinstance(exc, CentralStewardLLMInvalidResponse):
+                    mid = len(pending_llm) // 2
+                    left = self.process_steward_job_batch(
+                        [item["job_id"] for item in pending_llm[:mid]],
+                        worker_id,
+                        allow_split=False,
+                    )
+                    right = self.process_steward_job_batch(
+                        [item["job_id"] for item in pending_llm[mid:]],
+                        worker_id,
+                        allow_split=False,
+                    )
+                    for row in [*left, *right]:
+                        results_by_id[str(row["job_id"])] = row
+                else:
+                    for item in pending_llm:
+                        results_by_id[item["job_id"]] = self._retry_steward_job(
+                            item["job_id"],
+                            worker_id,
+                            f"{type(exc).__name__}:{exc}",
+                        )
+
+        return [
+            results_by_id[job_id]
+            for job_id in ids
+            if job_id in results_by_id
+        ]
 
     def get_steward_projection(
         self,
@@ -1916,6 +2258,7 @@ class CentralArtifactRegistry:
         scope: str = "all",
         limit: int = 10,
         required_governed_scope_refs: Sequence[str] | None = None,
+        separate_designs: bool = False,
     ) -> dict[str, Any]:
         page_limit = max(1, min(100, int(limit)))
         required_scope_refs = (
@@ -1932,9 +2275,14 @@ class CentralArtifactRegistry:
             )
         )
         normalized_tokens = _artifact_search_query_terms(query)
-        recall_tokens = normalized_tokens[
-            :ARTIFACT_SEARCH_MAX_RECALL_TERMS
-        ]
+        expanded_terms = (
+            list(expand_query_terms(query, max_extra_terms=8))
+            if normalized_tokens
+            else []
+        )
+        recall_tokens = list(
+            dict.fromkeys([*normalized_tokens, *expanded_terms])
+        )[:ARTIFACT_SEARCH_MAX_RECALL_TERMS]
         partition_keys = _artifact_search_principal_partitions(principal)
         with closing(self._connect()) as db:
             high = int(
@@ -1942,20 +2290,19 @@ class CentralArtifactRegistry:
                     "SELECT COALESCE(MAX(change_cursor),0) FROM artifact_change_feed"
                 ).fetchone()[0]
             )
-            indexed_candidates = self._recall_artifact_search_candidates(
-                db,
-                recall_tokens,
-                partition_keys,
-                empty_query=not normalized_tokens,
-                required_governed_scope_refs=required_scope_refs,
-            )
-            truncated = (
-                len(indexed_candidates)
-                > ARTIFACT_SEARCH_CANDIDATE_SCAN_BUDGET
-            )
-            indexed_candidates = indexed_candidates[
-                :ARTIFACT_SEARCH_CANDIDATE_SCAN_BUDGET
-            ]
+            sections = ("documents", "designs") if separate_designs else ("all",)
+            section_budget = ARTIFACT_SEARCH_CANDIDATE_SCAN_BUDGET // len(sections)
+            section_limits = {}
+            indexed_candidates = []
+            for section in sections:
+                recalled = self._recall_artifact_search_candidates(
+                    db, recall_tokens, partition_keys,
+                    empty_query=not normalized_tokens,
+                    required_governed_scope_refs=required_scope_refs,
+                    section=section,
+                )
+                section_limits[section] = len(recalled) > section_budget
+                indexed_candidates.extend(recalled[:section_budget])
             candidates: list[tuple[float, dict[str, Any]]] = []
             for indexed in indexed_candidates:
                 view_scope_clause = ""
@@ -2034,7 +2381,12 @@ class CentralArtifactRegistry:
                 lexical_score = sum(
                     1 for token in normalized_tokens if token in searchable
                 )
-                if normalized_tokens and lexical_score == 0:
+                sem_score = (
+                    hybrid_text_score(query, searchable)
+                    if normalized_tokens
+                    else 0.0
+                )
+                if normalized_tokens and lexical_score == 0 and sem_score < 0.30:
                     continue
                 risk_flags = list(
                     dict(projection["source"])["metadata"].get(
@@ -2042,12 +2394,18 @@ class CentralArtifactRegistry:
                         [],
                     )
                 )
+                base_score = (
+                    float(lexical_score) + (1.2 * sem_score)
+                    if lexical_score > 0
+                    else (2.5 * sem_score if normalized_tokens else 1.0)
+                )
                 score = max(
                     0.01,
-                    float(lexical_score or 1)
-                    - risk_score_penalty(risk_flags),
+                    round(base_score - risk_score_penalty(risk_flags), 4),
                 )
                 projection["score"] = score
+                if sem_score > 0.0:
+                    projection["semantic_score"] = round(sem_score, 4)
                 projection["recommend_reason"] = str(
                     dict(projection["source"])["metadata"].get(
                         "central_recommend_reason",
@@ -2063,14 +2421,25 @@ class CentralArtifactRegistry:
                     str(item[1].get("resource_id", "")),
                 )
             )
-            resources = [item[1] for item in candidates[:page_limit]]
+            if separate_designs:
+                grouped = {"documents": [], "designs": []}
+                for _, resource in candidates:
+                    design = resource["source"]["metadata"].get("route_scope") == "design_thinking"
+                    grouped["designs" if design else "documents"].append(resource)
+                resources = []
+                for section, rows in grouped.items():
+                    section_limits[section] |= len(rows) > page_limit
+                    resources.extend(rows[:page_limit])
+            else:
+                resources = [item[1] for item in candidates[:page_limit]]
         return {
             "status": "ok",
             "resources": resources,
             "candidate_pool_size": len(candidates),
             "candidate_scan_budget": ARTIFACT_SEARCH_CANDIDATE_SCAN_BUDGET,
             "candidate_scanned": len(indexed_candidates),
-            "truncated": truncated,
+            "truncated": any(section_limits.values()),
+            **({"section_limits": section_limits} if separate_designs else {}),
             "index_kind": ARTIFACT_SEARCH_INDEX_KIND,
             "search_engine": "canonical_artifact_registry",
             "catalog_version": f"artifact:{high}",
@@ -2242,8 +2611,9 @@ class CentralArtifactRegistry:
         *,
         empty_query: bool,
         required_governed_scope_refs: Sequence[str] | None = None,
+        section: str = "all",
     ) -> list[sqlite3.Row]:
-        fetch_limit = ARTIFACT_SEARCH_CANDIDATE_SCAN_BUDGET + 1
+        fetch_limit = ARTIFACT_SEARCH_CANDIDATE_SCAN_BUDGET // (1 if section == "all" else 2) + 1
         if not partition_keys:
             return []
         required_scope_refs = (
@@ -2253,6 +2623,8 @@ class CentralArtifactRegistry:
         )
         if required_scope_refs is not None and not required_scope_refs:
             return []
+        if section != "all" and required_scope_refs is None:
+            raise ValueError("web_project_scope_required")
         partition_marks = ",".join("?" for _ in partition_keys)
         scope_join = ""
         scope_clause = ""
@@ -2268,6 +2640,10 @@ class CentralArtifactRegistry:
                 f" AND view.governed_scope_ref IN ({scope_marks})"
             )
             scope_parameters = tuple(required_scope_refs)
+            if section == "designs":
+                scope_clause += " AND view.route_scope='design_thinking'"
+            elif section == "documents":
+                scope_clause += " AND view.route_scope!='design_thinking'"
         if empty_query:
             return db.execute(
                 """SELECT document.canonical_view_id, document.updated_at
@@ -2309,14 +2685,7 @@ class CentralArtifactRegistry:
                    AND partition.partition_key IN ("""
                 + partition_marks
                 + ") "
-                + (
-                    " AND view.lifecycle_status='active'"
-                    + " AND view.governed_scope_ref IN ("
-                    + ",".join("?" for _ in required_scope_refs)
-                    + ")"
-                    if required_scope_refs is not None
-                    else ""
-                )
+                + scope_clause
                 + """ 
                    ORDER BY posting.canonical_view_id
                    LIMIT ?""",
@@ -2897,16 +3266,23 @@ class CentralArtifactRegistry:
         else:
             where = "candidate.visibility='project' AND candidate.governed_scope_ref=?"
             parameters = (str(view["governed_scope_ref"]),)
+        source = json.loads(str(view["manifest_json"]))
+        title = str(source.get("title") or "").strip()
+        digest = str(source.get("full_content_digest") or "")
         rows = db.execute(
             """SELECT candidate.*
                FROM canonical_artifact_views AS candidate
                WHERE candidate.lifecycle_status='active'
                  AND candidate.canonical_view_id<>? AND """
             + where
-            + " ORDER BY candidate.updated_at DESC, candidate.canonical_view_id LIMIT ?",
+            + """ AND candidate.route_scope=?
+                  AND ((?<>'' AND json_extract(candidate.manifest_json,'$.full_content_digest')=?)
+                    OR (?<>'' AND trim(json_extract(candidate.manifest_json,'$.title'))=? COLLATE NOCASE))
+                  ORDER BY candidate.canonical_view_id LIMIT ?""",
             (
                 str(view["canonical_view_id"]),
                 *parameters,
+                str(view["route_scope"]), digest, digest, title, title,
                 ARTIFACT_STEWARD_MAX_CANDIDATES,
             ),
         ).fetchall()
@@ -2938,14 +3314,9 @@ class CentralArtifactRegistry:
                         manifest.get("resource_type", "artifact")
                     ),
                     "title": str(manifest.get("title", "")),
-                    "description": str(
-                        manifest.get("description")
-                        or manifest.get("summary")
-                        or ""
-                    ),
-                    "summary": str(governed.get("summary", "")),
-                    "tags": list(governed.get("tags", [])),
-                    "intents": list(governed.get("intents", [])),
+                    "summary": str(governed.get("summary") or manifest.get("description")
+                                   or manifest.get("summary") or "")[:240],
+                    "tags": list(governed.get("tags", []))[:6],
                 }
             )
         return result
@@ -2959,20 +3330,24 @@ class CentralArtifactRegistry:
         candidates: Sequence[Mapping[str, Any]],
     ) -> dict[str, Any]:
         projection = _artifact_search_projection(manifest)
+        resource = {
+            "resource_id": canonical_view_id,
+            "canonical_resource_id": canonical_resource_id,
+            "source_view_revision": int(source_view_revision),
+            "route_scope": str(manifest.get("route_scope", "")),
+            "resource_type": str(manifest.get("resource_type", "artifact")),
+            "title": str(projection["title"]),
+            "description": str(projection["description"]),
+            "content_index": dict(projection["content_index"]),
+        }
+        resource["manifest"] = {
+            key: value for key, value in manifest.items()
+            if key not in resource or resource[key] != value
+        }
+        if resource["description"] == resource["content_index"].get("summary"):
+            resource.pop("description")
         return {
-            "resource": {
-                "resource_id": canonical_view_id,
-                "canonical_resource_id": canonical_resource_id,
-                "source_view_revision": int(source_view_revision),
-                "route_scope": str(manifest.get("route_scope", "")),
-                "resource_type": str(
-                    manifest.get("resource_type", "artifact")
-                ),
-                "title": str(projection["title"]),
-                "description": str(projection["description"]),
-                "content_index": dict(projection["content_index"]),
-                "manifest": dict(manifest),
-            },
+            "resource": resource,
             "existing_resources": [dict(item) for item in candidates],
             "engineering_boundaries": {
                 "raw_source_text_is_not_available": True,

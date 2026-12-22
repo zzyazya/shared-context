@@ -74,6 +74,15 @@ class CentralWorkHandoffs:
                     display_name TEXT, job_title TEXT,
                     PRIMARY KEY(team_id, user_id)
                 )""",
+                """CREATE TABLE IF NOT EXISTS handoff_recipient_status(
+                    handoff_id TEXT NOT NULL REFERENCES handoffs(handoff_id),
+                    team_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    note TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(handoff_id, user_id)
+                )""",
             ),
         )
 
@@ -296,8 +305,15 @@ class CentralWorkHandoffs:
         items = []
         with closing(open_runtime_sqlite(self.db_path)) as db:
             rows = db.execute(
-                """SELECT handoffs.* FROM handoff_recipients
+                """SELECT handoffs.*,
+                          COALESCE(hrs.status, 'pending') AS recipient_status,
+                          COALESCE(hrs.note, '') AS recipient_note,
+                          COALESCE(hrs.updated_at, '') AS recipient_updated_at
+                   FROM handoff_recipients
                    JOIN handoffs USING(handoff_id)
+                   LEFT JOIN handoff_recipient_status hrs
+                     ON hrs.handoff_id = handoffs.handoff_id
+                    AND hrs.user_id = handoff_recipients.user_id
                    WHERE handoff_recipients.team_id=? AND handoff_recipients.user_id=?
                    ORDER BY handoffs.created_at DESC, handoffs.handoff_id DESC""",
                 (principal.team_id, principal.user_id),
@@ -317,10 +333,62 @@ class CentralWorkHandoffs:
                     "title": intent["title"],
                     "intent_type": intent["intent_type"],
                     "next_action": intent["next_action"],
+                    "recipient_status": str(row["recipient_status"] or "pending"),
+                    "recipient_note": str(row["recipient_note"] or ""),
+                    "recipient_updated_at": str(row["recipient_updated_at"] or ""),
                 })
                 if len(items) == limit:
                     break
         return {"status": "ok", "items": items, "count": len(items)}
+
+    def update_recipient_status(
+        self,
+        principal: AuthenticatedPrincipal,
+        handoff_id: str,
+        status: str,
+        note: str = "",
+    ) -> dict[str, Any]:
+        work_intent_id(handoff_id)
+        normalized_status = str(status or "").strip().lower()
+        if normalized_status not in {"pending", "acknowledged", "resolved"}:
+            raise ValueError("work_handoff_recipient_status_invalid")
+        cleaned_note = str(note or "").strip()[:1000]
+        with runtime_sqlite_transaction(self.db_path, foreign_keys=True) as db:
+            row = db.execute(
+                """SELECT handoffs.* FROM handoff_recipients
+                   JOIN handoffs USING(handoff_id)
+                   WHERE handoffs.handoff_id=?
+                     AND handoff_recipients.team_id=?
+                     AND handoff_recipients.user_id=?""",
+                (handoff_id, principal.team_id, principal.user_id),
+            ).fetchone()
+            if row is None or not self._has_current_access(principal, row):
+                raise GovernanceAuthorizationError("work_handoff_recipient_not_found")
+            updated_at = now_iso()
+            db.execute(
+                """INSERT INTO handoff_recipient_status(
+                       handoff_id, team_id, user_id, status, note, updated_at
+                   ) VALUES(?,?,?,?,?,?)
+                   ON CONFLICT(handoff_id, user_id) DO UPDATE SET
+                       status=excluded.status,
+                       note=excluded.note,
+                       updated_at=excluded.updated_at""",
+                (
+                    handoff_id,
+                    principal.team_id,
+                    principal.user_id,
+                    normalized_status,
+                    cleaned_note,
+                    updated_at,
+                ),
+            )
+        return {
+            "status": "ok",
+            "handoff_id": handoff_id,
+            "recipient_status": normalized_status,
+            "recipient_note": cleaned_note,
+            "updated_at": updated_at,
+        }
 
     def read(
         self,
@@ -331,12 +399,20 @@ class CentralWorkHandoffs:
         work_intent_id(handoff_id)
         with closing(open_runtime_sqlite(self.db_path)) as db:
             row = db.execute(
-                """SELECT handoffs.* FROM handoffs WHERE handoff_id=? AND team_id=?
-                   AND (owner_user_id=? OR EXISTS(
+                """SELECT handoffs.*,
+                          COALESCE(hrs.status, 'pending') AS recipient_status,
+                          COALESCE(hrs.note, '') AS recipient_note,
+                          COALESCE(hrs.updated_at, '') AS recipient_updated_at
+                   FROM handoffs
+                   LEFT JOIN handoff_recipient_status hrs
+                     ON hrs.handoff_id = handoffs.handoff_id
+                    AND hrs.user_id = ?
+                   WHERE handoffs.handoff_id=? AND handoffs.team_id=?
+                   AND (handoffs.owner_user_id=? OR EXISTS(
                        SELECT 1 FROM handoff_recipients
                        WHERE handoff_recipients.handoff_id=handoffs.handoff_id AND user_id=?
                    ))""",
-                (handoff_id, principal.team_id, principal.user_id, principal.user_id),
+                (principal.user_id, handoff_id, principal.team_id, principal.user_id, principal.user_id),
             ).fetchone()
         if row is None or not self._has_current_access(principal, row):
             return {"status": "not_found", "reason": "work_handoff_not_found"}
@@ -349,6 +425,9 @@ class CentralWorkHandoffs:
             **snapshot,
             "sender_user_id": row["owner_user_id"],
             "created_at": row["created_at"],
+            "recipient_status": str(row["recipient_status"] or "pending"),
+            "recipient_note": str(row["recipient_note"] or ""),
+            "recipient_updated_at": str(row["recipient_updated_at"] or ""),
             "unavailable_artifact_count": len(artifacts) - len(visible),
         }
 

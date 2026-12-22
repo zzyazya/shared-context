@@ -436,6 +436,16 @@ class DesignGeneratedRouteStrategy:
             decision.content = str(proposal.get("proposed_content_body", ""))
         if decision.stale_base_action not in {"conflict", "rebase", "review"}:
             raise GeneratedAssetValidationError("design_stale_base_action_invalid")
+        if (
+            current
+            and proposal["route_payload"].get("change_kind") == "artifact_identity_rebind"
+            and decision.route_decision_code == "evolve"
+            and target_id == current.get("canonical_resource_id")
+            and decision.observed_target_revision == current.get("latest_canonical_revision")
+            and sha256_text(decision.content) == decision.observed_target_content_hash
+            and decision.manifest.get("artifact_members", []) == current.get("artifact_members", [])
+        ):
+            decision.engine_action = "noop"
         return decision
 
 

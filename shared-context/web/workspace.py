@@ -1,9 +1,13 @@
 """Project the authenticated Broker's bounded results into browser records."""
 
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from broker import Unavailable, key, project_key, workspace_hint
+if __package__:
+    from .broker import Unavailable, key, project_key, workspace_hint
+else:
+    from broker import Unavailable, key, project_key, workspace_hint
 
 
 STATUS = {
@@ -46,6 +50,9 @@ def inbox(call, projects):
             "date": item["created_at"][:16].replace("T", " "), "title": item["title"],
             "intent_type": item["intent_type"], "text": item["next_action"], "source_format": "handoff",
             "next_action": item["next_action"], "context": "同步给我",
+            "recipient_status": item.get("recipient_status") or "pending",
+            "recipient_note": item.get("recipient_note") or "",
+            "recipient_updated_at": item.get("recipient_updated_at") or "",
         })
     return result
 
@@ -95,12 +102,14 @@ def handoff_content(intent, prefix):
 def project_data(call, record, viewer, query=""):
     pid = project_key(record)
     items, references, warnings = {}, {}, []
+    design_aliases = {}
+    maintainer_ids = {entry["user_id"] for entry in record.get("maintainers", [])}
+    is_project_maintainer = viewer in maintainer_ids
     roles = {entry["user_id"]: "项目维护者" for entry in record["maintainers"]}
     for owner in record["member_user_ids"]:
         roles.setdefault(owner, "项目成员")
     if record.get("created_by"):
         roles.setdefault(record["created_by"], "项目创建者")
-    roster = list(roles)
     roles.setdefault(viewer, "当前访问者")
 
     def add(kind, title, owner, date, text, identifier, **extra):
@@ -133,8 +142,10 @@ def project_data(call, record, viewer, query=""):
         hint = workspace_hint(record, workspace)
         result = request("/web/resources", dict(scope="project", workspace=hint, query=query,
                                                 limit=100, rerank="off"), "项目资料")
-        if result.get("truncated") or len(result.get("resources", [])) >= 100:
-            warnings.append("资料仅展示首批结果，可用中央搜索缩小范围")
+        if result.get("documents_truncated", result.get("truncated")):
+            warnings.append("项目知识仅展示首批结果，可用中央搜索缩小范围")
+        if result.get("designs_truncated", result.get("truncated")):
+            warnings.append("设计演进仅展示首批结果，可用中央搜索缩小范围")
         for row in result.get("resources", []):
             selector = row.get("exact_selector") or {}
             plane = selector.get("plane")
@@ -144,11 +155,71 @@ def project_data(call, record, viewer, query=""):
             design = plane == "generated" or metadata.get("route_scope") == "design_thinking"
             identifier = key(pid, selector)
             resource_type = metadata.get("project_context_role") or row.get("resource_type")
-            summary = row.get("content_index", {}).get("summary") or row.get("description")
-            add("designs" if design else "docs", row["title"], row.get("owner_user_id"),
+            summary = row.get("summary") or row.get("content_index", {}).get("summary") or row.get("description")
+            fb = row.get("feedback") if isinstance(row.get("feedback"), dict) else {}
+            owner_uid = row.get("owner_user_id") or ""
+            add("designs" if design else "docs", row["title"], owner_uid,
                 row.get("updated_at"), summary, identifier, resource_type=resource_type,
+                resource_id=str(row.get("resource_id") or ""),
+                feedback={
+                    "helpful": int(fb.get("helpful") or 0),
+                    "outdated": int(fb.get("outdated") or 0),
+                    "inaccurate": int(fb.get("inaccurate") or 0),
+                    "archived": bool(fb.get("archived")),
+                    "pinned": bool(fb.get("pinned")),
+                    "viewer_vote": str(fb.get("viewer_vote") or ""),
+                },
+                can_curate=bool(is_project_maintainer or (owner_uid and owner_uid == viewer)),
                 context=metadata.get("design_domain") or "项目资料", source_format="text")
             references[identifier] = (plane, selector, hint)
+            if design:
+                object_key = metadata.get("design_object_key")
+                scope = selector.get("scope_ref")
+                if object_key and scope and metadata.get("design_domain"):
+                    items[identifier]["design_group"] = key(pid, scope, metadata["design_domain"], object_key)
+                    aliases = metadata.get("object_aliases") or []
+                    if isinstance(aliases, list):
+                        design_aliases[identifier] = {
+                            (scope, metadata["design_domain"], name.strip().casefold())
+                            for name in aliases if isinstance(name, str) and len(name.strip()) >= 4
+                        }
+                if plane == "artifact":
+                    items[identifier]["filename"] = Path(row.get("source", {}).get("path_display") or "").name
+                documents = []
+                for child in row.get("design_artifact_members", []):
+                    if not child.get("title"):
+                        continue
+                    document = {"title": child["title"], "filename": Path(child.get("binding_display") or "").name}
+                    child_selector = child.get("exact_selector") or {}
+                    if plane == "artifact" and child_selector.get("plane") == "artifact":
+                        document["text"] = child.get("summary", "")
+                        if "full_text" in child.get("allowed_read_operations", []):
+                            child_id = key(pid, identifier, child_selector)
+                            document["id"] = child_id
+                            references[child_id] = ("artifact", child_selector, hint)
+                    elif plane == "generated" and all(child.get(field) for field in (
+                        "canonical_resource_id", "canonical_view_id", "full_version_digest", "governed_scope_ref"
+                    )):
+                        child_id = key(pid, identifier, child["canonical_view_id"], child["full_version_digest"])
+                        document["id"] = child_id
+                        references[child_id] = ("design_member", selector, child)
+                    elif plane != "generated":
+                        continue
+                    if document not in documents:
+                        documents.append(document)
+                items[identifier].update(documents=documents, snapshot=plane == "generated",
+                                         documents_truncated=bool(row.get("design_artifact_members_truncated")))
+
+    plans = {identifier: aliases for identifier, aliases in design_aliases.items()
+             if not items[identifier]["snapshot"] and not items[identifier]["feedback"]["archived"]}
+    plan_groups = {items[identifier]["design_group"] for identifier in plans}
+    for identifier, aliases in design_aliases.items():
+        item = items[identifier]
+        if not item["snapshot"] or item["documents"] or item["design_group"] in plan_groups:
+            continue
+        matches = [plan for plan, names in plans.items() if aliases & names]
+        if len(matches) == 1:
+            item["related_plan_id"] = matches[0]
 
     if record["governance_state"] == "public":
         body = dict(project_id=record["project_id"], limit=20, query=query)
@@ -174,19 +245,34 @@ def project_data(call, record, viewer, query=""):
     else:
         warnings.append("私有治理项目尚未启用公共任务")
 
+    roster = [viewer, *(owner for owner in roles if owner != viewer and re.fullmatch(r"gz[0-9]{4,5}", owner))]
     for owner in roster[:12]:
         result = request("/user-handbook/search", {"query": {"owner_user_id": owner, "text": query},
-                                                   "limit": 12}, "成员共享经验")
+                                                   "limit": 20}, "成员共享经验")
+        if result.get("truncated") or len(result.get("results", [])) >= 20:
+            warnings.append("成员共享经验每人最多展示 20 张，可用中央搜索缩小范围")
         for card in result.get("results", []):
-            if card.get("owner_user_id") != owner or card.get("maintenance_state") != "clean":
+            if (card.get("owner_user_id") != owner or card.get("maintenance_state") != "clean"
+                    or card.get("lifecycle_status") != "active" or card.get("grant_state") != "active"
+                    or not card.get("grant_id") or not card.get("scope_ref")):
                 continue
+            card_item_id = key(pid, card["canonical_resource_id"], card["resolved_revision"])
             add("methods", card["title"], owner, card.get("updated_at"), card["summary"],
-                key(pid, card["canonical_resource_id"], card["resolved_revision"]),
+                card_item_id,
+                canonical_resource_id=str(card["canonical_resource_id"]),
+                owner_user_id=owner,
+                is_owner=(owner == viewer),
+                confirmation_state=str(card.get("confirmation_state") or ""),
                 context=card.get("work_domain") or "共享经验", resource_type=card["resource_type"],
                 inferred=card.get("confirmation_state") != "owner_confirmed",
                 advice=card.get("person_specific_delta", ""))
+            references[card_item_id] = ("method", {
+                "canonical_resource_id": str(card["canonical_resource_id"]), "owner_user_id": owner,
+                "resolved_revision": card["resolved_revision"], "content_hash": card.get("content_hash", ""),
+                "grant_id": card["grant_id"], "scope_ref": card["scope_ref"],
+            }, None)
     if len(roster) > 12:
-        warnings.append("共享经验仅查询前 12 位项目成员")
+        warnings.append("成员共享经验仅查询本人及前 11 位项目相关成员")
     members = [dict(id=key(owner), user=owner, title=owner, role=role, kind="members", avatar=index % 8)
                for index, (owner, role) in enumerate(roles.items())]
     for row in items.values():
@@ -194,3 +280,84 @@ def project_data(call, record, viewer, query=""):
     return dict(id=pid, name=record["display_name"], governance=record["governance_state"],
                 warnings=list(dict.fromkeys(warnings)), members=members,
                 items=sorted(items.values(), key=lambda row: row["date"], reverse=True)), references
+
+
+def build_web_module_brief(data, topic=""):
+    """Compose a Module Onboarding Brief directly from authorized project workspace data."""
+
+    query = str(topic or "").strip().lower()
+    items = data.get("items") or []
+
+    def matches(item):
+        if not query:
+            return True
+        hay = " ".join([
+            str(item.get("title") or ""),
+            str(item.get("text") or ""),
+            str(item.get("context") or ""),
+            str(item.get("blocker") or ""),
+            str(item.get("advice") or ""),
+        ]).lower()
+        return query in hay
+
+    def non_archived(item):
+        fb = item.get("feedback") or {}
+        return not fb.get("archived")
+
+    rules = [item for item in items if item["kind"] == "docs" and non_archived(item) and matches(item)][:6]
+    designs = [item for item in items if item["kind"] == "designs" and non_archived(item) and matches(item)][:6]
+    work = [item for item in items if item["kind"] == "work" and matches(item)]
+    blockers = [item for item in work if item.get("status") == "已阻塞" or item.get("blocker")][:6]
+    verifications = [item for item in work if item.get("status") == "待验证"][:6]
+    methods = [item for item in items if item["kind"] == "methods" and matches(item)][:6]
+
+    heading = f"# 模块接手简报：{data['name']}" + (f" · {topic.strip()}" if query else "")
+    lines = [heading, ""]
+    lines.append("## 1. 核心规则与项目知识")
+    if rules:
+        for r in rules:
+            lines.append(f"- **{r['title']}** — {r.get('text') or '（暂无摘要）'}")
+    else:
+        lines.append("- （暂无匹配规则/知识）")
+    lines.append("")
+    lines.append("## 2. 设计演进与决策")
+    if designs:
+        for d in designs:
+            lines.append(f"- **{d['title']}** — {d.get('text') or '（暂无摘要）'}")
+    else:
+        lines.append("- （暂无匹配设计演进）")
+    lines.append("")
+    lines.append("## 3. 阻塞与待验收工作项")
+    if blockers or verifications:
+        for b in blockers:
+            lines.append(f"- [阻塞] **{b['title']}**：{b.get('blocker') or b.get('text') or '已阻塞'}")
+        for v in verifications:
+            lines.append(f"- [待验证] **{v['title']}** — {v.get('text') or ''}")
+    else:
+        lines.append("- （暂无匹配阻塞或待验证项）")
+    lines.append("")
+    lines.append("## 4. 相关同事共享方法")
+    if methods:
+        for m in methods:
+            lines.append(f"- **{m['title']}**（{m.get('owner_user_id') or ''}） — {m.get('text') or ''}")
+    else:
+        lines.append("- （暂无匹配共享方法）")
+
+    return {
+        "status": "ok",
+        "project_name": data["name"],
+        "topic": topic.strip(),
+        "counts": {
+            "rules": len(rules),
+            "designs": len(designs),
+            "blockers": len(blockers),
+            "verifications": len(verifications),
+            "methods": len(methods),
+        },
+        "rules": [{"id": r["id"], "title": r["title"], "summary": r.get("text", "")} for r in rules],
+        "designs": [{"id": d["id"], "title": d["title"], "summary": d.get("text", "")} for d in designs],
+        "blockers": [{"id": b["id"], "title": b["title"], "blocker": b.get("blocker") or b.get("text", "")} for b in blockers],
+        "verifications": [{"id": v["id"], "title": v["title"], "summary": v.get("text", "")} for v in verifications],
+        "methods": [{"id": m["id"], "title": m["title"], "owner": m.get("owner_user_id", ""), "summary": m.get("text", "")} for m in methods],
+        "brief_markdown": "\n".join(lines),
+    }

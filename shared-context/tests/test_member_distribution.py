@@ -2,18 +2,38 @@ from __future__ import annotations
 
 import json
 import asyncio
+import hashlib
 import os
 from pathlib import Path
 import sqlite3
 import socket
 import subprocess
 import sys
+import zipfile
 
 import pytest
 
 from shared_context import installer
 from shared_context.member_install import check_state, database_signature, prepare
 from shared_context.runtime_launch import agent_command, distribution_root, module_command
+
+
+def test_offline_build_requires_intact_distribution_and_identical_settings(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
+    from build_member import verify_previous_distribution
+
+    archive = tmp_path / "runtime-and-services-win-x64.zip"
+    configuration = {"central": {"url": "https://broker.test", "token": "team-test-token"}}
+    with zipfile.ZipFile(archive, "w") as package:
+        package.writestr("shared-context-client/shared-context.config.json", json.dumps(configuration))
+    manifest = {"sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}
+    (tmp_path / "release-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    verify_previous_distribution(tmp_path, configuration)
+    with pytest.raises(ValueError, match="offline_member_configuration_changed"):
+        verify_previous_distribution(tmp_path, {"central": {**configuration["central"], "token": "changed"}})
+    archive.write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="digest_mismatch"):
+        verify_previous_distribution(tmp_path, configuration)
 
 
 def test_frozen_launch_uses_native_modes_without_python_module_arguments(tmp_path, monkeypatch):
@@ -156,7 +176,7 @@ def test_real_member_executable_mcp_hook_and_service_lifecycle(tmp_path, monkeyp
         ) as client:
             listing = await client.list_tools()
             assert {tool.name for tool in listing.tools} == set(CONSUMER_MCP_TOOL_NAMES)
-            readiness = await client.call_tool("ensure_workspace_ready_tool", {"workspace_path": str(tmp_path)})
+            readiness = await client.call_tool("shared_context_setup", {"action": "status", "workspace_path": str(tmp_path)})
             assert readiness.structured_content["status"] == "identity_required"
 
     asyncio.run(asyncio.wait_for(connect(), timeout=45))

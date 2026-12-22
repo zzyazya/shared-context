@@ -807,6 +807,16 @@ def test_governed_artifact_identity_rebind_updates_same_canonical(
         "Governed workflow framework"
     )
 
+    changed_member = deepcopy(rebound)
+    changed_member["proposal_id"] = "identity-rebind-changed-member"
+    changed_member["local_revision"] = 3
+    updated_manifest = changed_member["route_payload"]["manifest"]
+    updated_manifest["revision_ref"]["local_revision"] = 3
+    updated_manifest["artifact_members"][0]["full_version_digest"] = sha256_text("updated artifact")
+    changed_member["proposal_payload_hash"] = proposal_payload_hash(changed_member)
+    third = _process(engine, principal, changed_member)
+    assert third["accepted_canonical_revision"] == 2
+
 
 def test_design_decision_retries_when_target_advances_before_commit_cas(
     tmp_path: Path,

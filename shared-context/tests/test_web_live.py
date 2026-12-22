@@ -14,6 +14,31 @@ from shared_context.plugin.http_server import make_sidecar_server
 from shared_context.plugin.sidecar import LocalSidecar
 
 
+def test_web_workspace_follows_broker_lifetime_only_when_configured(tmp_path):
+    from shared_context.central.http_server import make_broker_server
+
+    team = tmp_path / "team"
+    with make_broker_server("127.0.0.1", 0, team, token="test-broker") as server:
+        assert server.workspace_server is None
+    config = tmp_path / "web-workspace.json"
+    config.write_text(json.dumps({"host": "127.0.0.1", "port": 0}), encoding="utf8")
+    with make_broker_server("127.0.0.1", 0, team, token="test-broker") as server:
+        assert server.workspace_status == "running"
+        web = server.workspace_server
+        assert web.config["central"]["url"] == f"http://127.0.0.1:{server.server_port}"
+        connection = HTTPConnection("127.0.0.1", web.server_port, timeout=3)
+        try:
+            connection.request("GET", "/health")
+            assert json.loads(connection.getresponse().read()) == {"status": "ok", "mode": "live"}
+        finally:
+            connection.close()
+    assert web.socket.fileno() == -1
+    config.write_text(json.dumps({"host": "0.0.0.0", "port": 0}), encoding="utf8")
+    with make_broker_server("127.0.0.1", 0, team, token="test-broker") as server:
+        assert server.workspace_status.startswith("failed:")
+        assert server.workspace_server is None
+
+
 @pytest.fixture
 def live_stack(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "web"))
@@ -61,6 +86,145 @@ def live_stack(tmp_path, monkeypatch):
     finally:
         stop_server(web)
         stop_server(central)
+
+
+def test_web_refresh_includes_viewer_and_visible_authors_without_private_cards(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "web"))
+    from workspace import project_data
+
+    project = dict(project_id="test", display_name="Example", governance_state="private",
+                   workspace_ids=["ws"], member_user_ids=["gz1002"], maintainers=[])
+    requests = []
+    revision = 1
+
+    def call(path, body):
+        if path == "/web/resources":
+            return {"status": "ok", "resources": [{
+                "resource_type": "design_artifact", "title": "Design", "owner_user_id": "gz1003",
+                "source": {"metadata": {"route_scope": "design_thinking"}},
+                "exact_selector": {"plane": "artifact", "resource_id": "private-reference"},
+                "design_artifact_members": [
+                    {"title": "Child", "allowed_read_operations": ["full_text"],
+                     "exact_selector": {"plane": "artifact", "resource_id": "child-resource"}},
+                    {"title": "Summary", "allowed_read_operations": ["summary"],
+                     "exact_selector": {"plane": "artifact", "resource_id": "summary-resource"}},
+                ],
+            }]}
+        assert path == "/user-handbook/search"
+        owner = body["query"]["owner_user_id"]
+        requests.append(owner)
+        card = dict(owner_user_id=owner, title="Method", summary="Visible", maintenance_state="clean",
+                    resource_type="user_method_playbook", canonical_resource_id=owner,
+                    resolved_revision=revision, content_hash="visible-content-hash", grant_state="active", lifecycle_status="active",
+                    grant_id="grant", scope_ref="team")
+        return {"status": "ok", "results": [card, dict(card, grant_id="", title="Private"),
+                                            dict(card, grant_state="revoked", title="Revoked")]}
+
+    first, references = project_data(call, project, "gz1001")
+    assert requests == ["gz1001", "gz1002", "gz1003"]
+    methods = [item for item in first["items"] if item["kind"] == "methods"]
+    assert len(methods) == 3 and all(item["title"] == "Method" for item in methods)
+    for method in methods:
+        selector = references[method["id"]][1]
+        assert selector["resolved_revision"] == revision and selector["grant_id"] == "grant"
+        assert selector["content_hash"] == "visible-content-hash"
+    assert "visible-content-hash" not in json.dumps(first)
+    design = next(item for item in first["items"] if item["kind"] == "designs")
+    child, summary = design["documents"]
+    assert references[child["id"]][1]["resource_id"] == "child-resource"
+    assert "id" not in summary
+    assert "exact_selector" not in json.dumps(first)
+    revision += 1
+    second, _ = project_data(call, project, "gz1001")
+    assert not {item["id"] for item in methods} & {item["id"] for item in second["items"]}
+
+
+def test_related_plan_requires_unique_visible_alias_in_same_scope(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "web"))
+    from workspace import project_data
+
+    project = dict(project_id="test", display_name="Test", workspace_ids=["ws"], governance_state="private",
+                   maintainers=[], member_user_ids=[])
+
+    def design(plane, name, scope):
+        return {"title": name, "exact_selector": {"plane": plane, "resource_id": name, "scope_ref": scope},
+                "source": {"metadata": {"route_scope": "design_thinking", "design_domain": "product",
+                                         "design_object_key": name, "object_aliases": ["扫雷房炸弹"]}}}
+
+    rows = [design("generated", "状态机", "project"), design("artifact", "玩法", "project"),
+            design("artifact", "其他项目", "another")]
+
+    def load():
+        data, _ = project_data(lambda path, body: {"status": "ok", "resources": rows}, project, "gz1001")
+        return {row["title"]: row for row in data["items"]}
+
+    result = load()
+    assert result["状态机"]["related_plan_id"] == result["玩法"]["id"]
+    assert result["状态机"]["documents"] == []
+    rows.append(design("artifact", "音效", "project"))
+    assert "related_plan_id" not in load()["状态机"]
+
+
+def test_history_documents_are_read_through_the_exact_parent_and_page(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "web"))
+    import broker
+    from workspace import project_data
+
+    record = dict(project_id="demo", display_name="Demo", governance_state="private",
+                  maintainers=[], member_user_ids=[], workspace_ids=["workspace"])
+    parent = {"plane": "generated", "scope_ref": "scope", "canonical_revision": 7}
+    member = dict(title="Same", canonical_view_id="cview_child", canonical_resource_id="artifact",
+                  governed_scope_ref="scope", full_version_digest="expected", binding_display="docs/plan.md")
+    resource = dict(resource_type="design_evolution", title="Same", exact_selector=parent,
+                    source={"metadata": {"design_domain": "product", "design_object_key": "feature"}},
+                    design_artifact_members=[member])
+    current = dict(resource, resource_type="design_artifact",
+                   exact_selector={"plane": "artifact", "scope_ref": "scope"},
+                   design_artifact_members=[])
+    current["source"] = {"metadata": {**resource["source"]["metadata"], "route_scope": "design_thinking"}}
+    other = {**current, "exact_selector": {"plane": "artifact", "scope_ref": "other"}}
+    data, refs = project_data(lambda path, body: {"status": "ok", "resources": [resource, current, other]},
+                              record, "gz1001")
+    note, spec, separate = data["items"]
+    assert note["design_group"] == spec["design_group"] != separate["design_group"]
+    document = note["documents"][0]
+    assert document["filename"] == "plan.md"
+    assert "canonical_view_id" not in json.dumps(data)
+    ref = refs[document["id"]]
+    pages = []
+
+    def read(path, body):
+        assert path == "/generated/design-member/resolve"
+        assert body["parent_exact_selector"] == parent and body["member_canonical_view_id"] == "cview_child"
+        start = body["start_line"]
+        pages.append(start)
+        return dict(status="ok", parent_exact_selector=parent, operation="full_text",
+                    artifact_exact_selector=dict(plane="artifact", canonical_resource_id="artifact",
+                                                 canonical_view_id="cview_child", scope_ref="scope", content_digest="expected"),
+                    result=dict(status="readable_now", loaded_mode="full_text", resource_id="cview_child",
+                                content_hash="expected", content=f"line {start}", start_line=start,
+                                next_start_line=start + 1, at_source_end=start == 2))
+
+    assert broker.source_content(read, ref) == "line 1\nline 2"
+    assert pages == [1, 2]
+    with pytest.raises(broker.Unavailable):
+        broker.source_content(lambda path, body: {**read(path, body), "parent_exact_selector": {}}, ref)
+    with pytest.raises(broker.Unavailable, match="离线"):
+        broker.source_content(lambda *_: {"result": {"status": "owner_offline"}}, ref)
+
+
+def test_design_outline_separates_topics_and_binds_legacy_guide_to_body(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "web"))
+    import design_outline
+    monkeypatch.setattr(design_outline, "GUIDES", tmp_path)
+    legacy = "## 当前摘要\n现行方案\n## 演进过程\n历史决定\n\n后续依据"
+    filename = hashlib.sha256(legacy.encode()).hexdigest() + ".md"
+    (tmp_path / filename).write_text("### 能力\n- 配置｜原值 → 新值｜实测调整｜1,2", encoding="utf8")
+    assert design_outline.design_outline(legacy)[0]["changes"][0]["paragraphs"] == [1, 2]
+    assert not design_outline.design_outline(legacy + "新增内容")
+    modern = "## 演进过程\n### A\n- 触发｜甲 → 乙｜修复\n### B\n- 行为｜新增｜需求"
+    assert [group["title"] for group in design_outline.design_outline(modern)] == ["A", "B"]
+    assert not design_outline.design_outline(modern + "\n不完整")
 
 
 def test_authenticated_read_only_site(live_stack):

@@ -436,32 +436,27 @@ def test_unchanged_registration_prunes_existing_backups_without_rewriting(
 def test_consumer_mcp_surface_covers_product_flows_not_operator_diagnostics() -> None:
     enabled = set(CONSUMER_MCP_TOOL_NAMES)
 
-    assert len(CONSUMER_MCP_TOOL_NAMES) == len(enabled) == 26
+    assert len(CONSUMER_MCP_TOOL_NAMES) == len(enabled) == 10
     assert {
-        "route_shared_context_command_tool",
-        "assist_checkpoint_tool",
-        "assist_control_task_attention_tool",
-        "recommend_context_resources_tool",
-        "read_context_resource_tool",
-        "resolve_design_artifact_member_tool",
-        "manage_user_knowledge_tool",
-        "assist_collect_work_catalog_sources_tool",
-        "assist_compose_work_catalog_tool",
-        "get_public_project_work_context_tool",
-        "read_public_project_work_item_tool",
-        "apply_public_project_work_catalog_tool",
-        "submit_public_project_work_contribution_tool",
-        "submit_public_project_work_verification_tool",
-        "set_public_project_work_participation_tool",
-    } <= enabled
+        "shared_context_setup",
+        "consult_context",
+        "read_context",
+        "manage_context_access",
+        "handoff_work_intent",
+        "inbox_work_intents",
+        "manage_my_methods",
+        "query_project_progress",
+        "update_project_progress",
+        "get_module_brief",
+    } == enabled
     assert {
-        "search_user_handbook_tool",
         "consume_user_handbook_tool",
         "run_context_trigger_tool",
         "confirm_background_recovery_tool",
         "set_project_maintainers_tool",
         "set_project_members_tool",
         "set_project_access_tool",
+        "doctor_context_tool",
     }.isdisjoint(enabled)
 
 

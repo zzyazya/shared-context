@@ -48,7 +48,7 @@ python scripts/consumer_blackbox/runner.py run `
   --mcp-mode disabled
 ```
 
-通过后，再用新的证据目录运行一次 `--mcp-mode shared-context --enabled-tool assist_checkpoint_tool`，验证闭合的进程级 MCP 配置能被 App Server 接受。no-turn 阶段 MCP 可能惰性启动，因此它不等于真实工具调用已经通过。
+通过后，再用新的证据目录运行一次 `--mcp-mode shared-context --enabled-tool consult_context`，验证闭合的进程级 MCP 配置能被 App Server 接受。no-turn 阶段 MCP 可能惰性启动，因此它不等于真实工具调用已经通过。
 
 ## 未来单轮与多轮
 

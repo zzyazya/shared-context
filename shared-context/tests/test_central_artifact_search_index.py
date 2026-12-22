@@ -699,6 +699,30 @@ def test_search_recall_is_bounded_and_reports_truncation(
     assert len(checked_view_ids) == ARTIFACT_SEARCH_CANDIDATE_SCAN_BUDGET
 
 
+def test_web_designs_keep_a_separate_slot_before_recall_and_ranking(tmp_path, monkeypatch):
+    registry = CentralArtifactRegistry(tmp_path / "central")
+    monkeypatch.setattr("shared_context.central.artifact_registry.ARTIFACT_SEARCH_CANDIDATE_SCAN_BUDGET", 8)
+    with registry._transaction() as db:
+        for ordinal in range(12):
+            _seed_indexed_view(registry, db, ordinal=ordinal, title=f"needle {ordinal:02d}")
+        db.execute("UPDATE canonical_artifact_views SET route_scope='design_thinking' WHERE canonical_view_id='cview_0011'")
+        db.execute("UPDATE artifact_read_grants SET route_scope='design_thinking' WHERE canonical_view_id='cview_0011'")
+    for query in ("", "needle"):
+        result = registry.search_resources(
+            _principal(), scope="project", query=query, limit=2,
+            required_governed_scope_refs=(WORKSPACE_SCOPE,), separate_designs=True,
+        )
+        assert result["candidate_scanned"] <= 8
+        assert result["section_limits"] == {"documents": True, "designs": False}
+        assert len(result["resources"]) == 3
+        assert result["resources"][-1]["resource_id"] == "cview_0011"
+        denied = registry.search_resources(
+            _principal(), scope="project", query=query, limit=2,
+            required_governed_scope_refs=("unrelated",), separate_designs=True,
+        )
+        assert not denied["resources"]
+
+
 def test_search_index_never_bypasses_exact_visibility(tmp_path: Path) -> None:
     registry = CentralArtifactRegistry(tmp_path / "central")
     with registry._transaction() as db:

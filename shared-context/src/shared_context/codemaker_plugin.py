@@ -61,6 +61,7 @@ export default async function sharedContextCodemaker({ client }) {
   return {
     "chat.message": async (input, output) => {
       try {
+        if (process.env.SHARED_CONTEXT_INTERNAL_LLM_CALL === "1") return;
         const sessionId = input.sessionID;
         const message = output.message;
         const turnId = message?.id;
@@ -93,6 +94,7 @@ export default async function sharedContextCodemaker({ client }) {
 
     event: async ({ event }) => {
       try {
+        if (process.env.SHARED_CONTEXT_INTERNAL_LLM_CALL === "1") return;
         const sessionId = event?.properties?.sessionID;
         if (event?.type === "session.deleted") {
           turns.delete(sessionId);

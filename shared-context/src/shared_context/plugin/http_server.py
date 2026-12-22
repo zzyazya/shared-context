@@ -670,6 +670,9 @@ def first_invalid_json_boolean(
 
 
 def main(argv: list[str] | None = None) -> int:
+    from ..contracts.llm_usage import configure_usage_home
+    from ..contracts.paths import default_home
+
     parser = argparse.ArgumentParser(prog="shared-context-sidecar")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
@@ -677,6 +680,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--team-home", default="")
     parser.add_argument("--token", default="")
     args = parser.parse_args(argv)
+    configure_usage_home(Path(args.home) if args.home else default_home())
     server = make_sidecar_server(args.host, args.port, Path(args.home) if args.home else None, Path(args.team_home) if args.team_home else None, args.token)
     print(json.dumps({"status": "serving", "mode": "sidecar", "host": args.host, "port": args.port}, ensure_ascii=False), flush=True)
     try:

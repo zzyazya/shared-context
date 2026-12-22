@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from collections import OrderedDict
+import hashlib
 import json
 import os
 import re
 import shutil
 import sqlite3
+import threading
 import time
 from dataclasses import fields
 from pathlib import Path
@@ -26,6 +29,7 @@ from ..contracts.models import (
 from .steward_llm import (
     CentralStewardLLMError,
     central_search_rerank_json,
+    central_search_rerank_mode,
     central_steward_json,
 )
 from ..contracts.policy import (
@@ -33,6 +37,10 @@ from ..contracts.policy import (
     can_read,
     discover_principals,
     governed_project_ids,
+)
+from ..contracts.hybrid_search import (
+    expand_query_terms,
+    hybrid_text_score,
 )
 from ..contracts.query import (
     SEARCH_DOCUMENT_MAX_TERMS,
@@ -57,7 +65,7 @@ from ..contracts.utils import (
 CENTRAL_STEWARD_MIN_APPLY_CONFIDENCE = 0.45
 CENTRAL_STEWARD_SCHEMA_VERSION = "central_steward.v2"
 CENTRAL_STEWARD_MAX_RELATED_RESOURCES = 12
-CENTRAL_STEWARD_BATCH_SIZE = 3
+CENTRAL_STEWARD_BATCH_SIZE = 8
 CENTRAL_STEWARD_MAX_LIST_ITEMS = 12
 CENTRAL_STEWARD_RETRY_BASE_SECONDS = 30
 CENTRAL_STEWARD_RETRY_MAX_SECONDS = 3600
@@ -1831,9 +1839,25 @@ class CentralRegistry:
             doc = docs.get(resource_id)
             if doc is None or not compact_doc_discoverable(doc, identity, workspace):
                 continue
-            if query.strip() and not search_doc_matches_query(doc, query_plan):
+            lexical_matched = (not query.strip()) or search_doc_matches_query(doc, query_plan)
+            sem_score = 0.0
+            if query.strip():
+                doc_text = " ".join(
+                    [
+                        str(doc.get("title", "")),
+                        str(doc.get("summary_short", "")),
+                        " ".join(string_list(doc.get("tags"))),
+                        " ".join(string_list(doc.get("intents"))),
+                        " ".join(string_list(doc.get("entities"))),
+                        str(doc.get("evolution_excerpt", "")),
+                    ]
+                )
+                sem_score = hybrid_text_score(query, doc_text)
+            if query.strip() and not lexical_matched and sem_score < 0.30:
                 continue
             score = score_search_doc(doc, query_plan, workspace)
+            if query.strip():
+                score = round(score + (2.5 * sem_score if not lexical_matched else 1.2 * sem_score), 4)
             if score <= 0 and query.strip():
                 continue
             doc_scores.append((score, doc))
@@ -2505,6 +2529,12 @@ class CentralRegistry:
                     ("term", term, "term"),
                 ]
             )
+        if str(query_plan.get("query", "")).strip():
+            seen_terms = set(query_plan["terms"])
+            for extra_term in expand_query_terms(str(query_plan.get("query", "")), max_extra_terms=8):
+                if extra_term not in seen_terms:
+                    seen_terms.add(extra_term)
+                    signals.append(("term", extra_term, "term"))
         required_project_ids: list[str] = []
         if scope in {"project", "workspace"} and workspace is None:
             return [], {}, False
@@ -5139,14 +5169,27 @@ def resource_matches_search_scope(
     return resource.space == scope or resource.visibility == scope
 
 
+_GENERIC_RERANK_CACHE_LOCK = threading.Lock()
+_GENERIC_RERANK_CACHE: OrderedDict[str, tuple[float, tuple[list[str], dict[str, Any]]]] = (
+    OrderedDict()
+)
+_GENERIC_RERANK_CACHE_TTL_SECONDS = 300.0
+_GENERIC_RERANK_CACHE_MAX_ENTRIES = 512
+
+
 def should_use_search_rerank(scored: list[tuple[float, dict[str, Any], ResourceManifest]], rerank: str) -> bool:
     if rerank in {"off", "false", "disabled"}:
         return False
     if rerank in {"on", "true", "force"}:
         return len(scored) >= 2
+    if central_search_rerank_mode() in {"off", "agent_delegated"}:
+        return False
     if len(scored) < 4:
         return False
     top = scored[0][0]
+    second = scored[1][0]
+    if top - second >= 0.15:
+        return False
     fourth = scored[min(3, len(scored) - 1)][0]
     return top - fourth < 0.25
 
@@ -5161,15 +5204,44 @@ def rerank_search_results(
             "resource_id": resource.resource_id,
             "title": doc.get("title", ""),
             "resource_type": doc.get("resource_type", ""),
-            "summary": doc.get("summary_short", ""),
+            "summary": str(doc.get("summary_short", ""))[:400],
             "tags": doc.get("tags", []),
             "intents": doc.get("intents", []),
-            "examples": doc.get("examples", []),
+            "examples": doc.get("examples", [])[:2],
             "score": score,
             "risk_flags": doc.get("risk_flags", []),
         }
         for score, doc, resource in scored
     ]
+    cache_key = hashlib.sha256(
+        json.dumps(
+            {
+                "fn": id(central_search_rerank_json),
+                "query": str(query).strip().casefold(),
+                "terms": sorted(str(t).casefold() for t in query_plan.get("terms", [])),
+                "candidates": [
+                    (
+                        item["resource_id"],
+                        item["title"],
+                        hashlib.sha256(item["summary"].encode("utf-8")).hexdigest()[:16],
+                    )
+                    for item in candidates
+                ],
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    now = time.monotonic()
+    with _GENERIC_RERANK_CACHE_LOCK:
+        cached = _GENERIC_RERANK_CACHE.get(cache_key)
+        if cached is not None:
+            expires_at, (cached_ids, cached_meta) = cached
+            if expires_at > now:
+                _GENERIC_RERANK_CACHE.move_to_end(cache_key)
+                return list(cached_ids), {**cached_meta, "cache": "hit"}
+            _GENERIC_RERANK_CACHE.pop(cache_key, None)
     try:
         result = central_search_rerank_json(query, query_plan, candidates)
     except CentralStewardLLMError as exc:
@@ -5177,7 +5249,16 @@ def rerank_search_results(
     ids = [item for item in string_list(result.get("resource_ids")) if any(candidate["resource_id"] == item for candidate in candidates)]
     if not ids:
         return [], {"status": "skipped", "reason": "llm_returned_no_valid_resource_ids"}
-    return ids, {"status": "used", "resource_ids": ids, "reason": str(result.get("reason", ""))}
+    meta = {"status": "used", "resource_ids": ids, "reason": str(result.get("reason", ""))}
+    with _GENERIC_RERANK_CACHE_LOCK:
+        _GENERIC_RERANK_CACHE[cache_key] = (
+            now + _GENERIC_RERANK_CACHE_TTL_SECONDS,
+            (list(ids), dict(meta)),
+        )
+        _GENERIC_RERANK_CACHE.move_to_end(cache_key)
+        while len(_GENERIC_RERANK_CACHE) > _GENERIC_RERANK_CACHE_MAX_ENTRIES:
+            _GENERIC_RERANK_CACHE.popitem(last=False)
+    return ids, meta
 
 
 def central_candidate_payload(

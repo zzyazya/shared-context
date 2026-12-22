@@ -30,6 +30,7 @@ DESIGN_MEMBER_FAILURE_REASONS = frozenset(
         "design_member_artifact_owner_offline",
         "design_member_artifact_missing",
         "design_member_owner_read_binding_stale",
+        "design_member_owner_read_response_invalid",
         "design_member_owner_endpoint_offline",
         "design_member_owner_read_missing",
         "design_member_owner_read_not_authorized",

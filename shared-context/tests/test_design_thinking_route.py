@@ -929,6 +929,28 @@ def test_two_pass_rejects_one_off_vibecoding_share_without_generating_note(tmp_p
     assert any("一次性分享稿" in item["reason"] for item in negative["items"].values())
 
 
+@pytest.mark.parametrize("target", ["", "existing-design"])
+def test_note_target_is_owned_by_admission(target):
+    from shared_context.plugin.design_thinking.llm import design_note_response_schema, validate_note_maintenance
+    from shared_context.plugin.design_thinking.models import DesignObjectCandidate
+
+    admitted = DesignObjectCandidate(
+        "bound", "product", "feature", "garden", "花园", "持久设计", "花坛恢复",
+        matched_resource_id=target,
+    )
+    bundle = DesignMaterialBundle("garden", [], [], [], {})
+    raw = {"notes": [{
+        "object_key": "garden", "subject": "花园", "summary": "保留花坛", "evolution_text": "保留七天",
+        "matched_resource_id": "unrelated-resource", "evidence_ranges": [],
+    }]}
+    assert "matched_resource_id" not in design_note_response_schema()["properties"]["notes"]["items"]["properties"]
+    notes, _ = validate_note_maintenance(raw, bundle, [admitted])
+    assert notes[0].matched_resource_id == target
+    raw["notes"][0]["object_key"] = "outside"
+    with pytest.raises(DesignThinkingLLMError, match="not_admitted"):
+        validate_note_maintenance(raw, bundle, [admitted])
+
+
 def test_two_pass_bound_product_design_creates_note_with_object_identity(tmp_path: Path) -> None:
     calls = []
 
@@ -2337,6 +2359,18 @@ def test_design_note_waves_preserve_conflicting_object_order() -> None:
         [item["processing_unit_id"] for item in wave]
         for wave in waves
     ] == [["a", "b", "d"], ["c"]]
+
+
+def test_design_wave_cannot_overtake_an_earlier_multi_topic_change():
+    topics = {"first": {"system"}, "bridge": {"system", "gameplay"},
+              "last": {"gameplay"}, "independent": {"other"}}
+    waves = disjoint_design_projection_waves(
+        [{"processing_unit_id": identifier} for identifier in topics],
+        topics, concurrency=3,
+    )
+    assert [[row["processing_unit_id"] for row in wave] for wave in waves] == [
+        ["first", "independent"], ["bridge"], ["last"],
+    ]
 
 
 def test_design_note_waves_use_near_complete_identity_not_common_tokens() -> None:

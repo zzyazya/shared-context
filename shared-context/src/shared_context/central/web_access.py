@@ -15,8 +15,9 @@ from ..contracts.work_media import MEDIA_DOWNLOAD_PATH
 
 WEB_READ_PATHS = frozenset({
     "/projects/list", "/web/resources", "/read-through-slice",
-    "/generated/read", "/user-handbook/search", "/public-project-work/context",
-    "/web/inbox", "/work-intents/read", MEDIA_DOWNLOAD_PATH, "/web/logout", "/web/register",
+    "/generated/read", "/generated/design-member/resolve", "/user-handbook/search", "/public-project-work/context",
+    "/web/inbox", "/web/inbox/status", "/web/feedback", "/web/methods/action", "/web/design/action", "/web/diagnostics",
+    "/work-intents/read", MEDIA_DOWNLOAD_PATH, "/web/logout", "/web/register",
 })
 
 

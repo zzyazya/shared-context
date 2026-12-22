@@ -242,19 +242,19 @@ def test_command_has_only_app_server_and_process_local_mcp(tmp_path: Path) -> No
         paths,
         tmp_path,
         mcp_mode="shared-context",
-        enabled_tools=("assist_checkpoint_tool",),
+        enabled_tools=("consult_context",),
     )
     enabled_command = build_app_server_command(enabled, manifest)
     override = enabled_command[enabled_command.index("-c", 1) + 3]
     assert "mcp_servers={shared-context={" in override
     assert "required=true" in override
-    assert 'enabled_tools=["assist_checkpoint_tool"]' in override
+    assert 'enabled_tools=["consult_context"]' in override
 
     unsafe = _run_spec(
         paths,
         tmp_path,
         mcp_mode="shared-context",
-        enabled_tools=("submit_public_project_work_catalog_tool",),
+        enabled_tools=("update_project_progress",),
     )
     with pytest.raises(SafeRunnerError, match="unsafe_or_unknown_mcp_tools"):
         build_app_server_command(unsafe, manifest)

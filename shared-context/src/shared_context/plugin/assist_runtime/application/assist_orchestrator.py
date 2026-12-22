@@ -501,7 +501,7 @@ class AssistOrchestrator:
                 sources.setdefault(claim_ref, []).append(binding)
         return {
             claim_ref: {
-                "tool": "read_context_resource_tool",
+                "tool": "read_context",
                 "arguments": {
                     "assist_source": {
                         "request_id": request_id,

@@ -95,14 +95,15 @@ def test_historical_assist_note_exposes_and_reads_its_pinned_document(tmp_path, 
             get_idempotency_receipt=lambda value: receipt if value == request_id else None,
             load_latest=lambda _task: snapshot,
         ))
-        note = call_mcp_tool("read_context_resource_tool", read_arguments)
+        note = call_mcp_tool("read_context", read_arguments)
         assert note["status"] == "readable_now", note
         linked = note["linked_documents"]
         assert linked["status"] == "linked"
         document = linked["items"][0]
         assert document["relative_path"] == "docs/combat/damage-pipeline.md"
         assert document["source_read"]["arguments"]["assist_source"]["member_canonical_view_id"] == member_id
-        original = call_mcp_tool("read_context_resource_tool", document["source_read"]["arguments"])
+        assert document["source_read"]["tool"] == "read_context"
+        original = call_mcp_tool("read_context", document["source_read"]["arguments"])
         assert original["status"] == "readable_now", original
         assert original["content"] == body
         assert original["source_freshness"] == "historical"
@@ -110,7 +111,7 @@ def test_historical_assist_note_exposes_and_reads_its_pinned_document(tmp_path, 
         assert owner_calls == ["full_text"]
         forged = deepcopy(document["source_read"]["arguments"])
         forged["assist_source"]["member_canonical_view_id"] = "cview_not_attached"
-        denied = call_mcp_tool("read_context_resource_tool", forged)
+        denied = call_mcp_tool("read_context", forged)
         assert denied["status"] in {"needs_permission", "stale"}, denied
         assert owner_calls == ["full_text"]
     finally:

@@ -10,7 +10,10 @@ import time
 from nacl.exceptions import CryptoError
 from nacl.public import Box, PrivateKey, PublicKey
 
-from broker import LoginRequired, LoginThrottled
+if __package__:
+    from .broker import LoginRequired, LoginThrottled
+else:
+    from broker import LoginRequired, LoginThrottled
 
 
 class TrialBox:

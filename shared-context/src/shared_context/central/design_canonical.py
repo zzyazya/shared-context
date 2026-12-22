@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import re
 from typing import Any
 
 from ..contracts.governance import AuthenticatedPrincipal
+from ..contracts.llm_transport import int_env, is_truthy_env
 from .generated_assets import (
     CentralGeneratedAssetRepository,
     GeneratedAssetAuthorizationError,
     GeneratedAssetValidationError,
     GeneratedRouteDecision,
 )
-from .steward_llm import central_design_canonical_json
+from .steward_llm import (
+    central_design_canonical_json,
+    central_design_canonical_patch_json,
+)
 
 
 DESIGN_CANONICAL_CONTENT_MAX_BYTES = 262_144
@@ -77,6 +82,156 @@ _EVIDENCE_LIST_FIELDS = {
     "artifact_refs",
     "module_terms",
 }
+
+
+def apply_design_section_patches(
+    current_content: str,
+    *,
+    new_summary: str,
+    section_patches: Sequence[Mapping[str, Any]],
+) -> str | None:
+    """Deterministically apply incremental topic patches to a canonical Design Note."""
+
+    text = str(current_content or "").replace("\r\n", "\n")
+    parts = re.split(r"(?m)^##\s+演进过程[ \t]*$", text, maxsplit=1)
+    if len(parts) != 2:
+        return None
+    before_history = parts[0]
+    history_body = parts[1].strip()
+
+    # Update ## 当前摘要 if present and new_summary is supplied.
+    updated_summary = str(new_summary or "").strip()
+    if updated_summary:
+        summary_match = re.search(r"(?m)^##\s+当前摘要[ \t]*$", before_history)
+        if summary_match:
+            header_prefix = before_history[: summary_match.start()].rstrip()
+            before_history = (
+                (header_prefix + "\n\n" if header_prefix else "")
+                + "## 当前摘要\n\n"
+                + updated_summary
+                + "\n\n"
+            )
+        else:
+            before_history = (
+                before_history.rstrip()
+                + "\n\n## 当前摘要\n\n"
+                + updated_summary
+                + "\n\n"
+            )
+
+    # Parse existing ### 主题名 sections in order.
+    topic_order: list[str] = []
+    topic_entries: dict[str, list[str]] = {}
+    preamble_lines: list[str] = []
+    active_topic = ""
+    for raw_line in history_body.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("### "):
+            active_topic = stripped[4:].strip()
+            if active_topic and active_topic not in topic_entries:
+                topic_order.append(active_topic)
+                topic_entries[active_topic] = []
+        elif active_topic:
+            if stripped:
+                topic_entries[active_topic].append(raw_line.rstrip())
+        else:
+            if stripped:
+                preamble_lines.append(raw_line.rstrip())
+
+    if not section_patches:
+        return None
+    for patch in section_patches:
+        topic = str(patch.get("topic", "")).strip()
+        action = str(patch.get("action", "append")).strip().casefold()
+        raw_entries = patch.get("entries", [])
+        if not topic or not isinstance(raw_entries, list):
+            return None
+        cleaned_entries: list[str] = []
+        for entry in raw_entries:
+            line = " ".join(str(entry or "").split()).strip()
+            if not line:
+                continue
+            if not line.startswith("- "):
+                line = f"- {line}"
+            cleaned_entries.append(line)
+        if not cleaned_entries:
+            continue
+        if topic not in topic_entries:
+            topic_order.append(topic)
+            topic_entries[topic] = []
+        if action == "replace":
+            topic_entries[topic] = cleaned_entries
+        else:
+            existing_set = set(topic_entries[topic])
+            for line in cleaned_entries:
+                if line not in existing_set:
+                    topic_entries[topic].append(line)
+                    existing_set.add(line)
+
+    rebuilt_sections: list[str] = []
+    if preamble_lines:
+        rebuilt_sections.append("\n".join(preamble_lines))
+    for topic in topic_order:
+        lines = topic_entries.get(topic, [])
+        if not lines:
+            continue
+        rebuilt_sections.append(f"### {topic}\n\n" + "\n".join(lines))
+    rebuilt_history = "\n\n".join(rebuilt_sections).strip()
+    if not rebuilt_history:
+        return None
+    return (
+        before_history.rstrip()
+        + "\n\n## 演进过程\n\n"
+        + rebuilt_history
+        + "\n"
+    )
+
+
+def _zero_candidate_fast_path_raw(
+    proposal: Mapping[str, Any],
+    proposal_manifest: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Build a direct 'new' decision when no existing candidate can conflict."""
+
+    if not is_truthy_env(
+        "SHARED_CONTEXT_CENTRAL_DESIGN_ZERO_CANDIDATE_FAST_PATH",
+        default=False,
+    ):
+        return None
+    change_kind = str(
+        dict(proposal.get("route_payload", {})).get("change_kind", "")
+    )
+    if change_kind == "artifact_identity_rebind":
+        return None
+    body = str(proposal.get("proposed_content_body", "")).strip()
+    title = str(proposal_manifest.get("title", "")).strip()
+    summary = str(proposal_manifest.get("summary", "")).strip()
+    if not body or not title or not summary:
+        return None
+    return {
+        "decision": "new",
+        "target_candidate_id": "",
+        "merged_content": str(proposal.get("proposed_content_body", "")),
+        "normalized": {
+            "title": title,
+            "description": str(
+                proposal_manifest.get("description", summary)
+            ).strip()
+            or summary,
+            "summary": summary,
+            "tags": list(proposal_manifest.get("tags", [])),
+            "intents": list(proposal_manifest.get("intents", [])),
+            "object_aliases": list(proposal_manifest.get("object_aliases", [])),
+            "module_terms": list(proposal_manifest.get("module_terms", [])),
+            "evolution_excerpt": str(
+                proposal_manifest.get("evolution_excerpt", summary)
+            ).strip()
+            or summary,
+        },
+        "search_projection": {},
+        "stale_base_action": "conflict",
+        "reason": "zero_candidate_fast_path_first_canonical_revision",
+    }
 
 
 class CentralDesignCanonicalDecider:
@@ -203,6 +358,33 @@ class CentralDesignCanonicalDecider:
         proposal_manifest = dict(
             dict(proposal.get("route_payload", {})).get("manifest", {})
         )
+        if (
+            current_payload and object_key
+            and proposal.get("route_payload", {}).get("change_kind") == "extend"
+            and current_payload["canonical_revision"] == proposal.get("base_canonical_revision")
+            and current_payload["canonical_content_hash"] == proposal.get("base_canonical_content_hash")
+            and current_payload["content"] == proposal.get("proposed_content_body")
+            and all(
+                current_payload["manifest"].get(key) == proposal_manifest.get(key)
+                for key in ("design_object_key", "design_domain", "governed_scope_ref", "artifact_refs",
+                            "artifact_members", "binding_evidence_hashes", "canonical_name", "summary",
+                            "module_terms", "tags", "intents", "object_aliases")
+            )
+        ):
+            return self._validated_result(
+                {"decision": "duplicate", "target_candidate_id": current_payload["canonical_resource_id"],
+                 "merged_content": "", "reason": "unchanged_bound_design_revision"},
+                proposal, proposal_manifest, hydrated_by_id,
+            )
+        if current_payload is None and not candidate_payloads:
+            fast_raw = _zero_candidate_fast_path_raw(proposal, proposal_manifest)
+            if fast_raw is not None:
+                return self._validated_result(
+                    fast_raw,
+                    proposal,
+                    proposal_manifest,
+                    hydrated_by_id,
+                )
         llm_payload = {
             "proposal": {
                 "proposal_id": str(proposal.get("proposal_id", "")),
@@ -236,7 +418,66 @@ class CentralDesignCanonicalDecider:
                 "merged_content_max_bytes": DESIGN_CANONICAL_CONTENT_MAX_BYTES,
             },
         }
-        raw = central_design_canonical_json(llm_payload)
+        change_kind = str(llm_payload["proposal"]["change_kind"])
+        raw: dict[str, Any] | None = None
+        if (
+            is_truthy_env(
+                "SHARED_CONTEXT_CENTRAL_DESIGN_INCREMENTAL_MERGE",
+                default=False,
+            )
+            and current_payload is not None
+            and current_payload.get("content_complete")
+            and change_kind != "artifact_identity_rebind"
+            and len(str(current_payload.get("content", "")))
+            >= int_env(
+                "SHARED_CONTEXT_CENTRAL_DESIGN_PATCH_MIN_CHARS",
+                default=1200,
+                minimum=200,
+                maximum=32_000,
+            )
+            and "## 演进过程" in str(current_payload.get("content", ""))
+        ):
+            patch_raw = central_design_canonical_patch_json(llm_payload)
+            patch_decision = str(patch_raw.get("decision", ""))
+            patch_target = str(patch_raw.get("target_candidate_id", ""))
+            if patch_decision == "evolve" and patch_target == str(
+                current_payload["canonical_resource_id"]
+            ):
+                merged = apply_design_section_patches(
+                    str(current_payload["content"]),
+                    new_summary=str(patch_raw.get("new_summary", "")),
+                    section_patches=patch_raw.get("section_patches", []),
+                )
+                if merged is not None:
+                    raw = {
+                        "decision": "evolve",
+                        "target_candidate_id": patch_target,
+                        "merged_content": merged,
+                        "normalized": patch_raw.get("normalized", {}),
+                        "search_projection": patch_raw.get(
+                            "search_projection", {}
+                        ),
+                        "stale_base_action": patch_raw.get(
+                            "stale_base_action", "rebase"
+                        ),
+                        "reason": patch_raw.get("reason", ""),
+                    }
+            elif patch_decision in {"duplicate", "conflict"}:
+                raw = {
+                    "decision": patch_decision,
+                    "target_candidate_id": patch_target
+                    if patch_decision == "duplicate"
+                    else "",
+                    "merged_content": "",
+                    "normalized": patch_raw.get("normalized", {}),
+                    "search_projection": patch_raw.get("search_projection", {}),
+                    "stale_base_action": patch_raw.get(
+                        "stale_base_action", "conflict"
+                    ),
+                    "reason": patch_raw.get("reason", ""),
+                }
+        if raw is None:
+            raw = central_design_canonical_json(llm_payload)
         return self._validated_result(
             raw,
             proposal,

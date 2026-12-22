@@ -17,6 +17,10 @@ from typing import Any, Callable, Iterable, Protocol
 import orjson
 from urllib.parse import unquote, urlparse
 
+from ..contracts.llm_transport import (
+    INTERNAL_LLM_PROMPT_MARKER,
+    is_cli_sandbox_path,
+)
 from ..contracts.models import WorkspaceRecord
 from ..contracts.utils import sha256_text, stable_id
 from .artifact_provenance import normalize_observation_path, record_artifact_observations
@@ -237,14 +241,24 @@ class JsonlAgentResolver:
         guard()
         root = Path(workspace.root_path).resolve()
         evidence: list[str] = []
-        for item in iter_jsonl(path, limit=50, execution_guard=guard):
+        checked_user_message = False
+        for index, item in enumerate(
+            iter_jsonl(path, limit=50, execution_guard=guard),
+            start=1,
+        ):
             guard()
             for candidate in record_workspace_paths(item):
                 guard()
-                if paths_bind(candidate, root):
+                if is_cli_sandbox_path(candidate):
+                    return []
+                if not evidence and paths_bind(candidate, root):
                     evidence.append("history_cwd_matches_workspace")
-                    break
-            if evidence:
+            for role, text, _ts in messages_from_record(item):
+                if str(text or "").lstrip().startswith(INTERNAL_LLM_PROMPT_MARKER):
+                    return []
+                if role == "user":
+                    checked_user_message = True
+            if evidence and (checked_user_message or index >= 15):
                 break
         return evidence
 
@@ -2641,6 +2655,8 @@ def is_runtime_injected_message(role: str, text: str) -> bool:
     if role != "user":
         return False
     cleaned = str(text or "").strip()
+    if cleaned.startswith(INTERNAL_LLM_PROMPT_MARKER):
+        return True
     lowered = cleaned.casefold()
     if lowered.startswith("# agents.md instructions for ") and "<instructions>" in lowered:
         return True

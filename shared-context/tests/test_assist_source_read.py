@@ -29,7 +29,7 @@ def checkpoint(sidecar: LocalSidecar, workspace: Path, *, ticket=None, new_gener
             arguments["semantic_admission"]["trigger_source"] = "hook_directive"
         for field in ("task_id", "task_generation", "expected_task_revision", "directive_nonce"):
             arguments[field] = ticket[field]
-    result = call_mcp_tool("assist_checkpoint_tool", arguments)
+    result = mcp_server.assist_checkpoint(**arguments)
     assert result["status"] == "ok", result
     claim = next(
         claim
@@ -37,6 +37,7 @@ def checkpoint(sidecar: LocalSidecar, workspace: Path, *, ticket=None, new_gener
         for claim in envelope.get("payload", {}).get("claims", [])
         if "source_read" in claim
     )
+    assert claim["source_read"]["tool"] == "read_context"
     return result, claim["source_read"]["arguments"]
 
 
@@ -117,7 +118,7 @@ def test_assist_summary_to_exact_source_through_mcp(source_setup):
     assert "exact_selector" not in delivered
     assert str(source_file) not in delivered
     assert "SOURCE_BODY_END" not in delivered
-    expanded = call_mcp_tool("read_context_resource_tool", arguments)
+    expanded = call_mcp_tool("read_context", arguments)
     assert "exact_selector" not in expanded
     assert expanded["assist_source"] == arguments["assist_source"]
     if reader is owner:
@@ -132,7 +133,7 @@ def test_assist_summary_to_exact_source_through_mcp(source_setup):
         assert expanded["at_source_end"] is False
         assert "SOURCE_BODY_END" not in expanded["content"]
         second = call_mcp_tool(
-            "read_context_resource_tool",
+            "read_context",
             {**arguments, "start_line": expanded["next_start_line"]},
         )
         assert second["status"] == "readable_now", second
@@ -143,14 +144,14 @@ def test_assist_summary_to_exact_source_through_mcp(source_setup):
         broker.governance_control_plane.broker.set_owner_endpoint_status(
             owner.state.require_identity().local_device_id, "offline"
         )
-        offline = call_mcp_tool("read_context_resource_tool", arguments)
+        offline = call_mcp_tool("read_context", arguments)
         assert offline["status"] == "owner_offline", offline
 
 
 def test_assist_source_ref_is_exact_and_survives_ordinary_replan(source_setup):
     owner, reader, consumer, source_file, broker = source_setup
     first, arguments = checkpoint(reader, consumer)
-    replay = call_mcp_tool("read_context_resource_tool", arguments)
+    replay = call_mcp_tool("read_context", arguments)
     assert replay["status"] == "use_local_file_tools"
     changed = {**arguments["assist_source"], "detail_ref": "claim_not_delivered"}
     assert reader.read_context_resource(
@@ -166,12 +167,12 @@ def test_assist_source_ref_is_exact_and_survives_ordinary_replan(source_setup):
         **arguments, exact_selector={}
     )["reason"] == "assist_source_excludes_resource_selector"
     checkpoint(reader, consumer, ticket=first["assist_ticket"])
-    assert call_mcp_tool("read_context_resource_tool", arguments)["status"] == "use_local_file_tools"
+    assert call_mcp_tool("read_context", arguments)["status"] == "use_local_file_tools"
     selected = reader.assist_orchestrator.resolve_source_read(
         arguments["assist_source"], workspace_path=str(consumer)
     )
     source_file.write_text("# Changed source version\n", encoding="utf-8")
-    stale = call_mcp_tool("read_context_resource_tool", arguments)
+    stale = call_mcp_tool("read_context", arguments)
     assert stale["status"] != "use_local_file_tools", stale
     assert str(source_file) not in json.dumps(stale)
     in_source_workspace = reader.read_context_resource(
@@ -188,7 +189,7 @@ def test_assist_source_ref_cannot_cross_task_generation(source_setup):
     owner, reader, consumer, source_file, broker = source_setup
     first, arguments = checkpoint(reader, consumer)
     checkpoint(reader, consumer, ticket=first["assist_ticket"], new_generation=True)
-    stale = call_mcp_tool("read_context_resource_tool", arguments)
+    stale = call_mcp_tool("read_context", arguments)
     assert stale["reason"] == "assist_source_binding_stale"
     assert str(source_file) not in json.dumps(stale)
 
@@ -201,7 +202,7 @@ def test_assist_source_read_rechecks_current_acl(source_setup):
     assert owner.set_project_access(
         "source-read-project", access_mode="restricted", allowed_user_ids=[]
     )["status"] == "ok"
-    denied = call_mcp_tool("read_context_resource_tool", arguments)
+    denied = call_mcp_tool("read_context", arguments)
     assert denied["status"] in {"needs_permission", "not_found", "forbidden"}, denied
     assert "SOURCE_BODY_END" not in json.dumps(denied)
     assert str(source_file) not in json.dumps(denied)

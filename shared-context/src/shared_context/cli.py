@@ -842,6 +842,9 @@ def dispatch_sidecar_independent(
                 "applies_immediately": True,
             }
     if command == "serve":
+        from .contracts.llm_usage import configure_usage_home
+
+        configure_usage_home(home)
         service_token = args.token or os.environ.get(
             "SHARED_CONTEXT_SERVICE_TOKEN",
             "",
@@ -858,8 +861,10 @@ def dispatch_sidecar_independent(
             )
         else:
             from .central.http_server import make_broker_server
+            from .central.steward_llm import load_env_file
 
             os.environ["SHARED_CONTEXT_HOME"] = str(home)
+            load_env_file()
             server = make_broker_server(
                 args.host,
                 args.port,

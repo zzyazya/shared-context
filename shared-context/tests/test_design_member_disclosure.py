@@ -549,11 +549,11 @@ def test_design_member_sidecar_and_mcp_strict_echo(
     sidecar.team = _EchoTeam(response)
     monkeypatch.setattr("shared_context.mcp.server.sidecar", lambda: sidecar)
     result = call_mcp_tool(
-        "resolve_design_artifact_member_tool",
+        "read_context",
         {
-            "parent_exact_selector": parent,
+            "selector": parent,
             "member_canonical_view_id": cview,
-            "operation": "full_text",
+            "operation": "member",
         },
     )
     assert result["result"]["content"] == (
@@ -725,6 +725,15 @@ def test_design_member_owner_read_response_is_operation_specific_and_closed(
     )
     assert result is not None
     assert result["content_loaded"] is True
+    if operation == "full_text":
+        def with_range_flag(flag):
+            return CentralDesignMemberResolver._closed_owner_read_result(
+                {**raw, "range_complete": flag},
+                member_canonical_view_id="cview_member", operation=operation,
+                content_digest=MEMBER_DIGEST, query="", max_results=20, **request_args,
+            )
+        assert with_range_flag(False) == result
+        assert with_range_flag("unexpected") is None
 
     wrong_echo = deepcopy(raw)
     wrong_echo["resource_id"] = "cview_other"

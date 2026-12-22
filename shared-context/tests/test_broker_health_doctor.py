@@ -110,6 +110,8 @@ def test_broker_health_publishes_current_build_and_schema_contracts(
         "maintenance_job": MAINTENANCE_JOB_SCHEMA_VERSION,
         "exact_resource_selector": EXACT_RESOURCE_SELECTOR_VERSION,
         "design_member_read": DESIGN_MEMBER_READ_CONTRACT_VERSION,
+        "design_subject_resolution": "design_subject_resolution_response.v1",
+        "work_intent_handoff": "work_intent_handoff.v1",
         "canonical_generated_exact_read_response": (
             CANONICAL_GENERATED_EXACT_READ_RESPONSE_VERSION
         ),

@@ -16,7 +16,10 @@ from ..artifact_registry import ArtifactStableReadError, stable_full_file_snapsh
 from ..plugin_llm import (
     LocalExtractionHints,
     build_local_extraction_hints,
+    build_local_extraction_hints_batch,
+    extract_existing_description,
     local_extraction_contract_id,
+    route1_llm_batch_size,
 )
 from ...contracts.sqlite_runtime import (
     initialize_runtime_sqlite,
@@ -30,6 +33,7 @@ from .models import Material, MaterialBundle, SourceRef
 
 
 ROUTE1_EXTRACTION_CACHE_SCHEMA = "route1_extraction_cache.v1"
+_DEFAULT_SINGLE_HINTS_BUILDER = build_local_extraction_hints
 _RETRYABLE_HINT_STATUSES = frozenset(
     {"plugin_llm_failed_fallback", "plugin_llm_backoff_fallback"}
 )
@@ -79,6 +83,10 @@ class WorkspaceMaterialBuilder:
         llm_attempts = 0
         circuit_skips = 0
         budget_deferrals = 0
+        batch_size = route1_llm_batch_size()
+        staged_entries: list[dict[str, Any]] = []
+        pending_llm_indices: list[int] = []
+
         for ref in refs:
             check()
             path = Path(ref.uri)
@@ -109,6 +117,20 @@ class WorkspaceMaterialBuilder:
             )
             local_hints = None
             cache_status = "not_applicable"
+            entry: dict[str, Any] = {
+                "ref": ref,
+                "path": path,
+                "text": text,
+                "source_version": source_version,
+                "content_hash": content_hash,
+                "access_status": access_status,
+                "risk_flags": risk_flags,
+                "resource_type": resource_type,
+                "local_hints": local_hints,
+                "cache_status": cache_status,
+                "source_identity": "",
+                "cached": None,
+            }
             if access_status == "readable_now" and not risk_flags:
                 source_identity = stable_id(
                     "route1_source",
@@ -118,6 +140,7 @@ class WorkspaceMaterialBuilder:
                         f"{ref.source_display}"
                     ),
                 )
+                entry["source_identity"] = source_identity
                 cached = self.cache.get_exact(
                     source_identity=source_identity,
                     content_digest=content_hash,
@@ -125,6 +148,7 @@ class WorkspaceMaterialBuilder:
                     source_display=ref.source_display,
                     contract_id=contract_id,
                 )
+                entry["cached"] = cached
                 retry_due = bool(
                     cached
                     and cached["hints"].status in _RETRYABLE_HINT_STATUSES
@@ -134,27 +158,11 @@ class WorkspaceMaterialBuilder:
                     )
                 )
                 if cached is not None and not retry_due:
-                    local_hints = cached["hints"]
-                    cache_status = "exact_hit"
+                    entry["local_hints"] = cached["hints"]
+                    entry["cache_status"] = "exact_hit"
                     cache_hits += 1
-                else:
-                    remaining_llm_seconds = max(
-                        0.0,
-                        llm_deadline - time.monotonic(),
-                    )
-                    cycle_budget_blocked = bool(
-                        defer_interactive_llm
-                        or (
-                            llm_limits_enabled
-                            and llm_attempts >= llm_attempt_limit
-                        )
-                        or remaining_llm_seconds <= 0
-                    )
-                    allow_llm = not provider_blocked and not cycle_budget_blocked
-                    if cycle_budget_blocked:
-                        budget_deferrals += 1
-                    check()
-                    local_hints = build_local_extraction_hints(
+                elif extract_existing_description(text):
+                    entry["local_hints"] = build_local_extraction_hints(
                         title=title_for_path(path, text),
                         text=text,
                         resource_type=resource_type,
@@ -164,89 +172,194 @@ class WorkspaceMaterialBuilder:
                             ref.source_display,
                         ),
                         deterministic_intents=intents_for_resource(resource_type),
+                        allow_llm=False,
+                    )
+                    self.cache.put(
+                        source_identity=source_identity,
+                        content_digest=content_hash,
+                        resource_type=resource_type,
+                        source_display=ref.source_display,
+                        contract_id=contract_id,
+                        hints=entry["local_hints"],
+                        attempt_count=0,
+                        last_error_class="",
+                        retry_at=0,
+                    )
+                    entry["cache_status"] = "fresh_analysis_written"
+                else:
+                    pending_llm_indices.append(len(staged_entries))
+            staged_entries.append(entry)
+
+        # Enrich uncached, description-less files in batches when >= 2 files need LLM.
+        use_batch_builder = (
+            batch_size > 1
+            and build_local_extraction_hints is _DEFAULT_SINGLE_HINTS_BUILDER
+        )
+        cursor = 0
+        while cursor < len(pending_llm_indices):
+            check()
+            remaining_llm_seconds = max(0.0, llm_deadline - time.monotonic())
+            cycle_budget_blocked = bool(
+                defer_interactive_llm
+                or (llm_limits_enabled and llm_attempts >= llm_attempt_limit)
+                or remaining_llm_seconds <= 0
+            )
+            allow_llm = not provider_blocked and not cycle_budget_blocked
+            if (
+                not allow_llm
+                or not use_batch_builder
+                or (len(pending_llm_indices) - cursor) == 1
+            ):
+                chunk_indices = [pending_llm_indices[cursor]]
+                cursor += 1
+            else:
+                chunk_indices = pending_llm_indices[cursor : cursor + batch_size]
+                cursor += len(chunk_indices)
+
+            if cycle_budget_blocked:
+                budget_deferrals += len(chunk_indices)
+
+            skip_reason = (
+                "plugin_llm_provider_retry_backoff"
+                if provider_blocked
+                else "interactive_event_llm_deferred_to_background"
+                if defer_interactive_llm
+                else "route1_llm_cycle_budget_exhausted"
+                if cycle_budget_blocked
+                else ""
+            )
+            if len(chunk_indices) == 1:
+                idx = chunk_indices[0]
+                entry = staged_entries[idx]
+                hints_list = [
+                    build_local_extraction_hints(
+                        title=title_for_path(entry["path"], entry["text"]),
+                        text=entry["text"],
+                        resource_type=entry["resource_type"],
+                        source_display=entry["ref"].source_display,
+                        deterministic_tags=tags_for_resource(
+                            entry["resource_type"],
+                            entry["ref"].source_display,
+                        ),
+                        deterministic_intents=intents_for_resource(
+                            entry["resource_type"]
+                        ),
                         allow_llm=allow_llm,
                         llm_timeout_seconds=(
                             remaining_llm_seconds if allow_llm else None
                         ),
-                        llm_skip_reason=(
-                            "plugin_llm_provider_retry_backoff"
-                            if provider_blocked
-                            else "interactive_event_llm_deferred_to_background"
-                            if defer_interactive_llm
-                            else "route1_llm_cycle_budget_exhausted"
-                            if cycle_budget_blocked
-                            else ""
-                        ),
+                        llm_skip_reason=skip_reason,
                     )
-                    check()
-                    if local_hints.status in {
-                        "plugin_llm_applied",
-                        "plugin_llm_failed_fallback",
-                    }:
-                        llm_attempts += 1
-                    if local_hints.status == "plugin_llm_failed_fallback":
-                        source_attempt = int(
+                ]
+            else:
+                batch_inputs = [
+                    {
+                        "title": title_for_path(
+                            staged_entries[idx]["path"],
+                            staged_entries[idx]["text"],
+                        ),
+                        "text": staged_entries[idx]["text"],
+                        "resource_type": staged_entries[idx]["resource_type"],
+                        "source_display": staged_entries[idx]["ref"].source_display,
+                        "deterministic_tags": tags_for_resource(
+                            staged_entries[idx]["resource_type"],
+                            staged_entries[idx]["ref"].source_display,
+                        ),
+                        "deterministic_intents": intents_for_resource(
+                            staged_entries[idx]["resource_type"]
+                        ),
+                    }
+                    for idx in chunk_indices
+                ]
+                hints_list = build_local_extraction_hints_batch(
+                    batch_inputs,
+                    allow_llm=allow_llm,
+                    llm_skip_reason=skip_reason,
+                    llm_timeout_seconds=(
+                        remaining_llm_seconds if allow_llm else None
+                    ),
+                )
+            check()
+            if any(
+                h.status in {"plugin_llm_applied", "plugin_llm_failed_fallback"}
+                for h in hints_list
+            ):
+                llm_attempts += 1
+            batch_failed_reason = ""
+            batch_applied = False
+            for idx, local_hints in zip(chunk_indices, hints_list):
+                entry = staged_entries[idx]
+                entry["local_hints"] = local_hints
+                cached = entry["cached"]
+                if local_hints.status == "plugin_llm_failed_fallback":
+                    source_attempt = int(
+                        cached.get("attempt_count", 0) if cached else 0
+                    ) + 1
+                    retry_at = now_epoch + extraction_retry_delay(source_attempt)
+                    self.cache.put(
+                        source_identity=entry["source_identity"],
+                        content_digest=entry["content_hash"],
+                        resource_type=entry["resource_type"],
+                        source_display=entry["ref"].source_display,
+                        contract_id=contract_id,
+                        hints=local_hints,
+                        attempt_count=source_attempt,
+                        last_error_class=local_hints.reason[:240],
+                        retry_at=retry_at,
+                    )
+                    batch_failed_reason = batch_failed_reason or local_hints.reason
+                    entry["cache_status"] = "failure_backoff_written"
+                elif local_hints.status == "plugin_llm_backoff_fallback":
+                    circuit_skips += 1
+                    retry_at = max(
+                        now_epoch + 30,
+                        int(provider.get("retry_at", 0) or 0),
+                    )
+                    self.cache.put(
+                        source_identity=entry["source_identity"],
+                        content_digest=entry["content_hash"],
+                        resource_type=entry["resource_type"],
+                        source_display=entry["ref"].source_display,
+                        contract_id=contract_id,
+                        hints=local_hints,
+                        attempt_count=int(
                             cached.get("attempt_count", 0) if cached else 0
-                        ) + 1
-                        retry_at = now_epoch + extraction_retry_delay(
-                            source_attempt
-                        )
-                        self.cache.put(
-                            source_identity=source_identity,
-                            content_digest=content_hash,
-                            resource_type=resource_type,
-                            source_display=ref.source_display,
-                            contract_id=contract_id,
-                            hints=local_hints,
-                            attempt_count=source_attempt,
-                            last_error_class=local_hints.reason[:240],
-                            retry_at=retry_at,
-                        )
-                        provider = self.cache.record_provider_failure(
-                            contract_id,
-                            local_hints.reason,
-                            now_epoch,
-                        )
-                        provider_blocked = True
-                        cache_status = "failure_backoff_written"
-                    elif local_hints.status == "plugin_llm_backoff_fallback":
-                        circuit_skips += 1
-                        retry_at = max(
-                            now_epoch + 30,
-                            int(provider.get("retry_at", 0) or 0),
-                        )
-                        self.cache.put(
-                            source_identity=source_identity,
-                            content_digest=content_hash,
-                            resource_type=resource_type,
-                            source_display=ref.source_display,
-                            contract_id=contract_id,
-                            hints=local_hints,
-                            attempt_count=int(
-                                cached.get("attempt_count", 0) if cached else 0
-                            ),
-                            last_error_class=str(
-                                provider.get("last_error_class", "provider_backoff")
-                            ),
-                            retry_at=retry_at,
-                        )
-                        cache_status = "provider_circuit_fallback_written"
-                    else:
-                        self.cache.put(
-                            source_identity=source_identity,
-                            content_digest=content_hash,
-                            resource_type=resource_type,
-                            source_display=ref.source_display,
-                            contract_id=contract_id,
-                            hints=local_hints,
-                            attempt_count=0,
-                            last_error_class="",
-                            retry_at=0,
-                        )
-                        if local_hints.status == "plugin_llm_applied":
-                            self.cache.clear_provider_failure(contract_id)
-                            provider = {}
-                        cache_status = "fresh_analysis_written"
+                        ),
+                        last_error_class=str(
+                            provider.get("last_error_class", "provider_backoff")
+                        ),
+                        retry_at=retry_at,
+                    )
+                    entry["cache_status"] = "provider_circuit_fallback_written"
+                else:
+                    self.cache.put(
+                        source_identity=entry["source_identity"],
+                        content_digest=entry["content_hash"],
+                        resource_type=entry["resource_type"],
+                        source_display=entry["ref"].source_display,
+                        contract_id=contract_id,
+                        hints=local_hints,
+                        attempt_count=0,
+                        last_error_class="",
+                        retry_at=0,
+                    )
+                    if local_hints.status == "plugin_llm_applied":
+                        batch_applied = True
+                    entry["cache_status"] = "fresh_analysis_written"
+            if batch_applied and not batch_failed_reason:
+                self.cache.clear_provider_failure(contract_id)
+                provider = {}
+            elif batch_failed_reason and not batch_applied:
+                provider = self.cache.record_provider_failure(
+                    contract_id,
+                    batch_failed_reason,
+                    now_epoch,
+                )
+                provider_blocked = True
+
+        for entry in staged_entries:
+            ref = entry["ref"]
+            content_hash = entry["content_hash"]
             materials.append(
                 Material(
                     material_id=stable_id(
@@ -259,15 +372,15 @@ class WorkspaceMaterialBuilder:
                     ),
                     source_ref=ref,
                     content_hash=content_hash,
-                    text=text,
-                    source_version=source_version,
-                    access_status=access_status,
+                    text=entry["text"],
+                    source_version=entry["source_version"],
+                    access_status=entry["access_status"],
                     metadata={
-                        "resource_type": resource_type,
-                        "risk_flags": risk_flags,
-                        "text_size": len(text),
-                        "local_extraction_hints": local_hints,
-                        "extraction_cache_status": cache_status,
+                        "resource_type": entry["resource_type"],
+                        "risk_flags": entry["risk_flags"],
+                        "text_size": len(entry["text"]),
+                        "local_extraction_hints": entry["local_hints"],
+                        "extraction_cache_status": entry["cache_status"],
                         "extraction_contract_id": contract_id,
                     },
                 )

@@ -23,6 +23,7 @@ from .artifact_registry import (
     CentralArtifactPermissionDenied,
     CentralArtifactRegistry,
     artifact_command_scope_operations,
+    artifact_steward_batching_enabled,
 )
 from .artifact_owner_control import CentralArtifactOwnerControl
 from .broker import TeamBroker
@@ -45,6 +46,8 @@ from .user_knowledge import (
 from .user_route_permissions import UserDistillationRoutePermissionStore
 from .method_component_resolver import CentralMethodComponentResolver
 from .public_project_work import PublicProjectWorkService
+from datetime import datetime, timezone
+from ..contracts.llm_transport import int_env
 from .registry import central_steward_batch_size
 from .steward_llm import (
     DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS,
@@ -574,21 +577,36 @@ class CentralGovernanceControlPlane:
                             )
                         )
                     else:
+                        use_batch = artifact_steward_batching_enabled()
+                        steward_batch_limit = (
+                            min(limit, central_steward_batch_size())
+                            if use_batch
+                            else 1
+                        )
                         claimed = self.artifact_registry.claim_steward_jobs(
                             worker_id,
-                            limit=1,
+                            limit=steward_batch_limit,
+                            fill_remote_batch=use_batch,
                         )
                         if not claimed:
                             continue
-                        job = claimed[0]
-                        steward_claimed.append(job)
-                        steward_futures.append(
-                            executor.submit(
-                                self._process_artifact_steward_job,
-                                job,
-                                worker_id,
+                        steward_claimed.extend(claimed)
+                        if use_batch and len(claimed) > 1:
+                            steward_futures.append(
+                                executor.submit(
+                                    self._process_artifact_steward_job_batch,
+                                    claimed,
+                                    worker_id,
+                                )
                             )
-                        )
+                        else:
+                            steward_futures.append(
+                                executor.submit(
+                                    self._process_artifact_steward_job,
+                                    claimed[0],
+                                    worker_id,
+                                )
+                            )
                     remaining_slots -= 1
                     claimed_in_round += 1
                 if claimed_in_round == 0:
@@ -613,10 +631,16 @@ class CentralGovernanceControlPlane:
                         "failed": outcomes.count("failed"),
                     }
                 )
-            steward_outcomes = [
-                self._future_string_result(future)
-                for future in steward_futures
-            ]
+            steward_outcomes: list[str] = []
+            for future in steward_futures:
+                try:
+                    batch_outcomes = future.result()
+                except Exception:
+                    batch_outcomes = ["retryable"]
+                if isinstance(batch_outcomes, list):
+                    steward_outcomes.extend(str(item) for item in batch_outcomes)
+                else:
+                    steward_outcomes.append(str(batch_outcomes))
 
         try:
             handbook_index = self.user_handbook.maintenance_rebuild_if_needed()
@@ -757,6 +781,40 @@ class CentralGovernanceControlPlane:
             "retryable": len(artifact_claimed) - artifact_completed,
         }
 
+    def _process_artifact_steward_job_batch(
+        self,
+        jobs: Sequence[Mapping[str, Any]],
+        worker_id: str,
+    ) -> list[str]:
+        job_ids = [str(job["job_id"]) for job in jobs]
+        if not job_ids:
+            return []
+        if len(job_ids) == 1:
+            return [self._process_artifact_steward_job(jobs[0], worker_id)]
+        try:
+            results = self.artifact_registry.process_steward_job_batch(
+                job_ids,
+                worker_id,
+                batch_limit=central_steward_batch_size(),
+            )
+        except Exception:
+            return ["retryable" for _ in job_ids]
+        by_id = {str(item.get("job_id", "")): item for item in results}
+        outcomes: list[str] = []
+        for job_id in job_ids:
+            result = by_id.get(job_id)
+            if result is None:
+                outcomes.append("retryable")
+            elif result.get("state") == "completed":
+                outcomes.append(
+                    "superseded"
+                    if result.get("result_reason") == "superseded"
+                    else "completed"
+                )
+            else:
+                outcomes.append("retryable")
+        return outcomes
+
     def _process_artifact_steward_job(
         self,
         job: Mapping[str, Any],
@@ -786,6 +844,33 @@ class CentralGovernanceControlPlane:
         status = dict(item["status"])
         proposal_id = str(proposal["proposal_id"])
         lease_token = str(status.get("lease_token", ""))
+        coalesce_seconds = int_env(
+            "SHARED_CONTEXT_CENTRAL_PROPOSAL_COALESCE_SECONDS",
+            default=0,
+            minimum=0,
+            maximum=1800,
+        )
+        if coalesce_seconds > 0 and int(status.get("attempts", 0) or 0) <= 1:
+            submitted_raw = str(proposal.get("submitted_at", "")).strip()
+            if submitted_raw:
+                try:
+                    submitted_dt = datetime.fromisoformat(
+                        submitted_raw.replace("Z", "+00:00")
+                    )
+                    if submitted_dt.tzinfo is None:
+                        submitted_dt = submitted_dt.replace(tzinfo=timezone.utc)
+                    ready_epoch = int(submitted_dt.timestamp()) + coalesce_seconds
+                    if ready_epoch > int(time.time()):
+                        self.proposal_engine.mark_retryable(
+                            route_scope,
+                            proposal_id,
+                            lease_token=lease_token,
+                            error="proposal_coalesce_window",
+                            retry_after_epoch=ready_epoch,
+                        )
+                        return "retryable"
+                except ValueError:
+                    pass
         try:
             principal = (
                 self.endpoint_credentials.principal_for_registered_endpoint(

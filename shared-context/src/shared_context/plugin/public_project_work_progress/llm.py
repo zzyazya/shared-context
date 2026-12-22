@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import json
 import os
-import time
 from typing import Any, Callable, Mapping, Sequence
 from urllib import request
 from urllib.error import HTTPError, URLError
 
-from ...contracts.http_client import read_json_response
+from ...contracts.llm_transport import (
+    compact_json,
+    invoke_codex_cli_structured_json,
+    maybe_attach_prompt_cache_key,
+    request_structured_json,
+)
 from ...contracts.public_project_work import (
     catalog_patch_allowed_fields,
     catalog_proposal_formal_missing_fields,
@@ -21,7 +25,6 @@ from ...contracts.structured_outputs import (
     strict_response_format,
     string_array_schema,
     string_schema,
-    structured_output_from_response,
     structured_api_url,
 )
 from ...contracts.utils import sha256_text
@@ -35,6 +38,7 @@ from ..llm_budget import (
     llm_provider_slot,
 )
 from ..plugin_llm import load_plugin_llm_config
+from ..unified_history_triage import resolve_local_triage_shortcuts
 
 
 Analyzer = Callable[[dict[str, Any]], dict[str, Any]]
@@ -149,7 +153,11 @@ def progress_history_triage_input_bytes(
     )
     return len(
         _progress_request_body_bytes(
-            model=(load_plugin_llm_config().model if model is None else model),
+            model=(
+                load_plugin_llm_config().model_for("fast")
+                if model is None
+                else model
+            ),
             system=_HISTORY_TRIAGE_SYSTEM,
             task=_HISTORY_TRIAGE_TASK,
             schema=history_triage_schema(),
@@ -208,8 +216,13 @@ def _history_triage_payload(
     work_package_candidates: Sequence[Mapping[str, Any]],
     catalog_proposal_authorized: bool,
 ) -> dict[str, Any]:
+    # Project-stable fields precede dynamic per-batch windows for KV cache reuse.
     return {
         "task": _HISTORY_TRIAGE_TASK,
+        "catalog_proposal_authorized": bool(catalog_proposal_authorized),
+        "work_package_candidates": [
+            dict(item) for item in work_package_candidates
+        ],
         "operation_id": sha256_text(
             "\n".join(
                 sorted(
@@ -226,10 +239,6 @@ def _history_triage_payload(
             }
             for item in windows
         ],
-        "work_package_candidates": [
-            dict(item) for item in work_package_candidates
-        ],
-        "catalog_proposal_authorized": bool(catalog_proposal_authorized),
     }
 
 
@@ -240,12 +249,12 @@ def _catalog_analysis_payload(
 ) -> dict[str, Any]:
     return {
         "task": _CATALOG_ANALYSIS_TASK,
-        "operation_id": _required_progress_operation_id(material),
-        "material": dict(material),
         "catalog_candidates": [dict(item) for item in catalog_candidates],
         "pending_clarifications": [
             dict(item) for item in pending_clarifications
         ],
+        "operation_id": _required_progress_operation_id(material),
+        "material": dict(material),
     }
 
 
@@ -255,11 +264,11 @@ def _work_analysis_payload(
 ) -> dict[str, Any]:
     return {
         "task": _WORK_ANALYSIS_TASK,
-        "operation_id": _required_progress_operation_id(material),
-        "material": dict(material),
         "attention_candidates": [
             dict(item) for item in attention_candidates
         ],
+        "operation_id": _required_progress_operation_id(material),
+        "material": dict(material),
     }
 
 
@@ -287,8 +296,37 @@ class PublicProjectWorkProgressLLM:
         if not windows:
             return []
         selected_windows = windows[:32]
+        rejected_shortcuts: dict[str, dict[str, Any]] = {}
+        remaining = selected_windows
+        if self.analyzer is None:
+            shortcuts, leftovers = resolve_local_triage_shortcuts(
+                "public_project_work_progress",
+                selected_windows,
+            )
+            # Only short-circuit deterministic/unified rejections so relevant/uncertain
+            # windows still run work_package_candidate selection.
+            remaining = []
+            for item in selected_windows:
+                bid = str(item.get("binding_id", ""))
+                hit = shortcuts.get(bid)
+                if hit is not None and hit.get("decision") == "rejected":
+                    rejected_shortcuts[bid] = {
+                        "binding_id": bid,
+                        "preview_digest": str(item.get("preview_digest", "")),
+                        "decision": "rejected",
+                        "candidate_work_package_ids": [],
+                        "catalog_proposal_needed": False,
+                        "reason": str(hit.get("reason", "unified_triage_rejected")),
+                    }
+                else:
+                    remaining.append(item)
+            if not remaining:
+                return [
+                    rejected_shortcuts[str(item.get("binding_id", ""))]
+                    for item in selected_windows
+                ]
         payload = _history_triage_payload(
-            selected_windows,
+            remaining,
             work_package_candidates,
             catalog_proposal_authorized,
         )
@@ -298,15 +336,20 @@ class PublicProjectWorkProgressLLM:
             schema=history_triage_schema(),
             rules=_HISTORY_TRIAGE_RULES,
             max_completion_tokens=progress_triage_completion_tokens(
-                len(selected_windows)
+                len(remaining)
             ),
         )
-        return validate_history_triage(
+        validated = validate_history_triage(
             raw,
-            selected_windows,
+            remaining,
             work_package_candidates,
             catalog_proposal_authorized,
         )
+        if not rejected_shortcuts:
+            return validated
+        by_id = {str(item["binding_id"]): item for item in validated}
+        by_id.update(rejected_shortcuts)
+        return [by_id[str(item.get("binding_id", ""))] for item in selected_windows]
 
     def extract_catalog_proposals(
         self,
@@ -909,23 +952,22 @@ def _progress_request_body_bytes(
     payload: Mapping[str, Any],
     max_completion_tokens: int,
 ) -> bytes:
-    if not isinstance(model, str) or not model.strip():
+    config = load_plugin_llm_config()
+    if config.api_protocol != "codex_cli" and (not isinstance(model, str) or not model.strip()):
         raise ValueError("progress_llm_model_required")
     completion_limit = int(max_completion_tokens)
     if completion_limit <= 0:
         raise ValueError("progress_llm_completion_token_limit_required")
-    user_content = json.dumps(
+    user_content = compact_json(
         {
             "task": task,
             "output_schema_enforced_by_provider": True,
             "rules": dict(rules),
             "payload": dict(payload),
-        },
-        ensure_ascii=False,
-        separators=(",", ":"),
+        }
     )
-    body = {
-        "model": model,
+    body: dict[str, Any] = {
+        "model": model or "codex-cli",
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user_content},
@@ -934,11 +976,13 @@ def _progress_request_body_bytes(
         "response_format": strict_response_format(task, schema),
         "max_completion_tokens": completion_limit,
     }
-    config = load_plugin_llm_config()
-    return json.dumps(
-        prepare_structured_body(config.endpoint, body, config.api_protocol),
-        ensure_ascii=False,
-        separators=(",", ":"),
+    body = maybe_attach_prompt_cache_key(
+        body,
+        endpoint=config.endpoint,
+        cache_key=f"progress:{task}",
+    )
+    return compact_json(
+        prepare_structured_body(config.endpoint, body, config.api_protocol)
     ).encode("utf-8")
 
 
@@ -959,8 +1003,10 @@ def request_progress_json(
     max_completion_tokens: int,
 ) -> dict[str, Any]:
     config = load_plugin_llm_config()
+    tier = "fast" if task == _HISTORY_TRIAGE_TASK else "main"
+    model = config.model_for(tier)
     request_bytes = _progress_request_body_bytes(
-        model=config.model,
+        model=model,
         system=system,
         task=task,
         schema=schema,
@@ -973,6 +1019,33 @@ def request_progress_json(
         raise PublicProjectWorkProgressLLMError("plugin_llm_disabled_or_missing_api_key")
     timeout = progress_llm_timeout_seconds(config.timeout_seconds)
     assert_llm_start_window(timeout + 5.0)
+
+    if config.api_protocol == "codex_cli":
+        parsed_body = json.loads(request_bytes)
+        try:
+            with llm_provider_slot(timeout + 5.0):
+                charge_active_llm_call(task, str(payload.get("operation_id", "")))
+                request_timeout = active_llm_timeout(timeout)
+                return invoke_codex_cli_structured_json(
+                    task=task,
+                    messages=list(parsed_body["messages"]),
+                    schema=schema,
+                    model=model,
+                    timeout_seconds=request_timeout,
+                    side="plugin",
+                    tier=tier,
+                )
+        except (LLMQuotaExceeded, LLMDeadlineExceeded, LLMStartWindowInsufficient):
+            raise
+        except StructuredOutputError as exc:
+            raise PublicProjectWorkProgressLLMError(
+                f"{task}_structured_output_invalid:{exc}"
+            ) from exc
+        except Exception as exc:
+            raise PublicProjectWorkProgressLLMError(
+                f"progress_llm_request_failed:{type(exc).__name__}"
+            ) from exc
+
     req = request.Request(
         structured_api_url(config.endpoint, config.api_protocol),
         data=request_bytes,
@@ -986,16 +1059,9 @@ def request_progress_json(
         with llm_provider_slot(timeout + 5.0):
             charge_active_llm_call(task, str(payload.get("operation_id", "")))
             request_timeout = active_llm_timeout(timeout)
-            started = time.monotonic()
-            with request.urlopen(req, timeout=request_timeout) as response:
-                data = read_json_response(
-                    response,
-                    timeout_seconds=request_timeout,
-                    started_monotonic=started,
-                )
-            return structured_output_from_response(
-                data,
-                request_body=json.loads(request_bytes),
+            return request_structured_json(
+                req, json.loads(request_bytes), request_timeout, task=task, tier=tier, model=model,
+                transport=config.api_protocol,
             )
     except HTTPError as exc:
         raise PublicProjectWorkProgressLLMError(

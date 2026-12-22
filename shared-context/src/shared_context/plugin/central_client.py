@@ -746,6 +746,13 @@ class HttpTeamBrokerClient:
             self.base_url + "/work-intents/read", {"handoff_id": handoff_id}, timeout=3.0
         )
 
+    def update_work_handoff_status(self, handoff_id: str, status: str, note: str = "") -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/work-intents/status",
+            {"handoff_id": handoff_id, "status": status, "note": note},
+            timeout=3.0,
+        )
+
     def submit_generated_proposal(self, proposal: dict[str, Any]) -> dict[str, Any]:
         return self._authenticated_post(
             self.base_url + "/generated/proposals/submit",

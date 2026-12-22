@@ -58,6 +58,7 @@ _OWNER_READ_RAW_FIELDS = {
         {
             "start_line",
             "end_line",
+            "range_complete",
             "continuation_required",
             "must_not_infer_source_end",
         }
@@ -397,6 +398,8 @@ class CentralDesignMemberResolver:
         """
 
         if set(raw) - _OWNER_READ_RAW_FIELDS[operation]:
+            return None
+        if operation == "full_text" and "range_complete" in raw and not isinstance(raw["range_complete"], bool):
             return None
         status = str(raw.get("status", ""))
         if status != "readable_now":

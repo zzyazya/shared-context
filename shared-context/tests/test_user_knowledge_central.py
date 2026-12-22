@@ -199,6 +199,23 @@ def new_analysis(payload: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+@pytest.mark.parametrize("code", ["new", "new_sense", "reclassify"])
+def test_new_user_decision_never_binds_an_echoed_target(tmp_path, code):
+    paths = ContextPaths(tmp_path / "local", tmp_path / "team")
+    directory = GovernedScopeDirectory(paths)
+    repo = CentralGeneratedAssetRepository(paths, scope_directory=directory)
+    strategy = UserKnowledgeGeneratedStrategy(repo, scope_directory=directory)
+    item = proposal(directory, proposal_id="demo", local_id="demo", content="在提交前核对依赖", owner=principal())
+    decision = new_analysis({"proposal": {**item["route_payload"], "proposed_content_body": item["proposed_content_body"]}})
+    decision.update(decision=code, candidate_canonical_resource_id="unrelated")
+    if code == "reclassify":
+        decision.update(route_classification="generic_knowledge", canonical_content="")
+    assert strategy._validate_analysis_result(decision, None, [])["candidate_canonical_resource_id"] == ""
+    decision.update(decision="evolve", route_classification="person_knowledge")
+    with pytest.raises(ValueError, match="outside_top_k"):
+        strategy._validate_analysis_result(decision, None, [])
+
+
 def analysis_reservation_id(
     strategy: UserKnowledgeGeneratedStrategy,
     value: Mapping[str, Any],

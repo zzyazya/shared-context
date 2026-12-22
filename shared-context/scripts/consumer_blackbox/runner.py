@@ -28,21 +28,10 @@ MAX_PROMPT_BYTES = 128 * 1024
 
 SAFE_CONSUMER_TOOLS = frozenset(
     {
-        "assist_checkpoint_tool",
-        "get_public_project_work_context_tool",
-        "read_public_project_work_item_tool",
-        "recommend_context_resources_tool",
-        "list_context_resources_tool",
-        "inspect_user_context_tool",
-        "search_user_handbook_tool",
-        "consume_user_handbook_tool",
-        "read_user_handbook_card_tool",
-        "resolve_user_handbook_step_components_tool",
-        "resolve_design_artifact_member_tool",
-        "inspect_context_resource_tool",
-        "check_context_access_tool",
-        "read_context_resource_tool",
-        "get_context_pack_tool",
+        "consult_context",
+        "query_project_progress",
+        "read_context",
+        "get_module_brief",
     }
 )
 

@@ -2363,6 +2363,13 @@ class UserDistillationRouteEngine:
             ]
         )
         if remaining:
+            last_failure = payload.get("last_failure") or {}
+            if last_failure.get("failure_detail_code") in {
+                "deep_existing_card_anchor_mismatch",
+                "deep_existing_card_identity_partition_mismatch",
+                "deep_existing_card_ref_invalid",
+            }:
+                existing_candidates = []
             (
                 selected,
                 llm_payload,

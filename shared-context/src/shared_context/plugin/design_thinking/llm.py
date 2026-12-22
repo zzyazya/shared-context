@@ -3,12 +3,17 @@ from __future__ import annotations
 import json
 import os
 import re
-import time
 from typing import Any, Callable, Mapping
 from urllib import request
 from urllib.error import HTTPError, URLError
 
-from ...contracts.http_client import read_json_response
+from ...contracts.llm_transport import (
+    compact_json,
+    compose_cached_system_prompt,
+    invoke_codex_cli_structured_json,
+    maybe_attach_prompt_cache_key,
+    request_structured_json,
+)
 from ...contracts.structured_outputs import (
     StructuredOutputError,
     prepare_structured_body,
@@ -17,11 +22,11 @@ from ...contracts.structured_outputs import (
     strict_response_format,
     string_array_schema,
     string_schema,
-    structured_output_from_response,
     structured_api_url,
 )
 from ...contracts.utils import sha256_text
 from ..plugin_llm import load_plugin_llm_config
+from ..sidecar_maintenance import resolve_claimed_history_triage
 from ..llm_budget import (
     LLMDeadlineExceeded,
     LLMQuotaExceeded,
@@ -146,11 +151,24 @@ class DesignThinkingLLM:
     ) -> list[dict[str, str]]:
         if not windows:
             return []
+        selected = windows[:32]
+        shortcuts: dict[str, dict[str, str]] = {}
+        remaining = selected
+        if self.analyzer is None:
+            shortcuts, remaining = resolve_claimed_history_triage(
+                "design_thinking",
+                selected,
+            )
+            if not remaining:
+                return [
+                    shortcuts[str(item.get("binding_id", ""))]
+                    for item in selected
+                ]
         payload = {
             "task": "triage_design_history_windows",
             "operation_id": sha256_text(
                 "\n".join(
-                    sorted(str(item.get("preview_digest", "")) for item in windows)
+                    sorted(str(item.get("preview_digest", "")) for item in remaining)
                 )
             ),
             "windows": [
@@ -159,7 +177,7 @@ class DesignThinkingLLM:
                     "preview_digest": str(item.get("preview_digest", "")),
                     "preview": item.get("preview", {}),
                 }
-                for item in windows[:32]
+                for item in remaining
             ],
         }
         raw = (
@@ -167,7 +185,12 @@ class DesignThinkingLLM:
             if self.analyzer is not None
             else design_history_triage_json(payload)
         )
-        return validate_design_history_triage(raw, windows)
+        validated = validate_design_history_triage(raw, remaining)
+        if not shortcuts:
+            return validated
+        by_id = {item["binding_id"]: item for item in validated}
+        by_id.update(shortcuts)
+        return [by_id[str(item.get("binding_id", ""))] for item in selected]
 
     def _analyze(self, payload: dict[str, Any]) -> dict[str, Any]:
         if self.analyzer is None:
@@ -185,7 +208,8 @@ def design_history_triage_json(payload: dict[str, Any]) -> dict[str, Any]:
             "relevant：明确讨论产品主要能力、技术系统/框架/跨模块契约或整体美术体系的当前设计、取舍或方向变化；"
             "rejected：可以明确判断为普通问答、一次性任务、机械实现/测试流水、用户画像或与设计演进无关；"
             "uncertain：预览不足但可能包含持久设计对象。误拒绝的代价高，所以不能确认无关时必须 uncertain。"
-            "不要总结完整方案，不要推断归属，不要输出隐藏思维链。严格逐项返回 JSON。"
+            "不要总结完整方案，不要推断归属，不要输出隐藏思维链。"
+            "将全部输入窗口的结果合在唯一一份 JSON 对象的 results 数组中，禁止追加第二份 JSON 对象。"
         ),
         task="triage_design_history_windows",
         schema=design_history_triage_response_schema(payload),
@@ -307,6 +331,7 @@ def design_admission_json(payload: dict[str, Any]) -> dict[str, Any]:
             "unbound": "对象和值明确但归属证据不足或存在跨 scope 证据时 unbound；governed_scope_id 必须留空。",
             "existing": "只有确定是同一持久对象时才匹配已有 Note 或本机候选。",
             "object_hierarchy": "产品、整体架构和子系统可以是三个不同对象；父对象负责上层闭环，子对象摘要必须写清独有职责和不覆盖的边界，并用 parent_object_key 连接。",
+            "topic_boundary": "同一讨论可能同时涉及基础能力、使用该能力的对象和独立玩法。先分清谁维护状态、谁消费结果、谁决定玩法。共享环境、同名文档、别名重合均不足以合并。独立且长期成立的主要能力分别准入，局部规则留在父对象的不同主题下，同一变更只在负责方展开。",
             "same_level_dedup": "同 scope、同层级且回答同一未来问题的近义名称必须复用 existing note/candidate；不得仅换标题创建新对象。",
             "artifact_identity": "若对象由 artifact_identity_candidates 中某个 current governed Artifact 直接承载，必须引用其 relative_path，并原样复用该 Artifact 的 design_domain、object_kind、object_level、standalone_value、parent_object_key、design_object_key 和 canonical_name；聊天只能补充演进，不能给同一当前规范另造对象 key。",
             "pending_candidate_identity": "匹配 pending candidate 时必须原样复制其 design_domain、object_kind、object_level、standalone_value、parent_object_key、object_key 和 canonical_name；新材料只能补充 scope、binding evidence、摘要和别名，不能重命名或重分类既有候选。",
@@ -332,10 +357,10 @@ def design_note_maintenance_json(payload: dict[str, Any]) -> dict[str, Any]:
         schema=design_note_response_schema(),
         rules={
             "closed_world": "每个 admitted object 恰好出现在 notes 或 unchanged_object_keys 之一，禁止遗漏、重复或添加其它 key。",
-            "existing_note": "matched_resource_id 必须与 admitted object 完全一致。",
+            "existing_note": "只输出已准入的 object_key。工程按此键定位原笔记，禁止指定或修改资源 ID。",
             "summary": "回答当前方案是什么，不写执行日志。",
             "object_boundary": "summary 只保留该对象自身能力、输入输出和稳定边界；上层产品闭环或下层模块只作为关系提及，不展开成重复摘要。",
-            "evolution_text": "回答设计原因和有意义的模块变化，不写逐行 diff。",
+            "evolution_text": "按稳定职责分组，每组用一行 Markdown 三级标题「### 主题名」。每项一行「- 变更对象｜原方案 → 新方案｜原因或取舍」。缺少旧方案时标注新增或沿用，缺少原因时说明未记录。仅在有明确承接证据时把同一规则的变化按前后排列，跨主题依赖只简述一次。区分生效、试验、撤销和待定，去掉本轮、随后等无依据的时序词，不重复已知结论。",
             "evidence_ordering": "同一 source 的 cursor 是硬顺序；不同窗口的时间只作提示。较旧材料晚到时可以补充演进，但不能无明确替代或恢复语义回退 existing Note 的当前摘要；无法判断先后时保留并行或冲突，不按任务领取顺序覆盖。",
             "evidence": "只能引用 input_chunks 给出的 source_id 和 cursor 范围。",
             "artifacts": "只能引用 allowed_artifact_refs。",
@@ -481,7 +506,6 @@ def design_note_response_schema() -> dict[str, Any]:
                     {
                         "object_key": string_schema(),
                         "subject": string_schema(),
-                        "matched_resource_id": string_schema(),
                         "summary": string_schema(),
                         "evolution_text": string_schema(),
                         "artifact_refs": string_array_schema(),
@@ -555,6 +579,14 @@ def design_artifact_item_response_schema(
     return strict_object(properties)
 
 
+_DESIGN_FAST_TASKS = frozenset(
+    {
+        "triage_design_history_windows",
+        "batch_classify_and_group_agent_modified_design_artifacts",
+    }
+)
+
+
 def request_design_json(
     *,
     system: str,
@@ -568,30 +600,68 @@ def request_design_json(
         raise DesignThinkingLLMError("plugin_llm_disabled_or_missing_api_key")
     configured_timeout = design_llm_timeout_seconds(config.timeout_seconds)
     assert_llm_start_window(configured_timeout + 5.0)
-    body = {
-        "model": config.model,
-        "messages": [
-            {"role": "system", "content": system},
-            {
-                "role": "user",
-                "content": json.dumps(
-                    {
-                        "task": task,
-                        "output_schema_enforced_by_provider": True,
-                        "rules": rules,
-                        "payload": payload,
-                    },
-                    ensure_ascii=False,
-                ),
-            },
-        ],
+    tier = "fast" if task in _DESIGN_FAST_TASKS else "main"
+    model = config.model_for(tier)
+    cached_system = compose_cached_system_prompt(system, rules)
+    messages = [
+        {"role": "system", "content": cached_system},
+        {
+            "role": "user",
+            "content": compact_json(
+                {
+                    "task": task,
+                    "output_schema_enforced_by_provider": True,
+                    "payload": {key: value for key, value in payload.items() if key != "operation_id"},
+                }
+            ),
+        },
+    ]
+    operation_id = str(payload.get("operation_id", ""))
+    if config.api_protocol == "codex_cli":
+        try:
+            with llm_provider_slot(configured_timeout + 5.0):
+                charge_active_llm_call(task, operation_id)
+                request_timeout = active_llm_timeout(configured_timeout)
+                return invoke_codex_cli_structured_json(
+                    task=task,
+                    messages=messages,
+                    schema=schema,
+                    model=model,
+                    timeout_seconds=request_timeout,
+                    side="plugin",
+                    tier=tier,
+                )
+        except (
+            LLMQuotaExceeded,
+            LLMDeadlineExceeded,
+            LLMStartWindowInsufficient,
+        ):
+            raise
+        except StructuredOutputError as exc:
+            raise DesignThinkingLLMError(
+                f"{task}_structured_output_invalid:{exc}"
+            ) from exc
+        except Exception as exc:
+            raise DesignThinkingLLMError(
+                f"design_llm_request_failed:{type(exc).__name__}"
+            ) from exc
+
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
         "temperature": 0.1,
         "response_format": strict_response_format(task, schema),
     }
+    workspace_hint = str(payload.get("source_workspace_id", "") or "")
+    body = maybe_attach_prompt_cache_key(
+        body,
+        endpoint=config.endpoint,
+        cache_key=f"design:{task}:{workspace_hint}" if workspace_hint else f"design:{task}",
+    )
     body = prepare_structured_body(config.endpoint, body, config.api_protocol)
     req = request.Request(
         structured_api_url(config.endpoint, config.api_protocol),
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        data=compact_json(body).encode("utf-8"),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {config.api_key}"},
         method="POST",
     )
@@ -599,17 +669,12 @@ def request_design_json(
         with llm_provider_slot(configured_timeout + 5.0):
             charge_active_llm_call(
                 task,
-                str(payload.get("operation_id", "")),
+                operation_id,
             )
             request_timeout = active_llm_timeout(configured_timeout)
-            started = time.monotonic()
-            with request.urlopen(req, timeout=request_timeout) as response:
-                data = read_json_response(
-                    response,
-                    timeout_seconds=request_timeout,
-                    started_monotonic=started,
-                )
-            return structured_output_from_response(data, request_body=body)
+            return request_structured_json(
+                req, body, request_timeout, task=task, tier=tier, model=model, transport=config.api_protocol,
+            )
     except HTTPError as exc:
         raise DesignThinkingLLMError(f"design_llm_request_failed:HTTPError:{exc.code}") from exc
     except URLError as exc:
@@ -704,7 +769,11 @@ def material_payload(
             ),
         }
         if maintaining:
-            item["evolution_text"] = str(note.get("evolution_text", ""))[:6000]
+            history = str(note.get("evolution_text", ""))
+            item["evolution_text"] = history if len(history) <= 6000 else (
+                history[:2950] + "\n[中段省略，勿据此推断方案已撤销]\n" + history[-2950:]
+            )
+            item["evolution_complete"] = len(history) <= 6000
         existing_notes.append(item)
     chunks: list[dict[str, Any]] = []
     for chunk in materials.chunks[:8]:
@@ -749,17 +818,14 @@ def material_payload(
         for item in artifact_sources
         if item.get("relative_path") and item.get("design_object_key")
     ]
+    existing_notes.sort(key=lambda item: str(item.get("resource_id", "")))
+    artifact_identity_candidates.sort(
+        key=lambda item: (str(item.get("relative_path", "")), str(item.get("design_object_key", "")))
+    )
+    # Place static policy and workspace-stable catalogs BEFORE per-window
+    # dynamic chunks so consecutive windows maximize KV prefix cache hits.
     return {
         "task": task,
-        "source_workspace_id": materials.workspace_id,
-        "source_binding": materials.source_binding,
-        "allowed_governed_scopes": materials.governed_scope_candidates[:20],
-        "allowed_binding_evidence_refs": allowed_binding_evidence_refs(materials),
-        "existing_notes": existing_notes,
-        "pending_candidates": pending_candidates,
-        "input_chunks": chunks,
-        "allowed_artifact_refs": artifact_refs,
-        "artifact_identity_candidates": artifact_identity_candidates,
         "binding_policy": {
             "source_workspace_is_provenance_only": True,
             "session_cwd_is_provenance_only": True,
@@ -768,11 +834,20 @@ def material_payload(
             "explicit_cross_scope_statement_forces_unbound": True,
             "unsafe_bound_output_is_downgraded_locally": True,
         },
-        "coverage": materials.coverage,
         "raw_transcript_will_not_be_published_centrally": True,
+        "source_workspace_id": materials.workspace_id,
+        "allowed_governed_scopes": materials.governed_scope_candidates[:20],
+        "existing_notes": existing_notes,
+        "artifact_identity_candidates": artifact_identity_candidates,
+        "pending_candidates": pending_candidates,
+        "allowed_artifact_refs": artifact_refs,
+        "source_binding": materials.source_binding,
+        "allowed_binding_evidence_refs": allowed_binding_evidence_refs(materials),
         "local_hook_inbox_retention": any(
             chunk.source.metadata.get("source_kind") == "hook_inbox" for chunk in materials.chunks
         ),
+        "coverage": materials.coverage,
+        "input_chunks": chunks,
     }
 
 
@@ -1455,9 +1530,6 @@ def validate_note_maintenance(
         evolution = clean_multiline(item.get("evolution_text"))[:30000]
         if not subject or not summary or not evolution:
             raise DesignThinkingLLMError("design_note_content_required")
-        matched = clean_string(item.get("matched_resource_id"))
-        if matched != admission.matched_resource_id:
-            raise DesignThinkingLLMError("design_note_matched_resource_mismatch")
         evidence = validate_evidence_ranges(item.get("evidence_ranges"), ranges)
         artifacts = [value for value in string_list(item.get("artifact_refs"), 50, 500) if value in allowed_artifacts]
         notes.append(
@@ -1465,7 +1537,7 @@ def validate_note_maintenance(
                 subject=subject,
                 summary=summary,
                 evolution_text=evolution,
-                matched_resource_id=matched,
+                matched_resource_id=admission.matched_resource_id,
                 artifact_refs=dedupe_strings([*admission.artifact_refs, *artifacts], 50),
                 evidence_ranges=evidence or admission.evidence_ranges,
                 tags=string_list(item.get("tags"), 12, 80),

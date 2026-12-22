@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from collections import OrderedDict
+import hashlib
 import json
 import os
+import threading
 import time
 from dataclasses import dataclass
 from functools import cached_property
@@ -10,7 +13,13 @@ from typing import Any, Mapping
 from urllib import request
 from urllib.error import HTTPError, URLError
 
-from ..contracts.http_client import read_json_response
+from ..contracts.llm_transport import (
+    compact_json,
+    compose_cached_system_prompt,
+    maybe_attach_prompt_cache_key,
+    request_structured_json,
+    resolve_central_model,
+)
 from ..contracts.paths import default_home
 from ..contracts.query import validate_search_query
 from ..contracts.structured_outputs import (
@@ -22,11 +31,10 @@ from ..contracts.structured_outputs import (
     string_array_schema,
     string_schema,
     structured_api_url,
-    structured_output_from_chat_completion,
     structured_chat_completions_url,
     structured_output_mode,
 )
-from ..member_settings import API_KEY_NAME, PLUGIN_PREFIX, read_member_env, validate_endpoint
+from ..member_settings import API_KEY_NAME, HTTP_PROTOCOL, PLUGIN_PREFIX, read_member_env, validate_endpoint
 
 CENTRAL_STEWARD_SCHEMA_VERSION = "central_steward.v2"
 DEFAULT_CENTRAL_STEWARD_MAX_COMPLETION_TOKENS = 4_000
@@ -47,6 +55,50 @@ HANDBOOK_RERANK_ASSIST_PROVIDER_TIMEOUT_SECONDS = 1.20
 HANDBOOK_RERANK_POST_RESPONSE_RESERVE_SECONDS = 0.70
 HANDBOOK_RERANK_MIN_PROVIDER_TIMEOUT_SECONDS = 0.05
 HANDBOOK_RERANK_MAX_CALLER_BUDGET_MS = 120_000
+SEARCH_RERANK_CACHE_TTL_SECONDS = 300.0
+SEARCH_RERANK_CACHE_MAX_ENTRIES = 512
+
+_SEARCH_RERANK_CACHE_LOCK = threading.Lock()
+_SEARCH_RERANK_CACHE: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+
+
+def central_search_rerank_mode() -> str:
+    raw = (
+        os.environ.get("SHARED_CONTEXT_CENTRAL_SEARCH_RERANK_MODE", "auto")
+        .strip()
+        .casefold()
+    )
+    if raw in {"off", "false", "disabled", "agent_delegated"}:
+        return "agent_delegated" if raw == "agent_delegated" else "off"
+    return "auto"
+
+
+def clear_search_rerank_cache() -> None:
+    with _SEARCH_RERANK_CACHE_LOCK:
+        _SEARCH_RERANK_CACHE.clear()
+
+
+def _rerank_cache_get(cache_key: str) -> dict[str, Any] | None:
+    now = time.monotonic()
+    with _SEARCH_RERANK_CACHE_LOCK:
+        entry = _SEARCH_RERANK_CACHE.get(cache_key)
+        if entry is None:
+            return None
+        expires_at, value = entry
+        if expires_at <= now:
+            _SEARCH_RERANK_CACHE.pop(cache_key, None)
+            return None
+        _SEARCH_RERANK_CACHE.move_to_end(cache_key)
+        return dict(value)
+
+
+def _rerank_cache_put(cache_key: str, value: dict[str, Any]) -> None:
+    expires_at = time.monotonic() + SEARCH_RERANK_CACHE_TTL_SECONDS
+    with _SEARCH_RERANK_CACHE_LOCK:
+        _SEARCH_RERANK_CACHE[cache_key] = (expires_at, dict(value))
+        _SEARCH_RERANK_CACHE.move_to_end(cache_key)
+        while len(_SEARCH_RERANK_CACHE) > SEARCH_RERANK_CACHE_MAX_ENTRIES:
+            _SEARCH_RERANK_CACHE.popitem(last=False)
 
 
 def _provider_failure_kind(exc: Exception) -> str:
@@ -97,49 +149,99 @@ CENTRAL_STEWARD_SYSTEM_PROMPT = (
 )
 
 
+_CENTRAL_STEWARD_STATIC_RULES = {
+    "output_contract": (
+        "task=classify_resource 时，直接在顶层输出 single_resource 字段集合，不要包在 single_resource 键下；"
+        "task=classify_resources_batch 时，顶层输出 schema_version 和 decisions[]。"
+    ),
+    "decision_rules": {
+        "summary": "用一句话说明资源能帮 Agent 做什么，不声称读过原文。",
+        "tags": (
+            "使用可直接用于搜索召回的稳定领域词、对象名或常用别名；"
+            "避免同义词膨胀，禁止工作、任务、文件、项目等泛词。"
+        ),
+        "intents": (
+            "写成‘动作 + 对象’的短搜索意图，例如整理异步方案、遵循服务端规则、评审登录流程；"
+            "不要写完整背景句或使用场景说明。"
+        ),
+        "examples": "给 1-3 个短使用场景，必须基于 manifest 安全元数据。",
+        "view_route": {
+            "projects": "项目规则、项目文档、项目经验或带 workspace/repo 身份的资源。",
+            "capabilities": "跨项目复用能力、workflow、skill、checklist、prompt、方法论。",
+            "users": "个人产出、个人备注、归属不清、低置信度或不宜推广资源。",
+        },
+        "confidence": "0.75 以上表示可直接应用；0.45-0.75 表示可应用但应保守；低于 0.45 表示证据不足。",
+        "risk_flags": "只在权限、敏感、过期、冲突、重复、范围不明等实际风险存在时输出。",
+        "duplicate_hint": "只能引用 existing_resources 中真实存在的 resource_id。",
+        "maintenance_actions": "输出可执行维护动作，例如 merge、refresh、deprecate、split、promote、owner_confirm；不要把人工审核作为主流程阻塞。",
+        "batch": "task=classify_resources_batch 时输出 decisions[]；每个输入资源都必须有一条 decision；duplicate_hint 只能引用 related_resources 或 existing_resources 中的真实 resource_id。",
+    },
+}
+_CENTRAL_STEWARD_STABLE_KEYS = (
+    "engineering_boundaries",
+    "known_projects",
+    "matched_project",
+    "existing_resources",
+    "related_resources",
+)
+
+
+def _ordered_steward_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    ordered: dict[str, Any] = {}
+    for key in _CENTRAL_STEWARD_STABLE_KEYS:
+        if key in payload:
+            ordered[key] = payload[key]
+    for key, value in payload.items():
+        if key not in ordered:
+            ordered[key] = value
+    return ordered
+
+
+def _canonical_prompt_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    current = payload.get("current")
+    candidates = payload.get("candidates")
+    ordered = {key: payload[key] for key in ("task", "allowed_decisions", "rules") if key in payload}
+    if isinstance(candidates, list):
+        retained = [item for item in candidates if not current or item != current]
+        ordered["candidates"] = sorted(retained, key=lambda item: str(item.get("canonical_resource_id", "")))
+    if "current" in payload:
+        ordered["current"] = current
+    for key, value in payload.items():
+        if key not in ordered and key != "proposal":
+            ordered[key] = value
+    if "proposal" in payload:
+        ordered["proposal"] = payload["proposal"]
+    if isinstance(candidates, list) and isinstance(payload.get("limits"), Mapping):
+        limits = dict(payload["limits"])
+        if "candidate_count" in limits:
+            limits["candidate_count"] = len(ordered["candidates"])
+        if "full_candidate_count" in limits:
+            limits["full_candidate_count"] = sum(bool(item.get("content_complete")) for item in ordered["candidates"])
+        ordered["limits"] = limits
+    return ordered
+
+
 def central_steward_messages(
     task: str,
     payload: dict[str, Any],
 ) -> list[dict[str, str]]:
     """Build the exact provider input without config, filesystem or secrets."""
 
+    system_prompt = compose_cached_system_prompt(
+        CENTRAL_STEWARD_SYSTEM_PROMPT,
+        _CENTRAL_STEWARD_STATIC_RULES,
+    )
     envelope = {
         "task": task,
         "schema_version": CENTRAL_STEWARD_SCHEMA_VERSION,
         "output_schema_enforced_by_provider": True,
-        "output_contract": (
-            "task=classify_resource 时，直接在顶层输出 single_resource 字段集合，不要包在 single_resource 键下；"
-            "task=classify_resources_batch 时，顶层输出 schema_version 和 decisions[]。"
-        ),
-        "decision_rules": {
-            "summary": "用一句话说明资源能帮 Agent 做什么，不声称读过原文。",
-            "tags": (
-                "使用可直接用于搜索召回的稳定领域词、对象名或常用别名；"
-                "避免同义词膨胀，禁止工作、任务、文件、项目等泛词。"
-            ),
-            "intents": (
-                "写成‘动作 + 对象’的短搜索意图，例如整理异步方案、遵循服务端规则、评审登录流程；"
-                "不要写完整背景句或使用场景说明。"
-            ),
-            "examples": "给 1-3 个短使用场景，必须基于 manifest 安全元数据。",
-            "view_route": {
-                "projects": "项目规则、项目文档、项目经验或带 workspace/repo 身份的资源。",
-                "capabilities": "跨项目复用能力、workflow、skill、checklist、prompt、方法论。",
-                "users": "个人产出、个人备注、归属不清、低置信度或不宜推广资源。",
-            },
-            "confidence": "0.75 以上表示可直接应用；0.45-0.75 表示可应用但应保守；低于 0.45 表示证据不足。",
-            "risk_flags": "只在权限、敏感、过期、冲突、重复、范围不明等实际风险存在时输出。",
-            "duplicate_hint": "只能引用 existing_resources 中真实存在的 resource_id。",
-            "maintenance_actions": "输出可执行维护动作，例如 merge、refresh、deprecate、split、promote、owner_confirm；不要把人工审核作为主流程阻塞。",
-            "batch": "task=classify_resources_batch 时输出 decisions[]；每个输入资源都必须有一条 decision；duplicate_hint 只能引用 related_resources 或 existing_resources 中的真实 resource_id。",
-        },
-        "payload": payload,
+        "payload": _ordered_steward_payload(payload),
     }
     return [
-        {"role": "system", "content": CENTRAL_STEWARD_SYSTEM_PROMPT},
+        {"role": "system", "content": system_prompt},
         {
             "role": "user",
-            "content": json.dumps(envelope, ensure_ascii=False),
+            "content": compact_json(envelope),
         },
     ]
 
@@ -360,7 +462,10 @@ class LLMConfig:
             return ""
         try:
             values = read_member_env(default_home() / "member.env")
-            if values.get(PLUGIN_PREFIX + "API_PROTOCOL", "chat_completions") != "chat_completions":
+            protocol = values.get(PLUGIN_PREFIX + "API_PROTOCOL", "chat_completions")
+            if protocol == "codex_cli":
+                protocol = values.get(HTTP_PROTOCOL, "")
+            if protocol != "chat_completions":
                 return ""
             endpoint = validate_endpoint(values.get(PLUGIN_PREFIX + "ENDPOINT", ""))
             if structured_api_url(endpoint) != chat_completions_url(self.endpoint):
@@ -586,8 +691,9 @@ def central_steward_json(
     request_timeout = timeout if timeout is not None else central_llm_timeout_seconds()
     endpoint = config.endpoint.rstrip("/")
     url = chat_completions_url(endpoint)
-    body = {
-        "model": config.model,
+    model = resolve_central_model(config.model, tier="fast")
+    body: dict[str, Any] = {
+        "model": model,
         "messages": central_steward_messages(task, payload),
         "temperature": 0.1,
         "response_format": strict_response_format(
@@ -597,25 +703,25 @@ def central_steward_json(
         "max_completion_tokens": completion_limit,
     }
     require_llm_configuration(config)
+    body = maybe_attach_prompt_cache_key(
+        body,
+        endpoint=config.endpoint,
+        cache_key=f"central:steward:{task}",
+    )
     body = prepare_structured_chat_body(config.endpoint, body)
     req = request.Request(
         url,
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        data=compact_json(body).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {config.api_key}",
         },
         method="POST",
     )
-    started = time.monotonic()
     try:
-        with request.urlopen(req, timeout=request_timeout) as resp:
-            data = read_json_response(
-                resp,
-                timeout_seconds=request_timeout,
-                started_monotonic=started,
-            )
-        return structured_output_from_chat_completion(data, request_body=body)
+        return request_structured_json(
+            req, body, request_timeout, task=f"central_{task}", side="central", tier="fast", model=model,
+        )
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
     except Exception as exc:
@@ -670,8 +776,9 @@ def central_search_rerank_json(
     config = load_llm_config()
     require_llm_configuration(config)
     url = chat_completions_url(config.endpoint.rstrip("/"))
-    body = {
-        "model": config.model,
+    model = resolve_central_model(config.model, tier="fast")
+    body: dict[str, Any] = {
+        "model": model,
         "messages": [
             {
                 "role": "system",
@@ -684,15 +791,14 @@ def central_search_rerank_json(
             },
             {
                 "role": "user",
-                "content": json.dumps(
+                "content": compact_json(
                     {
                         "task": "search_rerank",
+                        "output_schema_enforced_by_provider": True,
                         "query": query,
                         "query_plan": query_plan,
-                        "output_schema_enforced_by_provider": True,
                         "candidates": candidates,
-                    },
-                    ensure_ascii=False,
+                    }
                 ),
             },
         ],
@@ -702,10 +808,15 @@ def central_search_rerank_json(
             central_rank_response_schema(candidates),
         ),
     }
+    body = maybe_attach_prompt_cache_key(
+        body,
+        endpoint=config.endpoint,
+        cache_key="central:search_rerank",
+    )
     body = prepare_structured_chat_body(config.endpoint, body)
     req = request.Request(
         url,
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        data=compact_json(body).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {config.api_key}",
@@ -716,15 +827,10 @@ def central_search_rerank_json(
         raise CentralStewardLLMUnavailable(
             "search_rerank_deadline_exhausted"
         )
-    started = time.monotonic()
     try:
-        with request.urlopen(req, timeout=timeout) as resp:
-            data = read_json_response(
-                resp,
-                timeout_seconds=timeout,
-                started_monotonic=started,
-            )
-        return structured_output_from_chat_completion(data, request_body=body)
+        return request_structured_json(
+            req, body, timeout, task="central_search_rerank", side="central", tier="fast", model=model,
+        )
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
     except TimeoutError as exc:
@@ -775,6 +881,49 @@ def central_handbook_rerank(
         for item in candidates[:8]
         if str(item.get("candidate_ref_id", ""))
     ]
+    if central_search_rerank_mode() in {"off", "agent_delegated"}:
+        return {
+            "resource_ids": [],
+            "ranking_resolution": "deterministic_fallback",
+            "semantic_applied": False,
+            "deterministic_fallback": True,
+            "deadline_exhausted": False,
+            "reason": "handbook_rerank_disabled_by_policy",
+        }
+    query_filters = {
+        "question_type": str(query.get("question_type", "")),
+        "resource_types": [
+            str(item) for item in query.get("resource_types", [])
+        ][:8],
+        "work_domains": [
+            str(item) for item in query.get("work_domains", [])
+        ][:8],
+        "problem_types": [
+            str(item) for item in query.get("problem_types", [])
+        ][:8],
+    }
+    cache_key = hashlib.sha256(
+        compact_json(
+            {
+                "kind": "handbook",
+                "fn": id(central_search_rerank_json),
+                "query": query_text.casefold(),
+                "filters": query_filters,
+                "candidates": [
+                    (
+                        item["resource_id"],
+                        item["title"],
+                        hashlib.sha256(item["summary"].encode("utf-8")).hexdigest()[:16],
+                    )
+                    for item in compact
+                ],
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    cached = _rerank_cache_get(cache_key)
+    if cached is not None:
+        return cached
     try:
         caller_budget = None
         if remaining_budget_ms is not None:
@@ -802,18 +951,7 @@ def central_handbook_rerank(
             }
         result = central_search_rerank_json(
             query_text,
-            {
-                "question_type": str(query.get("question_type", "")),
-                "resource_types": [
-                    str(item) for item in query.get("resource_types", [])
-                ][:8],
-                "work_domains": [
-                    str(item) for item in query.get("work_domains", [])
-                ][:8],
-                "problem_types": [
-                    str(item) for item in query.get("problem_types", [])
-                ][:8],
-            },
+            query_filters,
             compact,
             timeout=provider_timeout,
         )
@@ -856,7 +994,7 @@ def central_handbook_rerank(
             "deadline_exhausted": False,
             "reason": "handbook_rerank_returned_no_allowed_candidates",
         }
-    return {
+    outcome = {
         "resource_ids": resource_ids,
         "ranking_resolution": "semantic_applied",
         "semantic_applied": True,
@@ -864,6 +1002,8 @@ def central_handbook_rerank(
         "deadline_exhausted": False,
         "reason": "handbook_rerank_applied",
     }
+    _rerank_cache_put(cache_key, outcome)
+    return outcome
 
 
 def central_design_search_json(
@@ -876,8 +1016,9 @@ def central_design_search_json(
     validate_search_query(query)
     config = load_llm_config()
     require_llm_configuration(config)
-    body = {
-        "model": config.model,
+    model = resolve_central_model(config.model, tier="fast")
+    body: dict[str, Any] = {
+        "model": model,
         "messages": [
             {
                 "role": "system",
@@ -891,20 +1032,19 @@ def central_design_search_json(
             },
             {
                 "role": "user",
-                "content": json.dumps(
+                "content": compact_json(
                     {
                         "task": "design_artifact_and_evolution_candidate_judgment",
-                        "query": query,
-                        "query_plan": query_plan,
                         "output_schema_enforced_by_provider": True,
                         "limits": {
                             "candidate_count": len(candidates),
                             "snippets_are_bounded": True,
                             "raw_transcript_available": False,
                         },
+                        "query": query,
+                        "query_plan": query_plan,
                         "candidates": candidates,
-                    },
-                    ensure_ascii=False,
+                    }
                 ),
             },
         ],
@@ -914,27 +1054,160 @@ def central_design_search_json(
             central_rank_response_schema(candidates),
         ),
     }
+    body = maybe_attach_prompt_cache_key(
+        body,
+        endpoint=config.endpoint,
+        cache_key="central:design_search",
+    )
     body = prepare_structured_chat_body(config.endpoint, body)
     req = request.Request(
         chat_completions_url(config.endpoint.rstrip("/")),
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        data=compact_json(body).encode("utf-8"),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {config.api_key}"},
         method="POST",
     )
-    started = time.monotonic()
     try:
-        with request.urlopen(req, timeout=timeout) as resp:
-            data = read_json_response(
-                resp,
-                timeout_seconds=timeout,
-                started_monotonic=started,
-            )
-        return structured_output_from_chat_completion(data, request_body=body)
+        return request_structured_json(
+            req, body, timeout, task="central_design_search", side="central", tier="fast", model=model,
+        )
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
     except Exception as exc:
         raise CentralStewardLLMUnavailable(
             f"design_search_failed:{_provider_failure_kind(exc)}"
+        ) from exc
+
+
+_DESIGN_CANONICAL_ENGINEERING_RULES = {
+    "target_must_be_current_or_candidate": True,
+    "new_and_conflict_target_must_be_empty": True,
+    "evolve_and_supersede_require_complete_merged_content": True,
+    "duplicate_does_not_create_revision": True,
+    "identity_acl_and_scope_are_engineering_owned": True,
+    "raw_chat_is_not_available": True,
+}
+_DESIGN_CANONICAL_SYSTEM_PROMPT = (
+    "你是 shared-context 的 Design Canonical Steward。工程层已经完成 ACL 隔离、候选上限、"
+    "精确 revision 读取和身份校验。你负责判断新建、演进、重复、冲突或取代，并在需要"
+    "创建 revision 时输出完整 canonical Markdown。不能加入候选列表外的 ID，不能改变"
+    "owner、ACL、governed scope、route scope、resource type 或 canonical identity。"
+    "只有 content_complete=true 的 target 才能用于 evolve/supersede；合并必须保留提案和"
+    "现有正文中仍有价值且不冲突的信息，无法安全合并就输出 conflict。duplicate 只绑定"
+    "现有候选，不创建正文。不要输出推理过程，严格输出 JSON。"
+    "当 proposal.change_kind=artifact_identity_rebind 时，本机已让受治理的 current-spec Artifact"
+    "从闭集候选中精确选择了原 Evolution，并且 proposal.canonical_resource_id 是原绑定；"
+    "此时必须对该绑定候选返回 evolve，保留完整演进正文，同时使用 proposal.design_object"
+    "纠正对象展示身份，不能因旧 key 不同另建资源或判 duplicate。"
+    "同一产品可以同时有产品、整体架构、子系统三个层级：共同产品名前缀和共同引用 Artifact 不是 duplicate 证据。"
+    "只有对象层级、未来问题和独有职责都相同才归并；产品回答价值闭环，架构回答整体实现，子系统回答局部职责。"
+    "合并正文时保留「## 当前摘要」和「## 演进过程」。摘要仅列各职责当前有效的结论。"
+    "演进过程必须按稳定职责分组，每组用独立的「### 主题名」，每条一行「- 变更对象｜原方案 → 新方案｜原因或取舍」。"
+    "分清通用能力、消费方规则和玩法特例，同一决定只在归属主题展开。"
+    "按明确的前提、替代、撤回与恢复关系整理同一规则的前后变化。无序事实平列，未证实的先后与原因不得补造。"
+    "晚到的旧依据可补进对应环节，不得按提交次序回退现状。相同方案不重复列出，新增、待定或缺少依据要如实注明。"
+    "normalized/search_projection 只能保留目标对象自身的名称、别名、职责、边界与专属模块词，"
+    "不得把 artifact_members 的全量标题和 module_terms 复制成父对象检索词。"
+)
+
+
+def central_design_canonical_patch_response_schema() -> dict[str, Any]:
+    """Incremental patch schema avoiding full-document re-emission on evolve."""
+
+    base = central_design_canonical_response_schema({})
+    section_patch = strict_object(
+        {
+            "topic": string_schema(),
+            "action": string_schema(enum=["append", "replace"]),
+            "entries": string_array_schema(),
+        }
+    )
+    return strict_object(
+        {
+            "decision": string_schema(
+                enum=["evolve", "duplicate", "conflict", "full_merge_required"]
+            ),
+            "target_candidate_id": string_schema(),
+            "new_summary": string_schema(),
+            "section_patches": array_schema(section_patch),
+            "normalized": base["properties"]["normalized"],
+            "search_projection": base["properties"]["search_projection"],
+            "stale_base_action": base["properties"]["stale_base_action"],
+            "reason": string_schema(),
+        }
+    )
+
+
+def central_design_canonical_patch_json(
+    payload: dict[str, Any],
+    timeout: float | None = None,
+    *,
+    max_completion_tokens: int = 4_000,
+) -> dict[str, Any]:
+    """Emit bounded incremental section patches instead of rewriting full Markdown."""
+
+    config = load_llm_config()
+    require_llm_configuration(config)
+    request_timeout = (
+        timeout
+        if timeout is not None
+        else central_llm_timeout_seconds(DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS)
+    )
+    model = resolve_central_model(config.model, tier="main")
+    patch_system = compose_cached_system_prompt(
+        _DESIGN_CANONICAL_SYSTEM_PROMPT
+        + "增量合并模式：当对已有 target 做 evolve 时，不要重写整篇旧正文；"
+        "只在 new_summary 给出更新后的「## 当前摘要」正文（不含标题行），"
+        "在 section_patches 仅输出本次新增或需要改写的「### 主题名」分组及对应「- 变更对象｜原方案 → 新方案｜原因或取舍」条目。"
+        "未变动的旧主题严禁重复输出；若需要大规模重组或 supersede，返回 decision=full_merge_required。",
+        _DESIGN_CANONICAL_ENGINEERING_RULES,
+    )
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": patch_system},
+            {
+                "role": "user",
+                "content": compact_json(
+                    {
+                        "task": "design_canonical_incremental_patch.v1",
+                        "output_schema_enforced_by_provider": True,
+                        "payload": _canonical_prompt_payload(payload),
+                    }
+                ),
+            },
+        ],
+        "temperature": 0.1,
+        "response_format": strict_response_format(
+            "design_canonical_incremental_patch_v1",
+            central_design_canonical_patch_response_schema(),
+        ),
+        "max_completion_tokens": max(512, int(max_completion_tokens)),
+    }
+    body = maybe_attach_prompt_cache_key(
+        body,
+        endpoint=config.endpoint,
+        cache_key="central:design_canonical_patch",
+    )
+    body = prepare_structured_chat_body(config.endpoint, body)
+    req = request.Request(
+        chat_completions_url(config.endpoint.rstrip("/")),
+        data=compact_json(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {config.api_key}",
+        },
+        method="POST",
+    )
+    started = time.monotonic()
+    try:
+        return request_structured_json(
+            req, body, request_timeout, task="central_design_canonical_patch", side="central", tier="main", model=model,
+        )
+    except StructuredOutputError as exc:
+        raise CentralStewardLLMInvalidResponse(str(exc)) from exc
+    except Exception as exc:
+        raise CentralStewardLLMUnavailable(
+            f"design_canonical_patch_failed:{_provider_failure_diagnostic(exc, started)}"
         ) from exc
 
 
@@ -956,46 +1229,26 @@ def central_design_canonical_json(
         if timeout is not None
         else central_llm_timeout_seconds(DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS)
     )
-    body = {
-        "model": config.model,
+    model = resolve_central_model(config.model, tier="main")
+    system_prompt = compose_cached_system_prompt(
+        _DESIGN_CANONICAL_SYSTEM_PROMPT,
+        _DESIGN_CANONICAL_ENGINEERING_RULES,
+    )
+    body: dict[str, Any] = {
+        "model": model,
         "messages": [
             {
                 "role": "system",
-                "content": (
-                    "你是 shared-context 的 Design Canonical Steward。工程层已经完成 ACL 隔离、候选上限、"
-                    "精确 revision 读取和身份校验。你负责判断新建、演进、重复、冲突或取代，并在需要"
-                    "创建 revision 时输出完整 canonical Markdown。不能加入候选列表外的 ID，不能改变"
-                    "owner、ACL、governed scope、route scope、resource type 或 canonical identity。"
-                    "只有 content_complete=true 的 target 才能用于 evolve/supersede；合并必须保留提案和"
-                    "现有正文中仍有价值且不冲突的信息，无法安全合并就输出 conflict。duplicate 只绑定"
-                    "现有候选，不创建正文。不要输出推理过程，严格输出 JSON。"
-                    "当 proposal.change_kind=artifact_identity_rebind 时，本机已让受治理的 current-spec Artifact"
-                    "从闭集候选中精确选择了原 Evolution，并且 proposal.canonical_resource_id 是原绑定；"
-                    "此时必须对该绑定候选返回 evolve，保留完整演进正文，同时使用 proposal.design_object"
-                    "纠正对象展示身份，不能因旧 key 不同另建资源或判 duplicate。"
-                    "同一产品可以同时有产品、整体架构、子系统三个层级：共同产品名前缀和共同引用 Artifact 不是 duplicate 证据。"
-                    "只有对象层级、未来问题和独有职责都相同才归并；产品回答价值闭环，架构回答整体实现，子系统回答局部职责。"
-                    "normalized/search_projection 只能保留目标对象自身的名称、别名、职责、边界与专属模块词，"
-                    "不得把 artifact_members 的全量标题和 module_terms 复制成父对象检索词。"
-                ),
+                "content": system_prompt,
             },
             {
                 "role": "user",
-                "content": json.dumps(
+                "content": compact_json(
                     {
                         "task": "design_canonical_decision.v1",
                         "output_schema_enforced_by_provider": True,
-                        "engineering_rules": {
-                            "target_must_be_current_or_candidate": True,
-                            "new_and_conflict_target_must_be_empty": True,
-                            "evolve_and_supersede_require_complete_merged_content": True,
-                            "duplicate_does_not_create_revision": True,
-                            "identity_acl_and_scope_are_engineering_owned": True,
-                            "raw_chat_is_not_available": True,
-                        },
-                        "payload": payload,
-                    },
-                    ensure_ascii=False,
+                        "payload": _canonical_prompt_payload(payload),
+                    }
                 ),
             },
         ],
@@ -1006,10 +1259,15 @@ def central_design_canonical_json(
         ),
         "max_completion_tokens": completion_limit,
     }
+    body = maybe_attach_prompt_cache_key(
+        body,
+        endpoint=config.endpoint,
+        cache_key="central:design_canonical",
+    )
     body = prepare_structured_chat_body(config.endpoint, body)
     req = request.Request(
         chat_completions_url(config.endpoint.rstrip("/")),
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        data=compact_json(body).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {config.api_key}",
@@ -1018,13 +1276,9 @@ def central_design_canonical_json(
     )
     started = time.monotonic()
     try:
-        with request.urlopen(req, timeout=request_timeout) as resp:
-            data = read_json_response(
-                resp,
-                timeout_seconds=request_timeout,
-                started_monotonic=started,
-            )
-        return structured_output_from_chat_completion(data, request_body=body)
+        return request_structured_json(
+            req, body, request_timeout, task="central_design_canonical", side="central", tier="main", model=model,
+        )
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
     except Exception as exc:
@@ -1033,62 +1287,70 @@ def central_design_canonical_json(
         ) from exc
 
 
+_USER_CANONICAL_ENGINEERING_RULES = {
+    "candidate_id_must_come_from_input": True,
+    "new_new_sense_and_reclassify_candidate_must_be_empty": True,
+    "duplicate_requires_candidate_and_empty_content": True,
+    "conflict_requires_review_candidate": True,
+    "evolve_and_supersede_require_complete_target": True,
+    "evolve_and_supersede_require_complete_merged_content": True,
+    "identity_acl_scope_and_confirmation_are_engineering_owned": True,
+    "reclassify_requires_non_person_route_classification": True,
+    "person_decisions_require_person_specific_delta_and_real_questions": True,
+    "raw_chat_and_component_content_are_not_available": True,
+}
+_USER_CANONICAL_SYSTEM_PROMPT = (
+    "你是 shared-context 的 User Knowledge Canonical Steward。工程层已经完成同 owner ACL "
+    "隔离、候选上限、exact revision 读取和敏感信息收窄。你负责独立审核复用价值并维护专业工作"
+    "知识卡的语义连续性：判断新义、演进、重复、冲突或 owner 明确修正，并在创建 revision 时"
+    "输出完整 canonical Markdown 和完整 canonical_projection。不能加入候选列表外的 ID，不能改变 owner、ACL、governed "
+    "scope、card type、confirmation state 或 canonical identity。不能生成性格、心理、能力排名、"
+    "生活画像、模仿口吻或替用户发言。只有 content_complete=true 的候选才能用于 "
+    "evolve/supersede；合并必须保留现有卡和提案中仍有效且不冲突的内容，不能安全合并就输出 "
+    "conflict。duplicate 只绑定既有候选，不创建正文。new_sense 表示与相似候选同名不同义。"
+    "new、new_sense、reclassify 的 candidate_canonical_resource_id 固定为空字符串，"
+    "相似候选或提案自身的 ID 不能写在此处。reclassify 的 canonical_content 也必须为空字符串。"
+    "复核个人归属。仅由项目强制规定的做法，或去掉用户后只剩通用教程，输出 reclassify，"
+    "route_classification 分别为 project_or_route_knowledge 或 generic_knowledge，不发布 Handbook。"
+    "可被其他人学会是方法的价值。即使问题很常见，本人明确采用的独特阈值、顺序、"
+    "取舍、授权边界或例外在另一任务里仍会改变行动时，应保留这些差异。"
+    "person_knowledge 必须有真实同事问题、人物差异和行动增量。标题、摘要、transferable contexts"
+    "表达跨项目人物知识；项目名、Route 名只放 origin_examples。Lexicon 不是技术名词纠错表，"
+    "应包含跨语境含义和行动翻译；Method 必须保留步骤、分支、质量门、失败和停止条件。"
+    "先独立填写 reuse_review。alternate_task 给出换掉原模块和交付物后的另一类任务，"
+    "changed_action 说明同事因此改变的具体行动，boundary 指出有依据的适用限制。"
+    "另一任务是假设测试，不能当作既往证据。evidence_count 仅表示材料数量。"
+    "临时指令、这次配置、单次同意或单个文件的排版要求无法证明长期偏好。"
+    "无依据时选择 reclassify，审核字段允许为空。对通过的卡片，先用触发条件和行动重写"
+    "标题、摘要和正文，不保留原话。与已有卡的判断、行动和边界相同时优先归并。"
+    "除 reclassify 外都须填写完整投影，包括重复卡。person_specific_delta 至少八个字，"
+    "future_use_questions 和 transferable_application_contexts 至少各有一个非空条目。"
+    "不要输出推理过程，严格输出 JSON。"
+)
+
+
 def central_user_knowledge_messages(
     payload: dict[str, Any],
 ) -> list[dict[str, str]]:
     """Build the exact provider input for User canonical maintenance."""
 
+    system_prompt = compose_cached_system_prompt(
+        _USER_CANONICAL_SYSTEM_PROMPT,
+        _USER_CANONICAL_ENGINEERING_RULES,
+    )
     return [
         {
             "role": "system",
-            "content": (
-                "你是 shared-context 的 User Knowledge Canonical Steward。工程层已经完成同 owner ACL "
-                "隔离、候选上限、exact revision 读取和敏感信息收窄。你负责独立审核复用价值并维护专业工作"
-                "知识卡的语义连续性：判断新义、演进、重复、冲突或 owner 明确修正，并在创建 revision 时"
-                "输出完整 canonical Markdown 和完整 canonical_projection。不能加入候选列表外的 ID，不能改变 owner、ACL、governed "
-                "scope、card type、confirmation state 或 canonical identity。不能生成性格、心理、能力排名、"
-                "生活画像、模仿口吻或替用户发言。只有 content_complete=true 的候选才能用于 "
-                "evolve/supersede；合并必须保留现有卡和提案中仍有效且不冲突的内容，不能安全合并就输出 "
-                "conflict。duplicate 只绑定既有候选，不创建正文。new_sense 表示与相似候选同名不同义。"
-                "复核个人归属。仅由项目强制规定的做法，或去掉用户后只剩通用教程，输出 reclassify，"
-                "route_classification 分别为 project_or_route_knowledge 或 generic_knowledge，不发布 Handbook。"
-                "可被其他人学会是方法的价值。即使问题很常见，本人明确采用的独特阈值、顺序、"
-                "取舍、授权边界或例外在另一任务里仍会改变行动时，应保留这些差异。"
-                "person_knowledge 必须有真实同事问题、人物差异和行动增量。标题、摘要、transferable contexts"
-                "表达跨项目人物知识；项目名、Route 名只放 origin_examples。Lexicon 不是技术名词纠错表，"
-                "应包含跨语境含义和行动翻译；Method 必须保留步骤、分支、质量门、失败和停止条件。"
-                "先独立填写 reuse_review。alternate_task 给出换掉原模块和交付物后的另一类任务，"
-                "changed_action 说明同事因此改变的具体行动，boundary 指出有依据的适用限制。"
-                "另一任务是假设测试，不能当作既往证据。evidence_count 仅表示材料数量。"
-                "临时指令、这次配置、单次同意或单个文件的排版要求无法证明长期偏好。"
-                "无依据时选择 reclassify，审核字段允许为空。对通过的卡片，先用触发条件和行动重写"
-                "标题、摘要和正文，不保留原话。与已有卡的判断、行动和边界相同时优先归并。"
-                "除 reclassify 外都须填写完整投影，包括重复卡。person_specific_delta 至少八个字，"
-                "future_use_questions 和 transferable_application_contexts 至少各有一个非空条目。"
-                "不要输出推理过程，严格输出 JSON。"
-            ),
+            "content": system_prompt,
         },
         {
             "role": "user",
-            "content": json.dumps(
+            "content": compact_json(
                 {
                     "task": USER_KNOWLEDGE_CANONICAL_CONTRACT,
                     "output_schema_enforced_by_provider": True,
-                    "engineering_rules": {
-                        "candidate_id_must_come_from_input": True,
-                        "new_and_new_sense_candidate_must_be_empty": True,
-                        "duplicate_requires_candidate_and_empty_content": True,
-                        "conflict_requires_review_candidate": True,
-                        "evolve_and_supersede_require_complete_target": True,
-                        "evolve_and_supersede_require_complete_merged_content": True,
-                        "identity_acl_scope_and_confirmation_are_engineering_owned": True,
-                        "reclassify_requires_non_person_route_classification": True,
-                        "person_decisions_require_person_specific_delta_and_real_questions": True,
-                        "raw_chat_and_component_content_are_not_available": True,
-                    },
-                    "payload": payload,
-                },
-                ensure_ascii=False,
+                    "payload": _canonical_prompt_payload(payload),
+                }
             ),
         },
     ]
@@ -1127,8 +1389,9 @@ def central_user_knowledge_json(
         if timeout is not None
         else central_llm_timeout_seconds(DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS)
     )
-    body = {
-        "model": config.model,
+    model = resolve_central_model(config.model, tier="main")
+    body: dict[str, Any] = {
+        "model": model,
         "messages": central_user_knowledge_messages(payload),
         "temperature": 0.1,
         "response_format": strict_response_format(
@@ -1137,10 +1400,15 @@ def central_user_knowledge_json(
         ),
         "max_completion_tokens": completion_limit,
     }
+    body = maybe_attach_prompt_cache_key(
+        body,
+        endpoint=config.endpoint,
+        cache_key="central:user_knowledge",
+    )
     body = prepare_structured_chat_body(config.endpoint, body)
     req = request.Request(
         chat_completions_url(config.endpoint.rstrip("/")),
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        data=compact_json(body).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {config.api_key}",
@@ -1149,13 +1417,9 @@ def central_user_knowledge_json(
     )
     started = time.monotonic()
     try:
-        with request.urlopen(req, timeout=request_timeout) as resp:
-            data = read_json_response(
-                resp,
-                timeout_seconds=request_timeout,
-                started_monotonic=started,
-            )
-        result = structured_output_from_chat_completion(data, request_body=body)
+        result = request_structured_json(
+            req, body, request_timeout, task="central_user_knowledge", side="central", tier="main", model=model,
+        )
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
     except Exception as exc:

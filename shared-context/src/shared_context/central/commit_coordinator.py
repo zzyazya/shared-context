@@ -410,7 +410,7 @@ class CentralCommitCoordinator:
         self.fault_injector = fault_injector
         self.lock_timeout = lock_timeout
 
-        self.transaction_root.mkdir(parents=True, exist_ok=True)
+        _fs_path(self.transaction_root).mkdir(parents=True, exist_ok=True)
         self._initialize_control_db()
         self.startup_recovery_results: list[dict[str, Any]] = []
         if recover_on_startup:
@@ -439,7 +439,7 @@ class CentralCommitCoordinator:
 
         results: list[dict[str, Any]] = []
         with self._coordinator_lock():
-            journal_paths = sorted(self.transaction_root.glob("*.json"), key=lambda item: item.name)
+            journal_paths = sorted(_fs_path(self.transaction_root).glob("*.json"), key=lambda item: item.name)
             known_commit_ids: set[str] = set()
             for journal_path in journal_paths:
                 journal = self._read_journal_path(journal_path)
@@ -569,7 +569,7 @@ class CentralCommitCoordinator:
 
     def read_journal(self, commit_id: str) -> dict[str, Any] | None:
         path = self.journal_path(commit_id)
-        if not path.exists():
+        if not _fs_path(path).exists():
             return None
         return self._read_journal_path(path)
 
@@ -647,7 +647,7 @@ class CentralCommitCoordinator:
                 raise CommitRecoveryError(
                     f"committed object path escaped its object store: {normalized}"
                 )
-        if not target.is_file():
+        if not _fs_path(target).is_file():
             raise CommitRecoveryError(f"committed object is missing: {normalized}")
         if verify_digest:
             actual = sha256_file(target)
@@ -664,7 +664,7 @@ class CentralCommitCoordinator:
         *,
         commit_id: str | None = None,
     ) -> bytes:
-        return self.resolve_committed_target(target_path, commit_id=commit_id).read_bytes()
+        return _fs_path(self.resolve_committed_target(target_path, commit_id=commit_id)).read_bytes()
 
     def prune_derived_immutable_targets(
         self,
@@ -762,7 +762,7 @@ class CentralCommitCoordinator:
                         )
                     target = self._target_path(target_path)
                     try:
-                        target.unlink(missing_ok=True)
+                        _fs_path(target).unlink(missing_ok=True)
                     except OSError:
                         deferred.append(target_path)
                         continue
@@ -838,7 +838,7 @@ class CentralCommitCoordinator:
                 )
 
         path = self.journal_path(plan.commit_id)
-        existing = self._read_journal_path(path) if path.exists() else None
+        existing = self._read_journal_path(path) if _fs_path(path).exists() else None
         if existing is not None:
             if existing.get("plan_hash") != plan.plan_hash:
                 raise CommitConflictError(
@@ -889,7 +889,7 @@ class CentralCommitCoordinator:
         recovery_decision: str = "normal_commit",
     ) -> dict[str, Any]:
         journal_path = self.journal_path(commit_id)
-        if not journal_path.exists():
+        if not _fs_path(journal_path).exists():
             raise CommitNotPreparedError(f"commit {commit_id} has no prepared journal")
         journal = self._read_journal_path(journal_path)
 
@@ -949,7 +949,7 @@ class CentralCommitCoordinator:
                 continue
             target = self._target_path(str(staged["target_path"]))
             desired_hash = str(staged["content_hash"])
-            if target.is_file() and sha256_file(target) == desired_hash:
+            if _fs_path(target).is_file() and sha256_file(target) == desired_hash:
                 journal = self._checkpoint_applied(journal, staged)
                 continue
 
@@ -977,14 +977,14 @@ class CentralCommitCoordinator:
 
     def _stage_plan(self, plan: CommitPlan) -> list[dict[str, Any]]:
         commit_staging = self.staging_root / plan.commit_id / "objects"
-        commit_staging.mkdir(parents=True, exist_ok=True)
+        _fs_path(commit_staging).mkdir(parents=True, exist_ok=True)
         staged_objects: list[dict[str, Any]] = []
         for index, item in enumerate(plan.objects):
             if item.content is None:
                 raise CommitValidationError(
                     f"new plan object has no content to stage: {item.target_path}"
                 )
-            filename = f"{index:04d}-{item.content_hash.removeprefix('sha256:')}.blob"
+            filename = f"{index:04d}-{item.content_hash.removeprefix('sha256:')[:24]}.blob"
             staged_path = commit_staging / filename
             self._atomic_write_bytes(staged_path, item.content, replace=False)
             relative_staged = staged_path.relative_to(self.team_root).as_posix()
@@ -1014,7 +1014,7 @@ class CentralCommitCoordinator:
             raise CommitValidationError("prepared journal object list does not match the plan")
         for item, staged in zip(plan.objects, staged_entries, strict=True):
             staged_path = self._internal_path(str(staged.get("staged_path", "")))
-            if staged_path.is_file() and sha256_file(staged_path) == item.content_hash:
+            if _fs_path(staged_path).is_file() and sha256_file(staged_path) == item.content_hash:
                 continue
             if item.content is None:
                 raise CommitValidationError(f"staged object is missing: {item.target_path}")
@@ -1040,9 +1040,9 @@ class CentralCommitCoordinator:
             expected_parent = (self.staging_root / str(journal["commit_id"])).resolve()
             if not staged_path.is_relative_to(expected_parent):
                 raise CommitValidationError("staged object path escapes its commit staging directory")
-            if not staged_path.is_file():
+            if not _fs_path(staged_path).is_file():
                 raise CommitValidationError(f"staged object is missing: {descriptor.target_path}")
-            if staged_path.stat().st_size != descriptor.size:
+            if _fs_path(staged_path).stat().st_size != descriptor.size:
                 raise CommitValidationError(f"staged object size changed: {descriptor.target_path}")
             actual_hash = sha256_file(staged_path)
             if actual_hash != descriptor.content_hash:
@@ -1056,12 +1056,12 @@ class CentralCommitCoordinator:
             return journal
 
         backup_root = self.staging_root / str(journal["commit_id"]) / "before"
-        backup_root.mkdir(parents=True, exist_ok=True)
+        _fs_path(backup_root).mkdir(parents=True, exist_ok=True)
         before_images: list[dict[str, Any]] = []
         for staged in journal["staged_objects"]:
             index = _strict_int(staged["index"], field_name="staged_objects.index")
             target = self._target_path(str(staged["target_path"]))
-            if not target.is_file():
+            if not _fs_path(target).is_file():
                 before_images.append(
                     {
                         "index": index,
@@ -1073,9 +1073,9 @@ class CentralCommitCoordinator:
                     }
                 )
                 continue
-            content = target.read_bytes()
+            content = _fs_path(target).read_bytes()
             digest = sha256_bytes(content)
-            backup_path = backup_root / f"{index:04d}-{digest.removeprefix('sha256:')}.blob"
+            backup_path = backup_root / f"{index:04d}-{digest.removeprefix('sha256:')[:24]}.blob"
             self._atomic_write_bytes(backup_path, content, replace=False)
             before_images.append(
                 {
@@ -1160,11 +1160,11 @@ class CentralCommitCoordinator:
         for staged in journal["staged_objects"]:
             index = staged["index"]
             target = self._target_path(str(staged["target_path"]))
-            if target.exists() and not target.is_file():
+            if _fs_path(target).exists() and not _fs_path(target).is_file():
                 raise CommitConflictError(
                     f"commit target exists but is not a file: {staged['target_path']}"
                 )
-            current_hash = sha256_file(target) if target.is_file() else MISSING_CONTENT_HASH
+            current_hash = sha256_file(target) if _fs_path(target).is_file() else MISSING_CONTENT_HASH
             desired_hash = str(staged["content_hash"])
             if index in applied_indexes:
                 if current_hash != desired_hash:
@@ -1204,7 +1204,7 @@ class CentralCommitCoordinator:
         if before is None:
             raise CommitValidationError(f"missing before image for step {index}")
         target = self._target_path(str(staged["target_path"]))
-        current_hash = sha256_file(target) if target.is_file() else MISSING_CONTENT_HASH
+        current_hash = sha256_file(target) if _fs_path(target).is_file() else MISSING_CONTENT_HASH
         before_hash = str(before.get("content_hash", ""))
         desired_hash = str(staged["content_hash"])
         if current_hash not in {before_hash, desired_hash}:
@@ -1214,7 +1214,7 @@ class CentralCommitCoordinator:
 
     def _verify_materialized_step(self, staged: Mapping[str, Any]) -> None:
         target = self._target_path(str(staged["target_path"]))
-        if not target.is_file() or sha256_file(target) != staged["content_hash"]:
+        if not _fs_path(target).is_file() or sha256_file(target) != staged["content_hash"]:
             raise CommitRecoveryError(
                 f"materialized target no longer matches its applied checkpoint: {staged['target_path']}"
             )
@@ -1372,7 +1372,7 @@ class CentralCommitCoordinator:
         if (
             journal.get("state") == "committed"
             and journal.get("cleanup_completed_at")
-            and not staging_path.exists()
+            and not _fs_path(staging_path).exists()
         ):
             if journal.get("receipt_payload") != control_record.get("receipt_payload"):
                 raise CommitRecoveryError(
@@ -1471,7 +1471,7 @@ class CentralCommitCoordinator:
             if index in rolled_back:
                 continue
             target = self._target_path(str(staged.get("target_path", "")))
-            current_hash = sha256_file(target) if target.is_file() else MISSING_CONTENT_HASH
+            current_hash = sha256_file(target) if _fs_path(target).is_file() else MISSING_CONTENT_HASH
             desired_hash = str(staged.get("content_hash", ""))
             before = before_by_index.get(index)
             if current_hash != desired_hash:
@@ -1483,14 +1483,14 @@ class CentralCommitCoordinator:
             if before.get("existed") is True:
                 backup_path = self._internal_path(str(before.get("staged_path", "")))
                 expected_hash = str(before.get("content_hash", ""))
-                if not backup_path.is_file() or sha256_file(backup_path) != expected_hash:
+                if not _fs_path(backup_path).is_file() or sha256_file(backup_path) != expected_hash:
                     raise CommitRecoveryError(
                         f"cannot restore before image for {staged.get('target_path')}"
                     )
                 self._atomic_copy_file(backup_path, target)
             else:
                 try:
-                    target.unlink()
+                    _fs_path(target).unlink()
                 except FileNotFoundError:
                     pass
             journal.setdefault("rollback_steps", []).append(
@@ -1508,7 +1508,7 @@ class CentralCommitCoordinator:
         control_record: Mapping[str, Any],
     ) -> dict[str, Any]:
         path = self.journal_path(plan.commit_id)
-        if path.exists():
+        if _fs_path(path).exists():
             journal = self._read_journal_path(path)
             return self._finalize_from_control_record(journal, control_record)
         journal = {
@@ -1541,7 +1541,7 @@ class CentralCommitCoordinator:
         proposal_receipt: Mapping[str, Any],
     ) -> dict[str, Any]:
         path = self.journal_path(plan.commit_id)
-        if path.exists():
+        if _fs_path(path).exists():
             journal = self._read_journal_path(path)
             if journal.get("plan_hash") != plan.plan_hash:
                 raise CommitConflictError(
@@ -1697,7 +1697,7 @@ class CentralCommitCoordinator:
             )
 
     def _initialize_control_db(self) -> None:
-        ensure_runtime_sqlite_wal(self.control_db_path)
+        ensure_runtime_sqlite_wal(_fs_path(self.control_db_path))
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
@@ -1781,7 +1781,7 @@ class CentralCommitCoordinator:
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         connection = open_runtime_sqlite(
-            self.control_db_path,
+            _fs_path(self.control_db_path),
             foreign_keys=True,
         )
         connection.isolation_level = None
@@ -1793,7 +1793,7 @@ class CentralCommitCoordinator:
     @contextmanager
     def _coordinator_lock(self) -> Iterator[None]:
         with process_file_lock(
-            self.lock_path,
+            _fs_path(self.lock_path),
             timeout=self.lock_timeout,
         ):
             yield
@@ -1829,7 +1829,7 @@ class CentralCommitCoordinator:
         path = (
             self.committed_object_root
             / commit_id
-            / f"{index:04d}-{content_hash.removeprefix('sha256:')}.blob"
+            / f"{index:04d}-{content_hash.removeprefix('sha256:')[:24]}.blob"
         ).resolve()
         if not path.is_relative_to(self.committed_object_root.resolve()):
             raise CommitValidationError("committed object path escapes its object store")
@@ -1840,7 +1840,7 @@ class CentralCommitCoordinator:
         path = (self.staging_root / commit_id).resolve()
         if not path.is_relative_to(self.staging_root.resolve()):
             raise CommitValidationError("staging path escapes coordinator staging root")
-        if path.exists():
+        if _fs_path(path).exists():
             self._remove_tree(path)
 
     def _remove_uncommitted_objects(self, commit_id: str) -> None:
@@ -1851,62 +1851,67 @@ class CentralCommitCoordinator:
         path = (self.committed_object_root / commit_id).resolve()
         if not path.is_relative_to(self.committed_object_root.resolve()):
             raise CommitValidationError("committed object path escapes its object store")
-        if path.exists():
+        if _fs_path(path).exists():
             self._remove_tree(path)
 
     @staticmethod
     def _remove_tree(path: Path) -> None:
-        shutil.rmtree(path)
+        shutil.rmtree(_fs_path(path))
 
     def _atomic_write_json(self, path: Path, value: Mapping[str, Any]) -> None:
         self._atomic_write_bytes(path, _pretty_json_bytes(value))
 
     def _atomic_write_bytes(self, path: Path, content: bytes, *, replace: bool = True) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if not replace and path.is_file():
-            if path.stat().st_size == len(content) and sha256_file(path) == sha256_bytes(content):
+        fs_target = _fs_path(path)
+        fs_target.parent.mkdir(parents=True, exist_ok=True)
+        if not replace and fs_target.is_file():
+            if fs_target.stat().st_size == len(content) and sha256_file(path) == sha256_bytes(content):
                 return
             raise CommitConflictError(f"staged immutable file already differs: {path}")
         temporary = atomic_temporary_path(path)
+        fs_temp = _fs_path(temporary)
         try:
-            with temporary.open("xb") as handle:
+            with fs_temp.open("xb") as handle:
                 handle.write(content)
                 handle.flush()
                 os.fsync(handle.fileno())
             _atomic_replace(temporary, path)
-            _fsync_directory(path.parent)
+            _fsync_directory(fs_target.parent)
         finally:
             try:
-                temporary.unlink()
+                fs_temp.unlink()
             except FileNotFoundError:
                 pass
 
     def _atomic_copy_file(self, source: Path, target: Path, *, replace: bool = True) -> None:
-        if not source.is_file():
+        fs_source = _fs_path(source)
+        fs_target = _fs_path(target)
+        if not fs_source.is_file():
             raise CommitValidationError(f"atomic copy source is missing: {source}")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if not replace and target.is_file():
-            if target.stat().st_size == source.stat().st_size and sha256_file(target) == sha256_file(source):
+        fs_target.parent.mkdir(parents=True, exist_ok=True)
+        if not replace and fs_target.is_file():
+            if fs_target.stat().st_size == fs_source.stat().st_size and sha256_file(target) == sha256_file(source):
                 return
             raise CommitConflictError(f"staged immutable file already differs: {target}")
         temporary = atomic_temporary_path(target)
+        fs_temp = _fs_path(temporary)
         try:
-            with source.open("rb") as input_handle, temporary.open("xb") as output_handle:
+            with fs_source.open("rb") as input_handle, fs_temp.open("xb") as output_handle:
                 shutil.copyfileobj(input_handle, output_handle, length=1024 * 1024)
                 output_handle.flush()
                 os.fsync(output_handle.fileno())
             _atomic_replace(temporary, target)
-            _fsync_directory(target.parent)
+            _fsync_directory(fs_target.parent)
         finally:
             try:
-                temporary.unlink()
+                fs_temp.unlink()
             except FileNotFoundError:
                 pass
 
     @staticmethod
     def _read_json(path: Path) -> Any:
         try:
-            with path.open("r", encoding="utf-8") as handle:
+            with _fs_path(path).open("r", encoding="utf-8") as handle:
                 return json.load(handle)
         except (OSError, json.JSONDecodeError) as exc:
             raise CommitValidationError(f"cannot read durable JSON file {path}: {exc}") from exc
@@ -1960,9 +1965,25 @@ def sha256_bytes(value: bytes) -> str:
     return "sha256:" + hashlib.sha256(value).hexdigest()
 
 
+def _fs_path(path: Path) -> Path:
+    """Apply Windows extended-length path prefix when approaching MAX_PATH."""
+
+    if os.name != "nt":
+        return path
+    raw = str(path)
+    if raw.startswith("\\\\?\\"):
+        return path
+    resolved = os.path.abspath(raw)
+    if len(resolved) < 230:
+        return path
+    if resolved.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + resolved.lstrip("\\"))
+    return Path("\\\\?\\" + resolved)
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
+    with _fs_path(path).open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return "sha256:" + digest.hexdigest()
@@ -2028,9 +2049,11 @@ def _pretty_json_bytes(value: Any) -> bytes:
 
 
 def _atomic_replace(source: Path, target: Path) -> None:
+    fs_source = _fs_path(source)
+    fs_target = _fs_path(target)
     for attempt in range(80):
         try:
-            os.replace(source, target)
+            os.replace(fs_source, fs_target)
             return
         except PermissionError:
             if attempt == 79:

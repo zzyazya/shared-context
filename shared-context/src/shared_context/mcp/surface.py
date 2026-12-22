@@ -7,14 +7,29 @@ from typing import Any, Literal
 
 MCP_SURFACE_ENV = "SHARED_CONTEXT_MCP_SURFACE"
 MCP_SURFACE_CONSUMER = "consumer"
+MCP_SURFACE_LEGACY = "legacy"
 MCP_SURFACE_ALL = "all"
-McpSurface = Literal["consumer", "all"]
+McpSurface = Literal["consumer", "legacy", "all"]
 
-# One cross-Host product surface.  It keeps Route 1-4 consumption, Composer,
-# setup/settings, owner controls, and the Route 4 selector-to-write chain
-# reachable while withholding operator diagnostics and administration by
-# default.
-CONSUMER_MCP_TOOL_NAMES = (
+# v2 ultra-lean cross-Host consumer surface (10 flat tools, <12k chars total).
+V2_CONSUMER_MCP_TOOL_NAMES = (
+    "shared_context_setup",
+    "consult_context",
+    "read_context",
+    "manage_context_access",
+    "handoff_work_intent",
+    "inbox_work_intents",
+    "manage_my_methods",
+    "query_project_progress",
+    "update_project_progress",
+    "get_module_brief",
+)
+
+# Default consumer surface now uses v2!
+CONSUMER_MCP_TOOL_NAMES = V2_CONSUMER_MCP_TOOL_NAMES
+
+# Legacy 31-tool consumer surface retained behind SHARED_CONTEXT_MCP_SURFACE=legacy.
+LEGACY_CONSUMER_MCP_TOOL_NAMES = (
     "route_shared_context_command_tool",
     "ensure_workspace_ready_tool",
     "setup_identity_tool",
@@ -52,9 +67,13 @@ CONSUMER_MCP_TOOL_NAMES = (
 def resolve_mcp_surface(value: str | None = None) -> McpSurface:
     raw = os.environ.get(MCP_SURFACE_ENV, "") if value is None else value
     normalized = raw.strip() or MCP_SURFACE_CONSUMER
-    if normalized not in {MCP_SURFACE_CONSUMER, MCP_SURFACE_ALL}:
+    if normalized not in {MCP_SURFACE_CONSUMER, MCP_SURFACE_LEGACY, MCP_SURFACE_ALL}:
         raise ValueError(f"invalid_mcp_surface:{normalized}")
-    return MCP_SURFACE_ALL if normalized == MCP_SURFACE_ALL else MCP_SURFACE_CONSUMER
+    if normalized == MCP_SURFACE_ALL:
+        return MCP_SURFACE_ALL
+    if normalized == MCP_SURFACE_LEGACY:
+        return MCP_SURFACE_LEGACY
+    return MCP_SURFACE_CONSUMER
 
 
 def mcp_surface_tool_names(
@@ -66,15 +85,16 @@ def mcp_surface_tool_names(
         raise ValueError("duplicate_mcp_tool_name")
     if surface == MCP_SURFACE_ALL:
         return available
+    target = (
+        LEGACY_CONSUMER_MCP_TOOL_NAMES
+        if surface == MCP_SURFACE_LEGACY
+        else CONSUMER_MCP_TOOL_NAMES
+    )
     available_set = set(available)
-    missing = [
-        tool_name
-        for tool_name in CONSUMER_MCP_TOOL_NAMES
-        if tool_name not in available_set
-    ]
+    missing = [tool_name for tool_name in target if tool_name not in available_set]
     if missing:
         raise ValueError("mcp_consumer_surface_missing_tools:" + ",".join(missing))
-    return CONSUMER_MCP_TOOL_NAMES
+    return target
 
 
 def select_mcp_surface_catalog(
