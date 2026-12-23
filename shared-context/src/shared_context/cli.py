@@ -850,6 +850,13 @@ def dispatch_sidecar_independent(
             "",
         )
         if args.mode == "sidecar":
+            os.environ["SHARED_CONTEXT_HOME"] = str(home)
+            os.environ["SHARED_CONTEXT_TEAM_HOME"] = str(team_home)
+            os.environ["SHARED_CONTEXT_AUTOLOAD_ENV_FILES"] = "0"
+            os.environ["SHARED_CONTEXT_MANAGED_ENV_FILE"] = str(
+                home / "member.env"
+            )
+            os.environ["SHARED_CONTEXT_ENV_FILE"] = str(home / "member.env")
             from .plugin.http_server import make_sidecar_server
 
             server = make_sidecar_server(
@@ -864,6 +871,11 @@ def dispatch_sidecar_independent(
             from .central.steward_llm import load_env_file
 
             os.environ["SHARED_CONTEXT_HOME"] = str(home)
+            os.environ["SHARED_CONTEXT_TEAM_HOME"] = str(team_home)
+            os.environ["SHARED_CONTEXT_AUTOLOAD_ENV_FILES"] = "0"
+            os.environ["SHARED_CONTEXT_TEAM_ENV_FILE"] = str(
+                home.parent / "shared-context.team.env"
+            )
             load_env_file()
             server = make_broker_server(
                 args.host,

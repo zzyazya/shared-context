@@ -266,6 +266,19 @@ def test_codex_cli_cannot_silently_fall_back_to_default_provider(tmp_path, monke
     assert codex_provider().token == "unit-test-token"
 
 
+def test_codex_executable_has_windows_appx_fallback(tmp_path, monkeypatch):
+    from shared_context.contracts import llm_transport
+
+    app_root = tmp_path / "WindowsApps" / "OpenAI.Codex_fake" / "app" / "resources"
+    app_root.mkdir(parents=True)
+    executable = app_root / "codex.exe"
+    executable.write_bytes(b"codex")
+    monkeypatch.setenv("ProgramFiles", str(tmp_path))
+    monkeypatch.setattr(llm_transport, "_desktop_codex", lambda: "")
+    monkeypatch.setenv("PATH", "")
+    assert llm_transport.codex_executable().casefold() == str(executable).casefold()
+
+
 def test_codex_cli_adapter_and_four_layer_anti_loop_isolation(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

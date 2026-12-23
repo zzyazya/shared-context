@@ -664,7 +664,25 @@ def codex_executable(env: Mapping[str, str] | None = None) -> str:
     if desktop and not Path(desktop).is_file():
         _desktop_codex.cache_clear()
         desktop = _desktop_codex()
-    return desktop
+    if desktop:
+        return desktop
+    fixed_paths = [
+        Path.home() / "AppData/Local/Microsoft/WindowsApps/codex.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft/WindowsApps/codex.exe",
+    ]
+    for path in fixed_paths:
+        if path.is_file():
+            return str(path)
+    appx_root = Path(os.environ.get("ProgramFiles", r"C:/Program Files")) / "WindowsApps"
+    try:
+        candidates = sorted(
+            appx_root.glob("OpenAI.Codex_*/app/resources/codex.exe"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        candidates = []
+    return str(candidates[0]) if candidates else ""
 
 
 @lru_cache(maxsize=1)

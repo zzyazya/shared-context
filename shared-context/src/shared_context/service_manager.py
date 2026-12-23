@@ -519,6 +519,12 @@ def _start_service_owned(
     ]
     env["SHARED_CONTEXT_SERVICE_TOKEN"] = service_token
     env[SERVICE_INSTANCE_ID_ENV] = service_instance_id
+    env["SHARED_CONTEXT_AUTOLOAD_ENV_FILES"] = "0"
+    if mode == "sidecar":
+        env["SHARED_CONTEXT_MANAGED_ENV_FILE"] = str(paths.root / "member.env")
+        env["SHARED_CONTEXT_ENV_FILE"] = str(paths.root / "member.env")
+    else:
+        env["SHARED_CONTEXT_TEAM_ENV_FILE"] = str(paths.root.parent / "shared-context.team.env")
     if getattr(sys, "frozen", False):
         env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     creationflags = service_creation_flags()

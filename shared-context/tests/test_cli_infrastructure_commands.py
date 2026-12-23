@@ -124,6 +124,84 @@ def test_cli_serve_always_closes_the_actual_server(
     assert server.closed is True
 
 
+def test_cli_serve_sidecar_binds_member_env_to_process(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    from shared_context.plugin import http_server
+
+    home = tmp_path / "home"
+    team = tmp_path / "team"
+    home.mkdir(parents=True)
+    (home / "member.env").write_text(
+        "\n".join(
+            [
+                "SHARED_CONTEXT_PLUGIN_LLM_API_PROTOCOL=codex_cli",
+                "SHARED_CONTEXT_PLUGIN_LLM_CLI_MODEL=unit-test-model",
+                "SHARED_CONTEXT_PLUGIN_LLM_ENABLED=auto",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    captured: dict[str, str] = {}
+
+    class FakeServer:
+        def serve_forever(self) -> None:
+            return None
+
+        def server_close(self) -> None:
+            return None
+
+    def fake_make_sidecar_server(*_args, **_kwargs):
+        from shared_context.plugin.plugin_llm import load_plugin_llm_config
+
+        captured.update(
+            {
+                "home": os.environ["SHARED_CONTEXT_HOME"],
+                "team_home": os.environ["SHARED_CONTEXT_TEAM_HOME"],
+                "autoload": os.environ["SHARED_CONTEXT_AUTOLOAD_ENV_FILES"],
+                "managed_env": os.environ["SHARED_CONTEXT_MANAGED_ENV_FILE"],
+                "env_file": os.environ["SHARED_CONTEXT_ENV_FILE"],
+                "protocol": load_plugin_llm_config().api_protocol,
+            }
+        )
+        return FakeServer()
+
+    monkeypatch.setattr(
+        http_server,
+        "make_sidecar_server",
+        fake_make_sidecar_server,
+    )
+
+    assert (
+        cli.main(
+            [
+                "--home",
+                str(home),
+                "--team-home",
+                str(team),
+                "serve",
+                "sidecar",
+                "--port",
+                "0",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    assert captured == {
+        "home": str(home.resolve()),
+        "team_home": str(team.resolve()),
+        "autoload": "0",
+        "managed_env": str((home / "member.env").resolve()),
+        "env_file": str((home / "member.env").resolve()),
+        "protocol": "codex_cli",
+    }
+
+
 def test_service_status_redacts_legacy_plaintext_command_tokens(
     tmp_path: Path,
 ) -> None:

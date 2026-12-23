@@ -586,6 +586,38 @@ def test_owner_endpoint_credentials_do_not_replace_central_credentials(tmp_path:
     assert load_local_config(paths)["owner_endpoint"]["token"] == "private-owner-token"
 
 
+def test_service_launch_passes_member_env_to_sidecar(tmp_path, monkeypatch):
+    paths = ContextPaths(tmp_path / "home")
+    paths.root.mkdir(parents=True, exist_ok=True)
+    (paths.root / "member.env").write_text(
+        "SHARED_CONTEXT_PLUGIN_LLM_API_PROTOCOL=codex_cli\n", encoding="utf8"
+    )
+    monkeypatch.setattr(
+        "shared_context.runtime_launch.module_command",
+        lambda _: ["python", "-m", "fake"],
+    )
+    monkeypatch.setattr("shared_context.service_manager.wait_for_service_ready", lambda *_args, **_kwargs: {"status": "running"})
+    captured = {}
+
+    class FakeProcess:
+        pid = 1
+
+        def poll(self):
+            return None
+
+    def fake_popen(command, **kwargs):
+        captured["command"] = command
+        captured["env"] = kwargs["env"]
+        return FakeProcess()
+
+    monkeypatch.setattr("shared_context.service_manager.subprocess.Popen", fake_popen)
+    result = start_service("sidecar", home=paths.root, team_home=paths.team_root, host="127.0.0.1")
+    assert result["status"] in {"started", "running"}
+    assert captured["env"]["SHARED_CONTEXT_AUTOLOAD_ENV_FILES"] == "0"
+    assert captured["env"]["SHARED_CONTEXT_ENV_FILE"] == str(paths.root / "member.env")
+    assert captured["env"]["SHARED_CONTEXT_MANAGED_ENV_FILE"] == str(paths.root / "member.env")
+
+
 def test_legacy_sidecar_record_uses_legacy_probe_until_replaced(tmp_path: Path) -> None:
     paths = ContextPaths(tmp_path / "home")
     AuthManager(paths).configure_token("legacy-transport-token")
