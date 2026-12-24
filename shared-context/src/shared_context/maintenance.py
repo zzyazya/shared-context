@@ -12,8 +12,67 @@ from typing import Any
 
 from .contracts.paths import ContextPaths
 from .contracts.storage import process_file_lock
+from .contracts.utils import now_iso
 
-LOCAL_TARGETS = ("workspaces.json", "resources.local.json", "queue", "cache", "resources", "registry")
+LOCAL_TARGETS = (
+    "identity.json",
+    "device.json",
+    "workspaces.json",
+    "resources.local.json",
+    "queue",
+    "cache",
+    "resources",
+    "registry",
+)
+
+
+def _snapshot_prior_central_endpoint_ids(team_root: Path) -> list[str]:
+    ids: set[str] = set()
+    for rel in ("authenticated-endpoints.json", "users/owner-endpoints.json"):
+        path = team_root / rel
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        endpoints = data.get("endpoints") if isinstance(data, dict) else None
+        if isinstance(endpoints, dict):
+            for endpoint_id in endpoints:
+                cleaned = str(endpoint_id or "").strip()
+                if cleaned:
+                    ids.add(cleaned)
+    return sorted(ids)
+
+
+def _write_revoked_endpoint_tombstones(team_root: Path, endpoint_ids: list[str]) -> None:
+    if not endpoint_ids:
+        return
+    stamp = now_iso()
+    payload = {
+        "schema": "authenticated_endpoints.v3",
+        "revision": 1,
+        "endpoints": {
+            endpoint_id: {
+                "endpoint_id": endpoint_id,
+                "user_id": "",
+                "team_id": "",
+                "roles": [],
+                "secret_digest": "",
+                "credential_generation": 1,
+                "status": "revoked",
+                "revoked_reason": "central_cleanup_reset",
+                "revoked_at": stamp,
+                "created_at": stamp,
+                "updated_at": stamp,
+            }
+            for endpoint_id in endpoint_ids
+        },
+    }
+    (team_root / "authenticated-endpoints.json").write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
 
 def reject_link(path: Path) -> None:
@@ -81,7 +140,7 @@ def cleanup_plan(paths: ContextPaths, scope: str) -> dict[str, Any]:
         },
         "stops_services": ["broker", "sidecar"] if scope == "central" else ["sidecar"],
         "preserved": [
-            "api_keys", "identity", "device", "local_policies", "runtime_config",
+            "api_keys", "local_policies", "runtime_config",
             "local_credentials", "business_workspace_files",
         ],
         "workspace_reset": {
@@ -94,6 +153,7 @@ def cleanup_plan(paths: ContextPaths, scope: str) -> dict[str, Any]:
             "requires_explicit_reenable": True,
         },
         "clears": [
+            "identity", "device",
             "enabled_workspaces", "local_derived_indexes", "local_processing_queues",
             "local_logs_and_caches", "local_generated_context",
         ],
@@ -103,6 +163,7 @@ def cleanup_plan(paths: ContextPaths, scope: str) -> dict[str, Any]:
         plan["clears"].extend([
             "central_resources", "central_indexes", "central_user_and_project_records",
             "central_acl_and_endpoint_registrations", "central_queues_and_history",
+            "revoked_prior_central_endpoints",
         ])
     else:
         plan["preserved"].extend(["central_data", "broker_process_and_service_records"])
@@ -149,6 +210,11 @@ def execute_cleanup(
                         for directory, folders, files in os.walk(target, followlinks=False):
                             for name in folders + files:
                                 reject_link(Path(directory) / name)
+                prior_central_endpoints = (
+                    _snapshot_prior_central_endpoint_ids(paths.team_root)
+                    if scope == "central"
+                    else []
+                )
                 for target in targets:
                     validate_targets(paths, scope, [target])
                     try:
@@ -157,6 +223,10 @@ def execute_cleanup(
                             removed.append(str(target))
                             if scope == "central" and target.resolve() == paths.team_root.resolve():
                                 target.mkdir()
+                                _write_revoked_endpoint_tombstones(
+                                    target,
+                                    prior_central_endpoints,
+                                )
                         elif target.is_file():
                             target.unlink()
                             removed.append(str(target))
@@ -168,6 +238,11 @@ def execute_cleanup(
     return {
         "status": "ok", "scope": scope, "removed_paths": removed,
         "preserved": plan["preserved"], "services_remain_stopped": True,
+        **(
+            {"revoked_endpoint_ids": prior_central_endpoints}
+            if scope == "central" and prior_central_endpoints
+            else {}
+        ),
     }
 
 

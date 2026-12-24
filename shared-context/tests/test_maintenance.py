@@ -17,6 +17,7 @@ def fixture_state(tmp_path):
     paths.root.mkdir()
     paths.team_root.mkdir()
     for relative in (
+        "identity.json", "device.json",
         "cache/entry", "runtime/derived/index.db", "queue/pending", "logs/old.txt",
         "resources/derived", "registry/derived", "resources.local.json",
     ):
@@ -29,7 +30,7 @@ def fixture_state(tmp_path):
     )
     preserved = [
         paths.root / name for name in (
-            "identity.json", "device.json", "auth.json", "config.json",
+            "auth.json", "config.json",
             "member.env", "policies.local.json", "user-file.txt",
         )
     ]
@@ -91,10 +92,75 @@ def test_local_cleanup_resets_workspaces_and_preserves_broker_identity_and_key(
     assert not (paths.queue / "pending").exists()
     assert not (paths.logs / "old.txt").exists()
     assert not paths.workspaces.exists()
+    assert not paths.identity.exists()
+    assert not paths.device.exists()
+    assert "identity" in plan["clears"] and "device" in plan["clears"]
+    assert "identity" not in plan["preserved"] and "device" not in plan["preserved"]
     assert "enabled_workspaces" in plan["clears"]
     assert "enabled_workspaces" not in plan["preserved"]
     assert plan["workspace_reset"]["enabled_workspace_ids"] == ["old-workspace"]
     assert {path: path.read_bytes() for path in preserved} == preserved
+
+
+def test_central_cleanup_revokes_prior_endpoints_and_blocks_stale_reconnect(
+    tmp_path, stopped_services
+):
+    from shared_context.contracts.governance import (
+        EndpointCredentialError,
+        EndpointCredentialRegistry,
+    )
+
+    paths, _ = fixture_state(tmp_path)
+    creds = EndpointCredentialRegistry(paths)
+    creds.register(
+        endpoint_id="device_stale_month_old",
+        user_id="gz0002",
+        team_id="default-team",
+        endpoint_secret="secret-old-0002",
+    )
+    creds.register(
+        endpoint_id="device_host_before_reset",
+        user_id="gz0001",
+        team_id="default-team",
+        endpoint_secret="secret-host-0001",
+    )
+    plan = maintenance.cleanup_plan(paths, "central")
+    result = maintenance.execute_cleanup(
+        paths,
+        "central",
+        expected_digest=plan["plan_digest"],
+        confirmed=True,
+    )
+    assert result["status"] == "ok", result
+    assert not paths.identity.exists()
+    assert not paths.device.exists()
+    assert set(result["revoked_endpoint_ids"]) == {
+        "device_stale_month_old",
+        "device_host_before_reset",
+    }
+
+    reloaded = EndpointCredentialRegistry(paths)
+    with pytest.raises(EndpointCredentialError, match="endpoint_revoked_reset_required"):
+        reloaded.authenticate("device_stale_month_old", "secret-old-0002")
+    with pytest.raises(EndpointCredentialError, match="endpoint_revoked_reset_required"):
+        reloaded.register(
+            endpoint_id="device_stale_month_old",
+            user_id="gz0002",
+            team_id="default-team",
+            endpoint_secret="secret-old-0002",
+        )
+
+    # Fresh identity on the cleaned host gets a brand-new device_id and registers cleanly.
+    fresh_state = LocalState(paths.root, paths.team_root)
+    fresh_identity = fresh_state.register_identity("gz0001", team_id="default-team")
+    assert fresh_identity.local_device_id != "device_host_before_reset"
+    principal = reloaded.register(
+        endpoint_id=fresh_identity.local_device_id,
+        user_id=fresh_identity.user_id,
+        team_id=fresh_identity.team_id,
+        endpoint_secret="secret-host-new",
+    )
+    assert principal.user_id == "gz0001"
 
 
 def test_central_cleanup_clears_exact_team_directory_and_keeps_local_state_and_credentials(

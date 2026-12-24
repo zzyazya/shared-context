@@ -115,6 +115,43 @@ def control_host(
     os.environ["SHARED_CONTEXT_TEAM_ENV_FILE"] = str(source / "shared-context.team.env")
     from .service_manager import service_status, start_service, stop_service
 
+    if action in {"list-endpoints", "revoke-endpoint"}:
+        from .central.broker import TeamBroker
+        from .central.work_intent import CentralWorkHandoffs
+        from .contracts.governance import EndpointCredentialRegistry, GovernedScopeDirectory
+
+        paths = ContextPaths(home, team)
+        creds = EndpointCredentialRegistry(paths)
+        broker = TeamBroker(team)
+        handoffs = CentralWorkHandoffs(team / "work-intents/handoffs.db", GovernedScopeDirectory(paths))
+        if action == "list-endpoints":
+            owner_map = {item["endpoint_id"]: item for item in broker.list_owner_endpoints()}
+            items = []
+            for ep in creds.list_endpoints():
+                owner = owner_map.get(ep["endpoint_id"], {})
+                profile = (
+                    handoffs.member_profile(ep["team_id"], ep["user_id"])
+                    if ep["team_id"] and ep["user_id"]
+                    else {}
+                )
+                items.append(
+                    {
+                        **ep,
+                        "url": owner.get("url", ""),
+                        "online_status": owner.get("status", "unknown"),
+                        "last_seen_at": owner.get("updated_at") or ep.get("updated_at", ""),
+                        "display_name": str(profile.get("display_name") or ""),
+                        "job_title": str(profile.get("job_title") or ""),
+                    }
+                )
+            return {"status": "ok", "count": len(items), "endpoints": items}
+        target_id = str((confirmation or {}).get("endpoint_id") or "").strip()
+        if not target_id:
+            raise ValueError("broker_host_endpoint_id_required")
+        reason = str((confirmation or {}).get("reason") or "admin_revoked").strip()
+        revoked = creds.revoke_endpoint(target_id, reason=reason)
+        owner_revoked = broker.revoke_owner_endpoint(target_id)
+        return {**revoked, "owner_endpoint_revoked": owner_revoked}
     if action in {"cleanup-preview", "cleanup"}:
         from .maintenance import cleanup_plan, execute_cleanup
 
@@ -159,12 +196,26 @@ def control_host(
 
 def main(arguments: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["register", "status", "start", "stop", "cleanup-preview", "cleanup"])
+    parser.add_argument(
+        "action",
+        choices=[
+            "register",
+            "status",
+            "start",
+            "stop",
+            "cleanup-preview",
+            "cleanup",
+            "list-endpoints",
+            "revoke-endpoint",
+        ],
+    )
     parser.add_argument("--home", type=Path)
     parser.add_argument("--team-home", type=Path)
     parser.add_argument("--root", type=Path)
     parser.add_argument("--bind-host", default="0.0.0.0")
     parser.add_argument("--registration", type=Path)
+    parser.add_argument("--endpoint-id", default="")
+    parser.add_argument("--reason", default="admin_revoked")
     args = parser.parse_args(arguments)
     try:
         if args.action == "register":
@@ -174,7 +225,12 @@ def main(arguments: list[str] | None = None) -> int:
         else:
             path = args.registration or manager_root() / "broker-host.json"
             registration = json.loads(path.read_text(encoding="utf-8"))
-            confirmation = json.loads(sys.stdin.read(8193)) if args.action == "cleanup" else None
+            if args.action == "cleanup":
+                confirmation = json.loads(sys.stdin.read(8193))
+            elif args.action == "revoke-endpoint":
+                confirmation = {"endpoint_id": args.endpoint_id, "reason": args.reason}
+            else:
+                confirmation = None
             result = control_host(args.action, registration, confirmation)
     except Exception as error:
         reason = str(error)

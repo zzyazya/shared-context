@@ -232,6 +232,7 @@ def build_v2_tools(
                 display_name=display_name,
                 team_id=team_id,
                 job_title=job_title,
+                confirm_shared_user_id=bool(opts.get("confirm_shared_user_id", False)),
             )
         if action == "enable_workspace":
             return sc.setup_workspace(
@@ -245,6 +246,7 @@ def build_v2_tools(
                 force=bool(opts.get("force", False)),
                 user_display_name=str(opts.get("user_display_name", "")),
                 job_title=job_title,
+                confirm_shared_user_id=bool(opts.get("confirm_shared_user_id", False)),
             )
         if action == "set_permissions":
             allowed_keys = {

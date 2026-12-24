@@ -531,3 +531,98 @@ def test_workspace_setup_automatically_projects_team_access_project_scope(
     assert central_scope.subject_id == workspace.workspace_id
     assert central_scope.owner_user_ids == ["gz1001"]
     assert central_scope.access_principals == ["team:team-a"]
+
+
+def test_shared_user_id_requires_explicit_user_confirmation_and_admin_revoke(
+    tmp_path: Path,
+) -> None:
+    team = tmp_path / "team"
+    server = make_broker_server(
+        "127.0.0.1", 0, team, token="deployment-bearer"
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+
+    def make_sidecar(name: str, owner_url: str) -> LocalSidecar:
+        home = tmp_path / name
+        home.mkdir()
+        (home / "config.json").write_text(
+            json.dumps(
+                {
+                    "central": {
+                        "enabled": True,
+                        "url": base_url,
+                        "token": "deployment-bearer",
+                    },
+                    "owner_endpoint": {
+                        "url": owner_url,
+                        "token": f"token-{name}-secret",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        return LocalSidecar(home, team)
+
+    try:
+        sidecar_old = make_sidecar("old-pc", "http://10.226.100.182:8765")
+        first = sidecar_old.setup_identity("gz0002", display_name="老同事", team_id="team-a")
+        assert first["status"] == "ready", first
+        old_device_id = sidecar_old.state.require_identity().local_device_id
+
+        # Second colleague tries to bind gz0002 via setup_identity OR setup_workspace without confirmation.
+        sidecar_new = make_sidecar("new-pc", "http://10.226.101.241:8765")
+        ws_new = tmp_path / "ws-new"
+        ws_new.mkdir()
+        blocked_id = sidecar_new.setup_identity("gz0002", display_name="新同事", team_id="team-a")
+        assert blocked_id["status"] == "needs_user_confirmation", blocked_id
+        assert blocked_id["requires_user_confirmation"] is True
+        assert blocked_id["reason"] == "user_id_already_bound_to_other_devices"
+        assert blocked_id["existing_devices"][0]["endpoint_id"] == old_device_id
+        assert blocked_id["existing_devices"][0]["url"] == "http://10.226.100.182:8765"
+        assert blocked_id["existing_devices"][0]["display_name"] == "老同事"
+        assert sidecar_new.state.get_identity() is None
+
+        blocked_ws = sidecar_new.setup_workspace(
+            str(ws_new),
+            user_id="gz0002",
+            team_id="team-a",
+            confirmed_by_user=True,
+        )
+        assert blocked_ws["status"] == "needs_user_confirmation", blocked_ws
+        assert sidecar_new.state.get_identity() is None
+        assert sidecar_new.state.list_workspaces() == []
+
+        # User replies "not my device" and switches to a brand-new user_id gz0004 -> succeeds cleanly!
+        switched = sidecar_new.setup_identity("gz0004", display_name="新同事", team_id="team-a")
+        assert switched["status"] == "ready", switched
+        assert sidecar_new.state.require_identity().user_id == "gz0004"
+
+        # Same user on a second PC explicitly confirms "yes, that's my other device" -> allowed!
+        sidecar_own_second = make_sidecar("own-laptop", "http://10.226.100.200:8765")
+        confirmed = sidecar_own_second.setup_identity(
+            "gz0002",
+            display_name="老同事",
+            team_id="team-a",
+            confirm_shared_user_id=True,
+        )
+        assert confirmed["status"] == "ready", confirmed
+        laptop_device_id = sidecar_own_second.state.require_identity().local_device_id
+
+        # Admin revokes the stale old PC -> stops notifications and permanently blocks its heartbeat.
+        creds = server.governance_control_plane.endpoint_credentials
+        broker = TeamBroker(team)
+        revoked = creds.revoke_endpoint(old_device_id, reason="stale_device_cleanup")
+        assert revoked["status"] == "ok"
+        assert broker.revoke_owner_endpoint(old_device_id) is True
+
+        active_push_targets = broker.owner_endpoints_for_users(["gz0002"])
+        assert [ep["endpoint_id"] for ep in active_push_targets] == [laptop_device_id]
+
+        stale_retry = sidecar_old._register_owner_endpoint(sidecar_old.state.require_identity())
+        assert stale_retry["status"] == "endpoint_registration_failed"
+        assert stale_retry["reason"] == "endpoint_revoked_reset_required"
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -1192,6 +1192,58 @@ class LocalSidecar:
             "agent_setup_flow": agent_setup_flow(probe, identity, user_id_hint=user_id_hint, containing_workspace=containing),
         }
 
+    def _format_shared_account_conflict(
+        self,
+        user_id: str,
+        registration: dict[str, Any],
+        *,
+        workspace: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        devices = list(registration.get("existing_devices") or [])
+        summary_parts: list[str] = []
+        for item in devices:
+            if not isinstance(item, dict):
+                continue
+            pieces = [str(item.get("endpoint_id") or "")]
+            if item.get("url"):
+                pieces.append(str(item["url"]))
+            if item.get("display_name"):
+                pieces.append(f"姓名:{item['display_name']}")
+            if item.get("online_status"):
+                pieces.append(str(item["online_status"]))
+            if item.get("last_seen_at"):
+                pieces.append(f"最后活跃:{item['last_seen_at']}")
+            summary_parts.append(" / ".join(p for p in pieces if p))
+        devices_text = "；".join(summary_parts) if summary_parts else "已有活跃设备"
+        return {
+            "status": "needs_user_confirmation",
+            "reason": "user_id_already_bound_to_other_devices",
+            "requires_user_confirmation": True,
+            "user_id": user_id,
+            "existing_devices": devices,
+            **({"workspace": workspace} if workspace is not None else {}),
+            "ai_message": (
+                f"工号 {user_id} 已绑定在其他活跃设备上（{devices_text}）。"
+                "请先向用户展示上述设备信息并明确询问：这台设备是否也是用户本人的电脑？"
+                "如果用户明确回复是本人设备，请携带 options={'confirm_shared_user_id': true} 重新调用以确认多设备绑定；"
+                "如果用户回复不是本人设备，严禁绑定，请让用户更换新的工号（gz####）重新注册。"
+            ),
+            "allowed_next_actions": ["confirm_shared_user_id", "ask_new_user_id"],
+        }
+
+    def _call_register_owner_endpoint(
+        self,
+        identity: Identity,
+        *,
+        confirm_shared_user_id: bool = False,
+    ) -> dict[str, Any]:
+        if confirm_shared_user_id:
+            return self._register_owner_endpoint(
+                identity,
+                confirm_shared_user_id=True,
+            )
+        return self._register_owner_endpoint(identity)
+
     def setup_identity(
         self,
         user_id: str,
@@ -1199,10 +1251,14 @@ class LocalSidecar:
         team_id: str = "",
         *,
         job_title: str = "",
+        confirm_shared_user_id: bool = False,
     ) -> dict[str, Any]:
         try:
-            identity = self.state.register_identity(
-                user_id, display_name=display_name, team_id=team_id, job_title=job_title,
+            candidate = self.state.preview_candidate_identity(
+                user_id,
+                display_name=display_name,
+                team_id=team_id,
+                job_title=job_title,
             )
         except ValueError as exc:
             reason = str(exc)
@@ -1219,7 +1275,34 @@ class LocalSidecar:
                     else ["setup_identity_tool"] if invalid_profile else ["ask_user_id"]
                 ),
             }
-        registration = self._register_owner_endpoint(identity)
+        registration = self._call_register_owner_endpoint(
+            candidate,
+            confirm_shared_user_id=confirm_shared_user_id,
+        )
+        if registration.get("status") == "needs_user_confirmation":
+            return self._format_shared_account_conflict(
+                candidate.user_id,
+                registration,
+            )
+        if registration.get("reason") == "endpoint_revoked_reset_required":
+            return {
+                "status": "forbidden",
+                "reason": "endpoint_revoked_reset_required",
+                "requires_user_confirmation": False,
+                "user_id": candidate.user_id,
+                "ai_message": (
+                    "本机设备凭据已在中央服被撤销或重置。"
+                    "请先执行「清理本地缓存」（会重置本机身份和设备 ID），再重新登记工号。"
+                ),
+                "allowed_next_actions": ["cleanup_local_state"],
+            }
+        identity = self.state.register_identity(
+            user_id,
+            display_name=display_name,
+            team_id=team_id,
+            job_title=job_title,
+            device_id=candidate.local_device_id,
+        )
         central_ready = registration.get("status") == "ok"
         scope_sync = None
         if central_ready and not isinstance(self.team, DisabledTeamClient):
@@ -1297,6 +1380,7 @@ class LocalSidecar:
         *,
         user_display_name: str = "",
         job_title: str = "",
+        confirm_shared_user_id: bool = False,
     ) -> dict[str, Any]:
         probe = self.probe_workspace(workspace_path)
         if probe["status"] != "ok":
@@ -1402,8 +1486,42 @@ class LocalSidecar:
                         "allowed_next_actions": ["ask_user_id"],
                         "agent_setup_flow": agent_setup_flow(probe, identity, user_id_hint=user_id),
                     }
+                candidate = self.state.preview_candidate_identity(
+                    user_id,
+                    display_name=user_display_name,
+                    team_id=team_id,
+                    job_title=job_title,
+                )
+                if not isinstance(self.team, DisabledTeamClient) and self.state.get_policies().team_broker_enabled:
+                    registration = self._call_register_owner_endpoint(
+                        candidate,
+                        confirm_shared_user_id=confirm_shared_user_id,
+                    )
+                    if registration.get("status") == "needs_user_confirmation":
+                        return self._format_shared_account_conflict(
+                            candidate.user_id,
+                            registration,
+                            workspace=probe,
+                        )
+                    if registration.get("reason") == "endpoint_revoked_reset_required":
+                        return {
+                            "status": "forbidden",
+                            "reason": "endpoint_revoked_reset_required",
+                            "requires_user_confirmation": False,
+                            "user_id": candidate.user_id,
+                            "workspace": probe,
+                            "ai_message": (
+                                "本机设备凭据已在中央服被撤销或重置。"
+                                "请先执行「清理本地缓存」（会重置本机身份和设备 ID），再重新登记工号。"
+                            ),
+                            "allowed_next_actions": ["cleanup_local_state"],
+                        }
                 identity = self.state.register_identity(
-                    user_id, display_name=user_display_name, team_id=team_id, job_title=job_title,
+                    user_id,
+                    display_name=user_display_name,
+                    team_id=team_id,
+                    job_title=job_title,
+                    device_id=candidate.local_device_id,
                 )
             elif user_id or user_display_name or team_id or job_title:
                 identity = self.state.register_identity(
@@ -4950,7 +5068,15 @@ class LocalSidecar:
         result = self.team.publish_resource(published, identity)
         return result
 
-    def _register_owner_endpoint(self, identity: Identity) -> dict[str, Any]:
+    def _register_owner_endpoint(
+        self,
+        identity: Identity,
+        *,
+        confirm_shared_user_id: bool = False,
+    ) -> dict[str, Any]:
+        extra_kwargs: dict[str, Any] = (
+            {"confirm_shared_user_id": True} if confirm_shared_user_id else {}
+        )
         registration = self.team.register_owner_endpoint(
             identity.local_device_id,
             identity.user_id,
@@ -4958,6 +5084,7 @@ class LocalSidecar:
             status="online",
             url=self.owner_endpoint_url,
             token=self.owner_endpoint_token,
+            **extra_kwargs,
         )
         if registration.get("status") != "ok":
             return registration

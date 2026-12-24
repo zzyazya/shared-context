@@ -131,6 +131,54 @@ class TeamBroker:
                 {"endpoints": endpoints},
             )
 
+    def revoke_owner_endpoint(self, endpoint_id: str) -> bool:
+        target = str(endpoint_id or "").strip()
+        if not target:
+            return False
+        with self.store.lock():
+            data = self.store.read_json(
+                self.paths.owner_endpoints,
+                {"endpoints": {}},
+            )
+            endpoints = dict(data.get("endpoints", {}))
+            if target not in endpoints:
+                return False
+            entry = dict(endpoints[target])
+            entry["status"] = "revoked"
+            entry["token"] = ""
+            entry["updated_at"] = now_iso()
+            endpoints[target] = entry
+            self.store.write_json(
+                self.paths.owner_endpoints,
+                {"endpoints": endpoints},
+            )
+            return True
+
+    def list_owner_endpoints(
+        self,
+        *,
+        owner_user_id: str = "",
+    ) -> list[dict[str, Any]]:
+        target_user = str(owner_user_id or "").strip()
+        data = self.store.read_json(self.paths.owner_endpoints, {"endpoints": {}})
+        items: list[dict[str, Any]] = []
+        for endpoint_id, entry in sorted(data.get("endpoints", {}).items()):
+            if not isinstance(entry, dict):
+                continue
+            uid = str(entry.get("owner_user_id") or "")
+            if target_user and uid != target_user:
+                continue
+            items.append(
+                {
+                    "endpoint_id": str(entry.get("endpoint_id") or endpoint_id),
+                    "owner_user_id": uid,
+                    "url": str(entry.get("url") or ""),
+                    "status": str(entry.get("status") or ""),
+                    "updated_at": str(entry.get("updated_at") or ""),
+                }
+            )
+        return items
+
     def publish_resource(self, resource: ResourceManifest, actor: Identity) -> dict[str, Any]:
         if is_artifact_registry_resource(resource):
             self._audit(

@@ -123,6 +123,8 @@ class HttpTeamBrokerClient:
         status: str = "online",
         url: str = "",
         token: str = "",
+        *,
+        confirm_shared_user_id: bool = False,
     ) -> dict[str, Any]:
         self.bind_endpoint_principal(
             endpoint_id,
@@ -179,16 +181,19 @@ class HttpTeamBrokerClient:
                 "endpoint_id": endpoint_id,
             }
         try:
+            body: dict[str, Any] = {
+                "endpoint_id": endpoint_id,
+                "owner_user_id": owner_user_id,
+                "team_id": team_id,
+                "status": status,
+                "url": url,
+                "token": token,
+            }
+            if confirm_shared_user_id:
+                body["confirm_shared_user_id"] = True
             result = self._authenticated_post(
                 self.base_url + "/owner-endpoints/register",
-                {
-                    "endpoint_id": endpoint_id,
-                    "owner_user_id": owner_user_id,
-                    "team_id": team_id,
-                    "status": status,
-                    "url": url,
-                    "token": token,
-                },
+                body,
                 token=self.token,
             )
             return result

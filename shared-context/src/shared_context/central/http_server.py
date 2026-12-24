@@ -475,10 +475,68 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             return web_access.exchange(payload["code"])
         if path == "/owner-endpoints/register":
             require_closed_endpoint_registration_payload(payload)
+            endpoint_id = str(payload["endpoint_id"])
+            owner_user_id = str(payload["owner_user_id"])
+            team_id = str(payload["team_id"])
+            confirm_shared = payload.get("confirm_shared_user_id") is True
+            existing_record = next(
+                (
+                    item
+                    for item in endpoint_credentials.list_endpoints()
+                    if item["endpoint_id"] == endpoint_id
+                ),
+                None,
+            )
+            if existing_record is None and not confirm_shared:
+                other_active = endpoint_credentials.active_endpoints_for_user(
+                    owner_user_id,
+                    team_id,
+                    exclude_endpoint_id=endpoint_id,
+                )
+                if other_active:
+                    owner_eps = {
+                        item["endpoint_id"]: item
+                        for item in broker.list_owner_endpoints(
+                            owner_user_id=owner_user_id
+                        )
+                    }
+                    profile = work_handoff_service().member_profile(
+                        team_id,
+                        owner_user_id,
+                    )
+                    existing_devices = [
+                        {
+                            "endpoint_id": ep["endpoint_id"],
+                            "url": owner_eps.get(ep["endpoint_id"], {}).get("url", ""),
+                            "online_status": owner_eps.get(ep["endpoint_id"], {}).get(
+                                "status", "unknown"
+                            ),
+                            "display_name": str(profile.get("display_name") or ""),
+                            "job_title": str(profile.get("job_title") or ""),
+                            "last_seen_at": (
+                                owner_eps.get(ep["endpoint_id"], {}).get("updated_at")
+                                or ep.get("updated_at")
+                                or ""
+                            ),
+                            "created_at": ep.get("created_at", ""),
+                        }
+                        for ep in other_active
+                    ]
+                    return {
+                        "status": "needs_user_confirmation",
+                        "reason": "user_id_already_bound_to_other_devices",
+                        "user_id": owner_user_id,
+                        "endpoint_id": endpoint_id,
+                        "existing_devices": existing_devices,
+                        "hint": (
+                            f"工号 {owner_user_id} 已绑定在其他活跃设备上。"
+                            "请向用户确认这些设备是否也属于本人；若确认是本人多设备，请携带 confirm_shared_user_id=true 重新注册；否则请更换新的工号。"
+                        ),
+                    }
             registered_principal = endpoint_credentials.register(
-                endpoint_id=payload["endpoint_id"],
-                user_id=payload["owner_user_id"],
-                team_id=payload["team_id"],
+                endpoint_id=endpoint_id,
+                user_id=owner_user_id,
+                team_id=team_id,
                 endpoint_secret=payload["token"],
             )
             owner_scope = governance.scope_directory.resolve_owner_private_scope(
@@ -3282,7 +3340,7 @@ def authenticated_principal_payload(payload: dict[str, Any]) -> AuthenticatedPri
 
 def require_closed_endpoint_registration_payload(payload: Mapping[str, Any]) -> None:
     required = {"endpoint_id", "owner_user_id", "team_id", "token"}
-    allowed = required | {"status", "url"}
+    allowed = required | {"status", "url", "confirm_shared_user_id"}
     unknown = sorted(set(payload) - allowed)
     if unknown:
         raise ValueError(
@@ -3293,6 +3351,10 @@ def require_closed_endpoint_registration_payload(payload: Mapping[str, Any]) -> 
         raise ValueError(
             "endpoint_registration_required_fields_missing:" + ",".join(missing)
         )
+    if "confirm_shared_user_id" in payload and not isinstance(
+        payload["confirm_shared_user_id"], bool
+    ):
+        raise ValueError("endpoint_registration_confirm_shared_user_id_boolean_required")
 
 
 def require_closed_endpoint_status_payload(payload: Mapping[str, Any]) -> None:

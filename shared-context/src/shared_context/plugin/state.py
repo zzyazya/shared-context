@@ -3,6 +3,7 @@ from __future__ import annotations
 import configparser
 from dataclasses import fields
 from pathlib import Path
+import secrets
 from typing import Any
 
 from ..contracts.identity import normalize_identity_profile, validate_user_id
@@ -43,8 +44,57 @@ class LocalState:
         data = self.store.read_json(self.paths.identity, None)
         return identity_from_dict(data) if data else None
 
+    def preview_candidate_identity(
+        self,
+        user_id: str,
+        display_name: str = "",
+        team_id: str = "",
+        *,
+        job_title: str = "",
+        device_id: str = "",
+    ) -> Identity:
+        user_id = validate_user_id(user_id)
+        display_name, job_title = normalize_identity_profile(display_name, job_title)
+        raw_existing = self.store.read_json(self.paths.identity, None)
+        existing = identity_from_dict(raw_existing) if raw_existing else None
+        normalized_team_id = str(team_id or "").strip()
+        resolved_team_id = normalized_team_id or (
+            existing.team_id if existing else "default-team"
+        )
+        if existing is not None and user_id != existing.user_id:
+            raise ValueError("local_identity_owner_is_immutable")
+        if existing is not None and resolved_team_id != existing.team_id:
+            raise ValueError("local_identity_team_is_immutable")
+        if existing is not None:
+            resolved_device_id = existing.local_device_id
+        elif device_id.strip():
+            resolved_device_id = device_id.strip()
+        else:
+            raw_device = self.store.read_json(self.paths.device, None)
+            existing_device_id = (
+                str(raw_device.get("local_device_id") or "").strip()
+                if isinstance(raw_device, dict)
+                else ""
+            )
+            resolved_device_id = existing_device_id or f"device_{secrets.token_hex(10)}"
+        return Identity(
+            user_id=user_id,
+            display_name=display_name or (existing.display_name if existing else ""),
+            job_title=job_title or (existing.job_title if existing else ""),
+            team_id=resolved_team_id,
+            local_device_id=resolved_device_id,
+            created_at=existing.created_at if existing else now_iso(),
+            updated_at=now_iso(),
+        )
+
     def register_identity(
-        self, user_id: str, display_name: str = "", team_id: str = "", *, job_title: str = ""
+        self,
+        user_id: str,
+        display_name: str = "",
+        team_id: str = "",
+        *,
+        job_title: str = "",
+        device_id: str = "",
     ) -> Identity:
         user_id = validate_user_id(user_id)
         display_name, job_title = normalize_identity_profile(display_name, job_title)
@@ -59,25 +109,32 @@ class LocalState:
                 raise ValueError("local_identity_owner_is_immutable")
             if existing is not None and resolved_team_id != existing.team_id:
                 raise ValueError("local_identity_team_is_immutable")
-            device_id = (
-                existing.local_device_id
-                if existing
-                else stable_id("device", user_id + str(self.paths.root))
-            )
+            if existing is not None:
+                resolved_device_id = existing.local_device_id
+            elif device_id.strip():
+                resolved_device_id = device_id.strip()
+            else:
+                raw_device = self.store.read_json(self.paths.device, None)
+                existing_device_id = (
+                    str(raw_device.get("local_device_id") or "").strip()
+                    if isinstance(raw_device, dict)
+                    else ""
+                )
+                resolved_device_id = existing_device_id or f"device_{secrets.token_hex(10)}"
             identity = Identity(
                 user_id=user_id,
                 display_name=display_name
                 or (existing.display_name if existing else ""),
                 job_title=job_title or (existing.job_title if existing else ""),
                 team_id=resolved_team_id,
-                local_device_id=device_id,
+                local_device_id=resolved_device_id,
                 created_at=existing.created_at if existing else now_iso(),
                 updated_at=now_iso(),
             )
             device = Device(
-                local_device_id=device_id,
+                local_device_id=resolved_device_id,
                 owner_user_id=user_id,
-                endpoint_id=device_id,
+                endpoint_id=resolved_device_id,
                 created_at=identity.created_at,
                 updated_at=identity.updated_at,
             )

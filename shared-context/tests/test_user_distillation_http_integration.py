@@ -400,7 +400,10 @@ def test_automatic_user_distillation_cross_endpoint_http_round_trip(
         )
         assert identity_a.local_device_id != identity_b.local_device_id
         assert sidecar_a._register_owner_endpoint(identity_a)["status"] == "ok"
-        assert sidecar_b._register_owner_endpoint(identity_b)["status"] == "ok"
+        assert sidecar_b._register_owner_endpoint(
+            identity_b,
+            confirm_shared_user_id=True,
+        )["status"] == "ok"
         assert sidecar_a.create_public_project_view(
             str(workspace_a),
             project_id="owner-project",

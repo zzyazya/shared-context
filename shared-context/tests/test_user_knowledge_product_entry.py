@@ -703,6 +703,7 @@ def test_http_owner_command_retry_reexecutes_retryable_and_enforces_origin_endpo
             other_endpoint.user_id,
             team_id=other_endpoint.team_id,
             token="endpoint-secret-b",
+            confirm_shared_user_id=True,
         )["status"] == "ok"
         with pytest.raises(HTTPError) as endpoint_error:
             other_endpoint_client.retry_owner_command(

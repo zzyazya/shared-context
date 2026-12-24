@@ -901,6 +901,8 @@ class EndpointCredentialRegistry:
             endpoints = dict(data.get("endpoints", {}))
             current = dict(endpoints.get(endpoint_id, {}))
             if current:
+                if current.get("status") == "revoked":
+                    raise EndpointCredentialError("endpoint_revoked_reset_required")
                 exact_binding = (
                     current.get("user_id") == normalized_user_id
                     and current.get("team_id") == team_id
@@ -943,6 +945,8 @@ class EndpointCredentialRegistry:
     def authenticate(self, endpoint_id: str, endpoint_secret: str) -> AuthenticatedPrincipal:
         data = self._read_state()
         current = dict(data.get("endpoints", {}).get(endpoint_id, {}))
+        if current and current.get("status") == "revoked":
+            raise EndpointCredentialError("endpoint_revoked_reset_required")
         if not current or current.get("status") != "active":
             raise EndpointCredentialError("endpoint_not_registered_or_inactive")
         actual = endpoint_secret_digest(endpoint_id, endpoint_secret)
@@ -954,6 +958,109 @@ class EndpointCredentialRegistry:
             team_id=str(current["team_id"]),
             roles=tuple(current.get("roles", [])),
         )
+
+    def active_endpoints_for_user(
+        self,
+        user_id: str,
+        team_id: str = "",
+        *,
+        exclude_endpoint_id: str = "",
+    ) -> list[dict[str, Any]]:
+        normalized_user_id = validate_user_id(user_id)
+        target_team = str(team_id or "").strip()
+        excluded = str(exclude_endpoint_id or "").strip()
+        data = self._read_state()
+        matches: list[dict[str, Any]] = []
+        for endpoint_id, value in sorted(data.get("endpoints", {}).items()):
+            if not isinstance(value, dict):
+                continue
+            if excluded and endpoint_id == excluded:
+                continue
+            if value.get("status") != "active":
+                continue
+            if value.get("user_id") != normalized_user_id:
+                continue
+            if target_team and value.get("team_id") != target_team:
+                continue
+            matches.append(
+                {
+                    "endpoint_id": str(endpoint_id),
+                    "user_id": str(value.get("user_id") or ""),
+                    "team_id": str(value.get("team_id") or ""),
+                    "status": str(value.get("status") or ""),
+                    "created_at": str(value.get("created_at") or ""),
+                    "updated_at": str(value.get("updated_at") or ""),
+                }
+            )
+        return matches
+
+    def list_endpoints(self, *, user_id: str = "") -> list[dict[str, Any]]:
+        target_user = validate_user_id(user_id) if str(user_id or "").strip() else ""
+        data = self._read_state()
+        items: list[dict[str, Any]] = []
+        for endpoint_id, value in sorted(data.get("endpoints", {}).items()):
+            if not isinstance(value, dict):
+                continue
+            if target_user and value.get("user_id") != target_user:
+                continue
+            items.append(
+                {
+                    "endpoint_id": str(endpoint_id),
+                    "user_id": str(value.get("user_id") or ""),
+                    "team_id": str(value.get("team_id") or ""),
+                    "status": str(value.get("status") or ""),
+                    "revoked_reason": str(value.get("revoked_reason") or ""),
+                    "created_at": str(value.get("created_at") or ""),
+                    "updated_at": str(value.get("updated_at") or ""),
+                }
+            )
+        return items
+
+    def revoke_endpoint(
+        self,
+        endpoint_id: str,
+        *,
+        reason: str = "admin_revoked",
+    ) -> dict[str, Any]:
+        target = str(endpoint_id or "").strip()
+        if not target:
+            raise ValueError("endpoint_id_required")
+        with self.store.lock():
+            data = self._read_state()
+            endpoints = dict(data.get("endpoints", {}))
+            current = dict(endpoints.get(target, {}))
+            stamp = now_iso()
+            existed = bool(current)
+            previous_user_id = str(current.get("user_id") or "")
+            endpoints[target] = {
+                "endpoint_id": target,
+                "user_id": previous_user_id,
+                "team_id": str(current.get("team_id") or ""),
+                "roles": list(current.get("roles") or []),
+                "secret_digest": "",
+                "credential_generation": int(current.get("credential_generation") or 1),
+                "status": "revoked",
+                "revoked_reason": str(reason or "admin_revoked"),
+                "revoked_at": stamp,
+                "created_at": str(current.get("created_at") or stamp),
+                "updated_at": stamp,
+            }
+            self.store.write_json(
+                self.path,
+                {
+                    "schema": self.SCHEMA,
+                    "revision": int(data.get("revision", 0) or 0) + 1,
+                    "endpoints": endpoints,
+                },
+            )
+        return {
+            "status": "ok",
+            "endpoint_id": target,
+            "previous_user_id": previous_user_id,
+            "existed": existed,
+            "credential_status": "revoked",
+            "reason": str(reason or "admin_revoked"),
+        }
 
     def principal_for_registered_endpoint(self, endpoint_id: str) -> AuthenticatedPrincipal:
         """Resolve an already authenticated endpoint for an internal durable worker."""
