@@ -23,6 +23,7 @@ WORK_INTENT_COLLABORATION_MODES = (
     "handoff",
     "quick_query",
     "collaborate",
+    "notify",
 )
 WORK_INTENT_REPLY_STATUSES = (
     "replied",
@@ -115,19 +116,22 @@ def normalize_work_intent_payload(
     if set(value) - allowed:
         raise ValueError("work_intent_unknown_fields")
     title = _text(value.get("title"), 240)
+    collaboration_mode = str(value.get("collaboration_mode") or "handoff").strip()
+    if collaboration_mode not in WORK_INTENT_COLLABORATION_MODES:
+        raise ValueError("work_intent_collaboration_mode_invalid")
     problem = _text(value.get("problem"), 4000)
     raw_goal = value.get("goal")
     if (not raw_goal or not str(raw_goal).strip()) and value.get("message"):
         raw_goal = value.get("message")
-    goal = _text(raw_goal, 4000)
-    if intent_type == "general_intent":
+    if collaboration_mode == "notify":
+        goal = _multiline_text(raw_goal, 12000)
+    else:
+        goal = _text(raw_goal, 4000)
+    if intent_type == "general_intent" or collaboration_mode == "notify":
         if not title or not goal:
             raise ValueError("work_intent_title_and_goal_required")
     elif not title or not problem or not goal:
         raise ValueError("work_intent_title_problem_goal_required")
-    collaboration_mode = str(value.get("collaboration_mode") or "handoff").strip()
-    if collaboration_mode not in WORK_INTENT_COLLABORATION_MODES:
-        raise ValueError("work_intent_collaboration_mode_invalid")
     thread_id = str(value.get("thread_id") or "").strip()
     if thread_id:
         work_intent_id(thread_id)
@@ -136,8 +140,11 @@ def normalize_work_intent_payload(
         work_intent_id(reply_to_handoff_id)
     origin_session = normalize_origin_session(value.get("origin_session"))
     next_action = _text(value.get("next_action"), 1600)
-    if not next_action and intent_type == "general_intent":
-        next_action = goal[:1600]
+    if not next_action:
+        if collaboration_mode == "notify":
+            next_action = "阅读并确认"
+        elif intent_type == "general_intent":
+            next_action = _text(goal.replace("\n", " ")[:1600], 1600)
     links = _external_links(value.get("external_links", []))
     media = normalize_media(value.get("media", []))
     return {
@@ -338,6 +345,27 @@ def _text(value: Any, width: int) -> str:
     return " ".join(value.split())
 
 
+def _multiline_text(value: Any, width: int) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str) or len(value) > width:
+        raise ValueError("work_intent_text_invalid")
+    require_clean_canonical_text(value, error_prefix="work_intent_text")
+    normalized = value.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.rstrip() for line in normalized.split("\n")]
+    compact_lines: list[str] = []
+    blank_run = 0
+    for line in lines:
+        if not line.strip():
+            blank_run += 1
+            if blank_run <= 1 and compact_lines:
+                compact_lines.append("")
+        else:
+            blank_run = 0
+            compact_lines.append(line)
+    return "\n".join(compact_lines).strip()
+
+
 def _confidence(value: Any) -> float:
     try:
         number = float(value)
@@ -397,8 +425,8 @@ def normalize_work_reply_payload(value: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("work_intent_reply_unknown_fields")
     reply_id = work_intent_id(value.get("reply_id", ""))
     handoff_id = work_intent_id(value.get("handoff_id", ""))
-    summary = _text(value.get("summary"), 2000)
-    details = _text(value.get("details"), 16000)
+    summary = _multiline_text(value.get("summary"), 2000)
+    details = _multiline_text(value.get("details"), 16000)
     if not summary and not details:
         raise ValueError("work_intent_reply_content_required")
     if not summary:
@@ -429,6 +457,81 @@ def normalize_work_reply_payload(value: Mapping[str, Any]) -> dict[str, Any]:
         **({"external_links": links} if links else {}),
         **({"artifacts": artifacts} if artifacts else {}),
     }
+
+
+def format_human_readable_intent(intent: Mapping[str, Any]) -> str:
+    """Render a clean, human-readable message/conclusion body without AI prefixes."""
+
+    blocks: list[str] = []
+    goal = str(intent.get("goal") or "").strip()
+    problem = str(intent.get("problem") or "").strip()
+    scope_summary = str(intent.get("scope_summary") or "").strip()
+    next_action = str(intent.get("next_action") or "").strip()
+
+    if problem and problem != goal:
+        blocks.append(f"背景：\n{problem}")
+    if goal:
+        blocks.append(goal)
+    if scope_summary and scope_summary not in {goal, problem}:
+        blocks.append(f"涉及范围：{scope_summary}")
+
+    facts = [
+        str(item.get("text") or "").strip()
+        for item in intent.get("confirmed_facts", [])
+        if isinstance(item, Mapping) and str(item.get("text") or "").strip()
+    ]
+    if facts:
+        blocks.append("要点：\n" + "\n".join(f"• {fact}" for fact in facts))
+
+    questions = [str(item).strip() for item in intent.get("open_questions", []) if str(item).strip()]
+    if questions:
+        blocks.append("待确认：\n" + "\n".join(f"• {q}" for q in questions))
+
+    criteria = [str(item).strip() for item in intent.get("acceptance_criteria", []) if str(item).strip()]
+    if criteria:
+        blocks.append("结论 / 验证项：\n" + "\n".join(f"• {c}" for c in criteria))
+
+    for section in intent.get("sections", []):
+        if not isinstance(section, Mapping):
+            continue
+        sec_items = [
+            str(entry.get("text") or "").strip()
+            for entry in section.get("items", [])
+            if isinstance(entry, Mapping) and str(entry.get("text") or "").strip()
+        ]
+        if sec_items:
+            kind = str(section.get("kind") or "").strip()
+            heading = {
+                "context": "背景",
+                "instructions": "说明",
+                "constraints": "边界 / 注意事项",
+                "expected_output": "产出",
+                "notes": "补充",
+                "results": "结果",
+                "risks": "风险",
+                "checks_tried": "已排查项",
+            }.get(kind, kind)
+            blocks.append(f"{heading}：\n" + "\n".join(f"• {text}" for text in sec_items))
+
+    links = [
+        item for item in intent.get("external_links", [])
+        if isinstance(item, Mapping) and item.get("url")
+    ]
+    if links:
+        link_lines = [
+            f"• {str(link.get('title') or link.get('kind') or '链接').strip()}: {link['url']}"
+            for link in links
+        ]
+        blocks.append("参考链接：\n" + "\n".join(link_lines))
+
+    if (
+        next_action
+        and next_action not in {goal, problem, "阅读并确认"}
+        and not goal.startswith(next_action)
+    ):
+        blocks.append(f"后续建议：{next_action}")
+
+    return "\n\n".join(block for block in blocks if block).strip()
 
 
 def build_inbound_collaboration_prompt(

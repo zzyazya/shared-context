@@ -28,6 +28,7 @@ from ..contracts.work_intent import (
     WORK_HANDOFF_FIELDS,
     WORK_INTENT_MAX_BYTES,
     WORK_INTENT_REPLY_MAX_BYTES,
+    format_human_readable_intent,
     normalize_recipients,
     normalize_work_intent_payload,
     normalize_work_reply_payload,
@@ -345,6 +346,7 @@ class CentralWorkHandoffs:
                     continue
                 snapshot = json.loads(row["snapshot_json"])
                 intent = snapshot["intent"]
+                collaboration_mode = str(intent.get("collaboration_mode") or "handoff")
                 items.append({
                     **({"workspace_id": snapshot["workspace_id"]} if include_workspace else {}),
                     "handoff_id": row["handoff_id"],
@@ -355,9 +357,14 @@ class CentralWorkHandoffs:
                     "created_at": row["created_at"],
                     "title": intent["title"],
                     "intent_type": intent["intent_type"],
-                    "collaboration_mode": str(intent.get("collaboration_mode") or "handoff"),
+                    "collaboration_mode": collaboration_mode,
                     "thread_id": str(intent.get("thread_id") or row["handoff_id"]),
                     "goal": str(intent.get("goal") or "")[:400],
+                    **(
+                        {"body_text": format_human_readable_intent(intent)[:12000]}
+                        if collaboration_mode == "notify"
+                        else {}
+                    ),
                     "next_action": intent["next_action"],
                     "recipient_status": str(row["recipient_status"] or "pending"),
                     "recipient_note": str(row["recipient_note"] or ""),
@@ -585,6 +592,8 @@ class CentralWorkHandoffs:
             "handoff_id": handoff_id,
             "thread_id": thread_id,
             "workspace_id": str(snapshot.get("workspace_id") or ""),
+            "handoff_title": str(snapshot["intent"].get("title") or ""),
+            "collaboration_mode": str(snapshot["intent"].get("collaboration_mode") or "handoff"),
             "author_user_id": principal.user_id,
             "author_display_name": author_display_name,
             "summary": normalized["summary"],
@@ -633,6 +642,7 @@ class CentralWorkHandoffs:
                         "workspace_id": str(snapshot.get("workspace_id") or ""),
                         "handoff_title": str(intent.get("title") or ""),
                         "handoff_goal": str(intent.get("goal") or "")[:400],
+                        "collaboration_mode": str(intent.get("collaboration_mode") or "handoff"),
                         "origin_session": intent.get("origin_session") or {},
                         "author_user_id": str(row["author_user_id"]),
                         "author_display_name": str(row["author_display_name"] or ""),

@@ -6,6 +6,7 @@ import threading
 
 import pytest
 
+from shared_context.central import steward_llm
 from shared_context.central.design_canonical import (
     CentralDesignCanonicalDecider,
 )
@@ -42,6 +43,69 @@ def test_generated_proposal_lease_tracks_canonical_timeout(
 
     monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_TIMEOUT_SECONDS", "240.5")
     assert generated_proposal_lease_seconds(3) == 753
+    assert generated_proposal_lease_seconds(2, cli_budget=190) == 780
+
+
+def test_cli_background_queue_and_inference_have_separate_budgets(monkeypatch):
+    config = steward_llm.LLMConfig("", "test-model", api_protocol="codex_cli")
+    monkeypatch.setattr(steward_llm, "load_llm_config", lambda: config)
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_TIMEOUT_SECONDS", "60")
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_CLI_TIMEOUT_SECONDS", "180")
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_CLI_QUEUE_SECONDS", "10")
+    waits = []
+    timeouts = []
+
+    class Slots:
+        def acquire(self, timeout):
+            waits.append(timeout)
+            return len(waits) <= 2
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(steward_llm, "_central_cli_semaphore", Slots)
+    monkeypatch.setattr(
+        steward_llm, "invoke_codex_cli_structured_json",
+        lambda **kwargs: timeouts.append(kwargs["timeout_seconds"]) or {},
+    )
+    steward_llm.central_steward_json("classify_resource", {})
+    steward_llm.central_steward_json("classify_resource", {}, timeout=4.0)
+    with pytest.raises(CentralStewardLLMUnavailable, match="codex_cli_queue_timeout"):
+        steward_llm.central_steward_json("classify_resource", {})
+    assert waits == [10, 4.0, 10]
+    assert timeouts[0] == 180 and 0 < timeouts[1] <= 4.0
+    assert steward_llm.central_background_timeout(steward_llm.LLMConfig("", ""), 45) == 60
+
+
+def test_cli_claims_rotate_between_routes_and_artifacts(tmp_path, monkeypatch):
+    config = steward_llm.LLMConfig("", "test-model", api_protocol="codex_cli")
+    monkeypatch.setattr("shared_context.central.control_plane.load_llm_config", lambda: config)
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_CLI_CONCURRENCY", "1")
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_CLI_BATCH_SIZE", "3")
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_CLI_TIMEOUT_SECONDS", "180")
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_CLI_QUEUE_SECONDS", "10")
+    control = CentralGovernanceControlPlane(ContextPaths(tmp_path / "local", tmp_path / "team"))
+    order = []
+
+    def claim_generated(route, worker_id, *, limit, lease_seconds):
+        order.append(route)
+        assert limit == 1 and lease_seconds >= 390
+        return []
+
+    def claim_artifacts(worker_id, *, limit, lease_seconds, fill_remote_batch):
+        order.append("artifact")
+        assert limit <= 3 and lease_seconds >= 220
+        return []
+
+    monkeypatch.setattr(control.proposal_engine, "claim", claim_generated)
+    monkeypatch.setattr(control.artifact_registry, "claim_steward_jobs", claim_artifacts)
+    first = []
+    for _ in range(3):
+        order.clear()
+        result = control.process_llm_once(max_concurrency=8)
+        assert result["max_concurrency"] == 1
+        first.append(order[0])
+    assert first == ["design_thinking", "user_distillation", "artifact"]
 
 
 def _proposal(

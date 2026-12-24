@@ -23,6 +23,7 @@ from ...contracts.utils import make_id, now_iso, sha256_text, stable_id, to_plai
 from ..plugin_llm import PluginLLMError
 from ..conversation_identity import LOGICAL_CONVERSATION_CLUSTER_PREFIX
 from ..conversation_runtime import (
+    history_triage_failure_code,
     USER_WORK_ANCHOR_PROFILE,
     history_triage_retry_at,
 )
@@ -715,6 +716,9 @@ class UserDistillationRouteEngine:
         due_count = int(due.get("due_count", 0) or 0)
         if not due_count:
             return {"status": "idle", "due": due, "processed": []}
+        cli = isinstance(self.llm, UserDistillationLLM) and self.llm.uses_cli()
+        batch_size = (1 if due.get("retryable_count") else 3) if cli else USER_HISTORY_TRIAGE_BATCH_SIZE
+        concurrency = 1 if cli else USER_HISTORY_TRIAGE_CONCURRENCY
         batch: list[dict[str, Any]] = []
         try:
             assert_llm_start_window(
@@ -724,11 +728,7 @@ class UserDistillationRouteEngine:
                 route_scope=self.route_scope,
                 owner_user_id=identity.user_id,
                 workspace_id=workspace.workspace_id,
-                limit=min(
-                    USER_HISTORY_TRIAGE_BATCH_SIZE
-                    * USER_HISTORY_TRIAGE_CONCURRENCY,
-                    due_count,
-                ),
+                limit=min(batch_size * concurrency, due_count),
                 origin_window_id_hash=origin_window_id_hash,
                 excluded_origin_window_id_hashes=(
                     excluded_origin_window_id_hashes
@@ -769,21 +769,14 @@ class UserDistillationRouteEngine:
                     "reason": "origin_window_became_active",
                 }
             shards = [
-                origin_group[index : index + USER_HISTORY_TRIAGE_BATCH_SIZE]
+                origin_group[index : index + batch_size]
                 for origin_group in partition_durable_work_by_origin(batch)
-                for index in range(
-                    0,
-                    len(origin_group),
-                    USER_HISTORY_TRIAGE_BATCH_SIZE,
-                )
+                for index in range(0, len(origin_group), batch_size)
             ]
             shard_results: dict[int, list[dict[str, str]]] = {}
             shard_errors: dict[int, Exception] = {}
             with ThreadPoolExecutor(
-                max_workers=min(
-                    USER_HISTORY_TRIAGE_CONCURRENCY,
-                    len(shards),
-                ),
+                max_workers=min(concurrency, len(shards)),
                 thread_name_prefix="user-history-triage",
             ) as executor:
                 future_by_index = {}
@@ -869,7 +862,7 @@ class UserDistillationRouteEngine:
                 "released": released,
                 "deferred_shards": deferred,
                 "continued_shards": continued,
-                "llm_concurrency": len(shards),
+                "llm_concurrency": min(concurrency, len(shards)),
             }
         except LLMStartWindowInsufficient:
             return {
@@ -919,7 +912,7 @@ class UserDistillationRouteEngine:
         for claimed in batch:
             try:
                 retry_at = history_triage_retry_at(
-                    int(claimed.get("triage_attempts", 1) or 1)
+                    int(claimed.get("triage_attempts", 1) or 1), reason=reason,
                 )
                 self.conversation_runtime.defer_history_triage(
                     route_scope=self.route_scope,
@@ -6252,6 +6245,9 @@ def cycle_batch_limit() -> int:
 
 def classify_user_route_failure(error: Exception) -> tuple[str, str]:
     value = str(error).lower()
+    cli_code = history_triage_failure_code(value)
+    if cli_code.startswith("codex_cli_"):
+        return ("deadline" if cli_code == "codex_cli_timeout" else "provider"), cli_code
     if isinstance(error, LLMDeadlineExceeded) or isinstance(
         error, TimeoutError
     ) or any(

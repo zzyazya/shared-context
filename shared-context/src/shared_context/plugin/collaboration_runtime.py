@@ -12,6 +12,7 @@ from ..contracts.utils import now_iso
 from ..contracts.work_intent import (
     build_inbound_collaboration_prompt,
     build_reply_continuation_prompt,
+    format_human_readable_intent,
 )
 from .agent_launcher import (
     VisibleAgentLauncher,
@@ -137,56 +138,79 @@ class CollaborationCoordinator:
         identity = self.sidecar.state.get_identity()
         actor_uid = identity.user_id if identity else ""
 
-        # For replies returning to requester A, automatically arm Hook continuation!
+        # For AI collaboration replies returning to requester A, automatically arm Hook continuation.
+        # For human-readable messages/replies (notify or execution_mode=human_message), do NOT
+        # auto-trigger A's AI; display as a large reading card instead.
         injection_entry: dict[str, Any] | None = None
         if event_type == "work_intent_reply":
+            is_human_message = (
+                str(enriched.get("collaboration_mode") or "") == "notify"
+                or str(enriched.get("execution_mode") or "") == "human_message"
+            )
             origin = dict(enriched.get("origin_session") or {})
             if thread_anchor:
                 origin.setdefault("agent", thread_anchor.get("agent", ""))
                 origin.setdefault("session_id", thread_anchor.get("session_id", ""))
                 origin.setdefault("summary", thread_anchor.get("summary", ""))
             enriched["origin_session"] = origin
-            continuation_prompt = build_reply_continuation_prompt(
-                handoff_id=handoff_id,
-                thread_id=thread_id,
-                replier_user_id=str(enriched.get("author_user_id") or ""),
-                replier_display_name=str(enriched.get("author_display_name") or ""),
-                summary=str(enriched.get("summary") or ""),
-                details=str(enriched.get("details") or ""),
-                status_hint=str(enriched.get("status_hint") or "replied"),
-                execution_agent=str(enriched.get("execution_agent") or ""),
-                execution_mode=str(enriched.get("execution_mode") or ""),
-                remote_session_id=str(enriched.get("remote_session_id") or ""),
-                origin_summary=str(origin.get("summary") or enriched.get("handoff_goal") or ""),
-            )
-            archive = self.store.archive_prompt(continuation_prompt, label="reply-inbound")
-            enriched["continuation_prompt_sha256"] = archive["prompt_sha256"]
-            injection_entry = self.store.enqueue_session_injection(
-                prompt_text=continuation_prompt,
-                handoff_id=handoff_id,
-                thread_id=thread_id,
-                reply_id=reply_id,
-                agent=str(origin.get("agent") or ""),
-                session_id=str(origin.get("session_id") or ""),
-                workspace_path=str(enriched.get("matched_workspace_path") or ""),
-            )
-            self.sidecar.audit.record(
-                "collaboration_reply_received",
-                actor_user_id=actor_uid,
-                action="receive_reply",
-                decision="allow",
-                reason="reply_hook_armed",
-                resource_id=handoff_id,
-                payload={
-                    "reply_id": reply_id,
-                    "thread_id": thread_id,
-                    "author_user_id": str(enriched.get("author_user_id") or ""),
-                    "origin_agent": str(origin.get("agent") or ""),
-                    "origin_session_id": str(origin.get("session_id") or ""),
-                    "injection_id": injection_entry.get("injection_id", ""),
-                    **archive,
-                },
-            )
+            if is_human_message:
+                self.sidecar.audit.record(
+                    "collaboration_reply_received",
+                    actor_user_id=actor_uid,
+                    action="receive_reply",
+                    decision="allow",
+                    reason="human_message_notified",
+                    resource_id=handoff_id,
+                    payload={
+                        "reply_id": reply_id,
+                        "thread_id": thread_id,
+                        "author_user_id": str(enriched.get("author_user_id") or ""),
+                        "collaboration_mode": str(enriched.get("collaboration_mode") or ""),
+                        "execution_mode": str(enriched.get("execution_mode") or ""),
+                    },
+                )
+            else:
+                continuation_prompt = build_reply_continuation_prompt(
+                    handoff_id=handoff_id,
+                    thread_id=thread_id,
+                    replier_user_id=str(enriched.get("author_user_id") or ""),
+                    replier_display_name=str(enriched.get("author_display_name") or ""),
+                    summary=str(enriched.get("summary") or ""),
+                    details=str(enriched.get("details") or ""),
+                    status_hint=str(enriched.get("status_hint") or "replied"),
+                    execution_agent=str(enriched.get("execution_agent") or ""),
+                    execution_mode=str(enriched.get("execution_mode") or ""),
+                    remote_session_id=str(enriched.get("remote_session_id") or ""),
+                    origin_summary=str(origin.get("summary") or enriched.get("handoff_goal") or ""),
+                )
+                archive = self.store.archive_prompt(continuation_prompt, label="reply-inbound")
+                enriched["continuation_prompt_sha256"] = archive["prompt_sha256"]
+                injection_entry = self.store.enqueue_session_injection(
+                    prompt_text=continuation_prompt,
+                    handoff_id=handoff_id,
+                    thread_id=thread_id,
+                    reply_id=reply_id,
+                    agent=str(origin.get("agent") or ""),
+                    session_id=str(origin.get("session_id") or ""),
+                    workspace_path=str(enriched.get("matched_workspace_path") or ""),
+                )
+                self.sidecar.audit.record(
+                    "collaboration_reply_received",
+                    actor_user_id=actor_uid,
+                    action="receive_reply",
+                    decision="allow",
+                    reason="reply_hook_armed",
+                    resource_id=handoff_id,
+                    payload={
+                        "reply_id": reply_id,
+                        "thread_id": thread_id,
+                        "author_user_id": str(enriched.get("author_user_id") or ""),
+                        "origin_agent": str(origin.get("agent") or ""),
+                        "origin_session_id": str(origin.get("session_id") or ""),
+                        "injection_id": injection_entry.get("injection_id", ""),
+                        **archive,
+                    },
+                )
         elif event_type == "work_intent_handoff":
             self.sidecar.audit.record(
                 "collaboration_handoff_notified",
@@ -245,6 +269,7 @@ class CollaborationCoordinator:
                         "sender_display_name": item.get("sender_display_name", ""),
                         "title": item.get("title", ""),
                         "goal": item.get("goal", ""),
+                        **({"body_text": item["body_text"]} if item.get("body_text") else {}),
                         "next_action": item.get("next_action", ""),
                         "intent_type": item.get("intent_type", "general_intent"),
                         "collaboration_mode": item.get("collaboration_mode", "handoff"),
@@ -290,6 +315,18 @@ class CollaborationCoordinator:
                 if anchor and anchor.get("session_id"):
                     notif["local_thread_session_id"] = anchor["session_id"]
                     notif["local_thread_agent"] = anchor.get("agent", "")
+                if (
+                    str(notif.get("event_type") or "") == "work_intent_handoff"
+                    and str(notif.get("collaboration_mode") or "") == "notify"
+                    and not str(notif.get("body_text") or "").strip()
+                    and str(notif.get("handoff_id") or "").strip()
+                ):
+                    try:
+                        detail = self.sidecar.read_work_intent(handoff_id=str(notif["handoff_id"]))
+                        if detail.get("status") == "ok" and isinstance(detail.get("intent"), dict):
+                            notif["body_text"] = format_human_readable_intent(detail["intent"])[:12000]
+                    except Exception:
+                        pass
         return {
             "status": "ok",
             "items": items,
@@ -394,8 +431,106 @@ class CollaborationCoordinator:
             )
             return {"status": "ok", "action": "dismiss", "event_key": event_key}
 
+        if action == "acknowledge":
+            event_type = str(payload.get("event_type") or queued_notif.get("event_type") or "work_intent_handoff")
+            self.store.mark_notification_handled(event_key, status="acknowledged")
+            broker_ack: dict[str, Any] = {}
+            if event_type == "work_intent_handoff" and handoff_id:
+                try:
+                    broker_ack = self.sidecar.update_work_handoff_status(
+                        handoff_id,
+                        "acknowledged",
+                        note=str(payload.get("note") or "已阅"),
+                    )
+                except Exception:
+                    broker_ack = {}
+            self.sidecar.audit.record(
+                "collaboration_popup_action",
+                actor_user_id=actor_uid,
+                action="acknowledge",
+                decision="allow",
+                reason="user_acknowledged",
+                resource_id=handoff_id,
+                payload={"event_key": event_key, "event_type": event_type},
+            )
+            return {
+                "status": "ok",
+                "action": "acknowledge",
+                "event_key": event_key,
+                **({"broker_status": broker_ack.get("recipient_status")} if broker_ack.get("status") == "ok" else {}),
+            }
+
+        if action == "quick_reply":
+            text = str(payload.get("text") or "").strip()
+            if not text or not handoff_id:
+                return {"status": "invalid_request", "reason": "quick_reply_text_and_handoff_required"}
+            res = self.sidecar.reply_work_handoff(
+                handoff_id=handoff_id,
+                summary=text[:1800],
+                details=text[:15000],
+                status_hint=str(payload.get("status_hint") or "replied"),
+                execution_mode="human_message",
+            )
+            if res.get("status") == "ok":
+                if event_key:
+                    self.store.mark_notification_handled(event_key, status="replied")
+                self.sidecar.audit.record(
+                    "collaboration_popup_action",
+                    actor_user_id=actor_uid,
+                    action="quick_reply",
+                    decision="allow",
+                    reason="human_message_sent",
+                    resource_id=handoff_id,
+                    payload={
+                        "event_key": event_key,
+                        "reply_id": str(res.get("reply_id") or ""),
+                    },
+                )
+            return res
+
         if action == "copy":
             event_type = str(payload.get("event_type") or queued_notif.get("event_type") or "work_intent_handoff")
+            is_human_card = (
+                (event_type == "work_intent_handoff" and str(queued_notif.get("collaboration_mode") or "") == "notify")
+                or (
+                    event_type == "work_intent_reply"
+                    and (
+                        str(queued_notif.get("collaboration_mode") or "") == "notify"
+                        or str(queued_notif.get("execution_mode") or "") == "human_message"
+                    )
+                )
+            )
+            if is_human_card and not payload.get("as_ai_prompt"):
+                if event_type == "work_intent_reply":
+                    title = str(queued_notif.get("handoff_title") or "").strip()
+                    body = str(queued_notif.get("details") or queued_notif.get("summary") or "").strip()
+                    plain = f"{title}\n\n{body}".strip() if title and not body.startswith(title) else body
+                else:
+                    title = str(queued_notif.get("title") or "").strip()
+                    body = str(queued_notif.get("body_text") or "").strip()
+                    if not body and handoff_id:
+                        detail = self.sidecar.read_work_intent(handoff_id=handoff_id)
+                        if detail.get("status") == "ok" and isinstance(detail.get("intent"), dict):
+                            body = format_human_readable_intent(detail["intent"])
+                    if not body:
+                        body = str(queued_notif.get("goal") or queued_notif.get("next_action") or "").strip()
+                    plain = f"{title}\n\n{body}".strip() if title and body else (title or body)
+                copied = True if dry_run else copy_text_to_clipboard(plain)
+                self.sidecar.audit.record(
+                    "collaboration_popup_action",
+                    actor_user_id=actor_uid,
+                    action="copy_message",
+                    decision="allow",
+                    reason="clipboard_copied" if copied else "clipboard_failed",
+                    resource_id=handoff_id,
+                    payload={"event_key": event_key, "copied": copied, "mode": "human_readable"},
+                )
+                return {
+                    "status": "ok" if copied else "error",
+                    "reason": "" if copied else "clipboard_copy_failed",
+                    "text": plain,
+                    "human_readable": True,
+                }
             if event_type == "work_intent_reply":
                 origin = queued_notif.get("origin_session") or {}
                 prompt = build_reply_continuation_prompt(
@@ -479,9 +614,14 @@ class CollaborationCoordinator:
                 remote_session_id=str(queued_notif.get("remote_session_id") or ""),
                 origin_summary=str(origin.get("summary") or queued_notif.get("handoff_goal") or ""),
             )
-            target_agent = str(origin.get("agent") or payload.get("agent") or "codex").strip().casefold()
+            explicit_agent = str(payload.get("agent") or "").strip().casefold()
+            force_launch = bool(payload.get("force_launch", False))
+            target_agent = explicit_agent if (force_launch and explicit_agent) else str(
+                origin.get("agent") or explicit_agent or "codex"
+            ).strip().casefold()
             origin_sid = str(origin.get("session_id") or "").strip()
-            if origin_sid and target_agent in {"codex", "claude-code"} and ws_dir and Path(ws_dir).is_dir():
+            can_resume = bool(origin_sid and target_agent in {"codex", "claude-code"})
+            if (can_resume or force_launch) and ws_dir and Path(ws_dir).is_dir():
                 callback_url, callback_token = self._sidecar_callback_connection()
                 launch = self.launcher.launch(
                     actor_user_id=actor_uid,
@@ -491,7 +631,7 @@ class CollaborationCoordinator:
                     handoff_id=handoff_id,
                     thread_id=thread_id,
                     mode="interactive",
-                    resume_session_id=origin_sid,
+                    resume_session_id=origin_sid if can_resume else "",
                     sidecar_callback_url=callback_url,
                     sidecar_token=callback_token,
                     window_title=f"shared-context 续接 | {target_agent}",

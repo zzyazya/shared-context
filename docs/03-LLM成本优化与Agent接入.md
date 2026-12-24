@@ -64,6 +64,21 @@ Unity 面板只列出已实现的抽取方式。Codex、Claude Code、Cursor、A
 
 「检测 CLI」核对程序、必要参数、服务商配置和官方登录状态。「测试推理」调用当前选择的模型，发送一道固定算术题，验证 JSON 结构及答案，不读取项目内容，不保存修改。Windows 可用环境变量 `SHARED_CONTEXT_CODEX_CLI_BIN` 指向 `codex.exe`，更改后重启 Unity 和本机服务。
 
+### CLI 后台任务与排查
+
+中央服使用 CLI 时，分类、设计演进和个人知识合并共用并发名额。排队与推理分别计时，检索及连通性测试仍受各自的请求时限约束。中央服重启后读取以下设置。
+
+| 环境变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `SHARED_CONTEXT_CENTRAL_CLI_CONCURRENCY` | 2 | 同时运行的 CLI 请求上限，范围 1–8 |
+| `SHARED_CONTEXT_CENTRAL_CLI_QUEUE_SECONDS` | 10 | 后台等待执行名额的秒数，范围 1–60。超时报 `codex_cli_queue_timeout` |
+| `SHARED_CONTEXT_CENTRAL_CLI_TIMEOUT_SECONDS` | 至少 180 秒，保留更长的通用超时 | 每次后台推理可用的秒数，可显式设为 10–300。超时报 `codex_cli_timeout` |
+| `SHARED_CONTEXT_CENTRAL_CLI_BATCH_SIZE` | 3 | 分类批次上限，范围 1–8，同时受通用分类批次配置限制 |
+
+成员端的设计演进和个人蒸馏各自每次最多预筛 3 个窗口。CLI 预筛超时后缩至单窗口。第 6 次及后续 CLI 失败会延长重试间隔，从 30 分钟逐步增加到 6 小时。成功结果正常提交，暂时失败的窗口留在队列中。
+
+成员端 `/health` 的 `design_extraction` 汇总当前用户各工作区的数据。`discovered` 是当前可读的历史绑定数，`triage.relevant` 包含被保留继续判断的不确定窗口。`projections` 统计仍有处理回执的深化结果，`proposals` 是本地生成数。`last_sync.submitted` 和 `last_sync.receipts` 只统计上一次同步的提交和回执，缺失值表示该轮没有可用记录。`last_sync.projection_conflicts` 记录回执冲突数。个人卡片出现正式资源 ID 冲突时，原绑定保持不变，其他卡片继续同步，单卡详情可在本机 `runtime/governance-sync/last-sync.json` 中查看。
+
 成员程序从 `$CODEX_HOME/config.toml` 或 `~/.codex/config.toml` 读取默认模型和当前服务商。面板填写的 CLI 模型 ID 优先。自定义服务商支持 Responses 接口，可使用 `env_key` 或 `experimental_bearer_token`。凭据通过子进程环境传递，不写入参数、日志、成员设置或分发包。无法解析自定义服务商时停止调用并报错。
 
 后台抽取通过以下措施减少循环调用和历史污染。

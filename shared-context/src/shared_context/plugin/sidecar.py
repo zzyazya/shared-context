@@ -756,6 +756,28 @@ class LocalSidecar:
                 "retry_required": True,
             }
 
+    def _design_extraction_health(self) -> dict[str, Any]:
+        try:
+            owner = self.state.get_identity().user_id
+            if not owner:
+                return {"status": "no_identity"}
+            counts = self.conversation_runtime.design_extraction_counts(owner)
+            sync = self.governance_sync.store.read_json(self.governance_sync.root / "last-sync.json", {})
+            design = sync.get("generated", {}).get("design_thinking", {})
+            return {
+                "status": "ok",
+                **counts,
+                "last_sync": {
+                    "completed_at": sync.get("completed_at"),
+                    "submitted": design.get("submitted"),
+                    "receipts": design.get("receipts"),
+                    "pending": design.get("pending_count"),
+                    "projection_conflicts": sync.get("projection_conflicts"),
+                },
+            }
+        except Exception as exc:
+            return {"status": "unavailable", "error_type": type(exc).__name__}
+
     def health(self) -> dict[str, Any]:
         return {
             "status": "ok",
@@ -764,6 +786,7 @@ class LocalSidecar:
             "ctx_home": str(self.paths.root),
             "team_home": str(self.paths.team_root),
             "local_llm_budget": self.llm_budget.configuration(),
+            "design_extraction": self._design_extraction_health(),
             "central": {
                 "configured": bool(central_url := broker_url(self.runtime_config)),
                 "url": central_url,

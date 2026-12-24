@@ -804,7 +804,7 @@ def build_v2_tools(
             can_autocreate = bool(
                 title
                 and effective_goal
-                and (intent_type == "general_intent" or bool(problem))
+                and (intent_type == "general_intent" or collaboration_mode == "notify" or bool(problem))
             )
             if not target_id and can_autocreate:
                 created = sc.create_work_intent(
@@ -1060,7 +1060,7 @@ def build_v2_tools(
         "consult_context": "Unified governed context consultation and completion check across project_rules, design_history, work_state, and team_methods. Session tickets and plan->verify are managed automatically.",
         "read_context": "Read an authorized resource by summary, search, line_range, full_text, context pack, or design member.",
         "manage_context_access": "Request read access to a team resource, mute/unmute notices, or pause/close an active Professional Lens in the current session.",
-        "handoff_work_intent": "Create, update, or hand off a structured or general collaboration intent to teammates.",
+        "handoff_work_intent": "Create, update, or hand off a structured/general intent or human-readable message/conclusion (collaboration_mode='notify') to teammates.",
         "inbox_work_intents": "List incoming/draft/reply intents, read details or thread, reply back, or mark acknowledged/resolved.",
         "manage_my_methods": "Search shared methods or manage your own method cards (draft, edit, review, confirm, revoke, delete, status, retry).",
         "query_project_progress": "Query public project workstreams, features, work packages, dependencies, blockers, and verification state.",
@@ -1147,7 +1147,7 @@ def build_v2_tools(
                 "action": _str("Intent action.", default="create", enum=["create", "update", "handoff"]),
                 "workspace_path": _str("Project absolute path.", default="."),
                 "intent_type": _str("Intent type.", default="general_intent", enum=["bug_diagnosis", "experience_optimization", "new_feature_design", "feasibility_validation", "general_intent"]),
-                "collaboration_mode": _str("Collab mode.", default="handoff", enum=["handoff", "quick_query", "collaborate"]),
+                "collaboration_mode": _str("Collab mode (notify=human-readable message/conclusion).", default="handoff", enum=["handoff", "quick_query", "collaborate", "notify"]),
                 "thread_id": _str("Existing thread ID for follow-up.", default=""),
                 "title": _str("Concise title.", default=""),
                 "problem": _str("Problem statement (optional for general_intent).", default=""),

@@ -9,6 +9,8 @@
 3. 检测失败会保留原有配置。切回相同 API 地址可以复用已保存的凭据。主机用 `SHARED_CONTEXT_CENTRAL_LLM_KEY_SOURCE=member` 时，中央服继续使用与其地址和协议匹配的 API Key。更改服务地址或清除该 Key 会影响中央服。
 4. 同步 Unity 工程中的 `Bootstrap/McpServicesMenu.cs`、`Distribution/release-manifest.json` 和 `Distribution/runtime-and-services-win-x64.zip`。更新中央服和托管的网页后端时重启中央服。成员端打开已连接的 Agent 时，重连 MCP 使工具清单更新。
 
+在主机的「高级」取消勾选「随 MCP 启动本机中央服」后，面板先保存关闭选择，再请求停服。若请求超时，面板会复查进程状态。仍未确认退出时可点击「重试停止」，无需先勾选启动。点击「刷新主机状态」可以单独核对当前状态。中央服停止期间，团队网页与中央同步都会暂停。
+
 ## 发现与修正
 
 | 影响 | 代码位置 | 处理 |

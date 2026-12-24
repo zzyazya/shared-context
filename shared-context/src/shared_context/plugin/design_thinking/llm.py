@@ -28,6 +28,7 @@ from ...contracts.structured_outputs import (
 from ...contracts.utils import sha256_text
 from ..plugin_llm import load_plugin_llm_config
 from ..sidecar_maintenance import resolve_claimed_history_triage
+from ..unified_history_triage import compact_cli_triage_payload
 from ..llm_budget import (
     LLMDeadlineExceeded,
     LLMQuotaExceeded,
@@ -93,6 +94,9 @@ FORMAL_ADMISSION_CONFIDENCE = 0.55
 
 
 class DesignThinkingLLM:
+    def uses_cli(self) -> bool:
+        return self.analyzer is None and load_plugin_llm_config().api_protocol == "codex_cli"
+
     def __init__(self, analyzer: Analyzer | None = None):
         self.analyzer = analyzer
 
@@ -599,10 +603,16 @@ def request_design_json(
     config = load_plugin_llm_config()
     if not config.should_try:
         raise DesignThinkingLLMError("plugin_llm_disabled_or_missing_api_key")
-    configured_timeout = design_llm_timeout_seconds(config.timeout_seconds)
+    configured_timeout = design_llm_timeout_seconds(
+        config.timeout_seconds,
+        cli=config.api_protocol == "codex_cli",
+        triage=task == "triage_design_history_windows",
+    )
     assert_llm_start_window(configured_timeout + 5.0)
     tier = "fast" if task in _DESIGN_FAST_TASKS else "main"
     model = config.model_for(tier)
+    if config.api_protocol == "codex_cli" and task == "triage_design_history_windows":
+        payload = compact_cli_triage_payload(payload)
     cached_system = compose_cached_system_prompt(system, rules)
     messages = [
         {"role": "system", "content": cached_system},
@@ -707,7 +717,9 @@ def design_llm_defer_reason(error: Exception) -> str:
     return f"{type(error).__name__}:{error}"
 
 
-def design_llm_timeout_seconds(plugin_timeout_seconds: float = 8.0) -> float:
+def design_llm_timeout_seconds(
+    plugin_timeout_seconds: float = 8.0, *, cli: bool = False, triage: bool = False,
+) -> float:
     """Design governance is background work and must not inherit the interactive LLM timeout."""
 
     configured = os.environ.get("SHARED_CONTEXT_DESIGN_LLM_TIMEOUT_SECONDS", "").strip()
@@ -716,6 +728,8 @@ def design_llm_timeout_seconds(plugin_timeout_seconds: float = 8.0) -> float:
             value = float(configured)
         except ValueError:
             value = DESIGN_LLM_TIMEOUT_DEFAULT_SECONDS
+    elif cli:
+        value = 180.0 if triage else 200.0
     else:
         value = max(DESIGN_LLM_TIMEOUT_DEFAULT_SECONDS, float(plugin_timeout_seconds or 0.0))
     return max(20.0, min(DESIGN_LLM_TIMEOUT_MAX_SECONDS, value))

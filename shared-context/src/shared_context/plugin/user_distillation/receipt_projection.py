@@ -56,6 +56,25 @@ class UserGeneratedReceiptProjector:
         proposal: GeneratedChangeProposal,
         receipt: GeneratedProposalReceipt,
     ) -> dict[str, Any]:
+        try:
+            return self._project(principal, proposal, receipt)
+        except UserDistillationConflict as error:
+            if str(error) != "user_receipt_projection_canonical_identity_conflict":
+                raise
+            return {
+                "status": "conflict",
+                "reason": str(error),
+                "local_resource_id": proposal.local_resource_id,
+                "proposal_id": proposal.proposal_id,
+                "receipt_cursor": receipt.receipt_cursor,
+            }
+
+    def _project(
+        self,
+        principal: AuthenticatedPrincipal,
+        proposal: GeneratedChangeProposal,
+        receipt: GeneratedProposalReceipt,
+    ) -> dict[str, Any]:
         if (
             proposal.route_scope != USER_DISTILLATION_ROUTE_SCOPE
             or receipt.route_scope != USER_DISTILLATION_ROUTE_SCOPE

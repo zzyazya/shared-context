@@ -157,8 +157,10 @@ class GovernanceSyncService:
                 for route_scope, outbox in sorted(self.generated_outboxes.items())
             }
             artifact = self._sync_artifacts(principal)
+            projection_conflicts = sum(route["projection_conflicts"] for route in generated.values())
             result = {
                 "status": "ok",
+                "projection_conflicts": projection_conflicts,
                 "scopes": scopes,
                 "generated": generated,
                 "artifact": artifact,
@@ -390,15 +392,17 @@ class GovernanceSyncService:
             )
             phase_counts[phase] = phase_counts.get(phase, 0) + 1
         terminal_failure_count = int(phase_counts.get("failed", 0))
+        conflicts = sum(item.get("status") == "conflict" for item in projection_results)
         return {
             "submitted": submitted,
             "receipts": receipts,
             "catalog_reconciled": reconciled,
             "receipt_projections": projection_results,
+            "projection_conflicts": conflicts,
             "pending_count": len(pending),
             "terminal_failure_count": terminal_failure_count,
             "phase_counts": phase_counts,
-            "converged": not pending,
+            "converged": not pending and not conflicts,
             "retry_required": bool(pending),
         }
 

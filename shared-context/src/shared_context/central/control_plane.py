@@ -53,17 +53,23 @@ from .steward_llm import (
     DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS,
     CentralStewardLLMInvalidResponse,
     CentralStewardLLMUnavailable,
+    central_background_timeout,
+    central_cli_concurrency,
+    central_cli_queue_seconds,
     central_handbook_rerank,
     central_llm_timeout_seconds,
+    load_llm_config,
 )
 
 
 CENTRAL_GENERATED_COMMIT_ALLOWANCE_SECONDS = 10
 
 
-def generated_proposal_lease_seconds(slot_count: int) -> int:
+def generated_proposal_lease_seconds(slot_count: int, *, cli_budget: int = 0) -> int:
     """Cover worst-case serialized partition waits plus one commit allowance."""
 
+    if cli_budget:
+        return max(300, (2 * cli_budget + CENTRAL_GENERATED_COMMIT_ALLOWANCE_SECONDS) * max(1, slot_count))
     per_slot = (
         math.ceil(
             central_llm_timeout_seconds(
@@ -88,6 +94,7 @@ class CentralGovernanceControlPlane:
     ) -> None:
         self.paths = paths if isinstance(paths, ContextPaths) else ContextPaths(Path(paths))
         self.broker = broker
+        self._cli_source_offset = 0
         supplied_projects = tuple(project_records)
         self.endpoint_credentials = endpoint_credentials or EndpointCredentialRegistry(self.paths)
         if broker is not None:
@@ -465,6 +472,15 @@ class CentralGovernanceControlPlane:
         worker_id = f"central_llm_{uuid.uuid4().hex}"
         limit = max(1, min(int(limit_per_route), 100))
         concurrency = max(1, min(int(max_concurrency), 32, limit))
+        config = load_llm_config()
+        cli_budget = 0
+        batch_size = central_steward_batch_size()
+        if config.api_protocol == "codex_cli":
+            concurrency = min(concurrency, central_cli_concurrency())
+            cli_budget = math.ceil(central_background_timeout(config, DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS)) + central_cli_queue_seconds()
+            batch_size = min(batch_size, int_env(
+                "SHARED_CONTEXT_CENTRAL_CLI_BATCH_SIZE", default=3, minimum=1, maximum=8,
+            ))
         replay_retention = (
             self.user_knowledge_strategy.budget.prune_replay_results()
         )
@@ -519,7 +535,7 @@ class CentralGovernanceControlPlane:
                 # Generated and Artifact planes.
                 generic_future = executor.submit(
                     self._process_generic_maintenance,
-                    min(limit, central_steward_batch_size()),
+                    min(limit, batch_size),
                 )
 
             immediately_available = concurrency - (
@@ -535,7 +551,7 @@ class CentralGovernanceControlPlane:
 
             remaining_slots = min(limit, immediately_available)
             generated_lease_seconds = generated_proposal_lease_seconds(
-                remaining_slots
+                remaining_slots, cli_budget=cli_budget,
             )
             source_order = [
                 *(
@@ -544,6 +560,10 @@ class CentralGovernanceControlPlane:
                 ),
                 ("artifact", "artifact_steward"),
             ]
+            if cli_budget:
+                offset = self._cli_source_offset % len(source_order)
+                source_order = source_order[offset:] + source_order[:offset]
+                self._cli_source_offset = (offset + 1) % len(source_order)
             while remaining_slots > 0:
                 claimed_in_round = 0
                 for source_kind, source_name in source_order:
@@ -579,7 +599,7 @@ class CentralGovernanceControlPlane:
                     else:
                         use_batch = artifact_steward_batching_enabled()
                         steward_batch_limit = (
-                            min(limit, central_steward_batch_size())
+                            min(limit, batch_size)
                             if use_batch
                             else 1
                         )
@@ -587,6 +607,7 @@ class CentralGovernanceControlPlane:
                             worker_id,
                             limit=steward_batch_limit,
                             fill_remote_batch=use_batch,
+                            lease_seconds=max(120, cli_budget + 30),
                         )
                         if not claimed:
                             continue
@@ -597,6 +618,7 @@ class CentralGovernanceControlPlane:
                                     self._process_artifact_steward_job_batch,
                                     claimed,
                                     worker_id,
+                                    not cli_budget,
                                 )
                             )
                         else:
@@ -785,6 +807,7 @@ class CentralGovernanceControlPlane:
         self,
         jobs: Sequence[Mapping[str, Any]],
         worker_id: str,
+        allow_split: bool = True,
     ) -> list[str]:
         job_ids = [str(job["job_id"]) for job in jobs]
         if not job_ids:
@@ -796,6 +819,7 @@ class CentralGovernanceControlPlane:
                 job_ids,
                 worker_id,
                 batch_limit=central_steward_batch_size(),
+                allow_split=allow_split,
             )
         except Exception:
             return ["retryable" for _ in job_ids]

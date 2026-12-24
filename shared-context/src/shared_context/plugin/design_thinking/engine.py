@@ -677,20 +677,22 @@ class DesignThinkingRouteEngine:
         due_count = int(due.get("due_count", 0) or 0)
         if not due_count:
             return {"status": "idle", "due": due, "processed": []}
-        batch_size = DESIGN_HISTORY_TRIAGE_BATCH_SIZE
+        cli = isinstance(self.llm, DesignThinkingLLM) and self.llm.uses_cli()
+        batch_size = 3 if cli else DESIGN_HISTORY_TRIAGE_BATCH_SIZE
+        concurrency = 1 if cli else DESIGN_HISTORY_TRIAGE_CONCURRENCY
         if due.get("retry_reasons", {}).keys() & {
             "codex_cli_timeout", "codex_cli_invalid_output",
             "llm_deadline_exceeded", "provider_structured_output_invalid",
         }:
-            batch_size = 3
+            batch_size = 1 if cli else 3
         batch: list[dict[str, Any]] = []
         try:
-            assert_llm_start_window(design_llm_timeout_seconds() + 5.0)
+            assert_llm_start_window(design_llm_timeout_seconds(cli=cli, triage=True) + 5.0)
             batch = self.conversation_runtime.claim_history_triage_batch(
                 route_scope=self.route_scope,
                 owner_user_id=identity.user_id,
                 workspace_id=workspace.workspace_id,
-                limit=min(batch_size * DESIGN_HISTORY_TRIAGE_CONCURRENCY, due_count),
+                limit=min(batch_size * concurrency, due_count),
                 origin_window_id_hash=origin_window_id_hash,
                 excluded_origin_window_id_hashes=(
                     excluded_origin_window_id_hashes
@@ -742,10 +744,7 @@ class DesignThinkingRouteEngine:
             shard_results: dict[int, list[dict[str, str]]] = {}
             shard_errors: dict[int, Exception] = {}
             with ThreadPoolExecutor(
-                max_workers=min(
-                    DESIGN_HISTORY_TRIAGE_CONCURRENCY,
-                    len(shards),
-                ),
+                max_workers=min(concurrency, len(shards)),
                 thread_name_prefix="design-history-triage",
             ) as executor:
                 future_by_index = {}
@@ -831,7 +830,7 @@ class DesignThinkingRouteEngine:
                 "released": released,
                 "deferred_shards": deferred,
                 "continued_shards": continued,
-                "llm_concurrency": len(shards),
+                "llm_concurrency": min(concurrency, len(shards)),
             }
         except LLMStartWindowInsufficient:
             return {
@@ -880,7 +879,7 @@ class DesignThinkingRouteEngine:
         for claimed in batch:
             try:
                 retry_at = history_triage_retry_at(
-                    int(claimed.get("triage_attempts", 1) or 1)
+                    int(claimed.get("triage_attempts", 1) or 1), reason=reason,
                 )
                 self.conversation_runtime.defer_history_triage(
                     route_scope=self.route_scope,
@@ -1129,12 +1128,13 @@ class DesignThinkingRouteEngine:
                 projection_due.get("due_count", 0) or 0
             )
         remaining = min(self.task_batch_size, initial_projection_due)
+        cli = isinstance(self.llm, DesignThinkingLLM) and self.llm.uses_cli()
         projection_start_deferred_reason = ""
         while remaining > 0:
             guard()
             try:
                 assert_llm_start_window(
-                    design_llm_timeout_seconds() + 5.0
+                    design_llm_timeout_seconds(cli=cli) + 5.0
                 )
             except LLMStartWindowInsufficient:
                 projection_start_deferred_reason = (
@@ -1145,7 +1145,7 @@ class DesignThinkingRouteEngine:
                 route_scope=self.route_scope,
                 owner_user_id=identity.user_id,
                 workspace_id=workspace.workspace_id,
-                limit=min(DESIGN_ADMISSION_CONCURRENCY, remaining),
+                limit=min(2 if cli else DESIGN_ADMISSION_CONCURRENCY, remaining),
                 origin_window_id_hash=origin_window_id_hash,
                 excluded_origin_window_id_hashes=(
                     excluded_origin_window_id_hashes

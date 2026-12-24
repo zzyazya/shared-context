@@ -229,6 +229,25 @@ def unified_history_triage_schema() -> dict[str, Any]:
     )
 
 
+def compact_cli_triage_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    windows = []
+    for window in payload.get("windows", []):
+        preview = dict(window.get("preview", {}))
+        seen = set()
+        for field in ("native_summaries", "first_turns", "latest_turns"):
+            if field not in preview:
+                continue
+            unique = []
+            for turn in preview[field]:
+                key = compact_json(turn, sort_keys=True)
+                if key not in seen:
+                    seen.add(key)
+                    unique.append(turn)
+            preview[field] = unique
+        windows.append({**window, "preview": preview})
+    return {**payload, "windows": windows}
+
+
 def request_unified_history_triage_json(
     payload: dict[str, Any],
     *,
@@ -237,8 +256,11 @@ def request_unified_history_triage_json(
     config = load_plugin_llm_config()
     if not config.should_try:
         raise PluginLLMError("plugin_llm_disabled_or_missing_api_key")
+    if config.api_protocol == "codex_cli":
+        payload = compact_cli_triage_payload(payload)
+    minimum = 180.0 if config.api_protocol == "codex_cli" else 60.0
     configured_timeout = float(
-        timeout_seconds if timeout_seconds is not None else max(60.0, config.timeout_seconds)
+        timeout_seconds if timeout_seconds is not None else max(minimum, config.timeout_seconds)
     )
     assert_llm_start_window(configured_timeout + 5.0)
     model = config.model_for("fast")

@@ -8,6 +8,7 @@ from urllib import request
 from urllib.error import HTTPError, URLError
 
 from ...contracts.llm_transport import (
+    codex_cli_failure_code,
     compact_json,
     compose_cached_system_prompt,
     invoke_codex_cli_structured_json,
@@ -26,6 +27,7 @@ from ...contracts.structured_outputs import (
 )
 from ...contracts.utils import sha256_text
 from ..plugin_llm import PluginLLMError, load_plugin_llm_config
+from ..unified_history_triage import compact_cli_triage_payload
 from ..sidecar_maintenance import resolve_claimed_history_triage
 from ..llm_budget import (
     LLMDeadlineExceeded,
@@ -187,6 +189,9 @@ USER_HISTORY_TRIAGE_SYSTEM_PROMPT = (
 class UserDistillationLLM:
     callable: UserLLMCallable | None = None
 
+    def uses_cli(self) -> bool:
+        return self.callable is None and load_plugin_llm_config().api_protocol == "codex_cli"
+
     def triage_history_windows(
         self,
         windows: list[dict[str, Any]],
@@ -322,6 +327,8 @@ def user_distillation_json(
     )
     assert_llm_start_window(configured_timeout + 5.0)
     completion_limit = _completion_token_limit(max_completion_tokens)
+    if config.api_protocol == "codex_cli" and task == "triage_owner_work_knowledge_history.v1":
+        payload = compact_cli_triage_payload(payload)
     messages = user_distillation_messages(task, payload, schema)
 
     if config.api_protocol == "codex_cli":
@@ -350,7 +357,7 @@ def user_distillation_json(
             ) from exc
         except Exception as exc:
             raise PluginLLMError(
-                f"user_distillation_llm_request_failed:{type(exc).__name__}"
+                f"user_distillation_llm_request_failed:{codex_cli_failure_code(exc)}"
             ) from exc
 
     body: dict[str, Any] = {

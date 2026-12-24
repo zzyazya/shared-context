@@ -2742,6 +2742,7 @@ def test_repeated_admission_reuses_card_through_exact_existing_card_ref(
 
 def test_sync_projects_completed_receipt_and_next_engine_proposal_uses_exact_base(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     engine, repository, _runtime, llm, identity, workspace = make_engine(tmp_path)
     principal = AuthenticatedPrincipal.from_identity(identity)
@@ -2827,6 +2828,19 @@ def test_sync_projects_completed_receipt_and_next_engine_proposal_uses_exact_bas
     assert {
         item["status"] for item in replayed_sync["receipt_projections"]
     } == {"already_projected"}
+    original_project = engine.store.project_generated_receipt
+
+    def one_conflict(**kwargs):
+        if kwargs["local_resource_id"] == first_proposals[0].local_resource_id:
+            raise UserDistillationConflict("user_receipt_projection_canonical_identity_conflict")
+        return original_project(**kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine.store, "project_generated_receipt", one_conflict)
+        partial = sync._sync_generated_route("user_distillation", outbox, principal)
+        assert partial["projection_conflicts"] == 1
+        assert not partial["converged"] and not partial["retry_required"]
+        assert {item["status"] for item in partial["receipt_projections"]} == {"conflict", "already_projected"}
     for local_id, (canonical_id, revision, content_hash) in expected_bases.items():
         control = engine.store.get_card_control(local_id)
         assert control is not None

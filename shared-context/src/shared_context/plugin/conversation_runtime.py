@@ -85,6 +85,7 @@ def history_triage_retry_at(
     attempts: int,
     *,
     current: datetime | None = None,
+    reason: str = "",
 ) -> str:
     """Return the shared short exponential retry schedule for Route triage."""
 
@@ -93,6 +94,8 @@ def history_triage_retry_at(
         HISTORY_TRIAGE_MAX_RETRY_SECONDS,
         HISTORY_TRIAGE_INITIAL_RETRY_SECONDS * (2 ** min(8, attempt - 1)),
     )
+    if attempt >= 6 and history_triage_failure_code(reason).startswith("codex_cli_"):
+        delay_seconds = min(6 * 3600, 1800 * 2 ** min(4, attempt - 6))
     retry_at = (current or datetime.now(timezone.utc)) + timedelta(
         seconds=delay_seconds
     )
@@ -1536,6 +1539,46 @@ class ConversationGovernanceRuntime:
                 payload["lease_expires_at_epoch"] = expires
                 claimed.append(payload)
         return claimed
+
+    def design_extraction_counts(self, owner_user_id: str) -> dict[str, Any]:
+        """Summarize current design bindings and their retained processing receipts."""
+        with closing(self._connect(self.db_path)) as connection:
+            bindings = connection.execute(
+                """
+                SELECT binding.triage_status, COUNT(*) AS total
+                FROM consumer_bindings binding
+                JOIN adoptions adoption ON adoption.adoption_id=binding.adoption_id
+                JOIN source_catalog catalog ON catalog.source_ref_id=binding.source_ref_id
+                WHERE binding.route_scope='design_thinking' AND binding.owner_user_id=?
+                  AND adoption.is_current=1 AND binding.source_generation=catalog.source_generation
+                  AND binding.access_status='readable' AND catalog.access_status='readable'
+                GROUP BY binding.triage_status
+                """,
+                (owner_user_id,),
+            ).fetchall()
+            results = connection.execute(
+                """
+                SELECT COUNT(DISTINCT task.processing_unit_id) AS completed,
+                       COALESCE(SUM(json_array_length(receipt.payload_json, '$.resource_ids')), 0) AS notes,
+                       COALESCE(SUM(json_array_length(receipt.payload_json, '$.generated_proposal_ids')), 0) AS proposals,
+                       COALESCE(SUM(json_extract(receipt.payload_json, '$.effect_counts.WriteDesignNegativeCache')), 0) AS rejected,
+                       COALESCE(SUM(json_extract(receipt.payload_json, '$.effect_counts.RetainDesignCandidate')), 0) AS low_confidence,
+                       COALESCE(SUM(json_array_length(receipt.payload_json, '$.unbound_candidate_ids')), 0) AS unbound,
+                       COALESCE(SUM(json_array_length(receipt.payload_json, '$.unchanged_object_keys')), 0) AS unchanged
+                FROM projection_tasks task
+                JOIN consumer_bindings binding ON binding.binding_id=task.binding_id
+                JOIN adoptions adoption ON adoption.adoption_id=binding.adoption_id
+                JOIN source_catalog catalog ON catalog.source_ref_id=binding.source_ref_id
+                JOIN effect_receipts receipt ON receipt.processing_unit_id=task.processing_unit_id
+                WHERE task.route_scope='design_thinking' AND task.owner_user_id=?
+                  AND adoption.is_current=1 AND binding.source_generation=catalog.source_generation
+                  AND binding.access_status='readable' AND catalog.access_status='readable'
+                  AND task.status='completed' AND json_extract(receipt.payload_json, '$.effect')='projection_governed'
+                """,
+                (owner_user_id,),
+            ).fetchone()
+        triage = {row["triage_status"]: row["total"] for row in bindings}
+        return {"discovered": sum(triage.values()), "triage": triage, "projections": dict(results)}
 
     def due_history_triage_work(
         self,

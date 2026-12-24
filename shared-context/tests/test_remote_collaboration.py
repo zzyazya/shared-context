@@ -427,3 +427,204 @@ def test_codex_origin_active_resume_and_launch_finished_modes(
         if srv_b is not None:
             stop_server(srv_b)
         stop_server(broker)
+
+
+def test_notify_human_message_reading_card_quick_reply_and_optional_ai_escalation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from shared_context.contracts.work_intent import COLLABORATION_INBOUND_PREFIX
+    from shared_context.plugin.desktop_notifier import _card_tag, _is_reading_card
+
+    monkeypatch.setenv("SHARED_CONTEXT_MCP_SURFACE", "consumer")
+    monkeypatch.setenv("SHARED_CONTEXT_DESKTOP_POPUP", "0")
+    monkeypatch.setenv("SHARED_CONTEXT_COLLABORATION_POLL_SECONDS", "0")
+
+    fake_codex = tmp_path / "codex.exe"
+    fake_codex.write_text("fake", encoding="utf-8")
+    monkeypatch.setattr(agent_launcher, "codex_executable", lambda _env=None: str(fake_codex))
+
+    broker = start_broker(tmp_path / "team")
+    broker_url = f"http://127.0.0.1:{broker.server_port}"
+    srv_a = srv_b = None
+    try:
+        home_a = tmp_path / "home-a"
+        home_b = tmp_path / "home-b"
+        srv_a, sidecar_a, _ = _start_live_sidecar(home_a, broker_url, user_id="gz10001", display_name="张三")
+        srv_b, sidecar_b, _ = _start_live_sidecar(home_b, broker_url, user_id="gz10002", display_name="李四")
+        ws_a = tmp_path / "ws-a"
+        ws_b = tmp_path / "ws-b"
+        ws_a.mkdir()
+        ws_b.mkdir()
+        sidecar_a.state.enable_workspace(ws_a, workspace_id="proj-notify")
+        sidecar_b.state.enable_workspace(ws_b, workspace_id="proj-notify")
+        sidecar_a.team.ensure_workspace_project(
+            workspace_id="proj-notify", display_name="Proj Notify", aliases=[], repo_fingerprints=[]
+        )
+
+        # Record an active Antigravity session on A so we can verify human replies do NOT arm A's AI hook!
+        conv_a = "antigravity-conv-notify-001"
+        hook_adapter.dispatch_hook(
+            agent_name="antigravity",
+            native_hook_event="PreInvocation",
+            native_payload={
+                "invocationNum": 0,
+                "conversationId": conv_a,
+                "cwd": str(ws_a),
+                "lastUserInput": "帮我把改完的结论发给李四看下",
+            },
+            workspace_path=str(ws_a),
+            home=str(home_a),
+        )
+
+        long_conclusion = (
+            "已完成本次发布包与中央服联调修复，结论整理如下：\n\n"
+            "1. 修复了 Windows 长路径解压失败问题，改用短目录名暂存。\n"
+            "2. 中央服在 member 模式下现在可直接沿用本机 Codex CLI。\n"
+            "3. 已补充 186 条自动化用例并全部通过。\n\n"
+            + ("补充详情段落：各模块边界校验、日志审计与重启热切换均已实测通过。\n" * 16)
+        )
+        assert len(long_conclusion) > 600
+
+        monkeypatch.setattr(mcp_server, "sidecar", lambda: sidecar_a)
+        v2_server = mcp_server.build_mcp_server()
+        sent = call_mcp_tool(
+            "handoff_work_intent",
+            {
+                "action": "handoff",
+                "workspace_path": str(ws_a),
+                "intent_type": "general_intent",
+                "collaboration_mode": "notify",
+                "title": "发布与中央服改动结论同步",
+                "message": long_conclusion,
+                "confirmed_facts": ["自动化测试 186/186 通过", "真机 /doctor/llm 联调通过"],
+                "recipients": ["李四"],
+                "confirmed_by_user": True,
+            },
+            server=v2_server,
+        )
+        assert sent["status"] == "ok", sent
+        handoff_id = sent["handoff_id"]
+
+        # 1. B receives full multi-line reading card without 400-char truncation!
+        assert _wait_until(
+            lambda: len(sidecar_b.pending_collaboration_notifications()["items"]) == 1
+        )
+        card_b = sidecar_b.pending_collaboration_notifications()["items"][0]
+        notif_b = card_b["notification"]
+        assert notif_b["collaboration_mode"] == "notify"
+        assert _is_reading_card(notif_b) is True
+        assert _card_tag(card_b)[0] == "消息"
+        assert "\n" in notif_b["body_text"]
+        assert len(notif_b["body_text"]) > 600
+        assert "自动化测试 186/186 通过" in notif_b["body_text"]
+
+        # 2. Clicking "复制" on a notify card copies clean human-readable text (NO AI instruction wrapper!).
+        copied = sidecar_b.handle_collaboration_popup_action(
+            {
+                "action": "copy",
+                "event_key": card_b["event_key"],
+                "handoff_id": handoff_id,
+            },
+            dry_run=True,
+        )
+        assert copied["status"] == "ok"
+        assert copied["human_readable"] is True
+        assert "发布与中央服改动结论同步" in copied["text"]
+        assert "1. 修复了 Windows 长路径解压失败问题" in copied["text"]
+        assert COLLABORATION_INBOUND_PREFIX not in copied["text"]
+
+        # 3. B sends an inline human quick_reply (no remote_agent_interaction_enabled needed!).
+        qr = sidecar_b.handle_collaboration_popup_action(
+            {
+                "action": "quick_reply",
+                "event_key": card_b["event_key"],
+                "handoff_id": handoff_id,
+                "text": "收到！我这边测了下也很顺畅，稍后合入主干。",
+            },
+            dry_run=True,
+        )
+        assert qr["status"] == "ok", qr
+        assert sidecar_b.pending_collaboration_notifications()["items"] == []
+
+        # 4. A receives B's reply as a large reading card and A's AI Hook is NOT auto-triggered!
+        assert _wait_until(
+            lambda: len(sidecar_a.pending_collaboration_notifications()["items"]) == 1
+        )
+        card_a = sidecar_a.pending_collaboration_notifications()["items"][0]
+        notif_a = card_a["notification"]
+        assert notif_a["event_type"] == "work_intent_reply"
+        assert notif_a["execution_mode"] == "human_message"
+        assert notif_a["handoff_title"] == "发布与中央服改动结论同步"
+        assert _is_reading_card(notif_a) is True
+        assert _card_tag(card_a)[0] == "回复"
+        assert sidecar_a.collaboration.store.peek_session_injections(session_id=conv_a) == []
+        # Verify Hook dispatch on A does NOT inject anything!
+        hook_turn = hook_adapter.dispatch_hook(
+            agent_name="antigravity",
+            native_hook_event="PreInvocation",
+            native_payload={
+                "invocationNum": 0,
+                "conversationId": conv_a,
+                "cwd": str(ws_a),
+                "lastUserInput": "继续看别的问题",
+            },
+            workspace_path=str(ws_a),
+            home=str(home_a),
+        )
+        assert "injectSteps" not in hook_turn["host_output"]
+
+        # 5. A can reply right back in the same thread -> B gets another human reading card (multi-turn chat!).
+        qr_back = sidecar_a.handle_collaboration_popup_action(
+            {
+                "action": "quick_reply",
+                "event_key": card_a["event_key"],
+                "handoff_id": handoff_id,
+                "text": "好嘞，合入后说一声就行。",
+            },
+            dry_run=True,
+        )
+        assert qr_back["status"] == "ok", qr_back
+        assert _wait_until(
+            lambda: len(sidecar_b.pending_collaboration_notifications()["items"]) == 1
+        )
+        card_b2 = sidecar_b.pending_collaboration_notifications()["items"][0]
+        assert _is_reading_card(card_b2["notification"]) is True
+        assert "合入后说一声就行" in card_b2["notification"]["summary"]
+
+        # 6. B clicks "知道了" (acknowledge) -> card dismissed cleanly.
+        ack = sidecar_b.handle_collaboration_popup_action(
+            {
+                "action": "acknowledge",
+                "event_key": card_b2["event_key"],
+                "event_type": "work_intent_reply",
+                "handoff_id": handoff_id,
+            },
+            dry_run=True,
+        )
+        assert ack["status"] == "ok"
+        assert sidecar_b.pending_collaboration_notifications()["items"] == []
+
+        # 7. Optional "转给 AI" escalation on a notify card launches visible CLI with full audit prefix!
+        esc = sidecar_b.handle_collaboration_popup_action(
+            {
+                "action": "launch",
+                "event_key": card_b["event_key"],
+                "handoff_id": handoff_id,
+                "agent": "codex",
+                "mode": "interactive",
+                "workspace_path": str(ws_b),
+                "auto_reply": False,
+            },
+            dry_run=True,
+        )
+        assert esc["status"] == "ok", esc
+        assert esc["history_persisted"] is True
+        archived_prompt = Path(esc["prompt_archive_path"]).read_text(encoding="utf-8")
+        assert archived_prompt.startswith(COLLABORATION_INBOUND_PREFIX)
+        assert "发布与中央服改动结论同步" in archived_prompt
+    finally:
+        if srv_a is not None:
+            stop_server(srv_a)
+        if srv_b is not None:
+            stop_server(srv_b)
+        stop_server(broker)

@@ -33,7 +33,7 @@ from ..contracts.governance import (
     USER_OWNER_SYNC_CONTRACT,
 )
 from ..contracts.http_server import BinaryFileResponse, JsonHandler
-from ..contracts.work_intent import WORK_INTENT_MAX_BYTES
+from ..contracts.work_intent import WORK_INTENT_MAX_BYTES, format_human_readable_intent
 from ..contracts.work_media import MEDIA_DOWNLOAD_PATH, MEDIA_HANDOFF_PATH, MEDIA_TOTAL_BYTES
 from ..contracts.paths import ContextPaths
 from ..contracts.models import Identity, WorkspaceRecord
@@ -209,6 +209,7 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
         intent = snapshot.get("intent") if isinstance(snapshot.get("intent"), dict) else {}
         profile = work_handoff_service().member_profile(principal.team_id, principal.user_id)
         handoff_id = str(snapshot.get("handoff_id") or "")
+        collaboration_mode = str(intent.get("collaboration_mode") or "handoff")
         return {
             "event_type": "work_intent_handoff",
             "handoff_id": handoff_id,
@@ -218,9 +219,14 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             "sender_display_name": str(profile.get("display_name") or ""),
             "title": str(intent.get("title") or ""),
             "goal": str(intent.get("goal") or "")[:400],
+            **(
+                {"body_text": format_human_readable_intent(intent)[:12000]}
+                if collaboration_mode == "notify"
+                else {}
+            ),
             "next_action": str(intent.get("next_action") or "")[:400],
             "intent_type": str(intent.get("intent_type") or "general_intent"),
-            "collaboration_mode": str(intent.get("collaboration_mode") or "handoff"),
+            "collaboration_mode": collaboration_mode,
             "created_at": now_iso(),
         }
 
@@ -726,10 +732,12 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
                         "handoff_id": str(result.get("handoff_id") or ""),
                         "thread_id": str(result.get("thread_id") or ""),
                         "workspace_id": str(result.get("workspace_id") or ""),
+                        "handoff_title": str(result.get("handoff_title") or ""),
+                        "collaboration_mode": str(result.get("collaboration_mode") or "handoff"),
                         "author_user_id": str(result.get("author_user_id") or principal.user_id),
                         "author_display_name": str(result.get("author_display_name") or ""),
                         "summary": str(result.get("summary") or ""),
-                        "details": str(reply_payload.get("details") or "")[:4000],
+                        "details": str(reply_payload.get("details") or "")[:12000],
                         "status_hint": str(result.get("status_hint") or "replied"),
                         "execution_agent": str(reply_payload.get("execution_agent") or ""),
                         "execution_mode": str(reply_payload.get("execution_mode") or ""),

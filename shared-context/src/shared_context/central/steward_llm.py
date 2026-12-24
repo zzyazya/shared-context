@@ -126,6 +126,8 @@ def _provider_failure_kind(exc: Exception) -> str:
             else "unknown"
         )
         return f"URLError:{reason}"
+    if isinstance(exc, TimeoutError) and str(exc) == "codex_cli_queue_timeout":
+        return "codex_cli_queue_timeout"
     if isinstance(exc, (RuntimeError, TimeoutError)) and str(exc).startswith(
         "codex_cli_"
     ):
@@ -464,7 +466,7 @@ _CENTRAL_CLI_SEMAPHORE_LOCK = threading.Lock()
 _CENTRAL_CLI_SEMAPHORE: tuple[int, threading.BoundedSemaphore] | None = None
 
 
-def _central_cli_concurrency() -> int:
+def central_cli_concurrency() -> int:
     return int_env(
         "SHARED_CONTEXT_CENTRAL_CLI_CONCURRENCY",
         default=2,
@@ -475,7 +477,7 @@ def _central_cli_concurrency() -> int:
 
 def _central_cli_semaphore() -> threading.BoundedSemaphore:
     global _CENTRAL_CLI_SEMAPHORE
-    limit = _central_cli_concurrency()
+    limit = central_cli_concurrency()
     with _CENTRAL_CLI_SEMAPHORE_LOCK:
         if _CENTRAL_CLI_SEMAPHORE is None or _CENTRAL_CLI_SEMAPHORE[0] != limit:
             _CENTRAL_CLI_SEMAPHORE = (limit, threading.BoundedSemaphore(limit))
@@ -694,17 +696,19 @@ def _dispatch_central_structured_json(
     temperature: float = 0.1,
     max_completion_tokens: int | None = None,
     cache_key: str = "",
+    background: bool = False,
 ) -> dict[str, Any]:
     require_llm_configuration(config)
     model = config.model_for(tier)
     if config.api_protocol == "codex_cli":
         semaphore = _central_cli_semaphore()
         deadline = time.monotonic() + max(0.05, float(timeout))
-        acquired = semaphore.acquire(timeout=max(0.05, float(timeout)))
+        wait = central_cli_queue_seconds() if background else max(0.05, float(timeout))
+        acquired = semaphore.acquire(timeout=wait)
         if not acquired:
-            raise TimeoutError("codex_cli_timeout")
+            raise TimeoutError("codex_cli_queue_timeout")
         try:
-            remaining = deadline - time.monotonic()
+            remaining = timeout if background else deadline - time.monotonic()
             if remaining < 0.05:
                 raise TimeoutError("codex_cli_timeout")
             return invoke_codex_cli_structured_json(
@@ -832,6 +836,20 @@ def central_llm_timeout_seconds(default: float = 45.0) -> float:
         return default
 
 
+def central_cli_queue_seconds() -> int:
+    return int_env("SHARED_CONTEXT_CENTRAL_CLI_QUEUE_SECONDS", default=10, minimum=1, maximum=60)
+
+
+def central_background_timeout(config: LLMConfig, default: float) -> float:
+    if config.api_protocol != "codex_cli":
+        return central_llm_timeout_seconds(default)
+    return float(int_env(
+        "SHARED_CONTEXT_CENTRAL_CLI_TIMEOUT_SECONDS",
+        default=max(180, int(central_llm_timeout_seconds(default))),
+        minimum=10, maximum=300,
+    ))
+
+
 def llm_doctor(check_connection: bool = False, timeout: float | None = None) -> dict:
     config = load_llm_config()
     is_cli = config.api_protocol == "codex_cli"
@@ -870,6 +888,9 @@ def llm_doctor(check_connection: bool = False, timeout: float | None = None) -> 
         ),
         "model": effective_model if is_cli else config.model,
         "cli_model": config.model if is_cli else "",
+        "cli_background_timeout_seconds": central_background_timeout(config, 180) if is_cli else None,
+        "cli_queue_seconds": central_cli_queue_seconds() if is_cli else None,
+        "cli_concurrency": central_cli_concurrency() if is_cli else None,
         "key_source": config.key_source,
         "api_key_env": config.api_key_env,
         "api_key_present": config.has_api_key,
@@ -986,17 +1007,19 @@ def central_steward_json(
     completion_limit = int(max_completion_tokens)
     if completion_limit <= 0:
         raise ValueError("central_steward_completion_token_limit_required")
-    default_timeout = 120.0 if config.api_protocol == "codex_cli" else 45.0
+    background = timeout is None and task in {"classify_resources_batch", "classify_resource"}
     request_timeout = (
         timeout
         if timeout is not None
-        else central_llm_timeout_seconds(default_timeout)
+        else central_background_timeout(config, 45.0) if background
+        else central_llm_timeout_seconds()
     )
     require_llm_configuration(config)
     try:
         return _dispatch_central_structured_json(
             config=config,
             task=f"central_{task}",
+            background=background,
             schema_name=task,
             schema=central_steward_response_schema(task, payload),
             messages=central_steward_messages(task, payload),
@@ -1417,7 +1440,7 @@ def central_design_canonical_patch_json(
     request_timeout = (
         timeout
         if timeout is not None
-        else central_llm_timeout_seconds(DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS)
+        else central_background_timeout(config, DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS)
     )
     patch_system = compose_cached_system_prompt(
         _DESIGN_CANONICAL_SYSTEM_PROMPT
@@ -1445,6 +1468,7 @@ def central_design_canonical_patch_json(
         return _dispatch_central_structured_json(
             config=config,
             task="central_design_canonical_patch",
+            background=timeout is None,
             schema_name="design_canonical_incremental_patch_v1",
             schema=central_design_canonical_patch_response_schema(),
             messages=messages,
@@ -1480,7 +1504,7 @@ def central_design_canonical_json(
     request_timeout = (
         timeout
         if timeout is not None
-        else central_llm_timeout_seconds(DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS)
+        else central_background_timeout(config, DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS)
     )
     system_prompt = compose_cached_system_prompt(
         _DESIGN_CANONICAL_SYSTEM_PROMPT,
@@ -1507,6 +1531,7 @@ def central_design_canonical_json(
         return _dispatch_central_structured_json(
             config=config,
             task="central_design_canonical",
+            background=timeout is None,
             schema_name="design_canonical_decision_v1",
             schema=central_design_canonical_response_schema(payload),
             messages=messages,
@@ -1626,13 +1651,14 @@ def central_user_knowledge_json(
     request_timeout = (
         timeout
         if timeout is not None
-        else central_llm_timeout_seconds(DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS)
+        else central_background_timeout(config, DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS)
     )
     started = time.monotonic()
     try:
         result = _dispatch_central_structured_json(
             config=config,
             task="central_user_knowledge",
+            background=timeout is None,
             schema_name=USER_KNOWLEDGE_CANONICAL_CONTRACT,
             schema=central_user_knowledge_response_schema(payload),
             messages=central_user_knowledge_messages(payload),

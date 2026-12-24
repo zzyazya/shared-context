@@ -1886,6 +1886,12 @@ def test_non_empty_workspace_backfill_creates_durable_note_without_raw_transcrip
     assert saved is not None
     assert saved.revision == 1
     assert "后台异步治理" in saved.content
+    counts = route.conversation_runtime.design_extraction_counts(identity.user_id)
+    assert counts["discovered"] == 1
+    assert counts["projections"]["completed"] == counts["projections"]["notes"] == 1
+    assert counts["projections"]["proposals"] == 1
+    assert raw_secret not in json.dumps(counts)
+    assert route.conversation_runtime.design_extraction_counts("other")["discovered"] == 0
     generated_root = route.generated_assets.root / "design_thinking" / resources[0].resource_id
     assert {path.name for path in generated_root.iterdir()} == {
         "asset.json",
@@ -2013,6 +2019,9 @@ def test_design_history_triage_rejects_window_without_admission_llm(
         reason="one-off test output",
     )
     assert result["status"] == "rejected"
+    counts = route.conversation_runtime.design_extraction_counts(identity.user_id)
+    assert counts["triage"]["rejected"] == 1
+    assert counts["projections"]["completed"] == 0
     assert route.conversation_runtime.claim_projection_batch(
         route_scope="design_thinking",
         owner_user_id=identity.user_id,
@@ -2042,6 +2051,7 @@ def test_design_triage_cli_failure_visible_during_backoff(tmp_path, monkeypatch,
     def missing(**kwargs):
         expected = "triage_multi_route_history_windows.v1" if unified else "triage_design_history_windows"
         assert kwargs["task"] == expected
+        assert kwargs["timeout_seconds"] == 180
         raise RuntimeError("codex_cli_missing")
 
     for module in ("design_thinking.llm", "unified_history_triage"):
@@ -2059,6 +2069,37 @@ def test_design_triage_cli_failure_visible_during_backoff(tmp_path, monkeypatch,
     retry = route.drain_due_work(identity, workspace, state.get_policies())
     assert retry["due"]["history_triage"]["retry_reasons"] == {"other": 1}
     assert "private provider output" not in json.dumps(retry)
+
+
+def test_cli_triage_limits_batch_and_slows_repeated_failures(tmp_path, monkeypatch):
+    state, identity, workspace, route, codex_root, _ = route_fixture(tmp_path, None)
+    for index in range(3):
+        write_native_codex_turn(
+            codex_root / f"retry-{index}.jsonl", Path(workspace.root_path),
+            f"比较登录方案 {index} 的维护成本", "评审设计", now_iso(), summary="讨论架构设计。",
+        )
+    route.run_event(workspace_event(identity, workspace), identity, workspace, state.get_policies())
+    route.llm = DesignThinkingLLM()
+    monkeypatch.setenv("SHARED_CONTEXT_PLUGIN_LLM_API_PROTOCOL", "codex_cli")
+    monkeypatch.setenv("SHARED_CONTEXT_UNIFIED_HISTORY_TRIAGE", "0")
+    calls = []
+
+    def timeout(**kwargs):
+        windows = json.loads(kwargs["messages"][1]["content"])["payload"]["windows"]
+        calls.append(len(windows))
+        raise TimeoutError("codex_cli_timeout")
+
+    monkeypatch.setattr("shared_context.plugin.design_thinking.llm.invoke_codex_cli_structured_json", timeout)
+    route.drain_due_work(identity, workspace, state.get_policies())
+    assert calls == [3]
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        connection.execute("UPDATE consumer_bindings SET triage_retry_at_epoch=0, triage_attempts=19")
+    result = route.drain_due_work(identity, workspace, state.get_policies())
+    assert calls == [3, 1]
+    assert result["remaining_due"]["history_triage"]["max_attempts"] == 20
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        delay = connection.execute("SELECT MAX(triage_retry_at_epoch) - unixepoch() FROM consumer_bindings").fetchone()[0]
+    assert 21590 <= delay <= 21600
 
 
 def test_design_triage_splits_timed_out_batch_on_next_due_pass(tmp_path):

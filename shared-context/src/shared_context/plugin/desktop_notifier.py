@@ -155,15 +155,30 @@ def _windows_work_area() -> tuple[int, int, int, int]:
     return 0, 0, 1920, 1040
 
 
+def _is_reading_card(notif: dict[str, Any]) -> bool:
+    event_type = str(notif.get("event_type") or "work_intent_handoff")
+    collab_mode = str(notif.get("collaboration_mode") or "handoff")
+    exec_mode = str(notif.get("execution_mode") or "")
+    if event_type == "work_intent_handoff" and collab_mode == "notify":
+        return True
+    if event_type == "work_intent_reply" and (collab_mode == "notify" or exec_mode == "human_message"):
+        return True
+    return False
+
+
 def _card_tag(item: dict[str, Any]) -> tuple[str, str, str]:
     notif = item.get("notification") or {}
     event_type = str(notif.get("event_type") or "")
     if event_type == "work_intent_reply":
+        if _is_reading_card(notif):
+            return "回复", "#E8F8EE", "#15803D"
         return "回传", "#E8F8EE", "#15803D"
     if event_type == "reply_preview":
         return "确认回传", "#FEF3C7", "#B45309"
     mode = str(notif.get("collaboration_mode") or "handoff")
     intent_type = str(notif.get("intent_type") or "general_intent")
+    if mode == "notify":
+        return "消息", "#E6F7F5", "#0F766E"
     if mode == "quick_query":
         return "快查", "#E8F1FF", "#1D4ED8"
     if mode == "collaborate":
@@ -259,6 +274,24 @@ class _PillButton:
         if width is not None:
             self.width = width
             self.canvas.configure(width=width)
+        self._redraw()
+
+    def set_style(
+        self,
+        *,
+        fill: str | None = None,
+        hover_fill: str | None = None,
+        fg: str | None = None,
+        outline: str | None = None,
+    ) -> None:
+        if fill is not None:
+            self.fill = fill
+        if hover_fill is not None:
+            self.hover_fill = hover_fill
+        if fg is not None:
+            self.fg = fg
+        if outline is not None:
+            self.outline = outline
         self._redraw()
 
     def _redraw(self) -> None:
@@ -362,6 +395,11 @@ def _run_tk_loop(
         "workspaces": [],
         "selected_workspace": "",
         "remote_interaction_enabled": False,
+        "card_width": 390,
+        "reading_mode": False,
+        "ai_drawer_open": False,
+        "reply_placeholder": "",
+        "reply_has_placeholder": True,
         "drag_x": 0,
         "drag_y": 0,
     }
@@ -389,24 +427,37 @@ def _run_tk_loop(
 
     def post_action(payload: dict[str, Any]) -> dict[str, Any]:
         if preview_items is not None:
-            if payload.get("action") == "copy":
+            action = payload.get("action")
+            if action == "copy":
                 item = current_card() or {}
                 notif = item.get("notification") or {}
-                sample_prompt = build_inbound_collaboration_prompt(
-                    handoff_id=str(notif.get("handoff_id") or "preview-1"),
-                    sender_user_id=str(notif.get("sender_user_id") or "gz10001"),
-                    sender_display_name=str(notif.get("sender_display_name") or "张三"),
-                    workspace_label=state["selected_workspace"],
-                    collaboration_mode=str(notif.get("collaboration_mode") or "collaborate"),
-                    intent={
-                        "intent_type": notif.get("intent_type") or "general_intent",
-                        "title": notif.get("title") or "",
-                        "goal": notif.get("goal") or "",
-                    },
-                    expect_reply=bool(payload.get("auto_reply", False)),
-                )
-                copy_text_to_clipboard(sample_prompt)
-            return {"status": "ok", "preview": True, "action": payload.get("action")}
+                if _is_reading_card(notif) and not payload.get("as_ai_prompt"):
+                    title = str(notif.get("title") or notif.get("handoff_title") or "").strip()
+                    body = str(
+                        notif.get("body_text")
+                        or notif.get("details")
+                        or notif.get("summary")
+                        or notif.get("goal")
+                        or ""
+                    ).strip()
+                    plain = f"{title}\n\n{body}".strip() if title and body and not body.startswith(title) else (title or body)
+                    copy_text_to_clipboard(plain)
+                else:
+                    sample_prompt = build_inbound_collaboration_prompt(
+                        handoff_id=str(notif.get("handoff_id") or "preview-1"),
+                        sender_user_id=str(notif.get("sender_user_id") or "gz10001"),
+                        sender_display_name=str(notif.get("sender_display_name") or "张三"),
+                        workspace_label=state["selected_workspace"],
+                        collaboration_mode=str(notif.get("collaboration_mode") or "collaborate"),
+                        intent={
+                            "intent_type": notif.get("intent_type") or "general_intent",
+                            "title": notif.get("title") or "",
+                            "goal": notif.get("goal") or "",
+                        },
+                        expect_reply=bool(payload.get("auto_reply", False)),
+                    )
+                    copy_text_to_clipboard(sample_prompt)
+            return {"status": "ok", "preview": True, "action": action}
         try:
             base_url, token = _sidecar_connection(paths, sidecar_port=sidecar_port)
             return post_json(
@@ -444,13 +495,43 @@ def _run_tk_loop(
     root.attributes("-topmost", True)
     root.configure(bg=border_col)
 
-    card_width = 390
+    compact_width = 390
+    reading_width = 520
     font_sender = ("Microsoft YaHei UI", 9, "bold")
     font_tag = ("Microsoft YaHei UI", 8)
     font_title = ("Microsoft YaHei UI", 10, "bold")
+    font_title_lg = ("Microsoft YaHei UI", 11, "bold")
     font_body = ("Microsoft YaHei UI", 9)
+    font_reading = ("Microsoft YaHei UI", 9)
     font_small = ("Microsoft YaHei UI", 8)
     font_btn = ("Microsoft YaHei UI", 9, "bold")
+
+    # Configure sleek thin scrollbar style when ttk is available
+    use_ttk_scroll = False
+    try:
+        from tkinter import ttk
+
+        style = ttk.Style(root)
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+        style.configure(
+            "SC.Vertical.TScrollbar",
+            gripcount=0,
+            background="#CBD5E1",
+            darkcolor="#CBD5E1",
+            lightcolor="#CBD5E1",
+            troughcolor=surface_bg,
+            bordercolor=surface_bg,
+            arrowsize=0,
+            width=8,
+        )
+        style.map(
+            "SC.Vertical.TScrollbar",
+            background=[("active", "#94A3B8"), ("pressed", "#64748B")],
+        )
+        use_ttk_scroll = True
+    except Exception:
+        ttk = None  # type: ignore[assignment]
 
     outer = tk.Frame(root, bg=card_bg, bd=0, highlightthickness=0)
     outer.pack(fill="both", expand=True, padx=1, pady=1)
@@ -539,7 +620,7 @@ def _run_tk_loop(
 
     ws_chip.bind("<ButtonRelease-1>", show_ws_menu)
 
-    # --- Content area (frameless, clean typography just like Fig. 1) ---
+    # --- Content area (compact frameless OR large scrollable reading box) ---
     content = tk.Frame(outer, bg=card_bg, padx=16, pady=0)
     content.pack(fill="both", expand=True)
 
@@ -551,9 +632,20 @@ def _run_tk_loop(
         font=font_title,
         anchor="w",
         justify="left",
-        wraplength=card_width - 34,
+        wraplength=compact_width - 34,
     )
     title_lbl.pack(fill="x", pady=(0, 4))
+
+    subtitle_lbl = tk.Label(
+        content,
+        text="",
+        bg=card_bg,
+        fg=text_muted,
+        font=font_small,
+        anchor="w",
+        justify="left",
+        wraplength=reading_width - 36,
+    )
 
     body_lbl = tk.Label(
         content,
@@ -563,9 +655,184 @@ def _run_tk_loop(
         font=font_body,
         anchor="w",
         justify="left",
-        wraplength=card_width - 34,
+        wraplength=compact_width - 34,
     )
     body_lbl.pack(fill="x", pady=(0, 8))
+
+    # Scrollable read-only reading box shown ONLY for large human-readable cards
+    reading_border = tk.Frame(content, bg="#DFE3EA", padx=1, pady=1)
+    reading_inner = tk.Frame(reading_border, bg=surface_bg)
+    reading_inner.pack(fill="both", expand=True)
+    reading_text = tk.Text(
+        reading_inner,
+        height=9,
+        wrap="word",
+        bg=surface_bg,
+        fg="#1F2937",
+        font=font_reading,
+        bd=0,
+        highlightthickness=0,
+        padx=12,
+        pady=10,
+        spacing1=2,
+        spacing2=3,
+        spacing3=4,
+        selectbackground="#DBEAFE",
+        selectforeground="#111827",
+        cursor="xterm",
+    )
+    if use_ttk_scroll and ttk is not None:
+        reading_scroll = ttk.Scrollbar(
+            reading_inner,
+            orient="vertical",
+            command=reading_text.yview,
+            style="SC.Vertical.TScrollbar",
+        )
+    else:
+        reading_scroll = tk.Scrollbar(
+            reading_inner,
+            orient="vertical",
+            command=reading_text.yview,
+            width=10,
+            bd=0,
+        )
+    reading_text.configure(yscrollcommand=reading_scroll.set)
+    reading_text.pack(side="left", fill="both", expand=True)
+    reading_scroll.pack(side="right", fill="y", padx=(0, 2), pady=4)
+
+    def _reading_key_guard(event: Any) -> str | None:
+        # Allow copy/select-all and navigation keys; block all text mutation.
+        ctrl = bool(event.state & 0x4)
+        keysym = str(getattr(event, "keysym", "") or "")
+        if ctrl and keysym.lower() in {"c", "a"}:
+            return None
+        if keysym in {"Up", "Down", "Left", "Right", "Prior", "Next", "Home", "End", "Shift_L", "Shift_R", "Control_L", "Control_R"}:
+            return None
+        return "break"
+
+    def _reading_wheel(event: Any) -> str:
+        delta = int(getattr(event, "delta", 0) or 0)
+        if delta:
+            reading_text.yview_scroll(int(-1 * (delta / 120)), "units")
+        return "break"
+
+    reading_text.bind("<Key>", _reading_key_guard)
+    reading_text.bind("<MouseWheel>", _reading_wheel)
+
+    # Inline quick-reply bar (Fig. 1 inspired) shown ONLY for large reading cards
+    quick_reply_wrap = tk.Frame(content, bg="#D7DCE5", padx=1, pady=1)
+    quick_reply_inner = tk.Frame(quick_reply_wrap, bg=surface_bg, padx=10, pady=5)
+    quick_reply_inner.pack(fill="both", expand=True)
+    quick_reply_entry = tk.Entry(
+        quick_reply_inner,
+        bg=surface_bg,
+        fg=text_muted,
+        insertbackground=text_primary,
+        font=font_body,
+        bd=0,
+        highlightthickness=0,
+    )
+    quick_reply_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+    def _get_quick_reply_text() -> str:
+        if state["reply_has_placeholder"]:
+            return ""
+        return quick_reply_entry.get().strip()
+
+    def _sync_quick_reply_button(*_args: Any) -> None:
+        has_text = bool(_get_quick_reply_text())
+        if has_text:
+            quick_reply_send_btn.set_style(
+                fill=accent_fill,
+                hover_fill=accent_hover,
+                fg="#FFFFFF",
+                outline=accent_fill,
+            )
+        else:
+            quick_reply_send_btn.set_style(
+                fill="#ECEEF2",
+                hover_fill="#E2E5EC",
+                fg=text_muted,
+                outline="#DFE3EA",
+            )
+
+    def _reset_quick_reply_input(placeholder: str) -> None:
+        state["reply_placeholder"] = placeholder
+        state["reply_has_placeholder"] = True
+        quick_reply_entry.delete(0, "end")
+        quick_reply_entry.insert(0, placeholder)
+        quick_reply_entry.configure(fg="#9CA3AF")
+        quick_reply_wrap.configure(bg="#D7DCE5")
+        _sync_quick_reply_button()
+
+    def _on_reply_focus_in(_event: Any) -> None:
+        quick_reply_wrap.configure(bg="#94A3B8")
+        if state["reply_has_placeholder"]:
+            state["reply_has_placeholder"] = False
+            quick_reply_entry.delete(0, "end")
+            quick_reply_entry.configure(fg=text_primary)
+        _sync_quick_reply_button()
+
+    def _on_reply_focus_out(_event: Any) -> None:
+        quick_reply_wrap.configure(bg="#D7DCE5")
+        if not quick_reply_entry.get().strip():
+            _reset_quick_reply_input(state["reply_placeholder"])
+        else:
+            _sync_quick_reply_button()
+
+    quick_reply_entry.bind("<FocusIn>", _on_reply_focus_in)
+    quick_reply_entry.bind("<FocusOut>", _on_reply_focus_out)
+    quick_reply_entry.bind("<KeyRelease>", _sync_quick_reply_button)
+
+    def on_quick_reply(_event: Any = None) -> None:
+        item = current_card()
+        if item is None:
+            return
+        text = _get_quick_reply_text()
+        if not text:
+            quick_reply_entry.focus_set()
+            return
+        notif = item.get("notification") or {}
+        res = post_action(
+            {
+                "action": "quick_reply",
+                "event_key": item.get("event_key", ""),
+                "handoff_id": notif.get("handoff_id", ""),
+                "text": text,
+            }
+        )
+        if res.get("status") == "ok":
+            if res.get("preview"):
+                _reset_quick_reply_input(state["reply_placeholder"])
+                set_notice(f"预览模式：已发送快捷回复「{text[:24]}」", "#15803D")
+            else:
+                set_notice("已发送回复", "#15803D")
+                root.after(700, remove_current_card)
+        else:
+            set_notice(f"回复失败：{res.get('reason', 'error')}", "#DC2626")
+
+    quick_reply_entry.bind("<Return>", on_quick_reply)
+    quick_reply_send_btn = _PillButton(
+        quick_reply_inner,
+        tk=tk,
+        text="回复",
+        command=on_quick_reply,
+        bg_parent=surface_bg,
+        fill="#ECEEF2",
+        hover_fill="#E2E5EC",
+        fg=text_muted,
+        outline="#DFE3EA",
+        width=52,
+        height=24,
+        radius=6,
+        font=font_small,
+    )
+    quick_reply_send_btn.pack(side="right")
+
+    # Subtle expandable AI drawer (ONLY for large reading cards when user clicks 转给 AI)
+    ai_drawer = tk.Frame(content, bg="#EEF1F6", padx=10, pady=7)
+    drawer_seg_frame = tk.Frame(ai_drawer, bg="#E2E6EE", padx=2, pady=2)
+    drawer_seg_frame.pack(side="left")
 
     # Editable box shown ONLY for reply_preview card
     edit_box = tk.Text(
@@ -591,52 +858,54 @@ def _run_tk_loop(
         font=font_small,
         anchor="w",
         justify="left",
-        wraplength=card_width - 34,
+        wraplength=compact_width - 34,
     )
 
-    # --- Bottom control bar (clean segmented agent pill + reply checkbox + copy + primary) ---
+    # --- Bottom control bar ---
     footer = tk.Frame(outer, bg=card_bg, padx=14, pady=11)
     footer.pack(fill="x")
 
-    # Left: segmented agent selector pill
+    # Left (compact mode): segmented agent selector pill
     seg_frame = tk.Frame(footer, bg=track_bg, padx=2, pady=2)
     seg_frame.pack(side="left")
 
-    seg_buttons: list[tuple[str, Any]] = []
+    seg_buttons: list[tuple[str, Any, str]] = []
 
     def select_agent(agent_id: str) -> None:
         state["selected_agent"] = agent_id
         refresh_agent_pills()
 
     def refresh_agent_pills() -> None:
-        for aid, lbl in seg_buttons:
+        for aid, lbl, inactive_bg in seg_buttons:
             active = aid == state["selected_agent"]
             lbl.configure(
-                bg=surface_bg if active else track_bg,
+                bg=surface_bg if active else inactive_bg,
                 fg=text_primary if active else text_muted,
                 font=("Microsoft YaHei UI", 8, "bold") if active else font_small,
             )
 
     def rebuild_agent_pills() -> None:
-        for child in seg_frame.winfo_children():
-            child.destroy()
+        for parent_frame in (seg_frame, drawer_seg_frame):
+            for child in parent_frame.winfo_children():
+                child.destroy()
         seg_buttons.clear()
-        for entry in state["agents"]:
-            aid = str(entry.get("agent") or "")
-            label = str(entry.get("label") or aid)
-            lbl = tk.Label(
-                seg_frame,
-                text=label,
-                bg=track_bg,
-                fg=text_muted,
-                font=font_small,
-                padx=9,
-                pady=4,
-                cursor="hand2",
-            )
-            lbl.pack(side="left")
-            lbl.bind("<ButtonRelease-1>", lambda _e, a=aid: select_agent(a))
-            seg_buttons.append((aid, lbl))
+        for parent_frame, inactive_bg in ((seg_frame, track_bg), (drawer_seg_frame, "#E2E6EE")):
+            for entry in state["agents"]:
+                aid = str(entry.get("agent") or "")
+                label = str(entry.get("label") or aid)
+                lbl = tk.Label(
+                    parent_frame,
+                    text=label,
+                    bg=inactive_bg,
+                    fg=text_muted,
+                    font=font_small,
+                    padx=9,
+                    pady=4,
+                    cursor="hand2",
+                )
+                lbl.pack(side="left")
+                lbl.bind("<ButtonRelease-1>", lambda _e, a=aid: select_agent(a))
+                seg_buttons.append((aid, lbl, inactive_bg))
         refresh_agent_pills()
 
     # Compact reply toggle right next to agent switcher
@@ -655,6 +924,50 @@ def _run_tk_loop(
         cursor="hand2",
     )
     reply_chk.pack(side="left", padx=(8, 0))
+
+    drawer_reply_chk = tk.Checkbutton(
+        ai_drawer,
+        text="回传",
+        variable=auto_reply_var,
+        bg="#EEF1F6",
+        activebackground="#EEF1F6",
+        fg=text_secondary,
+        selectcolor=surface_bg,
+        font=font_small,
+        bd=0,
+        highlightthickness=0,
+        cursor="hand2",
+    )
+    drawer_reply_chk.pack(side="left", padx=(8, 0))
+
+    # Left (reading mode): subtle 转给 AI toggle
+    escalate_lbl = tk.Label(
+        footer,
+        text="转给 AI ▾",
+        bg=card_bg,
+        fg=text_muted,
+        font=font_small,
+        padx=4,
+        pady=4,
+        cursor="hand2",
+    )
+    escalate_lbl.bind("<Enter>", lambda _e: escalate_lbl.configure(fg=text_primary))
+    escalate_lbl.bind("<Leave>", lambda _e: escalate_lbl.configure(fg=text_muted))
+
+    def toggle_ai_drawer(_event: Any = None) -> None:
+        state["ai_drawer_open"] = not state["ai_drawer_open"]
+        if state["ai_drawer_open"]:
+            escalate_lbl.configure(text="收起 AI ▴")
+            if not ai_drawer.winfo_ismapped():
+                ai_drawer.pack(fill="x", pady=(0, 6))
+        else:
+            escalate_lbl.configure(text="转给 AI ▾")
+            if ai_drawer.winfo_ismapped():
+                ai_drawer.pack_forget()
+        root.update_idletasks()
+        position_bottom_right()
+
+    escalate_lbl.bind("<ButtonRelease-1>", toggle_ai_drawer)
 
     # Right: Primary rounded button + Copy subtle rounded button
     def current_card() -> dict[str, Any] | None:
@@ -712,12 +1025,86 @@ def _run_tk_loop(
         else:
             set_notice(f"复制失败：{res.get('reason', 'error')}", "#DC2626")
 
+    def on_escalate_to_ai() -> None:
+        item = current_card()
+        if item is None:
+            return
+        notif = item.get("notification") or {}
+        event_type = str(notif.get("event_type") or "work_intent_handoff")
+        if event_type == "work_intent_reply":
+            res = post_action(
+                {
+                    "action": "continue_reply",
+                    "event_key": item.get("event_key", ""),
+                    "handoff_id": notif.get("handoff_id", ""),
+                    "reply_id": notif.get("reply_id", ""),
+                    "agent": state["selected_agent"],
+                    "workspace_path": state["selected_workspace"],
+                    "force_launch": True,
+                }
+            )
+        else:
+            res = post_action(
+                {
+                    "action": "launch",
+                    "event_key": item.get("event_key", ""),
+                    "handoff_id": notif.get("handoff_id", ""),
+                    "agent": state["selected_agent"],
+                    "mode": "interactive",
+                    "workspace_path": state["selected_workspace"],
+                    "auto_reply": bool(auto_reply_var.get()),
+                }
+            )
+        if res.get("status") == "ok":
+            if res.get("preview"):
+                set_notice(f"预览模式：已转交 {state['selected_agent']} 启动可见终端", "#15803D")
+            else:
+                remove_current_card()
+        elif res.get("status") == "fallback_clipboard":
+            set_notice("已复制指令并唤起桌面端", "#15803D")
+            root.after(1400, remove_current_card)
+        elif res.get("status") == "forbidden":
+            set_notice("未开启远程 CLI 交互权限，请先开启或取消勾选「回传」", "#B45309")
+        else:
+            set_notice(f"启动失败：{res.get('reason', 'error')}", "#DC2626")
+
+    drawer_launch_btn = _PillButton(
+        ai_drawer,
+        tk=tk,
+        text="启动 AI",
+        command=on_escalate_to_ai,
+        bg_parent="#EEF1F6",
+        fill=accent_fill,
+        hover_fill=accent_hover,
+        fg="#FFFFFF",
+        width=68,
+        height=26,
+        radius=6,
+        font=font_small,
+    )
+    drawer_launch_btn.pack(side="right")
+
     def on_primary() -> None:
         item = current_card()
         if item is None:
             return
         notif = item.get("notification") or {}
         event_type = str(notif.get("event_type") or "work_intent_handoff")
+
+        if _is_reading_card(notif):
+            res = post_action(
+                {
+                    "action": "acknowledge",
+                    "event_key": item.get("event_key", ""),
+                    "event_type": event_type,
+                    "handoff_id": notif.get("handoff_id", ""),
+                }
+            )
+            if res.get("status") == "ok":
+                remove_current_card()
+            else:
+                set_notice(f"操作失败：{res.get('reason', 'error')}", "#DC2626")
+            return
 
         if event_type == "reply_preview":
             edited = edit_box.get("1.0", "end").strip()
@@ -835,8 +1222,11 @@ def _run_tk_loop(
 
     def position_bottom_right() -> None:
         _left, _top, right, bottom = _windows_work_area()
-        w = card_width
-        h = max(168, min(320, root.winfo_reqheight()))
+        w = int(state["card_width"])
+        if state["reading_mode"]:
+            h = max(300, min(560, root.winfo_reqheight()))
+        else:
+            h = max(168, min(320, root.winfo_reqheight()))
         x = right - w - 16
         y = bottom - h - 16
         root.geometry(f"{w}x{h}+{x}+{y}")
@@ -847,6 +1237,12 @@ def _run_tk_loop(
             return cleaned
         return cleaned[: limit - 1].rstrip() + "…"
 
+    def estimate_reading_lines(text: str) -> int:
+        total = 0
+        for line in str(text or "").splitlines() or [""]:
+            total += max(1, (len(line) + 33) // 34)
+        return max(5, min(14, total + 1))
+
     def render_card() -> None:
         item = current_card()
         if item is None:
@@ -854,6 +1250,20 @@ def _run_tk_loop(
             return
         notif = item.get("notification") or {}
         event_type = str(notif.get("event_type") or "work_intent_handoff")
+        reading_mode = _is_reading_card(notif)
+        state["reading_mode"] = reading_mode
+        state["card_width"] = reading_width if reading_mode else compact_width
+        state["ai_drawer_open"] = False
+
+        wrap_w = state["card_width"] - 36
+        title_lbl.configure(
+            font=font_title_lg if reading_mode else font_title,
+            wraplength=wrap_w,
+        )
+        subtitle_lbl.configure(wraplength=wrap_w)
+        body_lbl.configure(wraplength=wrap_w)
+        notice_lbl.configure(wraplength=wrap_w)
+
         tag_text, tag_bg, tag_fg = _card_tag(item)
         tag_lbl.configure(text=tag_text, bg=tag_bg, fg=tag_fg)
 
@@ -887,33 +1297,68 @@ def _run_tk_loop(
         rebuild_agent_pills()
         set_notice("")
 
-        if event_type == "reply_preview":
+        # Reset conditional sections cleanly before packing active card layout
+        for w in (subtitle_lbl, body_lbl, reading_border, quick_reply_wrap, ai_drawer, edit_box):
+            if w.winfo_ismapped():
+                w.pack_forget()
+        for w in (seg_frame, reply_chk, escalate_lbl):
+            if w.winfo_ismapped():
+                w.pack_forget()
+        escalate_lbl.configure(text="转给 AI ▾")
+
+        if reading_mode:
+            if event_type == "work_intent_reply":
+                sender = str(notif.get("author_display_name") or notif.get("author_user_id") or "同事")
+                sender_lbl.configure(text=sender)
+                parent_title = str(notif.get("handoff_title") or "").strip()
+                title_lbl.configure(text=f"{sender} 回复了消息")
+                if parent_title:
+                    subtitle_lbl.configure(text=f"关于：{parent_title}")
+                    subtitle_lbl.pack(fill="x", pady=(0, 6))
+                full_body = str(notif.get("details") or notif.get("summary") or "").strip()
+                if drawer_reply_chk.winfo_ismapped():
+                    drawer_reply_chk.pack_forget()
+                drawer_launch_btn.set_text("续接 AI", width=68)
+            else:
+                sender = str(notif.get("sender_display_name") or notif.get("sender_user_id") or "同事")
+                sender_lbl.configure(text=sender)
+                title_lbl.configure(text=str(notif.get("title") or "收到一条消息"))
+                full_body = str(
+                    notif.get("body_text")
+                    or notif.get("goal")
+                    or notif.get("next_action")
+                    or ""
+                ).strip()
+                auto_reply_var.set(False)
+                if not drawer_reply_chk.winfo_ismapped():
+                    drawer_reply_chk.pack(side="left", padx=(8, 0))
+                drawer_launch_btn.set_text("启动 AI", width=68)
+
+            reading_text.configure(height=estimate_reading_lines(full_body))
+            reading_text.delete("1.0", "end")
+            reading_text.insert("1.0", full_body)
+            reading_text.yview_moveto(0.0)
+            reading_border.pack(fill="both", expand=True, pady=(2, 8))
+
+            _reset_quick_reply_input(f"回复 {sender}…")
+            quick_reply_wrap.pack(fill="x", pady=(0, 6))
+
+            escalate_lbl.pack(side="left")
+            primary_btn.set_text("知道了", width=72)
+        elif event_type == "reply_preview":
             sender_lbl.configure(text="回传确认")
             title_lbl.configure(text="确认发送给发起人的结论")
-            if body_lbl.winfo_ismapped():
-                body_lbl.pack_forget()
-            if not edit_box.winfo_ismapped():
-                edit_box.pack(fill="x", pady=(0, 6))
+            edit_box.pack(fill="x", pady=(0, 6))
             edit_box.delete("1.0", "end")
             edit_box.insert("1.0", str(notif.get("draft_reply") or ""))
-            if seg_frame.winfo_ismapped():
-                seg_frame.pack_forget()
-            if reply_chk.winfo_ismapped():
-                reply_chk.pack_forget()
             primary_btn.set_text("发送", width=64)
         elif event_type == "work_intent_reply":
-            if edit_box.winfo_ismapped():
-                edit_box.pack_forget()
-            if not body_lbl.winfo_ismapped():
-                body_lbl.pack(fill="x", pady=(0, 8))
+            body_lbl.pack(fill="x", pady=(0, 8))
             author = str(notif.get("author_display_name") or notif.get("author_user_id") or "同事")
             sender_lbl.configure(text=author)
             title_lbl.configure(text=str(notif.get("handoff_title") or "收到协作回传"))
             body_lbl.configure(text=truncate_summary(str(notif.get("summary") or notif.get("details") or "")))
-            if not seg_frame.winfo_ismapped():
-                seg_frame.pack(side="left")
-            if reply_chk.winfo_ismapped():
-                reply_chk.pack_forget()
+            seg_frame.pack(side="left")
             origin = notif.get("origin_session") or {}
             origin_agent = str(origin.get("agent") or "")
             origin_sid = str(origin.get("session_id") or "")
@@ -925,19 +1370,14 @@ def _run_tk_loop(
             else:
                 primary_btn.set_text("继续", width=64)
         else:
-            if edit_box.winfo_ismapped():
-                edit_box.pack_forget()
-            if not body_lbl.winfo_ismapped():
-                body_lbl.pack(fill="x", pady=(0, 8))
+            body_lbl.pack(fill="x", pady=(0, 8))
             sender = str(notif.get("sender_display_name") or notif.get("sender_user_id") or "同事")
             sender_lbl.configure(text=sender)
             title_lbl.configure(text=str(notif.get("title") or "收到一条协作"))
             summary = str(notif.get("goal") or notif.get("next_action") or "").strip()
             body_lbl.configure(text=truncate_summary(summary))
-            if not seg_frame.winfo_ismapped():
-                seg_frame.pack(side="left")
-            if not reply_chk.winfo_ismapped():
-                reply_chk.pack(side="left", padx=(8, 0))
+            seg_frame.pack(side="left")
+            reply_chk.pack(side="left", padx=(8, 0))
             collab_mode = str(notif.get("collaboration_mode") or "handoff")
             auto_reply_var.set(collab_mode in {"quick_query", "collaborate"})
             has_thread_session = bool(notif.get("local_thread_session_id"))
@@ -998,7 +1438,55 @@ def main(argv: list[str] | None = None) -> int:
     if args.preview:
         preview_items = [
             {
-                "event_key": "preview-handoff-1",
+                "event_key": "preview-notify-1",
+                "notification": {
+                    "event_type": "work_intent_handoff",
+                    "handoff_id": "work-handoff_preview_notify",
+                    "thread_id": "work-handoff_preview_notify",
+                    "workspace_id": "shared-context",
+                    "sender_user_id": "gz10001",
+                    "sender_display_name": "张三",
+                    "title": "中央服 CLI 模式改造结论同步",
+                    "goal": "已完成本机中央服 LLM 配置改造，现已沿用 member.env 中的 Codex CLI / 个人 API 配置，无需重启即可热切换。",
+                    "body_text": (
+                        "已完成本机中央服 LLM 配置改造，核心结论如下：\n\n"
+                        "1. 中央服 6 条结构化治理与归并链路均已支持 codex_cli 与 responses / chat_completions，直接沿用你在 Unity 设置里的个人模式。\n"
+                        "2. Windows 后台启动 Broker 时会自动透传 SHARED_CONTEXT_CODEX_CLI_HINT，避免脱离控制台进程找不到 codex.exe。\n"
+                        "3. 已内置并发限制（默认最多 2 个 CLI 子进程），防止后台治理并发打满本机资源。\n\n"
+                        "要点：\n"
+                        "• 自动化测试 186/186 全部通过\n"
+                        "• 真机 /doctor/llm 实测通过（gpt-6.3-astra-youdao-hc，耗时 ~10.8s）\n"
+                        "• 后续你在 Unity 里切回 DeepSeek / 个人 API 时中央服会立刻跟随生效\n\n"
+                        "注意：如果你这边联调时遇到任何异常，直接在下方回复我即可。"
+                    ),
+                    "intent_type": "general_intent",
+                    "collaboration_mode": "notify",
+                },
+            },
+            {
+                "event_key": "preview-human-reply-2",
+                "notification": {
+                    "event_type": "work_intent_reply",
+                    "reply_id": "work-reply_preview_human",
+                    "handoff_id": "work-handoff_preview_notify",
+                    "thread_id": "work-handoff_preview_notify",
+                    "workspace_id": "shared-context",
+                    "author_user_id": "gz10002",
+                    "author_display_name": "李四",
+                    "handoff_title": "中央服 CLI 模式改造结论同步",
+                    "collaboration_mode": "notify",
+                    "execution_mode": "human_message",
+                    "summary": "收到，我这边验证了一下拉起和回传都很稳，不过想确认一下 Windows 10 环境下圆角边框会不会报错？",
+                    "details": (
+                        "收到，我这边刚在测试机验证了一下，整体非常顺畅！\n\n"
+                        "有两点想顺便确认一下：\n"
+                        "• Windows 10 环境没有 DWM 圆角 API，会不会降级正常显示？\n"
+                        "• 后面要不要再加一个「全部已读」？"
+                    ),
+                },
+            },
+            {
+                "event_key": "preview-handoff-3",
                 "notification": {
                     "event_type": "work_intent_handoff",
                     "handoff_id": "work-handoff_preview01",
@@ -1010,21 +1498,6 @@ def main(argv: list[str] | None = None) -> int:
                     "goal": "确认当前工程下的本地服务端口和日志是否存在报错，查清后把结论回传给我继续定位。",
                     "intent_type": "general_intent",
                     "collaboration_mode": "collaborate",
-                },
-            },
-            {
-                "event_key": "preview-reply-2",
-                "notification": {
-                    "event_type": "work_intent_reply",
-                    "reply_id": "work-reply_preview02",
-                    "handoff_id": "work-handoff_preview01",
-                    "thread_id": "work-handoff_preview01",
-                    "workspace_id": "shared-context",
-                    "author_user_id": "gz10002",
-                    "author_display_name": "李四",
-                    "handoff_title": "请帮我查一下本机联调配置并确认状态",
-                    "summary": "已排查：本机 18765 端口被旧进程占用，重启后健康检查已恢复正常。",
-                    "origin_session": {"agent": "codex", "session_id": "11111111-2222-3333-4444-555555555555"},
                 },
             },
         ]
