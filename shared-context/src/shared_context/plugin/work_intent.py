@@ -301,7 +301,10 @@ class WorkIntentService:
                     payload, owner_user_id=owner_user_id, workspace_id=row["workspace_id"],
                 )
             if not payload["next_action"]:
-                raise ValueError("work_intent_next_action_required")
+                if payload.get("intent_type") == "general_intent" and payload.get("goal"):
+                    payload["next_action"] = str(payload["goal"])[:1600]
+                else:
+                    raise ValueError("work_intent_next_action_required")
             handoff_id = stable_id(
                 "work-handoff",
                 f"{intent_id}:{current_revision}:{command_id}",
@@ -505,11 +508,14 @@ class WorkIntentService:
             "status_value": status,
             "revision": revision,
             "next_action": payload.get("next_action", ""),
+            "collaboration_mode": payload.get("collaboration_mode", "handoff"),
             "open_questions": payload.get("open_questions", []),
             "acceptance_criteria": payload.get("acceptance_criteria", []),
             "created_at": created_at,
             "updated_at": updated_at,
         }
+        if payload.get("thread_id"):
+            value["thread_id"] = payload["thread_id"]
         if not brief:
             value["intent"] = payload
         return value

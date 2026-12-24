@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .agent_identity import canonical_agent_name
 from .contracts.llm_transport import is_internal_llm_call
+from .contracts.paths import ContextPaths
 from .conversation_hook_transport import (
     conversation_hook_observation,
     forward_conversation_hook,
@@ -20,6 +21,7 @@ from .hook_wire import (
     canonical_hook_event,
     hook_lifecycle,
 )
+from .plugin.collaboration_state import CollaborationLocalStore
 
 
 LOCAL_SEMANTIC_ADMISSION_CONTRACT = (
@@ -153,6 +155,12 @@ def dispatch_hook(
             "semantic_hint": "none",
         }
     runtime_home = shared_context_home(home)
+    _record_hook_session_anchor(
+        runtime_home=runtime_home,
+        agent=agent,
+        native_payload=native_payload,
+        workspace_path=workspace_path,
+    )
     if agent == "antigravity" and canonical_hook_event(native_hook_event) == "preinvocation":
         host_output, admission_state, admission_reason = antigravity_pre_invocation(
             native_payload, workspace_path, runtime_home,
@@ -175,6 +183,15 @@ def dispatch_hook(
             admission_state=admission_state,
             semantic_hint=semantic_hint,
         )
+        if canonical_hook_event(native_hook_event) == "userpromptsubmit":
+            host_output = _attach_pending_collaboration_context(
+                runtime_home=runtime_home,
+                agent=agent,
+                native_hook_event=native_hook_event,
+                native_payload=native_payload,
+                workspace_path=workspace_path,
+                host_output=host_output,
+            )
     observation_result = "not_applicable"
     observation = conversation_hook_observation(
         agent, native_hook_event, native_payload, workspace_path,
@@ -215,6 +232,82 @@ def dispatch_hook(
     }
 
 
+def _extract_hook_session_fields(
+    payload: dict[str, object],
+    workspace_path: str,
+) -> tuple[str, str, str]:
+    session_id = ""
+    for key in ("conversationId", "session_id", "sessionId", "thread_id", "threadId"):
+        raw = payload.get(key)
+        if isinstance(raw, str) and valid_native_id(raw):
+            session_id = raw.strip()
+            break
+    ws = workspace_path or (payload.get("cwd") if isinstance(payload.get("cwd"), str) else "")
+    transcript = ""
+    for key in ("transcriptPath", "transcript_path", "agent_transcript_path"):
+        raw = payload.get(key)
+        if isinstance(raw, str) and raw.strip():
+            transcript = raw.strip()
+            break
+    return session_id, str(ws or "").strip(), transcript
+
+
+def _record_hook_session_anchor(
+    *,
+    runtime_home: str,
+    agent: str,
+    native_payload: dict[str, object],
+    workspace_path: str,
+) -> None:
+    session_id, ws, transcript = _extract_hook_session_fields(native_payload, workspace_path)
+    if not session_id:
+        return
+    try:
+        CollaborationLocalStore(ContextPaths(Path(runtime_home))).record_active_session(
+            agent=agent,
+            session_id=session_id,
+            workspace_path=ws,
+            transcript_path=transcript,
+        )
+    except Exception:
+        return
+
+
+def _attach_pending_collaboration_context(
+    *,
+    runtime_home: str,
+    agent: str,
+    native_hook_event: str,
+    native_payload: dict[str, object],
+    workspace_path: str,
+    host_output: dict[str, object],
+) -> dict[str, object]:
+    session_id, ws, _ = _extract_hook_session_fields(native_payload, workspace_path)
+    if not session_id and not ws:
+        return host_output
+    try:
+        claimed = CollaborationLocalStore(ContextPaths(Path(runtime_home))).claim_session_injections(
+            agent=agent,
+            session_id=session_id,
+            workspace_path=ws,
+        )
+    except Exception:
+        return host_output
+    if not claimed:
+        return host_output
+    reply_block = "\n\n".join(str(item.get("prompt_text") or "").strip() for item in claimed if item.get("prompt_text"))
+    if not reply_block:
+        return host_output
+    updated = dict(host_output)
+    updated.setdefault("continue", True)
+    hook_out = dict(updated.get("hookSpecificOutput") or {}) if isinstance(updated.get("hookSpecificOutput"), dict) else {}
+    existing_ctx = str(hook_out.get("additionalContext") or "").strip()
+    hook_out["hookEventName"] = str(hook_out.get("hookEventName") or native_hook_event)
+    hook_out["additionalContext"] = (f"{existing_ctx}\n\n{reply_block}" if existing_ctx else reply_block)
+    updated["hookSpecificOutput"] = hook_out
+    return updated
+
+
 def antigravity_pre_invocation(
     payload: dict[str, object], workspace_path: str, home: str,
 ) -> tuple[dict[str, object], str, str]:
@@ -232,6 +325,18 @@ def antigravity_pre_invocation(
     ):
         return {}, "cold", "antigravity_pre_invocation_not_admitted"
 
+    # Check for pending cross-endpoint collaboration replies bound to this exact conversation
+    # (works on Turn 1 as well as Turn 2+ even after the one-time admission instruction was claimed).
+    injected_steps: list[dict[str, object]] = []
+    try:
+        claimed_replies = CollaborationLocalStore(ContextPaths(Path(home))).claim_session_injections(
+            agent="antigravity",
+            session_id=str(conversation),
+            workspace_path=workspace,
+        )
+    except Exception:
+        claimed_replies = []
+
     admission = classify_hook(
         agent_name="antigravity",
         native_hook_event="PreInvocation",
@@ -239,15 +344,23 @@ def antigravity_pre_invocation(
         workspace_path=workspace,
         home=home,
     )
-    if admission.state == "paused":
-        return {}, admission.state, admission.reason
-    if not claim_conversation_instruction(home, admission.window_key, ANTIGRAVITY_INSTRUCTION_REVISION):
+    if admission.state != "paused" and claim_conversation_instruction(
+        home, admission.window_key, ANTIGRAVITY_INSTRUCTION_REVISION
+    ):
+        injected_steps.append({"systemMessage": {"systemMessage": ANTIGRAVITY_INSTRUCTION}})
+    for item in claimed_replies:
+        reply_text = str(item.get("prompt_text") or "").strip()
+        if reply_text:
+            injected_steps.append({"systemMessage": {"systemMessage": reply_text}})
+    if not injected_steps:
+        if admission.state == "paused":
+            return {}, admission.state, admission.reason
         return {}, admission.state, "antigravity_instruction_not_claimed"
-    return {
-        "injectSteps": [{
-            "systemMessage": {"systemMessage": ANTIGRAVITY_INSTRUCTION},
-        }],
-    }, admission.state, admission.reason
+    return (
+        {"injectSteps": injected_steps},
+        admission.state,
+        "collaboration_reply_injected" if claimed_replies else admission.reason,
+    )
 
 
 def shared_context_home(explicit_home: str = "") -> str:

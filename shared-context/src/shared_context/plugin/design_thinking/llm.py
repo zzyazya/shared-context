@@ -8,6 +8,7 @@ from urllib import request
 from urllib.error import HTTPError, URLError
 
 from ...contracts.llm_transport import (
+    codex_cli_failure_code,
     compact_json,
     compose_cached_system_prompt,
     invoke_codex_cli_structured_json,
@@ -643,7 +644,7 @@ def request_design_json(
             ) from exc
         except Exception as exc:
             raise DesignThinkingLLMError(
-                f"design_llm_request_failed:{type(exc).__name__}"
+                f"design_llm_request_failed:{codex_cli_failure_code(exc)}"
             ) from exc
 
     body: dict[str, Any] = {

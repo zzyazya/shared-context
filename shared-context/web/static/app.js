@@ -23,6 +23,7 @@ const intentTypes = {
   experience_optimization: { label: '体验优化', icon: 'methods', problem: '当前体验', goal: '优化目标' },
   new_feature_design: { label: '新功能设计', icon: 'designs', problem: '用户需求', goal: '目标玩法' },
   feasibility_validation: { label: '可行性验证', icon: 'lens', problem: '待验证问题', goal: '验证目标' },
+  general_intent: { label: '跨端协作', icon: 'feedback', problem: '协作背景', goal: '协作诉求' },
 }
 const feedbackFilters = { all: '全部', unread: '未读', ...Object.fromEntries(Object.entries(intentTypes).map(([key, info]) => [key, info.label])) }
 const materialLabels = { image: '图片', video: '视频', document: '网页' }

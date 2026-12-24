@@ -3,7 +3,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -36,6 +35,9 @@ from .utils import now_iso
 INTERNAL_LLM_CALL_ENV = "SHARED_CONTEXT_INTERNAL_LLM_CALL"
 INTERNAL_LLM_PROMPT_MARKER = "[shared-context-internal-llm]"
 CLI_SANDBOX_DIRNAME = "cli-sandbox"
+_DESKTOP_CODEX_LOCK = threading.Lock()
+_desktop_codex_path = ""
+_desktop_codex_retry_at = 0.0
 
 
 def is_internal_llm_call(env: Mapping[str, str] | None = None) -> bool:
@@ -648,6 +650,9 @@ def codex_executable(env: Mapping[str, str] | None = None) -> str:
     configured = source.get("SHARED_CONTEXT_CODEX_CLI_BIN", "").strip()
     if configured:
         return configured
+    hint = Path(source.get("SHARED_CONTEXT_CODEX_CLI_HINT", ""))
+    if hint.is_absolute() and hint.is_file():
+        return str(hint)
     if os.name != "nt":
         return shutil.which("codex", path=source.get("PATH")) or "codex"
     for directory in source.get("PATH", "").split(os.pathsep):
@@ -661,19 +666,18 @@ def codex_executable(env: Mapping[str, str] | None = None) -> str:
             if executable.is_file():
                 return str(executable)
     desktop = _desktop_codex()
-    if desktop and not Path(desktop).is_file():
-        _desktop_codex.cache_clear()
-        desktop = _desktop_codex()
     if desktop:
         return desktop
     fixed_paths = [
         Path.home() / "AppData/Local/Microsoft/WindowsApps/codex.exe",
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft/WindowsApps/codex.exe",
+        Path(source.get("LOCALAPPDATA", "")) / "Microsoft/WindowsApps/codex.exe",
     ]
     for path in fixed_paths:
-        if path.is_file():
+        if path.is_absolute() and path.is_file():
             return str(path)
-    appx_root = Path(os.environ.get("ProgramFiles", r"C:/Program Files")) / "WindowsApps"
+    appx_root = Path(source.get("ProgramFiles", r"C:/Program Files")) / "WindowsApps"
+    if not appx_root.is_absolute():
+        return ""
     try:
         candidates = sorted(
             appx_root.glob("OpenAI.Codex_*/app/resources/codex.exe"),
@@ -685,8 +689,19 @@ def codex_executable(env: Mapping[str, str] | None = None) -> str:
     return str(candidates[0]) if candidates else ""
 
 
-@lru_cache(maxsize=1)
 def _desktop_codex() -> str:
+    global _desktop_codex_path, _desktop_codex_retry_at
+    with _DESKTOP_CODEX_LOCK:
+        if _desktop_codex_path and Path(_desktop_codex_path).is_file():
+            return _desktop_codex_path
+        if time.monotonic() < _desktop_codex_retry_at:
+            return ""
+        _desktop_codex_path = _probe_desktop_codex()
+        _desktop_codex_retry_at = 0.0 if _desktop_codex_path else time.monotonic() + 10.0
+        return _desktop_codex_path
+
+
+def _probe_desktop_codex() -> str:
     shell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     try:
         result = subprocess.run(
@@ -694,7 +709,7 @@ def _desktop_codex() -> str:
              "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
              "(Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1).InstallLocation"],
             capture_output=True, stdin=subprocess.DEVNULL, env=codex_child_env(),
-            creationflags=subprocess.CREATE_NO_WINDOW, timeout=3,
+            creationflags=subprocess.CREATE_NO_WINDOW, timeout=8,
         )
         location = Path(result.stdout.decode("utf-8-sig").strip())
         executable = location / "app/resources/codex.exe"
@@ -711,6 +726,24 @@ def codex_child_env() -> dict[str, str]:
     excluded.update({"DEEPSEEK_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "PYTHONPATH", "PYTHONHOME", "CODEX_THREAD_ID", "SC_CODEX_PROVIDER_TOKEN"})
     return {**{key: value for key, value in os.environ.items() if key not in excluded},
             INTERNAL_LLM_CALL_ENV: "1"}
+
+
+def codex_cli_failure_code(error: Exception) -> str:
+    if isinstance(error, TimeoutError):
+        return "codex_cli_timeout"
+    if isinstance(error, StructuredOutputError):
+        return "codex_cli_invalid_output"
+    reason = str(error)
+    if reason in {
+        "codex_cli_missing", "codex_cli_provider_key_missing", "codex_cli_provider_invalid",
+        "codex_cli_auth_failed", "codex_cli_rate_limited", "codex_cli_model_unavailable",
+    }:
+        return reason
+    if re.fullmatch(r"codex_cli_exit_-?\d{1,10}", reason):
+        return reason
+    if reason.startswith("codex_cli_spawn_failed:"):
+        return "codex_cli_spawn_failed"
+    return "codex_cli_failed"
 
 
 def codex_cli_status() -> dict[str, Any]:

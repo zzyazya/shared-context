@@ -33,6 +33,7 @@ from ...contracts.utils import now_iso, sha256_text, stable_id, to_plain
 from ..conversation_models import TranscriptChunk, TranscriptMessage, TranscriptSource
 from ..conversation_runtime import (
     DESIGN_OWNER_DIALOGUE_PROFILE,
+    history_triage_failure_code,
     history_triage_retry_at,
 )
 from ..execution_fence import ExecutionFence
@@ -676,6 +677,12 @@ class DesignThinkingRouteEngine:
         due_count = int(due.get("due_count", 0) or 0)
         if not due_count:
             return {"status": "idle", "due": due, "processed": []}
+        batch_size = DESIGN_HISTORY_TRIAGE_BATCH_SIZE
+        if due.get("retry_reasons", {}).keys() & {
+            "codex_cli_timeout", "codex_cli_invalid_output",
+            "llm_deadline_exceeded", "provider_structured_output_invalid",
+        }:
+            batch_size = 3
         batch: list[dict[str, Any]] = []
         try:
             assert_llm_start_window(design_llm_timeout_seconds() + 5.0)
@@ -683,11 +690,7 @@ class DesignThinkingRouteEngine:
                 route_scope=self.route_scope,
                 owner_user_id=identity.user_id,
                 workspace_id=workspace.workspace_id,
-                limit=min(
-                    DESIGN_HISTORY_TRIAGE_BATCH_SIZE
-                    * DESIGN_HISTORY_TRIAGE_CONCURRENCY,
-                    due_count,
-                ),
+                limit=min(batch_size * DESIGN_HISTORY_TRIAGE_CONCURRENCY, due_count),
                 origin_window_id_hash=origin_window_id_hash,
                 excluded_origin_window_id_hashes=(
                     excluded_origin_window_id_hashes
@@ -732,13 +735,9 @@ class DesignThinkingRouteEngine:
                     "reason": "origin_window_became_active",
                 }
             shards = [
-                origin_group[index : index + DESIGN_HISTORY_TRIAGE_BATCH_SIZE]
+                origin_group[index : index + batch_size]
                 for origin_group in partition_durable_work_by_origin(batch)
-                for index in range(
-                    0,
-                    len(origin_group),
-                    DESIGN_HISTORY_TRIAGE_BATCH_SIZE,
-                )
+                for index in range(0, len(origin_group), batch_size)
             ]
             shard_results: dict[int, list[dict[str, str]]] = {}
             shard_errors: dict[int, Exception] = {}
@@ -1112,14 +1111,11 @@ class DesignThinkingRouteEngine:
                     }
                 )
             if triage_result.get("status") in {"retryable", "partial"}:
-                triage_deferred.append(
-                    {
-                        "reason": str(
-                            triage_result.get("reason", "")
-                            or "history_triage_shard_deferred"
-                        )
-                    }
-                )
+                for shard in triage_result.get("deferred_shards") or [triage_result]:
+                    triage_deferred.append({
+                        "reason": history_triage_failure_code(str(shard.get("reason", ""))),
+                        "retry_at": shard.get("retry_at", ""),
+                    })
             projection_due = self.conversation_runtime.due_projection_work(
                 route_scope=self.route_scope,
                 owner_user_id=identity.user_id,

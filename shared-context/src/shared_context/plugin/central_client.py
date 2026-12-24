@@ -753,6 +753,27 @@ class HttpTeamBrokerClient:
             timeout=3.0,
         )
 
+    def submit_work_handoff_reply(self, reply: dict[str, Any]) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/work-intents/reply",
+            {"reply": reply},
+            timeout=3.0,
+        )
+
+    def list_work_handoff_replies(self, limit: int = 20) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/work-intents/replies",
+            {"limit": limit},
+            timeout=3.0,
+        )
+
+    def read_work_handoff_thread(self, thread_id: str) -> dict[str, Any]:
+        return self._authenticated_post(
+            self.base_url + "/work-intents/thread",
+            {"thread_id": thread_id},
+            timeout=3.0,
+        )
+
     def submit_generated_proposal(self, proposal: dict[str, Any]) -> dict[str, Any]:
         return self._authenticated_post(
             self.base_url + "/generated/proposals/submit",

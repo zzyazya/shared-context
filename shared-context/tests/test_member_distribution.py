@@ -190,6 +190,7 @@ def test_real_member_executable_mcp_hook_and_service_lifecycle(tmp_path, monkeyp
         assert not json.loads((home / "workspaces.json").read_text(encoding="utf-8"))["workspaces"]
         status = run("cli", "--home", home, "--team-home", team, "service", "status", "sidecar")
         assert status["status"] == "running"
+        assert status["runtime_contract"]["reported"]["member_release_id"] == info["release_id"]
         assert status["record"]["command"][:2] == [str(executable), "cli"]
         assert "shared-context-launcher.py" in (codex / "hooks.json").read_text(encoding="utf-8")
         configurations = [codex / "config.toml", codex / "hooks.json"]

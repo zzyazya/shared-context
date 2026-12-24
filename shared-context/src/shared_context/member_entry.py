@@ -42,6 +42,10 @@ def main() -> int:
         from .maintenance import main as cleanup_main
 
         return cleanup_main(arguments)
+    if mode == "notify-popup":
+        from .plugin.desktop_notifier import main as popup_main
+
+        return popup_main(arguments)
     if mode == "cli":
         from .cli import build_parser, main as cli_main
 

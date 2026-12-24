@@ -23,6 +23,9 @@ def isolate_runtime_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "SHARED_CONTEXT_CENTRAL_LLM_API_KEY",
         "SHARED_CONTEXT_CENTRAL_LLM_API_KEY_ENV",
         "SHARED_CONTEXT_CENTRAL_LLM_KEY_SOURCE",
+        "SHARED_CONTEXT_CENTRAL_LLM_API_PROTOCOL",
+        "SHARED_CONTEXT_CENTRAL_LLM_CLI_MODEL",
+        "SHARED_CONTEXT_CENTRAL_CLI_CONCURRENCY",
         "SHARED_CONTEXT_CENTRAL_LLM_ENDPOINT",
         "SHARED_CONTEXT_CENTRAL_LLM_MODEL",
         "SHARED_CONTEXT_CENTRAL_LLM_FAST_MODEL",
@@ -50,6 +53,7 @@ def isolate_runtime_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "SHARED_CONTEXT_CENTRAL_DESIGN_INCREMENTAL_MERGE",
         "SHARED_CONTEXT_CENTRAL_PROPOSAL_COALESCE_SECONDS",
         "SHARED_CONTEXT_CODEX_CLI_BIN",
+        "SHARED_CONTEXT_CODEX_CLI_HINT",
         "SHARED_CONTEXT_CLI_SANDBOX_DIR",
         # Runtime budget overrides are machine-local policy, not test input.
         # Tests covering an override set it explicitly after this fixture.

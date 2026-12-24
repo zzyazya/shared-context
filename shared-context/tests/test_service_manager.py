@@ -618,6 +618,58 @@ def test_service_launch_passes_member_env_to_sidecar(tmp_path, monkeypatch):
     assert captured["env"]["SHARED_CONTEXT_MANAGED_ENV_FILE"] == str(paths.root / "member.env")
 
 
+@pytest.mark.parametrize("mode", ["sidecar", "broker"])
+def test_service_launch_passes_resolved_codex_path_to_service(
+    tmp_path,
+    monkeypatch,
+    mode,
+):
+    paths = ContextPaths(tmp_path / "home")
+    paths.root.mkdir(parents=True, exist_ok=True)
+    codex_path = tmp_path / "codex.exe"
+    codex_path.write_bytes(b"codex")
+    monkeypatch.setattr(
+        "shared_context.contracts.llm_transport.codex_executable",
+        lambda _env=None: str(codex_path),
+    )
+    monkeypatch.setattr(
+        "shared_context.runtime_launch.module_command",
+        lambda _: ["python", "-m", "fake"],
+    )
+    monkeypatch.setattr(
+        "shared_context.service_manager.wait_for_service_ready",
+        lambda *_args, **_kwargs: {"status": "running"},
+    )
+    captured = {}
+
+    class FakeProcess:
+        pid = 1
+
+        def poll(self):
+            return None
+
+    def fake_popen(_command, **kwargs):
+        captured["env"] = kwargs["env"]
+        return FakeProcess()
+
+    monkeypatch.setattr(
+        "shared_context.service_manager.subprocess.Popen",
+        fake_popen,
+    )
+    result = start_service(
+        mode,
+        home=paths.root,
+        team_home=paths.team_root,
+        host="127.0.0.1",
+    )
+
+    assert result["status"] in {"started", "running"}
+    assert "SHARED_CONTEXT_CODEX_CLI_BIN" not in captured["env"]
+    assert captured["env"]["SHARED_CONTEXT_CODEX_CLI_HINT"] == str(
+        codex_path.resolve()
+    )
+
+
 def test_legacy_sidecar_record_uses_legacy_probe_until_replaced(tmp_path: Path) -> None:
     paths = ContextPaths(tmp_path / "home")
     AuthManager(paths).configure_token("legacy-transport-token")

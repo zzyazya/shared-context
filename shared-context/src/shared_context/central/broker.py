@@ -41,6 +41,7 @@ from ..contracts.selectors import (
 from ..contracts.risk import blocks_full_read_for_risks, blocks_snapshot_for_risks, central_risk_flags, risk_reason
 from ..contracts.storage import JsonStore
 from ..contracts.utils import make_id, now_iso, to_plain
+from ..contracts.work_intent import OWNER_NOTIFY_PATH
 from .registry import CentralRegistry, split_ids, string_list
 from .project_service import CentralProjectScopeService
 
@@ -1133,6 +1134,60 @@ class TeamBroker:
         if not endpoint.get("token"):
             return {"available": False, "reason": "owner_endpoint_credential_missing"}
         return {"available": True, "reason": "owner_endpoint_online"}
+
+    def owner_endpoints_for_users(self, user_ids: set[str] | list[str] | tuple[str, ...]) -> list[dict[str, Any]]:
+        targets = {str(item).strip() for item in user_ids if str(item).strip()}
+        if not targets:
+            return []
+        data = self.store.read_json(self.paths.owner_endpoints, {"endpoints": {}})
+        matches: list[dict[str, Any]] = []
+        for endpoint in data.get("endpoints", {}).values():
+            if not isinstance(endpoint, dict):
+                continue
+            if str(endpoint.get("owner_user_id") or "") not in targets:
+                continue
+            if str(endpoint.get("status") or "") != "online":
+                continue
+            url = str(endpoint.get("url") or "").strip().rstrip("/")
+            token = str(endpoint.get("token") or "").strip()
+            if url and token:
+                matches.append(
+                    {
+                        "endpoint_id": str(endpoint.get("endpoint_id") or ""),
+                        "owner_user_id": str(endpoint.get("owner_user_id") or ""),
+                        "url": url,
+                        "token": token,
+                    }
+                )
+        return matches
+
+    def notify_owner_users(
+        self,
+        user_ids: set[str] | list[str] | tuple[str, ...],
+        notification: dict[str, Any],
+        *,
+        timeout: float = 1.5,
+    ) -> dict[str, Any]:
+        endpoints = self.owner_endpoints_for_users(user_ids)
+        delivered = 0
+        failed = 0
+        for endpoint in endpoints:
+            try:
+                post_json(
+                    endpoint["url"] + OWNER_NOTIFY_PATH,
+                    {"notification": notification},
+                    token=endpoint["token"],
+                    timeout=timeout,
+                )
+                delivered += 1
+            except Exception:
+                failed += 1
+        return {
+            "status": "ok",
+            "attempted": len(endpoints),
+            "delivered": delivered,
+            "failed": failed,
+        }
 
     def _endpoint(self, endpoint_id: str) -> dict[str, Any] | None:
         data = self.store.read_json(self.paths.owner_endpoints, {"endpoints": {}})

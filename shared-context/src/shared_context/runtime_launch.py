@@ -9,6 +9,7 @@ MODULE_MODES = {
     "shared_context.cli": "cli",
     "shared_context.mcp.server": "mcp",
     "shared_context.hook_adapter": "hook",
+    "shared_context.plugin.desktop_notifier": "notify-popup",
 }
 
 

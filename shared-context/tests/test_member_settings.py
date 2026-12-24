@@ -71,12 +71,17 @@ def test_legacy_member_settings_keep_chat_completions_protocol(tmp_path):
 
 
 @pytest.mark.parametrize("cli_model", ["", "gpt-5-codex"])
-def test_unity_cli_switch_preserves_http_settings_and_host_key(tmp_path, monkeypatch, cli_model):
-    from shared_context.central.steward_llm import load_llm_config
+def test_unity_cli_switch_preserves_http_settings_and_central_follows_cli(tmp_path, monkeypatch, cli_model):
+    from shared_context.central.steward_llm import (
+        central_steward_json,
+        llm_doctor,
+        load_llm_config,
+    )
 
     monkeypatch.setenv("SHARED_CONTEXT_HOME", str(tmp_path))
     monkeypatch.setenv("SHARED_CONTEXT_ENV_FILE", str(tmp_path / "member.env"))
     monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_KEY_SOURCE", "member")
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_FAST_MODEL", "central-http-fast")
     monkeypatch.setattr(member_settings, "codex_cli_status", lambda: {"status": "ok"})
     api = {"api_protocol": "chat_completions", "endpoint": "https://llm.example.test/api", "model": "http-model"}
     member_settings.save_member_settings(tmp_path, {**api, "api_key": "host-test-key"})
@@ -91,11 +96,61 @@ def test_unity_cli_switch_preserves_http_settings_and_host_key(tmp_path, monkeyp
     cli = load_plugin_llm_config()
     assert cli.should_try and not cli.has_api_key and not cli.endpoint
     assert all(cli.model_for(tier) == cli_model for tier in ("fast", "main", "deep"))
-    assert load_llm_config().api_key == "host-test-key"
+
+    central_cli = load_llm_config()
+    assert central_cli.api_protocol == "codex_cli"
+    assert central_cli.endpoint == ""
+    assert central_cli.model == cli_model
+    assert central_cli.model_for("fast") == cli_model
+    assert central_cli.model_for("main") == cli_model
+    assert not central_cli.has_api_key
+    doctor = llm_doctor()
+    assert doctor["status"] == "ready"
+    assert doctor["api_protocol"] == "codex_cli"
+    assert doctor["request_url"] == "codex://exec"
+    assert doctor["structured_outputs"] == "codex_cli_output_schema"
+
+    captured: dict[str, object] = {}
+
+    def fake_codex_cli(**kwargs):
+        captured.update(kwargs)
+        return {
+            "schema_version": "central_steward.v2",
+            "summary": "cli ok",
+            "tags": ["cli"],
+            "intents": ["测试"],
+            "examples": ["示例"],
+            "view_route": "capabilities",
+            "reason": "ok",
+            "recommend_reason": "ok",
+            "applicability": [],
+            "anti_applicability": [],
+            "risk_flags": [],
+            "confidence": 0.9,
+            "maintenance_actions": [],
+            "duplicate_hint": {"resource_ids": [], "confidence": 0.0, "reason": ""},
+        }
+
+    monkeypatch.setattr(
+        "shared_context.central.steward_llm.invoke_codex_cli_structured_json",
+        fake_codex_cli,
+    )
+    response = central_steward_json("classify_resource", {"resource": {"resource_id": "r1"}})
+    assert response["summary"] == "cli ok"
+    assert captured["side"] == "central"
+    assert captured["tier"] == "fast"
+    assert captured["model"] == cli_model
+    assert captured["task"] == "central_classify_resource"
+
     member_settings.save_member_settings(tmp_path, {**api, "api_key": ""})
     restored = load_plugin_llm_config()
     assert restored.model == "http-model" and restored.api_key == "host-test-key"
     assert restored.model_for("fast") == "http-fast" and restored.model_for("deep") == "http-deep"
+    restored_central = load_llm_config()
+    assert restored_central.api_protocol == "chat_completions"
+    assert restored_central.endpoint == "https://llm.example.test/api"
+    assert restored_central.model == "http-model"
+    assert restored_central.api_key == "host-test-key"
 
 
 def test_cli_inference_probe_uses_draft_without_saving_or_returning_raw_errors(tmp_path, monkeypatch, capsys):
@@ -273,11 +328,12 @@ def test_central_has_no_implicit_provider_and_skips_incomplete_configuration(
         require_llm_configuration(config)
 
 
-def test_central_can_follow_host_key_without_copying_or_changing_model(tmp_path, monkeypatch):
-    from shared_context.central.steward_llm import llm_doctor, load_llm_config
+def test_central_follows_host_personal_api_modes_without_copying_keys(tmp_path, monkeypatch):
+    from shared_context.central.steward_llm import central_steward_json, llm_doctor, load_llm_config
 
     monkeypatch.setenv("SHARED_CONTEXT_HOME", str(tmp_path))
     monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_API_KEY", "old-central-key")
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_FAST_MODEL", "central-deepseek-flash")
     monkeypatch.setenv(member_settings.API_KEY_NAME, "stale-plugin-key")
     member_settings.save_member_settings(tmp_path, {
         "endpoint": "https://llm.example.test/api/chat/completions",
@@ -287,33 +343,220 @@ def test_central_can_follow_host_key_without_copying_or_changing_model(tmp_path,
 
     monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_KEY_SOURCE", "member")
     config = load_llm_config()
+    assert config.api_protocol == "chat_completions"
     assert config.api_key == "first-member-key"
-    assert config.model == "test-model"
-    assert config.endpoint == "https://llm.example.test/api"
+    assert config.model == "local-model"
+    assert config.endpoint == "https://llm.example.test/api/chat/completions"
     status = llm_doctor()
     assert status["key_source"] == "member"
+    assert status["api_protocol"] == "chat_completions"
     assert status["api_key_present"]
     assert "first-member-key" not in repr(config) + json.dumps(status)
     assert os.environ[member_settings.API_KEY_NAME] == "stale-plugin-key"
+
+    # Switching personal API to another endpoint & Responses protocol follows immediately
+    # and never leaks the old central fast model across providers.
+    member_settings.save_member_settings(tmp_path, {
+        "api_protocol": "responses",
+        "endpoint": "http://127.0.0.1:15721/v1",
+        "model": "gpt-personal-responses",
+        "api_key": "responses-member-key",
+    })
+    resp_cfg = load_llm_config()
+    assert resp_cfg.api_protocol == "responses"
+    assert resp_cfg.endpoint == "http://127.0.0.1:15721/v1"
+    assert resp_cfg.model == "gpt-personal-responses"
+    assert resp_cfg.model_for("fast") == "gpt-personal-responses"
+    assert resp_cfg.api_key == "responses-member-key"
+    resp_doctor = llm_doctor()
+    assert resp_doctor["status"] == "ready"
+    assert resp_doctor["api_protocol"] == "responses"
+    assert resp_doctor["request_url"] == "http://127.0.0.1:15721/v1/responses"
+    assert resp_doctor["structured_outputs"] == "responses_json_schema_strict_required"
+
+    captured_http: dict[str, object] = {}
+
+    def fake_request_structured(req, body, timeout, **kwargs):
+        captured_http["url"] = req.full_url
+        captured_http["auth"] = req.headers.get("Authorization")
+        captured_http["body"] = body
+        captured_http["kwargs"] = kwargs
+        return {
+            "schema_version": "central_steward.v2",
+            "summary": "responses ok",
+            "tags": [],
+            "intents": [],
+            "examples": [],
+            "view_route": "capabilities",
+            "reason": "ok",
+            "recommend_reason": "ok",
+            "applicability": [],
+            "anti_applicability": [],
+            "risk_flags": [],
+            "confidence": 0.9,
+            "maintenance_actions": [],
+            "duplicate_hint": {"resource_ids": [], "confidence": 0.0, "reason": ""},
+        }
+
+    monkeypatch.setattr(
+        "shared_context.central.steward_llm.request_structured_json",
+        fake_request_structured,
+    )
+    assert central_steward_json("classify_resource", {"resource": {"resource_id": "r2"}})["summary"] == "responses ok"
+    assert captured_http["url"] == "http://127.0.0.1:15721/v1/responses"
+    assert captured_http["auth"] == "Bearer responses-member-key"
+    assert "input" in captured_http["body"] and "text" in captured_http["body"]
+    assert captured_http["kwargs"]["transport"] == "responses"
+
     member_settings.save_member_settings(tmp_path, {"api_key": "second-member-key"})
     assert load_llm_config().api_key == "second-member-key"
     member_settings.save_member_settings(tmp_path, {"clear_api_key": True})
     assert llm_doctor(check_connection=True)["connection"]["status"] == "skipped"
 
 
-@pytest.mark.parametrize("settings", [
-    None,
-    {"endpoint": "https://other.example.test/api"},
-    {"endpoint": "https://llm.example.test/other"},
-    {"endpoint": "https://llm.example.test/api", "api_protocol": "responses"},
-])
-def test_central_member_key_never_falls_back_or_crosses_endpoints(tmp_path, monkeypatch, settings):
-    from shared_context.central.steward_llm import load_llm_config
+def test_central_member_mode_never_falls_back_to_env_key_or_cross_provider_model(tmp_path, monkeypatch):
+    from shared_context.central.steward_llm import (
+        CentralStewardLLMUnavailable,
+        llm_doctor,
+        load_llm_config,
+        require_llm_configuration,
+    )
 
     monkeypatch.setenv("SHARED_CONTEXT_HOME", str(tmp_path))
     monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_KEY_SOURCE", "member")
     monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_API_KEY", "old-central-key")
     monkeypatch.setenv(member_settings.API_KEY_NAME, "stale-plugin-key")
-    if settings is not None:
-        member_settings.save_member_settings(tmp_path, {**settings, "api_key": "member-key"})
+
+    # Missing member.env must never fall back to central/plugin env keys.
     assert not load_llm_config().has_api_key
+
+    # Switching endpoint without specifying a model must not reuse the old endpoint's model.
+    member_settings.save_member_settings(tmp_path, {
+        "endpoint": "https://other.example.test/api",
+        "api_key": "member-key",
+    })
+    cfg = load_llm_config()
+    assert cfg.endpoint == "https://other.example.test/api"
+    assert cfg.model == ""
+    assert llm_doctor(check_connection=True)["status"] == "missing_configuration"
+    with pytest.raises(CentralStewardLLMUnavailable, match="endpoint_or_model_missing"):
+        require_llm_configuration(cfg)
+
+
+def test_central_codex_cli_covers_all_extraction_paths_and_doctor(tmp_path, monkeypatch):
+    from shared_context.central import steward_llm
+
+    monkeypatch.setenv("SHARED_CONTEXT_HOME", str(tmp_path))
+    monkeypatch.setenv("SHARED_CONTEXT_CENTRAL_LLM_KEY_SOURCE", "member")
+    monkeypatch.setattr(member_settings, "codex_cli_status", lambda: {"status": "ok"})
+    member_settings.save_member_settings(tmp_path, {
+        "api_protocol": "codex_cli",
+        "cli_model": "gpt-cli-central",
+        "enabled": "auto",
+    })
+
+    seen_calls: list[dict[str, object]] = []
+
+    def fake_cli(**kwargs):
+        seen_calls.append(kwargs)
+        task = str(kwargs["task"])
+        if task == "central_doctor_ping":
+            return {
+                "schema_version": "central_steward.v2",
+                "summary": "ok",
+                "tags": [],
+                "intents": [],
+                "examples": [],
+                "view_route": "capabilities",
+                "reason": "ok",
+                "recommend_reason": "ok",
+                "applicability": [],
+                "anti_applicability": [],
+                "risk_flags": [],
+                "confidence": 0.9,
+                "maintenance_actions": [],
+                "duplicate_hint": {"resource_ids": [], "confidence": 0.0, "reason": ""},
+            }
+        if task == "central_design_canonical":
+            return {
+                "decision": "new",
+                "target_candidate_id": "",
+                "merged_content": "# 方案\n\n## 当前摘要\nok\n\n## 演进过程\n### 默认\n- a｜b → c｜d",
+                "normalized": {
+                    "title": "方案",
+                    "description": "描述",
+                    "summary": "摘要",
+                    "tags": [],
+                    "intents": [],
+                    "object_aliases": [],
+                    "module_terms": [],
+                    "evolution_excerpt": "演进",
+                },
+                "search_projection": {
+                    "subject": "方案",
+                    "summary": "摘要",
+                    "evolution_excerpt": "演进",
+                    "module_terms": [],
+                    "tags": [],
+                    "intents": [],
+                    "question_types": [],
+                },
+                "stale_base_action": "review",
+                "reason": "new",
+            }
+        if task == "central_user_knowledge":
+            return {
+                "reuse_review": {
+                    "alternate_task": "另一项评审任务",
+                    "changed_action": "先检查边界再合并",
+                    "boundary": "仅用于跨模块变更",
+                },
+                "decision": "new",
+                "route_classification": "person_knowledge",
+                "candidate_canonical_resource_id": "",
+                "canonical_content": "# 个人方法\n内容",
+                "canonical_projection": {
+                    "title": "个人方法",
+                    "summary": "摘要",
+                    "person_specific_delta": "坚持先核对边界和失败条件再动手",
+                    "domain_tags": ["评审"],
+                    "transferable_application_contexts": ["代码评审"],
+                    "origin_examples": ["示例"],
+                    "problem_types": ["风险控制"],
+                    "question_types": ["如何评审"],
+                    "future_use_questions": ["评审时先查什么"],
+                },
+                "reason": "ok",
+            }
+        return {"resource_ids": ["r1"], "reason": "relevant"}
+
+    monkeypatch.setattr(steward_llm, "invoke_codex_cli_structured_json", fake_cli)
+
+    doctor = steward_llm.llm_doctor(check_connection=True, timeout=20.0)
+    assert doctor["status"] == "ready"
+    assert doctor["connection"]["status"] == "ok"
+    assert doctor["api_protocol"] == "codex_cli"
+    assert doctor["model"] == "gpt-cli-central"
+
+    assert steward_llm.central_steward_input_upper_bound("classify_resource", {"resource": {}}) > 0
+    assert steward_llm.central_user_knowledge_input_upper_bound({"proposal": {}}) > 0
+    assert steward_llm.central_design_canonical_json({"proposal": {}})["decision"] == "new"
+    assert steward_llm.central_user_knowledge_json({"proposal": {}})["decision"] == "new"
+    assert steward_llm.central_search_rerank_json("测试查询", {}, [{"resource_id": "r1"}])["resource_ids"] == ["r1"]
+    assert [c["task"] for c in seen_calls] == [
+        "central_doctor_ping",
+        "central_design_canonical",
+        "central_user_knowledge",
+        "central_search_rerank",
+    ]
+    assert all(c["side"] == "central" and c["model"] == "gpt-cli-central" for c in seen_calls)
+
+    # Bounded CLI error code is preserved cleanly when Codex CLI fails.
+    def fail_cli(**_kwargs):
+        raise RuntimeError("codex_cli_auth_failed")
+
+    monkeypatch.setattr(steward_llm, "invoke_codex_cli_structured_json", fail_cli)
+    failed_doctor = steward_llm.llm_doctor(check_connection=True, timeout=20.0)
+    assert failed_doctor["status"] == "unreachable"
+    assert failed_doctor["connection"]["status"] == "failed"
+    assert "codex_cli_auth_failed" in failed_doctor["connection"]["reason"]

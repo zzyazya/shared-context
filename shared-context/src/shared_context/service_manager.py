@@ -165,6 +165,7 @@ def runtime_contract_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
         "service_contract": payload.get("service_contract"),
         "build_contract": payload.get("build_contract"),
         "package_version": payload.get("package_version"),
+        **({"member_release_id": payload["member_release_id"]} if payload.get("member_release_id") else {}),
         "schema_versions": dict(payload.get("schema_versions", {}))
         if isinstance(payload.get("schema_versions"), Mapping)
         else payload.get("schema_versions"),
@@ -520,6 +521,12 @@ def _start_service_owned(
     env["SHARED_CONTEXT_SERVICE_TOKEN"] = service_token
     env[SERVICE_INSTANCE_ID_ENV] = service_instance_id
     env["SHARED_CONTEXT_AUTOLOAD_ENV_FILES"] = "0"
+    if not env.get("SHARED_CONTEXT_CODEX_CLI_BIN", "").strip():
+        from .contracts.llm_transport import codex_executable
+
+        resolved = Path(codex_executable(env))
+        if resolved.is_absolute() and resolved.is_file():
+            env["SHARED_CONTEXT_CODEX_CLI_HINT"] = str(resolved)
     if mode == "sidecar":
         env["SHARED_CONTEXT_MANAGED_ENV_FILE"] = str(paths.root / "member.env")
         env["SHARED_CONTEXT_ENV_FILE"] = str(paths.root / "member.env")

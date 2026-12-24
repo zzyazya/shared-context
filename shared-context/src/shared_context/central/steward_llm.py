@@ -6,7 +6,7 @@ import json
 import os
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 from typing import Any, Mapping
@@ -14,8 +14,12 @@ from urllib import request
 from urllib.error import HTTPError, URLError
 
 from ..contracts.llm_transport import (
+    codex_cli_failure_code,
+    codex_provider,
     compact_json,
     compose_cached_system_prompt,
+    int_env,
+    invoke_codex_cli_structured_json,
     maybe_attach_prompt_cache_key,
     request_structured_json,
     resolve_central_model,
@@ -23,7 +27,10 @@ from ..contracts.llm_transport import (
 from ..contracts.paths import default_home
 from ..contracts.query import validate_search_query
 from ..contracts.structured_outputs import (
+    HTTP_LLM_API_PROTOCOLS,
+    LLM_API_PROTOCOLS,
     StructuredOutputError,
+    prepare_structured_body,
     prepare_structured_chat_body,
     array_schema,
     strict_object,
@@ -34,7 +41,13 @@ from ..contracts.structured_outputs import (
     structured_chat_completions_url,
     structured_output_mode,
 )
-from ..member_settings import API_KEY_NAME, HTTP_PROTOCOL, PLUGIN_PREFIX, read_member_env, validate_endpoint
+from ..member_settings import (
+    API_KEY_NAME,
+    CLI_MODEL,
+    PLUGIN_PREFIX,
+    read_member_env,
+    validate_endpoint,
+)
 
 CENTRAL_STEWARD_SCHEMA_VERSION = "central_steward.v2"
 DEFAULT_CENTRAL_STEWARD_MAX_COMPLETION_TOKENS = 4_000
@@ -113,6 +126,10 @@ def _provider_failure_kind(exc: Exception) -> str:
             else "unknown"
         )
         return f"URLError:{reason}"
+    if isinstance(exc, (RuntimeError, TimeoutError)) and str(exc).startswith(
+        "codex_cli_"
+    ):
+        return codex_cli_failure_code(exc)
     return type(exc).__name__
 
 
@@ -443,12 +460,59 @@ class CentralStewardLLMInvalidResponse(CentralStewardLLMError):
     """模型返回了无法解析或不符合 JSON 契约的内容。"""
 
 
+_CENTRAL_CLI_SEMAPHORE_LOCK = threading.Lock()
+_CENTRAL_CLI_SEMAPHORE: tuple[int, threading.BoundedSemaphore] | None = None
+
+
+def _central_cli_concurrency() -> int:
+    return int_env(
+        "SHARED_CONTEXT_CENTRAL_CLI_CONCURRENCY",
+        default=2,
+        minimum=1,
+        maximum=8,
+    )
+
+
+def _central_cli_semaphore() -> threading.BoundedSemaphore:
+    global _CENTRAL_CLI_SEMAPHORE
+    limit = _central_cli_concurrency()
+    with _CENTRAL_CLI_SEMAPHORE_LOCK:
+        if _CENTRAL_CLI_SEMAPHORE is None or _CENTRAL_CLI_SEMAPHORE[0] != limit:
+            _CENTRAL_CLI_SEMAPHORE = (limit, threading.BoundedSemaphore(limit))
+        return _CENTRAL_CLI_SEMAPHORE[1]
+
+
+def _same_http_endpoint(first: str, second: str, protocol: str) -> bool:
+    if not first or not second or protocol not in HTTP_LLM_API_PROTOCOLS:
+        return False
+    try:
+        return structured_api_url(
+            validate_endpoint(first), protocol
+        ) == structured_api_url(validate_endpoint(second), protocol)
+    except ValueError:
+        return False
+
+
 @dataclass
 class LLMConfig:
     endpoint: str
     model: str
     api_key_env: str = "SHARED_CONTEXT_CENTRAL_LLM_API_KEY"
     key_source: str = "env"
+    api_protocol: str = "chat_completions"
+    fast_model: str = ""
+    _member_env_path: Path | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    def model_for(self, tier: str) -> str:
+        if self.api_protocol == "codex_cli":
+            return self.model
+        return resolve_central_model(
+            self.model,
+            tier=tier,
+            env={"SHARED_CONTEXT_CENTRAL_LLM_FAST_MODEL": self.fast_model},
+        )
 
     @property
     def has_api_key(self) -> bool:
@@ -456,21 +520,24 @@ class LLMConfig:
 
     @cached_property
     def api_key(self) -> str:
+        if self.api_protocol == "codex_cli":
+            return ""
         if self.key_source == "env":
             return os.environ.get(self.api_key_env, "").strip()
         if self.key_source != "member":
             return ""
         try:
-            values = read_member_env(default_home() / "member.env")
-            protocol = values.get(PLUGIN_PREFIX + "API_PROTOCOL", "chat_completions")
-            if protocol == "codex_cli":
-                protocol = values.get(HTTP_PROTOCOL, "")
-            if protocol != "chat_completions":
-                return ""
-            endpoint = validate_endpoint(values.get(PLUGIN_PREFIX + "ENDPOINT", ""))
-            if structured_api_url(endpoint) != chat_completions_url(self.endpoint):
-                return ""
-        except (OSError, ValueError):
+            path = self._member_env_path or (default_home() / "member.env")
+            values = read_member_env(path)
+        except OSError:
+            return ""
+        if not values:
+            return ""
+        protocol = (
+            values.get(PLUGIN_PREFIX + "API_PROTOCOL", "chat_completions").strip()
+            or "chat_completions"
+        )
+        if protocol != self.api_protocol or protocol not in HTTP_LLM_API_PROTOCOLS:
             return ""
         reference = values.get(PLUGIN_PREFIX + "API_KEY_ENV", API_KEY_NAME)
         key = values.get(reference, "").strip()
@@ -479,16 +546,125 @@ class LLMConfig:
 
 def load_llm_config() -> LLMConfig:
     load_env_file()
-    endpoint = os.environ.get("SHARED_CONTEXT_CENTRAL_LLM_ENDPOINT", "").strip()
-    model = os.environ.get("SHARED_CONTEXT_CENTRAL_LLM_MODEL", "").strip()
+    env_endpoint = os.environ.get("SHARED_CONTEXT_CENTRAL_LLM_ENDPOINT", "").strip()
+    env_model = os.environ.get("SHARED_CONTEXT_CENTRAL_LLM_MODEL", "").strip()
+    env_fast_model = os.environ.get("SHARED_CONTEXT_CENTRAL_LLM_FAST_MODEL", "").strip()
     source = os.environ.get("SHARED_CONTEXT_CENTRAL_LLM_KEY_SOURCE", "env").strip().lower()
     if source not in {"env", "member"}:
-        source = "invalid"
-    api_key_env = API_KEY_NAME if source == "member" else os.environ.get(
+        return LLMConfig(
+            endpoint=env_endpoint,
+            model=env_model,
+            api_key_env="SHARED_CONTEXT_CENTRAL_LLM_API_KEY",
+            key_source="invalid",
+            api_protocol="chat_completions",
+            fast_model=env_fast_model,
+        )
+    if source == "member":
+        member_env_path = default_home() / "member.env"
+        try:
+            values = read_member_env(member_env_path)
+        except OSError:
+            values = {}
+        if not values:
+            return LLMConfig(
+                endpoint=env_endpoint,
+                model=env_model,
+                api_key_env=API_KEY_NAME,
+                key_source="member",
+                api_protocol="chat_completions",
+                fast_model=env_fast_model,
+                _member_env_path=member_env_path,
+            )
+        protocol = (
+            values.get(PLUGIN_PREFIX + "API_PROTOCOL", "chat_completions").strip()
+            or "chat_completions"
+        )
+        if protocol == "codex_cli":
+            return LLMConfig(
+                endpoint="",
+                model=values.get(CLI_MODEL, "").strip(),
+                api_key_env=API_KEY_NAME,
+                key_source="member",
+                api_protocol="codex_cli",
+                fast_model="",
+                _member_env_path=member_env_path,
+            )
+        if protocol not in HTTP_LLM_API_PROTOCOLS:
+            return LLMConfig(
+                endpoint="",
+                model="",
+                api_key_env=API_KEY_NAME,
+                key_source="member",
+                api_protocol=protocol,
+                fast_model="",
+                _member_env_path=member_env_path,
+            )
+        member_endpoint_raw = values.get(PLUGIN_PREFIX + "ENDPOINT", "").strip()
+        member_model = values.get(PLUGIN_PREFIX + "MODEL", "").strip()
+        member_fast_model = values.get(PLUGIN_PREFIX + "FAST_MODEL", "").strip()
+        if member_endpoint_raw:
+            try:
+                endpoint = validate_endpoint(member_endpoint_raw)
+            except ValueError:
+                endpoint = ""
+            same_endpoint = bool(endpoint) and _same_http_endpoint(
+                endpoint, env_endpoint, protocol
+            )
+            model = member_model or (env_model if same_endpoint else "")
+            fast_model = member_fast_model or (
+                env_fast_model
+                if same_endpoint and (not member_model or member_model == env_model)
+                else ""
+            )
+        else:
+            endpoint = env_endpoint
+            model = member_model or env_model
+            fast_model = member_fast_model or (
+                env_fast_model
+                if (not member_model or member_model == env_model)
+                else ""
+            )
+        return LLMConfig(
+            endpoint=endpoint,
+            model=model,
+            api_key_env=API_KEY_NAME,
+            key_source="member",
+            api_protocol=protocol,
+            fast_model=fast_model,
+            _member_env_path=member_env_path,
+        )
+
+    protocol = (
+        os.environ.get(
+            "SHARED_CONTEXT_CENTRAL_LLM_API_PROTOCOL",
+            "chat_completions",
+        ).strip()
+        or "chat_completions"
+    )
+    if protocol == "codex_cli":
+        cli_model = os.environ.get(
+            "SHARED_CONTEXT_CENTRAL_LLM_CLI_MODEL", ""
+        ).strip()
+        return LLMConfig(
+            endpoint="",
+            model=cli_model,
+            api_key_env="",
+            key_source="env",
+            api_protocol="codex_cli",
+            fast_model="",
+        )
+    api_key_env = os.environ.get(
         "SHARED_CONTEXT_CENTRAL_LLM_API_KEY_ENV",
         "SHARED_CONTEXT_CENTRAL_LLM_API_KEY",
     )
-    return LLMConfig(endpoint=endpoint, model=model, api_key_env=api_key_env, key_source=source)
+    return LLMConfig(
+        endpoint=env_endpoint,
+        model=env_model,
+        api_key_env=api_key_env,
+        key_source="env",
+        api_protocol=protocol,
+        fast_model=env_fast_model,
+    )
 
 
 def chat_completions_url(endpoint: str) -> str:
@@ -496,10 +672,88 @@ def chat_completions_url(endpoint: str) -> str:
 
 
 def require_llm_configuration(config: LLMConfig) -> None:
+    if config.api_protocol not in LLM_API_PROTOCOLS:
+        raise CentralStewardLLMUnavailable("invalid_api_protocol")
+    if config.api_protocol == "codex_cli":
+        return
     if not config.has_api_key:
         raise CentralStewardLLMUnavailable(f"api_key_missing:{config.api_key_env}")
     if not config.endpoint or not config.model:
         raise CentralStewardLLMUnavailable("central_llm_endpoint_or_model_missing")
+
+
+def _dispatch_central_structured_json(
+    *,
+    config: LLMConfig,
+    task: str,
+    schema_name: str,
+    schema: dict[str, Any],
+    messages: list[dict[str, str]],
+    tier: str,
+    timeout: float,
+    temperature: float = 0.1,
+    max_completion_tokens: int | None = None,
+    cache_key: str = "",
+) -> dict[str, Any]:
+    require_llm_configuration(config)
+    model = config.model_for(tier)
+    if config.api_protocol == "codex_cli":
+        semaphore = _central_cli_semaphore()
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        acquired = semaphore.acquire(timeout=max(0.05, float(timeout)))
+        if not acquired:
+            raise TimeoutError("codex_cli_timeout")
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining < 0.05:
+                raise TimeoutError("codex_cli_timeout")
+            return invoke_codex_cli_structured_json(
+                task=task,
+                messages=messages,
+                schema=schema,
+                model=model,
+                timeout_seconds=remaining,
+                side="central",
+                tier=tier,
+            )
+        finally:
+            semaphore.release()
+
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "response_format": strict_response_format(schema_name, schema),
+    }
+    if max_completion_tokens is not None:
+        body["max_completion_tokens"] = int(max_completion_tokens)
+    if cache_key:
+        body = maybe_attach_prompt_cache_key(
+            body,
+            endpoint=config.endpoint,
+            cache_key=cache_key,
+        )
+    body = prepare_structured_body(config.endpoint, body, config.api_protocol)
+    url = structured_api_url(config.endpoint.rstrip("/"), config.api_protocol)
+    req = request.Request(
+        url,
+        data=compact_json(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {config.api_key}",
+        },
+        method="POST",
+    )
+    return request_structured_json(
+        req,
+        body,
+        timeout,
+        task=task,
+        side="central",
+        tier=tier,
+        model=model,
+        transport=config.api_protocol,
+    )
 
 
 def load_env_file() -> None:
@@ -580,19 +834,54 @@ def central_llm_timeout_seconds(default: float = 45.0) -> float:
 
 def llm_doctor(check_connection: bool = False, timeout: float | None = None) -> dict:
     config = load_llm_config()
+    is_cli = config.api_protocol == "codex_cli"
+    invalid_protocol = config.api_protocol not in LLM_API_PROTOCOLS
+    if invalid_protocol:
+        status = "invalid_configuration"
+    elif is_cli:
+        status = "ready"
+    elif not config.has_api_key:
+        status = "missing_api_key"
+    elif not config.endpoint or not config.model:
+        status = "missing_configuration"
+    else:
+        status = "ready"
+    effective_model = config.model
+    if is_cli and not effective_model:
+        try:
+            effective_model = codex_provider().model
+        except RuntimeError:
+            effective_model = ""
     payload = {
         "required": True,
-        "status": "ready" if config.has_api_key else "missing_api_key",
+        "status": status,
+        "api_protocol": config.api_protocol,
         "endpoint_configured": bool(config.endpoint),
         "endpoint": config.endpoint,
-        "chat_completions_url": chat_completions_url(config.endpoint) if config.endpoint else "",
-        "model": config.model,
+        "chat_completions_url": (
+            chat_completions_url(config.endpoint)
+            if config.endpoint and config.api_protocol == "chat_completions"
+            else ""
+        ),
+        "request_url": (
+            structured_api_url(config.endpoint, config.api_protocol)
+            if is_cli or (config.endpoint and config.api_protocol in LLM_API_PROTOCOLS)
+            else ""
+        ),
+        "model": effective_model if is_cli else config.model,
+        "cli_model": config.model if is_cli else "",
         "key_source": config.key_source,
         "api_key_env": config.api_key_env,
         "api_key_present": config.has_api_key,
         "direct_key_env": "SHARED_CONTEXT_CENTRAL_LLM_API_KEY",
         "role": "central_steward_governance",
-        "structured_outputs": structured_output_mode(config.endpoint),
+        "structured_outputs": (
+            "codex_cli_output_schema"
+            if is_cli
+            else "responses_json_schema_strict_required"
+            if config.api_protocol == "responses"
+            else structured_output_mode(config.endpoint)
+        ),
         "capabilities": [
             "summary",
             "tags_intents",
@@ -611,10 +900,19 @@ def llm_doctor(check_connection: bool = False, timeout: float | None = None) -> 
         ],
         "note": "Central Steward LLM 是中央服必需能力。工程层只校验 schema、权限边界、落盘和审计；缺 key 或调用失败时资源挂起等待重试，不走关键词规则分类。",
     }
-    if config.has_api_key and (not config.endpoint or not config.model):
-        payload["status"] = "missing_configuration"
     if check_connection:
-        if not config.has_api_key:
+        if invalid_protocol:
+            payload["connection"] = {
+                "status": "skipped",
+                "reason": "invalid_api_protocol",
+            }
+        elif is_cli:
+            try:
+                payload["connection"] = central_steward_ping(timeout=timeout)
+            except CentralStewardLLMError as exc:
+                payload["connection"] = {"status": "failed", "reason": str(exc)}
+                payload["status"] = "unreachable"
+        elif not config.has_api_key:
             payload["connection"] = {"status": "skipped", "reason": f"api_key_missing:{config.api_key_env}"}
         elif not config.endpoint or not config.model:
             payload["connection"] = {"status": "skipped", "reason": "central_llm_endpoint_or_model_missing"}
@@ -688,42 +986,30 @@ def central_steward_json(
     completion_limit = int(max_completion_tokens)
     if completion_limit <= 0:
         raise ValueError("central_steward_completion_token_limit_required")
-    request_timeout = timeout if timeout is not None else central_llm_timeout_seconds()
-    endpoint = config.endpoint.rstrip("/")
-    url = chat_completions_url(endpoint)
-    model = resolve_central_model(config.model, tier="fast")
-    body: dict[str, Any] = {
-        "model": model,
-        "messages": central_steward_messages(task, payload),
-        "temperature": 0.1,
-        "response_format": strict_response_format(
-            task,
-            central_steward_response_schema(task, payload),
-        ),
-        "max_completion_tokens": completion_limit,
-    }
+    default_timeout = 120.0 if config.api_protocol == "codex_cli" else 45.0
+    request_timeout = (
+        timeout
+        if timeout is not None
+        else central_llm_timeout_seconds(default_timeout)
+    )
     require_llm_configuration(config)
-    body = maybe_attach_prompt_cache_key(
-        body,
-        endpoint=config.endpoint,
-        cache_key=f"central:steward:{task}",
-    )
-    body = prepare_structured_chat_body(config.endpoint, body)
-    req = request.Request(
-        url,
-        data=compact_json(body).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {config.api_key}",
-        },
-        method="POST",
-    )
     try:
-        return request_structured_json(
-            req, body, request_timeout, task=f"central_{task}", side="central", tier="fast", model=model,
+        return _dispatch_central_structured_json(
+            config=config,
+            task=f"central_{task}",
+            schema_name=task,
+            schema=central_steward_response_schema(task, payload),
+            messages=central_steward_messages(task, payload),
+            tier="fast",
+            timeout=request_timeout,
+            temperature=0.1,
+            max_completion_tokens=completion_limit,
+            cache_key=f"central:steward:{task}",
         )
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
+    except CentralStewardLLMError:
+        raise
     except Exception as exc:
         raise CentralStewardLLMUnavailable(
             f"llm_request_failed:{_provider_failure_kind(exc)}"
@@ -742,6 +1028,12 @@ def central_steward_input_upper_bound(
     added envelope field.
     """
 
+    config = load_llm_config()
+    protocol = (
+        config.api_protocol
+        if config.api_protocol in LLM_API_PROTOCOLS
+        else "chat_completions"
+    )
     request_contract = {
         "messages": central_steward_messages(task, payload),
         "response_format": strict_response_format(
@@ -749,9 +1041,10 @@ def central_steward_input_upper_bound(
             central_steward_response_schema(task, payload),
         ),
     }
-    request_contract = prepare_structured_chat_body(
-        load_llm_config().endpoint,
+    request_contract = prepare_structured_body(
+        config.endpoint,
         request_contract,
+        protocol,
     )
     return max(
         1,
@@ -775,61 +1068,44 @@ def central_search_rerank_json(
     validate_search_query(query)
     config = load_llm_config()
     require_llm_configuration(config)
-    url = chat_completions_url(config.endpoint.rstrip("/"))
-    model = resolve_central_model(config.model, tier="fast")
-    body: dict[str, Any] = {
-        "model": model,
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "你是 shared-context 的使用端搜索重排器。"
-                    "你只能基于给定 compact candidates 的标题、摘要、标签、意图、示例和风险做排序。"
-                    "不要假设你读取了资源正文，不要改变权限，不要加入候选列表之外的 resource_id。"
-                    "输出严格 JSON：resource_ids 按最相关到最不相关排序，reason 用一句话说明排序依据。"
-                ),
-            },
-            {
-                "role": "user",
-                "content": compact_json(
-                    {
-                        "task": "search_rerank",
-                        "output_schema_enforced_by_provider": True,
-                        "query": query,
-                        "query_plan": query_plan,
-                        "candidates": candidates,
-                    }
-                ),
-            },
-        ],
-        "temperature": 0.0,
-        "response_format": strict_response_format(
-            "central_search_rerank",
-            central_rank_response_schema(candidates),
-        ),
-    }
-    body = maybe_attach_prompt_cache_key(
-        body,
-        endpoint=config.endpoint,
-        cache_key="central:search_rerank",
-    )
-    body = prepare_structured_chat_body(config.endpoint, body)
-    req = request.Request(
-        url,
-        data=compact_json(body).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {config.api_key}",
-        },
-        method="POST",
-    )
     if float(timeout) < HANDBOOK_RERANK_MIN_PROVIDER_TIMEOUT_SECONDS:
         raise CentralStewardLLMUnavailable(
             "search_rerank_deadline_exhausted"
         )
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "你是 shared-context 的使用端搜索重排器。"
+                "你只能基于给定 compact candidates 的标题、摘要、标签、意图、示例和风险做排序。"
+                "不要假设你读取了资源正文，不要改变权限，不要加入候选列表之外的 resource_id。"
+                "输出严格 JSON：resource_ids 按最相关到最不相关排序，reason 用一句话说明排序依据。"
+            ),
+        },
+        {
+            "role": "user",
+            "content": compact_json(
+                {
+                    "task": "search_rerank",
+                    "output_schema_enforced_by_provider": True,
+                    "query": query,
+                    "query_plan": query_plan,
+                    "candidates": candidates,
+                }
+            ),
+        },
+    ]
     try:
-        return request_structured_json(
-            req, body, timeout, task="central_search_rerank", side="central", tier="fast", model=model,
+        return _dispatch_central_structured_json(
+            config=config,
+            task="central_search_rerank",
+            schema_name="central_search_rerank",
+            schema=central_rank_response_schema(candidates),
+            messages=messages,
+            tier="fast",
+            timeout=timeout,
+            temperature=0.0,
+            cache_key="central:search_rerank",
         )
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
@@ -837,6 +1113,8 @@ def central_search_rerank_json(
         raise CentralStewardLLMUnavailable(
             "search_rerank_deadline_exhausted"
         ) from exc
+    except CentralStewardLLMError:
+        raise
     except Exception as exc:
         raise CentralStewardLLMUnavailable(
             f"search_rerank_failed:{_provider_failure_kind(exc)}"
@@ -1016,62 +1294,51 @@ def central_design_search_json(
     validate_search_query(query)
     config = load_llm_config()
     require_llm_configuration(config)
-    model = resolve_central_model(config.model, tier="fast")
-    body: dict[str, Any] = {
-        "model": model,
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "你是 shared-context 的设计方案使用端判断器。工程层已经完成权限过滤和 top K 候选筛选。"
-                    "你只能使用给定候选的 compact 摘要和有限演进片段，不能加入候选之外的 resource_id，不能假设读取了原始聊天，"
-                    "不能改变权限。design_artifact 是真实 Markdown 方案的 Manifest，design_evolution 是原因与演进 Note。"
-                    "用户问当前实际方案时优先 design_artifact；问为什么或模块为何改动时优先 design_evolution，并用同对象 artifact 佐证。"
-                    "不能声称中央已读取 design_artifact 原文；只能依据其摘要，实际原文由使用端在本地 checkout 中读取。严格输出 JSON。"
-                ),
-            },
-            {
-                "role": "user",
-                "content": compact_json(
-                    {
-                        "task": "design_artifact_and_evolution_candidate_judgment",
-                        "output_schema_enforced_by_provider": True,
-                        "limits": {
-                            "candidate_count": len(candidates),
-                            "snippets_are_bounded": True,
-                            "raw_transcript_available": False,
-                        },
-                        "query": query,
-                        "query_plan": query_plan,
-                        "candidates": candidates,
-                    }
-                ),
-            },
-        ],
-        "temperature": 0.0,
-        "response_format": strict_response_format(
-            "central_design_search_judgment",
-            central_rank_response_schema(candidates),
-        ),
-    }
-    body = maybe_attach_prompt_cache_key(
-        body,
-        endpoint=config.endpoint,
-        cache_key="central:design_search",
-    )
-    body = prepare_structured_chat_body(config.endpoint, body)
-    req = request.Request(
-        chat_completions_url(config.endpoint.rstrip("/")),
-        data=compact_json(body).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {config.api_key}"},
-        method="POST",
-    )
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "你是 shared-context 的设计方案使用端判断器。工程层已经完成权限过滤和 top K 候选筛选。"
+                "你只能使用给定候选的 compact 摘要和有限演进片段，不能加入候选之外的 resource_id，不能假设读取了原始聊天，"
+                "不能改变权限。design_artifact 是真实 Markdown 方案的 Manifest，design_evolution 是原因与演进 Note。"
+                "用户问当前实际方案时优先 design_artifact；问为什么或模块为何改动时优先 design_evolution，并用同对象 artifact 佐证。"
+                "不能声称中央已读取 design_artifact 原文；只能依据其摘要，实际原文由使用端在本地 checkout 中读取。严格输出 JSON。"
+            ),
+        },
+        {
+            "role": "user",
+            "content": compact_json(
+                {
+                    "task": "design_artifact_and_evolution_candidate_judgment",
+                    "output_schema_enforced_by_provider": True,
+                    "limits": {
+                        "candidate_count": len(candidates),
+                        "snippets_are_bounded": True,
+                        "raw_transcript_available": False,
+                    },
+                    "query": query,
+                    "query_plan": query_plan,
+                    "candidates": candidates,
+                }
+            ),
+        },
+    ]
     try:
-        return request_structured_json(
-            req, body, timeout, task="central_design_search", side="central", tier="fast", model=model,
+        return _dispatch_central_structured_json(
+            config=config,
+            task="central_design_search",
+            schema_name="central_design_search_judgment",
+            schema=central_rank_response_schema(candidates),
+            messages=messages,
+            tier="fast",
+            timeout=timeout,
+            temperature=0.0,
+            cache_key="central:design_search",
         )
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
+    except CentralStewardLLMError:
+        raise
     except Exception as exc:
         raise CentralStewardLLMUnavailable(
             f"design_search_failed:{_provider_failure_kind(exc)}"
@@ -1152,7 +1419,6 @@ def central_design_canonical_patch_json(
         if timeout is not None
         else central_llm_timeout_seconds(DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS)
     )
-    model = resolve_central_model(config.model, tier="main")
     patch_system = compose_cached_system_prompt(
         _DESIGN_CANONICAL_SYSTEM_PROMPT
         + "增量合并模式：当对已有 target 做 evolve 时，不要重写整篇旧正文；"
@@ -1161,50 +1427,37 @@ def central_design_canonical_patch_json(
         "未变动的旧主题严禁重复输出；若需要大规模重组或 supersede，返回 decision=full_merge_required。",
         _DESIGN_CANONICAL_ENGINEERING_RULES,
     )
-    body: dict[str, Any] = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": patch_system},
-            {
-                "role": "user",
-                "content": compact_json(
-                    {
-                        "task": "design_canonical_incremental_patch.v1",
-                        "output_schema_enforced_by_provider": True,
-                        "payload": _canonical_prompt_payload(payload),
-                    }
-                ),
-            },
-        ],
-        "temperature": 0.1,
-        "response_format": strict_response_format(
-            "design_canonical_incremental_patch_v1",
-            central_design_canonical_patch_response_schema(),
-        ),
-        "max_completion_tokens": max(512, int(max_completion_tokens)),
-    }
-    body = maybe_attach_prompt_cache_key(
-        body,
-        endpoint=config.endpoint,
-        cache_key="central:design_canonical_patch",
-    )
-    body = prepare_structured_chat_body(config.endpoint, body)
-    req = request.Request(
-        chat_completions_url(config.endpoint.rstrip("/")),
-        data=compact_json(body).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {config.api_key}",
+    messages = [
+        {"role": "system", "content": patch_system},
+        {
+            "role": "user",
+            "content": compact_json(
+                {
+                    "task": "design_canonical_incremental_patch.v1",
+                    "output_schema_enforced_by_provider": True,
+                    "payload": _canonical_prompt_payload(payload),
+                }
+            ),
         },
-        method="POST",
-    )
+    ]
     started = time.monotonic()
     try:
-        return request_structured_json(
-            req, body, request_timeout, task="central_design_canonical_patch", side="central", tier="main", model=model,
+        return _dispatch_central_structured_json(
+            config=config,
+            task="central_design_canonical_patch",
+            schema_name="design_canonical_incremental_patch_v1",
+            schema=central_design_canonical_patch_response_schema(),
+            messages=messages,
+            tier="main",
+            timeout=request_timeout,
+            temperature=0.1,
+            max_completion_tokens=max(512, int(max_completion_tokens)),
+            cache_key="central:design_canonical_patch",
         )
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
+    except CentralStewardLLMError:
+        raise
     except Exception as exc:
         raise CentralStewardLLMUnavailable(
             f"design_canonical_patch_failed:{_provider_failure_diagnostic(exc, started)}"
@@ -1229,58 +1482,44 @@ def central_design_canonical_json(
         if timeout is not None
         else central_llm_timeout_seconds(DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS)
     )
-    model = resolve_central_model(config.model, tier="main")
     system_prompt = compose_cached_system_prompt(
         _DESIGN_CANONICAL_SYSTEM_PROMPT,
         _DESIGN_CANONICAL_ENGINEERING_RULES,
     )
-    body: dict[str, Any] = {
-        "model": model,
-        "messages": [
-            {
-                "role": "system",
-                "content": system_prompt,
-            },
-            {
-                "role": "user",
-                "content": compact_json(
-                    {
-                        "task": "design_canonical_decision.v1",
-                        "output_schema_enforced_by_provider": True,
-                        "payload": _canonical_prompt_payload(payload),
-                    }
-                ),
-            },
-        ],
-        "temperature": 0.1,
-        "response_format": strict_response_format(
-            "design_canonical_decision_v1",
-            central_design_canonical_response_schema(payload),
-        ),
-        "max_completion_tokens": completion_limit,
-    }
-    body = maybe_attach_prompt_cache_key(
-        body,
-        endpoint=config.endpoint,
-        cache_key="central:design_canonical",
-    )
-    body = prepare_structured_chat_body(config.endpoint, body)
-    req = request.Request(
-        chat_completions_url(config.endpoint.rstrip("/")),
-        data=compact_json(body).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {config.api_key}",
+    messages = [
+        {
+            "role": "system",
+            "content": system_prompt,
         },
-        method="POST",
-    )
+        {
+            "role": "user",
+            "content": compact_json(
+                {
+                    "task": "design_canonical_decision.v1",
+                    "output_schema_enforced_by_provider": True,
+                    "payload": _canonical_prompt_payload(payload),
+                }
+            ),
+        },
+    ]
     started = time.monotonic()
     try:
-        return request_structured_json(
-            req, body, request_timeout, task="central_design_canonical", side="central", tier="main", model=model,
+        return _dispatch_central_structured_json(
+            config=config,
+            task="central_design_canonical",
+            schema_name="design_canonical_decision_v1",
+            schema=central_design_canonical_response_schema(payload),
+            messages=messages,
+            tier="main",
+            timeout=request_timeout,
+            temperature=0.1,
+            max_completion_tokens=completion_limit,
+            cache_key="central:design_canonical",
         )
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
+    except CentralStewardLLMError:
+        raise
     except Exception as exc:
         raise CentralStewardLLMUnavailable(
             f"design_canonical_failed:{_provider_failure_diagnostic(exc, started)}"
@@ -1389,39 +1628,24 @@ def central_user_knowledge_json(
         if timeout is not None
         else central_llm_timeout_seconds(DEFAULT_CANONICAL_LLM_TIMEOUT_SECONDS)
     )
-    model = resolve_central_model(config.model, tier="main")
-    body: dict[str, Any] = {
-        "model": model,
-        "messages": central_user_knowledge_messages(payload),
-        "temperature": 0.1,
-        "response_format": strict_response_format(
-            USER_KNOWLEDGE_CANONICAL_CONTRACT,
-            central_user_knowledge_response_schema(payload),
-        ),
-        "max_completion_tokens": completion_limit,
-    }
-    body = maybe_attach_prompt_cache_key(
-        body,
-        endpoint=config.endpoint,
-        cache_key="central:user_knowledge",
-    )
-    body = prepare_structured_chat_body(config.endpoint, body)
-    req = request.Request(
-        chat_completions_url(config.endpoint.rstrip("/")),
-        data=compact_json(body).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {config.api_key}",
-        },
-        method="POST",
-    )
     started = time.monotonic()
     try:
-        result = request_structured_json(
-            req, body, request_timeout, task="central_user_knowledge", side="central", tier="main", model=model,
+        result = _dispatch_central_structured_json(
+            config=config,
+            task="central_user_knowledge",
+            schema_name=USER_KNOWLEDGE_CANONICAL_CONTRACT,
+            schema=central_user_knowledge_response_schema(payload),
+            messages=central_user_knowledge_messages(payload),
+            tier="main",
+            timeout=request_timeout,
+            temperature=0.1,
+            max_completion_tokens=completion_limit,
+            cache_key="central:user_knowledge",
         )
     except StructuredOutputError as exc:
         raise CentralStewardLLMInvalidResponse(str(exc)) from exc
+    except CentralStewardLLMError:
+        raise
     except Exception as exc:
         raise CentralStewardLLMUnavailable(
             "user_knowledge_canonical_failed:"
@@ -1435,12 +1659,18 @@ def central_user_knowledge_input_upper_bound(
 ) -> int:
     """Conservative budget units from the exact User dispatch messages."""
 
+    config = load_llm_config()
+    protocol = (
+        config.api_protocol
+        if config.api_protocol in LLM_API_PROTOCOLS
+        else "chat_completions"
+    )
     return max(
         1,
         len(
             json.dumps(
-                prepare_structured_chat_body(
-                    load_llm_config().endpoint,
+                prepare_structured_body(
+                    config.endpoint,
                     {
                         "messages": central_user_knowledge_messages(payload),
                         "response_format": strict_response_format(
@@ -1448,6 +1678,7 @@ def central_user_knowledge_input_upper_bound(
                             central_user_knowledge_response_schema(payload),
                         ),
                     },
+                    protocol,
                 ),
                 ensure_ascii=False,
                 sort_keys=True,

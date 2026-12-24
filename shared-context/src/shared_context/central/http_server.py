@@ -188,6 +188,42 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             selector, manifest_from_dict(artifact)
         )
 
+    def dispatch_work_notification(
+        target_user_ids: list[str],
+        notification: dict[str, Any],
+    ) -> None:
+        if not target_user_ids:
+            return
+        threading.Thread(
+            target=broker.notify_owner_users,
+            args=(list(target_user_ids), dict(notification)),
+            kwargs={"timeout": 1.5},
+            name="shared-context-owner-notify",
+            daemon=True,
+        ).start()
+
+    def build_handoff_notification(
+        principal: AuthenticatedPrincipal,
+        snapshot: dict[str, Any],
+    ) -> dict[str, Any]:
+        intent = snapshot.get("intent") if isinstance(snapshot.get("intent"), dict) else {}
+        profile = work_handoff_service().member_profile(principal.team_id, principal.user_id)
+        handoff_id = str(snapshot.get("handoff_id") or "")
+        return {
+            "event_type": "work_intent_handoff",
+            "handoff_id": handoff_id,
+            "thread_id": str(intent.get("thread_id") or handoff_id),
+            "workspace_id": str(snapshot.get("workspace_id") or ""),
+            "sender_user_id": principal.user_id,
+            "sender_display_name": str(profile.get("display_name") or ""),
+            "title": str(intent.get("title") or ""),
+            "goal": str(intent.get("goal") or "")[:400],
+            "next_action": str(intent.get("next_action") or "")[:400],
+            "intent_type": str(intent.get("intent_type") or "general_intent"),
+            "collaboration_mode": str(intent.get("collaboration_mode") or "handoff"),
+            "created_at": now_iso(),
+        }
+
     def publish_media_handoff(handler: JsonHandler, payload: dict[str, Any]) -> dict[str, Any]:
         principal = authenticated_principal_payload(payload)
         if handler.headers.get_content_type() != "application/octet-stream":
@@ -202,12 +238,20 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             raise ValueError("work_handoff_media_metadata_invalid")
         snapshot = json.loads(handler.rfile.read(metadata_size))
         try:
-            return work_handoff_service().publish(
+            result = work_handoff_service().publish(
                 principal, snapshot, lambda selector: can_access_handoff_artifact(principal, selector),
                 stream=handler.rfile, stream_size=length - 4 - metadata_size,
             )
         except GovernanceConflictError as exc:
             return {"status": "conflict", "reason": str(exc)}
+        if result.get("status") == "ok" and result.get("handoff_status") == "delivered":
+            recipient_ids = [
+                str(item.get("ref") or "")
+                for item in snapshot.get("recipients", [])
+                if isinstance(item, dict) and item.get("kind") == "user" and str(item.get("ref") or "")
+            ]
+            dispatch_work_notification(recipient_ids, build_handoff_notification(principal, snapshot))
+        return result
     maintenance_state_lock = threading.Lock()
     maintenance_state: dict[str, Any] = {
         "status": "pending",
@@ -635,9 +679,66 @@ def make_broker_server(host: str, port: int, team_home: Path | None = None, toke
             if path == "/work-intents/read":
                 return service.read(principal, payload["handoff_id"], can_access)
             try:
-                return service.publish(principal, payload["snapshot"], can_access)
+                result = service.publish(principal, payload["snapshot"], can_access)
             except GovernanceConflictError as exc:
                 return {"status": "conflict", "reason": str(exc)}
+            if result.get("status") == "ok" and result.get("handoff_status") == "delivered":
+                snapshot = payload["snapshot"]
+                recipient_ids = [
+                    str(item.get("ref") or "")
+                    for item in snapshot.get("recipients", [])
+                    if isinstance(item, dict) and item.get("kind") == "user" and str(item.get("ref") or "")
+                ]
+                dispatch_work_notification(recipient_ids, build_handoff_notification(principal, snapshot))
+            return result
+        if path in {"/work-intents/reply", "/work-intents/replies", "/work-intents/thread"}:
+            required_field = {
+                "/work-intents/reply": "reply",
+                "/work-intents/replies": "limit",
+                "/work-intents/thread": "thread_id",
+            }[path]
+            allowed_fields = {"_authenticated_principal", "actor_user_id", required_field}
+            if set(payload) != allowed_fields:
+                raise ValueError("work_handoff_request_invalid")
+            service = work_handoff_service()
+
+            def can_access(selector: dict[str, Any]) -> bool:
+                return can_access_handoff_artifact(principal, selector)
+
+            if path == "/work-intents/replies":
+                return service.list_replies(principal, payload["limit"])
+            if path == "/work-intents/thread":
+                return service.thread(principal, payload["thread_id"], can_access)
+            try:
+                result = service.reply(principal, payload["reply"], can_access)
+            except GovernanceConflictError as exc:
+                return {"status": "conflict", "reason": str(exc)}
+            if result.get("status") == "ok":
+                reply_payload = payload["reply"] if isinstance(payload["reply"], dict) else {}
+                notify_targets = [
+                    str(uid) for uid in result.get("notify_user_ids", []) if str(uid).strip()
+                ]
+                dispatch_work_notification(
+                    notify_targets,
+                    {
+                        "event_type": "work_intent_reply",
+                        "reply_id": str(result.get("reply_id") or ""),
+                        "handoff_id": str(result.get("handoff_id") or ""),
+                        "thread_id": str(result.get("thread_id") or ""),
+                        "workspace_id": str(result.get("workspace_id") or ""),
+                        "author_user_id": str(result.get("author_user_id") or principal.user_id),
+                        "author_display_name": str(result.get("author_display_name") or ""),
+                        "summary": str(result.get("summary") or ""),
+                        "details": str(reply_payload.get("details") or "")[:4000],
+                        "status_hint": str(result.get("status_hint") or "replied"),
+                        "execution_agent": str(reply_payload.get("execution_agent") or ""),
+                        "execution_mode": str(reply_payload.get("execution_mode") or ""),
+                        "remote_session_id": str(reply_payload.get("remote_session_id") or ""),
+                        "origin_session": result.get("origin_session") or {},
+                        "created_at": str(result.get("created_at") or now_iso()),
+                    },
+                )
+            return result
         if path == "/work-intents/status":
             fields = set(payload) - {"_authenticated_principal", "actor_user_id"}
             if not {"handoff_id", "status"}.issubset(fields) or not fields <= {"handoff_id", "status", "note"}:

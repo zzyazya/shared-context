@@ -27,8 +27,10 @@ from ..contracts.work_media import receive_media, validate_media_id
 from ..contracts.work_intent import (
     WORK_HANDOFF_FIELDS,
     WORK_INTENT_MAX_BYTES,
+    WORK_INTENT_REPLY_MAX_BYTES,
     normalize_recipients,
     normalize_work_intent_payload,
+    normalize_work_reply_payload,
     work_handoff_display_name,
     work_intent_id,
 )
@@ -83,6 +85,19 @@ class CentralWorkHandoffs:
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY(handoff_id, user_id)
                 )""",
+                """CREATE TABLE IF NOT EXISTS handoff_replies(
+                    reply_id TEXT PRIMARY KEY,
+                    handoff_id TEXT NOT NULL REFERENCES handoffs(handoff_id),
+                    thread_id TEXT NOT NULL,
+                    team_id TEXT NOT NULL,
+                    author_user_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )""",
+                """CREATE INDEX IF NOT EXISTS handoff_replies_lookup
+                   ON handoff_replies(team_id, handoff_id, created_at)""",
+                """CREATE INDEX IF NOT EXISTS handoff_replies_thread
+                   ON handoff_replies(team_id, thread_id, created_at)""",
             ),
         )
 
@@ -308,12 +323,19 @@ class CentralWorkHandoffs:
                 """SELECT handoffs.*,
                           COALESCE(hrs.status, 'pending') AS recipient_status,
                           COALESCE(hrs.note, '') AS recipient_note,
-                          COALESCE(hrs.updated_at, '') AS recipient_updated_at
+                          COALESCE(hrs.updated_at, '') AS recipient_updated_at,
+                          COALESCE(mp.display_name, '') AS sender_display_name,
+                          (SELECT COUNT(1) FROM handoff_replies hr
+                            WHERE hr.handoff_id = handoffs.handoff_id
+                              AND hr.team_id = handoffs.team_id) AS reply_count
                    FROM handoff_recipients
                    JOIN handoffs USING(handoff_id)
                    LEFT JOIN handoff_recipient_status hrs
                      ON hrs.handoff_id = handoffs.handoff_id
                     AND hrs.user_id = handoff_recipients.user_id
+                   LEFT JOIN member_profiles mp
+                     ON mp.team_id = handoffs.team_id
+                    AND mp.user_id = handoffs.owner_user_id
                    WHERE handoff_recipients.team_id=? AND handoff_recipients.user_id=?
                    ORDER BY handoffs.created_at DESC, handoffs.handoff_id DESC""",
                 (principal.team_id, principal.user_id),
@@ -329,13 +351,18 @@ class CentralWorkHandoffs:
                     "intent_id": snapshot["intent_id"],
                     "intent_revision": snapshot["intent_revision"],
                     "sender_user_id": row["owner_user_id"],
+                    "sender_display_name": str(row["sender_display_name"] or ""),
                     "created_at": row["created_at"],
                     "title": intent["title"],
                     "intent_type": intent["intent_type"],
+                    "collaboration_mode": str(intent.get("collaboration_mode") or "handoff"),
+                    "thread_id": str(intent.get("thread_id") or row["handoff_id"]),
+                    "goal": str(intent.get("goal") or "")[:400],
                     "next_action": intent["next_action"],
                     "recipient_status": str(row["recipient_status"] or "pending"),
                     "recipient_note": str(row["recipient_note"] or ""),
                     "recipient_updated_at": str(row["recipient_updated_at"] or ""),
+                    "reply_count": int(row["reply_count"] or 0),
                 })
                 if len(items) == limit:
                     break
@@ -402,11 +429,15 @@ class CentralWorkHandoffs:
                 """SELECT handoffs.*,
                           COALESCE(hrs.status, 'pending') AS recipient_status,
                           COALESCE(hrs.note, '') AS recipient_note,
-                          COALESCE(hrs.updated_at, '') AS recipient_updated_at
+                          COALESCE(hrs.updated_at, '') AS recipient_updated_at,
+                          COALESCE(mp.display_name, '') AS sender_display_name
                    FROM handoffs
                    LEFT JOIN handoff_recipient_status hrs
                      ON hrs.handoff_id = handoffs.handoff_id
                     AND hrs.user_id = ?
+                   LEFT JOIN member_profiles mp
+                     ON mp.team_id = handoffs.team_id
+                    AND mp.user_id = handoffs.owner_user_id
                    WHERE handoffs.handoff_id=? AND handoffs.team_id=?
                    AND (handoffs.owner_user_id=? OR EXISTS(
                        SELECT 1 FROM handoff_recipients
@@ -414,21 +445,312 @@ class CentralWorkHandoffs:
                    ))""",
                 (principal.user_id, handoff_id, principal.team_id, principal.user_id, principal.user_id),
             ).fetchone()
+            reply_rows = (
+                db.execute(
+                    """SELECT hr.*, COALESCE(mp.display_name, '') AS author_display_name
+                       FROM handoff_replies hr
+                       LEFT JOIN member_profiles mp
+                         ON mp.team_id = hr.team_id AND mp.user_id = hr.author_user_id
+                       WHERE hr.team_id=? AND hr.handoff_id=?
+                       ORDER BY hr.created_at ASC, hr.reply_id ASC""",
+                    (principal.team_id, handoff_id),
+                ).fetchall()
+                if row is not None
+                else []
+            )
         if row is None or not self._has_current_access(principal, row):
             return {"status": "not_found", "reason": "work_handoff_not_found"}
         snapshot = json.loads(row["snapshot_json"])
         artifacts = snapshot["intent"]["artifacts"]
         visible = [item for item in artifacts if can_access_artifact(item["exact_selector"])]
         snapshot["intent"]["artifacts"] = visible
+        replies = [self._format_reply_row(reply_row, can_access_artifact) for reply_row in reply_rows]
         return {
             "status": "ok",
             **snapshot,
             "sender_user_id": row["owner_user_id"],
+            "sender_display_name": str(row["sender_display_name"] or ""),
+            "collaboration_mode": str(snapshot["intent"].get("collaboration_mode") or "handoff"),
+            "thread_id": str(snapshot["intent"].get("thread_id") or handoff_id),
             "created_at": row["created_at"],
             "recipient_status": str(row["recipient_status"] or "pending"),
             "recipient_note": str(row["recipient_note"] or ""),
             "recipient_updated_at": str(row["recipient_updated_at"] or ""),
+            "replies": replies,
+            "reply_count": len(replies),
             "unavailable_artifact_count": len(artifacts) - len(visible),
+        }
+
+    def reply(
+        self,
+        principal: AuthenticatedPrincipal,
+        raw: Mapping[str, Any],
+        can_access_artifact: Callable[[dict[str, Any]], bool],
+    ) -> dict[str, Any]:
+        normalized = normalize_work_reply_payload(raw)
+        handoff_id = normalized["handoff_id"]
+        reply_id = normalized["reply_id"]
+        encoded = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) > WORK_INTENT_REPLY_MAX_BYTES:
+            raise ValueError("work_intent_reply_too_large")
+        with runtime_sqlite_transaction(self.db_path, foreign_keys=True) as db:
+            row = db.execute(
+                """SELECT handoffs.* FROM handoffs
+                   WHERE handoffs.handoff_id=? AND handoffs.team_id=?
+                   AND (handoffs.owner_user_id=? OR EXISTS(
+                       SELECT 1 FROM handoff_recipients
+                       WHERE handoff_recipients.handoff_id=handoffs.handoff_id AND user_id=?
+                   ))""",
+                (handoff_id, principal.team_id, principal.user_id, principal.user_id),
+            ).fetchone()
+            if row is None or not self._has_current_access(principal, row):
+                raise GovernanceAuthorizationError("work_handoff_reply_forbidden")
+            snapshot = json.loads(row["snapshot_json"])
+            thread_id = str(snapshot["intent"].get("thread_id") or handoff_id)
+            for item in normalized.get("artifacts", []):
+                selector = item["exact_selector"]
+                if selector["scope_ref"] != row["scope_ref"] or not can_access_artifact(selector):
+                    raise GovernanceAuthorizationError("work_handoff_artifact_unavailable")
+            existing = db.execute(
+                "SELECT * FROM handoff_replies WHERE reply_id=?",
+                (reply_id,),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["team_id"] != principal.team_id
+                    or existing["author_user_id"] != principal.user_id
+                    or existing["handoff_id"] != handoff_id
+                    or existing["payload_json"] != encoded
+                ):
+                    raise GovernanceConflictError("work_intent_reply_id_conflict")
+                created_at = str(existing["created_at"])
+            else:
+                created_at = now_iso()
+                db.execute(
+                    """INSERT INTO handoff_replies(
+                           reply_id, handoff_id, thread_id, team_id,
+                           author_user_id, payload_json, created_at
+                       ) VALUES(?,?,?,?,?,?,?)""",
+                    (
+                        reply_id,
+                        handoff_id,
+                        thread_id,
+                        principal.team_id,
+                        principal.user_id,
+                        encoded,
+                        created_at,
+                    ),
+                )
+            # If a recipient replied, also keep recipient_status up to date.
+            if principal.user_id != row["owner_user_id"]:
+                next_status = "resolved" if normalized["status_hint"] == "resolved" else "acknowledged"
+                db.execute(
+                    """INSERT INTO handoff_recipient_status(
+                           handoff_id, team_id, user_id, status, note, updated_at
+                       ) VALUES(?,?,?,?,?,?)
+                       ON CONFLICT(handoff_id, user_id) DO UPDATE SET
+                           status=excluded.status,
+                           note=excluded.note,
+                           updated_at=excluded.updated_at""",
+                    (
+                        handoff_id,
+                        principal.team_id,
+                        principal.user_id,
+                        next_status,
+                        normalized["summary"][:1000],
+                        created_at,
+                    ),
+                )
+            author_profile = db.execute(
+                """SELECT display_name FROM member_profiles
+                   WHERE team_id=? AND user_id=?""",
+                (principal.team_id, principal.user_id),
+            ).fetchone()
+            author_display_name = str(author_profile["display_name"] or "") if author_profile else ""
+            recipient_rows = db.execute(
+                """SELECT user_id FROM handoff_recipients
+                   WHERE team_id=? AND handoff_id=?""",
+                (principal.team_id, handoff_id),
+            ).fetchall()
+            notify_targets = [
+                str(r["user_id"])
+                for r in recipient_rows
+                if str(r["user_id"]) != principal.user_id
+            ]
+            if str(row["owner_user_id"]) != principal.user_id:
+                notify_targets.append(str(row["owner_user_id"]))
+        return {
+            "status": "ok",
+            "reply_id": reply_id,
+            "handoff_id": handoff_id,
+            "thread_id": thread_id,
+            "workspace_id": str(snapshot.get("workspace_id") or ""),
+            "author_user_id": principal.user_id,
+            "author_display_name": author_display_name,
+            "summary": normalized["summary"],
+            "status_hint": normalized["status_hint"],
+            "origin_session": snapshot["intent"].get("origin_session") or {},
+            "notify_user_ids": sorted(set(notify_targets)),
+            "created_at": created_at,
+        }
+
+    def list_replies(self, principal: AuthenticatedPrincipal, limit: int = 20) -> dict[str, Any]:
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("work_handoff_limit_invalid")
+        items: list[dict[str, Any]] = []
+        with closing(open_runtime_sqlite(self.db_path)) as db:
+            rows = db.execute(
+                """SELECT hr.*,
+                          h.owner_user_id AS handoff_owner_user_id,
+                          h.scope_ref AS scope_ref,
+                          h.lifecycle_epoch AS lifecycle_epoch,
+                          h.snapshot_json AS handoff_snapshot_json,
+                          COALESCE(mp.display_name, '') AS author_display_name
+                   FROM handoff_replies hr
+                   JOIN handoffs h ON h.handoff_id = hr.handoff_id
+                   LEFT JOIN member_profiles mp
+                     ON mp.team_id = hr.team_id AND mp.user_id = hr.author_user_id
+                   WHERE hr.team_id=?
+                     AND hr.author_user_id != ?
+                     AND (h.owner_user_id=? OR EXISTS(
+                         SELECT 1 FROM handoff_recipients r
+                         WHERE r.handoff_id = h.handoff_id AND r.user_id=?
+                     ))
+                   ORDER BY hr.created_at DESC, hr.reply_id DESC""",
+                (principal.team_id, principal.user_id, principal.user_id, principal.user_id),
+            )
+            for row in rows:
+                if not self._has_current_access(principal, row):
+                    continue
+                payload = json.loads(row["payload_json"])
+                snapshot = json.loads(row["handoff_snapshot_json"])
+                intent = snapshot["intent"]
+                items.append(
+                    {
+                        "reply_id": str(row["reply_id"]),
+                        "handoff_id": str(row["handoff_id"]),
+                        "thread_id": str(row["thread_id"]),
+                        "workspace_id": str(snapshot.get("workspace_id") or ""),
+                        "handoff_title": str(intent.get("title") or ""),
+                        "handoff_goal": str(intent.get("goal") or "")[:400],
+                        "origin_session": intent.get("origin_session") or {},
+                        "author_user_id": str(row["author_user_id"]),
+                        "author_display_name": str(row["author_display_name"] or ""),
+                        "summary": str(payload.get("summary") or ""),
+                        "details": str(payload.get("details") or ""),
+                        "status_hint": str(payload.get("status_hint") or "replied"),
+                        "execution_agent": str(payload.get("execution_agent") or ""),
+                        "execution_mode": str(payload.get("execution_mode") or ""),
+                        "remote_session_id": str(payload.get("remote_session_id") or ""),
+                        "audit_prompt_sha256": str(payload.get("audit_prompt_sha256") or ""),
+                        "created_at": str(row["created_at"]),
+                    }
+                )
+                if len(items) == limit:
+                    break
+        return {"status": "ok", "items": items, "count": len(items)}
+
+    def thread(
+        self,
+        principal: AuthenticatedPrincipal,
+        handoff_or_thread_id: str,
+        can_access_artifact: Callable[[dict[str, Any]], bool],
+    ) -> dict[str, Any]:
+        work_intent_id(handoff_or_thread_id)
+        with closing(open_runtime_sqlite(self.db_path)) as db:
+            # Resolve canonical thread_id if caller passed a handoff_id.
+            seed = db.execute(
+                """SELECT handoffs.* FROM handoffs
+                   WHERE handoffs.handoff_id=? AND handoffs.team_id=?
+                   AND (handoffs.owner_user_id=? OR EXISTS(
+                       SELECT 1 FROM handoff_recipients
+                       WHERE handoff_recipients.handoff_id=handoffs.handoff_id AND user_id=?
+                   ))""",
+                (handoff_or_thread_id, principal.team_id, principal.user_id, principal.user_id),
+            ).fetchone()
+            target_thread_id = handoff_or_thread_id
+            if seed is not None:
+                seed_snapshot = json.loads(seed["snapshot_json"])
+                target_thread_id = str(seed_snapshot["intent"].get("thread_id") or seed["handoff_id"])
+            candidate_rows = db.execute(
+                """SELECT handoffs.*, COALESCE(mp.display_name, '') AS sender_display_name
+                   FROM handoffs
+                   LEFT JOIN member_profiles mp
+                     ON mp.team_id = handoffs.team_id AND mp.user_id = handoffs.owner_user_id
+                   WHERE handoffs.team_id=?
+                     AND (handoffs.owner_user_id=? OR EXISTS(
+                         SELECT 1 FROM handoff_recipients
+                         WHERE handoff_recipients.handoff_id=handoffs.handoff_id AND user_id=?
+                     ))
+                   ORDER BY handoffs.created_at ASC, handoffs.handoff_id ASC""",
+                (principal.team_id, principal.user_id, principal.user_id),
+            ).fetchall()
+            matched_handoffs: list[dict[str, Any]] = []
+            matched_ids: set[str] = set()
+            for row in candidate_rows:
+                if not self._has_current_access(principal, row):
+                    continue
+                snapshot = json.loads(row["snapshot_json"])
+                row_thread = str(snapshot["intent"].get("thread_id") or row["handoff_id"])
+                if row_thread != target_thread_id and row["handoff_id"] != target_thread_id:
+                    continue
+                artifacts = snapshot["intent"]["artifacts"]
+                snapshot["intent"]["artifacts"] = [
+                    item for item in artifacts if can_access_artifact(item["exact_selector"])
+                ]
+                matched_ids.add(str(row["handoff_id"]))
+                matched_handoffs.append(
+                    {
+                        "handoff_id": str(row["handoff_id"]),
+                        "thread_id": row_thread,
+                        "workspace_id": str(snapshot["workspace_id"]),
+                        "sender_user_id": str(row["owner_user_id"]),
+                        "sender_display_name": str(row["sender_display_name"] or ""),
+                        "recipients": snapshot["recipients"],
+                        "collaboration_mode": str(snapshot["intent"].get("collaboration_mode") or "handoff"),
+                        "intent": snapshot["intent"],
+                        "created_at": str(row["created_at"]),
+                    }
+                )
+            if not matched_handoffs:
+                return {"status": "not_found", "reason": "work_handoff_thread_not_found"}
+            placeholders = ",".join("?" for _ in matched_ids)
+            reply_rows = db.execute(
+                f"""SELECT hr.*, COALESCE(mp.display_name, '') AS author_display_name
+                    FROM handoff_replies hr
+                    LEFT JOIN member_profiles mp
+                      ON mp.team_id = hr.team_id AND mp.user_id = hr.author_user_id
+                    WHERE hr.team_id=? AND hr.handoff_id IN ({placeholders})
+                    ORDER BY hr.created_at ASC, hr.reply_id ASC""",
+                (principal.team_id, *sorted(matched_ids)),
+            ).fetchall()
+        replies = [self._format_reply_row(r, can_access_artifact) for r in reply_rows]
+        return {
+            "status": "ok",
+            "thread_id": target_thread_id,
+            "handoffs": matched_handoffs,
+            "replies": replies,
+            "handoff_count": len(matched_handoffs),
+            "reply_count": len(replies),
+        }
+
+    @staticmethod
+    def _format_reply_row(
+        row: Mapping[str, Any],
+        can_access_artifact: Callable[[dict[str, Any]], bool],
+    ) -> dict[str, Any]:
+        payload = json.loads(row["payload_json"])
+        artifacts = payload.get("artifacts", [])
+        if artifacts:
+            payload["artifacts"] = [
+                item for item in artifacts if can_access_artifact(item["exact_selector"])
+            ]
+        return {
+            **payload,
+            "thread_id": str(row["thread_id"]),
+            "author_user_id": str(row["author_user_id"]),
+            "author_display_name": str(row["author_display_name"] or ""),
+            "created_at": str(row["created_at"]),
         }
 
     def _has_current_access(

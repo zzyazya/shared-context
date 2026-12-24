@@ -915,6 +915,7 @@ class LocalSidecar:
         team_broker_enabled: bool | None = None,
         snapshot_fallback_enabled: bool | None = None,
         distill_enabled: bool | None = None,
+        remote_agent_interaction_enabled: bool | None = None,
         allowed_personal_asset_roots: list[str] | None = None,
         append_personal_asset_roots: list[str] | None = None,
         remove_personal_asset_roots: list[str] | None = None,
@@ -954,6 +955,7 @@ class LocalSidecar:
             "team_broker_enabled": team_broker_enabled,
             "snapshot_fallback_enabled": snapshot_fallback_enabled,
             "distill_enabled": distill_enabled,
+            "remote_agent_interaction_enabled": remote_agent_interaction_enabled,
         }
         for field_name, value in explicit_boolean_changes.items():
             if value is not None:
@@ -8865,6 +8867,24 @@ class LocalSidecar:
             },
         )
         delivery = self._deliver_work_handoff(identity, result["handoff_id"])
+        try:
+            intent_payload = draft.get("intent") if isinstance(draft.get("intent"), dict) else {}
+            thread_id = str(intent_payload.get("thread_id") or result.get("handoff_id") or "")
+            explicit_origin = (
+                intent_payload.get("origin_session")
+                if isinstance(intent_payload.get("origin_session"), dict)
+                else None
+            )
+            self.collaboration.record_outbound_anchor(
+                handoff_id=str(result.get("handoff_id") or ""),
+                thread_id=thread_id,
+                workspace_id=workspace.workspace_id,
+                workspace_path=workspace.root_path,
+                summary=str(intent_payload.get("title") or intent_payload.get("goal") or "")[:400],
+                explicit_origin=explicit_origin,
+            )
+        except Exception:
+            pass
         return {**result, **delivery}
 
     def _resolve_work_handoff_recipients(
@@ -9042,6 +9062,165 @@ class LocalSidecar:
             return {"status": code_status, "reason": reason}
         except (OSError, RequestBudgetExceeded):
             return {"status": "central_unavailable", "reason": "work_handoff_broker_unavailable"}
+
+    @property
+    def collaboration(self) -> Any:
+        coord = getattr(self, "_collaboration_coordinator", None)
+        if coord is None:
+            from .collaboration_runtime import CollaborationCoordinator
+
+            coord = CollaborationCoordinator(self)
+            self._collaboration_coordinator = coord
+        return coord
+
+    def _ensure_central_team_client(self) -> None:
+        if not isinstance(self.team, HttpTeamBrokerClient):
+            self.runtime_config = load_runtime_config(self.paths)
+            central_url = broker_url(self.runtime_config)
+            central_token = broker_token(self.runtime_config)
+            if central_url:
+                self.team = HttpTeamBrokerClient(central_url, central_token)
+                self.owner_endpoint_url = owner_endpoint_url(self.runtime_config, central_url)
+                self.owner_endpoint_token = owner_endpoint_token(self.runtime_config)
+                if not self.owner_endpoint_token:
+                    from ..service_manager import configure_service_token
+
+                    self.owner_endpoint_token = configure_service_token(self.paths, "sidecar")
+        self.refresh_identity_binding()
+
+    def reply_work_handoff(
+        self,
+        *,
+        handoff_id: str,
+        summary: str = "",
+        details: str = "",
+        status_hint: str = "replied",
+        execution_agent: str = "",
+        execution_mode: str = "",
+        remote_session_id: str = "",
+        audit_prompt_sha256: str = "",
+        reply_id: str = "",
+    ) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required"}
+        work_intent_id(handoff_id)
+        policies = self.state.get_policies()
+        if not policies.route_enabled or not policies.team_broker_enabled:
+            return {"status": "forbidden", "reason": "work_handoff_broker_disabled"}
+        self._ensure_central_team_client()
+        if not isinstance(self.team, HttpTeamBrokerClient):
+            return {"status": "central_unavailable", "reason": "work_handoff_broker_not_configured"}
+        rid = str(reply_id or "").strip() or make_id("work-reply")
+        payload: dict[str, Any] = {
+            "reply_id": rid,
+            "handoff_id": handoff_id,
+            "summary": summary or (details[:400] if details else ""),
+            "details": details,
+            "status_hint": status_hint or "replied",
+        }
+        if execution_agent:
+            payload["execution_agent"] = execution_agent
+        if execution_mode:
+            payload["execution_mode"] = execution_mode
+        if remote_session_id:
+            payload["remote_session_id"] = remote_session_id
+        if audit_prompt_sha256:
+            payload["audit_prompt_sha256"] = audit_prompt_sha256
+        try:
+            result = self.team.submit_work_handoff_reply(payload)
+        except HTTPError as exc:
+            reason = http_error_reason(exc)
+            code_status = "forbidden" if exc.code in {401, 403} else "central_unavailable"
+            return {"status": code_status, "reason": reason}
+        except (OSError, RequestBudgetExceeded):
+            return {"status": "central_unavailable", "reason": "work_handoff_broker_unavailable"}
+        self.audit.record(
+            "work_intent_reply",
+            identity.user_id,
+            "work_intent",
+            "allow" if result.get("status") == "ok" else "deny",
+            str(result.get("reason") or result.get("status") or ""),
+            resource_id=handoff_id,
+            payload={
+                "reply_id": rid,
+                "status_hint": payload["status_hint"],
+                "execution_agent": execution_agent,
+                "execution_mode": execution_mode,
+                "remote_session_id": remote_session_id,
+                "audit_prompt_sha256": audit_prompt_sha256,
+            },
+        )
+        return result
+
+    def list_work_handoff_replies(self, limit: int = 20) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required"}
+        policies = self.state.get_policies()
+        if not policies.route_enabled or not policies.team_broker_enabled:
+            return {"status": "forbidden", "reason": "work_handoff_broker_disabled"}
+        self._ensure_central_team_client()
+        if not isinstance(self.team, HttpTeamBrokerClient):
+            return {"status": "central_unavailable", "reason": "work_handoff_broker_not_configured"}
+        try:
+            return self.team.list_work_handoff_replies(limit)
+        except HTTPError as exc:
+            reason = http_error_reason(exc)
+            code_status = "forbidden" if exc.code in {401, 403} else "central_unavailable"
+            return {"status": code_status, "reason": reason}
+        except (OSError, RequestBudgetExceeded):
+            return {"status": "central_unavailable", "reason": "work_handoff_broker_unavailable"}
+
+    def read_work_handoff_thread(self, thread_id: str) -> dict[str, Any]:
+        identity = self.state.get_identity()
+        if identity is None:
+            return {"status": "identity_required"}
+        work_intent_id(thread_id)
+        policies = self.state.get_policies()
+        if not policies.route_enabled or not policies.team_broker_enabled:
+            return {"status": "forbidden", "reason": "work_handoff_broker_disabled"}
+        self._ensure_central_team_client()
+        if not isinstance(self.team, HttpTeamBrokerClient):
+            return {"status": "central_unavailable", "reason": "work_handoff_broker_not_configured"}
+        try:
+            return self.team.read_work_handoff_thread(thread_id)
+        except HTTPError as exc:
+            reason = http_error_reason(exc)
+            code_status = "forbidden" if exc.code in {401, 403} else "central_unavailable"
+            return {"status": code_status, "reason": reason}
+        except (OSError, RequestBudgetExceeded):
+            return {"status": "central_unavailable", "reason": "work_handoff_broker_unavailable"}
+
+    def receive_owner_notification(
+        self,
+        notification: dict[str, Any],
+        *,
+        spawn_ui: bool = True,
+    ) -> dict[str, Any]:
+        return self.collaboration.on_incoming_notification(notification, spawn_ui=spawn_ui)
+
+    def poll_collaboration_notifications(self, *, spawn_ui: bool = True) -> dict[str, Any]:
+        return self.collaboration.poll_central_notifications(spawn_ui=spawn_ui)
+
+    def pending_collaboration_notifications(self) -> dict[str, Any]:
+        return self.collaboration.pending_popup_payload()
+
+    def handle_collaboration_popup_action(
+        self,
+        payload: dict[str, Any],
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        return self.collaboration.handle_popup_action(payload, dry_run=dry_run)
+
+    def handle_collaboration_launch_finished(
+        self,
+        payload: dict[str, Any],
+        *,
+        spawn_ui: bool = True,
+    ) -> dict[str, Any]:
+        return self.collaboration.handle_launch_finished(payload, spawn_ui=spawn_ui)
 
     def get_module_brief(
         self,
@@ -10357,6 +10536,7 @@ PERSONAL_PERMISSION_PRESETS: dict[str, dict[str, bool]] = {
         "team_broker_enabled": False,
         "snapshot_fallback_enabled": False,
         "distill_enabled": False,
+        "remote_agent_interaction_enabled": False,
     },
     "team_sharing_off": {
         "upload_enabled": False,
@@ -10434,6 +10614,11 @@ def personal_permission_logic(policies: LocalPolicies) -> dict[str, Any]:
         "distill_enabled": {
             "value": policies.distill_enabled,
             "controls": "是否允许用户蒸馏 Route 从授权工作对话形成 owner-specific 工作知识卡；原始聊天只留本机。默认关闭，需用户显式开启。",
+        },
+        "remote_agent_interaction_enabled": {
+            "value": policies.remote_agent_interaction_enabled,
+            "controls": "是否允许同事通过跨端协作触发本机可见 Agent/CLI 执行与回传；触发时仍需本机桌面弹窗确认，且所有提示词与执行历史强制写入本机聊天记录与审计日志。默认关闭，需用户显式开启。",
+            "when_false": "远端触发的本地 CLI 交互与回传会被 PolicyGate 拒绝，原因是 remote_agent_interaction_disabled（仍允许手动复制指令）。",
         },
         "permission_boundary": "这些都是本机个人策略，只限制本机参与和本机授权范围；不授予团队角色、不设置项目负责人、不修改中央服 ACL。",
     }

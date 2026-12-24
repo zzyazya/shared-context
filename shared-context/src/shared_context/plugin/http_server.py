@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -26,6 +27,7 @@ from ..contracts.sidecar_runtime import (
 )
 from ..contracts.storage import ProcessFileLock
 from ..contracts.utils import to_plain
+from ..runtime_launch import distribution_root
 from ..service_manager import configure_service_token, service_auth_paths, service_owner_lock_path
 from .hook_runtime import PersistentHookIngress, host_adapter
 from .owner_endpoint import OwnerLocalSidecar
@@ -117,9 +119,21 @@ def _release_owner_after_workers_stop(
         owner_lock.release()
 
 
+def _running_member_release_id() -> str:
+    if not getattr(sys, "frozen", False):
+        return ""
+    try:
+        manifest = json.loads((distribution_root() / "client-release.json").read_bytes())
+    except (OSError, ValueError):
+        return ""
+    release_id = manifest.get("release_id") if isinstance(manifest, dict) else None
+    return release_id if isinstance(release_id, str) and re.fullmatch(r"[0-9a-f]{64}", release_id) else ""
+
+
 def make_sidecar_server(host: str, port: int, home: Path | None = None, team_home: Path | None = None, token: str = "") -> ThreadingHTTPServer:
     auth_paths = ContextPaths(home, team_home)
     service_instance_id = service_instance_id_from_environment()
+    member_release_id = _running_member_release_id()
     owner_lock = ProcessFileLock(
         service_owner_lock_path(auth_paths, "sidecar")
     )
@@ -304,9 +318,21 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
                 },
             )
 
+    def run_collaboration_poll_worker() -> None:
+        interval = collaboration_poll_interval_seconds()
+        if interval <= 0:
+            return
+        while not server.maintenance_stop_event.wait(interval):
+            try:
+                sidecar.poll_collaboration_notifications()
+            except Exception:
+                continue
+
     def route_get(path: str, _payload: dict[str, Any]) -> dict[str, Any]:
         if path == "/assist/status":
             return hook_ingress.status()
+        if path == "/collaboration/pending":
+            return sidecar.pending_collaboration_notifications()
         if path == "/health":
             base = sidecar.health()
             hook_governance = hook_ingress.metrics()
@@ -356,6 +382,7 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
                 **sidecar_build_contract_payload(),
                 "service_instance_id": service_instance_id,
                 "service_pid": os.getpid(),
+                "member_release_id": member_release_id,
                 "status": overall_status,
                 "startup_triggers": startup,
                 "background_maintenance": background,
@@ -519,6 +546,18 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
                 capability=payload.get("capability", {}),
                 request=payload.get("request", {}),
             )
+        if path == "/owner/notify":
+            return sidecar.receive_owner_notification(
+                payload.get("notification", {}) if isinstance(payload, dict) else {},
+            )
+        if path == "/collaboration/action":
+            return sidecar.handle_collaboration_popup_action(
+                payload if isinstance(payload, dict) else {},
+            )
+        if path == "/collaboration/launch-finished":
+            return sidecar.handle_collaboration_launch_finished(
+                payload if isinstance(payload, dict) else {},
+            )
         return {"status": "not_found", "path": path}
 
     try:
@@ -538,7 +577,15 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
     server.hook_ingress = hook_ingress
     server.process_owner_lock = owner_lock
     server.auth_manager = auth_manager  # type: ignore[attr-defined]
-    server.local_only_paths = frozenset({CONTROL_SHUTDOWN_PATH})
+    sidecar._bound_local_port = int(server.server_port)  # type: ignore[attr-defined]
+    server.local_only_paths = frozenset(
+        {
+            CONTROL_SHUTDOWN_PATH,
+            "/collaboration/pending",
+            "/collaboration/action",
+            "/collaboration/launch-finished",
+        }
+    )
     server.service_instance_id = service_instance_id  # type: ignore[attr-defined]
     server.route_get = route_get  # type: ignore[attr-defined]
     server.route_post = route_post  # type: ignore[attr-defined]
@@ -580,6 +627,11 @@ def make_sidecar_server(host: str, port: int, home: Path | None = None, team_hom
             threading.Thread(
                 target=run_fast_artifact_sync_worker,
                 name="shared-context-fast-artifact-sync",
+                daemon=True,
+            ),
+            threading.Thread(
+                target=run_collaboration_poll_worker,
+                name="shared-context-collaboration-poll",
                 daemon=True,
             ),
         )
@@ -657,6 +709,20 @@ def fast_artifact_sync_interval_seconds() -> int:
         return max(1, min(60, int(raw)))
     except ValueError:
         return 2
+
+
+def collaboration_poll_interval_seconds() -> int:
+    raw = os.environ.get(
+        "SHARED_CONTEXT_COLLABORATION_POLL_SECONDS",
+        "15",
+    )
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return 15
+    if parsed <= 0:
+        return 0
+    return max(3, min(300, parsed))
 
 
 def first_invalid_json_boolean(

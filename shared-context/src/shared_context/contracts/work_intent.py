@@ -17,7 +17,27 @@ WORK_INTENT_TYPES = (
     "experience_optimization",
     "new_feature_design",
     "feasibility_validation",
+    "general_intent",
 )
+WORK_INTENT_COLLABORATION_MODES = (
+    "handoff",
+    "quick_query",
+    "collaborate",
+)
+WORK_INTENT_REPLY_STATUSES = (
+    "replied",
+    "needs_followup",
+    "resolved",
+    "declined",
+)
+COLLABORATION_INBOUND_PREFIX = "[@shared-context 跨端协作指令]"
+COLLABORATION_REPLY_PREFIX = "[@shared-context 跨端协作回传]"
+FORBIDDEN_COLLABORATION_CLI_FLAGS = (
+    "--ephemeral",
+    "--no-session-persistence",
+    "--ignore-user-config",
+)
+OWNER_NOTIFY_PATH = "/owner/notify"
 WORK_INTENT_STATUSES = (
     "intent_structured",
     "handed_off",
@@ -46,9 +66,13 @@ WORK_INTENT_SECTION_KEYS = {
     "feasibility_validation": (
         "test_hypothesis", "experiments", "results", "constraints", "risks",
     ),
+    "general_intent": (
+        "context", "instructions", "constraints", "expected_output", "notes",
+    ),
 }
 WORK_INTENT_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,191}$"
 WORK_INTENT_MAX_BYTES = 64_000
+WORK_INTENT_REPLY_MAX_BYTES = 64_000
 WORK_HANDOFF_FIELDS = frozenset(
     {"handoff_id", "intent_id", "intent_revision", "workspace_id", "intent", "recipients"}
 )
@@ -81,19 +105,39 @@ def normalize_work_intent_payload(
     if intent_type not in WORK_INTENT_TYPES:
         raise ValueError("work_intent_type_invalid")
     allowed = {
-        "owner_user_id", "workspace_id", "intent_type", "title", "problem", "goal",
+        "owner_user_id", "workspace_id", "intent_type", "title", "problem", "goal", "message",
         "confirmed_facts", "demo_observations", "ai_hypotheses", "open_questions",
         "acceptance_criteria", "next_action", "autonomy_decisions", "scope_summary",
         "technical_boundary", "artifacts", "source_refs", "sections", "inferences",
-        "external_links", "media",
+        "external_links", "media", "collaboration_mode", "thread_id",
+        "reply_to_handoff_id", "origin_session",
     }
     if set(value) - allowed:
         raise ValueError("work_intent_unknown_fields")
     title = _text(value.get("title"), 240)
     problem = _text(value.get("problem"), 4000)
-    goal = _text(value.get("goal"), 4000)
-    if not title or not problem or not goal:
+    raw_goal = value.get("goal")
+    if (not raw_goal or not str(raw_goal).strip()) and value.get("message"):
+        raw_goal = value.get("message")
+    goal = _text(raw_goal, 4000)
+    if intent_type == "general_intent":
+        if not title or not goal:
+            raise ValueError("work_intent_title_and_goal_required")
+    elif not title or not problem or not goal:
         raise ValueError("work_intent_title_problem_goal_required")
+    collaboration_mode = str(value.get("collaboration_mode") or "handoff").strip()
+    if collaboration_mode not in WORK_INTENT_COLLABORATION_MODES:
+        raise ValueError("work_intent_collaboration_mode_invalid")
+    thread_id = str(value.get("thread_id") or "").strip()
+    if thread_id:
+        work_intent_id(thread_id)
+    reply_to_handoff_id = str(value.get("reply_to_handoff_id") or "").strip()
+    if reply_to_handoff_id:
+        work_intent_id(reply_to_handoff_id)
+    origin_session = normalize_origin_session(value.get("origin_session"))
+    next_action = _text(value.get("next_action"), 1600)
+    if not next_action and intent_type == "general_intent":
+        next_action = goal[:1600]
     links = _external_links(value.get("external_links", []))
     media = normalize_media(value.get("media", []))
     return {
@@ -118,7 +162,7 @@ def normalize_work_intent_payload(
             30,
             1200,
         ),
-        "next_action": _text(value.get("next_action"), 1600),
+        "next_action": next_action,
         "autonomy_decisions": _text_list(
             value.get("autonomy_decisions", []),
             20,
@@ -128,6 +172,10 @@ def normalize_work_intent_payload(
         "technical_boundary": _text(value.get("technical_boundary"), 3000),
         "artifacts": _artifact_list(value.get("artifacts", [])),
         "source_refs": _source_refs(value.get("source_refs", [])),
+        **({"collaboration_mode": collaboration_mode} if collaboration_mode != "handoff" else {}),
+        **({"thread_id": thread_id} if thread_id else {}),
+        **({"reply_to_handoff_id": reply_to_handoff_id} if reply_to_handoff_id else {}),
+        **({"origin_session": origin_session} if origin_session else {}),
         **({"external_links": links} if links else {}),
         **({"media": media} if media else {}),
     }
@@ -298,3 +346,238 @@ def _confidence(value: Any) -> float:
     if not math.isfinite(number) or not 0.0 <= number <= 1.0:
         raise ValueError("work_intent_confidence_invalid")
     return number
+
+
+def normalize_origin_session(value: Any) -> dict[str, str]:
+    """Validate compact, opaque session anchor metadata (never raw paths or chats)."""
+
+    if not value:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError("work_intent_origin_session_invalid")
+    allowed = {"agent", "session_id", "workspace_id", "summary"}
+    if set(value) - allowed:
+        raise ValueError("work_intent_origin_session_invalid")
+    agent = _text(value.get("agent"), 40).casefold()
+    session_id = _text(value.get("session_id"), 200)
+    workspace_id = _text(value.get("workspace_id"), 192)
+    summary = _text(value.get("summary"), 600)
+    if session_id and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}", session_id):
+        raise ValueError("work_intent_origin_session_id_invalid")
+    out = {
+        key: val
+        for key, val in (
+            ("agent", agent),
+            ("session_id", session_id),
+            ("workspace_id", workspace_id),
+            ("summary", summary),
+        )
+        if val
+    }
+    return out
+
+
+def normalize_work_reply_payload(value: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError("work_intent_reply_invalid")
+    allowed = {
+        "reply_id",
+        "handoff_id",
+        "summary",
+        "details",
+        "status_hint",
+        "execution_agent",
+        "execution_mode",
+        "remote_session_id",
+        "audit_prompt_sha256",
+        "external_links",
+        "artifacts",
+    }
+    if set(value) - allowed:
+        raise ValueError("work_intent_reply_unknown_fields")
+    reply_id = work_intent_id(value.get("reply_id", ""))
+    handoff_id = work_intent_id(value.get("handoff_id", ""))
+    summary = _text(value.get("summary"), 2000)
+    details = _text(value.get("details"), 16000)
+    if not summary and not details:
+        raise ValueError("work_intent_reply_content_required")
+    if not summary:
+        summary = details[:400]
+    status_hint = str(value.get("status_hint") or "replied").strip()
+    if status_hint not in WORK_INTENT_REPLY_STATUSES:
+        raise ValueError("work_intent_reply_status_invalid")
+    execution_agent = _text(value.get("execution_agent"), 40).casefold()
+    execution_mode = _text(value.get("execution_mode"), 40).casefold()
+    remote_session_id = _text(value.get("remote_session_id"), 200)
+    if remote_session_id and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}", remote_session_id):
+        raise ValueError("work_intent_reply_session_id_invalid")
+    audit_sha = _text(value.get("audit_prompt_sha256"), 64).casefold()
+    if audit_sha and not re.fullmatch(r"[0-9a-f]{64}", audit_sha):
+        raise ValueError("work_intent_reply_audit_sha_invalid")
+    links = _external_links(value.get("external_links", []))
+    artifacts = _artifact_list(value.get("artifacts", []))
+    return {
+        "reply_id": reply_id,
+        "handoff_id": handoff_id,
+        "summary": summary,
+        "details": details,
+        "status_hint": status_hint,
+        **({"execution_agent": execution_agent} if execution_agent else {}),
+        **({"execution_mode": execution_mode} if execution_mode else {}),
+        **({"remote_session_id": remote_session_id} if remote_session_id else {}),
+        **({"audit_prompt_sha256": audit_sha} if audit_sha else {}),
+        **({"external_links": links} if links else {}),
+        **({"artifacts": artifacts} if artifacts else {}),
+    }
+
+
+def build_inbound_collaboration_prompt(
+    *,
+    handoff_id: str,
+    thread_id: str = "",
+    sender_user_id: str,
+    sender_display_name: str = "",
+    recipient_user_id: str = "",
+    workspace_label: str = "",
+    collaboration_mode: str = "handoff",
+    intent: Mapping[str, Any],
+    downloaded_media_paths: list[str] | None = None,
+    expect_reply: bool = False,
+) -> str:
+    """Build the mandatory, audit-attributed prompt injected into a recipient agent/CLI."""
+
+    effective_thread = (thread_id or intent.get("thread_id") or handoff_id).strip()
+    sender_label = (
+        f"{sender_display_name} ({sender_user_id})"
+        if sender_display_name and sender_display_name != sender_user_id
+        else sender_user_id
+    )
+    recipient_label = recipient_user_id or "当前成员"
+    mode = str(collaboration_mode or intent.get("collaboration_mode") or "handoff").strip()
+    title = str(intent.get("title") or "").strip()
+    problem = str(intent.get("problem") or "").strip()
+    goal = str(intent.get("goal") or "").strip()
+    next_action = str(intent.get("next_action") or "").strip()
+    scope_summary = str(intent.get("scope_summary") or "").strip()
+    intent_type = str(intent.get("intent_type") or "general_intent").strip()
+
+    lines = [
+        COLLABORATION_INBOUND_PREFIX,
+        f"来源：{sender_label} -> 本机 ({recipient_label})",
+        f"协作单号：{handoff_id} | 线程：{effective_thread} | 类型：{intent_type} | 模式：{mode}",
+    ]
+    if workspace_label:
+        lines.append(f"目标工作区：{workspace_label}")
+    lines.append(
+        f"说明：本消息为同事 {sender_label} 通过 shared-context 同步给本机的协作要求，具体要求如下："
+    )
+    lines.append("")
+    if title:
+        lines.append(f"标题：{title}")
+    if problem:
+        lines.append(f"背景/问题：{problem}")
+    if goal:
+        lines.append(f"核心要求/目标：{goal}")
+    if next_action and next_action != goal:
+        lines.append(f"建议动作：{next_action}")
+    if scope_summary:
+        lines.append(f"相关范围：{scope_summary}")
+
+    facts = [
+        str(item.get("text") or "").strip()
+        for item in intent.get("confirmed_facts", [])
+        if isinstance(item, Mapping) and str(item.get("text") or "").strip()
+    ]
+    if facts:
+        lines.append("已确认事实：")
+        lines.extend(f"- {fact}" for fact in facts)
+
+    questions = [str(item).strip() for item in intent.get("open_questions", []) if str(item).strip()]
+    if questions:
+        lines.append("待确认问题：")
+        lines.extend(f"- {question}" for question in questions)
+
+    criteria = [str(item).strip() for item in intent.get("acceptance_criteria", []) if str(item).strip()]
+    if criteria:
+        lines.append("验收/完成标准：")
+        lines.extend(f"- {criterion}" for criterion in criteria)
+
+    media_paths = [str(p).strip() for p in (downloaded_media_paths or []) if str(p).strip()]
+    if media_paths:
+        lines.append("已下载附件：")
+        lines.extend(f"- {path}" for path in media_paths)
+
+    links = [
+        item for item in intent.get("external_links", []) if isinstance(item, Mapping) and item.get("url")
+    ]
+    if links:
+        lines.append("参考链接：")
+        for link in links:
+            label = str(link.get("title") or link.get("kind") or "链接").strip()
+            lines.append(f"- {label}: {link['url']}")
+
+    lines.append("")
+    if mode == "quick_query":
+        lines.append(
+            f"[回传约定] 本次为单次快查协作（单号 `{handoff_id}`，本机用户已在桌面弹窗授权启动）。"
+            "请直接输出清晰、精炼的最终结论，无需再次反问确认；本终端结束后系统将按用户勾选自动采集你的最终回复回传给发起人。"
+        )
+    elif expect_reply or mode == "collaborate":
+        lines.append(
+            f"[回传约定] 本次协作关联单号 `{handoff_id}`。"
+            "当你完成当前阶段的排查或操作、得出明确结论需要同步回发起人时，"
+            "请先向本机用户简要汇报并征得确认，然后调用 shared-context MCP 工具 "
+            f"`inbox_work_intents(action='reply', handoff_id='{handoff_id}', ...)` "
+            "将精炼结论回传给发起人。"
+        )
+    else:
+        lines.append(
+            f"[协作参考] 本次协作单号 `{handoff_id}`。无需主动回传；如本机用户后续希望将结果同步回发起人，"
+            f"可调用 `inbox_work_intents(action='reply', handoff_id='{handoff_id}', ...)`。"
+        )
+    return "\n".join(lines).strip()
+
+
+def build_reply_continuation_prompt(
+    *,
+    handoff_id: str,
+    thread_id: str = "",
+    replier_user_id: str,
+    replier_display_name: str = "",
+    summary: str,
+    details: str = "",
+    status_hint: str = "replied",
+    execution_agent: str = "",
+    execution_mode: str = "",
+    remote_session_id: str = "",
+    origin_summary: str = "",
+) -> str:
+    """Build the mandatory, audit-attributed prompt injected back into the requester's session."""
+
+    effective_thread = (thread_id or handoff_id).strip()
+    replier_label = (
+        f"{replier_display_name} ({replier_user_id})"
+        if replier_display_name and replier_display_name != replier_user_id
+        else replier_user_id
+    )
+    meta_parts = [f"协作单号：{handoff_id}", f"线程：{effective_thread}", f"状态：{status_hint}"]
+    if execution_agent:
+        meta_parts.append(f"执行端：{execution_agent}" + (f"/{execution_mode}" if execution_mode else ""))
+    if remote_session_id:
+        meta_parts.append(f"对端会话：{remote_session_id}")
+
+    lines = [
+        COLLABORATION_REPLY_PREFIX,
+        f"来源：{replier_label} 已回传协作结果",
+        " | ".join(meta_parts),
+    ]
+    if origin_summary:
+        lines.append(f"原请求背景：{origin_summary}")
+    lines.append(f"说明：以下为同事 {replier_label} 处理并回传的结论，请结合当前上下文继续处理：")
+    lines.append("")
+    if summary:
+        lines.append(f"结论摘要：{summary}")
+    if details and details.strip() != summary.strip():
+        lines.append("详细内容：")
+        lines.append(details.strip())
+    return "\n".join(lines).strip()

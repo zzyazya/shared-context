@@ -114,6 +114,16 @@ class PolicyGate:
             return denied(action, actor, event.resource_id, "team_broker_disabled")
         if action == "read_through" and not self.policies.owner_read_through_enabled:
             return denied(action, actor, event.resource_id, "owner_read_through_disabled")
+        if action == "remote_agent_interaction":
+            if identity is None:
+                return denied(action, actor, event.resource_id, "identity_required")
+            if not self.policies.route_enabled:
+                return denied(action, actor, event.resource_id, "route_disabled")
+            if not self.policies.team_broker_enabled:
+                return denied(action, actor, event.resource_id, "team_broker_disabled")
+            if not self.policies.remote_agent_interaction_enabled:
+                return denied(action, actor, event.resource_id, "remote_agent_interaction_disabled")
+            return allowed(action, actor, event.resource_id, "remote_agent_interaction_allowed")
         if action in {"setup_workspace", "dismiss_workspace"}:
             return allowed(action, actor, event.resource_id, "workspace_action_allowed")
         if action in {"recommend", "inspect", "check_access", "request_access"}:

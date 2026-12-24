@@ -160,6 +160,7 @@ def is_sidecar_independent_command(args: argparse.Namespace) -> bool:
     return getattr(args, "command", "") in {
         "config",
         "mcp",
+        "notify-popup",
         "serve",
         "service",
     }
@@ -653,6 +654,12 @@ def build_parser() -> argparse.ArgumentParser:
         "check-central-schema",
         help="Inspect the local central progress schema without changing central or local state",
     )
+    popup_cmd = sub.add_parser(
+        "notify-popup",
+        help="Open or preview the custom desktop collaboration notification card",
+    )
+    popup_cmd.add_argument("--preview", action="store_true", help="Show a sample collaboration card")
+    popup_cmd.add_argument("--auto-close-ms", type=int, default=0, help="Optional auto-close delay in ms")
     return parser
 
 
@@ -793,6 +800,16 @@ def dispatch_sidecar_independent(
     paths = paths or ContextPaths(home, team_home)
     home = paths.root
     team_home = paths.team_root
+    if command == "notify-popup":
+        from .plugin.desktop_notifier import main as popup_main
+
+        popup_args = ["--home", str(home), "--team-home", str(team_home)]
+        if getattr(args, "preview", False):
+            popup_args.append("--preview")
+        if int(getattr(args, "auto_close_ms", 0) or 0) > 0:
+            popup_args.extend(["--auto-close-ms", str(int(args.auto_close_ms))])
+        rc = popup_main(popup_args)
+        return {"status": "ok" if rc == 0 else "error", "exit_code": rc}
     if command == "config":
         if args.config_command == "init":
             project_root = Path(args.project_root) if args.project_root else None

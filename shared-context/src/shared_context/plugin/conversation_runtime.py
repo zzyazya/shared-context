@@ -6,7 +6,7 @@ import re
 import sqlite3
 import time
 import uuid
-from collections import deque
+from collections import Counter, deque
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
@@ -97,6 +97,30 @@ def history_triage_retry_at(
         seconds=delay_seconds
     )
     return retry_at.astimezone().isoformat(timespec="seconds")
+
+
+def history_triage_failure_code(reason: str) -> str:
+    """Expose only bounded diagnostic codes, never provider text or transcript data."""
+    code = reason.rsplit(":", 1)[-1]
+    if code in {
+        "codex_cli_missing", "codex_cli_timeout", "codex_cli_invalid_output",
+        "codex_cli_provider_key_missing", "codex_cli_provider_invalid",
+        "codex_cli_auth_failed", "codex_cli_rate_limited", "codex_cli_model_unavailable",
+        "codex_cli_spawn_failed", "codex_cli_failed", "llm_quota_exceeded",
+        "llm_deadline_exceeded", "llm_provider_unavailable", "lease_expired_reclaimed",
+        "plugin_llm_disabled_or_missing_api_key", "provider_structured_output_invalid",
+    }:
+        return code
+    if re.fullmatch(r"codex_cli_exit_-?\d{1,10}", code):
+        return "codex_cli_exit"
+    if code in {"TimeoutError", "timeout", "timed_out"}:
+        return "llm_deadline_exceeded"
+    if "structured_output" in reason or re.fullmatch(
+        r"(?:design_history|unified|user_history)_triage_(?:contract|result_count|decision|result)_invalid",
+        code,
+    ):
+        return "provider_structured_output_invalid"
+    return "other"
 
 
 HISTORY_TRIAGE_PREVIEW_VERSION = "history-window-preview.v2"
@@ -1542,7 +1566,8 @@ class ConversationGovernanceRuntime:
             )
             rows = connection.execute(
                 f"""
-                SELECT binding.triage_status, binding.triage_retry_at_epoch
+                SELECT binding.triage_status, binding.triage_retry_at_epoch,
+                       binding.triage_attempts, binding.triage_last_error
                 FROM consumer_bindings binding
                 JOIN adoptions adoption ON adoption.adoption_id=binding.adoption_id
                 JOIN source_catalog catalog
@@ -1581,6 +1606,7 @@ class ConversationGovernanceRuntime:
             for row in rows
             if int(row["triage_retry_at_epoch"] or 0) <= current_epoch
         ]
+        retries = [row for row in rows if row["triage_status"] == "retryable"]
         return {
             "status": "due" if due else "idle",
             "route_scope": route_scope,
@@ -1588,6 +1614,11 @@ class ConversationGovernanceRuntime:
             "workspace_id": workspace_id,
             "due_count": len(due),
             "pending_count": len(rows),
+            "retryable_count": len(retries),
+            "max_attempts": max((int(row["triage_attempts"]) for row in retries), default=0),
+            "retry_reasons": dict(Counter(
+                history_triage_failure_code(row["triage_last_error"]) for row in retries
+            )),
             "next_due_at_epoch": min(
                 (int(row["triage_retry_at_epoch"] or 0) for row in rows),
                 default=0,

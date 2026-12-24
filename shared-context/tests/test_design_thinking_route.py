@@ -2027,6 +2027,75 @@ def test_design_history_triage_rejects_window_without_admission_llm(
     assert binding == ("rejected", binding[2], binding[2])
 
 
+@pytest.mark.parametrize("unified", [True, False])
+def test_design_triage_cli_failure_visible_during_backoff(tmp_path, monkeypatch, unified):
+    state, identity, workspace, route, codex_root, _ = route_fixture(tmp_path, None)
+    write_native_codex_turn(
+        codex_root / "retry.jsonl", Path(workspace.root_path),
+        "比较两种登录架构的维护成本", "评审设计", now_iso(), summary="讨论架构设计。",
+    )
+    route.run_event(workspace_event(identity, workspace), identity, workspace, state.get_policies())
+    route.llm = DesignThinkingLLM()
+    monkeypatch.setenv("SHARED_CONTEXT_PLUGIN_LLM_API_PROTOCOL", "codex_cli")
+    monkeypatch.setenv("SHARED_CONTEXT_UNIFIED_HISTORY_TRIAGE", "1" if unified else "0")
+
+    def missing(**kwargs):
+        expected = "triage_multi_route_history_windows.v1" if unified else "triage_design_history_windows"
+        assert kwargs["task"] == expected
+        raise RuntimeError("codex_cli_missing")
+
+    for module in ("design_thinking.llm", "unified_history_triage"):
+        monkeypatch.setattr(f"shared_context.plugin.{module}.invoke_codex_cli_structured_json", missing)
+    result = route.drain_due_work(identity, workspace, state.get_policies())
+    assert result["deferred"]["history_triage"][0]["reason"] == "codex_cli_missing"
+    assert result["processed_count"] == 0
+    idle = route.drain_due_work(identity, workspace, state.get_policies())
+    summary = idle["due"]["history_triage"]
+    assert summary["due_count"] == 0
+    assert summary["max_attempts"] == summary["retryable_count"] == 1
+    assert summary["retry_reasons"] == {"codex_cli_missing": 1}
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        connection.execute("UPDATE consumer_bindings SET triage_last_error='private provider output'")
+    retry = route.drain_due_work(identity, workspace, state.get_policies())
+    assert retry["due"]["history_triage"]["retry_reasons"] == {"other": 1}
+    assert "private provider output" not in json.dumps(retry)
+
+
+def test_design_triage_splits_timed_out_batch_on_next_due_pass(tmp_path):
+    state, identity, workspace, route, codex_root, _ = route_fixture(tmp_path, None)
+    for index in range(8):
+        write_native_codex_turn(
+            codex_root / f"history-{index}.jsonl", Path(workspace.root_path),
+            f"整理第 {index} 个临时测试输出", "已整理", now_iso(), summary="临时输出。",
+        )
+    route.run_event(workspace_event(identity, workspace), identity, workspace, state.get_policies())
+    calls = []
+
+    def analyzer(payload):
+        windows = payload["windows"]
+        calls.append(len(windows))
+        if len(windows) > 3:
+            raise DesignThinkingLLMError("design_llm_request_failed:codex_cli_timeout")
+        return {"results": [
+            {"binding_id": item["binding_id"], "preview_digest": item["preview_digest"],
+             "decision": "rejected", "reason": "test only"} for item in windows
+        ]}
+
+    route.llm = DesignThinkingLLM(analyzer=analyzer)
+    first = route.drain_due_work(identity, workspace, state.get_policies())
+    assert calls == [8]
+    assert first["remaining_due"]["history_triage"]["retry_reasons"] == {"codex_cli_timeout": 8}
+    with sqlite3.connect(route.conversation_runtime.db_path) as connection:
+        connection.execute("UPDATE consumer_bindings SET triage_retry_at_epoch=0")
+    retry = route.drain_due_work(identity, workspace, state.get_policies())
+    assert calls == [8, 3, 3]
+    assert retry["processed_count"] == 6
+    assert retry["remaining_due"]["history_triage"]["pending_count"] == 2
+    tail = route.drain_due_work(identity, workspace, state.get_policies())
+    assert tail["processed_count"] == 2
+    assert tail["remaining_due"]["history_triage"]["pending_count"] == 0
+
+
 def test_design_history_triage_runs_two_bounded_batches_concurrently(
     tmp_path: Path,
 ) -> None:

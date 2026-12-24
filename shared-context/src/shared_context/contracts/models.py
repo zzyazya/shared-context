@@ -100,6 +100,7 @@ class LocalPolicies:
     team_broker_enabled: bool = True
     snapshot_fallback_enabled: bool = True
     distill_enabled: bool = False
+    remote_agent_interaction_enabled: bool = False
     allowed_personal_asset_roots: list[str] = field(default_factory=list)
     blocked_patterns: list[str] = field(
         default_factory=lambda: [

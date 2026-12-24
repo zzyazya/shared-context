@@ -258,6 +258,7 @@ def build_v2_tools(
                 "team_broker_enabled",
                 "snapshot_fallback_enabled",
                 "distill_enabled",
+                "remote_agent_interaction_enabled",
                 "allowed_personal_asset_roots",
                 "append_personal_asset_roots",
                 "remove_personal_asset_roots",
@@ -717,10 +718,13 @@ def build_v2_tools(
     def handoff_work_intent(
         action: str = "create",
         workspace_path: str = ".",
-        intent_type: str = "bug_diagnosis",
+        intent_type: str = "general_intent",
+        collaboration_mode: str = "handoff",
+        thread_id: str = "",
         title: str = "",
         problem: str = "",
         goal: str = "",
+        message: str = "",
         next_action: str = "",
         confirmed_facts: list[str] | None = None,
         open_questions: list[str] | None = None,
@@ -749,22 +753,38 @@ def build_v2_tools(
         def _build_intent_dict() -> dict[str, Any]:
             base = dict(extra_intent or {})
             base.setdefault("intent_type", intent_type)
+            if collaboration_mode and collaboration_mode != "handoff":
+                base.setdefault("collaboration_mode", collaboration_mode)
+            if thread_id:
+                base.setdefault("thread_id", thread_id)
             if title:
                 base["title"] = title
             if problem:
                 base["problem"] = problem
-            if goal:
-                base["goal"] = goal
+            effective_goal = goal or message
+            if effective_goal:
+                base["goal"] = effective_goal
             if next_action:
                 base["next_action"] = next_action
             if confirmed_facts:
                 base["confirmed_facts"] = [
-                    {"statement": str(item), "status": "confirmed"} for item in confirmed_facts if str(item).strip()
+                    {"text": str(item), "status": "confirmed"} for item in confirmed_facts if str(item).strip()
                 ]
             if open_questions:
                 base["open_questions"] = [str(item) for item in open_questions if str(item).strip()]
             if acceptance_criteria:
                 base["acceptance_criteria"] = [str(item) for item in acceptance_criteria if str(item).strip()]
+            if "origin_session" not in base:
+                try:
+                    active = sc.collaboration.store.latest_active_session(workspace_path=workspace_path)
+                    if active and active.get("session_id"):
+                        base["origin_session"] = {
+                            "agent": str(active.get("agent") or ""),
+                            "session_id": str(active.get("session_id") or ""),
+                            "summary": str(title or effective_goal or "")[:400],
+                        }
+                except Exception:
+                    pass
             return base
 
         if action in {"create", "update"}:
@@ -780,7 +800,13 @@ def build_v2_tools(
         if action == "handoff":
             target_id = intent_id.strip()
             target_rev = int(expected_revision or 0)
-            if not target_id and title and problem and goal:
+            effective_goal = goal or message
+            can_autocreate = bool(
+                title
+                and effective_goal
+                and (intent_type == "general_intent" or bool(problem))
+            )
+            if not target_id and can_autocreate:
                 created = sc.create_work_intent(
                     command_id=f"{cmd_id}-draft",
                     intent=_build_intent_dict(),
@@ -808,19 +834,39 @@ def build_v2_tools(
         action: str = "list",
         direction: str = "incoming",
         handoff_id: str = "",
+        thread_id: str = "",
         intent_id: str = "",
         media_id: str = "",
         note: str = "",
+        summary: str = "",
+        details: str = "",
+        status_hint: str = "replied",
         limit: int = 20,
     ) -> dict[str, Any]:
         sc = sidecar_getter()
         if action == "list":
+            if direction == "replies":
+                return sc.list_work_handoff_replies(limit=limit)
             return sc.list_work_intents(limit=limit, direction=direction)
         if action == "read":
             return sc.read_work_intent(
                 intent_id=intent_id,
                 handoff_id=handoff_id,
                 media_id=media_id,
+            )
+        if action == "thread":
+            target = (thread_id or handoff_id).strip()
+            if not target:
+                return {"status": "invalid_request", "reason": "thread_id_or_handoff_id_required"}
+            return sc.read_work_handoff_thread(target)
+        if action == "reply":
+            if not handoff_id:
+                return {"status": "invalid_request", "reason": "handoff_id_required"}
+            return sc.reply_work_handoff(
+                handoff_id=handoff_id,
+                summary=summary or note,
+                details=details,
+                status_hint=status_hint or "replied",
             )
         if action in {"acknowledge", "resolve"}:
             if not handoff_id:
@@ -1014,8 +1060,8 @@ def build_v2_tools(
         "consult_context": "Unified governed context consultation and completion check across project_rules, design_history, work_state, and team_methods. Session tickets and plan->verify are managed automatically.",
         "read_context": "Read an authorized resource by summary, search, line_range, full_text, context pack, or design member.",
         "manage_context_access": "Request read access to a team resource, mute/unmute notices, or pause/close an active Professional Lens in the current session.",
-        "handoff_work_intent": "Create, update, or hand off a structured work intent (bug, optimization, feature, validation) to named teammates.",
-        "inbox_work_intents": "List incoming/draft work intents, read full handoff details, or mark a received handoff acknowledged/resolved.",
+        "handoff_work_intent": "Create, update, or hand off a structured or general collaboration intent to teammates.",
+        "inbox_work_intents": "List incoming/draft/reply intents, read details or thread, reply back, or mark acknowledged/resolved.",
         "manage_my_methods": "Search shared methods or manage your own method cards (draft, edit, review, confirm, revoke, delete, status, retry).",
         "query_project_progress": "Query public project workstreams, features, work packages, dependencies, blockers, and verification state.",
         "update_project_progress": "Submit work progress contributions, verification results, participation settings, or confirmed catalog updates.",
@@ -1100,31 +1146,38 @@ def build_v2_tools(
             {
                 "action": _str("Intent action.", default="create", enum=["create", "update", "handoff"]),
                 "workspace_path": _str("Project absolute path.", default="."),
-                "intent_type": _str("Intent type.", default="bug_diagnosis", enum=["bug_diagnosis", "experience_optimization", "new_feature_design", "feasibility_validation"]),
+                "intent_type": _str("Intent type.", default="general_intent", enum=["bug_diagnosis", "experience_optimization", "new_feature_design", "feasibility_validation", "general_intent"]),
+                "collaboration_mode": _str("Collab mode.", default="handoff", enum=["handoff", "quick_query", "collaborate"]),
+                "thread_id": _str("Existing thread ID for follow-up.", default=""),
                 "title": _str("Concise title.", default=""),
-                "problem": _str("Problem statement.", default=""),
-                "goal": _str("Expected outcome.", default=""),
-                "next_action": _str("Concrete next action for recipient.", default=""),
-                "confirmed_facts": _str_list("Observed/confirmed facts."),
+                "problem": _str("Problem statement (optional for general_intent).", default=""),
+                "goal": _str("Expected outcome or request.", default=""),
+                "message": _str("Free-form request alias for general_intent.", default=""),
+                "next_action": _str("Concrete next action.", default=""),
+                "confirmed_facts": _str_list("Observed facts."),
                 "open_questions": _str_list("Open questions."),
                 "acceptance_criteria": _str_list("Acceptance criteria."),
                 "recipients": _str_list("Recipient gz#### IDs or display names."),
                 "intent_id": _str("Existing intent ID.", default=""),
-                "expected_revision": _int("Current revision for update/handoff.", default=0, minimum=0),
+                "expected_revision": _int("Current revision.", default=0, minimum=0),
                 "demo_paths": _str_list("Local demo/screenshot paths."),
-                "confirmed_by_user": _bool("Explicit user confirmation for handoff.", default=False),
+                "confirmed_by_user": _bool("Explicit user confirmation.", default=False),
                 "command_id": _str("Optional idempotency ID.", default=""),
-                "extra_intent": _obj("Optional raw intent sections/fields."),
+                "extra_intent": _obj("Optional extra sections/fields."),
             }
         ),
         "inbox_work_intents": _schema(
             {
-                "action": _str("Inbox action.", default="list", enum=["list", "read", "acknowledge", "resolve"]),
-                "direction": _str("List direction.", default="incoming", enum=["incoming", "drafts"]),
-                "handoff_id": _str("Received handoff ID.", default=""),
+                "action": _str("Inbox action.", default="list", enum=["list", "read", "thread", "reply", "acknowledge", "resolve"]),
+                "direction": _str("List direction.", default="incoming", enum=["incoming", "drafts", "replies"]),
+                "handoff_id": _str("Handoff ID.", default=""),
+                "thread_id": _str("Thread ID.", default=""),
                 "intent_id": _str("Local draft intent ID.", default=""),
-                "media_id": _str("Optional attachment media ID.", default=""),
-                "note": _str("Optional note when acknowledging/resolving.", default=""),
+                "media_id": _str("Optional media ID.", default=""),
+                "note": _str("Note or short reply summary.", default=""),
+                "summary": _str("Reply summary.", default=""),
+                "details": _str("Detailed reply body.", default=""),
+                "status_hint": _str("Reply status.", default="replied", enum=["replied", "needs_followup", "resolved", "declined"]),
                 "limit": _int("Max items.", default=20, minimum=1, maximum=50),
             }
         ),

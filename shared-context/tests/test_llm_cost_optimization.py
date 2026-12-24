@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import types
 from typing import Any
@@ -266,6 +267,7 @@ def test_codex_cli_cannot_silently_fall_back_to_default_provider(tmp_path, monke
     assert codex_provider().token == "unit-test-token"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows AppX discovery")
 def test_codex_executable_has_windows_appx_fallback(tmp_path, monkeypatch):
     from shared_context.contracts import llm_transport
 
@@ -274,9 +276,47 @@ def test_codex_executable_has_windows_appx_fallback(tmp_path, monkeypatch):
     executable = app_root / "codex.exe"
     executable.write_bytes(b"codex")
     monkeypatch.setenv("ProgramFiles", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(llm_transport, "_desktop_codex", lambda: "")
     monkeypatch.setenv("PATH", "")
     assert llm_transport.codex_executable().casefold() == str(executable).casefold()
+
+
+def test_desktop_cli_reprobes_after_transient_miss_and_update(tmp_path, monkeypatch):
+    from shared_context.contracts import llm_transport
+
+    first = tmp_path / "v1" / "codex.exe"
+    second = tmp_path / "v2" / "codex.exe"
+    for executable in (first, second):
+        executable.parent.mkdir()
+        executable.touch()
+    probes = iter(["", str(first), str(second)])
+    monkeypatch.setattr(llm_transport, "_desktop_codex_path", "")
+    monkeypatch.setattr(llm_transport, "_desktop_codex_retry_at", 0.0)
+    monkeypatch.setattr(llm_transport, "_probe_desktop_codex", lambda: next(probes))
+    monkeypatch.setattr(llm_transport, "time", types.SimpleNamespace(monotonic=lambda: 100.0))
+    assert llm_transport._desktop_codex() == ""
+    assert llm_transport._desktop_codex() == ""
+    monkeypatch.setattr(llm_transport.time, "monotonic", lambda: 130.0)
+    assert llm_transport._desktop_codex() == str(first)
+    assert llm_transport._desktop_codex() == str(first)
+    first.unlink()
+    assert llm_transport._desktop_codex() == str(second)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows executable lookup")
+def test_sidecar_recovers_stale_hint_but_keeps_explicit_cli(tmp_path):
+    from shared_context.contracts.llm_transport import codex_executable
+
+    current = tmp_path / "codex.exe"
+    current.touch()
+    hint = tmp_path / "old" / "codex.exe"
+    env = {"SHARED_CONTEXT_CODEX_CLI_HINT": str(hint), "PATH": str(tmp_path)}
+    assert codex_executable(env) == str(current)
+    env["SHARED_CONTEXT_CODEX_CLI_BIN"] = str(hint)
+    assert codex_executable(env) == str(hint)
 
 
 def test_codex_cli_adapter_and_four_layer_anti_loop_isolation(

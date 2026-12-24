@@ -10,6 +10,7 @@ from urllib import request
 from urllib.error import HTTPError, URLError
 
 from ..contracts.llm_transport import (
+    codex_cli_failure_code,
     compact_json,
     compose_cached_system_prompt,
     invoke_codex_cli_structured_json,
@@ -282,7 +283,7 @@ def request_unified_history_triage_json(
         except (LLMQuotaExceeded, LLMDeadlineExceeded, LLMStartWindowInsufficient):
             raise
         except Exception as exc:
-            raise PluginLLMError(f"unified_triage_cli_failed:{exc}") from exc
+            raise PluginLLMError(f"unified_triage_cli_failed:{codex_cli_failure_code(exc)}") from exc
 
     body: dict[str, Any] = {
         "model": model,
