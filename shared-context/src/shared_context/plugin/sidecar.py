@@ -9036,6 +9036,11 @@ class LocalSidecar:
             preview_payload: dict[str, Any] = {
                 "status": "confirmation_required",
                 "reason": "work_handoff_user_instruction_required",
+                "guidance": (
+                    "Confirm with the user before sending. If what the recipient should do is not already clear "
+                    "from context, clarify explicitly (e.g. review/commit edits, take over dev/fix, query/run on "
+                    "their machine/AI, or FYI-only 'notify') and reflect it in collaboration_mode, goal, and next_action."
+                ),
             }
             if is_broadcast:
                 preview_payload["broadcast"] = True

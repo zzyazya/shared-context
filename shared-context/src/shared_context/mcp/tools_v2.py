@@ -24,7 +24,8 @@ MCP_SERVER_INSTRUCTIONS_V2 = (
     "3. Server manages Assist tickets automatically per (workspace, session_key): use mode='consult' for read/plan/replan and mode='verify' with completion_claims before claiming shared completion.\n"
     "4. Use get_module_brief when onboarding to a module/topic to get rules, design decisions, blockers, and shared methods in one call.\n"
     "5. Use review_conflicts (action='check'/'review'/'status') before large edits or commits to detect teammate WIP file overlaps and coordinate safely.\n"
-    "6. Answer in plain human language; never expose internal ids, selectors, nonces, or tool narration."
+    "6. Before calling handoff_work_intent, ensure what the recipient should DO is clear (e.g., review/commit finished edits, take over bug/feature/optimization dev, run a query/task on their machine/AI, or FYI-only 'notify'): infer collaboration_mode/goal/next_action directly without asking when conversation context already makes it obvious; if the user only says something vague like '发给xxx' and the expected action is unclear, ask one brief clarifying question first instead of guessing.\n"
+    "7. Answer in plain human language; never expose internal ids, selectors, nonces, or tool narration."
 )
 
 V2_TOOL_NAMES: tuple[str, ...] = (
@@ -1124,7 +1125,7 @@ def build_v2_tools(
         "consult_context": "Unified governed context consultation and completion check across project_rules, design_history, work_state, and team_methods. Session tickets and plan->verify are managed automatically.",
         "read_context": "Read an authorized resource by summary, search, line_range, full_text, context pack, or design member.",
         "manage_context_access": "Request read access to a team resource, mute/unmute notices, or pause/close an active Professional Lens in the current session.",
-        "handoff_work_intent": "Create, deliver, broadcast to all project members, or list eligible recipients for a teammate task or human message. Use action='broadcast' (or broadcast=true) to group-send excluding self; MUST set collaboration_mode='notify' for pure human-readable messages/updates.",
+        "handoff_work_intent": "Create, deliver, broadcast to all project members, or list eligible recipients for a teammate task or human message. Before calling, verify what the recipient should DO is clear (review/commit edits, take over dev/fix, query/run on their machine/AI, or FYI-only 'notify'): infer directly from context without asking when already obvious; if the user only says '发给xxx' and intent is ambiguous, ask one brief clarifying question first instead of guessing. Use action='broadcast' (or broadcast=true) to group-send excluding self; MUST set collaboration_mode='notify' for pure human-readable messages/updates.",
         "inbox_work_intents": "List incoming/draft/reply intents, read details or thread, reply back, or mark acknowledged/resolved.",
         "manage_my_methods": "Search shared methods or manage your own method cards (draft, edit, review, confirm, revoke, delete, status, retry).",
         "query_project_progress": "Query public project workstreams, features, work packages, dependencies, blockers, and verification state.",
@@ -1212,13 +1213,13 @@ def build_v2_tools(
                 "action": _str("Intent action ('broadcast' group-sends to all other project members; 'list_recipients' lists them).", default="create", enum=["create", "update", "handoff", "broadcast", "list_recipients"]),
                 "workspace_path": _str("Project absolute path.", default="."),
                 "intent_type": _str("Intent type (use 'general_intent' for messages, notes, or open-ended requests).", default="general_intent", enum=["bug_diagnosis", "experience_optimization", "new_feature_design", "feasibility_validation", "general_intent"]),
-                "collaboration_mode": _str("Choose explicitly: 'notify'=pure info/change note/conclusion for human reading (large card, no AI); 'handoff'=task for teammate AI; 'quick_query'=one-shot remote AI lookup; 'collaborate'=teammate AI task needing reply.", default="handoff", enum=["handoff", "quick_query", "collaborate", "notify"]),
+                "collaboration_mode": _str("Choose explicitly: 'notify'=FYI/chat/summary for human reading only (no AI run); 'handoff'=task for teammate to act on (e.g. review & commit edits, take over dev/fix); 'quick_query'=one-shot lookup on teammate's machine/AI; 'collaborate'=teammate AI task needing reply/back-and-forth.", default="handoff", enum=["handoff", "quick_query", "collaborate", "notify"]),
                 "thread_id": _str("Existing thread ID for follow-up.", default=""),
                 "title": _str("Concise title.", default=""),
                 "problem": _str("Problem statement (optional for general_intent/notify).", default=""),
-                "goal": _str("Expected outcome or request.", default=""),
+                "goal": _str("Clear purpose/expected outcome for recipient. Infer from context when obvious; if user only said '发给xxx' and intent is unclear, clarify with user before calling.", default=""),
                 "message": _str("Main body text for general_intent or notify (preserves line breaks in notify).", default=""),
-                "next_action": _str("Concrete next action.", default=""),
+                "next_action": _str("Explicit action expected from recipient (e.g. review & commit my changes, take over bug/feature dev, inspect local file/config and reply). Spell out concretely unless collaboration_mode='notify'.", default=""),
                 "confirmed_facts": _str_list("Observed facts."),
                 "open_questions": _str_list("Open questions."),
                 "acceptance_criteria": _str_list("Acceptance criteria."),
